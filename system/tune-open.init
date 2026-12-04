@@ -1,0 +1,86 @@
+#!/bin/sh /etc/rc.common
+# shellcheck shell=sh disable=SC2034
+# Runtime kernel, eMMC wear, IRQ, and CPU affinity tuning for K2-OpenKlipper.
+# Installed and enabled by system/harden-open.sh; removed cleanly on restore.
+
+START=85
+STOP=10
+
+RAM_LOGS_FLAG=/mnt/UDISK/.system/ram-logs
+RAM_LOGS_DIR=/tmp/okl-logs
+SYSCTL_CONF=/etc/sysctl.d/99-k2-openklipper.conf
+
+pin_irq() {
+    pattern=$1
+    mask=$2
+    [ -r /proc/interrupts ] || return 0
+    for irq in $(awk -v pat="$pattern" '$0 ~ pat { sub(/:$/, "", $1); if ($1 ~ /^[0-9]+$/) print $1 }' /proc/interrupts 2>/dev/null); do
+        if [ -w "/proc/irq/$irq/smp_affinity" ]; then
+            echo "$mask" > "/proc/irq/$irq/smp_affinity" 2>/dev/null || true
+        fi
+    done
+}
+
+pin_proc_cpu0() {
+    name=$1
+    [ -x /usr/bin/taskset ] || return 0
+    for pid in $(pidof "$name" 2>/dev/null || true); do
+        for task in /proc/"$pid"/task/*; do
+            [ -d "$task" ] || continue
+            /usr/bin/taskset -p 0x1 "${task##*/}" >/dev/null 2>&1 || true
+        done
+    done
+}
+
+apply_tuning() {
+    # 1. Ensure tmpfs log directory exists when RAM logs are enabled.
+    if [ -f "$RAM_LOGS_FLAG" ]; then
+        mkdir -p "$RAM_LOGS_DIR"
+    fi
+
+    # 2. Switch /mnt/UDISK off synchronous ext4 writes if mounted with sync.
+    if grep -Eq ' /mnt/UDISK ext4 [^ ]*(^|,)sync(,|$)' /proc/mounts 2>/dev/null \
+            || ! grep -Eq ' /mnt/UDISK ext4 [^ ]*noatime' /proc/mounts 2>/dev/null; then
+        mount -o remount,async,noatime,nodiratime,commit=60 /mnt/UDISK 2>/dev/null \
+            || mount -o remount,async,noatime,nodiratime /mnt/UDISK 2>/dev/null \
+            || true
+    fi
+
+    # 3. Use 'none' I/O scheduler on eMMC flash (zero queueing overhead).
+    if [ -w /sys/block/mmcblk0/queue/scheduler ] \
+            && grep -qw none /sys/block/mmcblk0/queue/scheduler 2>/dev/null; then
+        echo none > /sys/block/mmcblk0/queue/scheduler 2>/dev/null || true
+    fi
+
+    # 4. Apply relaxed dirty writeback intervals to coalesce flash writes.
+    if [ -f "$SYSCTL_CONF" ] && command -v sysctl >/dev/null 2>&1; then
+        sysctl -e -p "$SYSCTL_CONF" >/dev/null 2>&1 || true
+    elif command -v sysctl >/dev/null 2>&1; then
+        sysctl -qw vm.dirty_writeback_centisecs=3000 vm.dirty_expire_centisecs=6000 2>/dev/null || true
+    fi
+
+    # 5. IRQ steering:
+    #    - Klipper MCU serial UARTs (uart2, uart3, uart5) -> CPU1 (mask 2),
+    #      co-located with Klipper's klippy/serialq threads.
+    #    - USB camera, Wi-Fi SDIO, eMMC, display, Ethernet -> CPU0 (mask 1),
+    #      isolated away from Klipper's real-time core.
+    pin_irq '(uart2|uart3|uart5)([[:space:]]|$)' 2
+    pin_irq '(ehci_hcd|ohci_hcd|mmc1|mmc2|dispaly|display|4500000\.eth|bcmsdh_sdmmc)' 1
+
+    # 6. Keep non-Klipper infrastructure daemons off CPU1.
+    pin_proc_cpu0 nginx
+    pin_proc_cpu0 wpa_supplicant
+    pin_proc_cpu0 udhcpc
+}
+
+start() {
+    apply_tuning
+}
+
+boot() {
+    apply_tuning
+}
+
+restart() {
+    apply_tuning
+}

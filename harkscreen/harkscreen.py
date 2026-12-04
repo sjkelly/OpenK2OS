@@ -8,8 +8,9 @@ sleep), which is re-read whenever it changes.
 
 Usage: harkscreen.py [config path]
 """
-import configparser, hashlib, json, os, re, struct, subprocess, sys, threading
-import time, urllib.error, urllib.parse, urllib.request
+import configparser, hashlib, http.client, io, json, os, re, struct
+import subprocess, sys, threading, time
+import urllib.error, urllib.parse, urllib.request
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 
 CONFIG_DIR = "/mnt/UDISK/printer_data_mainline/config"
@@ -607,37 +608,116 @@ def restart():
     os.execv(sys.executable, [sys.executable] + sys.argv)
 
 
+SLEEP_REFRESH = 5.0
+
+
 class Moonraker:
     def __init__(self, base):
         self.base = base.rstrip("/")
+        u = urllib.parse.urlsplit(self.base)
+        self._scheme = u.scheme or "http"
+        self._host = u.hostname or "127.0.0.1"
+        self._port = u.port or (443 if self._scheme == "https" else 80)
+        self._prefix = u.path.rstrip("/")
+        self._lock = threading.Lock()
+        self._conn = None
+
+    def _new_conn(self, timeout):
+        cls = (http.client.HTTPSConnection if self._scheme == "https"
+               else http.client.HTTPConnection)
+        return cls(self._host, self._port, timeout=timeout)
+
+    def close(self):
+        with self._lock:
+            if self._conn is not None:
+                try:
+                    self._conn.close()
+                except Exception:
+                    pass
+                self._conn = None
+
+    def _request(self, method, path, body=None, headers=None, timeout=5,
+                 keepalive=True):
+        full_path = self._prefix + path
+        hdrs = dict(headers or {})
+        hdrs.setdefault("Connection", "keep-alive" if keepalive else "close")
+        if not keepalive:
+            conn = self._new_conn(timeout)
+            try:
+                conn.request(method, full_path, body=body, headers=hdrs)
+                resp = conn.getresponse()
+                data = resp.read()
+                status, reason, rhdrs = resp.status, resp.reason, resp.headers
+            finally:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            if status >= 400:
+                raise urllib.error.HTTPError(
+                    self.base + path, status, reason, rhdrs, io.BytesIO(data))
+            return data
+
+        with self._lock:
+            for attempt in range(2):
+                reused = self._conn is not None
+                if not reused:
+                    self._conn = self._new_conn(timeout)
+                conn = self._conn
+                conn.timeout = timeout
+                if conn.sock is not None:
+                    conn.sock.settimeout(timeout)
+                try:
+                    conn.request(method, full_path, body=body, headers=hdrs)
+                    resp = conn.getresponse()
+                    data = resp.read()
+                    status, reason, rhdrs = (resp.status, resp.reason,
+                                             resp.headers)
+                    if resp.will_close:
+                        conn.close()
+                        self._conn = None
+                    break
+                except (http.client.HTTPException, OSError):
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    self._conn = None
+                    if reused and attempt == 0:
+                        continue
+                    raise
+        if status >= 400:
+            raise urllib.error.HTTPError(
+                self.base + path, status, reason, rhdrs, io.BytesIO(data))
+        return data
+
+    def _get(self, path, timeout=3):
+        return self._request("GET", path, timeout=timeout)
+
+    def _get_json(self, path, timeout=3):
+        return json.loads(self._get(path, timeout=timeout).decode("utf-8"))
 
     def query(self):
         q = "&".join(urllib.parse.quote(name) + "=" + ",".join(fields)
                      for name, fields in OBJECTS.items())
-        with urllib.request.urlopen(
-                self.base + "/printer/objects/query?" + q, timeout=3) as r:
-            return json.load(r)["result"]["status"]
+        return self._get_json("/printer/objects/query?" + q,
+                              timeout=3)["result"]["status"]
 
     def settings(self):
-        with urllib.request.urlopen(
-                self.base + "/printer/objects/query?configfile=settings",
-                timeout=5) as r:
-            return json.load(r)["result"]["status"]["configfile"]["settings"]
+        return self._get_json("/printer/objects/query?configfile=settings",
+                              timeout=5)["result"]["status"]["configfile"]["settings"]
 
     def filaments(self):
-        with urllib.request.urlopen(
-                self.base + "/printer/objects/query?hark_cfs_slots="
-                "library,materials", timeout=5) as r:
-            h = json.load(r)["result"]["status"]["hark_cfs_slots"]
+        h = self._get_json(
+            "/printer/objects/query?hark_cfs_slots=library,materials",
+            timeout=5)["result"]["status"]["hark_cfs_slots"]
         return list(h.get("library") or []) + list(h.get("materials") or [])
 
     def console(self, count=12):
         """The latest console lines, newest last, without temperature
         reports and echoed commands."""
-        with urllib.request.urlopen(
-                self.base + "/server/gcode_store?count=%d" % count,
-                timeout=3) as r:
-            items = json.load(r)["result"]["gcode_store"]
+        items = self._get_json("/server/gcode_store?count=%d" % count,
+                               timeout=3)["result"]["gcode_store"]
         out = []
         for m in items:
             line = (m.get("message") or "").strip()
@@ -651,10 +731,8 @@ class Moonraker:
     def alerts(self, count=40):
         """Recent error lines ("!! ..."): the safety watch, runouts, print
         errors. Oldest first, as (time, text)."""
-        with urllib.request.urlopen(
-                self.base + "/server/gcode_store?count=%d" % count,
-                timeout=3) as r:
-            items = json.load(r)["result"]["gcode_store"]
+        items = self._get_json("/server/gcode_store?count=%d" % count,
+                               timeout=3)["result"]["gcode_store"]
         out = []
         for m in items:
             line = (m.get("message") or "").strip()
@@ -671,10 +749,8 @@ class Moonraker:
 
     def metadata(self, filename):
         q = urllib.parse.quote(filename)
-        with urllib.request.urlopen(
-                self.base + "/server/files/metadata?filename=" + q,
-                timeout=5) as r:
-            return json.load(r)["result"]
+        return self._get_json("/server/files/metadata?filename=" + q,
+                              timeout=5)["result"]
 
     def thumb_image(self, filename, meta):
         """The largest thumbnail up to 400 px in meta as RGBA, or None."""
@@ -685,20 +761,17 @@ class Moonraker:
         best = max(thumbs, key=lambda t: t.get("width", 0))
         folder = os.path.dirname(filename)
         path = "/".join(p for p in (folder, best["relative_path"]) if p)
-        import io
-        with urllib.request.urlopen(
-                self.base + "/server/files/gcodes/" + urllib.parse.quote(path),
-                timeout=5) as r:
-            img = Image.open(io.BytesIO(r.read()))
-            img.load()
+        data = self._get("/server/files/gcodes/" + urllib.parse.quote(path),
+                         timeout=5)
+        img = Image.open(io.BytesIO(data))
+        img.load()
         return img.convert("RGBA")
 
     def files(self):
         """Print files, newest first, as (path, modified, size). Hidden
         folders (".thumbs" and the like) are left out."""
-        with urllib.request.urlopen(
-                self.base + "/server/files/list?root=gcodes", timeout=5) as r:
-            items = json.load(r)["result"]
+        items = self._get_json("/server/files/list?root=gcodes",
+                               timeout=5)["result"]
         out = []
         for f in items:
             path = f.get("path") or f.get("filename") or ""
@@ -711,11 +784,9 @@ class Moonraker:
 
     def start_print(self, filename):
         """Start a print file; raises with Moonraker's message on failure."""
-        req = urllib.request.Request(
-            self.base + "/printer/print/start?filename="
-            + urllib.parse.quote(filename), data=b"")
+        path = "/printer/print/start?filename=" + urllib.parse.quote(filename)
         try:
-            urllib.request.urlopen(req, timeout=10).read()
+            self._request("POST", path, body=b"", timeout=10)
         except urllib.error.HTTPError as e:
             try:
                 msg = json.load(e)["error"]["message"]
@@ -725,12 +796,11 @@ class Moonraker:
 
     def run_gcode(self, script, timeout=30):
         """Run G-code and wait for it; raises with Klipper's message."""
-        req = urllib.request.Request(
-            self.base + "/printer/gcode/script",
-            data=json.dumps({"script": script}).encode(),
-            headers={"Content-Type": "application/json"})
+        data = json.dumps({"script": script}).encode()
         try:
-            urllib.request.urlopen(req, timeout=timeout).read()
+            self._request("POST", "/printer/gcode/script", body=data,
+                          headers={"Content-Type": "application/json"},
+                          timeout=timeout)
         except urllib.error.HTTPError as e:
             try:
                 msg = json.load(e)["error"]["message"]
@@ -741,37 +811,35 @@ class Moonraker:
     def timelapse(self):
         """moonraker-timelapse settings, or None without the add-on."""
         try:
-            with urllib.request.urlopen(
-                    self.base + "/machine/timelapse/settings",
-                    timeout=3) as r:
-                return json.load(r)["result"]
+            return self._get_json("/machine/timelapse/settings",
+                                  timeout=3)["result"]
         except Exception:
             return None
 
     def info(self):
-        with urllib.request.urlopen(self.base + "/printer/info",
-                                    timeout=3) as r:
-            return json.load(r)["result"]
+        return self._get_json("/printer/info", timeout=3)["result"]
 
     def gcode(self, script):
         # Long commands (homing, cleaning) outlive the UI's patience; fire
         # them from a thread so the screen keeps drawing.
         def run():
             data = json.dumps({"script": script}).encode()
-            req = urllib.request.Request(
-                self.base + "/printer/gcode/script", data=data,
-                headers={"Content-Type": "application/json"})
             try:
-                urllib.request.urlopen(req, timeout=1800).read()
+                self._request("POST", "/printer/gcode/script", body=data,
+                              headers={"Content-Type": "application/json"},
+                              timeout=1800, keepalive=False)
             except Exception as e:
                 print("gcode %r failed: %s" % (script, e), flush=True)
         threading.Thread(target=run, daemon=True).start()
 
     def post(self, path):
-        req = urllib.request.Request(self.base + path, data=b"")
-        threading.Thread(
-            target=lambda: urllib.request.urlopen(req, timeout=10).read(),
-            daemon=True).start()
+        def run():
+            try:
+                self._request("POST", path, body=b"", timeout=10,
+                              keepalive=False)
+            except Exception as e:
+                print("post %r failed: %s" % (path, e), flush=True)
+        threading.Thread(target=run, daemon=True).start()
 
 
 class Eta:
@@ -1008,6 +1076,17 @@ class DataThread(threading.Thread):
         super().__init__(daemon=True)
         self.cfg, self.screen = cfg, screen
         self.st, self.err, self.version = {}, "Starting", 0
+        self._wake = threading.Event()
+
+    def wake(self):
+        """Interrupt a sleeping poll interval immediately on screen wake."""
+        self._wake.set()
+
+    def poll_interval(self):
+        refresh = max(0.2, self.cfg.num("screen", "refresh"))
+        if self.screen.asleep:
+            return max(refresh, SLEEP_REFRESH)
+        return refresh
 
     def run(self):
         settings_at = wifi_at = alerts_at = 0
@@ -1015,15 +1094,22 @@ class DataThread(threading.Thread):
         sync_at = 0.
         was_ready = False
         storage_at = 0.
+        mr, mr_url = None, None
         while True:
-            mr = Moonraker(self.cfg.get("screen", "moonraker"))
+            url = self.cfg.get("screen", "moonraker")
+            if mr is None or url != mr_url:
+                if mr is not None:
+                    mr.close()
+                mr, mr_url = Moonraker(url), url
+            asleep = self.screen.asleep
             st, err = {}, None
             try:
                 st = mr.query()
                 if st.get("webhooks", {}).get("state") != "ready":
                     err = "Klipper " + st.get("webhooks", {}).get("state",
                                                                    "?")
-                if time.time() - settings_at > 30:
+                settings_period = 300 if asleep else 30
+                if time.time() - settings_at > settings_period:
                     self.screen.timelapse = mr.timelapse()
                     self.screen.settings = mr.settings()
                     self.screen.filaments = mr.filaments()
@@ -1079,10 +1165,11 @@ class DataThread(threading.Thread):
                 if time.time() - sync_at > 600:
                     if self.sync(mr, st):
                         sync_at = time.time()
-                # Error lines: every refresh while a print runs, else every 5 s
+                # Error lines: every refresh while a print runs, else every 5 s (15 s asleep)
                 ps = st.get("print_stats", {}).get("state")
+                alerts_period = 15 if asleep else 5
                 if (ps in ("printing", "paused", "error")
-                        or time.time() - alerts_at > 5):
+                        or time.time() - alerts_at > alerts_period):
                     self.screen.alerts = mr.alerts()
                     alerts_at = time.time()
             except Exception:
@@ -1090,12 +1177,14 @@ class DataThread(threading.Thread):
                     err = "Klipper " + mr.info().get("state", "starting")
                 except Exception:
                     err = "Waiting for Moonraker"
-            if self.screen.page == "wifi" and time.time() - wifi_at > 5:
+            if (not asleep and self.screen.page == "wifi"
+                    and time.time() - wifi_at > 5):
                 self.screen.wifi_status = self.screen.wifi.status()
                 wifi_at = time.time()
             self.st, self.err = st, err
             self.version += 1
-            time.sleep(self.cfg.num("screen", "refresh"))
+            self._wake.wait(timeout=self.poll_interval())
+            self._wake.clear()
 
 
     def keep_storage(self, mr, st):
@@ -1170,6 +1259,7 @@ class Screen:
         # Unknown at start (an earlier copy may have switched the panel off):
         # main()'s set_sleep(False) then really switches it on
         self.asleep = True
+        self.on_wake = None
         self.base = None             # last full landscape frame (no overlays)
         self.shown = None            # digest of the frame on the panel
         self.last_key = None         # view_key of the drawn base
@@ -4267,6 +4357,8 @@ class Screen:
             self.asleep = asleep
             self.dirty = True
             self.shown = None
+            if not asleep and self.on_wake:
+                self.on_wake()
 
     # --- input -----------------------------------------------------------
     def map_touch(self, x, y):
@@ -4544,6 +4636,7 @@ def main():
     screen = Screen(cfg)
     screen.ip = local_ip()
     data = DataThread(cfg, screen)
+    screen.on_wake = data.wake
     data.start()
     touch = Touch()
     touch.start()
@@ -4551,12 +4644,18 @@ def main():
     if "brightness" in screen.prefs:
         set_brightness(screen.prefs["brightness"])
     seen, last_anim = -1, 0.0
+    mr_url = cfg.get("screen", "moonraker")
+    mr = Moonraker(mr_url)
     while True:
         now = time.time()
         if cfg.changed():
             cfg.reload()
             screen.apply_config()
-        mr = Moonraker(cfg.get("screen", "moonraker"))
+            new_url = cfg.get("screen", "moonraker")
+            if new_url != mr_url:
+                mr.close()
+                mr_url = new_url
+                mr = Moonraker(mr_url)
         if screen.restart_pending:
             restart()
         st, err = data.st, data.err

@@ -189,6 +189,59 @@ class MoonrakerTest(Base):
             self.mr.start_print("Benchy_PLA_0.2mm.gcode")
         self.assertIn("Printer is busy", str(cm.exception))
 
+    def test_http11_keepalive_reuses_socket_and_recovers_on_close(self):
+        conns = [0]
+        drop_next = [False]
+
+        class KeepAliveHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                pass
+
+            def setup(self):
+                conns[0] += 1
+                super().setup()
+
+            def do_GET(self):
+                if drop_next[0]:
+                    drop_next[0] = False
+                    self.close_connection = True
+                    return
+                body = json.dumps({"result": {"state": "ready"}}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), KeepAliveHandler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        mr = hs.Moonraker("http://127.0.0.1:%d" % srv.server_port)
+        try:
+            for _ in range(5):
+                self.assertEqual(mr.info(), {"state": "ready"})
+            # All 5 requests shared a single persistent TCP connection
+            self.assertEqual(conns[0], 1)
+            # Server silently closes socket: client transparently reconnects once
+            drop_next[0] = True
+            self.assertEqual(mr.info(), {"state": "ready"})
+            self.assertEqual(conns[0], 2)
+        finally:
+            mr.close()
+            srv.shutdown()
+
+    def test_data_thread_backs_off_while_asleep_and_wakes_immediately(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg = hs.Config(os.path.join(td, "harkscreen.cfg"))
+            fake_screen = type("S", (), {"asleep": False})()
+            dt = hs.DataThread(cfg, fake_screen)
+            self.assertAlmostEqual(dt.poll_interval(), 1.0)
+            fake_screen.asleep = True
+            self.assertAlmostEqual(dt.poll_interval(), hs.SLEEP_REFRESH)
+            dt.wake()
+            self.assertTrue(dt._wake.is_set())
+
 
 class FactsTest(unittest.TestCase):
     def test_facts(self):

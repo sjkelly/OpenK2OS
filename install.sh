@@ -399,9 +399,13 @@ say "Installing K2 OpenKlipper $NEW_VERSION to $BUILD"
 cp -a "$SRC" "$BUILD"
 echo "$NEW_VERSION" > "$BUILD/VERSION"
 chmod 755 "$BUILD/switch-to-mainline.sh" "$BUILD/switch-to-stock.sh" "$BUILD/install.sh" "$BUILD/creality-update.sh" \
-    "$BUILD/system/moonraker-mainline.init" "$BUILD/system/harden-open.sh" "$BUILD/system/wifi-open.init" "$BUILD/uninstall.sh" 2>/dev/null || true
+    "$BUILD/system/moonraker-mainline.init" "$BUILD/system/harden-open.sh" "$BUILD/system/wifi-open.init" "$BUILD/system/tune-open.init" "$BUILD/uninstall.sh" 2>/dev/null || true
 python3 -m py_compile "$BUILD/system/moonraker-compat/update_manager.py"
 
+if [ -L "$PDATA/logs" ]; then
+    _log_target=$(readlink "$PDATA/logs" 2>/dev/null || true)
+    [ -n "$_log_target" ] && mkdir -p "$_log_target"
+fi
 mkdir -p "$CONF" "$PDATA/logs" "$FLAGS"
 # Share the stock G-code library. This must exist before Moonraker first
 # starts, or Moonraker creates an empty gcodes folder of its own.
@@ -613,15 +617,19 @@ case "$RESULT" in
     *) die "editing /etc/init.d/app failed: $RESULT (backup in $BACKUP)" ;;
 esac
 
-# Start the open stack 30 s after every boot while the flag file exists.
-HOOK="[ -f $FLAGS/boot-mainline ] && (sleep 30; sh $BUILD/switch-to-mainline.sh $STAGE_CFG > /tmp/mainline-boot.log 2>&1) &"
+# Start the open stack after boot while the flag file exists.
+# When hardened (stock Klipper disabled), no 30 s wait for stock Klipper is needed.
+BOOT_DELAY=30
+[ "${OKL_HARDEN:-0}" = 1 ] && BOOT_DELAY=5
+HOOK="[ -f $FLAGS/boot-mainline ] && (sleep $BOOT_DELAY; sh $BUILD/switch-to-mainline.sh $STAGE_CFG > /tmp/mainline-boot.log 2>&1) &"
 if ! grep -q "boot-mainline" /etc/rc.local; then
     awk -v hook="$HOOK" '/^exit 0/ && !done {print "# K2 OpenKlipper boot hook (uninstall.sh removes it)"; print hook; print ""; done=1} {print}' /etc/rc.local > /tmp/rc.local.okl
     grep -q "boot-mainline" /tmp/rc.local.okl || { echo "# K2 OpenKlipper boot hook (uninstall.sh removes it)"; echo "$HOOK"; } >> /tmp/rc.local.okl
     cat /tmp/rc.local.okl > /etc/rc.local
 fi
-# An existing hook keeps its line; make sure it starts this model's config
+# An existing hook keeps its line; make sure it starts this model's config and boot delay
 sed -i "/boot-mainline/s/mainline_stage2[a-z0-9_]*\.cfg/$STAGE_CFG/" /etc/rc.local
+sed -i "/boot-mainline/s/(sleep [0-9][0-9]*;/(sleep $BOOT_DELAY;/" /etc/rc.local
 rm -f "$FLAGS/boot-mainline.off"
 touch "$FLAGS/boot-mainline"
 

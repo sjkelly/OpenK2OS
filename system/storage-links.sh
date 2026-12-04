@@ -12,6 +12,8 @@ DATA=${OKL_DATA:-/mnt/UDISK/printer_data}
 MOUNTS=${OKL_MOUNTS:-/proc/mounts}
 PREFS=$PDATA/config/harkscreen-settings.json
 USB=${OKL_USB:-/mnt/exUDISK}
+RAM_LOGS_FLAG=${OKL_RAM_LOGS_FLAG:-/mnt/UDISK/.system/ram-logs}
+RAM_LOGS_DIR=${OKL_RAM_LOGS_DIR:-/tmp/okl-logs}
 
 where=internal
 # A drive ejected on the touchscreen stays unused until it is unplugged and
@@ -22,21 +24,27 @@ if grep -q '"gcode_storage": *"usb"' "$PREFS" 2>/dev/null \
     where=usb
 fi
 
-# point NAME USB_TARGET INTERNAL_TARGET
+# point NAME USB_TARGET INTERNAL_TARGET [MIGRATE_DIR]
 point() {
     link=$PDATA/$1
     if [ "$where" = usb ]; then target=$2; else target=$3; fi
-    # First time: a real folder becomes the internal copy
+    migrate=${4:-$3}
+    # First time: a real folder becomes the internal copy (staying on eMMC)
     if [ -d "$link" ] && [ ! -L "$link" ]; then
-        [ -e "$3" ] && return 0
-        mv "$link" "$3" || return 0
+        [ -e "$migrate" ] && return 0
+        mv "$link" "$migrate" || return 0
     fi
     mkdir -p "$target" || return 0
     [ "$(readlink "$link" 2>/dev/null)" = "$target" ] && return 0
     ln -sfn "$target" "$link" && echo "$1"
 }
 
+LOGS_INTERNAL=$PDATA/logs.internal
+if [ -f "$RAM_LOGS_FLAG" ]; then
+    LOGS_INTERNAL=$RAM_LOGS_DIR
+fi
+
 point gcodes "$USB/gcodes" "$DATA/gcodes"
 point timelapse "$USB/timelapse" "$DATA/timelapse"
-point logs "$USB/k2-logs" "$PDATA/logs.internal"
+point logs "$USB/k2-logs" "$LOGS_INTERNAL" "$PDATA/logs.internal"
 exit 0

@@ -180,6 +180,80 @@ class CameraStateTest(unittest.TestCase):
         self.assertFalse(cam.capture_stuck())
 
 
+class OnDemandCaptureTest(unittest.TestCase):
+    def test_idle_timeout_setting_defaults_and_clamps(self):
+        self.assertEqual(hc.idle_timeout_setting({}), 30)
+        self.assertEqual(hc.idle_timeout_setting({"idle_timeout": "0"}), 0)
+        self.assertEqual(hc.idle_timeout_setting({"idle_timeout": "45"}), 45)
+        self.assertEqual(hc.idle_timeout_setting({"idle_timeout": "-5"}), 0)
+        self.assertEqual(hc.idle_timeout_setting({"idle_timeout": "99999"}), 3600)
+        self.assertEqual(hc.idle_timeout_setting({"idle_timeout": "nope"}), 30)
+
+    def test_camera_demand_lifecycle(self):
+        now = [100.0]
+        cam = hc.Camera("/dev/video0", "1280x720", 10,
+                        clock=lambda: now[0], idle_timeout=30)
+        self.assertFalse(cam.demand_active())
+        cam.touch()
+        self.assertTrue(cam.demand_active())
+        cam.proc = type("P", (), {"poll": lambda s: None})()
+        self.assertFalse(cam.should_stop_idle())
+        now[0] += 29.0
+        self.assertTrue(cam.demand_active())
+        self.assertFalse(cam.should_stop_idle())
+        now[0] += 2.0
+        self.assertFalse(cam.demand_active())
+        self.assertTrue(cam.should_stop_idle())
+
+        # Active stream keeps capture alive indefinitely until release + idle_timeout
+        cam.acquire()
+        self.assertTrue(cam.demand_active())
+        now[0] += 500.0
+        self.assertTrue(cam.demand_active())
+        self.assertFalse(cam.should_stop_idle())
+        cam.release()
+        self.assertTrue(cam.demand_active())
+        now[0] += 31.0
+        self.assertFalse(cam.demand_active())
+        self.assertTrue(cam.should_stop_idle())
+
+    def test_cold_snapshot_wakes_idle_camera(self):
+        class WakingCamera:
+            def __init__(self):
+                self.frame, self.count = None, 0
+                self.cond = threading.Condition()
+                self.touched = 0
+
+            def fresh(self):
+                return self.frame is not None
+
+            def touch(self):
+                self.touched += 1
+                def wake():
+                    time.sleep(0.05)
+                    with self.cond:
+                        self.frame = FRAME
+                        self.count += 1
+                        self.cond.notify_all()
+                threading.Thread(target=wake, daemon=True).start()
+
+        saved = hc.CAM, hc.PACER, hc.STREAMS, hc.NO_FRAME_WAIT
+        cam = WakingCamera()
+        hc.CAM, hc.PACER, hc.STREAMS = cam, hc.Pacer(10), hc.Streams(2)
+        hc.NO_FRAME_WAIT = 2.0
+        srv = hc.Server(("127.0.0.1", 0), hc.Handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            url = "http://127.0.0.1:%d/?action=snapshot" % srv.server_address[1]
+            with urllib.request.urlopen(url, timeout=5) as r:
+                body = r.read()
+            self.assertEqual(body, FRAME)
+            self.assertEqual(cam.touched, 1)
+        finally:
+            srv.shutdown()
+            hc.CAM, hc.PACER, hc.STREAMS, hc.NO_FRAME_WAIT = saved
+
+
 class StoppedCameraTest(unittest.TestCase):
     """The camera stopped: never pass the last frame off as live."""
     @classmethod

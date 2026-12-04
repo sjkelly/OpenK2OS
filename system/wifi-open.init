@@ -27,16 +27,21 @@ start_service() {
     mkdir -p "$WPA_SOCK"
     ip link set "$IFACE" up 2>/dev/null || ifconfig "$IFACE" up 2>/dev/null || true
 
+    TASKSET=""
+    [ -x /usr/bin/taskset ] && TASKSET="/usr/bin/taskset 0x1"
+
     if [ -f "$WPA_CONF" ] && [ -x "$WPA_BIN" ] && ! pidof wpa_supplicant >/dev/null 2>&1; then
         procd_open_instance wpa
-        procd_set_param command "$WPA_BIN" -i "$IFACE" -D nl80211 -c "$WPA_CONF" -O "$WPA_SOCK"
+        # shellcheck disable=SC2086
+        procd_set_param command $TASKSET "$WPA_BIN" -i "$IFACE" -D nl80211 -c "$WPA_CONF" -O "$WPA_SOCK"
         procd_set_param respawn 3600 5 5
         procd_close_instance
     fi
 
     if [ -x "$UDHCPC_BIN" ] && ! pidof udhcpc >/dev/null 2>&1; then
         procd_open_instance dhcp
-        procd_set_param command "$UDHCPC_BIN" -i "$IFACE" -S -t 5 -T 7 -f
+        # shellcheck disable=SC2086
+        procd_set_param command $TASKSET "$UDHCPC_BIN" -i "$IFACE" -S -t 5 -T 7 -f
         procd_set_param respawn 3600 5 5
         procd_close_instance
     fi

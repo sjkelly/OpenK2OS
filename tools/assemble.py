@@ -335,6 +335,7 @@ def main() -> int:
         "system/storage-links.sh",
         "system/harden-open.sh",
         "system/wifi-open.init",
+        "system/tune-open.init",
         "harkscreen/start.sh",
         "harkcam/start.sh",
     ):

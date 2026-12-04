@@ -25,7 +25,14 @@
           c-helper = pkgs.stdenvNoCC.mkDerivation {
             pname = "k2-klipper-c-helper";
             version = "d7cea5b";
-            src = self;
+            src = pkgs.lib.fileset.toSource {
+              root = ./.;
+              fileset = pkgs.lib.fileset.unions [
+                (pkgs.lib.fileset.maybeMissing ./upstream/klipper/klippy)
+                ./patches/klipper
+                ./nix/verify-c-helper.py
+              ];
+            };
 
             nativeBuildInputs = [
               pkgs.zig
@@ -212,6 +219,7 @@
               switch-to-stock.sh \
               system/harden-open.sh \
               system/wifi-open.init \
+              system/tune-open.init \
               system/moonraker-mainline.init \
               harkcam/start.sh \
               harkscreen/start.sh; do
@@ -228,7 +236,8 @@
           } ''
             shellcheck -S warning \
               ${./system/harden-open.sh} \
-              ${./system/wifi-open.init}
+              ${./system/wifi-open.init} \
+              ${./system/tune-open.init}
             shellcheck -S error \
               ${./install.sh} \
               ${./uninstall.sh} \

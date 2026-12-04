@@ -50,11 +50,13 @@ import uuid
 CFG_PATH = os.environ.get(
     "HARKCAM_CFG", "/mnt/UDISK/printer_data_mainline/config/harkcam.cfg")
 DEFAULTS = {"size": "1280x720", "fps": "10", "max_streams": "2",
-            "mode": "mjpeg",
+            "mode": "mjpeg", "idle_timeout": "30",
             "webrtc_url": "http://127.0.0.1:8000/call/webrtc_local"}
 MODES = ("mjpeg", "webrtc")
 SIZES = ("640x480", "800x600", "1280x720")
 FPS_RANGE = (1, 15)
+IDLE_TIMEOUT_RANGE = (0, 3600)
+IDLE_COOLDOWN = 1.5     # seconds between closing V4L2 and reopening it
 MAX_WAIT = 3.0          # a snapshot queued longer than this gets a 503
 STALE_AFTER = 10.0      # no new frame for this long: the camera has stopped,
                         # so say so rather than serve the last frame forever
@@ -109,6 +111,16 @@ def mode_settings(cfg):
     mode = cfg.get("mode", DEFAULTS["mode"]).strip().lower()
     return (mode if mode in MODES else "mjpeg",
             cfg.get("webrtc_url", DEFAULTS["webrtc_url"]).strip())
+
+
+def idle_timeout_setting(cfg):
+    """Seconds of zero viewers/snapshots before stopping ffmpeg (0 = always on)."""
+    raw = cfg.get("idle_timeout", DEFAULTS["idle_timeout"])
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        val = int(DEFAULTS["idle_timeout"])
+    return min(max(val, IDLE_TIMEOUT_RANGE[0]), IDLE_TIMEOUT_RANGE[1])
 
 
 # --- SDP translation for webrtc_local ------------------------------------
@@ -365,14 +377,21 @@ def device_holders(device, names=CAMERA_APPS, proc="/proc"):
 
 
 class Camera(threading.Thread):
-    """Runs ffmpeg and keeps the newest complete JPEG."""
-    def __init__(self, device, size, fps, clock=time.monotonic):
+    """Runs ffmpeg on demand (or always when idle_timeout == 0) and keeps the
+    newest complete JPEG."""
+    def __init__(self, device, size, fps, clock=time.monotonic,
+                 idle_timeout=0):
         super().__init__(daemon=True)
         self.device = device
         self.clock = clock
+        self.idle_timeout = max(0, int(idle_timeout))
         self.last = None        # when the newest frame arrived
         self.proc = None
         self.started = 0.0
+        self.last_stop = 0.0
+        self.active_streams = 0
+        self.last_demand = None
+        self._stop_event = threading.Event()
         self.cmd = ["ffmpeg", "-loglevel", "error", "-f", "v4l2",
                     "-input_format", "mjpeg", "-video_size", size,
                     "-framerate", str(fps), "-i", device, "-c:v", "copy",
@@ -381,17 +400,83 @@ class Camera(threading.Thread):
         self.count = 0
         self.cond = threading.Condition()
 
+    def demand_active(self):
+        """True while capture should be running."""
+        if self.idle_timeout <= 0:
+            return True
+        if self.active_streams > 0:
+            return True
+        return (self.last_demand is not None
+                and self.clock() - self.last_demand < self.idle_timeout)
+
+    def acquire(self):
+        """Register an active stream viewer and wake capture if idle."""
+        with self.cond:
+            self.active_streams += 1
+            self.last_demand = self.clock()
+            self.cond.notify_all()
+
+    def release(self):
+        """Unregister a stream viewer; capture stops after idle_timeout."""
+        with self.cond:
+            self.active_streams = max(0, self.active_streams - 1)
+            self.last_demand = self.clock()
+            self.cond.notify_all()
+
+    def touch(self):
+        """Record snapshot demand and wake capture if idle."""
+        with self.cond:
+            self.last_demand = self.clock()
+            self.cond.notify_all()
+
     def fresh(self):
         """True while frames are arriving."""
         return (self.frame is not None and self.last is not None
                 and self.clock() - self.last <= STALE_AFTER)
 
+    def should_stop_idle(self):
+        """True when ffmpeg is running with no viewers past idle_timeout."""
+        if self.idle_timeout <= 0 or self.proc is None:
+            return False
+        if self.proc.poll() is not None:
+            return False
+        return not self.demand_active()
+
     def capture_stuck(self):
         """True when a running ffmpeg has sent nothing for CAPTURE_STUCK."""
         if self.proc is None or self.proc.poll() is not None:
             return False
+        if self.idle_timeout > 0 and not self.demand_active():
+            return False
         since = max(self.started, self.last or 0.0)
         return self.clock() - since > CAPTURE_STUCK
+
+    def stop_capture(self, reason=None):
+        """Stop the active ffmpeg child cleanly."""
+        proc = self.proc
+        if proc is None or proc.poll() is not None:
+            return
+        if reason:
+            print("harkcam: %s, stopping camera capture" % reason, flush=True)
+        try:
+            proc.terminate()
+        except OSError:
+            return
+        deadline = time.monotonic() + 2.0
+        while proc.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.05)
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+
+    def shutdown(self):
+        """Stop capture and exit the camera thread."""
+        self._stop_event.set()
+        self.stop_capture("shutting down")
+        with self.cond:
+            self.cond.notify_all()
 
     def free_device(self):
         """Stop a Creality app that took the camera. Returns its pids."""
@@ -406,16 +491,34 @@ class Camera(threading.Thread):
         return pids
 
     def watch(self):
-        while True:
-            time.sleep(5)
-            if self.capture_stuck():
+        while not self._stop_event.is_set():
+            self._stop_event.wait(1.0)
+            if self._stop_event.is_set():
+                break
+            if self.should_stop_idle():
+                self.stop_capture("idle for %ds" % self.idle_timeout)
+            elif self.capture_stuck():
                 print("harkcam: no frames from ffmpeg, restarting it",
                       flush=True)
-                self.proc.kill()
+                try:
+                    self.proc.kill()
+                except OSError:
+                    pass
 
     def run(self):
         threading.Thread(target=self.watch, daemon=True).start()
-        while True:
+        while not self._stop_event.is_set():
+            with self.cond:
+                while not self.demand_active() and not self._stop_event.is_set():
+                    self.cond.wait(timeout=1.0)
+            if self._stop_event.is_set():
+                break
+            if self.last_stop > 0.0:
+                gap = IDLE_COOLDOWN - (self.clock() - self.last_stop)
+                if gap > 0:
+                    time.sleep(gap)
+            if not self.demand_active() or self._stop_event.is_set():
+                continue
             self.started = self.clock()
             self.proc = proc = subprocess.Popen(
                 self.cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
@@ -441,6 +544,18 @@ class Camera(threading.Thread):
                 if len(buf) > 4 << 20:
                     buf = b""
             proc.wait()
+            with self.cond:
+                self.proc = None
+                self.last_stop = self.clock()
+                idle_stop = (self._stop_event.is_set()
+                             or (self.idle_timeout > 0
+                                 and not self.demand_active()))
+                if idle_stop:
+                    self.frame = None
+                    self.last = None
+                    self.cond.notify_all()
+            if idle_stop:
+                continue
             # Camera unplugged or busy: retry. Opened again too soon after
             # one of Creality's apps stops, the camera can stick until a reboot.
             time.sleep(5 if self.free_device() else 2)
@@ -695,48 +810,63 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.wfile.write(body)
 
     def stream(self):
-        # A camera that has just started gets a moment for its first frame
-        with CAM.cond:
-            CAM.cond.wait_for(CAM.fresh, timeout=NO_FRAME_WAIT)
-        if not CAM.fresh():
-            self.send_error(503, "No frames from the camera")
-            return
-        self.send_response(200)
-        self.send_header("Content-Type",
-                         "multipart/x-mixed-replace; boundary=%s"
-                         % BOUNDARY.decode())
-        self.send_header("Cache-Control", "no-cache")
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.end_headers()
-        token = STREAMS.add()
-        seen = -1
+        acquire = getattr(CAM, "acquire", None)
+        release = getattr(CAM, "release", None)
+        if acquire:
+            acquire()
+        token = None
         try:
-            while not token["stop"]:
-                with CAM.cond:
-                    CAM.cond.wait_for(lambda: CAM.count != seen, timeout=5)
-                if token["stop"]:
-                    break
-                if CAM.count == seen:
-                    # Nothing new: never resend the last frame as if live.
-                    # Closing lets the viewer reconnect when it recovers.
-                    if not CAM.fresh():
+            # A camera that has just started gets a moment for its first frame
+            with CAM.cond:
+                CAM.cond.wait_for(CAM.fresh, timeout=NO_FRAME_WAIT)
+            if not CAM.fresh():
+                self.send_error(503, "No frames from the camera")
+                return
+            self.send_response(200)
+            self.send_header("Content-Type",
+                             "multipart/x-mixed-replace; boundary=%s"
+                             % BOUNDARY.decode())
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            token = STREAMS.add()
+            seen = -1
+            try:
+                while not token["stop"]:
+                    with CAM.cond:
+                        CAM.cond.wait_for(lambda: CAM.count != seen, timeout=5)
+                    if token["stop"]:
                         break
-                    continue
-                time.sleep(PACER.reserve())
-                with CAM.cond:
-                    frame, seen = CAM.frame, CAM.count
-                if frame is None:
-                    continue
-                self.wfile.write(b"--" + BOUNDARY + b"\r\n"
-                                 b"Content-Type: image/jpeg\r\n"
-                                 b"Content-Length: %d\r\n\r\n"
-                                 % len(frame) + frame + b"\r\n")
-        except (BrokenPipeError, ConnectionResetError):
-            pass
+                    if CAM.count == seen:
+                        # Nothing new: never resend the last frame as if live.
+                        # Closing lets the viewer reconnect when it recovers.
+                        if not CAM.fresh():
+                            break
+                        continue
+                    time.sleep(PACER.reserve())
+                    with CAM.cond:
+                        frame, seen = CAM.frame, CAM.count
+                    if frame is None:
+                        continue
+                    self.wfile.write(b"--" + BOUNDARY + b"\r\n"
+                                     b"Content-Type: image/jpeg\r\n"
+                                     b"Content-Length: %d\r\n\r\n"
+                                     % len(frame) + frame + b"\r\n")
+            except (BrokenPipeError, ConnectionResetError):
+                pass
         finally:
-            STREAMS.remove(token)
+            if token is not None:
+                STREAMS.remove(token)
+            if release:
+                release()
 
     def snapshot(self):
+        touch = getattr(CAM, "touch", None)
+        if touch:
+            touch()
+        if not CAM.fresh():
+            with CAM.cond:
+                CAM.cond.wait_for(CAM.fresh, timeout=NO_FRAME_WAIT)
         wait = PACER.reserve()
         if wait > MAX_WAIT:
             PACER.cancel()
@@ -766,20 +896,26 @@ def main(argv):
     cfg = read_cfg(CFG_PATH)
     port, device, size, fps, max_streams = settings(argv, cfg)
     MODE, WEBRTC_URL = mode_settings(cfg)
+    idle_timeout = idle_timeout_setting(cfg)
     if MODE == "webrtc":
         print("harkcam: mode webrtc, up to %d viewers, port %d -> %s"
               % (max_streams, port, WEBRTC_URL), flush=True)
         VIEWERS = Viewers(max_streams)
         Server(("", port), Handler).serve_forever()
         return
-    print("harkcam: %s %s at %d fps shared, up to %d streams, port %d"
-          % (device, size, fps, max_streams, port), flush=True)
+    print("harkcam: %s %s at %d fps shared, up to %d streams, idle %ds, port %d"
+          % (device, size, fps, max_streams, idle_timeout, port), flush=True)
     # The camera offers 5, 10 and 15 fps; capture at the nearest one at or
     # above the budget (the pacer drops the rest)
     capture = 5 if fps <= 5 else 10 if fps <= 10 else 15
-    CAM = Camera(device, size, capture)
+    CAM = Camera(device, size, capture, idle_timeout=idle_timeout)
     PACER = Pacer(fps)
     STREAMS = Streams(max_streams)
+    def _on_term(_signum, _frame):
+        CAM.shutdown()
+        raise SystemExit(0)
+    signal.signal(signal.SIGTERM, _on_term)
+    signal.signal(signal.SIGINT, _on_term)
     CAM.start()
     Server(("", port), Handler).serve_forever()
 

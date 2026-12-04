@@ -230,6 +230,7 @@ class ScriptAndNginxFixesTest(unittest.TestCase):
         block_4409 = text[idx:]
         self.assertIn("location /webcam/", block_4409)
         self.assertIn("proxy_pass http://mjpgstreamer1/;", block_4409)
+        self.assertIn("proxy_read_timeout 600s;", block_4409)
 
     def test_harkcam_resolves_by_id_in_mjpeg_mode(self):
         text = (ROOT / "harkcam" / "start.sh").read_text(encoding="utf-8")
@@ -262,6 +263,8 @@ class HardenOpenRoundTripTest(unittest.TestCase):
                 "usr/bin/Monitor",
                 "usr/bin/display-server",
                 "usr/bin/audio-server",
+                "usr/bin/wipe_data",
+                "usr/bin/device_manager",
                 "usr/lib/libcrealitycloud.so",
                 "usr/lib/libalibabacloud-oss-cpp-sdk.so",
                 "usr/lib/libpaho-mqtt3a.so.1.3.1",
@@ -277,6 +280,14 @@ class HardenOpenRoundTripTest(unittest.TestCase):
                 ("S97webrtc", "../init.d/webrtc"),
                 ("S99mdns", "../init.d/mdns"),
                 ("S80adbd", "../init.d/adbd"),
+                ("S96wipe_data", "../init.d/wipe_data"),
+                ("S15device_manager", "../init.d/device_manager"),
+                ("S16refresh_device_status", "../init.d/refresh_device_status"),
+                ("S55klipper", "../init.d/klipper"),
+                ("S54klipper_mcu", "../init.d/klipper_mcu"),
+                ("S60dbus", "../init.d/dbus"),
+                ("S50cron", "../init.d/cron"),
+                ("S50tee-supplicant", "../init.d/tee-supplicant"),
             ):
                 os.symlink(target, root / "etc" / "rc.d" / link)
 
@@ -292,6 +303,43 @@ class HardenOpenRoundTripTest(unittest.TestCase):
             )
             (root / "etc" / "config").mkdir(parents=True, exist_ok=True)
             (root / "etc" / "config" / "system").write_text(orig_sys, encoding="utf-8")
+
+            orig_fstab = (
+                "config 'mount'\n"
+                "\toption  target\t\t'/boot'\n"
+                "\toption\tdevice\t\t'/dev/by-name/boot'\n"
+                "\toption\toptions\t\t'ro,sync'\n"
+                "\toption\tenabled\t\t'1'\n\n"
+                "config 'mount'\n"
+                "\toption  target\t\t'/mnt/UDISK'\n"
+                "\toption\tdevice\t\t'/dev/by-name/UDISK'\n"
+                "\toption\toptions\t\t'rw,sync'\n"
+                "\toption\tenabled\t\t'1'\n\n"
+                "config 'mount'\n"
+                "\toption  target\t\t'/overlay'\n"
+                "\toption\tdevice\t\t'/dev/by-name/rootfs_data'\n"
+                "\toption\toptions\t\t'rw,sync'\n"
+                "\toption\tenabled\t\t'1'\n\n"
+                "config 'mount'\n"
+                "\toption  target\t\t'/mnt/exUDISK'\n"
+                "\toption\tdevice\t\t'/dev/sda1'\n"
+                "\toption\toptions\t\t'rw,async'\n"
+                "\toption\tenabled\t\t'1'\n"
+            )
+            (root / "etc" / "config" / "fstab").write_text(orig_fstab, encoding="utf-8")
+
+            orig_v4l = (
+                '[ "$ACTION" = "bind" ] && {\n'
+                '    ln -s /dev/$node /dev/v4l/by-id/main-$node\n'
+                '    MDEV=main-$node ACTION=add /usr/bin/auto_uvc.sh &\n'
+                '}\n'
+                '[ "$ACTION" = "unbind" ] && {\n'
+                '    MDEV=${node_path##*/} ACTION=remove /usr/bin/auto_uvc.sh\n'
+                '    rm -f $node_path\n'
+                '}\n'
+            )
+            (root / "etc" / "hotplug.d" / "usb").mkdir(parents=True, exist_ok=True)
+            (root / "etc" / "hotplug.d" / "usb" / "60-v4l").write_text(orig_v4l, encoding="utf-8")
 
             orig_hosts = "127.0.0.1 localhost\n"
             (root / "etc" / "hosts").write_text(orig_hosts, encoding="utf-8")
@@ -319,18 +367,35 @@ class HardenOpenRoundTripTest(unittest.TestCase):
 
             # Check concrete changes
             self.assertFalse((root / "usr" / "bin" / "app-server").exists())
+            self.assertFalse((root / "usr" / "bin" / "wipe_data").exists())
+            self.assertFalse((root / "usr" / "bin" / "device_manager").exists())
             self.assertFalse((root / "usr" / "lib" / "libcrealitycloud.so").exists())
             self.assertTrue((root / "etc" / "init.d" / "wifi-open").is_file())
             self.assertTrue((root / "etc" / "rc.d" / "S21wifi-open").is_symlink())
+            self.assertTrue((root / "etc" / "init.d" / "tune-open").is_file())
+            self.assertTrue((root / "etc" / "rc.d" / "S85tune-open").is_symlink())
+            self.assertTrue((root / "etc" / "sysctl.d" / "99-k2-openklipper.conf").is_file())
+            self.assertTrue((root / "mnt" / "UDISK" / ".system" / "ram-logs").is_file())
             self.assertFalse((root / "etc" / "rc.d" / "S99app").exists())
+            self.assertFalse((root / "etc" / "rc.d" / "S55klipper").exists())
+            self.assertFalse((root / "etc" / "rc.d" / "S54klipper_mcu").exists())
+            self.assertFalse((root / "etc" / "rc.d" / "S15device_manager").exists())
             sys_after = (root / "etc" / "config" / "system").read_text(encoding="utf-8")
             self.assertNotIn("aliyun", sys_after)
             self.assertNotIn("0.cn.pool.ntp.org", sys_after)
             self.assertIn("pool.ntp.org", sys_after)
             hosts_after = (root / "etc" / "hosts").read_text(encoding="utf-8")
             self.assertIn("mqtt.crealitycloud.com", hosts_after)
+            fstab_after = (root / "etc" / "config" / "fstab").read_text(encoding="utf-8")
+            self.assertIn("'rw,noatime,nodiratime,commit=60,data=ordered'", fstab_after)
+            self.assertIn("'rw,noatime,nodiratime,commit=60'", fstab_after)
+            self.assertIn("'ro,sync'", fstab_after)
+            self.assertIn("'rw,async'", fstab_after)
+            v4l_after = (root / "etc" / "hotplug.d" / "usb" / "60-v4l").read_text(encoding="utf-8")
+            self.assertIn("ln -s /dev/$node /dev/v4l/by-id/main-$node", v4l_after)
+            self.assertIn("# K2-OPENKLIPPER-DISABLED: MDEV=main-$node", v4l_after)
 
-            # Second apply is idempotent (no duplicate sinkhole blocks)
+            # Second apply is idempotent (no duplicate sinkhole blocks or comments)
             res2 = subprocess.run(
                 ["sh", str(script), "apply", str(backup)],
                 env=env, capture_output=True, text=True
@@ -338,6 +403,14 @@ class HardenOpenRoundTripTest(unittest.TestCase):
             self.assertEqual(res2.returncode, 0, msg=res2.stdout + res2.stderr)
             hosts_after2 = (root / "etc" / "hosts").read_text(encoding="utf-8")
             self.assertEqual(hosts_after2.count("# BEGIN K2-OPENKLIPPER SINKHOLE"), 1)
+            self.assertEqual(
+                (root / "etc" / "hotplug.d" / "usb" / "60-v4l").read_text(encoding="utf-8"),
+                v4l_after,
+            )
+            self.assertEqual(
+                (root / "etc" / "config" / "fstab").read_text(encoding="utf-8"),
+                fstab_after,
+            )
 
             # Restore brings stock state back cleanly
             rest = subprocess.run(
@@ -346,18 +419,112 @@ class HardenOpenRoundTripTest(unittest.TestCase):
             )
             self.assertEqual(rest.returncode, 0, msg=rest.stdout + rest.stderr)
             self.assertTrue((root / "usr" / "bin" / "app-server").is_file())
+            self.assertTrue((root / "usr" / "bin" / "wipe_data").is_file())
+            self.assertTrue((root / "usr" / "bin" / "device_manager").is_file())
             self.assertTrue((root / "usr" / "lib" / "libcrealitycloud.so").is_file())
             self.assertFalse((root / "etc" / "init.d" / "wifi-open").exists())
             self.assertFalse((root / "etc" / "rc.d" / "S21wifi-open").exists())
+            self.assertFalse((root / "etc" / "init.d" / "tune-open").exists())
+            self.assertFalse((root / "etc" / "rc.d" / "S85tune-open").exists())
+            self.assertFalse((root / "etc" / "sysctl.d" / "99-k2-openklipper.conf").exists())
+            self.assertFalse((root / "mnt" / "UDISK" / ".system" / "ram-logs").exists())
             self.assertTrue((root / "etc" / "rc.d" / "S99app").is_symlink())
+            self.assertTrue((root / "etc" / "rc.d" / "S55klipper").is_symlink())
+            self.assertTrue((root / "etc" / "rc.d" / "S54klipper_mcu").is_symlink())
+            self.assertTrue((root / "etc" / "rc.d" / "S15device_manager").is_symlink())
             self.assertEqual(
                 (root / "etc" / "config" / "system").read_text(encoding="utf-8"),
                 orig_sys,
             )
             self.assertEqual(
+                (root / "etc" / "config" / "fstab").read_text(encoding="utf-8"),
+                orig_fstab,
+            )
+            self.assertEqual(
+                (root / "etc" / "hotplug.d" / "usb" / "60-v4l").read_text(encoding="utf-8"),
+                orig_v4l,
+            )
+            self.assertEqual(
                 (root / "etc" / "hosts").read_text(encoding="utf-8"),
                 orig_hosts,
             )
+
+
+class RamLogsAndQueueLoggerTest(unittest.TestCase):
+    def test_storage_links_routes_logs_to_ram_when_flagged(self):
+        script = ROOT / "system" / "storage-links.sh"
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            pdata = base / "printer_data_mainline"
+            data = base / "printer_data"
+            usb = base / "exUDISK"
+            ram_logs = base / "ram-logs"
+            flag = base / "ram-logs-flag"
+            mounts = base / "mounts"
+            (pdata / "logs").mkdir(parents=True)
+            (pdata / "logs" / "old.log").write_text("historical\n", encoding="utf-8")
+            (pdata / "config").mkdir(parents=True)
+            mounts.write_text("/dev/root / ext4 rw 0 0\n", encoding="utf-8")
+            flag.write_text("", encoding="utf-8")
+
+            env = dict(
+                os.environ,
+                OKL_PDATA=str(pdata),
+                OKL_DATA=str(data),
+                OKL_USB=str(usb),
+                OKL_MOUNTS=str(mounts),
+                OKL_RAM_LOGS_FLAG=str(flag),
+                OKL_RAM_LOGS_DIR=str(ram_logs),
+            )
+            res = subprocess.run(["sh", str(script)], env=env, capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+            self.assertIn("logs", res.stdout)
+            # Historical logs migrated safely to logs.internal on disk, not moved into RAM
+            self.assertTrue((pdata / "logs.internal" / "old.log").is_file())
+            self.assertEqual(os.readlink(pdata / "logs"), str(ram_logs))
+            self.assertTrue(ram_logs.is_dir())
+
+            # USB preference still wins over RAM logs when USB drive is mounted
+            (pdata / "config" / "harkscreen-settings.json").write_text(
+                '{"gcode_storage": "usb"}\n', encoding="utf-8"
+            )
+            mounts.write_text(f"/dev/sda1 {usb} vfat rw 0 0\n", encoding="utf-8")
+            res2 = subprocess.run(["sh", str(script)], env=env, capture_output=True, text=True)
+            self.assertEqual(res2.returncode, 0, msg=res2.stderr)
+            self.assertEqual(os.readlink(pdata / "logs"), str(usb / "k2-logs"))
+
+    def test_queuelogger_size_cap_rotates_and_bounds_disk_usage(self):
+        spec = importlib.util.spec_from_file_location(
+            "klippy_queuelogger", ROOT / "klippy" / "queuelogger.py"
+        )
+        ql_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ql_mod)
+        import logging
+
+        with tempfile.TemporaryDirectory() as td:
+            log_path = pathlib.Path(td) / "klippy.log"
+            with mock.patch.dict(
+                os.environ,
+                {"KLIPPER_LOG_MAX_BYTES": "1024", "KLIPPER_LOG_BACKUPS": "1"},
+            ):
+                ql = ql_mod.QueueListener(str(log_path))
+                try:
+                    ql.set_rollover_info("k2", "K2 Plus test header")
+                    for i in range(60):
+                        rec = logging.LogRecord(
+                            "klippy", logging.INFO, "", 0,
+                            f"Stats {i:03d}: " + ("x" * 60), (), None,
+                        )
+                        ql.bg_queue.put(rec)
+                finally:
+                    ql.stop()
+                    ql.close()
+            rotated = pathlib.Path(str(log_path) + ".1")
+            self.assertTrue(log_path.is_file())
+            self.assertTrue(rotated.is_file())
+            self.assertFalse(pathlib.Path(str(log_path) + ".2").exists())
+            self.assertLessEqual(log_path.stat().st_size, 2048)
+            self.assertIn("K2 Plus test header", log_path.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

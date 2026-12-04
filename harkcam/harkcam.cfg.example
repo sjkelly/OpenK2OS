@@ -16,6 +16,11 @@ fps: 10
 # this is the most viewers at once, and one more is refused.
 max_streams: 2
 
+# Seconds of zero viewers/snapshots before stopping USB camera capture in
+# mjpeg mode (saves ~8,000 USB IRQs/s and CPU when nobody is watching).
+# Wakes automatically on the next stream or snapshot request. 0 = always on.
+idle_timeout: 30
+
 # mjpeg (default): MJPEG stream and snapshots (time-lapse, AI watcher).
 # webrtc: Creality's H.264 over WebRTC at 1280x720 15 fps, about 224 KB/s a
 # viewer instead of 800+, but no snapshots. Set Mainsail's or Fluidd's camera

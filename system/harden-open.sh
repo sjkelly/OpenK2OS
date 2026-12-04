@@ -1,5 +1,5 @@
 #!/bin/sh
-# Reversible de-Creality hardening for K2 / K2 Plus OpenWrt overlay.
+# Reversible de-Creality hardening & eMMC/kernel tuning for K2 / K2 Plus OpenWrt overlay.
 #
 # Usage:
 #   sh system/harden-open.sh apply [BACKUP_DIR]
@@ -25,8 +25,11 @@ fi
 
 SINK_BEGIN="# BEGIN K2-OPENKLIPPER SINKHOLE"
 SINK_END="# END K2-OPENKLIPPER SINKHOLE"
+SYSCTL_REL="etc/sysctl.d/99-k2-openklipper.conf"
+RAM_LOGS_FLAG_REL="mnt/UDISK/.system/ram-logs"
+RAM_LOGS_DIR="/tmp/okl-logs"
 
-CREALITY_SERVICES="app webrtc mdns adbd"
+CREALITY_SERVICES="app webrtc mdns adbd wipe_data device_manager refresh_device_status klipper klipper_mcu dbus cron tee-supplicant"
 
 CREALITY_BINS="
 usr/bin/app-server
@@ -38,6 +41,8 @@ usr/bin/upgrade-server
 usr/bin/Monitor
 usr/bin/display-server
 usr/bin/audio-server
+usr/bin/wipe_data
+usr/bin/device_manager
 "
 
 CREALITY_LIBS="
@@ -104,6 +109,13 @@ enable_service() {
     fi
 }
 
+append_unique_line() {
+    line=$1
+    file=$2
+    [ -f "$file" ] || : > "$file"
+    grep -Fxq "$line" "$file" 2>/dev/null || echo "$line" >> "$file"
+}
+
 rewrite_ntp_config() {
     sys_cfg="$ROOT_PREFIX/etc/config/system"
     [ -f "$sys_cfg" ] || return 0
@@ -131,6 +143,99 @@ updated = (stripped + "\n\n" + new_ntp) if stripped else new_ntp
 
 open(path, "w", encoding="utf-8", newline="\n").write(updated)
 PY
+}
+
+rewrite_fstab_config() {
+    fstab="$ROOT_PREFIX/etc/config/fstab"
+    [ -f "$fstab" ] || return 0
+    python3 - "$fstab" <<'PY'
+import re, sys
+
+path = sys.argv[1]
+text = open(path, encoding="utf-8").read()
+
+TARGETS = {
+    "/mnt/UDISK": "rw,noatime,nodiratime,commit=60,data=ordered",
+    "/overlay": "rw,noatime,nodiratime,commit=60",
+}
+
+stanza_re = re.compile(
+    r"(?ms)^config\s+['\"]?mount['\"]?[^\n]*\n(?:[ \t]+[^\n]*\n?)*"
+)
+target_re = re.compile(r"(?m)^[ \t]+option[ \t]+target[ \t]+['\"]?([^'\"\s]+)['\"]?")
+opts_re = re.compile(r"(?m)^([ \t]+option[ \t]+options[ \t]+)['\"]?[^'\"\n]+['\"]?")
+
+def repl(m):
+    block = m.group(0)
+    tm = target_re.search(block)
+    if not tm:
+        return block
+    new_opts = TARGETS.get(tm.group(1))
+    if not new_opts:
+        return block
+    if opts_re.search(block):
+        return opts_re.sub(r"\g<1>'%s'" % new_opts, block, count=1)
+    return block.rstrip("\n") + "\n\toption\toptions\t\t'%s'\n" % new_opts
+
+updated = stanza_re.sub(repl, text)
+open(path, "w", encoding="utf-8", newline="\n").write(updated)
+PY
+}
+
+fstab_has_sync_udisk() {
+    fstab="$ROOT_PREFIX/etc/config/fstab"
+    [ -f "$fstab" ] || return 1
+    python3 - "$fstab" <<'PY'
+import re, sys
+
+text = open(sys.argv[1], encoding="utf-8").read()
+stanza_re = re.compile(
+    r"(?ms)^config\s+['\"]?mount['\"]?[^\n]*\n(?:[ \t]+[^\n]*\n?)*"
+)
+target_re = re.compile(r"(?m)^[ \t]+option[ \t]+target[ \t]+['\"]?([^'\"\s]+)['\"]?")
+opts_re = re.compile(r"(?m)^[ \t]+option[ \t]+options[ \t]+['\"]?([^'\"\n]+)['\"]?")
+
+for m in stanza_re.finditer(text):
+    block = m.group(0)
+    tm = target_re.search(block)
+    if tm and tm.group(1) == "/mnt/UDISK":
+        om = opts_re.search(block)
+        if om:
+            opts = [o.strip() for o in om.group(1).split(",")]
+            if "sync" in opts:
+                raise SystemExit(0)
+raise SystemExit(1)
+PY
+}
+
+patch_v4l_hotplug() {
+    v4l="$ROOT_PREFIX/etc/hotplug.d/usb/60-v4l"
+    [ -f "$v4l" ] || return 0
+    python3 - "$v4l" <<'PY'
+import sys
+
+path = sys.argv[1]
+lines = open(path, encoding="utf-8").read().splitlines(True)
+out = []
+for line in lines:
+    stripped = line.lstrip(" \t")
+    if "/usr/bin/auto_uvc.sh" in line and not stripped.startswith("#"):
+        indent = line[:len(line) - len(stripped)]
+        out.append("%s# K2-OPENKLIPPER-DISABLED: %s" % (indent, stripped))
+    else:
+        out.append(line)
+open(path, "w", encoding="utf-8", newline="\n").writelines(out)
+PY
+}
+
+write_sysctl_conf() {
+    conf="$ROOT_PREFIX/$SYSCTL_REL"
+    mkdir -p "$(dirname "$conf")"
+    cat <<'EOF' > "$conf"
+# K2-OpenKlipper eMMC wear reduction (managed by harden-open.sh)
+vm.dirty_writeback_centisecs=3000
+vm.dirty_expire_centisecs=6000
+EOF
 }
 
 apply_hosts_sinkhole() {
@@ -183,21 +288,25 @@ do_apply() {
     hbackup="$backup/harden"
     mkdir -p "$hbackup"
 
-    say "Backing up network/NTP/service state to $hbackup"
+    say "Backing up network/NTP/fstab/hotplug/service state to $hbackup"
     if [ ! -f "$hbackup/etc-config-system" ] && [ -f "$ROOT_PREFIX/etc/config/system" ]; then
         cp -a "$ROOT_PREFIX/etc/config/system" "$hbackup/etc-config-system"
     fi
     if [ ! -f "$hbackup/etc-hosts" ] && [ -f "$ROOT_PREFIX/etc/hosts" ]; then
         cp -a "$ROOT_PREFIX/etc/hosts" "$hbackup/etc-hosts"
     fi
-    if [ ! -f "$hbackup/enabled-services.list" ]; then
-        : > "$hbackup/enabled-services.list"
-        for svc in $CREALITY_SERVICES; do
-            if service_enabled "$svc"; then
-                echo "$svc" >> "$hbackup/enabled-services.list"
-            fi
-        done
+    if [ ! -f "$hbackup/etc-config-fstab" ] && [ -f "$ROOT_PREFIX/etc/config/fstab" ]; then
+        cp -a "$ROOT_PREFIX/etc/config/fstab" "$hbackup/etc-config-fstab"
     fi
+    if [ ! -f "$hbackup/etc-hotplug-60-v4l" ] && [ -f "$ROOT_PREFIX/etc/hotplug.d/usb/60-v4l" ]; then
+        cp -a "$ROOT_PREFIX/etc/hotplug.d/usb/60-v4l" "$hbackup/etc-hotplug-60-v4l"
+    fi
+    [ -f "$hbackup/enabled-services.list" ] || : > "$hbackup/enabled-services.list"
+    for svc in $CREALITY_SERVICES; do
+        if service_enabled "$svc"; then
+            append_unique_line "$svc" "$hbackup/enabled-services.list"
+        fi
+    done
 
     # 1. Install and enable open Wi-Fi supervisor (keeps active wlan0 intact)
     say "Installing /etc/init.d/wifi-open"
@@ -206,16 +315,17 @@ do_apply() {
     chmod 755 "$ROOT_PREFIX/etc/init.d/wifi-open"
     enable_service wifi-open 21
 
-    # 2. Stop and disable Creality services safely
+    # 2. Stop and disable Creality & unused services safely
     # IMPORTANT: kill wifi-server with SIGKILL (-9) so it cannot tear down wlan0
     # during an active Wi-Fi SSH session.
-    say "Disabling Creality services ($CREALITY_SERVICES)"
+    say "Disabling Creality and unused services ($CREALITY_SERVICES)"
     if [ "$LIVE" = 1 ]; then
         killall -9 wifi-server 2>/dev/null || true
-        killall -9 app-server web-server master-server upgrade-server Monitor display-server audio-server webrtc 2>/dev/null || true
-        for svc in webrtc mdns adbd; do
+        killall -9 app-server web-server master-server upgrade-server Monitor display-server audio-server webrtc wipe_data device_manager 2>/dev/null || true
+        for svc in webrtc mdns adbd wipe_data device_manager refresh_device_status klipper klipper_mcu dbus cron tee-supplicant; do
             [ -x "/etc/init.d/$svc" ] && "/etc/init.d/$svc" stop >/dev/null 2>&1 || true
         done
+        killall -9 klipper_mcu 2>/dev/null || true
     fi
     for svc in $CREALITY_SERVICES; do
         disable_service "$svc"
@@ -223,9 +333,9 @@ do_apply() {
 
     # 3. Whiteout Creality cloud/UI binaries and telemetry libraries
     say "Whiteouting Creality binaries and cloud libraries"
-    : > "$hbackup/whiteouts.list"
+    [ -f "$hbackup/whiteouts.list" ] || : > "$hbackup/whiteouts.list"
     for rel in $CREALITY_BINS $CREALITY_LIBS; do
-        echo "$rel" >> "$hbackup/whiteouts.list"
+        append_unique_line "$rel" "$hbackup/whiteouts.list"
         target="$ROOT_PREFIX/$rel"
         if [ -e "$target" ] || [ -L "$target" ]; then
             if [ "$LIVE" = 0 ] && [ ! -e "$hbackup/sandbox-removed/$rel" ] && [ ! -L "$hbackup/sandbox-removed/$rel" ]; then
@@ -247,7 +357,39 @@ do_apply() {
     say "Adding Creality Cloud sinkhole block to /etc/hosts"
     apply_hosts_sinkhole
 
-    say "De-Creality hardening applied"
+    # 6. Prevent USB hotplug from spawning Creality auto_uvc.sh while preserving /dev/v4l/by-id symlinks
+    if [ -f "$ROOT_PREFIX/etc/hotplug.d/usb/60-v4l" ]; then
+        say "Disabling auto_uvc.sh launch in /etc/hotplug.d/usb/60-v4l"
+        patch_v4l_hotplug
+    fi
+
+    # 7. Switch /mnt/UDISK and /overlay off synchronous eMMC writes in /etc/config/fstab
+    if [ -f "$ROOT_PREFIX/etc/config/fstab" ]; then
+        say "Optimizing /etc/config/fstab mount options (async, noatime, commit=60)"
+        rewrite_fstab_config
+    fi
+
+    # 8. Persist relaxed kernel dirty writeback sysctls and enable RAM logs flag
+    say "Writing /$SYSCTL_REL and enabling RAM-backed logs"
+    write_sysctl_conf
+    mkdir -p "$(dirname "$ROOT_PREFIX/$RAM_LOGS_FLAG_REL")"
+    : > "$ROOT_PREFIX/$RAM_LOGS_FLAG_REL"
+    if [ "$LIVE" = 1 ]; then
+        mkdir -p "$RAM_LOGS_DIR"
+    fi
+
+    # 9. Install, enable, and run kernel/eMMC/IRQ runtime tuner
+    if [ -f "$SCRIPT_DIR/tune-open.init" ]; then
+        say "Installing /etc/init.d/tune-open"
+        cp "$SCRIPT_DIR/tune-open.init" "$ROOT_PREFIX/etc/init.d/tune-open"
+        chmod 755 "$ROOT_PREFIX/etc/init.d/tune-open"
+        enable_service tune-open 85
+        if [ "$LIVE" = 1 ]; then
+            /etc/init.d/tune-open start >/dev/null 2>&1 || true
+        fi
+    fi
+
+    say "De-Creality hardening and eMMC/kernel tuning applied"
 }
 
 do_restore() {
@@ -271,14 +413,24 @@ do_restore() {
         mount -o remount / 2>/dev/null || true
     fi
 
-    say "Removing /etc/init.d/wifi-open"
+    say "Removing /etc/init.d/wifi-open, /etc/init.d/tune-open, sysctl tuning, and RAM logs flag"
     disable_service wifi-open
     if [ "$LIVE" = 1 ] && [ -x /etc/init.d/wifi-open ]; then
         /etc/init.d/wifi-open stop >/dev/null 2>&1 || true
     fi
     rm -f "$ROOT_PREFIX/etc/init.d/wifi-open"
 
-    say "Restoring original Creality init service enablement"
+    disable_service tune-open
+    rm -f "$ROOT_PREFIX/etc/init.d/tune-open"
+    rm -f "$ROOT_PREFIX/$SYSCTL_REL"
+    rm -f "$ROOT_PREFIX/$RAM_LOGS_FLAG_REL"
+    logs_link="$ROOT_PREFIX/mnt/UDISK/printer_data_mainline/logs"
+    if [ -L "$logs_link" ] && [ "$(readlink "$logs_link" 2>/dev/null || true)" = "$RAM_LOGS_DIR" ]; then
+        mkdir -p "$ROOT_PREFIX/mnt/UDISK/printer_data_mainline/logs.internal"
+        ln -sfn /mnt/UDISK/printer_data_mainline/logs.internal "$logs_link"
+    fi
+
+    say "Restoring original init service enablement"
     if [ -f "$hbackup/enabled-services.list" ]; then
         while IFS= read -r svc; do
             [ -n "$svc" ] || continue
@@ -287,16 +439,31 @@ do_restore() {
                 webrtc) enable_service webrtc 97 ;;
                 mdns) enable_service mdns 99 ;;
                 adbd) enable_service adbd 80 ;;
+                wipe_data) enable_service wipe_data 96 ;;
+                device_manager) enable_service device_manager 15 ;;
+                refresh_device_status) enable_service refresh_device_status 16 ;;
+                klipper) enable_service klipper 55 ;;
+                klipper_mcu) enable_service klipper_mcu 54 ;;
+                dbus) enable_service dbus 60 ;;
+                cron) enable_service cron 50 ;;
+                tee-supplicant) enable_service tee-supplicant 50 ;;
             esac
         done < "$hbackup/enabled-services.list"
     fi
 
-    say "Restoring /etc/config/system and /etc/hosts"
+    say "Restoring /etc/config/system, /etc/config/fstab, /etc/hotplug.d/usb/60-v4l, and /etc/hosts"
     if [ -f "$hbackup/etc-config-system" ]; then
         cp -a "$hbackup/etc-config-system" "$ROOT_PREFIX/etc/config/system"
         if [ "$LIVE" = 1 ] && [ -x /etc/init.d/sysntpd ]; then
             /etc/init.d/sysntpd restart >/dev/null 2>&1 || true
         fi
+    fi
+    if [ -f "$hbackup/etc-config-fstab" ]; then
+        cp -a "$hbackup/etc-config-fstab" "$ROOT_PREFIX/etc/config/fstab"
+    fi
+    if [ -f "$hbackup/etc-hotplug-60-v4l" ]; then
+        mkdir -p "$ROOT_PREFIX/etc/hotplug.d/usb"
+        cp -a "$hbackup/etc-hotplug-60-v4l" "$ROOT_PREFIX/etc/hotplug.d/usb/60-v4l"
     fi
     if [ -f "$hbackup/etc-hosts" ]; then
         cp -a "$hbackup/etc-hosts" "$ROOT_PREFIX/etc/hosts"
@@ -319,13 +486,18 @@ do_audit() {
 
     for svc in $CREALITY_SERVICES; do
         if service_enabled "$svc"; then
-            echo "FAIL: Creality service still enabled: $svc"
+            echo "FAIL: Creality/unused service still enabled: $svc"
             fail=1
         fi
     done
 
     if [ ! -x "$ROOT_PREFIX/etc/init.d/wifi-open" ] || ! service_enabled wifi-open; then
         echo "FAIL: wifi-open is not installed and enabled"
+        fail=1
+    fi
+
+    if [ ! -x "$ROOT_PREFIX/etc/init.d/tune-open" ] || ! service_enabled tune-open; then
+        echo "FAIL: tune-open is not installed and enabled"
         fail=1
     fi
 
@@ -341,17 +513,42 @@ do_audit() {
         fail=1
     fi
 
+    if fstab_has_sync_udisk; then
+        echo "FAIL: /mnt/UDISK still configured with sync in $ROOT_PREFIX/etc/config/fstab"
+        fail=1
+    fi
+
+    v4l="$ROOT_PREFIX/etc/hotplug.d/usb/60-v4l"
+    if [ -f "$v4l" ] && grep -Eq '^[[:space:]]*[^[:space:]#].*/usr/bin/auto_uvc\.sh' "$v4l"; then
+        echo "FAIL: /usr/bin/auto_uvc.sh still active in $v4l"
+        fail=1
+    fi
+
+    if [ ! -f "$ROOT_PREFIX/$SYSCTL_REL" ]; then
+        echo "FAIL: sysctl tuning missing at $ROOT_PREFIX/$SYSCTL_REL"
+        fail=1
+    fi
+
+    if [ ! -f "$ROOT_PREFIX/$RAM_LOGS_FLAG_REL" ]; then
+        echo "FAIL: RAM logs flag missing at $ROOT_PREFIX/$RAM_LOGS_FLAG_REL"
+        fail=1
+    fi
+
     if [ "$LIVE" = 1 ]; then
-        running=$(ps w 2>/dev/null | grep -E '(^|/)(app-server|web-server|wifi-server|master-server|upgrade-server|display-server|audio-server|Monitor|webrtc)([[:space:]]|$)' | grep -v -E 'grep|webrtc_local' || true)
+        running=$(ps w 2>/dev/null | grep -E '(^|/)(app-server|web-server|wifi-server|master-server|upgrade-server|display-server|audio-server|Monitor|webrtc|wipe_data|device_manager|klipper_mcu)([[:space:]]|$)' | grep -v -E 'grep|webrtc_local' || true)
         if [ -n "$running" ]; then
-            echo "FAIL: Creality daemons still running:"
+            echo "FAIL: Creality/unused daemons still running:"
             echo "$running"
+            fail=1
+        fi
+        if grep -Eq ' /mnt/UDISK ext4 [^ ]*(^|,)sync(,|$)' /proc/mounts 2>/dev/null; then
+            echo "FAIL: /mnt/UDISK is still mounted synchronously in /proc/mounts"
             fail=1
         fi
     fi
 
     if [ "$fail" = 0 ]; then
-        say "AUDIT PASS: zero Creality cloud/UI daemons, zero Aliyun NTP, sinkhole active, wifi-open enabled"
+        say "AUDIT PASS: zero Creality/unused daemons, zero Aliyun NTP, sinkhole active, wifi-open & tune-open enabled, async eMMC & RAM logs active"
         return 0
     fi
     return 1

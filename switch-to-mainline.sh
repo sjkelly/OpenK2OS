@@ -17,8 +17,12 @@ if [ "$STATE" = "printing" ] || { [ "$STATE" = "paused" ] && [ "$PRINTER_STATE" 
 fi
 
 echo "stopping stock klipper..."
-/etc/init.d/klipper stop >/dev/null 2>&1 || true
-sleep 2
+if pidof klipper >/dev/null 2>&1 || /etc/init.d/klipper running >/dev/null 2>&1; then
+    /etc/init.d/klipper stop >/dev/null 2>&1 || true
+    sleep 2
+else
+    /etc/init.d/klipper stop >/dev/null 2>&1 || true
+fi
 [ -f /var/run/klippy_mainline.pid ] \
     && kill "$(cat /var/run/klippy_mainline.pid)" 2>/dev/null
 sleep 1
@@ -30,6 +34,10 @@ mkdir -p "$PDATA/config"
 # its log opens there. Moonraker started earlier at boot: restart it when
 # a folder moved.
 MOVED=$(sh "$MAINLINE/system/storage-links.sh" 2>/dev/null)
+if [ -L "$PDATA/logs" ]; then
+    LOG_TARGET=$(readlink "$PDATA/logs" 2>/dev/null || true)
+    [ -n "$LOG_TARGET" ] && mkdir -p "$LOG_TARGET"
+fi
 mkdir -p "$PDATA/logs" 2>/dev/null || true
 if [ -n "$MOVED" ]; then
     echo "storage: moved $MOVED"
@@ -89,6 +97,15 @@ NEWEST_SRC=$(ls -t "$MAINLINE"/klippy/chelper/*.c "$MAINLINE"/klippy/chelper/*.h
     && touch -r "$NEWEST_SRC" "$MAINLINE/klippy/chelper/c_helper.so"
 echo "starting mainline klippy..."
 echo "config: $CFG"
+# Bound Klipper's log in RAM when logs live on /tmp (max 2 x 8 MiB = 16 MiB).
+LOG_REAL=$(readlink -f "$PDATA/logs" 2>/dev/null || readlink "$PDATA/logs" 2>/dev/null || echo "$PDATA/logs")
+case "$LOG_REAL" in
+    /tmp/*)
+        KLIPPER_LOG_MAX_BYTES=8388608
+        KLIPPER_LOG_BACKUPS=1
+        export KLIPPER_LOG_MAX_BYTES KLIPPER_LOG_BACKUPS
+        ;;
+esac
 taskset 0x2 /usr/share/klippy-env/bin/python \
     "$MAINLINE/klippy/klippy.py" \
     "$CFG" \
@@ -103,3 +120,9 @@ echo "switch back with: sh $MAINLINE/switch-to-stock.sh"
 [ -x /mnt/UDISK/harkscreen/start.sh ] && sh /mnt/UDISK/harkscreen/start.sh
 # Hark Cam: USB camera as MJPEG on :8080 (Mainsail /webcam/), replacing cam_app/webrtc
 [ -x /mnt/UDISK/harkcam/start.sh ] && sh /mnt/UDISK/harkcam/start.sh
+# Re-apply IRQ & CPU pinning now and again after Klipper opens MCU serial ports
+# (the kernel resets UART IRQ smp_affinity to default on request_irq()).
+if [ -x /etc/init.d/tune-open ]; then
+    /etc/init.d/tune-open start >/dev/null 2>&1 || true
+    (sleep 15; /etc/init.d/tune-open start >/dev/null 2>&1; sleep 25; /etc/init.d/tune-open start >/dev/null 2>&1) >/dev/null 2>&1 &
+fi
