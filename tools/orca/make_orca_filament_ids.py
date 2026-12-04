@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build klippy/extras/hark_orca_ids.json: filament name -> the filament_id
+"""Build k2-extras/hark_orca_ids.json: filament name -> the filament_id
 of OrcaSlicer's own preset for it. Creality's K2 presets come first, then the
 "<name> @System" presets of the Orca Filament Library (Elegoo, Bambu,
 Polymaker, ...), which every printer can use.
@@ -23,7 +23,7 @@ import urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(
     os.path.abspath(__file__))))
-DST = os.path.join(ROOT, 'klippy', 'extras', 'hark_orca_ids.json')
+DST = os.path.join(ROOT, 'k2-extras', 'hark_orca_ids.json')
 RAW = 'https://raw.githubusercontent.com/OrcaSlicer/OrcaSlicer/%s/resources/profiles/'
 # Orca names the K2 family's presets "<name> @K2-all", "@K2 Plus-all", ...
 SUFFIXES = (' @K2-all', ' @K2 Plus-all', ' @K2 Pro-all', ' @K2 SE-all')

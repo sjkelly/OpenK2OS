@@ -84,7 +84,7 @@ fi
 # trigger an impossible on-printer rebuild, so mark the validated helper fresh.
 # The K2 has no RTC: at boot the clock reads 2020 until NTP syncs, so stamp
 # the helper with its newest source's time rather than "now".
-NEWEST_SRC=$(ls -t "$MAINLINE"/klippy/chelper/*.c "$MAINLINE"/klippy/chelper/*.h 2>/dev/null | head -1)
+NEWEST_SRC=$(ls -t "$MAINLINE"/klippy/chelper/*.c "$MAINLINE"/klippy/chelper/*.h "$MAINLINE"/klippy/chelper/__init__.py 2>/dev/null | head -1)
 [ -f "$MAINLINE/klippy/chelper/c_helper.so" ] && [ -n "$NEWEST_SRC" ] \
     && touch -r "$NEWEST_SRC" "$MAINLINE/klippy/chelper/c_helper.so"
 echo "starting mainline klippy..."

@@ -1,0 +1,78 @@
+# K2 OpenKlipper moonraker-timelapse patch:
+# - fetch frames with Python urllib (no wget/curl on K2)
+# - default disabled until switched on
+# - avoid unset cmdstatus on failed frame fetch
+
+--- a/component/timelapse.py
++++ b/component/timelapse.py
+@@ -3,6 +3,11 @@
+ # Copyright (C) 2021 Christoph Frei <fryakatkop@gmail.com>
+ #
+ # This file may be distributed under the terms of the GNU GPLv3 license.
++# Hark Tech: vendored from mainsail-crew/moonraker-timelapse (GPLv3) at
++# c7fff11e54 (2023-12-16) for the K2's own Moonraker, with three changes:
++#  - frames are fetched with Python (the K2 has no wget or curl)
++#  - time-lapse is off until switched on (Mainsail or the touchscreen)
++#  - a failed frame fetch no longer leaves cmdstatus unset
+ from __future__ import annotations
+ import logging
+ import os
+@@ -67,7 +72,7 @@
+ 
+         # Setup default config
+         self.config: Dict[str, Any] = {
+-            'enabled': True,
++            'enabled': False,
+             'mode': "layermacro",
+             'camera': "",
+             'snapshoturl': "http://localhost:8080/?action=snapshot",
+@@ -470,17 +475,32 @@
+ 
+         self.framecount += 1
+         framefile = "frame" + str(self.framecount).zfill(6) + ".jpg"
+-        cmd = "wget " + options + self.config['snapshoturl'] \
+-              + " -O " + self.temp_dir + framefile
++        url = self.config['snapshoturl']
++        path = self.temp_dir + framefile
+         self.lastframefile = framefile
+-        logging.debug(f"cmd: {cmd}")
+-
+-        shell_cmd: SCMDComp = self.server.lookup_component('shell_command')
+-        scmd = shell_cmd.build_shell_command(cmd, None)
++        logging.debug(f"frame: {url} -> {path}")
++
++        def fetch() -> bool:
++            import ssl
++            import urllib.request
++            ctx = None
++            if self.wget_skip_cert:
++                ctx = ssl.create_default_context()
++                ctx.check_hostname = False
++                ctx.verify_mode = ssl.CERT_NONE
++            with urllib.request.urlopen(url, timeout=2., context=ctx) as r:
++                data = r.read()
++            if not data:
++                return False
++            with open(path, "wb") as f:
++                f.write(data)
++            return True
++
++        cmdstatus = False
+         try:
+-            cmdstatus = await scmd.run(timeout=2., verbose=False)
++            cmdstatus = await IOLoop.current().run_in_executor(None, fetch)
+         except Exception:
+-            logging.exception(f"Error running cmd '{cmd}'")
++            logging.exception(f"Error fetching frame from '{url}'")
+ 
+         result = {'action': 'newframe'}
+         if cmdstatus:
+@@ -490,7 +510,7 @@
+                 'status': 'success'
+             })
+         else:
+-            logging.info(f"getting newframe failed: {cmd}")
++            logging.info(f"getting newframe failed: {url}")
+             self.framecount -= 1
+             result.update({'status': 'error'})
+ 

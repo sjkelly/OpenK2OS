@@ -1,0 +1,10 @@
+[submodule "upstream/klipper"]
+	path = upstream/klipper
+	url = https://github.com/Klipper3d/klipper.git
+[submodule "upstream/moonraker-timelapse"]
+	path = upstream/moonraker-timelapse
+	url = https://github.com/mainsail-crew/moonraker-timelapse.git
+[submodule "upstream/mainsail"]
+	path = upstream/mainsail
+	url = https://github.com/grant0013/mainsail.git
+	branch = hark-cfs-panel

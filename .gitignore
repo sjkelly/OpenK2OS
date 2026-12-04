@@ -4,5 +4,10 @@ __pycache__/
 _test_.log
 *.tar.gz
 *.sha256
+*.img
+/result
+/result-*
+/.assembled/
+/backups/
 .DS_Store
 Thumbs.db

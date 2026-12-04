@@ -5,8 +5,11 @@ Usage: analyze_pa.py <dir> <name> [--plot out.png]
 """
 import json, os, sys
 HERE = os.path.dirname(os.path.abspath(__file__))
-# pa_analysis.py is shared with the printer and lives in klippy/extras
-sys.path.insert(0, os.path.join(HERE, '..', '..', 'klippy', 'extras'))
+# pa_analysis.py is shared with the printer (k2-extras in source, klippy/extras in assembled bundle)
+for _cand in (os.path.join(HERE, '..', '..', 'k2-extras'),
+              os.path.join(HERE, '..', '..', 'klippy', 'extras')):
+    if os.path.isdir(_cand):
+        sys.path.insert(0, _cand)
 sys.path.insert(0, HERE)
 import pa_analysis
 

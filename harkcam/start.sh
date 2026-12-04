@@ -42,6 +42,11 @@ cam_start() {
     start-stop-daemon -S -b -m -p /var/run/${MAIN}_webrtc_local.pid \
         --exec /usr/bin/webrtc_local
 }
+MAIN=$(ls /dev/v4l/by-id 2>/dev/null | grep '^main-video' | head -1)
+CAM_DEV="/dev/video0"
+if [ -n "$MAIN" ] && [ -e "/dev/v4l/by-id/$MAIN" ]; then
+    CAM_DEV="/dev/v4l/by-id/$MAIN"
+fi
 if [ "$MODE" = webrtc ]; then
     # harkcam's ffmpeg has the camera: wait for it to let go
     p=$(pidof ffmpeg)
@@ -51,7 +56,6 @@ if [ "$MODE" = webrtc ]; then
         while [ -n "$(pidof ffmpeg)" ] && [ $n -lt 5 ]; do sleep 1; n=$((n + 1)); done
         sleep 3
     fi
-    MAIN=$(ls /dev/v4l/by-id 2>/dev/null | grep '^main-video' | head -1)
     MAIN=${MAIN:-main-video0}
     tries=0
     while [ $tries -lt 4 ]; do
@@ -74,6 +78,6 @@ else
 fi
 sleep 1
 cd /tmp
-taskset 0x1 nice -n 10 /usr/bin/python3 /mnt/UDISK/harkcam/harkcam.py 8080 /dev/video0 >/tmp/harkcam.log 2>&1 &
+taskset 0x1 nice -n 10 /usr/bin/python3 /mnt/UDISK/harkcam/harkcam.py 8080 "$CAM_DEV" >/tmp/harkcam.log 2>&1 &
 echo $! > $PIDF
 echo "harkcam started (${MODE:-mjpeg}), pid $(cat $PIDF)"

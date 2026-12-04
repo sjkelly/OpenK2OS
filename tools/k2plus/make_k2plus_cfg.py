@@ -161,6 +161,48 @@ pid_kp: 14.296
 pid_ki: 1.271
 pid_kd: 40.206
 """),
+    ("extruder high-temp PID comments: stock K2 Plus values above 280C",
+     """#pid_Kp_high_temp: 32.827
+#pid_Ki_high_temp: 3.367
+#pid_Kd_high_temp: 80.016
+""", """#pid_Kp_high_temp: 16.443
+#pid_Ki_high_temp: 1.370
+#pid_Kd_high_temp: 49.329
+"""),
+    ("input shaper: stock K2 Plus 1.1.8.0 defaults (run SHAPER_CALIBRATE to tune)",
+     """[input_shaper]
+shaper_type_x: mzv
+shaper_freq_x: 54.8  # SHAPER_CALIBRATE 10-25 (lis2dw_k2): X peak 53.9 Hz, Y peak 43.5 Hz
+shaper_type_y: mzv
+shaper_freq_y: 45.4
+""", """[input_shaper]
+shaper_type_x: mzv
+shaper_freq_x: 50.8  # Stock K2 Plus 1.1.8.0 default; run SHAPER_CALIBRATE to tune
+shaper_type_y: mzv
+shaper_freq_y: 23.6
+"""),
+    ("resonance tester probe_points: K2 Plus bed centre (175, 175, 175)",
+     """[resonance_tester]
+accel_chip: lis2dw_k2
+probe_points: 130, 130, 130
+""", """[resonance_tester]
+accel_chip: lis2dw_k2
+probe_points: 175, 175, 175
+"""),
+    ("START_PRINT bed temperature guard: K2 Plus bed supports up to 120C",
+     """    {% if bed_temp < 0 or bed_temp > 110 %}
+        { action_raise_error("START_PRINT BED_TEMP must be 0-110C") }
+    {% endif %}
+""", """    {% if bed_temp < 0 or bed_temp > 120 %}
+        { action_raise_error("START_PRINT BED_TEMP must be 0-120C") }
+    {% endif %}
+"""),
+    ("PA_CAL_RUN sweep X coordinates over the K2 Plus chute (purge_x 133..147)",
+     """    {% set xa = params.XA|default(113)|float %}
+    {% set xb = params.XB|default(127)|float %}
+""", """    {% set xa = params.XA|default(133)|float %}
+    {% set xb = params.XB|default(147)|float %}
+"""),
     # --- bed ----------------------------------------------------------
     ("bed heater check: stock K2 Plus gives it 120 s to warm (K2: 180)",
      "check_gain_time: 180\n",
@@ -486,6 +528,7 @@ variable_hot_z_comp: 0.017316
 # Several identical lines: replace them all, but check the count
 CHANGES_ALL = [
     ("bed centre for the Z tap (175,175)", "G1 X130 Y125 F6000", "G1 X175 Y175 F6000", 3),
+    ("line purge bed span: 350 mm bed (345 mm inside margin)", "250 - total", "345 - total", 2),
     ("lower the bed with BOTH Z motors (one alone tilts the bed), but not "
      "when a bottom switch says the bed is already at the bottom",
      "FORCE_MOVE STEPPER=stepper_z DISTANCE=5 VELOCITY=10",
@@ -641,7 +684,8 @@ def main():
         sys.exit("make_k2plus_cfg: %s has CR line endings" % SRC)
     out = apply(text)
     check = ('position_max: 262', 'gear_ratio', 'tmc2208 stepper_z',
-             'Y261', 'X205', 'Y265.5', 'X130 Y125')
+             'Y261', 'X205', 'Y265.5', 'X130 Y125',
+             'probe_points: 130, 130, 130', '250 - total', 'default(113)')
     # X205 is a K2 park position, but also the end of the K2 Plus scrub
     start = out.index('[gcode_macro _NOZZLE_CLEAR_SCRUB]')
     end = out.index('[gcode_macro _HEAT_SOAK]', start)

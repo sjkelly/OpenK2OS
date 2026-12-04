@@ -10,17 +10,20 @@
 #                            printer's settings (printer-overrides.cfg, the
 #                            touchscreen theme, Moonraker and slot data)
 #   sh install.sh --check    only check the printer, change nothing
+#   sh install.sh --from-dir <dir>
+#                            offline install/update from a local assembled tree
 #
 # Environment: OKL_REF=<tag or branch> to install something other than the
-# latest release, OKL_FORCE=1 to install on a model other than the K2 / K2
-# Combo (F021) or the K2 Plus (F008; docs/K2-PLUS-BETA.md is its first-run
-# guide), at your own risk, OKL_EXTRUDER=stock|dxc2 to answer the
-# extruder question in advance, OKL_CFS=yes|no to fix whether a CFS is used
-# (default: found automatically at each start).
+# latest release, OKL_SRC=<dir> (same as --from-dir), OKL_FORCE=1 to install
+# on an untested model, OKL_EXTRUDER=stock|dxc2, OKL_CFS=yes|no,
+# OKL_OVERRIDES_FILE=<cfg> to seed printer-overrides.cfg on first install,
+# OKL_DISABLE_UPDATERS=1 to disable Mainsail/hark_update self-updaters,
+# OKL_HARDEN=1 to apply reversible de-Creality overlay hardening.
 set -eu
 
 REPO=grant0013/K2-OpenKlipper
 REF=${OKL_REF:-}
+FROM_DIR=${OKL_SRC:-}
 BUILD=/mnt/UDISK/k2-mainline-20260729-v62
 PDATA=/mnt/UDISK/printer_data_mainline
 CONF=$PDATA/config
@@ -28,12 +31,19 @@ FLAGS=/mnt/UDISK/.system
 STAMP=$(date +%Y%m%d-%H%M%S)
 BACKUP=/mnt/UDISK/openklipper-backups/$STAMP
 MODE=install
-case "${1:-}" in
-    --check) MODE=check ;;
-    --update) MODE=update ;;
-    "") ;;
-    *) echo "usage: sh install.sh [--check|--update]"; exit 2 ;;
-esac
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --check) MODE=check ;;
+        --update) MODE=update ;;
+        --from-dir)
+            shift
+            [ $# -gt 0 ] || { echo "usage: sh install.sh [--check|--update] [--from-dir <dir>]" >&2; exit 2; }
+            FROM_DIR=$1
+            ;;
+        *) echo "usage: sh install.sh [--check|--update] [--from-dir <dir>]" >&2; exit 2 ;;
+    esac
+    shift
+done
 
 say() { echo "==> $*"; }
 die() { echo "STOPPED: $*" >&2; exit 1; }
@@ -123,8 +133,8 @@ case "$MODEL" in
     *)  [ "${OKL_FORCE:-0}" = 1 ] || die "unknown model '$MODEL' (expected F021)" ;;
 esac
 case "$FW" in
-    1.1.7.0) ;;
-    *) echo "    NOTE: tested on Creality firmware 1.1.7.0; yours is $FW" ;;
+    1.1.7.0|1.1.8.0) ;;
+    *) echo "    NOTE: tested on Creality firmware 1.1.7.0 / 1.1.8.0; yours is $FW" ;;
 esac
 if [ "$MODE" = update ] && [ "$INSTALLED" = none ] && [ ! -d "$BUILD" ]; then
     die "K2 OpenKlipper is not installed here; run sh install.sh"
@@ -268,11 +278,16 @@ if [ -f "$FLAGS/boot-hostlink" ]; then
     die "this K2 is set up for an external host PC (boot-hostlink). Remove that setup first"
 fi
 
-# Which version: the latest release unless OKL_REF says otherwise. Users only
-# ever get versions that were tested and tagged; main is not installed by
-# default.
-if [ -z "$REF" ]; then
-    REF=$(python3 - "$REPO" <<'PY'
+# Which version: offline staged directory if --from-dir / OKL_SRC is set;
+# otherwise the latest GitHub release unless OKL_REF says otherwise.
+if [ -n "$FROM_DIR" ]; then
+    [ -f "$FROM_DIR/klippy/klippy.py" ] && [ -f "$FROM_DIR/config/mainline_stage2.cfg" ] \
+        || die "--from-dir $FROM_DIR does not look like an assembled K2-OpenKlipper tree"
+    REF=$(cat "$FROM_DIR/VERSION" 2>/dev/null || echo local)
+    echo "    version to install: $REF (offline from $FROM_DIR)"
+else
+    if [ -z "$REF" ]; then
+        REF=$(python3 - "$REPO" <<'PY'
 import json, sys, urllib.request
 try:
     req = urllib.request.Request("https://api.github.com/repos/%s/releases?per_page=10" % sys.argv[1],
@@ -283,10 +298,10 @@ except Exception:
     print("main")
 PY
 )
-fi
-echo "    version to install: $REF"
-if [ "$MODE" = update ] && [ -z "${OKL_REF:-}" ]; then
-    NEWER=$(python3 - "$REF" "$INSTALLED" <<'PY'
+    fi
+    echo "    version to install: $REF"
+    if [ "$MODE" = update ] && [ -z "${OKL_REF:-}" ]; then
+        NEWER=$(python3 - "$REF" "$INSTALLED" <<'PY'
 import re, sys
 def key(v):
     v = (v or "").strip().lstrip("vV")
@@ -304,9 +319,10 @@ except Exception:
     print("yes")
 PY
 )
-    if [ "$NEWER" != yes ]; then
-        say "Already up to date ($INSTALLED; newest release $REF). Nothing to do."
-        exit 0
+        if [ "$NEWER" != yes ]; then
+            say "Already up to date ($INSTALLED; newest release $REF). Nothing to do."
+            exit 0
+        fi
     fi
 fi
 
@@ -317,7 +333,10 @@ fi
 
 # ---------------------------------------------------------------- source
 HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-if [ "$MODE" = install ] && [ "$HERE" != "$BUILD" ] \
+if [ -n "$FROM_DIR" ]; then
+    SRC=$FROM_DIR
+    say "Installing offline from $SRC"
+elif [ "$MODE" = install ] && [ "$HERE" != "$BUILD" ] \
         && [ -f "$HERE/klippy/klippy.py" ] && [ -f "$HERE/config/mainline_stage2.cfg" ]; then
     SRC=$HERE
     say "Installing from $SRC"
@@ -365,6 +384,9 @@ if [ "$APPINIT" = already ] && [ -n "$PREV" ] && [ -f "$PREV/app.init" ]; then
         [ -e "$PREV/$f" ] && cp -a "$PREV/$f" "$BACKUP/$f"
     done
 fi
+if [ -n "$PREV" ] && [ -d "$PREV/harden" ] && [ ! -d "$BACKUP/harden" ]; then
+    cp -a "$PREV/harden" "$BACKUP/harden"
+fi
 [ -d "$CONF" ] && cp -a "$CONF" "$BACKUP/printer_data_mainline-config"
 [ -e "$BUILD" ] && mv "$BUILD" "$BACKUP/build.previous"
 for d in mainsail-mainline harkscreen harkcam; do
@@ -377,7 +399,7 @@ say "Installing K2 OpenKlipper $NEW_VERSION to $BUILD"
 cp -a "$SRC" "$BUILD"
 echo "$NEW_VERSION" > "$BUILD/VERSION"
 chmod 755 "$BUILD/switch-to-mainline.sh" "$BUILD/switch-to-stock.sh" "$BUILD/install.sh" "$BUILD/creality-update.sh" \
-    "$BUILD/system/moonraker-mainline.init" "$BUILD/uninstall.sh" 2>/dev/null || true
+    "$BUILD/system/moonraker-mainline.init" "$BUILD/system/harden-open.sh" "$BUILD/system/wifi-open.init" "$BUILD/uninstall.sh" 2>/dev/null || true
 python3 -m py_compile "$BUILD/system/moonraker-compat/update_manager.py"
 
 mkdir -p "$CONF" "$PDATA/logs" "$FLAGS"
@@ -391,10 +413,11 @@ cp -a "$BUILD/system/mainsail" /mnt/UDISK/mainsail-mainline
 [ -f "$CONF/moonraker.conf" ] || cp "$BUILD/system/moonraker-mainline.conf" "$CONF/moonraker.conf"
 # Older installs pointed [update_manager mainsail] at stock Mainsail: one
 # Update click replaced the Hark build. Point it at the Hark releases.
-python3 - "$CONF/moonraker.conf" <<'PY'
+python3 - "$CONF/moonraker.conf" "${OKL_DISABLE_UPDATERS:-0}" <<'PY'
 import re
 import sys
 p = sys.argv[1]
+disable_updaters = sys.argv[2] == "1"
 s = open(p).read()
 t = re.sub(r"(?m)^(repo:\s*)mainsail-crew/mainsail\s*$",
            r"\1grant0013/mainsail", s)
@@ -414,6 +437,12 @@ if not re.search(r"(?m)^\[timelapse\]", t):
         "timelapse-ffmpeg.sh\n"
         "snapshoturl: http://127.0.0.1:8080/?action=snapshot\n")
     print("    moonraker.conf: time-lapse added (off until switched on)")
+if disable_updaters:
+    t = re.sub(r"(?ms)^\[update_manager mainsail\]\n.*?(?=^\[|\Z)", "", t)
+    t = re.sub(r"(?ms)^\[announcements\]\n.*?(?=^\[|\Z)", "", t)
+    t = re.sub(r"(?m)^enable_auto_refresh:\s*True\s*$", "enable_auto_refresh: False", t)
+    t = re.sub(r"\n{3,}", "\n\n", t).rstrip("\n") + "\n"
+    print("    moonraker.conf: self-updaters disabled (OKL_DISABLE_UPDATERS=1)")
 if t != s:
     open(p, "w").write(t)
 PY
@@ -485,9 +514,15 @@ case "$SETTINGS" in
         ;;
     new|migrate)
         case "$CFS" in yes) FITTED=True ;; no) FITTED=False ;; *) FITTED=auto ;; esac
+        OVERRIDES_TMPL="$BUILD/config/printer-overrides.cfg.example"
+        if [ -n "${OKL_OVERRIDES_FILE:-}" ] && [ -f "$OKL_OVERRIDES_FILE" ]; then
+            OVERRIDES_TMPL="$OKL_OVERRIDES_FILE"
+        elif [ "$MODEL" = F008 ] && [ -f "$BUILD/config/k2plus-overrides.example.cfg" ]; then
+            OVERRIDES_TMPL="$BUILD/config/k2plus-overrides.example.cfg"
+        fi
         sed -e "s/__CUT_X__/$CUT_X/" -e "s/__PULL__/$PULL/" \
             -e "s/__CFS_FITTED__/$FITTED/" -e "s/__CFS_UNIID__/$CFS_UNIID/" \
-            "$BUILD/config/printer-overrides.cfg.example" > "$CONF/printer-overrides.cfg"
+            "$OVERRIDES_TMPL" > "$CONF/printer-overrides.cfg"
         if [ "$SETTINGS" = migrate ]; then
             if [ "${HOTZ:-"-"}" != "-" ]; then
                 printf '\n# First-layer correction carried over from your previous config\n[gcode_macro START_PRINT]\nvariable_hot_z_comp: %s\n' "$HOTZ" >> "$CONF/printer-overrides.cfg"
@@ -496,9 +531,20 @@ case "$SETTINGS" in
             echo "    your old config is kept as $(basename "$LEGACY_CFG").pre-v0.3: copy any other"
             echo "    settings you changed into printer-overrides.cfg"
         fi
-        echo "    printer config: printer-overrides.cfg written (cutter_cut_x $CUT_X, unload_pull_length $PULL, CFS $CFS)"
+        echo "    printer config: printer-overrides.cfg written from $(basename "$OVERRIDES_TMPL") (cutter_cut_x $CUT_X, unload_pull_length $PULL, CFS $CFS)"
         ;;
 esac
+if [ "${OKL_DISABLE_UPDATERS:-0}" = 1 ] && [ -f "$CONF/printer-overrides.cfg" ]; then
+    python3 - "$CONF/printer-overrides.cfg" <<'PY'
+import re, sys
+p = sys.argv[1]
+s = open(p).read()
+if not re.search(r"(?m)^\[hark_update\]", s):
+    s = s.rstrip("\n") + "\n\n# Updates managed via Nix (OKL_DISABLE_UPDATERS=1)\n[hark_update]\ncheck_interval: 0\nnotify: False\n"
+    open(p, "w").write(s)
+    print("    printer-overrides.cfg: disabled [hark_update] background checks")
+PY
+fi
 
 # Touchscreen and camera
 cp -a "$BUILD/harkscreen" /mnt/UDISK/harkscreen
@@ -578,6 +624,11 @@ fi
 sed -i "/boot-mainline/s/mainline_stage2[a-z0-9_]*\.cfg/$STAGE_CFG/" /etc/rc.local
 rm -f "$FLAGS/boot-mainline.off"
 touch "$FLAGS/boot-mainline"
+
+if [ "${OKL_HARDEN:-0}" = 1 ] && [ -f "$BUILD/system/harden-open.sh" ]; then
+    say "Applying reversible de-Creality hardening (OKL_HARDEN=1)"
+    sh "$BUILD/system/harden-open.sh" apply "$BACKUP"
+fi
 
 # ---------------------------------------------------------------- start
 say "Starting"

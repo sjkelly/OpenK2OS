@@ -33,7 +33,8 @@ class SettingsTest(unittest.TestCase):
 
     def test_start_sh_line_no_longer_forces_15_fps(self):
         start = (PATH.parent / "start.sh").read_text()
-        self.assertIn("harkcam.py 8080 /dev/video0 >", start)
+        self.assertIn('CAM_DEV="/dev/video0"', start)
+        self.assertIn('harkcam.py 8080 "$CAM_DEV" >', start)
 
     def test_file_and_command_line(self):
         with tempfile.NamedTemporaryFile("w", suffix=".cfg") as f:

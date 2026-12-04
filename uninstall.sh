@@ -51,6 +51,10 @@ rm -f /usr/share/moonraker/components/timelapse.py
 # rc.local: drop only our boot hook, keep anything else added since
 grep -v -e "boot-mainline" -e "K2 OpenKlipper boot hook" /etc/rc.local > /tmp/rc.local.okl || true
 cat /tmp/rc.local.okl > /etc/rc.local
+if [ -d "$BACKUP/harden" ] && [ -f "$BUILD/system/harden-open.sh" ]; then
+    say "Restoring de-Creality overlay hardening from $BACKUP/harden"
+    sh "$BUILD/system/harden-open.sh" restore "$BACKUP"
+fi
 if [ -f "$BACKUP/stock-moonraker-was-enabled" ]; then
     /etc/init.d/moonraker enable >/dev/null 2>&1 || true
     /etc/init.d/moonraker start >/dev/null 2>&1 || true
