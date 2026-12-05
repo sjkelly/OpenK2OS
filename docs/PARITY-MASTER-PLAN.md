@@ -252,7 +252,7 @@ Every change in this plan must satisfy all of the following before commit:
 | **D2** | K2 Pro (`F012`) & K2 Plus `structure_version=1` | Hardware definitions and `make_k2pro_cfg.py` generator for F012 (`300×300×300`) and revised F008 `structure_version=1` board pinouts; waiting on hardware access. |
 | **D3** | Cartographer v3/v4 probe support | Requires `usb_bridge_new` / USB serial helper and `is_non_critical` MCU patch from `k2-improvements/features/cartographer`. |
 | **D4** | PC bed-shimming calculator (`bedlevel.py`) | Optional workstation script that reads a Moonraker bed mesh and computes physical foil/tape shim thickness per grid point (`k2-improvements/tools/bedlevel.py`). |
-| **D5** | Stock `1.1.8.0` FOC servo tuning params (`motor_control.cfg`) | Live stock FW `1.1.8.0` (`v1.1.260206`) splits `[motor_control]` into `motor_control.cfg` with per-axis FOC PID/LESO gains and switches `MOTOR_SYS_PARAM ID=70` (`300` during homing, `100` during printing). Needs protocol decode and supervised motor testing before porting into `k2_motor_bus`. |
+| **D5** | Stock `1.1.8.0` FOC servo tuning params (`motor_control.cfg`) | **Completed (`64990cc`) & live-verified.** Ported RAM-only (`0x06`) parameter encode/decode, safety blocklist (calibration `0x09`/`0x0a`/`0x19` & FAL `0x5e`/`0x6e`, never flash `0x07`), read-before-write + apply + read-back verification at wake, `MOTOR_SYS_PARAM`, `MOTOR_PARAM_STATUS`, and full stock `1.1.8.0` K2 Plus defaults (`0xbc=0.1` on `x/y/z/z1`, `x` `0x46=100` with `300 → 100` XY homing toggle, `z/z1` leadscrew `0x46=100 / 0x56=0.035 / 0x57=2.0`) informed by Jacob10383's `motor_control.py` / `motor_map.json`. |
 | **D6** | Intentionally omitted / replaced features | On-board Creality closed AI (`EMdetection`/`yolo_attention`, replaced by external AI / `k2cam`), cached `MESH_IF_NEEDED` (replaced by validated adaptive mesh with contamination guard), Entware/Fluidd/Obico/Tailscale overlays (replaced by declarative Nix deploy + Mainsail + HelixScreen), and stock MCU firmware sources. |
 
 ---
@@ -291,6 +291,12 @@ Audited on 2026-12-05 prior to deploy:
     `klipper-k2busd`, `webcamd`, and `KlipperScreen` as `active / running`.
   - SSH password login kept enabled (`PasswordAuth=on`, `RootPasswordAuth=on`);
     `harden-open.sh audit` passed cleanly.
+  - **D5 motor RAM overrides (`64990cc`):** All 11 stock `1.1.8.0` overrides
+    applied and read-back verified on wake (`0a=0` decoded cleanly; `0` bus
+    errors / retries), live `MOTOR_SYS_PARAM NUM=1 DATA=1 ID=70` (`100 → 300 →
+    100`) verified, FAL write (`ID=94`) refused cleanly, and >6.5 min idle
+    stability check passed (`11 ok / 0 mismatch / 0 error`, all 5 motors `ok`,
+    temps `43.5–52.7 °C`).
 
 ---
 
