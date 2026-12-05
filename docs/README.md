@@ -2,8 +2,8 @@
 
 This build runs upstream Klipper commit
 `d7cea5bb1aca70849f28d0bb98ab1b96b9f6db65` with the K2-specific open
-PRTouch, Z-alignment, motor-bus, fan-feedback, and CFS integrations documented
-in `OPEN-STACK.md`.
+PRTouch, Z-alignment, motor-bus, fan-feedback, and CFS integrations (see
+[NIX-DEPLOY.md](NIX-DEPLOY.md) for the current Nix build and deployment layout).
 
 The running configuration is kept in
 `/mnt/UDISK/printer_data_mainline/config` and is visible in Mainsail.
@@ -16,8 +16,3 @@ safe in-place Moonraker upgrade. Mainsail web-client updates are supported.
 Klipper-updater construction performed after Klipper identification. Without
 that guard, Moonraker displays Klipper as ready but print-start requests wait
 for an incomplete connection task and time out.
-
-The final v62 live check successfully completed upload, print-start, homing,
-nozzle cleaning, a second PRTouch Z home, adaptive mesh, purge-bucket parking,
-CFS purge, and first-layer printing. See `OPEN-STACK.md` for the measured
-results and remaining qualification work.

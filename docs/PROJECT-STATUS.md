@@ -29,7 +29,7 @@ earlier notes calling it a K2 Plus were wrong.
 - The motor notch filters and ripple compensator are locked in the motor
   firmware.
 - Klipper and Moonraker self-update are disabled: updates are built and
-  deployed deliberately (see `OPEN-STACK.md`).
+  deployed deliberately (see [NIX-DEPLOY.md](NIX-DEPLOY.md)).
 - Runout refill was tested with real runouts on 2026-10-27 (slot A to slot C,
   1 min 38 s pause). Power-loss resume and multi-box CFS still need
   structured testing.

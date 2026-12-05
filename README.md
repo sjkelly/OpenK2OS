@@ -89,8 +89,9 @@ sh /mnt/UDISK/k2-mainline-20260729-v62/uninstall.sh      # back to stock
 
 It installs next to the stock firmware and backs up every system file it
 changes. Never install, switch or uninstall while a job is printing or paused.
-See [OPEN-STACK.md](OPEN-STACK.md) for the architecture and
-[CONTRIBUTING.md](CONTRIBUTING.md) before testing on your own printer.
+See [docs/NIX-DEPLOY.md](docs/NIX-DEPLOY.md) for the build and deployment
+architecture and [CONTRIBUTING.md](CONTRIBUTING.md) before testing on your own
+printer.
 
 ## Warnings learned the hard way
 
