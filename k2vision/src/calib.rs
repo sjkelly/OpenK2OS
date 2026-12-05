@@ -108,7 +108,7 @@ pub fn calibrate_offset_two_dots(
     let contrast = img.filament_contrast(blur_r);
     let (raw_mask, _thr, snr) = contrast.otsu_mask(16.0);
     let mask = raw_mask.clean();
-    let min_area = ((w * h) / 4_000).max(20);
+    let min_area = ((w * h) / 1_500).max(20);
     let blobs = mask.connected_components(min_area);
 
     // Filter out border-touching blobs and keep compact circular-ish dot candidates
