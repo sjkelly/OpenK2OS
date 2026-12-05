@@ -18,20 +18,25 @@
             inherit system;
             overlays = [ (import rust-overlay) ];
           }));
-    in
-    {
-      packages = forAllSystems (pkgs:
+
+      # Native static ARMv7 musl helper binaries built from their own crates:
+      #   k2pa    -> <bundle>/k2pa/k2pa          (PA calibration math, no NumPy in klippy)
+      #   k2busd  -> <bundle>/k2busd/k2busd      (RS485 motor-bus daemon on /dev/ttyS5)
+      #   k2relay -> <bundle>/host/k2/k2relay    (External Host USB-gadget <-> UART relay)
+      k2NativeCrates = [ "k2pa" "k2busd" "k2relay" ];
+
+      mkHelpers = pkgs:
         let
           pythonTestEnv = pkgs.python3.withPackages (ps: [
             ps.cffi
             ps.pillow
             ps.jinja2
             ps.pyserial
+            ps.numpy
           ]);
 
-          # Static ARMv7 Cortex-A7 Rust binary for k2cam (V4L2 H.264 -> WebRTC WHEP).
-          # Uses official prebuilt armv7-unknown-linux-musleabihf rust-std via rust-overlay
-          # and links statically with zig cc (zero glibc / OpenSSL dependencies).
+          # Shared Rust toolchain with host compiler + prebuilt armv7-unknown-linux-musleabihf
+          # rust-std via rust-overlay, statically linked with zig cc (zero glibc / OpenSSL deps).
           rustToolchain = pkgs.rust-bin.stable.latest.default.override {
             targets = [ "armv7-unknown-linux-musleabihf" ];
           };
@@ -39,6 +44,7 @@
             cargo = rustToolchain;
             rustc = rustToolchain;
           };
+
           zigArmMuslCc = pkgs.writeShellScriptBin "zig-arm-musl-cc" ''
             export ZIG_GLOBAL_CACHE_DIR="''${TMPDIR:-/tmp}/zig-global"
             export ZIG_LOCAL_CACHE_DIR="''${TMPDIR:-/tmp}/zig-local"
@@ -67,54 +73,152 @@
             exec ${pkgs.zig}/bin/zig ar "$@"
           '';
 
-          k2camSrc = pkgs.lib.fileset.toSource {
-            root = ./k2cam;
-            fileset = pkgs.lib.fileset.unions [
-              ./k2cam/Cargo.toml
-              ./k2cam/Cargo.lock
-              ./k2cam/src
-            ];
-          };
+          mkK2RustSrc = { srcRoot, includeTests ? false }:
+            pkgs.lib.fileset.toSource {
+              root = srcRoot;
+              fileset = pkgs.lib.fileset.unions (
+                [
+                  (srcRoot + "/Cargo.toml")
+                  (srcRoot + "/Cargo.lock")
+                  (srcRoot + "/src")
+                  (pkgs.lib.fileset.maybeMissing (srcRoot + "/build.rs"))
+                ]
+                ++ pkgs.lib.optionals includeTests [
+                  (pkgs.lib.fileset.maybeMissing (srcRoot + "/tests"))
+                ]
+              );
+            };
 
-          k2cam = rustPlatform.buildRustPackage {
+          crateVersion = srcRoot:
+            (builtins.fromTOML (builtins.readFile (srcRoot + "/Cargo.toml"))).package.version;
+
+          # Cross-compile a standalone static ARMv7 Cortex-A7 hard-float musl binary.
+          mkK2RustBin =
+            { pname
+            , srcRoot
+            , version ? crateVersion srcRoot
+            , binName ? pname
+            , extraNativeBuildInputs ? [ ]
+            }:
+            rustPlatform.buildRustPackage {
+              inherit pname version;
+              src = mkK2RustSrc { inherit srcRoot; includeTests = false; };
+              cargoLock.lockFile = srcRoot + "/Cargo.lock";
+
+              nativeBuildInputs = [
+                zigArmMuslCc
+                zigArmMuslCxx
+                zigArmMuslAr
+              ] ++ extraNativeBuildInputs;
+
+              dontUseCmakeConfigure = true;
+              doCheck = false;
+
+              CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_LINKER = "${zigArmMuslCc}/bin/zig-arm-musl-cc";
+              CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_RUSTFLAGS = "-C target-feature=+crt-static -C link-self-contained=no";
+              CC_armv7_unknown_linux_musleabihf = "${zigArmMuslCc}/bin/zig-arm-musl-cc";
+              CXX_armv7_unknown_linux_musleabihf = "${zigArmMuslCxx}/bin/zig-arm-musl-cxx";
+              AR_armv7_unknown_linux_musleabihf = "${zigArmMuslAr}/bin/zig-arm-musl-ar";
+
+              buildPhase = ''
+                runHook preBuild
+                unset AWS_LC_SYS_USE_SYSTEM
+                export HOME="$TMPDIR"
+                export ZIG_GLOBAL_CACHE_DIR="$TMPDIR/zig-global"
+                export ZIG_LOCAL_CACHE_DIR="$TMPDIR/zig-local"
+                cargo build --release --offline --target armv7-unknown-linux-musleabihf
+                runHook postBuild
+              '';
+
+              installPhase = ''
+                runHook preInstall
+                install -Dm755 "target/armv7-unknown-linux-musleabihf/release/${binName}" "$out/bin/${binName}"
+                runHook postInstall
+              '';
+            };
+
+          # Run host unit & integration tests (cargo test --offline) for a K2 Rust crate.
+          # When installHostBin is true, also builds and installs $out/bin/<binName> for host Python tests.
+          mkK2RustUnitTests =
+            { pname
+            , srcRoot
+            , version ? crateVersion srcRoot
+            , binName ? pname
+            , extraNativeBuildInputs ? [ ]
+            , installHostBin ? false
+            }:
+            rustPlatform.buildRustPackage {
+              pname = "${pname}-unit-tests";
+              inherit version;
+              src = mkK2RustSrc { inherit srcRoot; includeTests = true; };
+              cargoLock.lockFile = srcRoot + "/Cargo.lock";
+              nativeBuildInputs = extraNativeBuildInputs;
+              dontUseCmakeConfigure = true;
+              doCheck = false;
+              buildPhase = ''
+                runHook preBuild
+                unset AWS_LC_SYS_USE_SYSTEM
+                cargo test --offline
+              ${pkgs.lib.optionalString installHostBin "cargo build --offline --bin ${binName}"}
+                runHook postBuild
+              '';
+              installPhase = ''
+                runHook preInstall
+                ${if installHostBin then ''
+                  install -Dm755 "target/debug/${binName}" "$out/bin/${binName}"
+                '' else ''
+                  touch "$out"
+                ''}
+                runHook postInstall
+              '';
+            };
+
+          # Verify ELF32 ARM EABI5 hard-float VFP + 0 NEEDED libs (static musl).
+          mkK2ArmMuslAbiCheck = { name, binPath }:
+            pkgs.runCommand "k2-${name}-abi" {
+              nativeBuildInputs = [ pkgs.python3 pkgs.binutils ];
+            } ''
+              python3 ${./nix/verify-arm-musl.py} ${binPath}
+              touch "$out"
+            '';
+        in
+        {
+          inherit
+            pythonTestEnv
+            rustToolchain
+            rustPlatform
+            zigArmMuslCc
+            zigArmMuslCxx
+            zigArmMuslAr
+            mkK2RustSrc
+            mkK2RustBin
+            mkK2RustUnitTests
+            mkK2ArmMuslAbiCheck
+            ;
+        };
+    in
+    {
+      packages = forAllSystems (pkgs:
+        let
+          helpers = mkHelpers pkgs;
+
+          # Static ARMv7 Cortex-A7 Rust binary for k2cam (V4L2 H.264 -> WebRTC WHEP).
+          k2cam = helpers.mkK2RustBin {
             pname = "k2cam";
             version = "0.1.0";
-            src = k2camSrc;
-            cargoLock.lockFile = ./k2cam/Cargo.lock;
-
-            nativeBuildInputs = [
-              pkgs.cmake
-              pkgs.gnumake
-              zigArmMuslCc
-              zigArmMuslCxx
-              zigArmMuslAr
-            ];
-
-            dontUseCmakeConfigure = true;
-            doCheck = false;
-
-            CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_LINKER = "${zigArmMuslCc}/bin/zig-arm-musl-cc";
-            CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_RUSTFLAGS = "-C target-feature=+crt-static -C link-self-contained=no";
-            CC_armv7_unknown_linux_musleabihf = "${zigArmMuslCc}/bin/zig-arm-musl-cc";
-            CXX_armv7_unknown_linux_musleabihf = "${zigArmMuslCxx}/bin/zig-arm-musl-cxx";
-            AR_armv7_unknown_linux_musleabihf = "${zigArmMuslAr}/bin/zig-arm-musl-ar";
-
-            buildPhase = ''
-              runHook preBuild
-              unset AWS_LC_SYS_USE_SYSTEM
-              export HOME="$TMPDIR"
-              export ZIG_GLOBAL_CACHE_DIR="$TMPDIR/zig-global"
-              export ZIG_LOCAL_CACHE_DIR="$TMPDIR/zig-local"
-              cargo build --release --offline --target armv7-unknown-linux-musleabihf
-              runHook postBuild
-            '';
-
-            installPhase = ''
-              runHook preInstall
-              install -Dm755 target/armv7-unknown-linux-musleabihf/release/k2cam "$out/bin/k2cam"
-              runHook postInstall
-            '';
+            srcRoot = ./k2cam;
+            extraNativeBuildInputs = [ pkgs.cmake pkgs.gnumake ];
           };
+
+          nativeBins = pkgs.lib.genAttrs k2NativeCrates (name:
+            helpers.mkK2RustBin {
+              pname = name;
+              srcRoot = ./. + "/${name}";
+            });
+
+          nativeBinFlags = pkgs.lib.concatMapStringsSep " "
+            (name: "--${name} ${nativeBins.${name}}/bin/${name}")
+            k2NativeCrates;
 
           # Cross-compile Klipper's chelper/c_helper.so for Allwinner T113
           # (ARMv7-A Cortex-A7 hard-float) pinned to glibc 2.28 (<= K2's glibc 2.29).
@@ -254,6 +358,7 @@
                   --out "$out" \
                   --c-helper "${c-helper}/lib/c_helper.so" \
                   --k2cam "${k2cam}/bin/k2cam" \
+                  ${pkgs.lib.optionalString (!includeTests) nativeBinFlags} \
                   --mainsail "${mainsail}" \
                   ${pkgs.lib.optionalString (!includeTests) "--no-tests"}
                 runHook postInstall
@@ -261,71 +366,96 @@
             };
 
           bundle = mkBundle { includeTests = false; };
+          # The test-tree omits the native ARM helpers: host Python tests get
+          # host-built binaries via K2PA_BIN / K2BUSD_BIN / K2RELAY_BIN instead.
           test-tree = mkBundle { includeTests = true; };
         in
         {
           inherit c-helper k2cam mainsail bundle test-tree;
           default = bundle;
-        }
+        } // nativeBins
       );
 
       checks = forAllSystems (pkgs:
         let
           packages = self.packages.${pkgs.stdenv.hostPlatform.system};
-          rustToolchain = pkgs.rust-bin.stable.latest.default;
-          rustPlatform = pkgs.makeRustPlatform {
-            cargo = rustToolchain;
-            rustc = rustToolchain;
-          };
-          k2camSrc = pkgs.lib.fileset.toSource {
-            root = ./k2cam;
-            fileset = pkgs.lib.fileset.unions [
-              ./k2cam/Cargo.toml
-              ./k2cam/Cargo.lock
-              ./k2cam/src
-            ];
-          };
-          pythonTestEnv = pkgs.python3.withPackages (ps: [
-            ps.cffi
-            ps.pillow
-            ps.jinja2
-            ps.pyserial
-          ]);
+          helpers = mkHelpers pkgs;
+
+          # cargo test --offline per crate; also installs a host-built binary
+          # used by the Python suite (unit-tests) via K2*_BIN env vars.
+          nativeUnitTests = pkgs.lib.genAttrs k2NativeCrates (name:
+            helpers.mkK2RustUnitTests {
+              pname = name;
+              srcRoot = ./. + "/${name}";
+              installHostBin = true;
+            });
+
+          nativeChecks = pkgs.lib.listToAttrs (pkgs.lib.concatMap
+            (name: [
+              { name = "${name}-unit-tests"; value = nativeUnitTests.${name}; }
+              {
+                name = "${name}-abi";
+                value = helpers.mkK2ArmMuslAbiCheck {
+                  inherit name;
+                  binPath = "${packages.${name}}/bin/${name}";
+                };
+              }
+            ])
+            k2NativeCrates);
+
+          hostBinEnv = pkgs.lib.listToAttrs (map
+            (name: {
+              name = "${pkgs.lib.toUpper name}_BIN";
+              value = "${nativeUnitTests.${name}}/bin/${name}";
+            })
+            k2NativeCrates);
+
+          # Bundle-relative paths that install.sh / start.sh / Klipper extras rely on.
+          bundleLayout = [
+            "k2cam/k2cam"
+            "k2pa/k2pa"
+            "k2busd/k2busd"
+            "host/k2/k2relay"
+            "system/k2cam.init"
+            "system/k2busd.init"
+            "host/k2/start.sh"
+            "host/k2/relay.py"
+          ];
         in
-        {
-          k2cam-unit-tests = rustPlatform.buildRustPackage {
-            pname = "k2cam-unit-tests";
+        nativeChecks // {
+          k2cam-unit-tests = helpers.mkK2RustUnitTests {
+            pname = "k2cam";
             version = "0.1.0";
-            src = k2camSrc;
-            cargoLock.lockFile = ./k2cam/Cargo.lock;
-            nativeBuildInputs = [ pkgs.cmake pkgs.gnumake ];
-            dontUseCmakeConfigure = true;
-            doCheck = false;
-            buildPhase = ''
-              runHook preBuild
-              unset AWS_LC_SYS_USE_SYSTEM
-              cargo test --offline
-              runHook postBuild
-            '';
-            installPhase = ''
-              touch "$out"
-            '';
+            srcRoot = ./k2cam;
+            extraNativeBuildInputs = [ pkgs.cmake pkgs.gnumake ];
           };
 
-          k2cam-abi = pkgs.runCommand "k2-k2cam-abi" {
-            nativeBuildInputs = [ pkgs.python3 pkgs.binutils ];
-          } ''
-            python3 ${./nix/verify-k2cam.py} ${packages.k2cam}/bin/k2cam
-            touch "$out"
-          '';
+          k2cam-abi = helpers.mkK2ArmMuslAbiCheck {
+            name = "k2cam";
+            binPath = "${packages.k2cam}/bin/k2cam";
+          };
 
-          unit-tests = pkgs.runCommand "k2-openklipper-unit-tests" {
-            nativeBuildInputs = [ pythonTestEnv pkgs.bash ];
-          } ''
+          unit-tests = pkgs.runCommand "k2-openklipper-unit-tests" ({
+            nativeBuildInputs = [ helpers.pythonTestEnv pkgs.bash ];
+          } // hostBinEnv) ''
             cp -r ${packages.test-tree} "$TMPDIR/tree"
             chmod -R u+w "$TMPDIR/tree"
             cd "$TMPDIR/tree"
             python3 -m unittest discover -s tests -v
+            touch "$out"
+          '';
+
+          bundle-layout = pkgs.runCommand "k2-bundle-layout" {} ''
+            for f in ${pkgs.lib.concatStringsSep " " bundleLayout}; do
+              if [ ! -f "${packages.bundle}/$f" ]; then
+                echo "FAIL: bundle/$f missing" >&2
+                exit 1
+              fi
+              if [ ! -x "${packages.bundle}/$f" ] && [ "$f" != host/k2/relay.py ]; then
+                echo "FAIL: bundle/$f is not executable" >&2
+                exit 1
+              fi
+            done
             touch "$out"
           '';
 
@@ -357,8 +487,14 @@
               system/wifi-open.init \
               system/tune-open.init \
               system/k2cam.init \
+              system/k2busd.init \
               system/moonraker-mainline.init \
+              host/k2/start.sh \
               harkscreen/start.sh; do
+              if [ ! -f "${packages.bundle}/$f" ]; then
+                echo "FAIL: bundle/$f missing" >&2
+                exit 1
+              fi
               if grep -q '/nix/store/' "${packages.bundle}/$f"; then
                 echo "FAIL: /nix/store/ path leaked into bundle/$f" >&2
                 exit 1
@@ -374,7 +510,9 @@
               ${./system/harden-open.sh} \
               ${./system/wifi-open.init} \
               ${./system/tune-open.init} \
-              ${./system/k2cam.init}
+              ${./system/k2cam.init} \
+              ${./system/k2busd.init} \
+              ${./host/k2/start.sh}
             shellcheck -S error \
               ${./install.sh} \
               ${./uninstall.sh} \
@@ -442,17 +580,13 @@
 
       devShells = forAllSystems (pkgs:
         let
-          pythonTestEnv = pkgs.python3.withPackages (ps: [
-            ps.cffi
-            ps.pillow
-            ps.jinja2
-            ps.pyserial
-          ]);
+          helpers = mkHelpers pkgs;
         in
         {
           default = pkgs.mkShell {
             packages = [
-              pythonTestEnv
+              helpers.pythonTestEnv
+              helpers.rustToolchain
               pkgs.zig
               pkgs.binutils
               pkgs.gnupatch

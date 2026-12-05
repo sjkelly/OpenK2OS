@@ -9,6 +9,9 @@ pidof display-server >/dev/null || HOME=/root /usr/bin/display-server >/dev/null
 [ -f /var/run/klippy_mainline.pid ] && kill "$(cat /var/run/klippy_mainline.pid)" 2>/dev/null
 pkill -f "/mnt/UDISK/.*/klippy/klippy.py" 2>/dev/null
 rm -f /var/run/klippy_mainline.pid
+# Release the RS485 motor bus (/dev/ttyS5) so stock Klipper can open it
+[ -x /etc/init.d/k2busd ] && /etc/init.d/k2busd stop >/dev/null 2>&1
+killall k2busd 2>/dev/null
 sleep 1
 rm -f /tmp/klippy_uds
 /etc/init.d/klipper start

@@ -57,6 +57,14 @@
 #   [k2_motor_bus]
 #   #serial: /dev/ttyS5
 #   #baud: 230400
+#   #bus_socket: /var/run/k2busd.sock
+#                            - k2busd's socket. When k2busd is running it owns
+#                              the port and this module sends each frame
+#                              through it, waiting on the socket (reactor fd)
+#                              instead of polling the UART every 5 ms. With
+#                              no daemon listening (External Host, a PC) the
+#                              serial port above is opened directly, as
+#                              before. Empty: always open it directly.
 #   #init_motors: False      - wake the motors at klippy:ready
 #   #extruder_motor_mcu:     - MCU with the extruder motor bus (nozzle_mcu)
 #   #wake_delay: 2.2
@@ -113,8 +121,10 @@
 # extras/motor_control.py and extras/serial_485.py), GPLv3. See also
 # k2_motor_proto.py.
 
+import json
 import logging
 import os
+import socket
 import struct
 
 import mcu
@@ -142,6 +152,164 @@ READ_REQUESTS = ((0x0c, 0x0b), (0x06, 0x02), (0x11, 0x04))
 # A CFS command this recent means a load/unload is likely still running
 CFS_QUIET_TIME = 5.
 TEMP_HYSTERESIS = 5.
+DEFAULT_BUS_SOCKET = '/var/run/k2busd.sock'
+# Seconds k2busd keeps other clients off the bus after MOTOR_STALL_MODE
+# DATA=1, unless DATA=2 ends it first (a failed home never sends DATA=2)
+STALL_QUIET_TTL = 120.
+# Extra seconds to wait for k2busd past the request's own bus timeout (it
+# may be finishing another client's transfer)
+BUSD_REPLY_MARGIN = 5.
+
+
+class BusdError(Exception):
+    pass
+
+
+class BusdUnavailable(BusdError):
+    """k2busd is not listening (no socket, refused, or the connection
+    dropped before the request went out)."""
+
+
+class BusdClient:
+    """Newline-delimited JSON client for k2busd on its Unix socket.
+
+    Driven by the reactor: the socket is a registered fd, and its reply
+    completes a reactor completion that wakes the waiting greenlet. Nothing
+    polls while the daemon is on the bus, so a 20 s CFS stage costs klippy
+    no wakeups. One request at a time per connection (lock); a request that
+    times out drops the connection so a late reply cannot answer the next."""
+
+    def __init__(self, reactor, path):
+        self.reactor = reactor
+        self.path = path
+        self.sock = None
+        self.fd_handle = None
+        self.rx = b''
+        self.pending = None
+        self.lock = reactor.mutex()
+
+    def connected(self):
+        return self.sock is not None
+
+    def _drop_if_closed(self):
+        """Forget a connection the daemon closed while we were idle (a
+        k2busd restart), so the next request reconnects instead of failing."""
+        if self.sock is None:
+            return
+        try:
+            peek = self.sock.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT)
+        except (BlockingIOError, InterruptedError):
+            return
+        except OSError:
+            peek = b''
+        if not peek:
+            self.close()
+
+    def connect(self):
+        self._drop_if_closed()
+        if self.sock is not None:
+            return
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            # A Unix connect to a listening daemon completes at once
+            sock.settimeout(1.)
+            sock.connect(self.path)
+            sock.setblocking(False)
+        except OSError as e:
+            sock.close()
+            raise BusdUnavailable("%s: %s" % (self.path, e))
+        self.sock = sock
+        self.rx = b''
+        self.fd_handle = self.reactor.register_fd(sock.fileno(),
+                                                  self._readable)
+        logging.info("k2_motor_bus: connected to k2busd at %s", self.path)
+
+    def close(self, why="connection to k2busd closed"):
+        if self.fd_handle is not None:
+            self.reactor.unregister_fd(self.fd_handle)
+            self.fd_handle = None
+        if self.sock is not None:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+            self.sock = None
+        self.rx = b''
+        self._finish(BusdError(why))
+
+    def _finish(self, result):
+        pending, self.pending = self.pending, None
+        if pending is not None and not pending.test():
+            pending.complete(result)
+
+    def _readable(self, eventtime):
+        if self.sock is None:
+            return
+        try:
+            data = self.sock.recv(65536)
+        except (BlockingIOError, InterruptedError):
+            return
+        except OSError as e:
+            self.close("k2busd connection error: %s" % (e,))
+            return
+        if not data:
+            self.close("k2busd closed the connection")
+            return
+        self.rx += data
+        while b'\n' in self.rx:
+            line, self.rx = self.rx.split(b'\n', 1)
+            if not line.strip():
+                continue
+            if self.pending is None:
+                logging.info("k2_motor_bus: unexpected k2busd reply %r",
+                             line[:120])
+                continue
+            try:
+                reply = json.loads(line.decode('utf-8', 'replace'))
+            except ValueError:
+                reply = BusdError("bad reply from k2busd: %r" % (line[:80],))
+            if not isinstance(reply, (dict, BusdError)):
+                reply = BusdError("bad reply from k2busd: %r" % (line[:80],))
+            self._finish(reply)
+
+    def _send(self, data):
+        while data:
+            try:
+                sent = self.sock.send(data)
+            except (BlockingIOError, InterruptedError):
+                # Not seen with requests this small; bounded, never a spin
+                self.sock.settimeout(1.)
+                try:
+                    self.sock.sendall(data)
+                finally:
+                    self.sock.setblocking(False)
+                return
+            data = data[sent:]
+
+    def request(self, msg, timeout):
+        """Send one request and wait (reactor pause) for its reply dict.
+        Raises BusdUnavailable when the request could not be sent, BusdError
+        on a dropped connection or no reply within timeout seconds."""
+        with self.lock:
+            self.connect()
+            completion = self.reactor.completion()
+            self.pending = completion
+            data = (json.dumps(msg, separators=(',', ':')) + '\n').encode()
+            try:
+                self._send(data)
+            except OSError as e:
+                self.pending = None
+                self.close()
+                raise BusdUnavailable("%s: %s" % (self.path, e))
+            result = completion.wait(self.reactor.monotonic() + timeout, None)
+            if result is None:
+                self.pending = None
+                self.close()
+                raise BusdError("no reply from k2busd within %.1f s"
+                                % (timeout,))
+            if isinstance(result, Exception):
+                raise result
+            return result
 
 def is_read_request(addr, payload):
     if addr not in proto.MOTOR_ADDRS or len(payload) < 3:
@@ -155,6 +323,9 @@ class K2MotorBus:
         self.serialport = config.get('serial', '/dev/ttyS5')
         self.baud = config.getint('baud', 230400, minval=9600)
         self.ser = None
+        # k2busd's socket ('' = always open the serial port directly)
+        self.bus_socket = config.get('bus_socket', DEFAULT_BUS_SOCKET).strip()
+        self.busd = None
         self.reactor = self.printer.get_reactor()
         # A reactor mutex: a caller waiting for the bus pauses its greenlet
         # instead of blocking the whole klippy thread.
@@ -311,12 +482,93 @@ class K2MotorBus:
                      self.baud)
 
     def _close(self):
+        client = getattr(self, 'busd', None)
+        if client is not None:
+            client.close()
+            self.busd = None
         if self.ser is not None:
             try:
                 self.ser.close()
             except Exception:
                 pass
             self.ser = None
+
+    # --- k2busd ---
+    def _busd(self):
+        """The k2busd client, or None to use the serial port directly: no
+        bus_socket configured, or the port already open here (no daemon
+        was listening, or a test injected one)."""
+        path = getattr(self, 'bus_socket', '')
+        if not path or self.ser is not None:
+            return None
+        client = getattr(self, 'busd', None)
+        if client is None:
+            client = self.busd = BusdClient(self.reactor, path)
+        return client
+
+    def _busd_xfer(self, addr, payload, read_len, timeout, mode, retry):
+        """One transfer through k2busd (caller holds _xfer_lock). Returns
+        the reply dict, or None when k2busd is not listening and the serial
+        port should be opened directly."""
+        client = self._busd()
+        if client is None:
+            return None
+        msg = {'op': 'xfer', 'addr': addr, 'payload': bytes(payload).hex(),
+               'read_len': read_len, 'timeout_ms': int(round(timeout * 1000.)),
+               'mode': mode, 'retry': bool(retry),
+               # Klipper's own requests pass while stall homing keeps the
+               # bus quiet for other clients
+               'force': True}
+        wait = timeout * (2 if retry else 1) + BUSD_REPLY_MARGIN
+        reply = None
+        for attempt in range(2):
+            try:
+                reply = client.request(msg, wait)
+                break
+            except BusdUnavailable as e:
+                # Never sent: try one fresh connection (the daemon may have
+                # just restarted), then fall back to the port
+                if attempt:
+                    logging.info("k2_motor_bus: k2busd not reachable (%s); "
+                                 "opening %s directly", e, self.serialport)
+                    client.close()
+                    self.busd = None
+                    return None
+            except BusdError as e:
+                raise self.printer.command_error("Motor bus: k2busd: %s"
+                                                 % (e,))
+        if reply.get('suppressed'):
+            return {'resp': '', 'rejects': [], 'retried': False,
+                    'read_failed': False}
+        if not reply.get('ok'):
+            raise self.printer.command_error(
+                "Motor bus: k2busd: %s" % (reply.get('error', 'failed'),))
+        return reply
+
+    def _busd_account(self, reply, match):
+        rejects = [why for why in (reply.get('rejects') or ())
+                   if why in ('crc', 'len', 'addr', 'func')]
+        self._note_rejects(rejects, match)
+        if reply.get('retried'):
+            self.bus_errors['retries'] += 1
+        if reply.get('read_failed'):
+            self.bus_errors['read_failures'] += 1
+
+    def _busd_quiet(self, quiet):
+        """While stall homing is armed keep other k2busd clients (an
+        operator's k2busd ctl over SSH) off the bus; our own requests pass.
+        No-op without k2busd."""
+        client = self._busd()
+        if client is None:
+            return
+        msg = {'op': 'set_quiet', 'quiet': bool(quiet)}
+        if quiet:
+            msg['ttl_ms'] = int(STALL_QUIET_TTL * 1000.)
+        try:
+            client.request(msg, 2.)
+        except BusdError as e:
+            logging.info("k2_motor_bus: k2busd quiet=%s not set: %s",
+                         quiet, e)
 
     def _read_frame(self, timeout, read_len, match=None):
         # Poll between reactor pauses rather than block in a serial read: a
@@ -381,6 +633,13 @@ class K2MotorBus:
             retry = mode == 'strict' and is_read_request(addr, payload)
         frame = self._build(addr, payload)
         with self._xfer_lock:
+            reply = self._busd_xfer(addr, payload, read_len, timeout, mode,
+                                    retry)
+            if reply is not None:
+                # k2busd ran the same checks, retry and log-mode validation
+                resp = bytes.fromhex(reply.get('resp') or '')
+                self._busd_account(reply, (addr, func))
+                return frame, resp
             self._open()
             for attempt in range(2 if retry else 1):
                 if attempt:
@@ -991,6 +1250,8 @@ class K2MotorBus:
         # hark_safety leaves the bus alone while stall homing is armed
         self.stall_armed = mode == 1
         self.stall_changed = self.reactor.monotonic()
+        # and so does every other k2busd client
+        self._busd_quiet(mode == 1)
         if mode == 1 and self.homing_fault_check != 'off':
             # Their homing start: a fault latched from before must not be
             # mistaken for the stall that ends the homing move

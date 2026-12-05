@@ -696,6 +696,68 @@ class InstallHelpersTest(unittest.TestCase):
             )
 
 
+class NativeHelpersLifecycleTest(unittest.TestCase):
+    """k2busd must be the only owner of /dev/ttyS5, and rollback must free it."""
+
+    def _text(self, rel):
+        return (ROOT / rel).read_text(encoding="utf-8")
+
+    def test_switch_to_mainline_starts_k2busd_before_klippy(self):
+        text = self._text("switch-to-mainline.sh")
+        stop_stock = text.index("/etc/init.d/klipper stop")
+        start_busd = text.index("/etc/init.d/k2busd start")
+        start_klippy = text.index('"$MAINLINE/klippy/klippy.py"')
+        self.assertLess(stop_stock, start_busd)
+        self.assertLess(start_busd, start_klippy)
+        # Socket on tmpfs (the K2 has no /run); liveness via ping, not just
+        # a socket file (a stale one could survive), and never leaves
+        # k2busd running without a live socket.
+        self.assertIn("K2BUSD_SOCK=/var/run/k2busd.sock", text)
+        self.assertNotIn("/run/k2busd.sock\n", text.replace("/var/run/k2busd.sock\n", ""))
+        self.assertIn('ctl --socket "$K2BUSD_SOCK" ping', text)
+        self.assertIn('rm -f "$K2BUSD_SOCK"', text)
+        self.assertLess(text.index('ctl --socket "$K2BUSD_SOCK" ping'), start_klippy)
+        self.assertIn("/etc/init.d/k2busd stop", text)
+
+    def test_switch_to_stock_frees_ttys5_before_stock_klipper(self):
+        text = self._text("switch-to-stock.sh")
+        stop_busd = text.index("/etc/init.d/k2busd stop")
+        self.assertIn("killall k2busd", text)
+        self.assertLess(stop_busd, text.index("/etc/init.d/klipper start"))
+
+    def test_uninstall_stops_k2busd_before_switch_to_stock(self):
+        text = self._text("uninstall.sh")
+        stop_busd = text.index("/etc/init.d/k2busd stop")
+        self.assertLess(stop_busd, text.index('sh "$BUILD/switch-to-stock.sh"'))
+        self.assertIn("/etc/init.d/k2busd disable", text)
+        self.assertIn("rm -f /etc/init.d/k2busd", text)
+        self.assertIn("/mnt/UDISK/k2busd", text)
+
+    def test_install_ships_k2busd_init_without_boot_enable(self):
+        text = self._text("install.sh")
+        self.assertIn('cp "$BUILD/system/k2busd.init" /etc/init.d/k2busd', text)
+        self.assertIn('cp -a "$BUILD/k2busd" /mnt/UDISK/k2busd', text)
+        self.assertIn("/etc/init.d/k2busd disable", text)
+        self.assertNotIn("/etc/init.d/k2busd enable", text)
+        # The running daemon is stopped before its directory is moved to the backup
+        self.assertLess(
+            text.index("/etc/init.d/k2busd stop"),
+            text.index("for d in mainsail-mainline harkscreen k2cam k2busd"),
+        )
+
+    def test_tune_open_pins_k2busd_to_cpu0(self):
+        self.assertIn("pin_proc_cpu0 k2busd", self._text("system/tune-open.init"))
+
+    def test_assemble_places_native_binaries(self):
+        text = self._text("tools/assemble.py")
+        for flag, dst in (
+            ("--k2pa", '"k2pa" / "k2pa"'),
+            ("--k2busd", '"k2busd" / "k2busd"'),
+            ("--k2relay", '"host" / "k2" / "k2relay"'),
+        ):
+            self.assertIn(flag, text)
+            self.assertIn(dst, text)
+
 
 if __name__ == "__main__":
     unittest.main()

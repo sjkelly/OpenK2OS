@@ -24,19 +24,20 @@ the AI failure watcher ([../tools/ai-detect/](../tools/ai-detect/)) beside it.
    gser.0  <->  /dev/ttyS2   main MCU
    gser.1  <->  /dev/ttyS3   nozzle MCU
    gser.2  <->  /dev/ttyS5   X/Y/E motor controllers + CFS (RS485)
-           relay.py, 230400 baud, raw
+           k2relay (fallback: relay.py), 230400 baud, raw
 ```
 
 - The K2 kernel has the configfs serial gadget (`CONFIG_USB_CONFIGFS_SERIAL=y`).
   `host/k2/start.sh` stops anything on the K2 that holds the UARTs (stock
-  Klipper, its linux MCU, a mainline klippy), sets the port to device mode,
-  rebuilds the gadget with three serial functions (no ADB) and starts
-  `relay.py`, restarted if it ever exits, pinned to CPU1.
-- `relay.py` pumps each gadget tty to its UART with every port in raw mode, drops
-  anything queued before it starts, gives a blocked side 0.2 s before dropping
-  its data (so an unplugged host never stalls the other links), and backs off on
-  EIO while the host is away. It logs byte counters every 10 s to
-  `/tmp/k2relay.log`.
+  Klipper, its linux MCU, the `k2busd` RS485 daemon, a mainline klippy), sets
+  the port to device mode, rebuilds the gadget with three serial functions (no
+  ADB) and starts `k2relay` (a native static ARMv7 Rust binary, with automatic
+  fallback to `relay.py` if absent), restarted if it ever exits, pinned to CPU1.
+- `k2relay` pumps each gadget tty to its UART independently with every port in
+  raw mode, drops anything queued before it starts, gives a blocked side 0.2 s
+  before dropping its data (so an unplugged or stalled port never delays the
+  other links), and reopens disconnected gadget ports while keeping the UARTs
+  open. It logs byte counters every 10 s to `/tmp/k2relay.log`.
 - On the host, a udev rule binds the generic `usbserial` driver to 0525:a4a6.
   The ports appear as
   `/dev/serial/by-id/usb-Allwinner_Technology_Inc._Tina_ADB_20080411-if0N-port0`,
@@ -60,7 +61,9 @@ next to the printer. Use a data cable: two of our three were charge-only.*
 
 K2 side (as root over SSH):
 
-1. Copy `host/k2/relay.py` and `host/k2/start.sh` to `/mnt/UDISK/k2-hostlink/`.
+1. Copy `host/k2/k2relay`, `host/k2/relay.py`, and `host/k2/start.sh` to
+   `/mnt/UDISK/k2-hostlink/` (`start.sh` uses the static ARMv7 `k2relay` binary
+   when present and executable, and falls back to `relay.py` otherwise).
 2. Add `host/k2/rc.local.snippet` to `/etc/rc.local`.
 3. `mv /mnt/UDISK/.system/boot-mainline /mnt/UDISK/.system/boot-mainline.off`,
    `touch /mnt/UDISK/.system/boot-hostlink`, and disable the K2's own Moonraker

@@ -1,0 +1,269 @@
+use std::env;
+use std::path::PathBuf;
+use std::process;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::Arc;
+
+use k2busd::bus::{BusController, CheckMode, VERSION};
+use k2busd::client::{
+    ctl_close, ctl_ping, ctl_quiet, ctl_stats, ctl_xfer, parse_addr, parse_bool_word, parse_mode,
+    CtlXferArgs,
+};
+use k2busd::server::{bind_unix_socket, serve, StopPipe, DEFAULT_SOCKET_PATH};
+
+const DEFAULT_SERIAL: &str = "/dev/ttyS5";
+const DEFAULT_BAUD: u32 = 230400;
+
+static STOP_FLAG: AtomicBool = AtomicBool::new(false);
+static STOP_PIPE_WR: AtomicI32 = AtomicI32::new(-1);
+
+extern "C" fn handle_signal(_sig: libc::c_int) {
+    STOP_FLAG.store(true, Ordering::SeqCst);
+    let fd = STOP_PIPE_WR.load(Ordering::SeqCst);
+    if fd >= 0 {
+        let b = 1u8;
+        unsafe {
+            libc::write(fd, &b as *const u8 as *const libc::c_void, 1);
+        }
+    }
+}
+
+fn usage() -> &'static str {
+    "k2busd - RS485 bus daemon and CLI for Creality K2
+
+USAGE:
+  k2busd [serve] [--serial /dev/ttyS5] [--baud 230400] [--socket /var/run/k2busd.sock] [--verbose]
+  k2busd ctl [--socket /var/run/k2busd.sock] ping
+  k2busd ctl [--socket /var/run/k2busd.sock] stats
+  k2busd ctl [--socket /var/run/k2busd.sock] close
+  k2busd ctl [--socket /var/run/k2busd.sock] quiet <on|off> [--ttl-ms MS]
+  k2busd ctl [--socket /var/run/k2busd.sock] xfer <addr> <hex> [OPTIONS]
+
+XFER OPTIONS:
+  --read-len N       Maximum reply frame length (default: 64)
+  --timeout-ms MS    Reply timeout in milliseconds (default: 200)
+  --mode MODE        strict | log | off (default: strict)
+  --retry            Force one retry on empty reply
+  --no-retry         Disable automatic read retry
+  --force            Allow xfer while quiet mode is active"
+}
+
+fn main() {
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+    }
+
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        println!("{}", usage());
+        return;
+    }
+    if args.len() == 1 && (args[0] == "-V" || args[0] == "--version") {
+        println!("k2busd {VERSION}");
+        return;
+    }
+
+    // Detect `ctl` mode regardless of whether `--socket` precedes or follows `ctl`.
+    if let Some(ctl_idx) = args.iter().position(|a| a == "ctl") {
+        let mut pre = args[..ctl_idx].to_vec();
+        let post = args[ctl_idx + 1..].to_vec();
+        pre.extend(post);
+        if let Err(e) = run_ctl(&pre) {
+            eprintln!("k2busd ctl: {e}");
+            process::exit(1);
+        }
+        return;
+    }
+
+    let daemon_args = if args.first().map(|s| s.as_str()) == Some("serve") {
+        &args[1..]
+    } else {
+        &args[..]
+    };
+
+    if let Err(e) = run_daemon(daemon_args) {
+        eprintln!("k2busd: {e}");
+        process::exit(1);
+    }
+}
+
+fn next_arg<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str, String> {
+    *i += 1;
+    args.get(*i)
+        .map(|s| s.as_str())
+        .ok_or_else(|| format!("missing value for {flag}"))
+}
+
+fn run_daemon(args: &[String]) -> Result<(), String> {
+    let mut serial = DEFAULT_SERIAL.to_string();
+    let mut baud = DEFAULT_BAUD;
+    let mut socket = PathBuf::from(DEFAULT_SOCKET_PATH);
+    let mut verbose = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--serial" => serial = next_arg(args, &mut i, "--serial")?.to_string(),
+            "--baud" => {
+                let s = next_arg(args, &mut i, "--baud")?;
+                baud = s
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid --baud {s:?}"))?;
+            }
+            "--socket" => socket = PathBuf::from(next_arg(args, &mut i, "--socket")?),
+            "--verbose" | "-v" => verbose = true,
+            other => return Err(format!("unknown argument {other:?}\n\n{}", usage())),
+        }
+        i += 1;
+    }
+
+    // Validate baud rate early so misconfiguration fails fast, while still
+    // keeping serial port open lazy/resilient.
+    k2busd::serial::baud_to_speed(baud).map_err(|e| e.to_string())?;
+
+    let stop_pipe = StopPipe::new().map_err(|e| format!("failed to create stop pipe: {e}"))?;
+    STOP_PIPE_WR.store(stop_pipe.write_fd(), Ordering::SeqCst);
+
+    unsafe {
+        libc::signal(
+            libc::SIGTERM,
+            handle_signal as *const () as libc::sighandler_t,
+        );
+        libc::signal(
+            libc::SIGINT,
+            handle_signal as *const () as libc::sighandler_t,
+        );
+    }
+
+    let listener = bind_unix_socket(&socket)
+        .map_err(|e| format!("failed to bind {}: {}", socket.display(), e))?;
+
+    let stop_arc = Arc::new(AtomicBool::new(false));
+    // SIGTERM/SIGINT write to the stop pipe: serve(), every client thread
+    // and any in-flight serial poll() wake on it at once.
+    let bus = Arc::new(BusController::new(
+        serial.clone(),
+        baud,
+        Some(stop_pipe.read_fd()),
+    ));
+
+    eprintln!(
+        "k2busd {VERSION}: listening on {} (serial {} @ {}, lazy open)",
+        socket.display(),
+        serial,
+        baud
+    );
+
+    let res = serve(
+        listener,
+        socket,
+        bus,
+        stop_pipe.read_fd(),
+        stop_arc,
+        verbose,
+    );
+
+    STOP_PIPE_WR.store(-1, Ordering::SeqCst);
+    eprintln!("k2busd: shutting down");
+    res.map_err(|e| e.to_string())
+}
+
+fn run_ctl(args: &[String]) -> Result<(), String> {
+    let mut socket = PathBuf::from(DEFAULT_SOCKET_PATH);
+    let mut positional: Vec<String> = Vec::new();
+    let mut read_len: usize = 64;
+    let mut timeout_ms: u64 = 200;
+    let mut mode = CheckMode::Strict;
+    let mut retry: Option<bool> = None;
+    let mut force = false;
+    let mut ttl_ms: Option<u64> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--socket" => socket = PathBuf::from(next_arg(args, &mut i, "--socket")?),
+            "--read-len" => {
+                let s = next_arg(args, &mut i, "--read-len")?;
+                read_len = s
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --read-len {s:?}"))?;
+            }
+            "--timeout-ms" => {
+                let s = next_arg(args, &mut i, "--timeout-ms")?;
+                timeout_ms = s
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --timeout-ms {s:?}"))?;
+            }
+            "--mode" => mode = parse_mode(next_arg(args, &mut i, "--mode")?)?,
+            "--retry" => retry = Some(true),
+            "--no-retry" => retry = Some(false),
+            "--force" => force = true,
+            "--ttl-ms" => {
+                let s = next_arg(args, &mut i, "--ttl-ms")?;
+                ttl_ms = Some(
+                    s.parse::<u64>()
+                        .map_err(|_| format!("invalid --ttl-ms {s:?}"))?,
+                );
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unknown ctl option {other:?}"));
+            }
+            other => positional.push(other.to_string()),
+        }
+        i += 1;
+    }
+
+    let sub = positional
+        .first()
+        .map(|s| s.as_str())
+        .ok_or_else(|| format!("missing ctl subcommand (ping|stats|xfer|quiet|close)\n\n{}", usage()))?;
+
+    let resp = match sub {
+        "ping" => ctl_ping(&socket)?,
+        "stats" => ctl_stats(&socket)?,
+        "close" => ctl_close(&socket)?,
+        "quiet" => {
+            let val = positional
+                .get(1)
+                .ok_or_else(|| "usage: k2busd ctl quiet <on|off> [--ttl-ms MS]".to_string())?;
+            ctl_quiet(&socket, parse_bool_word(val)?, ttl_ms)?
+        }
+        "xfer" => {
+            let addr_str = positional
+                .get(1)
+                .ok_or_else(|| "usage: k2busd ctl xfer <addr> <hex>".to_string())?;
+            let hex_str = positional
+                .get(2)
+                .ok_or_else(|| "usage: k2busd ctl xfer <addr> <hex>".to_string())?;
+            let addr = parse_addr(addr_str)?;
+            ctl_xfer(
+                &socket,
+                &CtlXferArgs {
+                    addr,
+                    payload_hex: hex_str.clone(),
+                    read_len,
+                    timeout_ms,
+                    mode,
+                    retry,
+                    force,
+                },
+            )?
+        }
+        other => return Err(format!("unknown ctl subcommand {other:?}")),
+    };
+
+    println!(
+        "{}",
+        serde_json::to_string(&resp).map_err(|e| e.to_string())?
+    );
+
+    if resp.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+        Ok(())
+    } else {
+        let msg = resp
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("request failed");
+        Err(msg.to_string())
+    }
+}

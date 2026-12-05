@@ -202,6 +202,19 @@ def assemble_k2cam(src_root: Path, out_dir: Path, k2cam_bin: Path | None) -> Non
         dst_bin.chmod(0o755)
 
 
+def install_binary(bin_path: Path | None, dst: Path) -> None:
+    """Copy a prebuilt (static ARMv7) binary into the assembled tree, mode 0755."""
+    if bin_path is None:
+        return
+    if not bin_path.is_file():
+        raise RuntimeError(f"Prebuilt binary not found: {bin_path}")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.exists() or dst.is_symlink():
+        dst.unlink()
+    shutil.copy2(bin_path, dst)
+    dst.chmod(0o755)
+
+
 def assemble_system(src_root: Path, out_dir: Path, mainsail_dir: Path | None) -> None:
     src_system = src_root / "system"
     dst_system = out_dir / "system"
@@ -256,6 +269,21 @@ def main() -> int:
         help="Prebuilt ARMv7 static k2cam binary to install into k2cam/k2cam",
     )
     ap.add_argument(
+        "--k2pa",
+        default=None,
+        help="Prebuilt ARMv7 static k2pa binary to install into k2pa/k2pa",
+    )
+    ap.add_argument(
+        "--k2busd",
+        default=None,
+        help="Prebuilt ARMv7 static k2busd binary to install into k2busd/k2busd",
+    )
+    ap.add_argument(
+        "--k2relay",
+        default=None,
+        help="Prebuilt ARMv7 static k2relay binary to install into host/k2/k2relay",
+    )
+    ap.add_argument(
         "--mainsail",
         default=None,
         help="Prebuilt Mainsail dist/ directory to install into system/mainsail/",
@@ -306,6 +334,15 @@ def main() -> int:
     k2cam_bin = Path(args.k2cam).resolve() if args.k2cam else None
     assemble_k2cam(src_root, out_dir, k2cam_bin)
 
+    # Native static ARMv7 helpers: PA math (k2pa), RS485 bus daemon (k2busd),
+    # and External Host USB-gadget relay (k2relay, next to host/k2/start.sh).
+    install_binary(Path(args.k2pa).resolve() if args.k2pa else None,
+                   out_dir / "k2pa" / "k2pa")
+    install_binary(Path(args.k2busd).resolve() if args.k2busd else None,
+                   out_dir / "k2busd" / "k2busd")
+    install_binary(Path(args.k2relay).resolve() if args.k2relay else None,
+                   out_dir / "host" / "k2" / "k2relay")
+
     # Assemble klippy/ (upstream + patches + k2-extras + c_helper.so)
     k2_extras = Path(args.k2_extras).resolve() if args.k2_extras else (src_root / "k2-extras")
     c_helper = Path(args.c_helper).resolve() if args.c_helper else None
@@ -331,8 +368,13 @@ def main() -> int:
         "system/wifi-open.init",
         "system/tune-open.init",
         "system/k2cam.init",
+        "system/k2busd.init",
         "harkscreen/start.sh",
+        "host/k2/start.sh",
         "k2cam/k2cam",
+        "k2pa/k2pa",
+        "k2busd/k2busd",
+        "host/k2/k2relay",
     ):
         p = out_dir / rel
         if p.is_file():

@@ -1,0 +1,16 @@
+[package]
+name = "k2relay"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "Minimal static pure-Rust USB-gadget-to-UART serial relay for Creality K2"
+
+[dependencies]
+libc = "0.2"
+
+[profile.release]
+opt-level = 2
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

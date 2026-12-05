@@ -1,0 +1,40 @@
+#!/bin/sh /etc/rc.common
+# shellcheck shell=sh disable=SC2034
+# k2busd: pure-Rust RS485 bus daemon for the K2's closed-loop motors and CFS.
+# Owns /dev/ttyS5 (opened lazily on the first xfer, never at start) and serves
+# newline-delimited JSON on /var/run/k2busd.sock (tmpfs), so Klipper's
+# k2_motor_bus waits on a socket instead of polling the UART on CPU1.
+# Pinned to CPU0.
+# Operators: /mnt/UDISK/k2busd/k2busd ctl stats | ping | xfer 0x81 000c0b
+#
+# Not enabled at boot (stock Klipper also wants ttyS5): switch-to-mainline.sh
+# starts it before klippy; switch-to-stock.sh and uninstall.sh stop it so
+# stock serial_485 can open /dev/ttyS5 again.
+
+START=55
+STOP=90
+USE_PROCD=1
+
+BIN=/mnt/UDISK/k2busd/k2busd
+SERIAL=/dev/ttyS5
+BAUD=230400
+SOCKET=/var/run/k2busd.sock
+
+start_service() {
+    [ -x "$BIN" ] || return 0
+
+    PREFIX=""
+    [ -x /usr/bin/taskset ] && PREFIX="/usr/bin/taskset 0x1"
+    [ -x /bin/nice ] && PREFIX="$PREFIX /bin/nice -n -5"
+
+    procd_open_instance
+    # shellcheck disable=SC2086
+    procd_set_param command $PREFIX "$BIN" serve \
+        --serial "$SERIAL" --baud "$BAUD" --socket "$SOCKET"
+    procd_set_param respawn 3600 5 5
+    procd_set_param stdout 1
+    procd_set_param stderr 1
+    procd_close_instance
+}
+# No stop_service: procd runs it before the SIGTERM, and k2busd removes its
+# own socket on exit (and a stale one left by a crash when it next binds).

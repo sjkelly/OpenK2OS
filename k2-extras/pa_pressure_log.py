@@ -6,8 +6,10 @@
 # PA_LOG_MARK LABEL=<text>     tag the next move's print time
 # PA_LOG_STOP NAME=<name>      stop and write <dir>/<name>_{pressure,extruder,marks}.csv
 # PA_CAL_ANALYZE NAME=<name> [SLOT=<A-D> SAVE=1]
-#                              pick PA from that log (pa_analysis.py, run as a
-#                              subprocess so the reactor never stalls); with
+#                              pick PA from that log (the static k2pa binary,
+#                              `k2pa cal-run`, or pa_analysis.py when k2pa is
+#                              not built; run as a subprocess so the reactor
+#                              never stalls); with
 #                              SAVE=1 and a result that passes its quality
 #                              checks, store it with CFS_SLOT_SET
 #
@@ -32,6 +34,32 @@ import json, logging, os, subprocess, sys, time
 from .prtouch_open import zip as _zip
 
 ANALYSIS = os.path.join(os.path.dirname(__file__), 'pa_analysis.py')
+# The static ARMv7 k2pa binary (pure Rust port of pa_analysis.py): no
+# Python + NumPy start-up on the printer. Looked up as $K2PA_BIN, then
+# <build>/k2pa/k2pa next to klippy/, then /mnt/UDISK/k2pa/k2pa.
+K2PA_FALLBACK = '/mnt/UDISK/k2pa/k2pa'
+
+
+def find_k2pa():
+    env = os.environ.get('K2PA_BIN')
+    if env is not None:
+        if env and os.path.isfile(env) and os.access(env, os.X_OK):
+            return os.path.normpath(env)
+        return None
+    here = os.path.dirname(os.path.realpath(__file__))
+    for path in (os.path.join(here, '..', '..', 'k2pa', 'k2pa'),
+                 K2PA_FALLBACK):
+        if os.path.isfile(path) and os.access(path, os.X_OK):
+            return os.path.normpath(path)
+    return None
+
+
+def analysis_command(out_dir, name):
+    """k2pa cal-run when the binary is there, else pa_analysis.py."""
+    k2pa = find_k2pa()
+    if k2pa is not None:
+        return [k2pa, 'cal-run', out_dir, name]
+    return [sys.executable, ANALYSIS, out_dir, name]
 
 # The MCU fills a 64-sample buffer at 0.78125 ms per sample (50 ms) and only
 # hands it over once full, so each window streams a little longer than that.
@@ -322,7 +350,7 @@ class PAPressureLog:
         gcmd.respond_info("PA analysis running for %s..." % name)
         try:
             proc = subprocess.Popen(
-                [sys.executable, ANALYSIS, self.out_dir, name],
+                analysis_command(self.out_dir, name),
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             while proc.poll() is None:
                 self.reactor.pause(self.reactor.monotonic() + 0.2)

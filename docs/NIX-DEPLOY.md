@@ -11,7 +11,10 @@ This repository builds, cross-compiles, tests, and deploys K2-OpenKlipper declar
 - `patches/klipper/` — minimal zero-fuzz numbered patch queue applied by `tools/assemble.py`
 - `k2-extras/` — K2/Hark-specific Klipper extra modules overlaid into `klippy/extras/` during assembly
 - `k2cam/` — pure-Rust static ARMv7 V4L2 H.264 → WebRTC (WHEP) daemon (`str0m` + `dimpl`), cross-compiled via `oxalica/rust-overlay` + `zig cc`
-- `system/wifi-open.init`, `system/tune-open.init`, `system/k2cam.init`, & `system/harden-open.sh` — reversible de-Creality hardening, eMMC/IRQ/CPU tuning, and camera service (`apply`, `restore`, `audit`)
+- `k2pa/` — pure-Rust pressure-advance calibration math (`k2pa cal-run`, step-response / overshoot fits) so `klippy` never imports NumPy or forks for PA analysis
+- `k2busd/` — pure-Rust RS485 motor-bus daemon owning `/dev/ttyS5` (CRC8 framing, retries, `bus_errors`), serving `k2_motor_bus` over `/var/run/k2busd.sock`; `k2busd ctl stats|ping|xfer` for live inspection
+- `k2relay/` — pure-Rust External Host USB-gadget ↔ UART relay (`/dev/ttyGS{0,1,2}` ↔ `/dev/ttyS{2,3,5}`) with independent per-link forwarding; `host/k2/start.sh` falls back to `relay.py` without it
+- `system/wifi-open.init`, `system/tune-open.init`, `system/k2cam.init`, `system/k2busd.init` & `system/harden-open.sh` — reversible de-Creality hardening, eMMC/IRQ/CPU tuning, camera and motor-bus services (`apply`, `restore`, `audit`)
 - `config/k2plus-overrides.cfg` — commissioned K2 Plus (`F008`, `CR0CN240319C13`) overrides (stock extruder, no CFS, calibrated Z endstop, belt tensioned shaper, PID tunes)
 
 ## Common Commands
@@ -23,6 +26,9 @@ nix flake check '.?submodules=1'
 # Build artifacts locally
 nix build '.?submodules=1#c-helper'   # ARMv7-A Cortex-A7 hard-float glibc 2.28 via Zig cc
 nix build '.?submodules=1#k2cam'      # Static ARMv7 musl Rust V4L2 H.264 -> WebRTC WHEP binary
+nix build '.?submodules=1#k2pa'       # Static ARMv7 musl Rust PA calibration math
+nix build '.?submodules=1#k2busd'     # Static ARMv7 musl Rust RS485 motor-bus daemon
+nix build '.?submodules=1#k2relay'    # Static ARMv7 musl Rust External Host serial relay
 nix build '.?submodules=1#mainsail'   # Hark Mainsail built from source
 nix build '.?submodules=1#bundle'     # Complete offline deploy bundle
 
@@ -51,6 +57,30 @@ nix run '.?submodules=1#build-stripped-img' -- \
   ./CR0CN240110C10_R_202611020923_ota_img_V1.1.8.01.img \
   ./k2plus-1.1.8.0-stripped.img \
   --ssh-pubkey ~/.ssh/id_ed25519.pub
+```
+
+## Native Rust Binaries
+
+All four crates are cross-compiled by the same `flake.nix` helpers:
+
+- `mkK2RustBin { pname, srcRoot, ... }` — `cargo build --release --target armv7-unknown-linux-musleabihf`, linked statically by `zig cc -target arm-linux-musleabihf -mcpu=cortex_a7`
+- `mkK2RustUnitTests { pname, srcRoot, ... }` — host `cargo test --offline` (check `<crate>-unit-tests`); for `k2pa`/`k2busd`/`k2relay` it also installs a host-built binary that the Python suite receives as `K2PA_BIN` / `K2BUSD_BIN` / `K2RELAY_BIN`
+- `mkK2ArmMuslAbiCheck { name, binPath }` — [verify-arm-musl.py](../nix/verify-arm-musl.py) asserts ELF32 ARM EABI5, hard-float VFP args, no `PT_INTERP`, zero `NEEDED` libraries (check `<crate>-abi`)
+
+| Binary | Bundle path | Installed / run from | Started by |
+| --- | --- | --- | --- |
+| `k2cam` | `k2cam/k2cam` | `/mnt/UDISK/k2cam/k2cam` | `/etc/init.d/k2cam` (enabled, CPU0, nice 10) |
+| `k2pa` | `k2pa/k2pa` | `<build>/k2pa/k2pa` (`K2PA_BIN` overrides) | spawned on demand by `pa_pressure_log` / `pa_tester` |
+| `k2busd` | `k2busd/k2busd` | `/mnt/UDISK/k2busd/k2busd` | `/etc/init.d/k2busd` (installed, **not** boot-enabled) via `switch-to-mainline.sh` |
+| `k2relay` | `host/k2/k2relay` | `/mnt/UDISK/k2-hostlink/k2relay` | `host/k2/start.sh` (External Host mode) |
+
+> [!IMPORTANT]
+> `/dev/ttyS5` must only ever have one owner. `switch-to-mainline.sh` starts `k2busd` after stock Klipper is stopped and waits until `k2busd ctl --socket /var/run/k2busd.sock ping` answers before launching klippy (if it never answers within 10 s it stops `k2busd`, removes the socket, and klippy falls back to direct pyserial). `switch-to-stock.sh` and `uninstall.sh` stop `k2busd` before stock Klipper starts, so rollback always gets the UART back. `tune-open` pins `k2busd` to CPU0.
+
+```bash
+nix develop                        # devShell includes cargo/rustc with the armv7 musl target
+cd k2busd && cargo test            # fast host iteration
+nix build '.?submodules=1#checks.x86_64-linux.k2busd-abi'
 ```
 
 ## Updating Upstream Submodules

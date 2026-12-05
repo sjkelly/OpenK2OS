@@ -4,9 +4,14 @@
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
 # K2 OpenKlipper: adds the max_fit_mse, segment_jitter and
-# max_start_gap options for the K2's burst-sampled nozzle gauge.
+# max_start_gap options for the K2's burst-sampled nozzle gauge, and runs
+# the fits in the static k2pa binary (k2pa step-response / overshoot-eval /
+# search-overshoot) when it is installed: klippy then never imports numpy
+# or forks itself for the math. Without k2pa (a host PC or an unbuilt
+# tree) numpy is imported on first use and the original code runs.
 
-import bisect, collections, importlib, logging, math, multiprocessing, traceback
+import bisect, collections, importlib, json, logging, math, multiprocessing
+import os, subprocess, tempfile, traceback
 import chelper, mathutil, queuelogger
 
 
@@ -29,6 +34,109 @@ PATestResult = collections.namedtuple(
 PA_WARNING_LOW = 0.005  # warn if PA is below this (possible detection issue)
 FORCE_EPS = 1e-5        # effective zero force signal
 ACCEL_DURATION_SMOOTH_TIME_MULT = 1. # accel duration, in smooth_time units
+
+
+######################################################################
+# k2pa: the static pure-Rust port of the math below
+######################################################################
+
+K2PA_FALLBACK = '/mnt/UDISK/k2pa/k2pa'
+
+
+def find_k2pa():
+    """$K2PA_BIN, then <build>/k2pa/k2pa (next to klippy/), then
+    /mnt/UDISK/k2pa/k2pa; None when no executable is found. Setting
+    K2PA_BIN="" disables k2pa explicitly (forces the NumPy fallback)."""
+    env = os.environ.get('K2PA_BIN')
+    if env is not None:
+        if env and os.path.isfile(env) and os.access(env, os.X_OK):
+            return os.path.normpath(env)
+        return None
+    here = os.path.dirname(os.path.realpath(__file__))
+    for path in (os.path.join(here, '..', '..', 'k2pa', 'k2pa'),
+                 K2PA_FALLBACK):
+        if os.path.isfile(path) and os.access(path, os.X_OK):
+            return os.path.normpath(path)
+    return None
+
+
+def _calc_error(printer, msg):
+    if printer is None:
+        return RuntimeError(msg)
+    return printer.command_error(msg)
+
+
+def run_k2pa(printer, k2pa, subcmd, payload):
+    """Run `k2pa <subcmd>` with a JSON payload and return its JSON result.
+    The binary is exec'd by subprocess (klippy itself is never forked) and
+    the reactor keeps running while it computes."""
+    data = json.dumps(payload, separators=(',', ':')).encode()
+    with tempfile.TemporaryFile() as fin, tempfile.TemporaryFile() as fout, \
+            tempfile.TemporaryFile() as ferr:
+        fin.write(data)
+        fin.flush()
+        fin.seek(0)
+        try:
+            proc = subprocess.Popen([k2pa, subcmd], stdin=fin, stdout=fout,
+                                    stderr=ferr, close_fds=True)
+        except OSError as e:
+            raise _calc_error(printer, "Error in remote calculation: %s"
+                              % (e,))
+        if printer is None:
+            proc.wait()
+        else:
+            reactor = printer.get_reactor()
+            gcode = printer.lookup_object("gcode")
+            eventtime = last_report_time = reactor.monotonic()
+            delay = .005
+            while proc.poll() is None:
+                if eventtime > last_report_time + 5.:
+                    last_report_time = eventtime
+                    gcode.respond_info("Wait for calculations..", log=False)
+                eventtime = reactor.pause(eventtime + delay)
+                delay = min(2. * delay, .1)
+        fout.seek(0)
+        ferr.seek(0)
+        out, err = fout.read(), ferr.read()
+    if proc.returncode != 0:
+        raise _calc_error(printer, "Error in remote calculation: k2pa %s: %s"
+                          % (subcmd, err.decode(errors='replace')[-300:]))
+    try:
+        return json.loads(out.decode())
+    except ValueError as e:
+        raise _calc_error(printer, "Error in remote calculation: k2pa %s "
+                          "returned bad JSON: %s" % (subcmd, e))
+
+
+def _import_module(printer, name):
+    try:
+        return importlib.import_module(name)
+    except ImportError:
+        raise _calc_error(
+            printer, "Failed to import `%s` module, make sure it was "
+            "installed via `~/klippy-env/bin/pip install`" % (name,))
+
+
+class _LazyMath:
+    """numpy (and scipy with use_scipy) are imported on first use, which
+    only happens when the k2pa binary is not installed."""
+    def _init_math(self, printer, numpy, scipy, use_scipy):
+        self.printer = printer
+        self._numpy = numpy
+        self._scipy = scipy
+        self.use_scipy = bool(use_scipy or scipy is not None)
+
+    @property
+    def numpy(self):
+        if self._numpy is None:
+            self._numpy = _import_module(self.printer, 'numpy')
+        return self._numpy
+
+    @property
+    def scipy(self):
+        if self._scipy is None and self.use_scipy:
+            self._scipy = _import_module(self.printer, 'scipy')
+        return self._scipy
 
 
 class IntParam:
@@ -219,8 +327,14 @@ class PACalibrationDataCollector:
 
 class TriangularWindowFilter:
     def __init__(self, numpy, filter_window):
-        self.numpy = numpy
+        self._numpy = numpy  # None: imported on first smooth()
         self.filter_window = filter_window
+
+    @property
+    def numpy(self):
+        if self._numpy is None:
+            self._numpy = _import_module(None, 'numpy')
+        return self._numpy
 
     def smooth(self, times, values):
         np = self.numpy
@@ -361,7 +475,7 @@ def _background_process_exec(printer, method, args):
     return recv
 
 
-class StepResponseTest:
+class StepResponseTest(_LazyMath):
     """Estimate PA by fitting A + B*exp(-C*t) + D*t to force data.
 
     Phase 1: fit each window of sensor data (with extruder constant
@@ -382,10 +496,8 @@ class StepResponseTest:
     C_MIN = 0.1                # lower bound on C (gives PA_max = 1/C_MIN)
     C_MAX = 1000.              # upper bound on C (gives PA_min = 1/C_MAX)
 
-    def __init__(self, printer, numpy, scipy=None):
-        self.printer = printer
-        self.numpy = numpy
-        self.scipy = scipy
+    def __init__(self, printer, numpy=None, scipy=None, use_scipy=False):
+        self._init_math(printer, numpy, scipy, use_scipy)
         self.last_measured_pressure_advance = None
 
     def _filter_cv_moves(self, all_moves):
@@ -688,7 +800,6 @@ class StepResponseTest:
 
     def run(self, gcmd, extruder_test, data_collector, extruder_status,
             signal_filter, force_sign):
-        reactor = self.printer.get_reactor()
         # Execute the extrusion test and collect force and move data
         filament_diameter = extruder_status['filament_diameter']
         segment_time = extruder_test.segment_time.get(gcmd)
@@ -711,31 +822,89 @@ class StepResponseTest:
                 raise gcmd.error("Could not detect the sensor force direction. "
                                  "Check sensor and filament and try again.")
             gcmd.respond_info("Detected extrude_force_sign=%d" % force_sign)
+        k2pa = find_k2pa()
+        if k2pa is not None:
+            p2_velocity_taus, p2_overall_tau = self._run_k2pa(
+                    k2pa, all_samples, all_moves, signal_filter, force_sign)
+        else:
+            p2_velocity_taus, p2_overall_tau = self._run_numpy(
+                    all_samples, all_moves, signal_filter, force_sign)
+        self._respond(gcmd, p2_velocity_taus, p2_overall_tau, filament_diameter,
+                      segment_time, signal_filter.filter_window)
+        if p2_velocity_taus:
+            self.last_measured_pressure_advance = sorted(
+                    [float(v) for v in p2_velocity_taus.values()])
+        return p2_overall_tau
+
+    def _run_k2pa(self, k2pa, all_samples, all_moves, signal_filter,
+                  force_sign):
+        # Same steps as _run_numpy, computed by `k2pa step-response`
+        reactor = self.printer.get_reactor() if self.printer is not None else None
+        t0 = reactor.monotonic() if reactor is not None else 0.
+        res = run_k2pa(self.printer, k2pa, 'step-response', {
+            'samples': all_samples,
+            'moves': [(m.print_time, m.move_t, m.start_v, m.accel)
+                      for m in all_moves],
+            'filter_window': signal_filter.filter_window,
+            'max_fit_mse': self.MAX_FIT_MSE_PHASE1,
+            'max_start_gap': self.max_start_gap,
+            'force_sign': force_sign,
+            'skip_bookend_moves': True,
+            'use_scipy': self.use_scipy})
+        status = res.get('status')
+        if status == 'no_moves':
+            raise _calc_error(self.printer, "No move data captured")
+        if status == 'no_samples':
+            raise _calc_error(self.printer,
+                              "No force samples matched to extruder moves")
+        for line in res.get('phase1_report', []):
+            logging.info(line)
+        if reactor is not None:
+            logging.info("k2pa step-response wall time: %.3f s",
+                         reactor.monotonic() - t0)
+        if status == 'noisy_data':
+            raise _calc_error(
+                self.printer,
+                "PA calibration failed: force sensor data is noisy or "
+                "unreliable. Check sensor connections, hotend mounting, "
+                "recalibrate the sensor, and try again.")
+        if status != 'ok':
+            raise _calc_error(
+                self.printer,
+                "Error in remote calculation: k2pa status %s" % (status,))
+        for line in res.get('phase2_report', []):
+            logging.info(line)
+        p2_velocity_taus = {v: tau for v, tau in res['velocity_taus']}
+        return p2_velocity_taus, res['overall_tau']
+
+    def _run_numpy(self, all_samples, all_moves, signal_filter, force_sign):
+        reactor = self.printer.get_reactor() if self.printer is not None else None
         # Keep only constant-velocity moves skipping the first one (purge) and
         # the two last ones (force sign test), and match force samples to them
         cv_moves = self._filter_cv_moves(all_moves)[1:-2]
         if not cv_moves:
-            raise self.printer.command_error("No move data captured")
+            raise _calc_error(self.printer, "No move data captured")
         windows = _match_samples_to_moves(
                 cv_moves, all_samples, max_start_gap=self.max_start_gap)
         if not windows:
-            raise self.printer.command_error(
-                "No force samples matched to extruder moves")
+            raise _calc_error(self.printer,
+                              "No force samples matched to extruder moves")
         # Smooth force data of each window to reduce sensor noise
         smoothed_windows = _smooth_windows(self.numpy, windows, signal_filter)
         vel_groups = _group_windows_by_velocity(smoothed_windows)
-        t0 = reactor.monotonic()
+        t0 = reactor.monotonic() if reactor is not None else 0.
         # Phase 1: rough tau fit per window
         vel_fits, phase1_report_lines = _background_process_exec(
                 self.printer, self._run_phase1,
                 (vel_groups, force_sign, signal_filter))
-        t1 = reactor.monotonic()
+        t1 = reactor.monotonic() if reactor is not None else 0.
         for line in phase1_report_lines:
             logging.info(line)
         logging.info("Phase 1 wall time: %.3f s", t1 - t0)
         velocity_taus, _ = self._aggregate_taus(vel_fits)
         if len(velocity_taus) < len(vel_groups):
-            raise self.printer.command_error(
+            raise _calc_error(
+                self.printer,
                 "PA calibration failed: force sensor data is noisy or "
                 "unreliable. Check sensor connections, hotend mounting, "
                 "recalibrate the sensor, and try again.")
@@ -747,17 +916,12 @@ class StepResponseTest:
         p2_fits, phase2_report_lines = _background_process_exec(
                 self.printer, self._run_phase2,
                 (vel_groups, velocity_taus, drift_values, signal_filter))
-        t2 = reactor.monotonic()
+        t2 = reactor.monotonic() if reactor is not None else 0.
         for line in phase2_report_lines:
             logging.info(line)
         logging.info("Phase 2 wall time: %.3f s", t2 - t1)
         p2_velocity_taus, p2_overall_tau = self._aggregate_taus(p2_fits)
-        self._respond(gcmd, p2_velocity_taus, p2_overall_tau, filament_diameter,
-                      segment_time, signal_filter.filter_window)
-        if p2_velocity_taus:
-            self.last_measured_pressure_advance = sorted(
-                    [float(v) for v in p2_velocity_taus.values()])
-        return p2_overall_tau
+        return p2_velocity_taus, p2_overall_tau
 
     def get_status(self, eventtime):
         if self.last_measured_pressure_advance is None:
@@ -824,7 +988,48 @@ class PAPosterior:
         return ci_low, ci_high
 
 
-class SearchOvershootTest:
+class _K2PAPosterior:
+    """Same interface as PAPosterior, computed by `k2pa search-overshoot`
+    so klippy never imports numpy."""
+    def __init__(self, printer, k2pa, pa_min, pa_max):
+        self.printer = printer
+        self.k2pa = k2pa
+        self.pa_min = pa_min
+        self.pa_max = pa_max
+        self.observations = []
+        self._cache = None
+
+    def update(self, pa, overshoot):
+        self.observations.append({'pa': float(pa),
+                                  'overshoot': bool(overshoot)})
+        self._cache = None
+
+    def _eval(self, extra_level=None):
+        levels = [0.90, 0.95]
+        if extra_level is not None and extra_level not in levels:
+            levels.append(extra_level)
+        if self._cache is None or (
+                extra_level is not None
+                and extra_level not in self._cache['cis']):
+            res = run_k2pa(self.printer, self.k2pa, 'search-overshoot', {
+                'pa_min': self.pa_min,
+                'pa_max': self.pa_max,
+                'observations': self.observations,
+                'ci_levels': levels})
+            self._cache = {
+                'median': res['median'],
+                'cis': {lvl: (lo, hi) for lvl, lo, hi in res['cis']},
+            }
+        return self._cache
+
+    def median(self):
+        return self._eval()['median']
+
+    def ci(self, level):
+        return self._eval(level)['cis'][level]
+
+
+class SearchOvershootTest(_LazyMath):
     """Find optimal PA via Bayesian binary search for the overshoot threshold.
 
     An initial phase probes increasing PA values to find where overshoot
@@ -851,13 +1056,12 @@ class SearchOvershootTest:
     SIMULATION_SEG_TIME = 0.0001     # simulation time step (s)
     CORRECTION_MIN_FRACTION = 0.05   # min PA correction fraction to report
 
-    def __init__(self, printer, numpy, scipy=None):
-        self.printer = printer
-        self.numpy = numpy
-        self.scipy = scipy
+    def __init__(self, printer, numpy=None, scipy=None, use_scipy=False):
+        self._init_math(printer, numpy, scipy, use_scipy)
         self.gcode = printer.lookup_object('gcode')
         self.last_measured_pressure_advance = None
         self.last_corrected_pressure_advance = None
+        self._k2pa = None
 
     def _filter_accel_moves(self, all_moves):
         accel_moves = []
@@ -940,6 +1144,59 @@ class SearchOvershootTest:
             lambda: extruder_test.run_test(extruder_moves))
         self._extruder_purged = True
         extruder.set_enable_pa_for_extrude_only_moves(old_pa_flag)
+        k2pa = self._k2pa if self._k2pa is not None else find_k2pa()
+        if k2pa is not None:
+            detected_overshoot, vel_results = self._eval_k2pa(
+                    k2pa, all_samples, all_moves, smooth_time,
+                    signal_filter, pressure_advance, force_sign)
+        else:
+            detected_overshoot, vel_results = self._eval_numpy(
+                    all_samples, all_moves, smooth_time,
+                    signal_filter, pressure_advance, force_sign)
+        self._test_count += 1
+        gcmd.respond_info("Tested pressure_advance=%.4f -> %s" % (
+            pressure_advance,
+            'overshoot' if detected_overshoot else 'no overshoot'))
+        return PATestResult(
+            pressure_advance=pressure_advance,
+            overshoot=detected_overshoot,
+            vel_results=vel_results)
+
+    def _eval_k2pa(self, k2pa, all_samples, all_moves, smooth_time,
+                   signal_filter, pressure_advance, force_sign):
+        res = run_k2pa(self.printer, k2pa, 'overshoot-eval', {
+            'samples': all_samples,
+            'moves': [(m.print_time, m.move_t, m.start_v, m.accel)
+                      for m in all_moves],
+            'smooth_time': smooth_time,
+            'filter_window': signal_filter.filter_window,
+            'force_sign': force_sign})
+        status = res.get('status')
+        if status == 'no_moves':
+            raise self.printer.command_error("No move data captured")
+        if status == 'no_samples':
+            raise self.printer.command_error(
+                "No force samples matched to extruder moves")
+        if status != 'ok':
+            raise self.printer.command_error(
+                "Error in remote calculation: k2pa status %s" % (status,))
+        vel_results = []
+        for vr in res['vel_results']:
+            vk = vr['velocity']
+            has_overshoot = bool(vr['overshoot'])
+            ratios = vr['ratios']
+            n_overshoot = vr['n_overshoot']
+            vel_results.append(PATestVelocityResult(
+                velocity=vk, overshoot=has_overshoot,
+                ratios=ratios, n_overshoot=n_overshoot))
+            logging.info(
+                    "PA=%.4f vel=%.2f overshoot=%d n_overshoot=%d ratios=%s" % (
+                        pressure_advance, vk, has_overshoot, n_overshoot,
+                        self._format_ratios(ratios)))
+        return bool(res['overshoot']), vel_results
+
+    def _eval_numpy(self, all_samples, all_moves, smooth_time,
+                    signal_filter, pressure_advance, force_sign):
         accel_moves = self._filter_accel_moves(all_moves)
         if not accel_moves:
             raise self.printer.command_error("No move data captured")
@@ -971,14 +1228,7 @@ class SearchOvershootTest:
                     "PA=%.4f vel=%.2f overshoot=%d n_overshoot=%d ratios=%s" % (
                         pressure_advance, vk, has_overshoot, n_overshoot,
                         self._format_ratios(ratios)))
-        self._test_count += 1
-        gcmd.respond_info("Tested pressure_advance=%.4f -> %s" % (
-            pressure_advance,
-            'overshoot' if detected_overshoot else 'no overshoot'))
-        return PATestResult(
-            pressure_advance=pressure_advance,
-            overshoot=detected_overshoot,
-            vel_results=vel_results)
+        return detected_overshoot, vel_results
 
     def _find_overshoot(self, test_cb, posterior):
         # Increase PA until overshoot is confirmed twice
@@ -1029,7 +1279,10 @@ class SearchOvershootTest:
             pa_min, pa_max = pa_range
         else:
             pa_min, pa_max = 0., self.PA_SEARCH_MAX
-        posterior = PAPosterior(self.numpy, pa_min, pa_max)
+        if self._k2pa is not None:
+            posterior = _K2PAPosterior(self.printer, self._k2pa, pa_min, pa_max)
+        else:
+            posterior = PAPosterior(self.numpy, pa_min, pa_max)
         if pa_range is None:
             self._find_overshoot(test_cb, posterior)
         self._bayesian_search(test_cb, posterior)
@@ -1237,6 +1490,7 @@ class SearchOvershootTest:
         self.last_corrected_pressure_advance = None
         self._extruder_purged = False
         self._test_count = 0
+        self._k2pa = find_k2pa()
         filament_diameter = extruder_status['filament_diameter']
         area = math.pi * (filament_diameter / 2.) ** 2
         smooth_time = extruder_status['smooth_time']
@@ -1270,9 +1524,21 @@ class SearchOvershootTest:
         self.last_measured_pressure_advance = float(optimal_pa)
         slow_velocity = extruder_test.get_slow_velocity(gcmd, filament_diameter)
         fast_velocity = extruder_test.get_fast_velocity(gcmd, filament_diameter)
-        corrected_pa = self._find_corrected_pa(
-                optimal_pa, smooth_time, signal_filter,
-                slow_velocity, fast_velocity, accel_limit)
+        if self._k2pa is not None:
+            corrected_pa = run_k2pa(self.printer, self._k2pa,
+                                    'search-overshoot', {
+                'observations': [], 'detected_pa': float(optimal_pa),
+                'use_scipy': self.use_scipy,
+                'correction': {
+                    'smooth_time': smooth_time,
+                    'filter_window': signal_filter.filter_window,
+                    'slow_velocity': slow_velocity,
+                    'fast_velocity': fast_velocity,
+                    'accel': accel_limit}})['corrected_pa']
+        else:
+            corrected_pa = self._find_corrected_pa(
+                    optimal_pa, smooth_time, signal_filter,
+                    slow_velocity, fast_velocity, accel_limit)
         self._log_search_stats(results, optimal_pa, corrected_pa, area, ci90)
         if (abs(corrected_pa - optimal_pa) <
             self.CORRECTION_MIN_FRACTION * optimal_pa):
@@ -1296,28 +1562,21 @@ class SearchOvershootTest:
 class PATester:
     def __init__(self, config):
         self.printer = config.get_printer()
-        try:
-            self.numpy = importlib.import_module('numpy')
-        except ImportError:
-            raise self.printer.command_error(
-                "Failed to import `numpy` module, make sure it was "
-                "installed via `~/klippy-env/bin/pip install`")
+        # Do not import numpy or scipy at Klipper startup: when the static
+        # k2pa binary is installed all fits run there, and without it they
+        # are imported lazily on first calibration run.
+        self.numpy = None
+        self.scipy = None
         use_scipy = config.getboolean('use_scipy', False)
-        try:
-            self.scipy = importlib.import_module('scipy') if use_scipy else None
-        except ImportError:
-            raise self.printer.command_error(
-                "Failed to import `scipy` module, make sure it was "
-                "installed via `~/klippy-env/bin/pip install`")
         self.force_sensor = config.get('force_sensor', None)
         self.extruder = config.get('extruder', None)
         self.filter_window = FloatParam(config, 'filter_window', 0.01,
                                         above=0.0, maxval=0.04)
         self.methods = {
-                'step_response': StepResponseTest(self.printer, self.numpy,
-                                                  self.scipy),
-                'search_overshoot': SearchOvershootTest(self.printer,
-                                                        self.numpy, self.scipy),
+                'step_response': StepResponseTest(
+                    self.printer, use_scipy=use_scipy),
+                'search_overshoot': SearchOvershootTest(
+                    self.printer, use_scipy=use_scipy),
             }
         # K2 OpenKlipper: the fit quality limit as an option (the K2 nozzle
         # gauge arrives in 50 ms windows, unlike a continuous load cell)

@@ -472,7 +472,9 @@ if [ -n "$PREV" ] && [ -d "$PREV/harden" ] && [ ! -d "$BACKUP/harden" ]; then
 fi
 [ -d "$CONF" ] && cp -a "$CONF" "$BACKUP/printer_data_mainline-config"
 [ -e "$BUILD" ] && mv "$BUILD" "$BACKUP/build.previous"
-for d in mainsail-mainline harkscreen k2cam; do
+# k2busd holds /dev/ttyS5 while running: stop it before its files move
+[ -x /etc/init.d/k2busd ] && { /etc/init.d/k2busd stop >/dev/null 2>&1 || true; }
+for d in mainsail-mainline harkscreen k2cam k2busd; do
     [ -e "/mnt/UDISK/$d" ] && mv "/mnt/UDISK/$d" "$BACKUP/$d.previous"
 done
 echo "$BACKUP" > /mnt/UDISK/openklipper-backups/LATEST
@@ -482,7 +484,9 @@ say "Installing K2 OpenKlipper $NEW_VERSION to $BUILD"
 cp -a "$SRC" "$BUILD"
 echo "$NEW_VERSION" > "$BUILD/VERSION"
 chmod 755 "$BUILD/switch-to-mainline.sh" "$BUILD/switch-to-stock.sh" "$BUILD/install.sh" "$BUILD/creality-update.sh" \
-    "$BUILD/system/moonraker-mainline.init" "$BUILD/system/harden-open.sh" "$BUILD/system/wifi-open.init" "$BUILD/system/tune-open.init" "$BUILD/system/k2cam.init" "$BUILD/uninstall.sh" 2>/dev/null || true
+    "$BUILD/system/moonraker-mainline.init" "$BUILD/system/harden-open.sh" "$BUILD/system/wifi-open.init" "$BUILD/system/tune-open.init" "$BUILD/system/k2cam.init" "$BUILD/system/k2busd.init" "$BUILD/uninstall.sh" 2>/dev/null || true
+[ -f "$BUILD/k2pa/k2pa" ] && chmod 755 "$BUILD/k2pa/k2pa"
+[ -f "$BUILD/host/k2/k2relay" ] && chmod 755 "$BUILD/host/k2/k2relay"
 python3 -m py_compile "$BUILD/system/moonraker-compat/update_manager.py"
 
 if [ -L "$PDATA/logs" ]; then
@@ -659,6 +663,20 @@ if [ -f "$BUILD/system/k2cam.init" ]; then
     chmod 755 /etc/init.d/k2cam
     /etc/init.d/k2cam enable >/dev/null 2>&1 || true
     /etc/init.d/k2cam restart >/dev/null 2>&1 || true
+fi
+# k2busd: native RS485 motor-bus daemon owning /dev/ttyS5 (CPU0). Never
+# enabled at boot: switch-to-mainline.sh starts it after stock Klipper has let
+# go of the UART, and switch-to-stock.sh / uninstall.sh stop it again so stock
+# Klipper can always reopen /dev/ttyS5. Without the binary, k2_motor_bus falls
+# back to direct pyserial access.
+if [ -d "$BUILD/k2busd" ]; then
+    cp -a "$BUILD/k2busd" /mnt/UDISK/k2busd
+    [ -f /mnt/UDISK/k2busd/k2busd ] && chmod 755 /mnt/UDISK/k2busd/k2busd
+fi
+if [ -f "$BUILD/system/k2busd.init" ]; then
+    cp "$BUILD/system/k2busd.init" /etc/init.d/k2busd
+    chmod 755 /etc/init.d/k2busd
+    /etc/init.d/k2busd disable >/dev/null 2>&1 || true
 fi
 
 # Boot animation: the frames the panel shows while the printer boots, before

@@ -95,6 +95,32 @@ fi
 NEWEST_SRC=$(ls -t "$MAINLINE"/klippy/chelper/*.c "$MAINLINE"/klippy/chelper/*.h "$MAINLINE"/klippy/chelper/__init__.py 2>/dev/null | head -1)
 [ -f "$MAINLINE/klippy/chelper/c_helper.so" ] && [ -n "$NEWEST_SRC" ] \
     && touch -r "$NEWEST_SRC" "$MAINLINE/klippy/chelper/c_helper.so"
+# k2busd: native RS485 motor-bus daemon (CPU0) owning /dev/ttyS5. Start it
+# only now that stock Klipper is stopped, and wait until it answers a ping so
+# k2_motor_bus connects to it instead of falling back to direct serial.
+# The socket lives on tmpfs (/var -> /tmp on the K2; there is no /run).
+K2BUSD=/mnt/UDISK/k2busd/k2busd
+K2BUSD_SOCK=/var/run/k2busd.sock
+if [ -x /etc/init.d/k2busd ] && [ -x "$K2BUSD" ]; then
+    /etc/init.d/k2busd stop >/dev/null 2>&1
+    rm -f "$K2BUSD_SOCK"
+    /etc/init.d/k2busd start >/dev/null 2>&1
+    n=0
+    until "$K2BUSD" ctl --socket "$K2BUSD_SOCK" ping >/dev/null 2>&1; do
+        n=$((n + 1))
+        [ "$n" -ge 10 ] && break
+        sleep 1
+    done
+    if [ "$n" -lt 10 ]; then
+        echo "k2busd up ($K2BUSD_SOCK)"
+    else
+        # Never leave two owners of /dev/ttyS5: stop it and let Klipper
+        # use the UART directly (pyserial fallback).
+        echo "k2busd: no answer on $K2BUSD_SOCK after ${n}s, stopping it; Klipper will use the UART directly"
+        /etc/init.d/k2busd stop >/dev/null 2>&1
+        rm -f "$K2BUSD_SOCK"
+    fi
+fi
 echo "starting mainline klippy..."
 echo "config: $CFG"
 # Bound Klipper's log in RAM when logs live on /tmp (max 2 x 8 MiB = 16 MiB).

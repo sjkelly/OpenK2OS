@@ -70,6 +70,7 @@ apply_tuning() {
     # 6. Keep non-Klipper infrastructure daemons off CPU1.
     pin_proc_cpu0 nginx
     pin_proc_cpu0 k2cam
+    pin_proc_cpu0 k2busd
     pin_proc_cpu0 wpa_supplicant
     pin_proc_cpu0 udhcpc
 }

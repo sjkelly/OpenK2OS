@@ -10,10 +10,11 @@ OTG=/sys/devices/platform/soc@3000000/soc@3000000:usbc0@0/otg_role
 
 echo "$(date) host-link start"
 
-# Nothing on the K2 may hold the UARTs: stock Klipper, its linux MCU, or a
-# leftover mainline klippy.
+# Nothing on the K2 may hold the UARTs: stock Klipper, its linux MCU, the
+# RS485 bus daemon (k2busd owns ttyS5), or a leftover mainline klippy.
 /etc/init.d/klipper stop 2>/dev/null
 /etc/init.d/klipper_mcu stop 2>/dev/null
+/etc/init.d/k2busd stop 2>/dev/null
 [ -f /var/run/klippy_mainline.pid ] && kill "$(cat /var/run/klippy_mainline.pid)" 2>/dev/null
 sleep 2
 
@@ -38,9 +39,15 @@ echo 0xa4a6 > $G/idProduct
 echo $UDC_NAME > $G/UDC || echo "UDC bind failed"
 
 # Relay, restarted if it ever exits; on CPU1, which Klipper used to have.
+# Prefer the static Rust k2relay binary; fall back to relay.py if absent.
+if [ -x "$HL/k2relay" ]; then
+    RELAY_CMD="$HL/k2relay"
+else
+    RELAY_CMD="python3 -u $HL/relay.py"
+fi
 start-stop-daemon -K -p /var/run/k2relay.pid 2>/dev/null
 start-stop-daemon -S -b -m -p /var/run/k2relay.pid -N -10 -x /bin/sh -- -c \
-    "while true; do taskset 0x2 python3 -u $HL/relay.py >> /tmp/k2relay.log 2>&1; sleep 2; done"
+    "while true; do taskset 0x2 $RELAY_CMD >> /tmp/k2relay.log 2>&1; sleep 2; done"
 
 # Touchscreen (talks to the Moonraker on the host PC, set in harkscreen.cfg).
 [ -x /mnt/UDISK/harkscreen/start.sh ] && sh /mnt/UDISK/harkscreen/start.sh
