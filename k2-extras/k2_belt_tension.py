@@ -338,6 +338,10 @@ class K2BeltTension:
         self._disable_xy()
         for axis in axes:
             gcmd.respond_info(self._describe(axis, self.read(axis)))
+        if (set(axes) == {'x', 'y'}
+                and self.printer.lookup_object('hark_maintenance', None)
+                is not None):
+            g("MAINTENANCE_DONE ITEM=belt_tensioning")
         gcmd.respond_info("Belt tension done; home before printing (G28)")
 
     def cmd_BELT_TENSION_MOVE(self, gcmd):

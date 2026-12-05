@@ -284,6 +284,64 @@ class K2PlusConfigFixesTest(unittest.TestCase):
             self.assertAlmostEqual(sensor.calc_temp(1.45 / 3.3), 25.0, places=5)
             self.assertLess(sensor.slope, 0.0)
 
+    def test_slicer_compatibility_and_calibration_macros(self):
+        import jinja2
+
+        env = jinja2.Environment('{%', '%}', '{', '}')
+
+        def _render(name, pstate, params=None, rawparams=""):
+            m = re.search(
+                r"(?ms)^\[gcode_macro %s\]\n(.*?)(?=^\[)" % name, self.cfg
+            )
+            self.assertIsNotNone(m, name)
+            body = "\n".join(
+                l.strip()
+                for l in m.group(1).split("gcode:\n", 1)[1].splitlines()
+                if l.strip()
+            )
+            out = env.from_string(body).render(
+                printer=pstate, params=params or {}, rawparams=rawparams
+            )
+            return [
+                l.strip() for l in out.splitlines()
+                if l.strip() and not l.strip().startswith("#")
+            ]
+
+        p = {
+            "gcode_macro SILENT_MODE": {"on": 0},
+            "toolhead": {"homed_axes": "xyz"},
+            "hark_maintenance": {},
+        }
+        self.assertEqual(
+            _render("M205", p, {"X": "12", "Y": "8"}),
+            ["SET_VELOCITY_LIMIT SQUARE_CORNER_VELOCITY=8.0"],
+        )
+        p["gcode_macro SILENT_MODE"]["on"] = 1
+        self.assertEqual(
+            _render("M205", p, {"X": "12"}),
+            ["SET_VELOCITY_LIMIT SQUARE_CORNER_VELOCITY=5.0"],
+        )
+        self.assertEqual(
+            _render("M900", p, {"K": "0.045"}),
+            ["SET_PRESSURE_ADVANCE ADVANCE=0.045"],
+        )
+        self.assertEqual(
+            _render("G29", p, rawparams="ADAPTIVE=1"),
+            ["BED_MESH_CLEAR", "BED_MESH_CALIBRATE ADAPTIVE=1"],
+        )
+        self.assertEqual(
+            _render("NOZZLE_PID_HIGH", p),
+            ["M106 S102", "PID_CALIBRATE HEATER=extruder TARGET=290.0", "M107"],
+        )
+        self.assertEqual(
+            _render("BEDPID", p, {"TARGET": "80"}),
+            ["PID_CALIBRATE HEATER=heater_bed TARGET=80.0"],
+        )
+        self.assertEqual(
+            _render("INPUTSHAPER", p),
+            ["SHAPER_CALIBRATE", "MAINTENANCE_DONE ITEM=shaper_calibrate"],
+        )
+
 
 class BeltTensionSafetyTest(unittest.TestCase):
     def test_parks_at_purge_safe_y_lifts_z_and_disables_only_xy(self):

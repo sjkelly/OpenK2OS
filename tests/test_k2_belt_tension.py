@@ -159,6 +159,50 @@ class ModuleTest(unittest.TestCase):
         with self.assertRaises(Exception):
             mod.read('x')
 
+    def test_belt_tension_resets_maintenance_counter_when_both_axes_done(self):
+        scripts = []
+        reactor = types.SimpleNamespace(monotonic=lambda: 0., pause=lambda t: None)
+        gcode = types.SimpleNamespace(
+            register_command=lambda *a, **k: None,
+            run_script_from_command=scripts.append,
+        )
+        toolhead = types.SimpleNamespace(
+            get_status=lambda et: {
+                'homed_axes': 'xyz',
+                'position': (175., 175., 20., 0.),
+                'axis_minimum': (-10., -6.2, -10., 0.),
+                'axis_maximum': (352.5, 400., 360., 0.),
+            }
+        )
+        objs = {
+            'gcode': gcode,
+            'toolhead': toolhead,
+            'hark_maintenance': object(),
+        }
+        printer = types.SimpleNamespace(
+            get_reactor=lambda: reactor,
+            lookup_object=lambda n, d=None: objs.get(n, d),
+            register_event_handler=lambda *a: None,
+            command_error=Exception,
+        )
+        mod = bt.K2BeltTension(FakeConfig(printer))
+        mod.bus = FakeBus()
+        mod._tighten = lambda axis, target, gcmd: target
+        mod.read = lambda axis: {
+            'hw': '0102', 'sw': '0304', 'place': 100,
+            'idle_adc': 500000, 'full_adc': 560000, 'adc': 500000,
+            'tension': 140., 'calibrated': True, 'ok': True,
+        }
+        gcmd = types.SimpleNamespace(
+            get_int=lambda k, d=0: 1 if k == 'CONFIRM' else d,
+            get=lambda k, d=None: 'XY' if k == 'AXES' else d,
+            get_float=lambda k, d=0., **kw: d,
+            respond_info=lambda m: None,
+            error=RuntimeError,
+        )
+        mod.cmd_BELT_TENSION(gcmd)
+        self.assertIn("MAINTENANCE_DONE ITEM=belt_tensioning", scripts)
+
 
 if __name__ == "__main__":
     unittest.main()

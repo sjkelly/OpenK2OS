@@ -223,7 +223,7 @@ Every change in this plan must satisfy all of the following before commit:
   - **Verification:** Unit tests checking pin exclusivity on F021 vs K2 Plus;
     live temperature sensor readings on `192.168.1.146`.
 
-- [ ] **M8 — Slicer compatibility macros (`M205`, `M900`, `G29`, `NOZZLE_PID`, `NOZZLE_PID_HIGH`, `BEDPID`, `INPUTSHAPER`) & `BELT_TENSION` maintenance reset**
+- [x] **M8 — Slicer compatibility macros (`M205`, `M900`, `G29`, `NOZZLE_PID`, `NOZZLE_PID_HIGH`, `BEDPID`, `INPUTSHAPER`) & `BELT_TENSION` maintenance reset**
   - **Source:** `K2_Series_Klipper`, `k2-improvements`.
   - **Plan:**
     - Add `M205` (`SQUARE_CORNER_VELOCITY`), `M900` (`PRESSURE_ADVANCE`), `G29`
