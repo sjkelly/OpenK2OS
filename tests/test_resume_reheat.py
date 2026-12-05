@@ -67,7 +67,9 @@ class ResumeReheatTest(unittest.TestCase):
 
     def test_still_hot_resumes_straight_away(self):
         out = render("RESUME", printer(250., 249., 70., 70.))
-        self.assertEqual(out, ["_RESUME_LOAD", "RESUME_BASE"])
+        self.assertEqual(
+            out, ["_RESUME_LOAD", "SET_PIN PIN=extruder_fan VALUE=1", "RESUME_BASE"]
+        )
 
     def test_your_own_lower_target_is_kept(self):
         # the user set 230 while paused: no override, just a wait
@@ -77,7 +79,9 @@ class ResumeReheatTest(unittest.TestCase):
 
     def test_nothing_saved_nothing_heated(self):
         out = render("RESUME", printer(0., 30., 0., 30., 0., 0.))
-        self.assertEqual(out, ["_RESUME_LOAD", "RESUME_BASE"])
+        self.assertEqual(
+            out, ["_RESUME_LOAD", "SET_PIN PIN=extruder_fan VALUE=1", "RESUME_BASE"]
+        )
 
     def test_resume_with_nothing_paused_heats_nothing(self):
         out = render("RESUME", printer(0., 30., 0., 30., is_paused=False))
@@ -95,6 +99,7 @@ class ResumeReheatTest(unittest.TestCase):
         self.assertIn("SET_GCODE_VARIABLE MACRO=PAUSE VARIABLE=extruder_target VALUE=250.0", out)
         self.assertIn("SET_GCODE_VARIABLE MACRO=PAUSE VARIABLE=bed_target VALUE=70.0", out)
         self.assertEqual(out[2], "PAUSE_BASE")
+        self.assertIn("SET_PIN PIN=extruder_fan VALUE=0", out)
 
 
 def paused(detected=False, enabled=True, state="paused", fitted=True,

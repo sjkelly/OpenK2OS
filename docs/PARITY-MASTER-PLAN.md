@@ -38,7 +38,7 @@ Every change in this plan must satisfy all of the following before commit:
 
 ## High-Impact Items (Active Sprint)
 
-- [ ] **H1 — Wire `[output_pin extruder_fan]` (`nozzle_mcu:PB1`)**
+- [x] **H1 — Wire `[output_pin extruder_fan]` (`nozzle_mcu:PB1`)**
   - **Source:** `K2_Series_Klipper` (`F008`/`F021` `printer.cfg` + `gcode_macro.cfg`).
   - **Gap:** `nozzle_mcu:PB1` (extruder motor cooling fan) is unconfigured, leaving
     the extruder motor uncooled during prints and increasing heat-creep/skipping

@@ -71,6 +71,31 @@ class K2PlusConfigFixesTest(unittest.TestCase):
         self.assertIn("#pid_Ki_high_temp: 1.370", self.cfg)
         self.assertIn("#pid_Kd_high_temp: 49.329", self.cfg)
 
+    def test_extruder_fan_defined_and_toggled_in_both_configs(self):
+        for path in (
+            ROOT / "config" / "mainline_stage2.cfg",
+            ROOT / "config" / "mainline_stage2_k2plus.cfg",
+        ):
+            text = path.read_text(encoding="utf-8")
+            self.assertRegex(
+                text,
+                r"(?ms)^\[output_pin extruder_fan\]\n"
+                r"pin:\s*nozzle_mcu:PB1\n"
+                r"value:\s*0\n"
+                r"shutdown_value:\s*0\b",
+            )
+            self.assertIn("SET_PIN PIN=extruder_fan VALUE=1", text)
+            self.assertIn("SET_PIN PIN=extruder_fan VALUE=0", text)
+            # homing_override must turn extruder_fan off before Z homing
+            homing = re.search(
+                r"(?ms)^\[homing_override\]\n(.*?)(?=^\[)", text
+            ).group(1)
+            self.assertIn("SET_PIN PIN=extruder_fan VALUE=0", homing)
+            self.assertLess(
+                homing.index("SET_PIN PIN=extruder_fan VALUE=0"),
+                homing.index("PRTOUCH_HOME_Z"),
+            )
+
 
 class BeltTensionSafetyTest(unittest.TestCase):
     def test_parks_at_purge_safe_y_lifts_z_and_disables_only_xy(self):
