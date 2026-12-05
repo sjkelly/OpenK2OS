@@ -157,6 +157,96 @@ class K2PlusConfigFixesTest(unittest.TestCase):
             out_skip, ["_SCREWS_TILT_CALCULATE_BASE MAX_DEVIATION=0.05"]
         )
 
+    def test_chamber_fan_loop_interlocks_with_active_ptc_heating(self):
+        import jinja2
+
+        sec = re.search(
+            r"(?ms)^\[delayed_gcode _CHAMBER_FAN_LOOP\]\n(.*?)(?=^\[)", self.cfg
+        ).group(1)
+        body = "\n".join(
+            l.strip() for l in sec.split("gcode:\n", 1)[1].splitlines() if l.strip()
+        )
+        env = jinja2.Environment('{%', '%}', '{', '}')
+        # Active PTC heating at 50C with chamber at 53C must NOT turn exhaust_fan on
+        p_ptc = {
+            "gcode_macro _CHAMBER_FAN": {
+                "vent": 0, "manual": 0, "target": 50, "on": 0, "default_target": 35,
+            },
+            "print_stats": {"state": "printing"},
+            "temperature_sensor chamber_temperature": {"temperature": 53.0},
+            "hark_chamber": {"requested": 50.0},
+        }
+        out_ptc = [
+            l.strip()
+            for l in env.from_string(body).render(printer=p_ptc).splitlines()
+            if l.strip() and not l.strip().startswith("#")
+        ]
+        self.assertNotIn("SET_FAN_SPEED FAN=exhaust_fan SPEED=1", out_ptc)
+
+        # If exhaust was already on when PTC starts heating, it turns off
+        p_ptc["gcode_macro _CHAMBER_FAN"]["on"] = 1
+        out_stop = [
+            l.strip()
+            for l in env.from_string(body).render(printer=p_ptc).splitlines()
+            if l.strip() and not l.strip().startswith("#")
+        ]
+        self.assertIn("SET_FAN_SPEED FAN=exhaust_fan SPEED=0", out_stop)
+
+        # When PTC is off (PLA at 35C, chamber 38C), exhaust vents normally
+        p_pla = {
+            "gcode_macro _CHAMBER_FAN": {
+                "vent": 0, "manual": 0, "target": 35, "on": 0, "default_target": 35,
+            },
+            "print_stats": {"state": "printing"},
+            "temperature_sensor chamber_temperature": {"temperature": 38.0},
+            "hark_chamber": {"requested": 0.0},
+        }
+        out_pla = [
+            l.strip()
+            for l in env.from_string(body).render(printer=p_pla).splitlines()
+            if l.strip() and not l.strip().startswith("#")
+        ]
+        self.assertIn("SET_FAN_SPEED FAN=exhaust_fan SPEED=1", out_pla)
+
+    def test_k2plus_m191_bed_assist_and_restore(self):
+        import jinja2
+
+        sec = re.search(
+            r"(?ms)^\[gcode_macro M191\]\n(.*?)(?=^\[)", self.cfg
+        ).group(1)
+        body = "\n".join(
+            l.strip() for l in sec.split("gcode:\n", 1)[1].splitlines() if l.strip()
+        )
+        env = jinja2.Environment('{%', '%}', '{', '}')
+        p = {
+            "hark_chamber": {"enabled": True, "min_heat_target": 40.0},
+            "print_stats": {"state": "printing", "print_duration": 0.0},
+            "heater_bed": {"target": 80.0},
+        }
+        out = [
+            l.strip()
+            for l in env.from_string(body).render(printer=p, params={"S": "55"}).splitlines()
+            if l.strip() and not l.strip().startswith("#")
+        ]
+        self.assertIn("M140 S105", out)
+        self.assertIn("SET_FAN_SPEED FAN=auxiliary_fan SPEED=0.6", out)
+        self.assertIn("CHAMBER_HEAT TARGET=55.0 WAIT=1", out)
+        self.assertIn("SET_FAN_SPEED FAN=auxiliary_fan SPEED=0", out)
+        self.assertIn("M140 S80.0", out)
+        self.assertLess(out.index("M140 S105"), out.index("CHAMBER_HEAT TARGET=55.0 WAIT=1"))
+        self.assertLess(out.index("CHAMBER_HEAT TARGET=55.0 WAIT=1"), out.index("M140 S80.0"))
+
+        # Mid-print M191 must NOT touch bed target or aux fan
+        p["print_stats"]["print_duration"] = 120.0
+        out_mid = [
+            l.strip()
+            for l in env.from_string(body).render(printer=p, params={"S": "55"}).splitlines()
+            if l.strip() and not l.strip().startswith("#")
+        ]
+        self.assertNotIn("M140 S105", out_mid)
+        self.assertNotIn("SET_FAN_SPEED FAN=auxiliary_fan SPEED=0.6", out_mid)
+        self.assertIn("CHAMBER_HEAT TARGET=55.0 WAIT=1", out_mid)
+
 
 class BeltTensionSafetyTest(unittest.TestCase):
     def test_parks_at_purge_safe_y_lifts_z_and_disables_only_xy(self):

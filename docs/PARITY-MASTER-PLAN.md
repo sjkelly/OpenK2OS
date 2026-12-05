@@ -175,7 +175,7 @@ Every change in this plan must satisfy all of the following before commit:
   - **Verification:** Unit tests for shims, `shellcheck`, `bundle-no-nix-shebangs`,
     `bundle-layout`, and live `/machine/system_info` check on `192.168.1.146`.
 
-- [ ] **M4 — Chamber heating ergonomics (exhaust-vs-PTC interlock, `M191` bed-assist, `START_PRINT` `CHAMBER_TEMP`/`SOAK_TIME`)**
+- [x] **M4 — Chamber heating ergonomics (exhaust-vs-PTC interlock, `M191` bed-assist, `START_PRINT` `CHAMBER_TEMP`/`SOAK_TIME`)**
   - **Source:** `K2_Series_Klipper`, `k2-improvements` (`features/better-init`,
     `features/chamber-fan`).
   - **Plan:**

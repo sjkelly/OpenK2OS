@@ -270,18 +270,39 @@ pins: PA0
     # heater, 40C and under switches it off (stock M141)
     CHAMBER_HEAT TARGET={target}
 """),
-    ("M191: heat the chamber and wait (with a timeout)",
+    ("M191: heat the chamber and wait (with optional pre-print bed-assist & aux circulation)",
      """description: Set the chamber target (no wait: the K2 has no chamber heater)
 gcode:
     {% set target = params.S|default(0)|float %}
     M141 S{target}
-""", """description: Set the chamber target and wait for the PTC heater (over 40C)
+""", """description: Set the chamber target and wait for the PTC heater (over 40C; BED_ASSIST=0 disables pre-print bed/aux-fan boost)
 gcode:
     {% set target = params.S|default(0)|float %}
+    {% set bed_assist = params.BED_ASSIST|default(1)|int %}
     M141 S{target}
     {% if printer.hark_chamber.enabled
           and target > printer.hark_chamber.min_heat_target %}
+        {% set state = printer.print_stats.state %}
+        {% set dur = printer.print_stats.print_duration|default(0)|float %}
+        {% set pre_print = (state not in ("printing", "paused")) or (state == "printing" and dur == 0.0) %}
+        {% set orig_bed = printer.heater_bed.target|float %}
+        {% set bumped = bed_assist and pre_print and orig_bed < 100.0 %}
+        {% if bed_assist and pre_print %}
+            {% if bumped %}
+                RESPOND MSG="M191: bed-assisted chamber warm-up (bed 105C, aux fan 60%, restores bed to {orig_bed|int}C)"
+                M140 S105
+            {% else %}
+                RESPOND MSG="M191: circulating chamber air with auxiliary fan (60%)"
+            {% endif %}
+            SET_FAN_SPEED FAN=auxiliary_fan SPEED=0.6
+        {% endif %}
         CHAMBER_HEAT TARGET={target} WAIT=1
+        {% if bed_assist and pre_print %}
+            SET_FAN_SPEED FAN=auxiliary_fan SPEED=0
+            {% if bumped %}
+                M140 S{orig_bed}
+            {% endif %}
+        {% endif %}
     {% endif %}
 """),
     # --- probing ------------------------------------------------------
