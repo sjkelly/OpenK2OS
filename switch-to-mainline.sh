@@ -142,8 +142,17 @@ echo $! > /var/run/klippy_mainline.pid
 echo "mainline klippy started, pid $(cat /var/run/klippy_mainline.pid)"
 echo "log: $PDATA/logs/klippy.log"
 echo "switch back with: sh $MAINLINE/switch-to-stock.sh"
-# Hark Screen touchscreen UI (takes the panel over from the boot animation)
-[ -x /mnt/UDISK/harkscreen/start.sh ] && sh /mnt/UDISK/harkscreen/start.sh
+# Touchscreen UI: keep HelixScreen when installed/enabled, else start Hark Screen.
+HELIX_ON=0
+for _h in /etc/rc.d/S*helixscreen; do
+    [ -e "$_h" ] && HELIX_ON=1 && break
+done
+if [ "$HELIX_ON" = 1 ] && [ -x /etc/init.d/helixscreen ]; then
+    [ -f /tmp/harkscreen.pid ] && kill "$(cat /tmp/harkscreen.pid)" 2>/dev/null || true
+    /etc/init.d/helixscreen start >/dev/null 2>&1 || true
+elif [ -x /mnt/UDISK/harkscreen/start.sh ]; then
+    sh /mnt/UDISK/harkscreen/start.sh
+fi
 # k2cam: pure-Rust V4L2 H.264 -> WebRTC (WHEP) daemon on :8080 (Mainsail /webcam/)
 [ -x /etc/init.d/k2cam ] && /etc/init.d/k2cam start >/dev/null 2>&1 || true
 # Re-apply IRQ & CPU pinning now and again after Klipper opens MCU serial ports
