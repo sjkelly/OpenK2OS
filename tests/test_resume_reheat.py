@@ -98,8 +98,75 @@ class ResumeReheatTest(unittest.TestCase):
         out = render("PAUSE", p)
         self.assertIn("SET_GCODE_VARIABLE MACRO=PAUSE VARIABLE=extruder_target VALUE=250.0", out)
         self.assertIn("SET_GCODE_VARIABLE MACRO=PAUSE VARIABLE=bed_target VALUE=70.0", out)
-        self.assertEqual(out[2], "PAUSE_BASE")
+        self.assertIn("PAUSE_BASE", out)
+        self.assertLess(
+            out.index("SET_GCODE_VARIABLE MACRO=PAUSE VARIABLE=extruder_target VALUE=250.0"),
+            out.index("PAUSE_BASE"),
+        )
+        self.assertLess(
+            out.index("SET_GCODE_VARIABLE MACRO=PAUSE VARIABLE=bed_target VALUE=70.0"),
+            out.index("PAUSE_BASE"),
+        )
         self.assertIn("SET_PIN PIN=extruder_fan VALUE=0", out)
+
+    def test_pause_retracts_saves_fans_and_optional_standby(self):
+        p = printer(250., 250., 70., 70., is_paused=False)
+        p['extruder']['can_extrude'] = True
+        p['fan'] = {'speed': 0.5}
+        p['fan_generic auxiliary_fan'] = {'speed': 0.4}
+        p['gcode_macro PAUSE']['retract'] = 2.0
+        p['gcode_macro PAUSE']['standby_temp'] = 140
+        out = render("PAUSE", p)
+        self.assertIn("SET_GCODE_VARIABLE MACRO=PAUSE VARIABLE=part_fan VALUE=0.5", out)
+        self.assertIn("SET_GCODE_VARIABLE MACRO=PAUSE VARIABLE=aux_fan VALUE=0.4", out)
+        self.assertIn("M107", out)
+        self.assertIn("M107 P2", out)
+        self.assertIn("G1 E-2.0 F1800", out)
+        self.assertIn("SET_GCODE_VARIABLE MACRO=PAUSE VARIABLE=retracted VALUE=1", out)
+        self.assertIn("M104 S140.0", out)
+
+    def test_resume_reheats_from_standby_unretracts_and_restores_fans(self):
+        p = printer(140., 140., 70., 70., saved_nozzle=250., is_paused=True)
+        p['extruder']['can_extrude'] = False
+        p['gcode_macro PAUSE'].update({
+            'standby_temp': 140,
+            'retract': 2.0,
+            'retracted': 1,
+            'part_fan': 0.5,
+            'aux_fan': 0.4,
+        })
+        out = render("RESUME", p)
+        self.assertIn("M104 S250.0", out)
+        self.assertIn("M109 S250.0", out)
+        self.assertIn("G1 E2.0 F1800", out)
+        self.assertIn("M106 S128", out)
+        self.assertIn("SET_FAN_SPEED FAN=auxiliary_fan SPEED=0.4", out)
+        self.assertLess(out.index("M109 S250.0"), out.index("G1 E2.0 F1800"))
+        self.assertLess(out.index("G1 E2.0 F1800"), out.index("RESUME_BASE"))
+
+    def test_cooldown_fan_starts_on_hot_end_print_and_stops_at_40c(self):
+        self.assertIn("_COOLDOWN_FAN", macro_gcode("END_PRINT"))
+        self.assertIn("_COOLDOWN_FAN", macro_gcode("CANCEL_PRINT"))
+        self.assertIn("_COOLDOWN_FAN_LOOP DURATION=0", macro_gcode("START_PRINT"))
+        p = {
+            'gcode_macro _COOLDOWN_FAN': {'duty': 127, 'stop_temp': 40, 'active': 0},
+            'extruder': {'temperature': 195.0, 'target': 0.0},
+            'print_stats': {'state': 'complete'},
+        }
+        out_start = render("_COOLDOWN_FAN", p)
+        self.assertIn("M106 S127", out_start)
+        self.assertIn("UPDATE_DELAYED_GCODE ID=_COOLDOWN_FAN_LOOP DURATION=10", out_start)
+
+        # Render delayed_gcode _COOLDOWN_FAN_LOOP once cooled <= 40C
+        text = CFG.read_text()
+        m = re.search(r"^\[delayed_gcode _COOLDOWN_FAN_LOOP\]\n(.*?)(?=^\[)", text, re.S | re.M)
+        loop_body = "\n".join(l.strip() for l in m.group(1).split("gcode:\n", 1)[1].splitlines() if l.strip())
+        env = jinja2.Environment('{%', '%}', '{', '}')
+        p['gcode_macro _COOLDOWN_FAN']['active'] = 1
+        p['extruder']['temperature'] = 39.0
+        out_done = [l.strip() for l in env.from_string(loop_body).render(printer=p).splitlines() if l.strip()]
+        self.assertIn("M107", out_done)
+        self.assertIn("SET_GCODE_VARIABLE MACRO=_COOLDOWN_FAN VARIABLE=active VALUE=0", out_done)
 
 
 def paused(detected=False, enabled=True, state="paused", fitted=True,

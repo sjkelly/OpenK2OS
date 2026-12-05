@@ -199,7 +199,7 @@ Every change in this plan must satisfy all of the following before commit:
     - Add optional `resume_z_offset` config option (default `0.0`).
   - **Verification:** Unit tests in `tests/test_hark_plr.py`.
 
-- [ ] **M6 — `PAUSE` / `RESUME` retraction, fan save/restore, optional standby temp, & `END_PRINT` cooldown fan**
+- [x] **M6 — `PAUSE` / `RESUME` retraction, fan save/restore, optional standby temp, & `END_PRINT` cooldown fan**
   - **Source:** `K2_Series_Klipper` (`gcode_macro.cfg`).
   - **Plan:**
     - `PAUSE`: retract configurable `variable_retract` (default `2.0 mm`, guarded
