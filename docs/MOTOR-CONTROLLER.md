@@ -128,8 +128,23 @@ The wake reads 0x09 (electrical offset) and 0x19 (its error) from X and Y
 and warns if either is at or below 0.15: the motor may never have been
 calibrated (check from Jacob10383's firmware). These and 0x0a (phase order)
 are factory calibration values: never write them.
-Writes go to RAM only: a power cycle restores the factory values. Example,
-X position-loop gain (0x46 = 300.0):
+Writes go to RAM only: a power cycle restores the factory values. `[k2_motor_bus]`
+accepts optional `<axis>_<param>` RAM overrides (using the Creality / Jacob10383
+parameter names, e.g. `x_protection_param_prt_track_err_time: 0.1`), which are
+applied during wake via read-before-write, a batched `00 06 03` apply, and
+read-back verification. Calibration IDs (`0x09`, `0x0a`, `0x19`) and FAL enables
+(`0x5e`, `0x6e`) are blocked from writes; opcode `0x07` (flash) is never used.
+
+`MOTOR_SYS_PARAM` provides stock-compatible RAM access (`NUM=1 DATA=1 ID=70
+PARAMS=300 PARAMS_TYPE=float`, or `MOTOR=x PARAM=controller_pos_loop_pid_param_kp
+DATA=2`) with automatic apply and read-back verification on writes.
+`MOTOR_PARAM_STATUS` compares all configured overrides against live controller
+RAM. On K2 Plus (`mainline_stage2_k2plus.cfg`), stock `1.1.8.0` overrides are
+enabled by default (`0xbc=0.1` on `x/y/z/z1`, `x` `0x46=100` bumped to `300`
+around XY stall homing, and `z`/`z1` leadscrew gains `0x46=100`, `0x56=0.035`,
+`0x57=2.0`).
+
+Raw read example, X position-loop gain (0x46 = 300.0):
 
 ```
 MOTOR_BUS_SEND ADDR=129 PAYLOAD=00060246
@@ -146,8 +161,8 @@ Jacob10383's `motor_map.json` (marked `source`). The useful ones, with stock K2 
 
 | ID | Parameter | Stock |
 | --- | --- | --- |
-| 0x46 | position loop kp | 300 (K2 Plus: X 100) |
-| 0x56 / 0x57 / 0x59 | speed loop kp / ki / kc | 0.028 / 6 / 0.5 |
+| 0x46 | position loop kp | 300 (K2 Plus `1.1.8.0`: X/Z/Z1 100; X bumped to 300 during homing) |
+| 0x56 / 0x57 / 0x59 | speed loop kp / ki / kc | 0.028 / 6 / 0.5 (K2 Plus Z/Z1: 0.035 / 2.0) |
 | 0x5e / 0x5f / 0x61 | speed loop FAL enable / a / zoom | 0 / 1 / 0.1 (**do not enable**) |
 | 0x66 / 0x67 / 0x69 | current loop kp / ki / kc | 2.5 / 200 / 0.5 |
 | 0x6e | current loop FAL enable | 0 |

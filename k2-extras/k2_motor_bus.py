@@ -102,9 +102,22 @@
 #                              (00 08 11); 0 = only on MOTOR_TEMPS. Skipped
 #                              while the bus is busy or the CFS is working.
 #   #temp_warn: 100          - warn above this (firmware limit 115 C)
+#   #<axis>_<param>: <val>   - optional RAM-only (opcode 0x06) motor controller
+#                              parameter override applied at wake (read-before-
+#                              write, apply 00 06 03, read-back verify), e.g.
+#                              x_protection_param_prt_track_err_time: 0.1.
+#                              Calibration IDs (0x09, 0x0a, 0x19) and FAL
+#                              enables (0x5e, 0x6e) are blocked; opcode 0x07
+#                              (flash) is never used.
 #
 # Gcode:
 #   MOTOR_STALL_MODE DATA=<1|2>     - sent to both 0x81 and 0x82
+#   MOTOR_SYS_PARAM [NUM=<1..5>|MOTOR=<x|y|z|z1|e>] [DATA=<1|2|3>]
+#                   [ID=<id>|PARAM=<name>] [PARAMS=<val>|VALUE=<val>]
+#                   [PARAMS_TYPE=<type>]
+#                                   - read/write/apply RAM parameter (0x06);
+#                                     writes apply and read-back verify
+#   MOTOR_PARAM_STATUS [MOTOR=<name>] - compare configured overrides vs live RAM
 #   MOTOR_BUS_SEND ADDR=<int> PAYLOAD=<hex> [CHECK=1] - raw frame (len+crc
 #                                     added); CHECK=1 waits for a valid reply
 #   MOTOR_INIT                      - run the wake-up again
@@ -376,6 +389,8 @@ class K2MotorBus:
         self.motor_log = None
         self.e_reported_addr = None
         self.calibration_warnings = []
+        self.param_override_warnings = []
+        self.param_overrides_applied = {}
         self.last_faults = {}
         self.stall_armed = False
         self.stall_changed = 0.
@@ -407,6 +422,7 @@ class K2MotorBus:
             self.e_mcu.add_config_cmd("config_transparent oid=%d"
                                       % (self.e_oid,))
             self.e_mcu.register_config_callback(self._build_config)
+        self.param_overrides = self._parse_param_overrides(config)
         if self.init_motors or self.cfs_detect or self.temp_poll_interval:
             self.printer.register_event_handler("klippy:ready",
                                                 self._handle_ready)
@@ -414,6 +430,13 @@ class K2MotorBus:
         gcode.register_command('MOTOR_STALL_MODE', self.cmd_MOTOR_STALL_MODE,
                                desc="Set X/Y closed-loop motor stall mode "
                                     "(1=homing/endstop, 2=print protection)")
+        gcode.register_command('MOTOR_SYS_PARAM', self.cmd_MOTOR_SYS_PARAM,
+                               desc="Read, write (RAM-only + verify), or "
+                                    "apply a motor controller parameter (0x06)")
+        gcode.register_command('MOTOR_PARAM_STATUS',
+                               self.cmd_MOTOR_PARAM_STATUS,
+                               desc="Compare configured motor RAM overrides "
+                                    "against live controller values")
         gcode.register_command('MOTOR_BUS_SEND', self.cmd_MOTOR_BUS_SEND,
                                desc="Send raw frame on the motor RS485 bus")
         gcode.register_command('MOTOR_INIT', self.cmd_MOTOR_INIT,
@@ -459,6 +482,38 @@ class K2MotorBus:
         if 'e' in names or len(set(names)) != len(names):
             raise config.error("bus_motors: names must be unique and not e")
         return tuple(motors)
+
+    def _parse_param_overrides(self, config):
+        """Read optional <axis>_<param> RAM overrides from [k2_motor_bus]."""
+        axes = [name for name, _addr in self.bus_motors]
+        if self.e_mcu is not None:
+            axes.append('e')
+        overrides = {}
+        for axis in axes:
+            items = []
+            for param_name, (pid, vtype) in sorted(
+                    proto.SYS_PARAMS.items(), key=lambda kv: kv[1][0]):
+                key = "%s_%s" % (axis, param_name)
+                if pid in proto.BLOCKED_WRITE_PARAM_IDS:
+                    if config.get(key, None) is not None:
+                        raise config.error(
+                            "k2_motor_bus: %s (0x%02x) is blocked for safety"
+                            % (key, pid))
+                    continue
+                if vtype == 'float':
+                    val = config.getfloat(key, None)
+                else:
+                    val = config.getint(key, None)
+                if val is None:
+                    continue
+                try:
+                    proto.encode_param_value(val, vtype)
+                except ValueError as exc:
+                    raise config.error("k2_motor_bus: %s: %s" % (key, exc))
+                items.append((pid, param_name, vtype, val))
+            if items:
+                overrides[axis] = tuple(items)
+        return overrides
 
     @staticmethod
     def _crc8(data):
@@ -840,8 +895,17 @@ class K2MotorBus:
         near_zero = {}
         for pid in PARAM_IDS:
             resp = self.xfer(addr, (0x00, 0x06, 0x02, pid))[1]
+            entry = proto.SYS_PARAMS_BY_ID.get(pid)
+            vtype = entry[1] if entry is not None else 'float'
+            width = proto.PARAM_TYPE_FORMATS[vtype][1]
             value = None
-            if len(resp) >= 10:
+            if len(resp) == 6 + width:
+                try:
+                    value = proto.decode_param_value(
+                        resp[5:5 + width], vtype)
+                except ValueError:
+                    value = None
+            elif len(resp) >= 10:
                 value = struct.unpack('<f', resp[5:9])[0]
             values.append("%02x=%s" % (pid, '?' if value is None
                                        else "%g" % value))
@@ -864,6 +928,140 @@ class K2MotorBus:
         logging.info("k2_motor_bus: motor %s params %s, end %s", name,
                      " ".join(values), done.hex(' ') if done else '(none)')
 
+    def read_sys_param(self, name, param_id, value_type=None, timeout=0.2):
+        """Read one RAM system parameter (00 06 02 <id>), or None."""
+        if value_type is None:
+            entry = proto.SYS_PARAMS_BY_ID.get(int(param_id))
+            value_type = entry[1] if entry is not None else 'float'
+        frame, _raw = self.motor_request(
+            name, proto.build_sys_param_read(param_id), timeout=timeout)
+        if frame is None:
+            return None
+        try:
+            return proto.decode_param_value(frame['payload'], value_type)
+        except ValueError as exc:
+            logging.warning("k2_motor_bus: motor %s read param 0x%02x failed: "
+                            "%s", name, int(param_id), exc)
+            return None
+
+    def write_sys_param(self, name, param_id, value, value_type=None,
+                        timeout=0.2):
+        """Write one RAM system parameter (00 06 01 <id> <val>). Does NOT send
+        apply (00 06 03); call apply_sys_params() after writing."""
+        if value_type is None:
+            entry = proto.SYS_PARAMS_BY_ID.get(int(param_id))
+            value_type = entry[1] if entry is not None else 'float'
+        payload = proto.build_sys_param_write(param_id, value, value_type)
+        frame, raw = self.motor_request(name, payload, timeout=timeout)
+        if frame is None:
+            return False, None, raw
+        if frame['payload'] == bytes((proto.SYS_PARAM_UNREADABLE,)):
+            return False, frame, raw
+        return True, frame, raw
+
+    def apply_sys_params(self, name, timeout=0.2):
+        """Commit pending RAM parameter writes on one motor (00 06 03)."""
+        frame, raw = self.motor_request(
+            name, proto.SYS_PARAM_APPLY_PAYLOAD, timeout=timeout)
+        return frame is not None, frame, raw
+
+    def set_sys_param(self, name, param_id, value, value_type=None,
+                      timeout=0.2):
+        """Write one RAM parameter, apply (00 06 03), and read-back verify."""
+        if value_type is None:
+            entry = proto.SYS_PARAMS_BY_ID.get(int(param_id))
+            value_type = entry[1] if entry is not None else 'float'
+        ok, _frame, _raw = self.write_sys_param(
+            name, param_id, value, value_type, timeout=timeout)
+        if not ok:
+            return {'ok': False, 'op': 'write_error', 'value': None,
+                    'applied': False}
+        applied, _aframe, _araw = self.apply_sys_params(name, timeout=timeout)
+        verified = self.read_sys_param(
+            name, param_id, value_type, timeout=timeout)
+        if verified is None:
+            return {'ok': False, 'op': 'verify_error', 'value': None,
+                    'applied': applied}
+        if not proto.param_values_match(verified, value, value_type):
+            return {'ok': False, 'op': 'verify_mismatch', 'value': verified,
+                    'applied': applied}
+        return {'ok': True, 'op': 'write', 'value': verified,
+                'applied': applied}
+
+    def _apply_param_overrides(self, name):
+        """Apply configured RAM overrides for one motor: read-before-write,
+        write diffs, send apply once, then read-back verify (after Jacob10383's
+        apply_overrides)."""
+        specs = self.param_overrides.get(name)
+        if not specs:
+            return []
+        changed = []
+        actions = []
+        for pid, param_name, vtype, target in specs:
+            current = self.read_sys_param(name, pid, vtype)
+            if current is None:
+                msg = ("motor %s param %s (0x%02x): read failed"
+                       % (name.upper(), param_name, pid))
+                self.param_override_warnings.append(msg)
+                actions.append({'pid': pid, 'name': param_name,
+                                'op': 'read_error', 'target': target,
+                                'value': None})
+                continue
+            if proto.param_values_match(current, target, vtype):
+                actions.append({'pid': pid, 'name': param_name,
+                                'op': 'unchanged', 'target': target,
+                                'value': current})
+                continue
+            ok, _frame, _raw = self.write_sys_param(name, pid, target, vtype)
+            if not ok:
+                msg = ("motor %s param %s (0x%02x): write %g failed"
+                       % (name.upper(), param_name, pid, target))
+                self.param_override_warnings.append(msg)
+                actions.append({'pid': pid, 'name': param_name,
+                                'op': 'write_error', 'target': target,
+                                'value': current})
+                continue
+            changed.append((pid, param_name, vtype, target, current))
+        if changed:
+            applied, _aframe, _araw = self.apply_sys_params(name)
+            if not applied:
+                self.param_override_warnings.append(
+                    "motor %s: param apply (00 06 03) got no reply"
+                    % (name.upper(),))
+            summary = []
+            for pid, param_name, vtype, target, before in changed:
+                verified = self.read_sys_param(name, pid, vtype)
+                if verified is None:
+                    msg = ("motor %s param %s (0x%02x): read-back failed "
+                           "after write %g"
+                           % (name.upper(), param_name, pid, target))
+                    self.param_override_warnings.append(msg)
+                    actions.append({'pid': pid, 'name': param_name,
+                                    'op': 'verify_error', 'target': target,
+                                    'value': None})
+                elif not proto.param_values_match(verified, target, vtype):
+                    msg = ("motor %s param %s (0x%02x): read-back %g != "
+                           "target %g"
+                           % (name.upper(), param_name, pid, verified, target))
+                    self.param_override_warnings.append(msg)
+                    actions.append({'pid': pid, 'name': param_name,
+                                    'op': 'verify_mismatch', 'target': target,
+                                    'value': verified})
+                else:
+                    summary.append("%02x=%g (was %g)" % (pid, verified, before))
+                    actions.append({'pid': pid, 'name': param_name,
+                                    'op': 'write', 'target': target,
+                                    'value': verified})
+            if summary:
+                logging.info("k2_motor_bus: motor %s overrides applied: %s",
+                             name, ", ".join(summary))
+        else:
+            logging.info("k2_motor_bus: motor %s overrides already match (%d)",
+                         name, len(specs))
+        self.param_overrides_applied[name] = {
+            a['name']: a['op'] for a in actions}
+        return actions
+
     def wake_motors(self):
         """Replay stock motor_control's start-up handshake. After a power
         cycle one driver can miss the first pass, so repeat it a few times."""
@@ -878,12 +1076,17 @@ class K2MotorBus:
         for msg in self.calibration_warnings:
             logging.warning("k2_motor_bus: %s", msg)
             self.gcode.respond_raw("!! Motor check: %s" % (msg,))
+        for msg in self.param_override_warnings:
+            logging.warning("k2_motor_bus: %s", msg)
+            self.gcode.respond_raw("!! Motor param override: %s" % (msg,))
         return self.motors_ready
 
     def _wake_once(self):
         before = None
         self.motors = {}
         self.calibration_warnings = []
+        self.param_override_warnings = []
+        self.param_overrides_applied = {}
         try:
             bus = lambda addr, payload: self.xfer(addr, payload)[1]
             if self.wake_pins:
@@ -902,6 +1105,8 @@ class K2MotorBus:
             for name, addr in self.bus_motors:
                 if self.motors[name]:
                     self._read_params(name, addr)
+                    if self.param_overrides.get(name):
+                        self._apply_param_overrides(name)
             if self.e_send is not None:
                 ebus = lambda addr, payload: self.e_xfer(addr, payload)[1]
                 for addr in self.extruder_addrs:
@@ -913,6 +1118,8 @@ class K2MotorBus:
                         break
                 if self.motors['e']:
                     self._log_extruder_addr()
+                    if self.param_overrides.get('e'):
+                        self._apply_param_overrides('e')
         except Exception:
             logging.exception("k2_motor_bus: motor wake-up failed")
         if before is not None:
@@ -1242,6 +1449,8 @@ class K2MotorBus:
                 'temps': dict(self.temps),
                 'e_reported_addr': self.e_reported_addr,
                 'calibration_warnings': list(self.calibration_warnings),
+                'param_override_warnings': list(
+                    getattr(self, 'param_override_warnings', ())),
                 'bus_errors': dict(self.bus_errors)}
 
     # --- gcode ---
@@ -1291,6 +1500,143 @@ class K2MotorBus:
                 raise gcmd.error("MOTOR_STALL_MODE: %s. Homing stopped"
                                  % (msg,))
             gcmd.respond_raw("!! MOTOR_STALL_MODE: %s" % (msg,))
+
+    def _resolve_motor_arg(self, gcmd):
+        """Resolve MOTOR=<x|y|z|z1|e> or stock Creality NUM=<1..5>."""
+        motor = gcmd.get('MOTOR', None)
+        if motor is not None:
+            name = motor.strip().lower()
+            if name not in self.motor_names():
+                raise gcmd.error("MOTOR must be one of %s"
+                                 % (", ".join(self.motor_names()),))
+            return name
+        num = gcmd.get_int('NUM', None, minval=1)
+        if num is None:
+            raise gcmd.error("MOTOR_SYS_PARAM requires MOTOR or NUM")
+        if num <= len(self.bus_motors):
+            return self.bus_motors[num - 1][0]
+        if num == 5 and self.e_send is not None:
+            return 'e'
+        raise gcmd.error("NUM=%d does not match any configured motor (%s)"
+                         % (num, ", ".join(self.motor_names())))
+
+    def _resolve_param_arg(self, gcmd):
+        param_str = gcmd.get('PARAM', None)
+        id_raw = gcmd.get('ID', None)
+        if param_str is not None:
+            try:
+                param_name, pid, default_type = proto.lookup_sys_param(
+                    param_str)
+            except ValueError as exc:
+                raise gcmd.error("MOTOR_SYS_PARAM: %s" % (exc,))
+        elif id_raw is not None:
+            try:
+                pid = int(id_raw, 0)
+            except ValueError:
+                raise gcmd.error("MOTOR_SYS_PARAM: invalid ID=%r" % (id_raw,))
+            if not (0 <= pid <= 0xff):
+                raise gcmd.error("MOTOR_SYS_PARAM: ID %d out of range 0..255"
+                                 % (pid,))
+            entry = proto.SYS_PARAMS_BY_ID.get(pid)
+            param_name = entry[0] if entry is not None else "0x%02x" % (pid,)
+            default_type = entry[1] if entry is not None else 'float'
+        else:
+            raise gcmd.error("MOTOR_SYS_PARAM requires ID or PARAM")
+        type_raw = gcmd.get('PARAMS_TYPE', None)
+        if type_raw is not None:
+            try:
+                vtype = proto.normalize_param_type(type_raw)
+            except ValueError as exc:
+                raise gcmd.error("MOTOR_SYS_PARAM: %s" % (exc,))
+        else:
+            vtype = default_type
+        return pid, param_name, vtype
+
+    def cmd_MOTOR_SYS_PARAM(self, gcmd):
+        """Stock-compatible RAM-only parameter read/write/apply (opcode 0x06).
+        Stock homing syntax:
+          MOTOR_SYS_PARAM NUM=1 DATA=1 ID=70 PARAMS=300 PARAMS_TYPE=float"""
+        name = self._resolve_motor_arg(gcmd)
+        op = gcmd.get_int('DATA', proto.SYS_PARAM_READ, minval=1, maxval=3)
+        if op == proto.SYS_PARAM_APPLY:
+            ok, _frame, _raw = self.apply_sys_params(name)
+            if not ok:
+                raise gcmd.error("MOTOR_SYS_PARAM: motor %s apply (00 06 03) "
+                                 "got no reply" % (name.upper(),))
+            gcmd.respond_info("Motor %s: system parameters applied"
+                              % (name.upper(),))
+            return
+        pid, param_name, vtype = self._resolve_param_arg(gcmd)
+        if op == proto.SYS_PARAM_READ:
+            val = self.read_sys_param(name, pid, vtype)
+            if val is None:
+                raise gcmd.error("MOTOR_SYS_PARAM: motor %s read %s (0x%02x) "
+                                 "failed" % (name.upper(), param_name, pid))
+            gcmd.respond_info("Motor %s %s (0x%02x, %s) = %g"
+                              % (name.upper(), param_name, pid, vtype, val))
+            return
+        # op == SYS_PARAM_WRITE (1): validate, write RAM, apply, read-back verify
+        raw_val = gcmd.get('PARAMS', None)
+        if raw_val is None:
+            raw_val = gcmd.get('VALUE', None)
+        if raw_val is None:
+            raise gcmd.error("MOTOR_SYS_PARAM DATA=1 requires PARAMS or VALUE")
+        try:
+            value = float(raw_val) if vtype == 'float' else int(
+                round(float(raw_val)))
+            # Pre-validate blocked IDs and value range before touching the bus
+            proto.build_sys_param_write(pid, value, vtype)
+        except ValueError as exc:
+            raise gcmd.error("MOTOR_SYS_PARAM: %s" % (exc,))
+        res = self.set_sys_param(name, pid, value, vtype)
+        if not res['ok']:
+            logging.warning("k2_motor_bus: MOTOR_SYS_PARAM %s %s (0x%02x) "
+                            "target=%g failed: %s", name, param_name, pid,
+                            value, res)
+            raise gcmd.error(
+                "MOTOR_SYS_PARAM: motor %s %s (0x%02x) target=%g failed "
+                "(%s, readback=%s)"
+                % (name.upper(), param_name, pid, value, res['op'],
+                   res['value']))
+        logging.info("k2_motor_bus: MOTOR_SYS_PARAM %s %s (0x%02x) = %g "
+                     "(verified)", name, param_name, pid, res['value'])
+        gcmd.respond_info("Motor %s %s (0x%02x) = %g (RAM applied & verified)"
+                          % (name.upper(), param_name, pid, res['value']))
+
+    def cmd_MOTOR_PARAM_STATUS(self, gcmd):
+        """Read back all configured RAM parameter overrides and compare."""
+        motor = gcmd.get('MOTOR', None)
+        if motor is not None:
+            axes = [self._resolve_motor_arg(gcmd)]
+        else:
+            axes = [n for n in self.motor_names()
+                    if self.param_overrides.get(n)]
+        lines = []
+        ok_count = mismatch_count = err_count = 0
+        for axis in axes:
+            for pid, param_name, vtype, target in self.param_overrides.get(
+                    axis, ()):
+                live = self.read_sys_param(axis, pid, vtype)
+                if live is None:
+                    err_count += 1
+                    lines.append("%s %s (0x%02x): READ_ERROR (cfg=%g)"
+                                 % (axis.upper(), param_name, pid, target))
+                elif proto.param_values_match(live, target, vtype):
+                    ok_count += 1
+                    lines.append("%s %s (0x%02x): OK (cfg=%g, live=%g)"
+                                 % (axis.upper(), param_name, pid, target,
+                                    live))
+                else:
+                    mismatch_count += 1
+                    lines.append("%s %s (0x%02x): MISMATCH (cfg=%g, live=%g)"
+                                 % (axis.upper(), param_name, pid, target,
+                                    live))
+        if not lines:
+            gcmd.respond_info("No motor parameter overrides configured")
+            return
+        gcmd.respond_info(
+            "Motor param overrides (%d ok, %d mismatch, %d error):\n%s"
+            % (ok_count, mismatch_count, err_count, "\n".join(lines)))
 
     def cmd_MOTOR_FAULTS(self, gcmd):
         lines = []

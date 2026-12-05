@@ -378,11 +378,29 @@ cutter_y: 200
     # --- motors -------------------------------------------------------
     ("motor bus: wake Z and Z1 too. Address straps 0x81 + DIR + 2 * STEP:\n"
      "Z PB5=0 PB6=1 -> 0x83, Z1 PA1=1 PB15=1 -> 0x84 (stock motor_control).\n"
-     "Extruder: 0x85 on Jacob10383's map, 0x81 on the K2; try both",
+     "Extruder: 0x85 on Jacob10383's map, 0x81 on the K2; try both.\n"
+     "Apply stock 1.1.8.0 F008 motor_control.cfg RAM overrides at wake\n"
+     "(0xbc=0.1 s tracking-error window, x Kp=100, Z/Z1 leadscrew gains)",
      """wake_pins: PB9=0, PB10=0, PB7=1, PB8=0, nozzle_mcu:PB4=0, nozzle_mcu:PB5=0
 """, """wake_pins: PB9=0, PB10=0, PB7=1, PB8=0, PB5=0, PB6=1, PA1=1, PB15=1, nozzle_mcu:PB4=0, nozzle_mcu:PB5=0
 bus_motors: x=0x81, y=0x82, z=0x83, z1=0x84
 extruder_addr: 0x85, 0x81
+# Stock 1.1.8.0 F008 motor_control.cfg RAM overrides (opcode 0x06, applied at
+# wake with read-before-write and read-back verification):
+# - 0xbc tracking-error window: 0.1 s (factory flash default is 0.01 s)
+# - 0x46 x (0x81) pos-loop Kp: 100 during printing (bumped to 300 for XY homing)
+# - z / z1 (0x83 / 0x84) leadscrew gains: pos Kp 100, speed Kp 0.035, Ki 2.0
+x_controller_pos_loop_pid_param_kp: 100
+x_protection_param_prt_track_err_time: 0.1
+y_protection_param_prt_track_err_time: 0.1
+z_controller_pos_loop_pid_param_kp: 100
+z_controller_spd_loop_pid_param_kp: 0.035
+z_controller_spd_loop_pid_param_ki: 2.0
+z_protection_param_prt_track_err_time: 0.1
+z1_controller_pos_loop_pid_param_kp: 100
+z1_controller_spd_loop_pid_param_kp: 0.035
+z1_controller_spd_loop_pid_param_ki: 2.0
+z1_protection_param_prt_track_err_time: 0.1
 """),
     # --- bottom Z switches -------------------------------------------
     ("two bottom switches (PA15 left, PA8 right), zd_up 0. position_endstop\n"
@@ -553,6 +571,67 @@ scrub_y_max: 356.5
             # Stock G28 Z: raise the bed at homing_speed until the strain
 """, """        {% if not z_was_homed and not z_from_bottom %}
             # Stock G28 Z: raise the bed at homing_speed until the strain
+"""),
+    ("XY homing: stock 1.1.8.0 sensorless.cfg bumps motor x (0x81, NUM=1)\n"
+     "pos-loop Kp (ID=70 / 0x46) from 100 to 300 for crisp stall detection,\n"
+     "then restores the configured printing Kp after XY homing completes",
+     """    M204 S500
+
+    {% if home_all or 'Y' in params %}
+        MOTOR_STALL_MODE DATA=1
+        G28 Y
+        MOTOR_BUS_SEND ADDR=129 PAYLOAD=000c0b
+        MOTOR_BUS_SEND ADDR=130 PAYLOAD=000c0b
+        MOTOR_STALL_MODE DATA=2
+        G91
+        G1 Y10 F3600
+        G90
+    {% endif %}
+
+    {% if home_all or 'X' in params %}
+        MOTOR_STALL_MODE DATA=1
+        G28 X
+        MOTOR_BUS_SEND ADDR=129 PAYLOAD=000c0b
+        MOTOR_BUS_SEND ADDR=130 PAYLOAD=000c0b
+        MOTOR_STALL_MODE DATA=2
+        G91
+        G1 X-10 F3600
+        G90
+    {% endif %}
+""", """    M204 S500
+
+    {% set x_kp = printer.configfile.settings['k2_motor_bus'].x_controller_pos_loop_pid_param_kp|default(300, true)|float %}
+    {% if (home_all or 'Y' in params or 'X' in params) and x_kp != 300.0 %}
+        # Stock 1.1.8.0 sensorless.cfg: stiffen motor x (0x81, NUM=1) pos-loop
+        # Kp to 300 during stall homing, then restore configured Kp afterwards
+        MOTOR_SYS_PARAM NUM=1 DATA=1 ID=70 PARAMS=300 PARAMS_TYPE=float
+    {% endif %}
+
+    {% if home_all or 'Y' in params %}
+        MOTOR_STALL_MODE DATA=1
+        G28 Y
+        MOTOR_BUS_SEND ADDR=129 PAYLOAD=000c0b
+        MOTOR_BUS_SEND ADDR=130 PAYLOAD=000c0b
+        MOTOR_STALL_MODE DATA=2
+        G91
+        G1 Y10 F3600
+        G90
+    {% endif %}
+
+    {% if home_all or 'X' in params %}
+        MOTOR_STALL_MODE DATA=1
+        G28 X
+        MOTOR_BUS_SEND ADDR=129 PAYLOAD=000c0b
+        MOTOR_BUS_SEND ADDR=130 PAYLOAD=000c0b
+        MOTOR_STALL_MODE DATA=2
+        G91
+        G1 X-10 F3600
+        G90
+    {% endif %}
+
+    {% if (home_all or 'Y' in params or 'X' in params) and x_kp != 300.0 %}
+        MOTOR_SYS_PARAM NUM=1 DATA=1 ID=70 PARAMS={x_kp} PARAMS_TYPE=float
+    {% endif %}
 """),
     # --- first layer: Creality's K2 Plus hot-nozzle correction ---------
     ("first-layer correction: stock K2 Plus temp_non_linaer_c 0.017316 +\n"

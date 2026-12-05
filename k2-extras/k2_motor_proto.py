@@ -29,6 +29,7 @@
 # Copyright (C) 2026  Hark Tech
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
+import math
 import struct
 
 PACK_HEAD = 0xf7
@@ -43,6 +44,14 @@ FUNC_GET = 0x08
 FUNC_PROTECTION = 0x0c
 FUNC_READ_ADDR = 0x0e
 FUNC_STALL_MODE = 0x11
+
+# Sub-commands for FUNC_SYS_PARAM (0x06, RAM-only; reverts on power cycle).
+# Opcode 0x07 (flash write/save) is intentionally not implemented.
+SYS_PARAM_WRITE = 0x01
+SYS_PARAM_READ = 0x02
+SYS_PARAM_APPLY = 0x03
+SYS_PARAM_UNREADABLE = 0xaf
+SYS_PARAM_APPLY_PAYLOAD = (0x00, FUNC_SYS_PARAM, SYS_PARAM_APPLY)
 
 # Indices for FUNC_GET, each a float32 reply (seen on 0x82 during stock
 # homing; the units are the controller's: radians for position)
@@ -91,6 +100,104 @@ WARNING_CODE_LABELS = {
 # not to use the motor then).
 CALIBRATION_PARAM_IDS = (0x09, 0x19)
 CALIBRATION_NEAR_ZERO = 0.15
+
+# Parameters that must NEVER be written via opcode 0x06:
+#   0x09, 0x0a, 0x19 - factory encoder/phase calibration values
+#   0x5e, 0x6e       - speed/current loop FAL enable (enabling FAL caused
+#                      idle bus lockups with zazen mode; see MOTOR-CONTROLLER.md)
+BLOCKED_WRITE_PARAM_IDS = frozenset((0x09, 0x0a, 0x19, 0x5e, 0x6e))
+
+PARAM_TYPE_FORMATS = {
+    'float': ('<f', 4),
+    'int16_t': ('<h', 2),
+    'uint16_t': ('<H', 2),
+    'int32_t': ('<i', 4),
+    'uint32_t': ('<I', 4),
+}
+
+PARAM_TYPE_ALIASES = {
+    'float': 'float',
+    'f32': 'float',
+    'int16_t': 'int16_t',
+    'int16': 'int16_t',
+    'i16': 'int16_t',
+    'uint16_t': 'uint16_t',
+    'uint16': 'uint16_t',
+    'u16': 'uint16_t',
+    'int32_t': 'int32_t',
+    'int32': 'int32_t',
+    'i32': 'int32_t',
+    'int': 'int32_t',
+    'uint32_t': 'uint32_t',
+    'uint32': 'uint32_t',
+    'u32': 'uint32_t',
+}
+
+# Configurable system parameters exposed through opcode 0x06 (RAM), matching
+# Creality's motor_control.cfg and Jacob10383's mot2_002_081 motor_map.json.
+# Read-only / blocked IDs are still listed so read-back decoding knows their
+# exact wire width and signedness.
+SYS_PARAMS = {
+    'param_elec_offset': (0x09, 'float'),
+    'param_phase_order_invert': (0x0a, 'int16_t'),
+    'param_stall_mode': (0x0c, 'uint16_t'),
+    'param_stall_cur_A': (0x0d, 'float'),
+    'param_stall_pos_err_rad': (0x0e, 'float'),
+    'param_ud_cal_set': (0x14, 'float'),
+    'param_motion_dir': (0x15, 'float'),
+    'param_encoder_calibtate_official_ud_cal_set': (0x17, 'float'),
+    'param_elec_offset_err_deg': (0x19, 'float'),
+    'motor_param_R': (0x29, 'float'),
+    'motor_param_L': (0x2a, 'float'),
+    'motor_param_Ke': (0x2b, 'float'),
+    'controller_param_en_feedforward_idiq': (0x42, 'uint16_t'),
+    'controller_param_en_feedforward_uduq': (0x43, 'uint16_t'),
+    'controller_pos_loop_pid_param_kp': (0x46, 'float'),
+    'controller_spd_loop_pid_param_kp': (0x56, 'float'),
+    'controller_spd_loop_pid_param_ki': (0x57, 'float'),
+    'controller_spd_loop_pid_param_kc': (0x59, 'float'),
+    'controller_spd_loop_pid_fal_param_en': (0x5e, 'uint16_t'),
+    'controller_spd_loop_pid_fal_param_a': (0x5f, 'float'),
+    'controller_spd_loop_pid_fal_param_zoom': (0x61, 'float'),
+    'controller_cur_loop_pid_param_kp': (0x66, 'float'),
+    'controller_cur_loop_pid_param_ki': (0x67, 'float'),
+    'controller_cur_loop_pid_param_kc': (0x69, 'float'),
+    'controller_cur_loop_pid_fal_param_en': (0x6e, 'uint16_t'),
+    'controller_cur_loop_pid_fal_param_a': (0x6f, 'float'),
+    'controller_cur_loop_pid_fal_param_zoom': (0x71, 'float'),
+    'controller_leso_param_b0k': (0x74, 'float'),
+    'controller_leso_param_z3k': (0x76, 'float'),
+    'controller_leso_param_wp': (0x77, 'float'),
+    'controller_leso_param_ws': (0x78, 'float'),
+    'controller_leso_param_wd': (0x79, 'float'),
+    'controller_fwc_param_en': (0x7a, 'uint16_t'),
+    'controller_fwc_param_I_max': (0x7b, 'float'),
+    'controller_fwc_param_wm_base': (0x7f, 'float'),
+    'controller_cur_filter_param_en': (0x80, 'uint16_t'),
+    'controller_cur_filter_param_fc': (0x82, 'float'),
+    'protection_param_protect_en': (0xad, 'uint16_t'),
+    'protection_param_prt_peak_cur_A': (0xb3, 'float'),
+    'protection_param_prt_continuous_cur_A': (0xb4, 'float'),
+    'protection_param_prt_continuous_time_s': (0xb5, 'float'),
+    'protection_param_prt_over_speed_rad_s': (0xb6, 'float'),
+    'protection_param_prt_over_speed_time_s': (0xb7, 'float'),
+    'protection_param_prt_track_max_err': (0xbb, 'float'),
+    'protection_param_prt_track_err_time': (0xbc, 'float'),
+    'protection_param_power_voltage_min': (0xbd, 'float'),
+    'protection_param_mcu_temp_max': (0xbe, 'float'),
+    'step_controller_param_subdivision': (0xc8, 'uint16_t'),
+    'zazen_param_zazen_en': (0xd9, 'uint16_t'),
+    'zazen_param_zazen_trigger_time_s': (0xda, 'float'),
+    'zazen_param_zazen_gain_spd_kp': (0xdc, 'float'),
+    'zazen_param_zazen_gain_spd_ki': (0xdd, 'float'),
+    'zazen_param_zazen_gain_cur_kp': (0xde, 'float'),
+    'zazen_param_zazen_gain_cur_ki': (0xdf, 'float'),
+    'protection_param_prt_continuous_clear_time_s': (0xe3, 'float'),
+}
+
+SYS_PARAMS_BY_LOWER = {k.lower(): (k, pid, vtype)
+                       for k, (pid, vtype) in SYS_PARAMS.items()}
+SYS_PARAMS_BY_ID = {pid: (k, vtype) for k, (pid, vtype) in SYS_PARAMS.items()}
 
 
 def crc8(data):
@@ -255,3 +362,85 @@ def decode_float(payload):
 def is_near_zero_calibration(value):
     return value is not None and abs(float(value)) <= CALIBRATION_NEAR_ZERO \
         + 1e-6
+
+
+def normalize_param_type(value_type):
+    key = str(value_type or '').strip().lower()
+    canonical = PARAM_TYPE_ALIASES.get(key)
+    if canonical is None:
+        raise ValueError("unsupported motor param type %r" % (value_type,))
+    return canonical
+
+
+def lookup_sys_param(name_or_id):
+    """Look up (canonical_name, param_id, value_type) by name or numeric ID."""
+    if isinstance(name_or_id, int) and not isinstance(name_or_id, bool):
+        pid = int(name_or_id)
+        entry = SYS_PARAMS_BY_ID.get(pid)
+        if entry is None:
+            raise ValueError("unknown motor param id 0x%02x (%d)" % (pid, pid))
+        return entry[0], pid, entry[1]
+    key = str(name_or_id or '').strip().lower()
+    entry = SYS_PARAMS_BY_LOWER.get(key)
+    if entry is None:
+        raise ValueError("unknown motor param %r" % (name_or_id,))
+    return entry
+
+
+def encode_param_value(value, value_type):
+    vtype = normalize_param_type(value_type)
+    fmt, _width = PARAM_TYPE_FORMATS[vtype]
+    if vtype == 'float':
+        fval = float(value)
+        if not math.isfinite(fval):
+            raise ValueError("motor param float value must be finite")
+        return struct.pack(fmt, fval)
+    ival = int(round(float(value))) if isinstance(value, str) else int(value)
+    try:
+        return struct.pack(fmt, ival)
+    except struct.error as exc:
+        raise ValueError("value %r out of range for %s: %s"
+                         % (value, vtype, exc))
+
+
+def decode_param_value(payload, value_type='float'):
+    payload = bytes(payload or b'')
+    if payload == bytes((SYS_PARAM_UNREADABLE,)):
+        raise ValueError("parameter not readable (0xaf)")
+    vtype = normalize_param_type(value_type)
+    fmt, width = PARAM_TYPE_FORMATS[vtype]
+    if len(payload) != width:
+        raise ValueError("expected %d bytes for %s, got %s"
+                         % (width, vtype, payload.hex(' ') or '(empty)'))
+    return struct.unpack(fmt, payload)[0]
+
+
+def param_values_match(actual, expected, value_type='float', tol=1e-6):
+    if actual is None or expected is None:
+        return False
+    vtype = normalize_param_type(value_type)
+    if vtype == 'float':
+        a = struct.unpack('<f', struct.pack('<f', float(actual)))[0]
+        b = struct.unpack('<f', struct.pack('<f', float(expected)))[0]
+        return abs(a - b) <= max(tol, tol * max(abs(a), abs(b)))
+    return int(actual) == int(expected)
+
+
+def build_sys_param_read(param_id):
+    pid = int(param_id)
+    if not (0 <= pid <= 0xff):
+        raise ValueError("motor param id out of range: %r" % (param_id,))
+    return (0x00, FUNC_SYS_PARAM, SYS_PARAM_READ, pid)
+
+
+def build_sys_param_write(param_id, value, value_type='float'):
+    pid = int(param_id)
+    if not (0 <= pid <= 0xff):
+        raise ValueError("motor param id out of range: %r" % (param_id,))
+    if pid in BLOCKED_WRITE_PARAM_IDS:
+        name = SYS_PARAMS_BY_ID.get(pid, ('0x%02x' % pid,))[0]
+        raise ValueError(
+            "writing motor param 0x%02x (%s) is blocked for safety"
+            % (pid, name))
+    raw = encode_param_value(value, value_type)
+    return bytes((0x00, FUNC_SYS_PARAM, SYS_PARAM_WRITE, pid)) + raw
