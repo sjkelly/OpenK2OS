@@ -1121,7 +1121,13 @@ class NativeHelpersLifecycleTest(unittest.TestCase):
     def test_helixscreen_plugins_dir_ensured(self):
         self.assertIn('${HELIX_PD_HELIX}/plugins', self._text("system/helixscreen.init"))
         self.assertIn('/plugins', self._text("system/helixscreen/hooks-k2-openklipper.sh"))
-        self.assertIn('mkdir -p "$CONF/helixscreen/plugins"', self._text("install.sh"))
+        inst = self._text("install.sh")
+        self.assertIn('mkdir -p "$CONF/helixscreen/plugins"', inst)
+        self.assertIn('cp "$BUILD/system/helixscreen.init" /etc/init.d/helixscreen', inst)
+        self.assertIn(
+            'cp "$BUILD/system/helixscreen/hooks-k2-openklipper.sh" /mnt/UDISK/helixscreen/platform/hooks.sh',
+            inst,
+        )
 
     def test_assemble_places_native_binaries(self):
         text = self._text("tools/assemble.py")

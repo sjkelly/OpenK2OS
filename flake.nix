@@ -493,6 +493,8 @@
               system/k2cam.init \
               system/k2busd.init \
               system/moonraker-mainline.init \
+              system/helixscreen.init \
+              system/helixscreen/hooks-k2-openklipper.sh \
               system/bin/sudo \
               system/bin/systemctl \
               system/bin/shutdown \

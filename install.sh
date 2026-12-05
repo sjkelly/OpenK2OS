@@ -682,6 +682,16 @@ chmod 755 /mnt/UDISK/harkscreen/start.sh
 if [ -d "$CONF/helixscreen" ]; then
     mkdir -p "$CONF/helixscreen/plugins"
 fi
+if [ -d /mnt/UDISK/helixscreen ]; then
+    if [ -f "$BUILD/system/helixscreen.init" ]; then
+        cp "$BUILD/system/helixscreen.init" /etc/init.d/helixscreen
+        chmod 755 /etc/init.d/helixscreen
+    fi
+    if [ -d /mnt/UDISK/helixscreen/platform ] && [ -f "$BUILD/system/helixscreen/hooks-k2-openklipper.sh" ]; then
+        cp "$BUILD/system/helixscreen/hooks-k2-openklipper.sh" /mnt/UDISK/helixscreen/platform/hooks.sh
+        chmod 755 /mnt/UDISK/helixscreen/platform/hooks.sh
+    fi
+fi
 if [ -f "$BUILD/system/k2cam.init" ]; then
     cp "$BUILD/system/k2cam.init" /etc/init.d/k2cam
     chmod 755 /etc/init.d/k2cam

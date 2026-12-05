@@ -252,7 +252,32 @@ Every change in this plan must satisfy all of the following before commit:
 | **D2** | K2 Pro (`F012`) & K2 Plus `structure_version=1` | Hardware definitions and `make_k2pro_cfg.py` generator for F012 (`300×300×300`) and revised F008 `structure_version=1` board pinouts; waiting on hardware access. |
 | **D3** | Cartographer v3/v4 probe support | Requires `usb_bridge_new` / USB serial helper and `is_non_critical` MCU patch from `k2-improvements/features/cartographer`. |
 | **D4** | PC bed-shimming calculator (`bedlevel.py`) | Optional workstation script that reads a Moonraker bed mesh and computes physical foil/tape shim thickness per grid point (`k2-improvements/tools/bedlevel.py`). |
-| **D5** | Intentionally omitted / replaced features | On-board Creality closed AI (`EMdetection`/`yolo_attention`, replaced by external AI / `k2cam`), cached `MESH_IF_NEEDED` (replaced by validated adaptive mesh with contamination guard), Entware/Fluidd/Obico/Tailscale overlays (replaced by declarative Nix deploy + Mainsail + HelixScreen), and stock MCU firmware sources. |
+| **D5** | Stock `1.1.8.0` FOC servo tuning params (`motor_control.cfg`) | Live stock FW `1.1.8.0` (`v1.1.260206`) splits `[motor_control]` into `motor_control.cfg` with per-axis FOC PID/LESO gains and switches `MOTOR_SYS_PARAM ID=70` (`300` during homing, `100` during printing). Needs protocol decode and supervised motor testing before porting into `k2_motor_bus`. |
+| **D6** | Intentionally omitted / replaced features | On-board Creality closed AI (`EMdetection`/`yolo_attention`, replaced by external AI / `k2cam`), cached `MESH_IF_NEEDED` (replaced by validated adaptive mesh with contamination guard), Entware/Fluidd/Obico/Tailscale overlays (replaced by declarative Nix deploy + Mainsail + HelixScreen), and stock MCU firmware sources. |
+
+---
+
+## Live Printer Audit (`192.168.1.146`, Stock `1.1.8.0` & Deployed OpenKlipper)
+
+Audited on 2026-12-05 prior to deploy:
+
+- **Deployed OpenKlipper (`88fd1c7`)**: `k2-openklipper.cfg`, `nginx.conf`,
+  `moonraker-mainline.init`, `k2busd.init`, `k2cam.init`, `wifi-open.init`,
+  `tune-open.init`, and `printer-overrides.cfg` matched the repository with zero
+  functional drift.
+- **Drift caught & fixed**: `/etc/init.d/helixscreen` and
+  `/mnt/UDISK/helixscreen/platform/hooks.sh` were one commit behind because
+  `install.sh` did not refresh them on updates. `install.sh` now syncs both
+  declaratively whenever `/mnt/UDISK/helixscreen` is installed.
+- **Live stock `1.1.8.0` (`F008_CR0CN240319C13`) vs public `K2_Series_Klipper`**:
+  - Confirmed `M141` exhaust-vs-PTC interlock (stock `1.1.8.0` explicitly zeroes
+    `chamber_fan` / `fan1` when `S > 40`, matching our M4 fix).
+  - Confirmed `END_PRINT_Z_SAFE` (+2 mm Z hop, already in our `END_PRINT`).
+  - Confirmed `1.1.8.0` `input_shaper` defaults (`50.8 / 23.6`, already in
+    `make_k2plus_cfg.py`) and `gcode_arcs` tightening (`0.012`, superseded by our
+    accuracy-bounded `max_deviation: 0.01`).
+  - Noted new `motor_control.cfg` FOC PID/LESO parameters & `MOTOR_SYS_PARAM ID=70`
+    homing toggle (tracked in D5 above).
 
 ---
 
