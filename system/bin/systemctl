@@ -189,14 +189,53 @@ case "$cmd" in
                 echo "$astate"
                 echo "$sstate"
             else
-                case "$props" in
-                    *ActiveState*) echo "ActiveState=$astate" ;;
-                esac
-                case "$props" in
-                    *SubState*) echo "SubState=$sstate" ;;
-                esac
+                old_ifs=$IFS
+                IFS=,
+                for prop in $props; do
+                    case "$prop" in
+                        ActiveState) echo "ActiveState=$astate" ;;
+                        SubState) echo "SubState=$sstate" ;;
+                        Description) echo "Description=K2-OpenKlipper $(strip_suffix "$raw_svc")" ;;
+                        User) echo "User=root" ;;
+                        FragmentPath) echo "FragmentPath=/etc/init.d/$(strip_suffix "$raw_svc")" ;;
+                        *) echo "${prop}=" ;;
+                    esac
+                done
+                IFS=$old_ifs
             fi
         done
+        ;;
+    status)
+        target=${1:-}
+        [ -n "$target" ] || exit 2
+        unit=""
+        if [ -n "${OKL_SHIM_STATE_DIR:-}" ] && [ -f "$OKL_SHIM_STATE_DIR/pid.$target" ]; then
+            unit=$(cat "$OKL_SHIM_STATE_DIR/pid.$target")
+        elif [ -r "$KLIPPY_PID" ] && [ "$(cat "$KLIPPY_PID" 2>/dev/null || true)" = "$target" ]; then
+            unit="klipper.service"
+        elif [ -r "/proc/$target/cmdline" ]; then
+            cmd_text=$(tr '\0' ' ' < "/proc/$target/cmdline" 2>/dev/null || true)
+            case "$cmd_text" in
+                *klippy.py*) unit="klipper.service" ;;
+                *moonraker.py*) unit="moonraker.service" ;;
+                *k2busd*) unit="klipper-k2busd.service" ;;
+                *k2cam*) unit="webcamd.service" ;;
+                *helix-screen*|*harkscreen*) unit="KlipperScreen.service" ;;
+            esac
+        fi
+        if [ -z "$unit" ]; then
+            unit="$(strip_suffix "$target").service"
+        fi
+        svc_name=$(strip_suffix "$unit")
+        if is_running "$svc_name"; then
+            echo "* ${unit} - K2-OpenKlipper ${svc_name}"
+            echo "   Active: active (running)"
+            exit 0
+        else
+            echo "* ${unit} - K2-OpenKlipper ${svc_name}"
+            echo "   Active: inactive (dead)"
+            exit 3
+        fi
         ;;
     start|stop|restart)
         [ $# -ge 1 ] || { echo "systemctl $cmd requires a service name" >&2; exit 2; }

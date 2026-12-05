@@ -1196,6 +1196,22 @@ class MoonrakerMachineShimsTest(unittest.TestCase):
             )
             self.assertEqual(virt.stdout.strip(), "none")
 
+            # systemctl status <pid> + show -p <props> (without --value) for Moonraker extract_service_info
+            (state / "pid.22981").write_text("klipper.service\n", encoding="utf-8")
+            st_res = subprocess.run(
+                [str(bin_dir / "systemctl"), "status", "22981"],
+                env=env, capture_output=True, text=True, check=True,
+            )
+            self.assertEqual(st_res.stdout.split(maxsplit=2)[1], "klipper.service")
+            prop_res = subprocess.run(
+                [str(bin_dir / "systemctl"), "show", "-p",
+                 "Description,User,ExecStart", "klipper.service"],
+                env=env, capture_output=True, text=True, check=True,
+            )
+            self.assertIn("Description=K2-OpenKlipper klipper", prop_res.stdout)
+            self.assertIn("User=root", prop_res.stdout)
+            self.assertIn("ExecStart=", prop_res.stdout)
+
     def test_moonraker_conf_init_and_install_wire_systemd_cli(self):
         conf = (ROOT / "system" / "moonraker-mainline.conf").read_text(encoding="utf-8")
         self.assertIn("provider: systemd_cli", conf)

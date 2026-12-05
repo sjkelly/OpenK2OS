@@ -278,6 +278,19 @@ Audited on 2026-12-05 prior to deploy:
     accuracy-bounded `max_deviation: 0.01`).
   - Noted new `motor_control.cfg` FOC PID/LESO parameters & `MOTOR_SYS_PARAM ID=70`
     homing toggle (tracked in D5 above).
+- **Post-deploy live verification (`192.168.1.146`, 2026-12-05):**
+  - Klipper `ready`, `motors_ready: True`, zero errors in `klippy.log`.
+  - `output_pin extruder_fan` (`0.0`), `temperature_sensor mcu_temp` (`33.3 °C`,
+    GD32F303XE), `temperature_sensor nozzle_mcu_temp` (`52.2 °C`, GD32F303XB),
+    `screws_tilt_adjust`, `k2_z_align` (`retries=5, retry_tolerance=10`),
+    `extruder` (`390 °C`, `high_temp_value=280`, `pid_kp_high_temp=16.443`),
+    `heater_bed` (`135 °C`), `[printer]` (`30000 / 30 / 1000`) all verified live.
+  - Webhooks `force_stop_homing` (`can_force_stop_homing: True`) and
+    `zdown_force_stop` verified non-destructive via `/tmp/klippy_uds`.
+  - Moonraker `systemd_cli` provider reporting `klipper`, `moonraker`,
+    `klipper-k2busd`, `webcamd`, and `KlipperScreen` as `active / running`.
+  - SSH password login kept enabled (`PasswordAuth=on`, `RootPasswordAuth=on`);
+    `harden-open.sh audit` passed cleanly.
 
 ---
 
