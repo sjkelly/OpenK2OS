@@ -1,8 +1,8 @@
-# heaters: optional high-temp PID gain set above high_temp_value
+# heaters & pid_calibrate: optional high-temp PID gain set above high_temp_value
 
 --- a/extras/heaters.py
 +++ b/extras/heaters.py
-@@ -196,6 +196,16 @@
+@@ -196,6 +196,20 @@
          self.Kp = config.getfloat('pid_Kp') / PID_PARAM_BASE
          self.Ki = config.getfloat('pid_Ki') / PID_PARAM_BASE
          self.Kd = config.getfloat('pid_Kd') / PID_PARAM_BASE
@@ -11,23 +11,70 @@
 +        self.high_temp_value = config.getfloat('high_temp_value', 280.)
 +        kp_high = config.getfloat('pid_Kp_high_temp', None)
 +        self.high_gains = None
++        self.temp_integ_max_high = 0.
 +        if kp_high is not None:
++            ki_high = config.getfloat('pid_Ki_high_temp') / PID_PARAM_BASE
 +            self.high_gains = (
 +                kp_high / PID_PARAM_BASE,
-+                config.getfloat('pid_Ki_high_temp') / PID_PARAM_BASE,
++                ki_high,
 +                config.getfloat('pid_Kd_high_temp') / PID_PARAM_BASE)
++            if ki_high:
++                self.temp_integ_max_high = self.heater_max_power / ki_high
          self.min_deriv_time = heater.get_smooth_time()
          self.temp_integ_max = 0.
          if self.Ki:
-@@ -218,7 +228,10 @@
-         temp_integ = self.prev_temp_integ + temp_err * time_diff
-         temp_integ = max(0., min(self.temp_integ_max, temp_integ))
-         # Calculate output
--        co = self.Kp*temp_err + self.Ki*temp_integ - self.Kd*temp_deriv
+@@ -213,12 +227,17 @@
+         else:
+             temp_deriv = (self.prev_temp_deriv * (self.min_deriv_time-time_diff)
+                           + temp_diff) / self.min_deriv_time
 +        kp, ki, kd = self.Kp, self.Ki, self.Kd
++        temp_integ_max = self.temp_integ_max
 +        if self.high_gains is not None and target_temp > self.high_temp_value:
 +            kp, ki, kd = self.high_gains
++            temp_integ_max = self.temp_integ_max_high
+         # Calculate accumulated temperature "error"
+         temp_err = target_temp - temp
+         temp_integ = self.prev_temp_integ + temp_err * time_diff
+-        temp_integ = max(0., min(self.temp_integ_max, temp_integ))
++        temp_integ = max(0., min(temp_integ_max, temp_integ))
+         # Calculate output
+-        co = self.Kp*temp_err + self.Ki*temp_integ - self.Kd*temp_deriv
 +        co = kp*temp_err + ki*temp_integ - kd*temp_deriv
          #logging.debug("pid: %f@%.3f -> diff=%f deriv=%f err=%f integ=%f co=%d",
          #    temp, read_time, temp_diff, temp_deriv, temp_err, temp_integ, co)
          bounded_co = max(0., min(self.heater_max_power, co))
+--- a/extras/pid_calibrate.py
++++ b/extras/pid_calibrate.py
+@@ -43,17 +43,25 @@
+         # Log and report results
+         Kp, Ki, Kd = calibrate.calc_final_pid()
+         logging.info("Autotune: final: Kp=%f Ki=%f Kd=%f", Kp, Ki, Kd)
+-        gcmd.respond_info(
+-            "PID parameters: pid_Kp=%.3f pid_Ki=%.3f pid_Kd=%.3f\n"
+-            "The SAVE_CONFIG command will update the printer config file\n"
+-            "with these parameters and restart the printer." % (Kp, Ki, Kd))
+         # Store results for SAVE_CONFIG
+         cfgname = heater.get_name()
+         configfile = self.printer.lookup_object('configfile')
++        # K2 OpenKlipper: when calibrating above high_temp_value, save into
++        # pid_*_high_temp instead of overwriting the normal PID gains.
++        high_thresh = getattr(old_control, 'high_temp_value', None)
++        high_configured = getattr(old_control, 'high_gains', None) is not None
++        use_high = (high_thresh is not None and target > high_thresh
++                    and (high_configured or cfgname == 'extruder'))
++        suffix = '_high_temp' if use_high else ''
++        gcmd.respond_info(
++            "PID parameters: pid_Kp%s=%.3f pid_Ki%s=%.3f pid_Kd%s=%.3f\n"
++            "The SAVE_CONFIG command will update the printer config file\n"
++            "with these parameters and restart the printer."
++            % (suffix, Kp, suffix, Ki, suffix, Kd))
+         configfile.set(cfgname, 'control', 'pid')
+-        configfile.set(cfgname, 'pid_Kp', "%.3f" % (Kp,))
+-        configfile.set(cfgname, 'pid_Ki', "%.3f" % (Ki,))
+-        configfile.set(cfgname, 'pid_Kd', "%.3f" % (Kd,))
++        configfile.set(cfgname, 'pid_Kp' + suffix, "%.3f" % (Kp,))
++        configfile.set(cfgname, 'pid_Ki' + suffix, "%.3f" % (Ki,))
++        configfile.set(cfgname, 'pid_Kd' + suffix, "%.3f" % (Kd,))
+ 
+ TUNE_PID_DELTA = 2.5
+ 

@@ -161,13 +161,13 @@ pid_kp: 14.296
 pid_ki: 1.271
 pid_kd: 40.206
 """),
-    ("extruder high-temp PID comments: stock K2 Plus values above 280C",
-     """#pid_Kp_high_temp: 32.827
-#pid_Ki_high_temp: 3.367
-#pid_Kd_high_temp: 80.016
-""", """#pid_Kp_high_temp: 16.443
-#pid_Ki_high_temp: 1.370
-#pid_Kd_high_temp: 49.329
+    ("extruder high-temp PID: stock K2 Plus values above 280C",
+     """pid_Kp_high_temp: 32.827
+pid_Ki_high_temp: 3.367
+pid_Kd_high_temp: 80.016
+""", """pid_Kp_high_temp: 16.443
+pid_Ki_high_temp: 1.370
+pid_Kd_high_temp: 49.329
 """),
     ("input shaper: stock K2 Plus 1.1.8.0 defaults (run SHAPER_CALIBRATE to tune)",
      """[input_shaper]

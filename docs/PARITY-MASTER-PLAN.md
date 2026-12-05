@@ -98,7 +98,7 @@ Every change in this plan must satisfy all of the following before commit:
   - **Verification:** Unit tests verifying `SILENT_MODE` state and `M204` behavior
     after `END_PRINT`, `CANCEL_PRINT`, and `START_PRINT`.
 
-- [ ] **H5 — Complete high-temp extruder PID (`>280 °C`) support**
+- [x] **H5 — Complete high-temp extruder PID (`>280 °C`) support**
   - **Source:** `K2_Series_Klipper` (`heaters.py`, `pid_calibrate.py`, `printer.cfg`).
   - **Gap:** `patches/klipper/0004-heaters-high-temp-pid.patch` patches `heaters.py`
     partially (leaves `temp_integ_max` tied to normal `Ki`, does not patch

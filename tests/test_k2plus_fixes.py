@@ -66,10 +66,11 @@ class K2PlusConfigFixesTest(unittest.TestCase):
         self.assertEqual(self.cfg.count("345 - total"), 2)
         self.assertNotIn("250 - total", self.cfg)
 
-    def test_extruder_high_temp_pid_comments_match_k2plus(self):
-        self.assertIn("#pid_Kp_high_temp: 16.443", self.cfg)
-        self.assertIn("#pid_Ki_high_temp: 1.370", self.cfg)
-        self.assertIn("#pid_Kd_high_temp: 49.329", self.cfg)
+    def test_extruder_high_temp_pid_values_match_k2plus(self):
+        self.assertIn("high_temp_value: 280", self.cfg)
+        self.assertIn("pid_Kp_high_temp: 16.443", self.cfg)
+        self.assertIn("pid_Ki_high_temp: 1.370", self.cfg)
+        self.assertIn("pid_Kd_high_temp: 49.329", self.cfg)
 
     def test_extruder_fan_defined_and_toggled_in_both_configs(self):
         for path in (
