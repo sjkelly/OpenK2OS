@@ -153,10 +153,12 @@ def main() -> int:
         f"{env_str} sh {REMOTE_STAGE}/install.sh {mode_flag}--from-dir {REMOTE_STAGE}"
     )
 
-    # 2. Stage bundle via rsync (or preview with --dry-run)
+    # 2. Stage bundle via rsync (or preview with --dry-run).
+    # Use --checksum because /nix/store files share epoch mtime (1970-01-01); without it,
+    # same-size edits (e.g. page-aligned stripped ELFs or fixed-width config tweaks) would be skipped.
     rsync_cmd = [
         "rsync",
-        "-az",
+        "-azc",
         "--delete",
         "--stats",
         "-e", rsync_rsh(args.port),
