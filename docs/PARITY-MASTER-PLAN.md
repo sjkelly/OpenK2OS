@@ -162,7 +162,7 @@ Every change in this plan must satisfy all of the following before commit:
   - **Verification:** Unit test exercising drip-move preemption + status field;
     live query of `webhooks` status on `192.168.1.146`.
 
-- [ ] **M3 — Moonraker `[machine]` service control & host power shims for OpenWrt `procd`**
+- [x] **M3 — Moonraker `[machine]` service control & host power shims for OpenWrt `procd`**
   - **Source:** `k2-improvements` (`features/moonraker-services`).
   - **Plan:** Inspect Creality Moonraker's `SupervisordProvider` on `192.168.1.146`
     and ship shellcheck-clean OpenWrt wrapper shims under `system/bin/` deployed

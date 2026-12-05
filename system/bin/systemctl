@@ -1,0 +1,225 @@
+#!/bin/sh
+# OpenWrt procd shim for Moonraker's SystemdCliProvider (provider: systemd_cli).
+#
+# Exposes K2-OpenKlipper services under names matching Moonraker's
+# ALLOWED_SERVICES prefix filter:
+#   klipper          -> mainline Klipper (switch-to-mainline.sh)
+#   moonraker        -> /etc/init.d/moonraker-mainline
+#   klipper-k2busd   -> /etc/init.d/k2busd
+#   webcamd          -> /etc/init.d/k2cam
+#   KlipperScreen    -> /etc/init.d/helixscreen (if installed)
+set -eu
+
+BUILD=/mnt/UDISK/k2-mainline-20260729-v62
+FLAGS=/mnt/UDISK/.system
+KLIPPY_PID=/var/run/klippy_mainline.pid
+
+strip_suffix() {
+    printf '%s\n' "${1%.service}"
+}
+
+available_services() {
+    if [ -n "${OKL_SHIM_STATE_DIR:-}" ]; then
+        if [ -f "$OKL_SHIM_STATE_DIR/services.list" ]; then
+            cat "$OKL_SHIM_STATE_DIR/services.list"
+        else
+            printf '%s\n' klipper moonraker klipper-k2busd webcamd KlipperScreen
+        fi
+        return 0
+    fi
+    printf '%s\n' klipper moonraker
+    [ -x /etc/init.d/k2busd ] && printf '%s\n' klipper-k2busd
+    [ -x /etc/init.d/k2cam ] && printf '%s\n' webcamd
+    [ -x /etc/init.d/helixscreen ] && printf '%s\n' KlipperScreen
+    return 0
+}
+
+is_running() {
+    svc=$(strip_suffix "$1")
+    if [ -n "${OKL_SHIM_STATE_DIR:-}" ]; then
+        [ -f "$OKL_SHIM_STATE_DIR/$svc.running" ]
+        return $?
+    fi
+    case "$svc" in
+        klipper)
+            [ -r "$KLIPPY_PID" ] || return 1
+            pid=$(cat "$KLIPPY_PID" 2>/dev/null || true)
+            [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+            ;;
+        moonraker)
+            [ -x /etc/init.d/moonraker-mainline ] \
+                && /etc/init.d/moonraker-mainline running >/dev/null 2>&1
+            ;;
+        klipper-k2busd)
+            pidof k2busd >/dev/null 2>&1
+            ;;
+        webcamd)
+            pidof k2cam >/dev/null 2>&1
+            ;;
+        KlipperScreen)
+            pidof helix-screen >/dev/null 2>&1 || pidof harkscreen >/dev/null 2>&1
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+resolve_stage_cfg() {
+    if [ -r "$FLAGS/stage-cfg" ]; then
+        cfg=$(tr -d '\r\n' < "$FLAGS/stage-cfg")
+        [ -n "$cfg" ] && [ -f "$BUILD/config/$cfg" ] && { printf '%s\n' "$cfg"; return 0; }
+    fi
+    if [ -r /etc/rc.local ]; then
+        cfg=$(sed -n 's/.*switch-to-mainline\.sh[[:space:]]\{1,\}\(mainline_stage2[a-z0-9_]*\.cfg\).*/\1/p' /etc/rc.local | head -n 1)
+        [ -n "$cfg" ] && [ -f "$BUILD/config/$cfg" ] && { printf '%s\n' "$cfg"; return 0; }
+    fi
+    printf '%s\n' "mainline_stage2.cfg"
+}
+
+do_service_action() {
+    action=$1
+    svc=$(strip_suffix "$2")
+
+    if [ -n "${OKL_SHIM_STATE_DIR:-}" ]; then
+        echo "$action $svc" >> "$OKL_SHIM_STATE_DIR/actions.log"
+        case "$action" in
+            start|restart) : > "$OKL_SHIM_STATE_DIR/$svc.running" ;;
+            stop) rm -f "$OKL_SHIM_STATE_DIR/$svc.running" ;;
+        esac
+        return 0
+    fi
+
+    case "$svc" in
+        klipper)
+            case "$action" in
+                stop)
+                    if [ -r "$KLIPPY_PID" ]; then
+                        kill "$(cat "$KLIPPY_PID")" 2>/dev/null || true
+                    fi
+                    rm -f "$KLIPPY_PID" /tmp/klippy_uds
+                    ;;
+                start|restart)
+                    cfg=$(resolve_stage_cfg)
+                    sh "$BUILD/switch-to-mainline.sh" "$cfg"
+                    ;;
+            esac
+            ;;
+        moonraker)
+            case "$action" in
+                restart)
+                    # Background restart so Moonraker finishes sending its HTTP response.
+                    (sleep 1; /etc/init.d/moonraker-mainline restart) >/dev/null 2>&1 &
+                    ;;
+                start|stop)
+                    /etc/init.d/moonraker-mainline "$action"
+                    ;;
+            esac
+            ;;
+        klipper-k2busd)
+            [ -x /etc/init.d/k2busd ] && /etc/init.d/k2busd "$action"
+            ;;
+        webcamd)
+            [ -x /etc/init.d/k2cam ] && /etc/init.d/k2cam "$action"
+            ;;
+        KlipperScreen)
+            [ -x /etc/init.d/helixscreen ] && /etc/init.d/helixscreen "$action"
+            ;;
+        *)
+            echo "Unknown service: $svc" >&2
+            return 1
+            ;;
+    esac
+}
+
+cmd=${1:-}
+[ -n "$cmd" ] || { echo "usage: systemctl <list-units|show|start|stop|restart|reboot|poweroff> ..." >&2; exit 2; }
+shift
+
+case "$cmd" in
+    list-units)
+        for svc in $(available_services); do
+            if is_running "$svc"; then
+                echo "${svc}.service loaded active running K2-OpenKlipper ${svc}"
+            else
+                echo "${svc}.service loaded inactive dead K2-OpenKlipper ${svc}"
+            fi
+        done
+        ;;
+    show)
+        value_only=0
+        props=""
+        while [ $# -gt 0 ]; do
+            case "$1" in
+                -p)
+                    shift
+                    props=${1:-}
+                    [ $# -gt 0 ] && shift
+                    ;;
+                --property=*)
+                    props=${1#--property=}
+                    shift
+                    ;;
+                --value)
+                    value_only=1
+                    shift
+                    ;;
+                -*)
+                    shift
+                    ;;
+                *)
+                    break
+                    ;;
+            esac
+        done
+        first=1
+        for raw_svc in "$@"; do
+            if [ "$first" = 0 ]; then
+                echo ""
+            fi
+            first=0
+            if is_running "$raw_svc"; then
+                astate="active"
+                sstate="running"
+            else
+                astate="inactive"
+                sstate="dead"
+            fi
+            if [ "$value_only" = 1 ]; then
+                echo "$astate"
+                echo "$sstate"
+            else
+                case "$props" in
+                    *ActiveState*) echo "ActiveState=$astate" ;;
+                esac
+                case "$props" in
+                    *SubState*) echo "SubState=$sstate" ;;
+                esac
+            fi
+        done
+        ;;
+    start|stop|restart)
+        [ $# -ge 1 ] || { echo "systemctl $cmd requires a service name" >&2; exit 2; }
+        do_service_action "$cmd" "$1"
+        ;;
+    is-active)
+        [ $# -ge 1 ] || exit 3
+        if is_running "$1"; then
+            echo "active"
+            exit 0
+        else
+            echo "inactive"
+            exit 3
+        fi
+        ;;
+    reboot)
+        exec "$(dirname "$0")/shutdown" -r now
+        ;;
+    poweroff)
+        exec "$(dirname "$0")/shutdown" now
+        ;;
+    *)
+        echo "Unsupported systemctl command: $cmd" >&2
+        exit 1
+        ;;
+esac

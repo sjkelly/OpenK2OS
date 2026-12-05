@@ -1,0 +1,28 @@
+#!/bin/sh
+# Minimal shutdown shim for Moonraker host reboot/poweroff on OpenWrt.
+set -eu
+
+REBOOT=0
+for arg in "$@"; do
+    case "$arg" in
+        -r|--reboot) REBOOT=1 ;;
+        -h|-P|--poweroff|--halt) REBOOT=0 ;;
+    esac
+done
+
+if [ -n "${OKL_SHIM_STATE_DIR:-}" ]; then
+    if [ "$REBOOT" = 1 ]; then
+        echo "reboot" >> "$OKL_SHIM_STATE_DIR/actions.log"
+    else
+        echo "poweroff" >> "$OKL_SHIM_STATE_DIR/actions.log"
+    fi
+    exit 0
+fi
+
+# Delay 1 s in background so Moonraker can finish sending its HTTP reply.
+if [ "$REBOOT" = 1 ]; then
+    (sleep 1; /sbin/reboot) >/dev/null 2>&1 &
+else
+    (sleep 1; /sbin/poweroff) >/dev/null 2>&1 &
+fi
+exit 0

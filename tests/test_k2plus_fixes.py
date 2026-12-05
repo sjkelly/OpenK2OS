@@ -941,5 +941,75 @@ class NativeHelpersLifecycleTest(unittest.TestCase):
             self.assertIn(dst, text)
 
 
+class MoonrakerMachineShimsTest(unittest.TestCase):
+    def test_systemctl_list_show_actions_and_shutdown_shims(self):
+        bin_dir = ROOT / "system" / "bin"
+        with tempfile.TemporaryDirectory() as td:
+            state = pathlib.Path(td)
+            (state / "klipper.running").write_text("", encoding="utf-8")
+            (state / "moonraker.running").write_text("", encoding="utf-8")
+            env = dict(os.environ, OKL_SHIM_STATE_DIR=str(state))
+
+            # list-units matches SystemdCliProvider parser
+            lu = subprocess.run(
+                [str(bin_dir / "systemctl"), "list-units", "--all",
+                 "--type=service", "--plain", "--no-legend"],
+                env=env, capture_output=True, text=True, check=True,
+            )
+            units = [l.split()[0] for l in lu.stdout.splitlines() if ".service" in l]
+            self.assertEqual(
+                units,
+                ["klipper.service", "moonraker.service", "klipper-k2busd.service",
+                 "webcamd.service", "KlipperScreen.service"],
+            )
+
+            # show -p ActiveState,SubState --value produces blank-line-separated pairs
+            sh_res = subprocess.run(
+                [str(bin_dir / "systemctl"), "show", "-p",
+                 "ActiveState,SubState", "--value", "klipper", "webcamd"],
+                env=env, capture_output=True, text=True, check=True,
+            )
+            blocks = sh_res.stdout.strip().split("\n\n")
+            self.assertEqual(blocks, ["active\nrunning", "inactive\ndead"])
+
+            # sudo passes through flags and executes systemctl restart
+            subprocess.run(
+                [str(bin_dir / "sudo"), "-S", str(bin_dir / "systemctl"),
+                 "restart", "webcamd"],
+                env=env, capture_output=True, text=True, check=True,
+            )
+            self.assertTrue((state / "webcamd.running").exists())
+            subprocess.run(
+                [str(bin_dir / "sudo"), str(bin_dir / "shutdown"), "-r", "now"],
+                env=env, capture_output=True, text=True, check=True,
+            )
+            subprocess.run(
+                [str(bin_dir / "sudo"), str(bin_dir / "shutdown"), "now"],
+                env=env, capture_output=True, text=True, check=True,
+            )
+            actions = (state / "actions.log").read_text(encoding="utf-8").splitlines()
+            self.assertEqual(actions, ["restart webcamd", "reboot", "poweroff"])
+
+            # systemd-detect-virt reports bare-metal 'none'
+            virt = subprocess.run(
+                [str(bin_dir / "systemd-detect-virt")],
+                capture_output=True, text=True, check=True,
+            )
+            self.assertEqual(virt.stdout.strip(), "none")
+
+    def test_moonraker_conf_init_and_install_wire_systemd_cli(self):
+        conf = (ROOT / "system" / "moonraker-mainline.conf").read_text(encoding="utf-8")
+        self.assertIn("provider: systemd_cli", conf)
+        init = (ROOT / "system" / "moonraker-mainline.init").read_text(encoding="utf-8")
+        self.assertIn("/mnt/UDISK/okl-bin", init)
+        inst = (ROOT / "install.sh").read_text(encoding="utf-8")
+        self.assertIn("/mnt/UDISK/okl-bin", inst)
+        self.assertIn("systemd_cli", inst)
+        self.assertIn("$FLAGS/stage-cfg", inst)
+        uninst = (ROOT / "uninstall.sh").read_text(encoding="utf-8")
+        self.assertIn("/etc/profile.d/okl-bin.sh", uninst)
+        self.assertIn("/mnt/UDISK/okl-bin", uninst)
+
+
 if __name__ == "__main__":
     unittest.main()

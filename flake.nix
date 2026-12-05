@@ -418,6 +418,10 @@
             "host/k2/k2relay"
             "system/k2cam.init"
             "system/k2busd.init"
+            "system/bin/sudo"
+            "system/bin/systemctl"
+            "system/bin/shutdown"
+            "system/bin/systemd-detect-virt"
             "host/k2/start.sh"
             "host/k2/relay.py"
           ];
@@ -489,6 +493,10 @@
               system/k2cam.init \
               system/k2busd.init \
               system/moonraker-mainline.init \
+              system/bin/sudo \
+              system/bin/systemctl \
+              system/bin/shutdown \
+              system/bin/systemd-detect-virt \
               host/k2/start.sh \
               harkscreen/start.sh; do
               if [ ! -f "${packages.bundle}/$f" ]; then
@@ -512,6 +520,10 @@
               ${./system/tune-open.init} \
               ${./system/k2cam.init} \
               ${./system/k2busd.init} \
+              ${./system/bin/sudo} \
+              ${./system/bin/systemctl} \
+              ${./system/bin/shutdown} \
+              ${./system/bin/systemd-detect-virt} \
               ${./host/k2/start.sh}
             shellcheck -S error \
               ${./install.sh} \

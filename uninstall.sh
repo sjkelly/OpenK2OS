@@ -34,7 +34,7 @@ case "$STATE" in
 esac
 
 say "Stopping the open stack"
-rm -f "$FLAGS/boot-mainline"
+rm -f "$FLAGS/boot-mainline" "$FLAGS/stage-cfg" /etc/profile.d/okl-bin.sh
 # Release /dev/ttyS5 before stock Klipper starts (older switch-to-stock.sh
 # copies do not know about k2busd)
 /etc/init.d/k2busd stop >/dev/null 2>&1 || true
@@ -77,7 +77,7 @@ fi
 
 if [ "$PURGE" = 1 ]; then
     say "Deleting the open-stack files and settings"
-    rm -rf "$BUILD" "$PDATA" /mnt/UDISK/mainsail-mainline /mnt/UDISK/harkscreen /mnt/UDISK/k2cam /mnt/UDISK/k2busd
+    rm -rf "$BUILD" "$PDATA" /mnt/UDISK/mainsail-mainline /mnt/UDISK/harkscreen /mnt/UDISK/k2cam /mnt/UDISK/k2busd /mnt/UDISK/okl-bin
 fi
 
 cat <<EOF

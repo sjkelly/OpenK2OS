@@ -18,6 +18,7 @@ start_service() {
     fi
     mkdir -p "$DATA/config" "$DATA/logs"
     procd_open_instance
+    procd_set_param env PATH="/mnt/UDISK/okl-bin:/usr/sbin:/usr/bin:/sbin:/bin"
     procd_set_param command /usr/bin/taskset 0x1 "$PROG" "$APP" -d "$DATA" -c "$CONF" -l "$LOG"
     procd_set_param respawn 3600 5 5
     procd_close_instance

@@ -485,6 +485,7 @@ cp -a "$SRC" "$BUILD"
 echo "$NEW_VERSION" > "$BUILD/VERSION"
 chmod 755 "$BUILD/switch-to-mainline.sh" "$BUILD/switch-to-stock.sh" "$BUILD/install.sh" "$BUILD/creality-update.sh" \
     "$BUILD/system/moonraker-mainline.init" "$BUILD/system/harden-open.sh" "$BUILD/system/wifi-open.init" "$BUILD/system/tune-open.init" "$BUILD/system/k2cam.init" "$BUILD/system/k2busd.init" "$BUILD/uninstall.sh" 2>/dev/null || true
+[ -d "$BUILD/system/bin" ] && chmod 755 "$BUILD/system/bin/"* 2>/dev/null || true
 [ -f "$BUILD/k2pa/k2pa" ] && chmod 755 "$BUILD/k2pa/k2pa"
 [ -f "$BUILD/host/k2/k2relay" ] && chmod 755 "$BUILD/host/k2/k2relay"
 python3 -m py_compile "$BUILD/system/moonraker-compat/update_manager.py"
@@ -523,6 +524,14 @@ if re.search(r"(?m)^\[timelapse\]", t):
     t = re.sub(r"(?ms)^\[timelapse\]\n.*?(?=^\[|\Z)", "", t)
     t = re.sub(r"\n{3,}", "\n\n", t).rstrip("\n") + "\n"
     print("    moonraker.conf: removed legacy [timelapse] section")
+# Enable OpenWrt procd shims for Moonraker [machine] service & power control
+def _enable_systemd_cli(m):
+    block = m.group(0)
+    return re.sub(r"(?m)^(provider:\s*)none\s*$", r"\1systemd_cli", block, count=1)
+t_mach = re.sub(r"(?ms)^\[machine\]\n.*?(?=^\[|\Z)", _enable_systemd_cli, t, count=1)
+if t_mach != t:
+    t = t_mach
+    print("    moonraker.conf: [machine] provider set to systemd_cli (OpenWrt procd shims)")
 if disable_updaters:
     t = re.sub(r"(?ms)^\[update_manager mainsail\]\n.*?(?=^\[|\Z)", "", t)
     t = re.sub(r"(?ms)^\[announcements\]\n.*?(?=^\[|\Z)", "", t)
@@ -582,6 +591,18 @@ PY
 fi
 cp "$BUILD/system/moonraker-mainline.init" /etc/init.d/moonraker-mainline
 chmod 755 /etc/init.d/moonraker-mainline
+if [ -d "$BUILD/system/bin" ]; then
+    mkdir -p /mnt/UDISK/okl-bin
+    cp "$BUILD/system/bin/"* /mnt/UDISK/okl-bin/
+    chmod 755 /mnt/UDISK/okl-bin/*
+    mkdir -p /etc/profile.d
+    cat <<'EOF' > /etc/profile.d/okl-bin.sh
+case ":$PATH:" in
+    *:/mnt/UDISK/okl-bin:*) ;;
+    *) export PATH="/mnt/UDISK/okl-bin:$PATH" ;;
+esac
+EOF
+fi
 cp "$BUILD/system/moonraker-compat/update_manager.py" /usr/share/moonraker/components/update_manager/update_manager.py
 rm -f /usr/share/moonraker/components/timelapse.py
 chmod 755 "$BUILD/system/storage-links.sh"
@@ -734,6 +755,7 @@ sed -i "/boot-mainline/s/mainline_stage2[a-z0-9_]*\.cfg/$STAGE_CFG/" /etc/rc.loc
 sed -i "/boot-mainline/s/(sleep [0-9][0-9]*;/(sleep $BOOT_DELAY;/" /etc/rc.local
 rm -f "$FLAGS/boot-mainline.off"
 touch "$FLAGS/boot-mainline"
+printf '%s\n' "$STAGE_CFG" > "$FLAGS/stage-cfg"
 
 if [ "${OKL_HARDEN:-0}" = 1 ] && [ -f "$BUILD/system/harden-open.sh" ]; then
     say "Applying reversible de-Creality hardening (OKL_HARDEN=1)"

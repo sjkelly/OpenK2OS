@@ -228,6 +228,11 @@ def assemble_system(src_root: Path, out_dir: Path, mainsail_dir: Path | None) ->
         return ignored
 
     copy_tree_clean(src_system, dst_system, ignore=ignore_system)
+    bin_dir = dst_system / "bin"
+    if bin_dir.is_dir():
+        for entry in bin_dir.iterdir():
+            if entry.is_file() and not entry.is_symlink():
+                entry.chmod(0o755)
 
     dst_mainsail = dst_system / "mainsail"
     if mainsail_dir is not None:
