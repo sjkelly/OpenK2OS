@@ -845,18 +845,18 @@ gcode:
 [k2_nozzle_cam]
 gpio_value: /sys/class/gpio/gpio162/value
 by_id_dir: /dev/v4l/by-id
-offset_x: 0.0
-offset_y: 21.0
-capture_z: 4.0
-px_per_mm: 65.0
+offset_x: -0.8
+offset_y: -21.0
+capture_z: 12.0
+px_per_mm: 50.0
 flip_x: False
 flip_y: False
 width: 1600
 height: 1200
-warmup_frames: 5
+warmup_frames: 10
 output_dir: /mnt/UDISK/printer_data_mainline/config/nozzle_cam
-cal_origin_x: 35.0
-cal_origin_y: 45.0
+cal_origin_x: 45.0
+cal_origin_y: 50.0
 """
 
 

@@ -178,9 +178,11 @@ pub fn analyze_flow_lines_single(
         if prof[i] >= thr {
             let start = i;
             let mut peak_v = prof[i];
+            let mut peak_i = i;
             while i + 1 < n && prof[i] >= thr {
                 if prof[i] > peak_v {
                     peak_v = prof[i];
+                    peak_i = i;
                 }
                 i += 1;
             }
@@ -189,18 +191,18 @@ pub fn analyze_flow_lines_single(
                 continue;
             }
             let half = bg + 0.50 * (peak_v - bg);
-            // Left sub-pixel crossing scanning outward from start
+            // Left sub-pixel crossing scanning outward from peak_i (guaranteed >= half)
             let mut l_pos = start as f64;
-            for k in (1..=start).rev() {
+            for k in (1..=peak_i).rev() {
                 if prof[k - 1] <= half && prof[k] >= half {
                     let den = (prof[k] - prof[k - 1]).max(1e-6);
                     l_pos = (k - 1) as f64 + (half - prof[k - 1]) / den;
                     break;
                 }
             }
-            // Right sub-pixel crossing scanning outward from end-1
+            // Right sub-pixel crossing scanning outward from peak_i (guaranteed >= half)
             let mut r_pos = end as f64;
-            for k in (end - 1)..(n - 1) {
+            for k in peak_i..(n - 1) {
                 if prof[k] >= half && prof[k + 1] <= half {
                     let den = (prof[k] - prof[k + 1]).max(1e-6);
                     r_pos = k as f64 + (prof[k] - half) / den;
@@ -270,10 +272,11 @@ pub fn analyze_flow_patch_single(
     let blur_r = (w.min(h) / 10).max(16);
     let flat_bg = luma.box_blur(blur_r);
 
-    // Central 60% interior ROI to avoid outer perimeter walls
-    let x0 = w / 5;
+    // Central 40% interior ROI (~12.8x9.6 mm at Z=12 mm, 50 px/mm) stays cleanly
+    // inside a 15x12 mm solid patch even with +-1 mm camera centering tolerance.
+    let x0 = (w * 3) / 10;
     let x1 = w - x0;
-    let y0 = h / 5;
+    let y0 = (h * 3) / 10;
     let y1 = h - y0;
     let roi_w = x1 - x0;
     let roi_h = y1 - y0;

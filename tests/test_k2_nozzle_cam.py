@@ -155,6 +155,9 @@ class K2NozzleCamTest(unittest.TestCase):
         cfg = (ROOT / "config" / "mainline_stage2_k2plus.cfg").read_text(encoding="utf-8")
         self.assertIn("[k2_nozzle_cam]", cfg)
         self.assertIn("gpio_value: /sys/class/gpio/gpio162/value", cfg)
+        self.assertIn("offset_y: -21.0", cfg)
+        self.assertIn("capture_z: 12.0", cfg)
+        self.assertIn("warmup_frames: 10", cfg)
         k2_cfg = (ROOT / "config" / "mainline_stage2.cfg").read_text(encoding="utf-8")
         self.assertNotIn("[k2_nozzle_cam]", k2_cfg)
 

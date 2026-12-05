@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter};
 use std::path::Path;
@@ -95,20 +96,31 @@ impl RgbImage {
         }
     }
 
-    /// Fit a smooth 2D quadratic surface `c0 + c1*u + c2*v + c3*u^2 + c4*u*v + c5*v^2` to the
-    /// bed background pixels (2-pass IRLS so bright/dark printed filament NEVER leaks halos into
-    /// the background estimate), then compute illumination-flattened luminance + chroma contrast.
+    /// Compute sparkle-immune filament contrast against the bed background.
+    ///
+    /// Textured PEI beds under coaxial nozzle LEDs produce bright specular pinpoints (~5-14 px)
+    /// next to pure-black valleys. Grayscale morphological opening (`erode -> dilate`) erases
+    /// every PEI glint while preserving solid bright filament widths unbiased; morphological
+    /// closing (`dilate -> erode`) suppresses dark PEI valleys while preserving smooth dark/black
+    /// filament; and border-neutralized opened chroma preserves colored filaments even in the dim
+    /// outer vignette of the LED spotlight. Each luminance channel is flattened against its own
+    /// 2-pass masked 2D quadratic illumination surface so LED falloff cancels with zero halo.
     pub fn filament_contrast(&self, _blur_radius: usize) -> GrayF32 {
         let w = self.width;
         let h = self.height;
         let luma = self.to_luma();
 
-        // Collect background reference samples from the outer border ring (8% margin) to seed
-        // background RGB and an initial quadratic illumination model.
+        // Scale morphological radius to image resolution (~0.14 mm at 50 px/mm on 1600x1200 -> r=7,
+        // solid 99.5%-circular octagon smaller than a 0.42 mm extrusion bead (~21 px) at every
+        // angle yet larger than textured-PEI specular glints).
+        let r_open = (w.min(h) / 170).clamp(2, 7);
+        let open_luma = luma.open_gray(r_open);
+        let close_luma = luma.close_gray(r_open);
+
+        // Estimate background RGB chroma tint from the outer border ring (8% margin).
         let margin_x = (w / 12).max(4);
         let margin_y = (h / 12).max(4);
         let step = ((w * h) / 25_000).max(1);
-        let mut border_pts = Vec::new();
         let mut rs = Vec::new();
         let mut gs = Vec::new();
         let mut bs = Vec::new();
@@ -119,7 +131,6 @@ impl RgbImage {
                     rs.push(p[0]);
                     gs.push(p[1]);
                     bs.push(p[2]);
-                    border_pts.push((x, y, luma.get(x, y) as f64));
                 }
             }
         }
@@ -137,55 +148,40 @@ impl RgbImage {
         let bg_cr = (bg_r - bg_y) as f32;
         let bg_cb = (bg_b - bg_y) as f32;
 
-        // Pass 1: fit 2D quadratic illumination model to border samples (using robust IRLS)
-        let mut coeffs = fit_quad2d_irls(&border_pts, w, h)
-            .unwrap_or([bg_y, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        // Fit a single halo-free 2-pass 2D quadratic surface to `open_luma` (the lower envelope
+        // of the bed texture). Because `open_luma <= close_luma` everywhere on the bare bed,
+        // `(open_luma - bg_open)+` isolates solid bright filaments (including smooth matte black
+        // filament over textured-PEI valleys) while `(bg_open - close_luma)+` isolates solid
+        // dark filaments on light/gold PEI — with ZERO false positives in dark PEI pits or
+        // dim outer LED vignette corners!
+        let bg_open_coeffs = fit_surface_2pass(&open_luma);
 
-        // Pass 2: gather interior background pixels whose residual to Pass-1 surface is small
-        // (i.e. confirmed bed pixels, excluding filament), and refine the 2D quadratic surface
-        // across the whole frame so center vignetting is exact with ZERO foreground halo.
-        let mut residuals: Vec<f64> = border_pts
-            .iter()
-            .map(|&(x, y, val)| (val - eval_quad2d(&coeffs, x, y, w, h)).abs())
-            .collect();
-        residuals.sort_by(|a, b| a.total_cmp(b));
-        let border_mad = if residuals.is_empty() {
-            6.0
-        } else {
-            residuals[residuals.len() / 2].max(3.0)
-        };
-        let bg_gate = (4.0 * border_mad).clamp(14.0, 36.0);
-
-        let mut bg_pts = Vec::new();
-        let step2 = ((w * h) / 15_000).max(1);
-        for y in (0..h).step_by(step2) {
-            for x in (0..w).step_by(step2) {
-                let val = luma.get(x, y) as f64;
-                let pred = eval_quad2d(&coeffs, x, y, w, h);
-                if (val - pred).abs() <= bg_gate {
-                    bg_pts.push((x, y, val));
-                }
-            }
+        // Border-neutralized chroma map, lightly opened to reject 1-2 px color noise
+        let mut raw_chroma = Vec::with_capacity(w * h);
+        for i in 0..(w * h) {
+            let r = self.data[i * 3] as f32;
+            let b = self.data[i * 3 + 2] as f32;
+            let lv = luma.data[i];
+            let dcr = (r - lv) - bg_cr;
+            let dcb = (b - lv) - bg_cb;
+            raw_chroma.push((dcr * dcr + dcb * dcb).sqrt());
         }
-        if bg_pts.len() >= 30 {
-            if let Some(refined) = fit_quad2d_irls(&bg_pts, w, h) {
-                coeffs = refined;
-            }
+        let chroma_img = GrayF32 {
+            width: w,
+            height: h,
+            data: raw_chroma,
         }
+        .open_gray((r_open / 2).max(1));
 
         let mut data = Vec::with_capacity(w * h);
         for y in 0..h {
             for x in 0..w {
                 let i = y * w + x;
-                let r = self.data[i * 3] as f32;
-                let b = self.data[i * 3 + 2] as f32;
-                let lv = luma.data[i];
-                let bg_pred = eval_quad2d(&coeffs, x, y, w, h) as f32;
-                let dy = (lv - bg_pred).abs();
-                let dcr = (r - lv) - bg_cr;
-                let dcb = (b - lv) - bg_cb;
-                let chroma = (dcr * dcr + dcb * dcb).sqrt();
-                data.push(dy.max(0.85 * chroma));
+                let bg_o = eval_quad2d(&bg_open_coeffs, x, y, w, h) as f32;
+                let bright_fg = (open_luma.data[i] - bg_o).max(0.0);
+                let dark_fg = (bg_o - close_luma.data[i]).max(0.0);
+                let ch_fg = 0.90 * chroma_img.data[i];
+                data.push(bright_fg.max(dark_fg).max(ch_fg));
             }
         }
         GrayF32 {
@@ -323,6 +319,178 @@ impl GrayF32 {
             height: h,
             data: out,
         }
+    }
+
+    /// Exact O(W*H) 1D sliding minimum (`is_max = false`) or maximum (`is_max = true`)
+    /// along an ordered list of pixel indices.
+    fn slide_1d_into(
+        src: &[f32],
+        dst: &mut [f32],
+        indices: &[usize],
+        radius: usize,
+        is_max: bool,
+        deq: &mut VecDeque<usize>,
+    ) {
+        let n = indices.len();
+        if n == 0 {
+            return;
+        }
+        deq.clear();
+        let better = |a: f32, b: f32| if is_max { a >= b } else { a <= b };
+        let pre = radius.min(n);
+        for k in 0..pre {
+            let vk = src[indices[k]];
+            while let Some(&back) = deq.back() {
+                if better(vk, src[indices[back]]) {
+                    deq.pop_back();
+                } else {
+                    break;
+                }
+            }
+            deq.push_back(k);
+        }
+        for i in 0..n {
+            let right = i + radius;
+            if right < n {
+                let vr = src[indices[right]];
+                while let Some(&back) = deq.back() {
+                    if better(vr, src[indices[back]]) {
+                        deq.pop_back();
+                    } else {
+                        break;
+                    }
+                }
+                deq.push_back(right);
+            }
+            let left = i.saturating_sub(radius);
+            while let Some(&front) = deq.front() {
+                if front < left {
+                    deq.pop_front();
+                } else {
+                    break;
+                }
+            }
+            let best_k = *deq.front().unwrap();
+            dst[indices[i]] = src[indices[best_k]];
+        }
+    }
+
+    /// Separable square erosion/dilation (`[-r, +r]^2`) in O(W*H).
+    fn extrema_square(&self, radius: usize, is_max: bool) -> GrayF32 {
+        if radius == 0 || self.width == 0 || self.height == 0 {
+            return self.clone();
+        }
+        let w = self.width;
+        let h = self.height;
+        let mut tmp = vec![0.0f32; w * h];
+        let mut out = vec![0.0f32; w * h];
+        let mut idx_buf = Vec::with_capacity(w.max(h));
+        let mut deq = VecDeque::with_capacity(2 * radius + 2);
+
+        for y in 0..h {
+            idx_buf.clear();
+            let base = y * w;
+            for x in 0..w {
+                idx_buf.push(base + x);
+            }
+            Self::slide_1d_into(&self.data, &mut tmp, &idx_buf, radius, is_max, &mut deq);
+        }
+        for x in 0..w {
+            idx_buf.clear();
+            for y in 0..h {
+                idx_buf.push(y * w + x);
+            }
+            Self::slide_1d_into(&tmp, &mut out, &idx_buf, radius, is_max, &mut deq);
+        }
+        GrayF32 {
+            width: w,
+            height: h,
+            data: out,
+        }
+    }
+
+    /// Separable 45-degree diagonal diamond erosion/dilation in O(W*H).
+    /// Always paired with `extrema_square(a >= 1)` so the combined structuring element is a
+    /// 100%-solid isotropic octagon with zero checkerboard parity holes.
+    fn extrema_diag(&self, radius: usize, is_max: bool) -> GrayF32 {
+        if radius == 0 || self.width == 0 || self.height == 0 {
+            return self.clone();
+        }
+        let w = self.width;
+        let h = self.height;
+        let mut tmp = vec![0.0f32; w * h];
+        let mut out = vec![0.0f32; w * h];
+        let mut idx_buf = Vec::with_capacity(w.min(h));
+        let mut deq = VecDeque::with_capacity(2 * radius + 2);
+
+        // +45 deg diagonals: (x + k, y + k)
+        for x0 in 0..w {
+            idx_buf.clear();
+            let len = (w - x0).min(h);
+            for k in 0..len {
+                idx_buf.push(k * w + (x0 + k));
+            }
+            Self::slide_1d_into(&self.data, &mut tmp, &idx_buf, radius, is_max, &mut deq);
+        }
+        for y0 in 1..h {
+            idx_buf.clear();
+            let len = w.min(h - y0);
+            for k in 0..len {
+                idx_buf.push((y0 + k) * w + k);
+            }
+            Self::slide_1d_into(&self.data, &mut tmp, &idx_buf, radius, is_max, &mut deq);
+        }
+
+        // -45 deg diagonals: (x + k, y - k)
+        for y0 in 0..h {
+            idx_buf.clear();
+            let len = w.min(y0 + 1);
+            for k in 0..len {
+                idx_buf.push((y0 - k) * w + k);
+            }
+            Self::slide_1d_into(&tmp, &mut out, &idx_buf, radius, is_max, &mut deq);
+        }
+        for x0 in 1..w {
+            idx_buf.clear();
+            let len = (w - x0).min(h);
+            for k in 0..len {
+                idx_buf.push((h - 1 - k) * w + (x0 + k));
+            }
+            Self::slide_1d_into(&tmp, &mut out, &idx_buf, radius, is_max, &mut deq);
+        }
+
+        GrayF32 {
+            width: w,
+            height: h,
+            data: out,
+        }
+    }
+
+    /// Solid near-circular octagonal grayscale erosion/dilation of approximate radius `radius`.
+    fn extrema_oct(&self, radius: usize, is_max: bool) -> GrayF32 {
+        if radius == 0 || self.width == 0 || self.height == 0 {
+            return self.clone();
+        }
+        let b = radius / 3;
+        let a = radius.saturating_sub(2 * b).max(1);
+        let sq = self.extrema_square(a, is_max);
+        if b > 0 {
+            sq.extrema_diag(b, is_max)
+        } else {
+            sq
+        }
+    }
+
+    /// Grayscale morphological opening (`erode -> dilate`): erases small bright PEI glints
+    /// while preserving solid bright filament widths and semicircular apexes unbiased.
+    pub fn open_gray(&self, radius: usize) -> GrayF32 {
+        self.extrema_oct(radius, false).extrema_oct(radius, true)
+    }
+
+    /// Grayscale morphological closing (`dilate -> erode`): fills small dark PEI valleys
+    /// while preserving smooth dark/black filament regions.
+    pub fn close_gray(&self, radius: usize) -> GrayF32 {
+        self.extrema_oct(radius, true).extrema_oct(radius, false)
     }
 
     /// Otsu threshold on a non-negative scalar image, bounded below by a robust background noise floor.
@@ -735,6 +903,57 @@ fn fit_quad2d_irls(pts: &[(usize, usize, f64)], w: usize, h: usize) -> Option<[f
         }
     }
     Some(coeffs)
+}
+
+/// 2-pass masked IRLS 2D quadratic surface fit over a scalar image.
+/// Pass 1 fits robustly across the entire frame (capturing steep coaxial LED spotlights
+/// even when the center is much brighter than the border, while downweighting <25% filament).
+/// Pass 2 hard-gates out foreground residuals so the refined bed illumination surface has
+/// zero foreground halo.
+fn fit_surface_2pass(img: &GrayF32) -> [f64; 6] {
+    let w = img.width;
+    let h = img.height;
+    let step = ((w * h) / 4_000).max(1);
+    let step_xy = (step as f64).sqrt().round().max(1.0) as usize;
+    let mut pts = Vec::new();
+    let mut vals = Vec::new();
+    for y in (0..h).step_by(step_xy) {
+        for x in (0..w).step_by(step_xy) {
+            let v = img.get(x, y) as f64;
+            pts.push((x, y, v));
+            vals.push(v);
+        }
+    }
+    vals.sort_by(|a, b| a.total_cmp(b));
+    let med = if vals.is_empty() {
+        0.0
+    } else {
+        vals[vals.len() / 2]
+    };
+    let mut coeffs = fit_quad2d_irls(&pts, w, h).unwrap_or([med, 0.0, 0.0, 0.0, 0.0, 0.0]);
+
+    let mut residuals: Vec<f64> = pts
+        .iter()
+        .map(|&(x, y, val)| (val - eval_quad2d(&coeffs, x, y, w, h)).abs())
+        .collect();
+    residuals.sort_by(|a, b| a.total_cmp(b));
+    let mad = if residuals.is_empty() {
+        4.0
+    } else {
+        residuals[residuals.len() / 2].max(2.0)
+    };
+    let bg_gate = (3.5 * mad).clamp(8.0, 32.0);
+
+    let bg_pts: Vec<(usize, usize, f64)> = pts
+        .into_iter()
+        .filter(|&(x, y, val)| (val - eval_quad2d(&coeffs, x, y, w, h)).abs() <= bg_gate)
+        .collect();
+    if bg_pts.len() >= 30 {
+        if let Some(refined) = fit_quad2d_irls(&bg_pts, w, h) {
+            coeffs = refined;
+        }
+    }
+    coeffs
 }
 
 pub fn decode_jpeg(bytes: &[u8]) -> io::Result<RgbImage> {

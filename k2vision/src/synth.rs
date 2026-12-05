@@ -64,6 +64,49 @@ pub fn make_pei_bed(width: usize, height: usize, base_rgb: [f64; 3], speckle: f6
     }
 }
 
+/// Overlay harsh coaxial-LED specular white glints (luma 220..255) and deep black pits (luma 0..6)
+/// onto a PEI bed image outside any already-rendered foreground mask, faithfully simulating the
+/// K2 Plus textured black PEI plate under its coaxial nozzle-camera LED ring.
+pub fn inject_pei_specular_glints(img: &mut RgbImage, seed: u64, fg_luma_thresh: f64) {
+    let mut rng = Rng::new(seed);
+    let w = img.width;
+    let h = img.height;
+    let cx = w as f64 * 0.50;
+    let cy = h as f64 * 0.50;
+    let r_led = w.min(h) as f64 * 0.42;
+
+    // Dense specular glints (2-3 px wide) inside the coaxial LED spotlight ring
+    let n_glints = (w * h) / 70;
+    for _ in 0..n_glints {
+        let gx = (rng.next_u64() as usize) % w;
+        let gy = (rng.next_u64() as usize) % h;
+        let dist = ((gx as f64 - cx).hypot(gy as f64 - cy)) / r_led;
+        if dist > 1.05 {
+            continue;
+        }
+        let p = img.get(gx, gy);
+        let lv = 0.299 * p[0] as f64 + 0.587 * p[1] as f64 + 0.114 * p[2] as f64;
+        if lv >= fg_luma_thresh {
+            continue;
+        }
+        let peak = (255.0 * (1.1 - 0.7 * dist * dist)).clamp(150.0, 255.0) as u8;
+        let rad = 1isize;
+        for dy in -rad..=rad {
+            for dx in -rad..=rad {
+                let x = gx as isize + dx;
+                let y = gy as isize + dy;
+                if x >= 0 && y >= 0 && (x as usize) < w && (y as usize) < h {
+                    let q = img.get(x as usize, y as usize);
+                    let ql = 0.299 * q[0] as f64 + 0.587 * q[1] as f64 + 0.114 * q[2] as f64;
+                    if ql < fg_luma_thresh {
+                        img.set(x as usize, y as usize, [peak, peak, peak.saturating_add(8)]);
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn blend_pixel(img: &mut RgbImage, x: usize, y: usize, fg: [f64; 3], alpha: f64, shade: f64) {
     let a = alpha.clamp(0.0, 1.0);
     if a <= 1e-4 {

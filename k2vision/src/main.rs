@@ -562,7 +562,12 @@ mod tests {
             );
             let m = analyze_flow_lines_single(f, "fl.png", &img, 2.0, 0.45, RasterAxis::Auto);
             assert!(m.valid, "flow={f} invalid: {:?}", m.reason);
-            assert!((m.px_per_mm - px_per_mm).abs() < 1.0, "pitch calibration drifted");
+            assert!(
+                (m.px_per_mm - px_per_mm).abs() < 1.0,
+                "pitch calibration drifted: got {:.3}, expected {:.3} (flow={f})",
+                m.px_per_mm,
+                px_per_mm
+            );
             cands.push(m);
         }
         let res = analyze_flow_sweep(FlowMode::Lines, cands);
@@ -736,5 +741,63 @@ mod tests {
         assert_eq!(loaded.height, img.height);
         assert_eq!(loaded.data, img.data);
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn pa_and_offset_survive_harsh_textured_black_pei_specular_glints() {
+        // Real K2 Plus textured black PEI under coaxial white LED produces intense 220-255
+        // white specular glints across the entire bed background.
+        let true_off = (-0.80, -21.00);
+        let true_scale = 50.0;
+        let dot1 = (87.0, 90.0);
+        let dot2 = (93.0, 90.0);
+        let cam_pos = (89.2, 69.0);
+        let mut dot_img = render_offset_dots(
+            640, 480, dot1, dot2, cam_pos, true_off, true_scale, 0.5, 910,
+        );
+        // Darken bed to realistic black PEI base then inject coaxial specular glints
+        for px in dot_img.data.chunks_exact_mut(3) {
+            let l = 0.299 * px[0] as f64 + 0.587 * px[1] as f64 + 0.114 * px[2] as f64;
+            if l < 110.0 {
+                px[0] = (px[0] / 4).min(12);
+                px[1] = (px[1] / 4).min(12);
+                px[2] = (px[2] / 4).min(14);
+            }
+        }
+        crate::synth::inject_pei_specular_glints(&mut dot_img, 911, 110.0);
+        let off = calibrate_offset_two_dots(&dot_img, dot1, dot2, cam_pos, false, false, None);
+        assert!(off.ok, "glint offset cal failed: {:?}", off.reason);
+        assert!((off.offset_x_mm - true_off.0).abs() < 0.12, "ox={:.3}", off.offset_x_mm);
+        assert!((off.offset_y_mm - true_off.1).abs() < 0.12, "oy={:.3}", off.offset_y_mm);
+        assert!((off.px_per_mm - true_scale).abs() < 1.2, "scale={:.2}", off.px_per_mm);
+
+        // PA sweep with gold/amber filament over harsh sparkling black PEI
+        let true_pa = 0.056;
+        let pas = [0.020, 0.032, 0.044, 0.056, 0.068, 0.080, 0.092];
+        let mut cands = Vec::new();
+        for (idx, &k) in pas.iter().enumerate() {
+            let mut img = render_pa_chevron(
+                400,
+                300,
+                k,
+                true_pa,
+                22.0,
+                [8.0, 8.0, 10.0],
+                [215.0, 165.0, 55.0],
+                0.0,
+                920 + idx as u64,
+            );
+            crate::synth::inject_pei_specular_glints(&mut img, 950 + idx as u64, 70.0);
+            let m = analyze_pa_single(k, "pei.png", &img, ApexDir::Auto, None);
+            assert!(m.valid, "glint PA={k} invalid: {:?}", m.reason);
+            cands.push(m);
+        }
+        let pa_res = analyze_pa_sweep(cands);
+        assert!(pa_res.ok, "glint PA sweep failed: {:?}", pa_res.reason);
+        assert!(
+            (pa_res.best_pa - true_pa).abs() < 0.008,
+            "expected ~{true_pa:.4}, got {:.4}",
+            pa_res.best_pa
+        );
     }
 }
