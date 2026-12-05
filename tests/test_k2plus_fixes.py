@@ -1,6 +1,7 @@
 import importlib.util
 import os
 import pathlib
+import re
 import shlex
 import subprocess
 import sys
@@ -538,6 +539,122 @@ class RamLogsAndQueueLoggerTest(unittest.TestCase):
             self.assertFalse(pathlib.Path(str(log_path) + ".2").exists())
             self.assertLessEqual(log_path.stat().st_size, 2048)
             self.assertIn("K2 Plus test header", log_path.read_text(encoding="utf-8"))
+
+
+class InstallHelpersTest(unittest.TestCase):
+    def _extract_fn(self, name):
+        text = (ROOT / "install.sh").read_text(encoding="utf-8")
+        m = re.search(rf"(?ms)^{re.escape(name)}\(\)\s*\{{.*?\n\}}\n", text)
+        self.assertIsNotNone(m, f"{name}() not found in install.sh")
+        return m.group(0)
+
+    def test_seed_k2cam_webcam_adds_once_and_preserves_existing(self):
+        import http.server
+        import json
+        import threading
+
+        state = {"webcams": [], "posts": []}
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_GET(self):
+                if self.path == "/server/webcams/list":
+                    body = json.dumps({"result": {"webcams": state["webcams"]}}).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def do_POST(self):
+                if self.path == "/server/webcams/item":
+                    n = int(self.headers.get("Content-Length", "0"))
+                    item = json.loads(self.rfile.read(n).decode())
+                    state["posts"].append(item)
+                    state["webcams"].append(item)
+                    body = json.dumps({"result": {"webcam": item}}).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            fn_src = self._extract_fn("seed_k2cam_webcam")
+            url = f"http://127.0.0.1:{port}"
+            r1 = subprocess.run(
+                ["sh", "-eu", "-c", fn_src + f'\nseed_k2cam_webcam "{url}" 1\n'],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r1.returncode, 0, msg=r1.stderr)
+            self.assertIn("K2 Chamber", r1.stdout)
+            self.assertEqual(len(state["posts"]), 1)
+            self.assertEqual(state["posts"][0]["service"], "webrtc-mediamtx")
+            self.assertEqual(state["posts"][0]["stream_url"], "/webcam/")
+            self.assertTrue(state["posts"][0]["enabled"])
+
+            # Second call is a no-op when a webcam already exists
+            r2 = subprocess.run(
+                ["sh", "-eu", "-c", fn_src + f'\nseed_k2cam_webcam "{url}" 1\n'],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r2.returncode, 0, msg=r2.stderr)
+            self.assertEqual(r2.stdout.strip(), "")
+            self.assertEqual(len(state["posts"]), 1)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_prune_backups_keeps_oldest_latest_current_and_newest_n(self):
+        fn_src = self._extract_fn("prune_backups")
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            stamps = [f"2026120{i}-00000{i}" for i in range(1, 9)]
+            for s in stamps:
+                (root / s).mkdir()
+            (root / "manual-keep").mkdir()
+            (root / "LATEST").write_text(str(root / "20261203-000003") + "\n", encoding="utf-8")
+
+            # keep=0 disables pruning
+            r0 = subprocess.run(
+                ["sh", "-eu", "-c", fn_src + f'\nprune_backups "{root}" 0 "{root}/20261202-000002"\n'],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r0.returncode, 0, msg=r0.stderr)
+            self.assertTrue((root / "20261204-000004").is_dir())
+
+            # keep=3 preserves oldest (01), current (02), LATEST (03), newest 3 (06,07,08), and manual-keep
+            r1 = subprocess.run(
+                ["sh", "-eu", "-c", fn_src + f'\nprune_backups "{root}" 3 "{root}/20261202-000002"\n'],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r1.returncode, 0, msg=r1.stderr)
+            self.assertIn("pruned 2 old backup(s)", r1.stdout)
+            remaining = sorted(p.name for p in root.iterdir() if p.is_dir())
+            self.assertEqual(
+                remaining,
+                [
+                    "20261201-000001",
+                    "20261202-000002",
+                    "20261203-000003",
+                    "20261206-000006",
+                    "20261207-000007",
+                    "20261208-000008",
+                    "manual-keep",
+                ],
+            )
 
 
 if __name__ == "__main__":

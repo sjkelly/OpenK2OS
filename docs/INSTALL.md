@@ -325,7 +325,7 @@ restores your settings.
 | --- | --- |
 | `/mnt/UDISK/k2-mainline-20260729-v62` | The open stack (Klipper, K2 modules, configs, scripts) |
 | `/mnt/UDISK/printer_data_mainline` | Its settings and logs (shares the stock G-code folder) |
-| `/mnt/UDISK/mainsail-mainline`, `harkscreen`, `harkcam` | Web interface, touchscreen app, camera stream |
+| `/mnt/UDISK/mainsail-mainline`, `harkscreen`, `k2cam` | Web interface, touchscreen app, WebRTC camera daemon |
 | `/etc/init.d/app` | Edited in place: master-server, Monitor and upgrade-server are removed from its start list (they would fight Klipper for the printer, and allow an OTA). Nothing else in Creality's file changes |
 | `/etc/rc.local` | One line: start the open stack 30 s after boot while `/mnt/UDISK/.system/boot-mainline` exists |
 | `/etc/nginx/nginx.conf` | Adds Mainsail on port 4409; Creality's Fluidd page on 4408 now talks to the open stack too. No access logs (they live in RAM) |

@@ -90,7 +90,7 @@ support), `ms3200x`/`tmc2262` (newer models), the EEPROM commands (stock's
 first-use flags and Z adjustment store), `bl24c16f`, `dirzctl`/`hx711s`
 (stock PRTouch internals, replaced by the open probe), `CXSAVE_CONFIG`,
 `SET_IOREMAP`, the factory `A_TriPress`/`A_G28_test` macros, `photograph`
-(the stock camera capture, replaced by harkcam), and master-server's
+(the stock camera capture, replaced by k2cam), and master-server's
 own flows (`PRINT_CALIBRATION`, `CHECK_BED_MESH`, `SET_G29_FLAG`).
 
 ### Beta

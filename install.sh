@@ -18,7 +18,8 @@
 # on an untested model, OKL_EXTRUDER=stock|dxc2, OKL_CFS=yes|no,
 # OKL_OVERRIDES_FILE=<cfg> to seed printer-overrides.cfg on first install,
 # OKL_DISABLE_UPDATERS=1 to disable Mainsail/hark_update self-updaters,
-# OKL_HARDEN=1 to apply reversible de-Creality overlay hardening.
+# OKL_HARDEN=1 to apply reversible de-Creality overlay hardening,
+# OKL_KEEP_BACKUPS=N to keep the oldest + N newest backups (default 5; 0 keeps all).
 set -eu
 
 REPO=grant0013/K2-OpenKlipper
@@ -90,6 +91,88 @@ try:
     print(" ".join(cp.get(section, k).split()[0] if cp.has_option(section, k) else "-" for k in keys))
 except Exception:
     print(" ".join("-" for k in keys))
+PY
+}
+
+# Seed the default Mainsail WebRTC (MediaMTX) webcam entry in Moonraker when no
+# webcams are configured yet (stored in Moonraker DB so it stays editable in UI).
+seed_k2cam_webcam() {
+    python3 - "${1:-http://127.0.0.1:7126}" "${2:-5}" <<'PY'
+import json, sys, time, urllib.request
+base = sys.argv[1].rstrip("/")
+retries = max(1, int(sys.argv[2]))
+for attempt in range(retries):
+    try:
+        data = json.load(urllib.request.urlopen(base + "/server/webcams/list", timeout=5))
+        webcams = data.get("result", {}).get("webcams", [])
+        if webcams:
+            sys.exit(0)
+        payload = json.dumps({
+            "name": "K2 Chamber",
+            "service": "webrtc-mediamtx",
+            "stream_url": "/webcam/",
+            "snapshot_url": "",
+            "icon": "mdiWebcam",
+            "enabled": True,
+            "target_fps": 15,
+            "aspect_ratio": "16:9",
+            "flip_horizontal": False,
+            "flip_vertical": False,
+            "rotation": 0,
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            base + "/server/webcams/item",
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        urllib.request.urlopen(req, timeout=5).read()
+        print("    Mainsail webcam: added 'K2 Chamber' (WebRTC MediaMTX -> /webcam/)")
+        sys.exit(0)
+    except Exception:
+        if attempt + 1 < retries:
+            time.sleep(2)
+PY
+}
+
+# Prune old timestamped install backups, always preserving the oldest (first
+# pre-install stock snapshot), LATEST, the current backup, and the newest N.
+prune_backups() {
+    python3 - "$1" "$2" "${3:-}" <<'PY'
+import os, re, shutil, sys
+root, keep_raw, current = sys.argv[1], sys.argv[2], sys.argv[3]
+try:
+    keep = int(keep_raw)
+except ValueError:
+    keep = 5
+if keep <= 0 or not os.path.isdir(root):
+    sys.exit(0)
+stamp_re = re.compile(r"^\d{8}-\d{6}$")
+dirs = sorted(
+    name for name in os.listdir(root)
+    if stamp_re.match(name) and os.path.isdir(os.path.join(root, name))
+)
+if len(dirs) <= keep + 1:
+    sys.exit(0)
+keep_set = {dirs[0]}
+keep_set.update(dirs[-keep:])
+if current:
+    keep_set.add(os.path.basename(current.rstrip("/")))
+latest_file = os.path.join(root, "LATEST")
+if os.path.isfile(latest_file):
+    try:
+        latest = open(latest_file).read().strip()
+        if latest:
+            keep_set.add(os.path.basename(latest.rstrip("/")))
+    except OSError:
+        pass
+pruned = 0
+for name in dirs:
+    if name not in keep_set:
+        shutil.rmtree(os.path.join(root, name), ignore_errors=True)
+        pruned += 1
+if pruned:
+    print("    backups: pruned %d old backup(s) (kept oldest + %d newest)" % (pruned, keep))
 PY
 }
 
@@ -389,7 +472,7 @@ if [ -n "$PREV" ] && [ -d "$PREV/harden" ] && [ ! -d "$BACKUP/harden" ]; then
 fi
 [ -d "$CONF" ] && cp -a "$CONF" "$BACKUP/printer_data_mainline-config"
 [ -e "$BUILD" ] && mv "$BUILD" "$BACKUP/build.previous"
-for d in mainsail-mainline harkscreen k2cam harkcam; do
+for d in mainsail-mainline harkscreen k2cam; do
     [ -e "/mnt/UDISK/$d" ] && mv "/mnt/UDISK/$d" "$BACKUP/$d.previous"
 done
 echo "$BACKUP" > /mnt/UDISK/openklipper-backups/LATEST
@@ -561,12 +644,6 @@ if grep -q "^timezone: uk$" "$CONF/harkscreen.cfg" 2>/dev/null \
     sed -i 's/^timezone: uk$/timezone: auto/' "$CONF/harkscreen.cfg"
     echo "    harkscreen.cfg: clock follows the printer's time zone ($(uci -q get system.@system[0].zonename))"
 fi
-# Stop legacy Python harkcam if upgrading from an earlier release
-if [ -f /tmp/harkcam.pid ]; then
-    kill "$(cat /tmp/harkcam.pid)" 2>/dev/null || true
-    rm -f /tmp/harkcam.pid
-fi
-killall -9 ffmpeg 2>/dev/null || true
 # k2cam: pure-Rust V4L2 H.264 -> WebRTC (WHEP) daemon managed by procd
 if [ -d "$BUILD/k2cam" ]; then
     cp -a "$BUILD/k2cam" /mnt/UDISK/k2cam
@@ -694,6 +771,9 @@ if [ "$READY" != ready ]; then
     echo "    Klipper is not ready yet. Power the printer off and on, then open"
     echo "    Mainsail; if it still shows an error, see Troubleshooting in docs/INSTALL.md."
 fi
+
+seed_k2cam_webcam "http://127.0.0.1:7126" 5 || true
+prune_backups /mnt/UDISK/openklipper-backups "${OKL_KEEP_BACKUPS:-5}" "$BACKUP" || true
 
 IP=$(ip -4 addr show wlan0 2>/dev/null | awk '/inet /{sub("/.*","",$2); print $2; exit}')
 [ -n "$IP" ] || IP=$(ip -4 addr show eth0 2>/dev/null | awk '/inet /{sub("/.*","",$2); print $2; exit}')

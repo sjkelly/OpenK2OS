@@ -1,5 +1,6 @@
-# k2cam settings (chamber camera WebRTC H.264 WHEP server on :8080, Mainsail /webcam/).
-# Configure Mainsail: Settings -> Webcams -> Service: "WebRTC (MediaMTX)", URL Stream: /webcam/
+# k2cam settings (chamber camera WebRTC H.264 WHEP server on 127.0.0.1:8080, proxied at /webcam/).
+# install.sh auto-registers "K2 Chamber" in Mainsail when no webcams are configured
+# (Service: "WebRTC (MediaMTX)", URL Stream: /webcam/).
 # Run "/etc/init.d/k2cam restart" over SSH or reboot after editing.
 
 # Video size (640x360, 640x480, 800x600, 1280x720, 1920x1080)

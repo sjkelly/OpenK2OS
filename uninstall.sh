@@ -72,7 +72,7 @@ fi
 
 if [ "$PURGE" = 1 ]; then
     say "Deleting the open-stack files and settings"
-    rm -rf "$BUILD" "$PDATA" /mnt/UDISK/mainsail-mainline /mnt/UDISK/harkscreen /mnt/UDISK/k2cam /mnt/UDISK/harkcam
+    rm -rf "$BUILD" "$PDATA" /mnt/UDISK/mainsail-mainline /mnt/UDISK/harkscreen /mnt/UDISK/k2cam
 fi
 
 cat <<EOF

@@ -4,7 +4,7 @@ use std::path::Path;
 pub const DEFAULT_CFG_PATH: &str = "/mnt/UDISK/printer_data_mainline/config/k2cam.cfg";
 pub const DEFAULT_DEVICE_BY_ID: &str = "/dev/v4l/by-id/main-video0";
 pub const DEFAULT_DEVICE_FALLBACK: &str = "/dev/video0";
-pub const DEFAULT_LISTEN: &str = "0.0.0.0:8080";
+pub const DEFAULT_LISTEN: &str = "127.0.0.1:8080";
 
 const ALLOWED_SIZES: &[(u32, u32)] = &[
     (640, 360),
@@ -204,6 +204,12 @@ mod tests {
         assert_eq!(cfg.fps, 30);
         assert_eq!(cfg.max_viewers, 1);
         assert_eq!(cfg.idle_timeout_secs, 3600);
+    }
+
+    #[test]
+    fn default_listen_binds_loopback_only() {
+        let cfg = Config::default();
+        assert_eq!(cfg.listen, "127.0.0.1:8080");
     }
 
     #[test]

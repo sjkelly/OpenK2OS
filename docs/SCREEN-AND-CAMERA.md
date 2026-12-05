@@ -86,12 +86,12 @@ OpenWrt `procd` (`/etc/init.d/k2cam`, pinned to CPU0 at `nice 10`):
 - **On-demand V4L2 capture**: `/dev/v4l/by-id/main-video0` is only opened when
   a browser connects and is closed automatically after `idle_timeout` seconds
   (default `10s`) with zero viewers (**0.0 USB IRQs/s** and **0% CPU** at idle).
-- **Standard WHEP signaling on `:8080/whep`** (proxied at `/webcam/` on
-  Mainsail `:4409`):
-  1. In Mainsail: **Settings → Webcams → Add / Edit Webcam**
-  2. Set **Service** to **`WebRTC (MediaMTX)`**
-  3. Set **URL Stream** to **`/webcam/`**
-  4. A standalone test page is also served at `http://<printer-ip>:4409/webcam/`.
+- **Standard WHEP signaling on `127.0.0.1:8080/whep`** (loopback-only, proxied
+  at `/webcam/` on Mainsail `:4409`):
+  - `install.sh` automatically registers `K2 Chamber` (`WebRTC (MediaMTX)` →
+    `/webcam/`) in Moonraker when no webcams are configured yet (editable in
+    Mainsail under **Settings → Webcams**).
+  - A standalone test page is also served at `http://<printer-ip>:4409/webcam/`.
 - Settings live in `printer_data_mainline/config/k2cam.cfg` (editable in
   Mainsail: `size`, `fps`, `max_viewers`, `idle_timeout`). Run
   `/etc/init.d/k2cam restart` or reboot after changes.

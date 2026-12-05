@@ -131,7 +131,7 @@ The full explanation is in `config/ORCA-K2-PROFILE.cfg`.
   accelerometer), `pa_pressure_log.py` + `pa_analysis.py` (PA calibration)
 - `config/mainline_stage2.cfg` - the full working printer configuration and
   macros (start sequence, CFS, nozzle cleaning, purge line, PA calibration)
-- `harkscreen/` - touchscreen app; `harkcam/` - camera streamer
+- `harkscreen/` - touchscreen app; `k2cam/` - Rust V4L2 H.264-to-WebRTC (WHEP) camera daemon
 - `host/` - running Klipper on a separate Linux PC: the K2-side USB relay
   and boot script, host udev rule, systemd units, nginx site and config overrides
 - `tools/` - deployment helper, PA plotting and simulation, motor parameter
