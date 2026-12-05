@@ -39,11 +39,18 @@ BROADCAST_ADDRS = (0xfe, 0xff)
 # latched at wake); the CFS boxes from 0x01..0x04.
 MOTOR_ADDRS = range(0x81, 0x90)
 
+FUNC_ENCODER_CALIBRATE = 0x03
+FUNC_ELEC_OFFSET_CALIBRATE = 0x04
 FUNC_SYS_PARAM = 0x06
 FUNC_GET = 0x08
 FUNC_PROTECTION = 0x0c
 FUNC_READ_ADDR = 0x0e
 FUNC_STALL_MODE = 0x11
+
+# Calibration reply status codes (from mot2_002_081 / Jacob10383 motor_control)
+CALIBRATION_OK_OFFSET = 0x01
+CALIBRATION_OK_ENCODER = 0x0c
+CALIBRATION_PROGRESS_ENCODER = 0xc0
 
 # Sub-commands for FUNC_SYS_PARAM (0x06, RAM-only; reverts on power cycle).
 # Opcode 0x07 (flash write/save) is intentionally not implemented.
@@ -461,3 +468,29 @@ def build_sys_param_write(param_id, value, value_type='float'):
             % (pid, name))
     raw = encode_param_value(value, value_type)
     return bytes((0x00, FUNC_SYS_PARAM, SYS_PARAM_WRITE, pid)) + raw
+
+
+def decode_offset_calibration(payload):
+    """Decode reply payload for FUNC_ELEC_OFFSET_CALIBRATE (0x04)."""
+    payload = bytes(payload or b'')
+    status_code = payload[0] if payload else None
+    max_dev = mean_pulse = None
+    if len(payload) >= 9:
+        max_dev, mean_pulse = struct.unpack('<ff', payload[1:9])
+    return {
+        'status_code': status_code,
+        'ok': status_code == CALIBRATION_OK_OFFSET,
+        'max_deviation_deg': max_dev,
+        'mean_pulse': mean_pulse,
+    }
+
+
+def decode_encoder_calibration(payload):
+    """Decode reply payload for FUNC_ENCODER_CALIBRATE (0x03)."""
+    payload = bytes(payload or b'')
+    result_code = payload[0] if payload else None
+    return {
+        'result_code': result_code,
+        'ok': result_code == CALIBRATION_OK_ENCODER,
+        'in_progress': result_code == CALIBRATION_PROGRESS_ENCODER,
+    }

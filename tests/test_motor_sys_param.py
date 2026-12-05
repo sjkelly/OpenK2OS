@@ -466,5 +466,116 @@ class MotorTempSensorsAndExtruderCheckTest(unittest.TestCase):
         self.assertEqual(dev_e_bad.writes, [])
 
 
+class MotorCalibrateTest(unittest.TestCase):
+    def _make_cal_bus(self, state='standby', filament_detected=False,
+                      offset_reply=None, encoder_chunks=None):
+        bus = mb.K2MotorBus.__new__(mb.K2MotorBus)
+        bus.bus_motors = (('x', 0x81), ('y', 0x82), ('z', 0x83), ('z1', 0x84))
+        bus.extruder_addr = 0x81
+        bus.e_oid = 1
+        bus.motor_off_called = 0
+        bus.reactor = types.SimpleNamespace(
+            now=0.0,
+            monotonic=lambda: bus.reactor.now,
+            pause=lambda t: setattr(bus.reactor, 'now', t),
+        )
+        class _NullLock:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        bus._e_lock = _NullLock()
+
+        class FakeESend:
+            def __init__(self, chunks):
+                self.chunks = list(chunks)
+                self.sent = []
+
+            def send(self, args):
+                self.sent.append(args)
+                if args[1] == b'' and args[2] == 2:
+                    return {'read': b''}
+                return {'read': self.chunks.pop(0) if self.chunks else b''}
+
+        bus.e_send = FakeESend(encoder_chunks or [])
+
+        def motor_off():
+            bus.motor_off_called += 1
+
+        objs = {
+            'print_stats': types.SimpleNamespace(
+                get_status=lambda _t: {'state': state}),
+            'filament_switch_sensor filament_sensor': types.SimpleNamespace(
+                get_status=lambda _t: {'filament_detected': filament_detected}),
+            'stepper_enable': types.SimpleNamespace(motor_off=motor_off),
+        }
+        bus.printer = types.SimpleNamespace(
+            lookup_object=lambda name, default=None: objs.get(name, default))
+
+        sent_main = []
+        bus.sent_main = sent_main
+
+        def xfer(addr, payload, **kw):
+            payload = bytes(payload)
+            sent_main.append((addr, payload))
+            if payload[:3] == bytes((0x00, 0x06, 0x02)):
+                val = 200.0 if payload[3] == 0x09 else 0.15
+                return b'', proto.build_frame(
+                    addr, bytes((0x00, 0x06)) + f32(val))
+            if payload[:2] == bytes((0x00, proto.FUNC_ELEC_OFFSET_CALIBRATE)):
+                rep = (offset_reply if offset_reply is not None
+                       else bytes((0x01,)) + struct.pack('<ff', 0.12, 245.5))
+                return b'', proto.build_frame(
+                    addr, bytes((0x00, proto.FUNC_ELEC_OFFSET_CALIBRATE)) + rep)
+            return b'', b''
+
+        bus.xfer = xfer
+        bus.e_xfer = lambda addr, payload, **kw: (b'', b'')
+        return bus
+
+    def test_kinematic_requires_confirm_and_calibrates_multiple_axes(self):
+        bus = self._make_cal_bus()
+        # Without CONFIRM=1: disables motors and refuses
+        with self.assertRaises(FakeGcmdError):
+            bus.cmd_MOTOR_CALIBRATE(FakeGcmd({'AXIS': 'XZ1'}))
+        self.assertEqual(bus.motor_off_called, 1)
+        self.assertEqual(bus.sent_main, [])
+
+        # With CONFIRM=1: calibrates X (0x81) and Z1 (0x84)
+        g = FakeGcmd({'AXIS': 'XZ1', 'CONFIRM': '1'})
+        bus.cmd_MOTOR_CALIBRATE(g)
+        cal_addrs = [a for a, p in bus.sent_main
+                     if p[:2] == bytes((0x00, proto.FUNC_ELEC_OFFSET_CALIBRATE))]
+        self.assertEqual(cal_addrs, [0x81, 0x84])
+        self.assertTrue(any('completed axes=X,Z1' in m for m in g.info))
+
+    def test_extruder_encoder_skips_in_progress_0xc0_and_checks_filament(self):
+        # Loaded filament must abort stage 1
+        bus_loaded = self._make_cal_bus(filament_detected=True)
+        with self.assertRaises(FakeGcmdError) as ctx:
+            bus_loaded.cmd_MOTOR_CALIBRATE(
+                FakeGcmd({'AXIS': 'E', 'STAGE': 'encoder', 'CONFIRM': '1'}))
+        self.assertIn('unload filament', str(ctx.exception))
+
+        # Stage 1 skips 0xC0 progress frame and finishes on 0x0C
+        prog = proto.build_frame(0x81, (0x00, proto.FUNC_ENCODER_CALIBRATE, 0xc0))
+        done = proto.build_frame(0x81, (0x00, proto.FUNC_ENCODER_CALIBRATE, 0x0c))
+        bus = self._make_cal_bus(encoder_chunks=[prog, done])
+        g = FakeGcmd({'AXIS': 'E', 'STAGE': '1', 'CONFIRM': '1'})
+        bus.cmd_MOTOR_CALIBRATE(g)
+        self.assertTrue(any('power-cycle' in m.lower() for m in g.info))
+
+    def test_refused_while_printing_and_calibrate_cut_pos_macro_exists(self):
+        bus = self._make_cal_bus(state='printing')
+        with self.assertRaises(FakeGcmdError):
+            bus.cmd_MOTOR_CALIBRATE(FakeGcmd({'AXIS': 'X', 'CONFIRM': '1'}))
+
+        cfg_text = (ROOT / "config" / "mainline_stage2_k2plus.cfg").read_text()
+        self.assertIn("[gcode_macro CALIBRATE_CUT_POS]", cfg_text)
+        self.assertIn("CFS_CUTTER_CALIBRATE METHOD=STALL", cfg_text)
+
+
 if __name__ == "__main__":
     unittest.main()

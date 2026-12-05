@@ -125,6 +125,9 @@
 #                                   - read/write/apply RAM parameter (0x06);
 #                                     writes apply and read-back verify
 #   MOTOR_PARAM_STATUS [MOTOR=<name>] - compare configured overrides vs live RAM
+#   MOTOR_CALIBRATE AXIS=<X|Y|Z|Z1|XY|XYZZ1|E> [STAGE=encoder|offset|1|2]
+#                   [CONFIRM=1]     - run motor controller electrical-offset
+#                                     (0x04) or extruder encoder (0x03) calib
 #   MOTOR_BUS_SEND ADDR=<int> PAYLOAD=<hex> [CHECK=1] - raw frame (len+crc
 #                                     added); CHECK=1 waits for a valid reply
 #   MOTOR_INIT                      - run the wake-up again
@@ -181,6 +184,13 @@ STALL_QUIET_TTL = 120.
 BUSD_REPLY_MARGIN = 5.
 
 
+MOTOR_CALIBRATION_TIMEOUT = 60.
+CALIBRATION_STAGE_ALIASES = {
+    '1': 'encoder',
+    'encoder': 'encoder',
+    '2': 'offset',
+    'offset': 'offset',
+}
 DEFAULT_TEMP_SENSOR_POLL = 15.
 
 
@@ -498,6 +508,9 @@ class K2MotorBus:
                                self.cmd_MOTOR_PARAM_STATUS,
                                desc="Compare configured motor RAM overrides "
                                     "against live controller values")
+        gcode.register_command('MOTOR_CALIBRATE', self.cmd_MOTOR_CALIBRATE,
+                               desc="Run motor electrical-offset (0x04) or "
+                                    "extruder encoder (0x03) calibration")
         gcode.register_command('MOTOR_BUS_SEND', self.cmd_MOTOR_BUS_SEND,
                                desc="Send raw frame on the motor RS485 bus")
         gcode.register_command('MOTOR_INIT', self.cmd_MOTOR_INIT,
@@ -1746,6 +1759,216 @@ class K2MotorBus:
         gcmd.respond_info(
             "Motor param overrides (%d ok, %d mismatch, %d error):\n%s"
             % (ok_count, mismatch_count, err_count, "\n".join(lines)))
+
+    def _wait_e_calibration_reply(self, addr, payload, func, timeout,
+                                  ignore_in_progress=False):
+        """Send a long-running calibration command on the extruder transparent
+        bridge and poll without blocking Klipper's reactor until the final
+        reply arrives."""
+        if self.e_send is None:
+            return None, b''
+        frame = self._build(addr, payload)
+        deadline = self.reactor.monotonic() + float(timeout)
+        buf = b''
+        with self._e_lock:
+            self.e_send.send([self.e_oid, b'', 2])
+            params = self.e_send.send([self.e_oid, frame, 500])
+            buf += bytes(params['read'])
+            while True:
+                while True:
+                    found, rest, _rej = proto.find_reply(buf, addr, func)
+                    buf = rest
+                    if found is None:
+                        break
+                    try:
+                        parsed = proto.parse_frame(found)
+                    except ValueError:
+                        continue
+                    if (ignore_in_progress and parsed['payload']
+                            and parsed['payload'][0]
+                            == proto.CALIBRATION_PROGRESS_ENCODER):
+                        continue
+                    return parsed, found
+                now = self.reactor.monotonic()
+                if now >= deadline:
+                    return None, buf
+                self.reactor.pause(min(deadline, now + 0.25))
+                more = self.e_send.send([self.e_oid, b'', 250])
+                buf += bytes(more['read'])
+
+    def calibrate_elec_offset(self, name, timeout=MOTOR_CALIBRATION_TIMEOUT):
+        """Run electrical-offset calibration (opcode 0x04) on one motor."""
+        addr = self.motor_addr(name)
+        payload = (0x00, proto.FUNC_ELEC_OFFSET_CALIBRATE, 0x00)
+        if name == 'e':
+            parsed, raw = self._wait_e_calibration_reply(
+                addr, payload, proto.FUNC_ELEC_OFFSET_CALIBRATE, timeout)
+        else:
+            raw = self.xfer(addr, payload, timeout=timeout, retry=False)[1]
+            try:
+                parsed = proto.parse_frame(raw)
+            except ValueError:
+                parsed = None
+            if (parsed is not None and proto.reply_problem(
+                    raw, addr, proto.FUNC_ELEC_OFFSET_CALIBRATE) is not None):
+                parsed = None
+        if parsed is None:
+            return None
+        return proto.decode_offset_calibration(parsed['payload'])
+
+    def calibrate_encoder(self, name='e', timeout=MOTOR_CALIBRATION_TIMEOUT):
+        """Run official encoder calibration (opcode 0x03) on the extruder."""
+        addr = self.motor_addr(name)
+        payload = (0x00, proto.FUNC_ENCODER_CALIBRATE, 0x00)
+        parsed, _raw = self._wait_e_calibration_reply(
+            addr, payload, proto.FUNC_ENCODER_CALIBRATE, timeout,
+            ignore_in_progress=True)
+        if parsed is None:
+            return None
+        return proto.decode_encoder_calibration(parsed['payload'])
+
+    @staticmethod
+    def _parse_axis_spec(raw_value, allowed):
+        compact = "".join(
+            ch for ch in str(raw_value or '').strip().lower() if ch.isalnum())
+        if not compact:
+            raise ValueError("AXIS is required (e.g. X, XY, XYZZ1, E)")
+        axes = []
+        i = 0
+        while i < len(compact):
+            if compact.startswith('z1', i):
+                axis = 'z1'
+                i += 2
+            else:
+                axis = compact[i]
+                i += 1
+            if axis not in allowed:
+                raise ValueError(
+                    "unsupported AXIS=%r; available: %s"
+                    % (raw_value, ", ".join(a.upper() for a in allowed)))
+            if axis not in axes:
+                axes.append(axis)
+        return tuple(axes)
+
+    def cmd_MOTOR_CALIBRATE(self, gcmd):
+        """Run motor electrical-offset (0x04) or extruder encoder (0x03)
+        calibration with explicit CONFIRM=1 and print/filament interlocks."""
+        ps = self.printer.lookup_object('print_stats', None)
+        if ps is not None:
+            state = ps.get_status(self.reactor.monotonic()).get('state')
+            if state in ('printing', 'paused'):
+                raise gcmd.error(
+                    "MOTOR_CALIBRATE refused while printer state is %s"
+                    % (state,))
+        try:
+            axes = self._parse_axis_spec(
+                gcmd.get('AXIS', None), self.motor_names())
+        except ValueError as exc:
+            raise gcmd.error("MOTOR_CALIBRATE: %s" % (exc,))
+        stage_raw = gcmd.get('STAGE', None)
+        confirm = gcmd.get_int('CONFIRM', 0, minval=0, maxval=1)
+
+        if 'e' in axes:
+            if axes != ('e',):
+                raise gcmd.error(
+                    "MOTOR_CALIBRATE: AXIS=E must be calibrated on its own")
+            if stage_raw is None:
+                raise gcmd.error(
+                    "MOTOR_CALIBRATE: AXIS=E requires "
+                    "STAGE=encoder|offset|1|2")
+            stage = CALIBRATION_STAGE_ALIASES.get(
+                stage_raw.strip().lower())
+            if stage is None:
+                raise gcmd.error(
+                    "MOTOR_CALIBRATE: unsupported STAGE=%r "
+                    "(use encoder|offset|1|2)" % (stage_raw,))
+            if stage == 'encoder':
+                fs = self.printer.lookup_object(
+                    'filament_switch_sensor filament_sensor', None)
+                if fs is not None and fs.get_status(
+                        self.reactor.monotonic()).get('filament_detected'):
+                    raise gcmd.error(
+                        "MOTOR_CALIBRATE: unload filament before running "
+                        "AXIS=E STAGE=encoder")
+            if confirm != 1:
+                raise gcmd.error(
+                    "MOTOR_CALIBRATE AXIS=E STAGE=%s spins the extruder "
+                    "motor and updates its calibration; unload filament and "
+                    "re-run with CONFIRM=1" % (stage,))
+            if stage == 'encoder':
+                gcmd.respond_info("E: running encoder calibration (stage 1)...")
+                res = self.calibrate_encoder('e')
+                if res is None or not res['ok']:
+                    code = None if res is None else res['result_code']
+                    raise gcmd.error(
+                        "MOTOR_CALIBRATE AXIS=E STAGE=encoder failed "
+                        "(result_code=%s, expected 0x0c)" % (code,))
+                gcmd.respond_info(
+                    "E encoder calibration complete (0x0c). Power-cycle the "
+                    "printer, then run: MOTOR_CALIBRATE AXIS=E STAGE=offset "
+                    "CONFIRM=1")
+                return
+            before_off = self.read_sys_param('e', 0x09, 'float')
+            before_err = self.read_sys_param('e', 0x19, 'float')
+            gcmd.respond_info("E: running offset calibration (stage 2)...")
+            res = self.calibrate_elec_offset('e')
+            if res is None or not res['ok']:
+                code = None if res is None else res['status_code']
+                raise gcmd.error(
+                    "MOTOR_CALIBRATE AXIS=E STAGE=offset failed "
+                    "(status_code=%s)" % (code,))
+            gcmd.respond_info(
+                "E offset calibration OK | offset_err %s -> %s deg | "
+                "offset %s -> %s pulse"
+                % ("n/a" if before_err is None else "%.2f" % before_err,
+                   "n/a" if res['max_deviation_deg'] is None
+                   else "%.2f" % res['max_deviation_deg'],
+                   "n/a" if before_off is None else "%.2f" % before_off,
+                   "n/a" if res['mean_pulse'] is None
+                   else "%.2f" % res['mean_pulse']))
+            return
+
+        if stage_raw is not None:
+            raise gcmd.error(
+                "MOTOR_CALIBRATE: STAGE is only valid with AXIS=E")
+        if confirm != 1:
+            se = self.printer.lookup_object('stepper_enable', None)
+            if se is not None and hasattr(se, 'motor_off'):
+                se.motor_off()
+            raise gcmd.error(
+                "MOTOR_CALIBRATE moves the selected motor(s) (%s): position "
+                "the printhead in the middle and the bed at the bottom, then "
+                "re-run with CONFIRM=1"
+                % (",".join(a.upper() for a in axes),))
+        failed = []
+        for axis in axes:
+            before_off = self.read_sys_param(axis, 0x09, 'float')
+            before_err = self.read_sys_param(axis, 0x19, 'float')
+            gcmd.respond_info("%s: calibrating electrical offset..."
+                              % (axis.upper(),))
+            res = self.calibrate_elec_offset(axis)
+            if res is None or not res['ok']:
+                code = None if res is None else res['status_code']
+                failed.append("%s (status=%s)" % (axis.upper(), code))
+                gcmd.respond_raw(
+                    "!! %s: electrical offset calibration FAILED (status=%s)"
+                    % (axis.upper(), code))
+            else:
+                gcmd.respond_info(
+                    "%s: OK | offset_err %s -> %s deg | offset %s -> %s pulse"
+                    % (axis.upper(),
+                       "n/a" if before_err is None else "%.2f" % before_err,
+                       "n/a" if res['max_deviation_deg'] is None
+                       else "%.2f" % res['max_deviation_deg'],
+                       "n/a" if before_off is None else "%.2f" % before_off,
+                       "n/a" if res['mean_pulse'] is None
+                       else "%.2f" % res['mean_pulse']))
+        if failed:
+            raise gcmd.error("MOTOR_CALIBRATE failed for: %s"
+                             % (", ".join(failed),))
+        gcmd.respond_info(
+            "MOTOR_CALIBRATE: completed axes=%s"
+            % (",".join(a.upper() for a in axes),))
 
     def cmd_MOTOR_FAULTS(self, gcmd):
         lines = []

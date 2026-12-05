@@ -150,6 +150,27 @@ class CutterStallTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.run_cal(cfs)
 
+    def test_stiffens_x_kp_to_300_during_rams_and_restores_in_finally(self):
+        cfs, bus = make_cfs(-8.0)
+        bus.kp = 100.0
+        bus.kp_history = []
+
+        def read_sys_param(name, pid, vtype=None):
+            return bus.kp if (name == 'x' and pid == 0x46) else None
+
+        def set_sys_param(name, pid, val, vtype=None):
+            bus.kp = float(val)
+            bus.kp_history.append(bus.kp)
+            return {'ok': True, 'value': bus.kp}
+
+        bus.read_sys_param = read_sys_param
+        bus.set_sys_param = set_sys_param
+        self.run_cal(cfs)
+        # Bumped to 300 before rams & after each G28 X, then restored to 100
+        self.assertEqual(bus.kp_history[0], 300.0)
+        self.assertEqual(bus.kp_history[-1], 100.0)
+        self.assertEqual(bus.kp, 100.0)
+
 
 if __name__ == '__main__':
     unittest.main()

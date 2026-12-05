@@ -1836,6 +1836,23 @@ class K2CFS:
             for name in motors:
                 bus.clear_faults(name)
 
+        # Stock 1.1.8.0 CALIBRATE_CUT_POS stiffens motor x (0x81, ID=70 / 0x46)
+        # to Kp=300 during cutter stall rams, then restores its printing Kp
+        # (e.g. 100 on K2 Plus) afterwards.
+        prior_x_kp = None
+        if hasattr(bus, 'read_sys_param') and hasattr(bus, 'set_sys_param'):
+            cur_kp = bus.read_sys_param('x', 0x46, 'float')
+            if cur_kp is not None and abs(cur_kp - 300.0) > 1e-3:
+                prior_x_kp = cur_kp
+
+        def set_x_kp(val):
+            if prior_x_kp is not None:
+                res = bus.set_sys_param('x', 0x46, val, 'float')
+                if not res.get('ok'):
+                    raise gcmd.error(
+                        "CFS_CUTTER_CALIBRATE: failed setting motor X Kp to %g"
+                        % (val,))
+
         clear()
         self.gcode.run_script_from_command(
             "SAVE_GCODE_STATE NAME=K2_CUT_STALL")
@@ -1843,6 +1860,7 @@ class K2CFS:
         previous = False
         x = start
         try:
+            set_x_kp(300.0)
             self.gcode.run_script_from_command(stage)
             if hit():
                 raise gcmd.error(
@@ -1864,12 +1882,20 @@ class K2CFS:
                     # back to a known X before the next ram; stall homing
                     # leaves its own stall flag, so clear after it
                     self.gcode.run_script_from_command("G28 X\n" + stage)
+                    # G28 X on K2 Plus restores printing Kp; re-stiffen for
+                    # the confirmation ram
+                    set_x_kp(300.0)
                     clear()
                     if previous:
                         break
                 previous = now_hit
                 x = round(x - step, 4)
         finally:
+            if prior_x_kp is not None:
+                try:
+                    bus.set_sys_param('x', 0x46, prior_x_kp, 'float')
+                except Exception:
+                    logging.exception("k2_cfs: failed restoring motor X Kp")
             self.gcode.run_script_from_command(
                 "SET_VELOCITY_LIMIT ACCEL=%.3f\n"
                 "RESTORE_GCODE_STATE NAME=K2_CUT_STALL" % prior_accel)
