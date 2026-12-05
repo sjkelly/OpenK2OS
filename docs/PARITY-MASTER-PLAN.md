@@ -152,7 +152,7 @@ Every change in this plan must satisfy all of the following before commit:
   - **Verification:** Unit test checking coordinates, screw thread, and macro
     forwarding; live object check on `192.168.1.146`.
 
-- [ ] **M2 — Non-destructive homing abort webhook (`force_stop_homing`)**
+- [x] **M2 — Non-destructive homing abort webhook (`force_stop_homing`)**
   - **Source:** `k2-improvements` (`features/abort_homing`).
   - **Plan:** Add `patches/klipper/0009-webhooks-force-stop-homing.patch`
     registering the `force_stop_homing` webhook endpoint and exposing

@@ -1,0 +1,141 @@
+# webhooks & motion_queuing: non-destructive force_stop_homing webhook
+
+--- a/extras/motion_queuing.py
++++ b/extras/motion_queuing.py
+@@ -59,6 +59,7 @@
+         self.sg_high_time = BGFLUSH_SG_HIGH_TIME
+         # "Drip" timing (for homing and probing moves)
+         self.drip_start_times = []
++        self.active_drip_completions = []
+         # Register handlers
+         printer.register_event_handler("klippy:shutdown", self._handle_shutdown)
+     def set_buffer_headroom(self, headroom):
+@@ -270,30 +271,42 @@
+     # "Drip" timing (for homing and probing moves)
+     def drip_update_time(self, start_time, end_time, drip_completion):
+         self.drip_start_times.append(start_time)
+-        self._await_flush_time(start_time)
+-        # Disable background flushing from timer
+-        self.reactor.update_timer(self.flush_timer, self.reactor.NEVER)
+-        self.do_kick_flush_timer = False
+-        self._advance_flush_time(start_time - SDS_CHECK_TIME, start_time)
+-        # Flush in segments until drip_completion signal
++        self.active_drip_completions.append(drip_completion)
+         flush_time = start_time
+-        while flush_time < end_time:
+-            if drip_completion.test():
+-                break
+-            curtime = self.reactor.monotonic()
+-            est_print_time = self.mcu.estimated_print_time(curtime)
+-            wait_time = flush_time - est_print_time - DRIP_TIME
+-            if wait_time > 0. and self.can_pause:
+-                # Pause before sending more steps
+-                drip_completion.wait(curtime + wait_time)
+-                continue
+-            flush_time = min(flush_time + DRIP_SEGMENT_TIME, end_time)
+-            self.note_mcu_movequeue_activity(flush_time)
+-            self._advance_flush_time(flush_time - SDS_CHECK_TIME, flush_time)
+-        # Restore background flushing
+-        self.reactor.update_timer(self.flush_timer, self.reactor.NOW)
+-        self._advance_flush_time(flush_time + self.kin_flush_delay)
+-        self.drip_start_times.remove(start_time)
++        try:
++            self._await_flush_time(start_time)
++            # Disable background flushing from timer
++            self.reactor.update_timer(self.flush_timer, self.reactor.NEVER)
++            self.do_kick_flush_timer = False
++            self._advance_flush_time(start_time - SDS_CHECK_TIME, start_time)
++            # Flush in segments until drip_completion signal
++            while flush_time < end_time:
++                if drip_completion.test():
++                    break
++                curtime = self.reactor.monotonic()
++                est_print_time = self.mcu.estimated_print_time(curtime)
++                wait_time = flush_time - est_print_time - DRIP_TIME
++                if wait_time > 0. and self.can_pause:
++                    # Pause before sending more steps
++                    drip_completion.wait(curtime + wait_time)
++                    continue
++                flush_time = min(flush_time + DRIP_SEGMENT_TIME, end_time)
++                self.note_mcu_movequeue_activity(flush_time)
++                self._advance_flush_time(flush_time - SDS_CHECK_TIME, flush_time)
++            # Restore background flushing
++            self.reactor.update_timer(self.flush_timer, self.reactor.NOW)
++            self._advance_flush_time(flush_time + self.kin_flush_delay)
++        finally:
++            if drip_completion in self.active_drip_completions:
++                self.active_drip_completions.remove(drip_completion)
++            if start_time in self.drip_start_times:
++                self.drip_start_times.remove(start_time)
++    def force_stop_drip(self):
++        if not self.active_drip_completions:
++            return False
++        for comp in list(self.active_drip_completions):
++            comp.complete(1)
++        return True
+     def check_drip_timing(self):
+         if not self.drip_start_times:
+             return None
+--- a/webhooks.py
++++ b/webhooks.py
+@@ -320,6 +320,8 @@
+         self._mux_endpoints = {}
+         self.register_endpoint("info", self._handle_info_request)
+         self.register_endpoint("emergency_stop", self._handle_estop_request)
++        self.register_endpoint("force_stop_homing",
++                               self._handle_force_stop_homing)
+         self.register_endpoint("register_remote_method",
+                                self._handle_rpc_registration)
+         self.sconn = ServerSocket(self, printer)
+@@ -382,6 +384,38 @@
+     def _handle_estop_request(self, web_request):
+         self.printer.invoke_shutdown("Shutdown due to webhooks request")
+ 
++    def _handle_force_stop_homing(self, web_request):
++        # K2 OpenKlipper: abort an active homing/probing drip move (or K2
++        # bottom Z align) cleanly without triggering a Klipper shutdown.
++        stopped = False
++        mq = self.printer.lookup_object('motion_queuing', None)
++        if mq is not None and hasattr(mq, 'force_stop_drip'):
++            stopped = bool(mq.force_stop_drip()) or stopped
++        z_align = self.printer.lookup_object('k2_z_align', None)
++        if z_align is not None and getattr(z_align, 'active', False):
++            z_align.force_stop = True
++            z_align._abort()
++            stopped = True
++        if stopped:
++            logging.warning("webhooks: force_stop_homing triggered")
++            gcode = self.printer.lookup_object('gcode', None)
++            if gcode is not None:
++                gcode.respond_raw(
++                    "!! Force stop homing triggered - move stopped")
++            reactor = self.printer.get_reactor()
++            def delayed_motor_off(eventtime):
++                se = self.printer.lookup_object('stepper_enable', None)
++                if se is not None:
++                    se.motor_off()
++                if gcode is not None:
++                    gcode.respond_raw("!! Motors disabled after homing stop")
++                return reactor.NEVER
++            reactor.register_timer(delayed_motor_off, reactor.monotonic() + 0.5)
++            web_request.send({'stopped': True, 'message': 'Homing stopped'})
++        else:
++            web_request.send({'stopped': False,
++                              'message': 'Not currently homing'})
++
+     def _handle_rpc_registration(self, web_request):
+         template = web_request.get_dict('response_template')
+         method = web_request.get_str('remote_method')
+@@ -403,7 +437,11 @@
+ 
+     def get_status(self, eventtime):
+         state_message, state = self.printer.get_state_message()
+-        return {'state': state, 'state_message': state_message}
++        return {
++            'state': state,
++            'state_message': state_message,
++            'can_force_stop_homing': True,
++        }
+ 
+     def stats(self, eventtime):
+         return self.sconn.stats(eventtime)
