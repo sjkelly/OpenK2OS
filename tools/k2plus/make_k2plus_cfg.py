@@ -402,6 +402,9 @@ z1_controller_spd_loop_pid_param_kp: 0.035
 z1_controller_spd_loop_pid_param_ki: 2.0
 z1_protection_param_prt_track_err_time: 0.1
 """),
+    ("motor MCU temperature sensors: expose Z and Z1 too on K2 Plus",
+     "mcu_temperature_sensors: x, y, e\n",
+     "mcu_temperature_sensors: x, y, z, z1, e\n"),
     # --- bottom Z switches -------------------------------------------
     ("two bottom switches (PA15 left, PA8 right), zd_up 0. position_endstop\n"
      "is a deliberately LOW guess: too low only stops the bed short and the\n"

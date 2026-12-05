@@ -409,6 +409,61 @@ class K2PlusStockMotorConfigTest(unittest.TestCase):
         i_restore = homing.index("MOTOR_SYS_PARAM NUM=1 DATA=1 ID=70 PARAMS={x_kp}")
         self.assertLess(i_bump, i_stall_first)
         self.assertLess(i_stall_last, i_restore)
+        self.assertEqual(mb_sec.get('mcu_temperature_sensors'),
+                         'x, y, z, z1, e')
+        self.assertEqual(mb_sec.get('temp_poll_interval'), '15')
+
+
+class MotorTempSensorsAndExtruderCheckTest(unittest.TestCase):
+    def test_motor_mcu_temp_sensor_tracks_min_max(self):
+        s = mb.MotorMcuTempSensor('motor_x_mcu')
+        s.note(48.2)
+        s.note(52.7)
+        s.note(49.1)
+        st = s.get_status(0.)
+        self.assertEqual(st['temperature'], 49.1)
+        self.assertEqual(st['measured_min_temp'], 48.2)
+        self.assertEqual(st['measured_max_temp'], 52.7)
+        self.assertEqual(s.get_temp(0.), (49.1, 0.))
+
+    def test_parse_temp_sensors_validates_axes(self):
+        bus = mb.K2MotorBus.__new__(mb.K2MotorBus)
+        bus.bus_motors = (('x', 0x81), ('y', 0x82))
+        bus.e_mcu = object()
+        self.assertEqual(
+            bus._parse_temp_sensors(FakeConfig({'mcu_temperature_sensors': 'none'})),
+            ())
+        self.assertEqual(
+            bus._parse_temp_sensors(FakeConfig({'mcu_temperature_sensors': 'x, y, e'})),
+            ('x', 'y', 'e'))
+        with self.assertRaises(ValueError):
+            bus._parse_temp_sensors(FakeConfig({'mcu_temperature_sensors': 'x, z'}))
+
+    def test_bus_quiet_defers_while_stall_armed(self):
+        bus = mb.K2MotorBus.__new__(mb.K2MotorBus)
+        bus.stall_armed = True
+        bus._xfer_lock = types.SimpleNamespace(test=lambda: False)
+        bus._e_lock = types.SimpleNamespace(test=lambda: False)
+        bus.printer = types.SimpleNamespace(lookup_object=lambda n, d=None: None)
+        self.assertFalse(bus._bus_quiet(100.))
+        bus.stall_armed = False
+        self.assertTrue(bus._bus_quiet(100.))
+
+    def test_extruder_bus_default_diagnostic(self):
+        # Healthy extruder params (R=2.0, Ke=0.0463): no warning
+        dev_x = FakeMotorDevice(0x81, {})
+        dev_e_ok = FakeMotorDevice(0x81, {0x29: f32(2.0), 0x2b: f32(0.0463)})
+        bus_ok = make_bus({'x': dev_x}, e_device=dev_e_ok)
+        bus_ok._check_extruder_build_defaults()
+        self.assertEqual(bus_ok.calibration_warnings, [])
+
+        # Extruder holding bus-motor defaults (R=0.78, Ke=0.098676): warns read-only
+        dev_e_bad = FakeMotorDevice(0x81, {0x29: f32(0.78), 0x2b: f32(0.098676)})
+        bus_bad = make_bus({'x': dev_x}, e_device=dev_e_bad)
+        bus_bad._check_extruder_build_defaults()
+        self.assertEqual(len(bus_bad.calibration_warnings), 1)
+        self.assertIn("bus-motor defaults", bus_bad.calibration_warnings[0])
+        self.assertEqual(dev_e_bad.writes, [])
 
 
 if __name__ == "__main__":

@@ -99,9 +99,16 @@
 #                              warn: report an error still latched after the
 #                              clear; abort: raise an error; off: skip.
 #   #temp_poll_interval: 0   - seconds between motor MCU temperature reads
-#                              (00 08 11); 0 = only on MOTOR_TEMPS. Skipped
-#                              while the bus is busy or the CFS is working.
+#                              (00 08 11); 0 = only on MOTOR_TEMPS (defaults to
+#                              15 s when mcu_temperature_sensors is set).
+#                              Skipped while the bus is busy, stall homing is
+#                              armed, or the CFS is working.
 #   #temp_warn: 100          - warn above this (firmware limit 115 C)
+#   #mcu_temperature_sensors: none
+#                            - comma-separated motors (e.g. x, y, z, z1, e) to
+#                              register as Klipper temperature_sensor objects
+#                              (temperature_sensor motor_<axis>_mcu) so Mainsail
+#                              and HelixScreen graph live motor driver temps.
 #   #<axis>_<param>: <val>   - optional RAM-only (opcode 0x06) motor controller
 #                              parameter override applied at wake (read-before-
 #                              write, apply 00 06 03, read-back verify), e.g.
@@ -172,6 +179,46 @@ STALL_QUIET_TTL = 120.
 # Extra seconds to wait for k2busd past the request's own bus timeout (it
 # may be finishing another client's transfer)
 BUSD_REPLY_MARGIN = 5.
+
+
+DEFAULT_TEMP_SENSOR_POLL = 15.
+
+
+class MotorMcuTempSensor:
+    """Klipper temperature_sensor adapter for one closed-loop motor MCU
+    (modeled on Jacob10383's Mot2AxisTempSensor and PrinterSensorGeneric)."""
+
+    def __init__(self, name):
+        self.name = name
+        self.temperature = 0.
+        self.measured_min = 99999999.
+        self.measured_max = 0.
+        self._status = {
+            'temperature': 0.,
+            'measured_min_temp': 99999999.,
+            'measured_max_temp': 0.,
+        }
+
+    def note(self, temp):
+        val = float(temp)
+        self.temperature = val
+        if val:
+            self.measured_min = min(self.measured_min, val)
+            self.measured_max = max(self.measured_max, val)
+        self._status = {
+            'temperature': round(self.temperature, 2),
+            'measured_min_temp': round(self.measured_min, 2),
+            'measured_max_temp': round(self.measured_max, 2),
+        }
+
+    def get_temp(self, eventtime):
+        return self.temperature, 0.
+
+    def stats(self, eventtime):
+        return False, '%s: temp=%.1f' % (self.name, self.temperature)
+
+    def get_status(self, eventtime):
+        return self._status
 
 
 class BusdError(Exception):
@@ -423,6 +470,20 @@ class K2MotorBus:
                                       % (self.e_oid,))
             self.e_mcu.register_config_callback(self._build_config)
         self.param_overrides = self._parse_param_overrides(config)
+        self.mcu_temperature_sensors = self._parse_temp_sensors(config)
+        self.temp_sensors = {}
+        if self.mcu_temperature_sensors:
+            if not self.temp_poll_interval:
+                self.temp_poll_interval = DEFAULT_TEMP_SENSOR_POLL
+            pheaters = self.printer.load_object(config, 'heaters')
+            for axis in self.mcu_temperature_sensors:
+                short_name = "motor_%s_mcu" % (axis,)
+                obj_name = "temperature_sensor %s" % (short_name,)
+                sensor = MotorMcuTempSensor(short_name)
+                self.printer.add_object(obj_name, sensor)
+                if obj_name not in pheaters.available_sensors:
+                    pheaters.available_sensors.append(obj_name)
+                self.temp_sensors[axis] = sensor
         if self.init_motors or self.cfs_detect or self.temp_poll_interval:
             self.printer.register_event_handler("klippy:ready",
                                                 self._handle_ready)
@@ -514,6 +575,26 @@ class K2MotorBus:
             if items:
                 overrides[axis] = tuple(items)
         return overrides
+
+    def _parse_temp_sensors(self, config):
+        raw = config.get('mcu_temperature_sensors', 'none').strip().lower()
+        if raw in ('', 'none'):
+            return ()
+        allowed = [name for name, _addr in self.bus_motors]
+        if self.e_mcu is not None:
+            allowed.append('e')
+        axes = []
+        for item in raw.split(','):
+            axis = item.strip()
+            if not axis:
+                continue
+            if axis not in allowed:
+                raise config.error(
+                    "k2_motor_bus: mcu_temperature_sensors: %r is not one of "
+                    "%s" % (axis, ", ".join(allowed)))
+            if axis not in axes:
+                axes.append(axis)
+        return tuple(axes)
 
     @staticmethod
     def _crc8(data):
@@ -790,6 +871,11 @@ class K2MotorBus:
             self.wake_motors()
         if self.cfs_detect:
             self.address_cfs()
+        if self.temp_sensors and self.motors_ready:
+            try:
+                self.read_temps()
+            except Exception:
+                logging.exception("k2_motor_bus: initial temperature read failed")
         if self.temp_poll_interval:
             self.reactor.register_timer(
                 self._poll_temps,
@@ -1118,6 +1204,7 @@ class K2MotorBus:
                         break
                 if self.motors['e']:
                     self._log_extruder_addr()
+                    self._check_extruder_build_defaults()
                     if self.param_overrides.get('e'):
                         self._apply_param_overrides('e')
         except Exception:
@@ -1378,11 +1465,15 @@ class K2MotorBus:
         return base
 
     def read_temps(self):
+        temp_sensors = getattr(self, 'temp_sensors', {})
         for name in self.motor_names():
             temp = self.read_temp(name)
             if temp is None:
                 continue
             self.temps[name] = temp
+            sensor = temp_sensors.get(name)
+            if sensor is not None:
+                sensor.note(temp)
             if temp > self.temp_warn and name not in self._temp_hot:
                 self._temp_hot.add(name)
                 msg = ("Motor %s controller MCU at %.0f C (warning above "
@@ -1396,6 +1487,8 @@ class K2MotorBus:
         return dict(self.temps)
 
     def _bus_quiet(self, eventtime):
+        if getattr(self, 'stall_armed', False):
+            return False
         if self._xfer_lock.test() or self._e_lock.test():
             return False
         cfs = self.printer.lookup_object('k2_cfs', None)
@@ -1435,6 +1528,22 @@ class K2MotorBus:
                             "address %s, expected %02x",
                             "(no reply)" if addr is None else "%02x" % addr,
                             self.extruder_addr)
+
+    def _check_extruder_build_defaults(self):
+        """Read-only RAM check (0x29 motor_param_R, 0x2b motor_param_Ke) to
+        warn if an extruder board holds bus-motor build defaults."""
+        readings = {}
+        for pid, _expected in proto.EXTRUDER_BUS_RAM_SIGNATURE:
+            readings[pid] = self.read_sys_param('e', pid, 'float')
+        if proto.is_extruder_bus_signature(readings):
+            self.calibration_warnings.append(
+                "extruder motor controller reads bus-motor defaults "
+                "(R=%.2f ohm, Ke=%.4f instead of ~2.0 ohm / 0.0463): check "
+                "extruder motor firmware"
+                % (readings[0x29], readings[0x2b]))
+        elif all(v is not None for v in readings.values()):
+            logging.info("k2_motor_bus: extruder motor params R=%.2f ohm "
+                         "Ke=%.4f (ok)", readings[0x29], readings[0x2b])
 
     def get_status(self, eventtime):
         faults = dict((n, {'status': d['status'],

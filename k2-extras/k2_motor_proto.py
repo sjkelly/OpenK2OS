@@ -101,6 +101,11 @@ WARNING_CODE_LABELS = {
 CALIBRATION_PARAM_IDS = (0x09, 0x19)
 CALIBRATION_NEAR_ZERO = 0.15
 
+# Extruder motor build-default diagnostic (all readable via RAM opcode 0x06):
+# A bus-motor firmware build carries R=0.78 ohm (0x29) and Ke=0.098676 (0x2b),
+# whereas the extruder build carries R=2.0 ohm and Ke=0.0463.
+EXTRUDER_BUS_RAM_SIGNATURE = ((0x29, 0.78), (0x2b, 0.09867605566978455))
+
 # Parameters that must NEVER be written via opcode 0x06:
 #   0x09, 0x0a, 0x19 - factory encoder/phase calibration values
 #   0x5e, 0x6e       - speed/current loop FAL enable (enabling FAL caused
@@ -362,6 +367,18 @@ def decode_float(payload):
 def is_near_zero_calibration(value):
     return value is not None and abs(float(value)) <= CALIBRATION_NEAR_ZERO \
         + 1e-6
+
+
+def is_extruder_bus_signature(values_by_id):
+    """True when all signature IDs were read and match bus-motor build defaults
+    (indicating an extruder controller holding bus-motor parameters)."""
+    for pid, expected in EXTRUDER_BUS_RAM_SIGNATURE:
+        val = values_by_id.get(pid)
+        if val is None:
+            return False
+        if not param_values_match(val, expected, 'float', tol=1e-3):
+            return False
+    return True
 
 
 def normalize_param_type(value_type):
