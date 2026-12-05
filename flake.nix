@@ -20,10 +20,11 @@
           }));
 
       # Native static ARMv7 musl helper binaries built from their own crates:
-      #   k2pa    -> <bundle>/k2pa/k2pa          (PA calibration math, no NumPy in klippy)
-      #   k2busd  -> <bundle>/k2busd/k2busd      (RS485 motor-bus daemon on /dev/ttyS5)
-      #   k2relay -> <bundle>/host/k2/k2relay    (External Host USB-gadget <-> UART relay)
-      k2NativeCrates = [ "k2pa" "k2busd" "k2relay" ];
+      #   k2pa     -> <bundle>/k2pa/k2pa          (PA calibration math, no NumPy in klippy)
+      #   k2busd   -> <bundle>/k2busd/k2busd      (RS485 motor-bus daemon on /dev/ttyS5)
+      #   k2relay  -> <bundle>/host/k2/k2relay    (External Host USB-gadget <-> UART relay)
+      #   k2vision -> <bundle>/k2vision/k2vision  (Nozzle-camera capture & optical calibration)
+      k2NativeCrates = [ "k2pa" "k2busd" "k2relay" "k2vision" ];
 
       mkHelpers = pkgs:
         let
@@ -454,6 +455,7 @@
             "k2cam/k2cam"
             "k2pa/k2pa"
             "k2busd/k2busd"
+            "k2vision/k2vision"
             "host/k2/k2relay"
             "system/k2cam.init"
             "system/k2busd.init"

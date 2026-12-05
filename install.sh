@@ -487,6 +487,7 @@ chmod 755 "$BUILD/switch-to-mainline.sh" "$BUILD/switch-to-stock.sh" "$BUILD/ins
     "$BUILD/system/moonraker-mainline.init" "$BUILD/system/harden-open.sh" "$BUILD/system/wifi-open.init" "$BUILD/system/tune-open.init" "$BUILD/system/k2cam.init" "$BUILD/system/k2busd.init" "$BUILD/uninstall.sh" 2>/dev/null || true
 [ -d "$BUILD/system/bin" ] && chmod 755 "$BUILD/system/bin/"* 2>/dev/null || true
 [ -f "$BUILD/k2pa/k2pa" ] && chmod 755 "$BUILD/k2pa/k2pa"
+[ -f "$BUILD/k2vision/k2vision" ] && chmod 755 "$BUILD/k2vision/k2vision"
 [ -f "$BUILD/host/k2/k2relay" ] && chmod 755 "$BUILD/host/k2/k2relay"
 python3 -m py_compile "$BUILD/system/moonraker-compat/update_manager.py"
 

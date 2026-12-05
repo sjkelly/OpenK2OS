@@ -1,0 +1,351 @@
+//! Deterministic synthetic nozzle-camera image generators for offline CV unit tests.
+//!
+//! Models textured PEI bed speckle, uneven off-center nozzle-LED vignetting, and physical
+//! extrusion artifacts (PA corner bulge / post-corner dip / over-PA pinch-gap, under-extrusion
+//! inter-line gaps vs over-extrusion squished ridges, Gaussian defocus, and 2-dot fiducials).
+
+use crate::img::RgbImage;
+
+/// Simple deterministic xorshift64* PRNG (zero external dependencies).
+pub struct Rng(u64);
+
+impl Rng {
+    pub fn new(seed: u64) -> Self {
+        Self(seed.max(1))
+    }
+
+    pub fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.0 = x;
+        x.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    }
+
+    /// Approximate normal sample in [-3, 3] via sum of 4 uniforms.
+    pub fn gauss(&mut self) -> f64 {
+        let mut s = 0.0;
+        for _ in 0..4 {
+            let u = (self.next_u64() >> 11) as f64 / ((1u64 << 53) as f64);
+            s += u;
+        }
+        (s - 2.0) * 1.732
+    }
+}
+
+/// Render a textured PEI bed with uneven off-center nozzle-LED illumination gradient.
+pub fn make_pei_bed(width: usize, height: usize, base_rgb: [f64; 3], speckle: f64, seed: u64) -> RgbImage {
+    let mut rng = Rng::new(seed);
+    let mut data = vec![0u8; width * height * 3];
+    let lx = width as f64 * 0.44;
+    let ly = height as f64 * 0.47;
+    let inv_r2 = 1.0 / ((width.max(height) as f64) * 0.95).powi(2);
+
+    for y in 0..height {
+        for x in 0..width {
+            let dx = x as f64 - lx;
+            let dy = y as f64 - ly;
+            let vig = (1.0 - 0.30 * (dx * dx + dy * dy) * inv_r2).clamp(0.55, 1.08);
+            // Multi-scale PEI grain + sensor read noise
+            let grain = (((x * 17 + y * 31) ^ (x * 7)) & 15) as f64 / 15.0 - 0.5;
+            let n = rng.gauss() * speckle + grain * speckle * 0.8;
+            let i = (y * width + x) * 3;
+            for c in 0..3 {
+                let v = (base_rgb[c] * vig + n).clamp(0.0, 255.0);
+                data[i + c] = v as u8;
+            }
+        }
+    }
+    RgbImage {
+        width,
+        height,
+        data,
+    }
+}
+
+fn blend_pixel(img: &mut RgbImage, x: usize, y: usize, fg: [f64; 3], alpha: f64, shade: f64) {
+    let a = alpha.clamp(0.0, 1.0);
+    if a <= 1e-4 {
+        return;
+    }
+    let bg = img.get(x, y);
+    let mut out = [0u8; 3];
+    for c in 0..3 {
+        let f = (fg[c] * shade).clamp(0.0, 255.0);
+        out[c] = ((1.0 - a) * bg[c] as f64 + a * f).clamp(0.0, 255.0) as u8;
+    }
+    img.set(x, y, out);
+}
+
+/// Smooth step transitioning from 1 inside (d <= 0) to 0 outside across edge softness `edge_px`.
+fn smooth_edge(signed_dist: f64, edge_px: f64) -> f64 {
+    let t = (0.5 - signed_dist / edge_px).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Render a synthetic 90-degree chevron printed at pressure advance `pa` when the true optimal
+/// pressure advance is `true_pa`.
+///
+/// Physical model:
+/// - `err = (true_pa - pa) / 0.04`:
+///   - `err > 0` (under-PA): outward bulge at the apex + wider pre-corner decel + slight post-corner dip.
+///   - `err == 0`: exact uniform round-nozzle bead of width `line_w_px` with semicircular apex cap.
+///   - `err < 0` (over-PA): retracted/pinched corner, and for strong over-PA (`err < -0.75`) an
+///     actual starvation void right at the apex.
+pub fn render_pa_chevron(
+    width: usize,
+    height: usize,
+    pa: f64,
+    true_pa: f64,
+    line_w_px: f64,
+    bed_rgb: [f64; 3],
+    fil_rgb: [f64; 3],
+    rot_deg: f64,
+    seed: u64,
+) -> RgbImage {
+    let mut img = make_pei_bed(width, height, bed_rgb, 6.0, seed);
+    let err = (true_pa - pa) / 0.04; // >0 under-PA bulge, <0 over-PA pinch
+
+    let leg_len = width.min(height) as f64 * 0.50;
+    let rot = rot_deg.to_radians();
+    let bis = (rot.cos(), rot.sin());
+    // Center the chevron symmetrically inside the frame for any orientation
+    let ax = width as f64 * 0.50 + 0.32 * leg_len * bis.0;
+    let ay = height as f64 * 0.50 + 0.32 * leg_len * bis.1;
+
+    // Two legs at +/- 45 deg pointing backward from the apex bisector
+    let a1 = std::f64::consts::PI - std::f64::consts::FRAC_PI_4 + rot;
+    let a2 = std::f64::consts::PI + std::f64::consts::FRAC_PI_4 + rot;
+    let d1 = (a1.cos(), a1.sin());
+    let d2 = (a2.cos(), a2.sin());
+
+    let hw_nom = 0.5 * line_w_px;
+    let edge_px = 2.0;
+
+    for y in 0..height {
+        for x in 0..width {
+            let rx = x as f64 - ax;
+            let ry = y as f64 - ay;
+
+            // Project onto leg 1 (approaching corner) and leg 2 (exiting corner)
+            let s1 = rx * d1.0 + ry * d1.1;
+            let n1 = (-rx * d1.1 + ry * d1.0).abs();
+            let s2 = rx * d2.0 + ry * d2.1;
+            let n2 = (-rx * d2.1 + ry * d2.0).abs();
+
+            // Distance to leg 1 segment [0, leg_len] with local PA width modulation
+            let t1 = s1.clamp(0.0, leg_len);
+            let dist1_center = (rx - t1 * d1.0).hypot(ry - t1 * d1.1);
+            // Decel zone approaching apex (s1 near 0..2.5*w): swells for under-PA, thins for over-PA
+            let decel_env = (-((t1 - 0.8 * line_w_px) / (1.3 * line_w_px)).powi(2)).exp();
+            let hw1 = hw_nom * (1.0 + 0.28 * err * decel_env).clamp(0.25, 1.8);
+
+            // Distance to leg 2 segment [0, leg_len]
+            let t2 = s2.clamp(0.0, leg_len);
+            let dist2_center = (rx - t2 * d2.0).hypot(ry - t2 * d2.1);
+            // Post-corner accel dip (s2 around 1.8*w): thins when PA is too low, swells slightly when too high
+            let accel_env = (-((t2 - 1.8 * line_w_px) / (1.1 * line_w_px)).powi(2)).exp();
+            let hw2 = hw_nom * (1.0 - 0.20 * err * accel_env).clamp(0.25, 1.8);
+
+            let sd_leg1 = dist1_center - hw1;
+            let sd_leg2 = dist2_center - hw2;
+            let mut sd = sd_leg1.min(sd_leg2);
+
+            // Corner apex bulge blob (under-PA: positive bulge centered slightly outward along bisector)
+            if err > 0.0 {
+                let bx = ax + 0.30 * line_w_px * err.min(1.5) * bis.0;
+                let by = ay + 0.30 * line_w_px * err.min(1.5) * bis.1;
+                let bulge_r = hw_nom * (1.0 + 0.55 * err.min(1.6));
+                let sd_bulge = (x as f64 - bx).hypot(y as f64 - by) - bulge_r;
+                sd = sd.min(sd_bulge);
+            } else if err < 0.0 {
+                // Over-PA: chamfer/retract the outer apex tip inward, and pinch near apex
+                let r_bis = rx * bis.0 + ry * bis.1;
+                let cut_plane = hw_nom * (1.0 + 0.70 * err); // shrinks inward as err < 0
+                let sd_cut = r_bis - cut_plane;
+                sd = sd.max(sd_cut);
+                if err < -0.85 {
+                    // Severe over-PA starvation void right at the apex
+                    let gap_r = hw_nom * ((-err - 0.85) * 1.4).min(1.1);
+                    let sd_gap = gap_r - rx.hypot(ry);
+                    sd = sd.max(sd_gap);
+                }
+            }
+
+            let alpha = smooth_edge(sd, edge_px);
+            if alpha > 1e-3 {
+                // Subtle cylindrical highlight on top of the extruded bead
+                let cross = n1.min(n2);
+                let shade = 0.90 + 0.14 * (1.0 - (cross / hw_nom).min(1.0).powi(2));
+                blend_pixel(&mut img, x, y, fil_rgb, alpha, shade);
+            }
+        }
+    }
+    img
+}
+
+/// Render isolated parallel vertical lines at known `pitch_mm` and physical width
+/// `target_width_mm * (flow_ratio / true_flow)` for testing `FlowMode::Lines`.
+pub fn render_flow_lines(
+    width: usize,
+    height: usize,
+    flow_ratio: f64,
+    true_flow: f64,
+    pitch_mm: f64,
+    target_width_mm: f64,
+    px_per_mm: f64,
+    bed_rgb: [f64; 3],
+    fil_rgb: [f64; 3],
+    seed: u64,
+) -> RgbImage {
+    let mut img = make_pei_bed(width, height, bed_rgb, 6.0, seed);
+    let pitch_px = pitch_mm * px_per_mm;
+    let actual_w_px = target_width_mm * (flow_ratio / true_flow) * px_per_mm;
+    let hw = 0.5 * actual_w_px;
+    let n_lines = 4usize;
+    let start_x = width as f64 * 0.5 - 0.5 * (n_lines - 1) as f64 * pitch_px;
+    let y0 = height / 12;
+    let y1 = height - y0;
+
+    for y in y0..y1 {
+        for x in 0..width {
+            let mut min_d = f64::INFINITY;
+            for k in 0..n_lines {
+                let cx = start_x + k as f64 * pitch_px;
+                let d = (x as f64 - cx).abs();
+                if d < min_d {
+                    min_d = d;
+                }
+            }
+            let alpha = smooth_edge(min_d - hw, 1.8);
+            if alpha > 1e-3 {
+                let shade = 0.92 + 0.10 * (1.0 - (min_d / hw.max(1.0)).min(1.0).powi(2));
+                blend_pixel(&mut img, x, y, fil_rgb, alpha, shade);
+            }
+        }
+    }
+    img
+}
+
+/// Render a solid 2-layer vertical raster flow patch where:
+/// - `flow_ratio < true_flow`: dark inter-line gaps appear between adjacent raster passes
+/// - `flow_ratio == true_flow`: smooth, uniform top surface
+/// - `flow_ratio > true_flow`: bright squished specular ridges + roughness pile up along pass seams
+pub fn render_flow_patch(
+    width: usize,
+    height: usize,
+    flow_ratio: f64,
+    true_flow: f64,
+    line_spacing_mm: f64,
+    px_per_mm: f64,
+    fil_rgb: [f64; 3],
+    seed: u64,
+) -> RgbImage {
+    let mut rng = Rng::new(seed);
+    let period_px = line_spacing_mm * px_per_mm;
+    let delta = (flow_ratio - true_flow) / true_flow; // <0 under, 0 ideal, >0 over
+    let mut data = vec![0u8; width * height * 3];
+
+    let lx = width as f64 * 0.45;
+    let ly = height as f64 * 0.48;
+    let inv_r2 = 1.0 / ((width.max(height) as f64) * 1.1).powi(2);
+
+    for y in 0..height {
+        for x in 0..width {
+            let dx = x as f64 - lx;
+            let dy = y as f64 - ly;
+            let vig = (1.0 - 0.18 * (dx * dx + dy * dy) * inv_r2).clamp(0.75, 1.05);
+
+            // Position within the repeating raster pass [-0.5, +0.5], seam at 0.0
+            let phase = ((x as f64 / period_px) + 0.5).fract() - 0.5;
+            let seam_dist = phase.abs(); // 0 at seam between passes, 0.5 at bead center
+
+            let mut mod_luma = 0.0;
+            // Mild natural crown of every printed bead
+            mod_luma += 3.0 * (1.0 - 4.0 * (0.5 - seam_dist).powi(2));
+
+            if delta < 0.0 {
+                // Under-extrusion: dark inter-line groove right at the seam (width & depth grow with -delta)
+                let under = (-delta).clamp(0.0, 0.35);
+                let gap_half = (0.04 + 1.4 * under).min(0.42);
+                if seam_dist < gap_half {
+                    let depth = (1.0 - (seam_dist / gap_half).powi(2)) * (260.0 * under + 15.0 * under.sqrt());
+                    mod_luma -= depth;
+                }
+            } else if delta > 0.0 {
+                // Over-extrusion: squished sharp specular ridge along seams + wavy pilling noise
+                let over = delta.clamp(0.0, 0.35);
+                let ridge_w = 0.14;
+                if seam_dist < ridge_w {
+                    let wave = 0.75 + 0.5 * ((y as f64 * 0.22 + (x as f64 / period_px).floor() * 1.7).sin());
+                    let peak = (1.0 - (seam_dist / ridge_w).powi(2)) * (320.0 * over) * wave;
+                    mod_luma += peak;
+                }
+                // Extra high-frequency surface tearing/roughness when over-extruded
+                mod_luma += rng.gauss() * (140.0 * over);
+            }
+
+            let noise = rng.gauss() * 2.5;
+            let i = (y * width + x) * 3;
+            for c in 0..3 {
+                let v = (fil_rgb[c] * vig + mod_luma + noise).clamp(0.0, 255.0);
+                data[i + c] = v as u8;
+            }
+        }
+    }
+
+    RgbImage {
+        width,
+        height,
+        data,
+    }
+}
+
+/// Render two printed alignment dots on a PEI bed for testing `calibrate_offset_two_dots`.
+pub fn render_offset_dots(
+    width: usize,
+    height: usize,
+    dot1_mm: (f64, f64),
+    dot2_mm: (f64, f64),
+    cam_pos_mm: (f64, f64),
+    true_offset_mm: (f64, f64),
+    px_per_mm: f64,
+    cam_rot_deg: f64,
+    seed: u64,
+) -> RgbImage {
+    let mut img = make_pei_bed(width, height, [52.0, 48.0, 44.0], 5.5, seed);
+    let cam_bed_x = cam_pos_mm.0 - true_offset_mm.0;
+    let cam_bed_y = cam_pos_mm.1 - true_offset_mm.1;
+    let rot = cam_rot_deg.to_radians();
+    let c = rot.cos();
+    let s = rot.sin();
+
+    let bed_to_px = |(bx, by): (f64, f64)| -> (f64, f64) {
+        let ex_bed = bx - cam_bed_x;
+        let ey_bed = by - cam_bed_y;
+        // Forward rotation matching calib.rs inverse
+        let ex_img = c * ex_bed - s * ey_bed;
+        let ey_img = s * ex_bed + c * ey_bed;
+        (
+            width as f64 / 2.0 + ex_img * px_per_mm,
+            height as f64 / 2.0 - ey_img * px_per_mm,
+        )
+    };
+
+    let p1 = bed_to_px(dot1_mm);
+    let p2 = bed_to_px(dot2_mm);
+    let r_px = 0.75 * px_per_mm;
+
+    for y in 0..height {
+        for x in 0..width {
+            let d1 = (x as f64 - p1.0).hypot(y as f64 - p1.1);
+            let d2 = (x as f64 - p2.0).hypot(y as f64 - p2.1);
+            let a = smooth_edge(d1.min(d2) - r_px, 2.0);
+            if a > 1e-3 {
+                blend_pixel(&mut img, x, y, [228.0, 226.0, 220.0], a, 1.0);
+            }
+        }
+    }
+    img
+}

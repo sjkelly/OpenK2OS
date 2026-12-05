@@ -289,6 +289,11 @@ def main() -> int:
         help="Prebuilt ARMv7 static k2relay binary to install into host/k2/k2relay",
     )
     ap.add_argument(
+        "--k2vision",
+        default=None,
+        help="Prebuilt ARMv7 static k2vision binary to install into k2vision/k2vision",
+    )
+    ap.add_argument(
         "--mainsail",
         default=None,
         help="Prebuilt Mainsail dist/ directory to install into system/mainsail/",
@@ -350,11 +355,13 @@ def main() -> int:
     assemble_k2cam(src_root, out_dir, k2cam_bin)
 
     # Native static ARMv7 helpers: PA math (k2pa), RS485 bus daemon (k2busd),
-    # and External Host USB-gadget relay (k2relay, next to host/k2/start.sh).
+    # nozzle-camera optical calibration (k2vision), and External Host relay (k2relay).
     install_binary(Path(args.k2pa).resolve() if args.k2pa else None,
                    out_dir / "k2pa" / "k2pa")
     install_binary(Path(args.k2busd).resolve() if args.k2busd else None,
                    out_dir / "k2busd" / "k2busd")
+    install_binary(Path(args.k2vision).resolve() if args.k2vision else None,
+                   out_dir / "k2vision" / "k2vision")
     install_binary(Path(args.k2relay).resolve() if args.k2relay else None,
                    out_dir / "host" / "k2" / "k2relay")
 
@@ -389,6 +396,7 @@ def main() -> int:
         "k2cam/k2cam",
         "k2pa/k2pa",
         "k2busd/k2busd",
+        "k2vision/k2vision",
         "host/k2/k2relay",
         "moonraker/moonraker/moonraker.py",
     ):

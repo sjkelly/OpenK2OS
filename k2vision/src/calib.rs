@@ -1,0 +1,262 @@
+use serde::Serialize;
+
+use crate::img::{FrameStats, RgbImage};
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FocusSampleResult {
+    pub z_mm: f64,
+    pub path: String,
+    pub stats: FrameStats,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FocusSweepResult {
+    pub ok: bool,
+    pub best_z_mm: f64,
+    pub best_tenengrad: f64,
+    pub best_laplacian: f64,
+    pub samples: Vec<FocusSampleResult>,
+}
+
+pub fn analyze_focus_samples(samples: &[(f64, String, &RgbImage)]) -> FocusSweepResult {
+    let mut out = Vec::with_capacity(samples.len());
+    let mut best_idx = 0usize;
+    let mut best_score = -1.0f64;
+
+    for (idx, (z, path, img)) in samples.iter().enumerate() {
+        let stats = img.to_luma().frame_stats();
+        // Combined normalized sharpness metric: Tenengrad is robust to sensor noise,
+        // Laplacian rewards crisp high-frequency filament edges.
+        let score = stats.focus_tenengrad + 0.25 * stats.focus_laplacian.sqrt();
+        if score > best_score {
+            best_score = score;
+            best_idx = idx;
+        }
+        out.push(FocusSampleResult {
+            z_mm: *z,
+            path: path.clone(),
+            stats,
+        });
+    }
+
+    if out.is_empty() {
+        return FocusSweepResult {
+            ok: false,
+            best_z_mm: 0.0,
+            best_tenengrad: 0.0,
+            best_laplacian: 0.0,
+            samples: out,
+        };
+    }
+
+    let best = &out[best_idx];
+    FocusSweepResult {
+        ok: true,
+        best_z_mm: best.z_mm,
+        best_tenengrad: best.stats.focus_tenengrad,
+        best_laplacian: best.stats.focus_laplacian,
+        samples: out,
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DetectedDot {
+    pub cx_px: f64,
+    pub cy_px: f64,
+    pub area_px: usize,
+    pub diameter_px: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct OffsetCalResult {
+    pub ok: bool,
+    pub reason: Option<String>,
+    pub px_per_mm: f64,
+    pub offset_x_mm: f64,
+    pub offset_y_mm: f64,
+    pub cam_rotation_deg: f64,
+    pub image_width: usize,
+    pub image_height: usize,
+    pub dots: Vec<DetectedDot>,
+}
+
+/// Detect two printed alignment dots at known nozzle coordinates (`dot1_mm`, `dot2_mm`)
+/// photographed with the nozzle parked at `cam_pos_mm`.
+///
+/// Convention:
+/// When the nozzle is at `P_nozzle = (x_cam, y_cam)`, the camera's optical axis is centered
+/// at `P_bed = P_nozzle - (offset_x, offset_y)`. Thus if the midpoint of the two dots is at
+/// `M_bed = (dot1 + dot2) / 2` and appears at pixel `(mx, my)` relative to image center
+/// `(W/2, H/2)`, then in the camera's aligned bed frame:
+///   `P_bed = M_bed - ((mx - W/2) / px_per_mm, (H/2 - my) / px_per_mm)` (with +X right, +Y up)
+/// and:
+///   `offset = P_nozzle - P_bed`.
+///
+/// The signs `(flip_x, flip_y)` let callers match the physical sensor mounting on the toolhead.
+pub fn calibrate_offset_two_dots(
+    img: &RgbImage,
+    dot1_mm: (f64, f64),
+    dot2_mm: (f64, f64),
+    cam_pos_mm: (f64, f64),
+    flip_x: bool,
+    flip_y: bool,
+    mut overlay: Option<&mut RgbImage>,
+) -> OffsetCalResult {
+    let w = img.width;
+    let h = img.height;
+    let blur_r = (w.min(h) / 14).max(12);
+    let contrast = img.filament_contrast(blur_r);
+    let (raw_mask, _thr, snr) = contrast.otsu_mask(16.0);
+    let mask = raw_mask.clean();
+    let min_area = ((w * h) / 20_000).max(20);
+    let blobs = mask.connected_components(min_area);
+
+    // Filter out border-touching blobs and keep compact circular-ish dot candidates
+    let mut candidates: Vec<DetectedDot> = Vec::new();
+    for b in blobs {
+        if b.min_x <= 2 || b.min_y <= 2 || b.max_x + 2 >= w || b.max_y + 2 >= h {
+            continue;
+        }
+        let bw = (b.max_x - b.min_x + 1) as f64;
+        let bh = (b.max_y - b.min_y + 1) as f64;
+        let aspect = (bw / bh).max(bh / bw);
+        if aspect > 2.2 {
+            continue;
+        }
+        let fill = b.area as f64 / (bw * bh);
+        if fill < 0.40 {
+            continue;
+        }
+        // Refine centroid with contrast-weighted center of mass inside the blob
+        let mut sw = 0.0f64;
+        let mut sx = 0.0f64;
+        let mut sy = 0.0f64;
+        for &(px, py) in &b.pixels {
+            let wt = contrast.get(px, py).max(0.0) as f64;
+            sw += wt;
+            sx += wt * px as f64;
+            sy += wt * py as f64;
+        }
+        let (cx, cy) = if sw > 0.0 {
+            (sx / sw, sy / sw)
+        } else {
+            (b.cx, b.cy)
+        };
+        let diam = (4.0 * b.area as f64 / std::f64::consts::PI).sqrt();
+        candidates.push(DetectedDot {
+            cx_px: cx,
+            cy_px: cy,
+            area_px: b.area,
+            diameter_px: diam,
+        });
+        if candidates.len() >= 2 {
+            break;
+        }
+    }
+
+    if candidates.len() < 2 || snr < 12.0 {
+        return OffsetCalResult {
+            ok: false,
+            reason: Some(format!(
+                "expected 2 calibration dots (found {}, snr={:.1})",
+                candidates.len(),
+                snr
+            )),
+            px_per_mm: 0.0,
+            offset_x_mm: 0.0,
+            offset_y_mm: 0.0,
+            cam_rotation_deg: 0.0,
+            image_width: w,
+            image_height: h,
+            dots: candidates,
+        };
+    }
+
+    // Order the two detected dots to match the vector from dot1_mm -> dot2_mm
+    let bed_dx = dot2_mm.0 - dot1_mm.0;
+    let bed_dy = dot2_mm.1 - dot1_mm.1;
+    let bed_dist = bed_dx.hypot(bed_dy);
+    if bed_dist < 0.5 {
+        return OffsetCalResult {
+            ok: false,
+            reason: Some("dot1_mm and dot2_mm are too close (< 0.5 mm)".into()),
+            px_per_mm: 0.0,
+            offset_x_mm: 0.0,
+            offset_y_mm: 0.0,
+            cam_rotation_deg: 0.0,
+            image_width: w,
+            image_height: h,
+            dots: candidates,
+        };
+    }
+
+    let sx = if flip_x { -1.0 } else { 1.0 };
+    let sy = if flip_y { 1.0 } else { -1.0 }; // default: image +Y is down, bed +Y is up
+
+    let d01_bx = (candidates[1].cx_px - candidates[0].cx_px) * sx;
+    let d01_by = (candidates[1].cy_px - candidates[0].cy_px) * sy;
+    if d01_bx * bed_dx + d01_by * bed_dy < 0.0 {
+        candidates.swap(0, 1);
+    }
+
+    let px_dx = (candidates[1].cx_px - candidates[0].cx_px) * sx;
+    let px_dy = (candidates[1].cy_px - candidates[0].cy_px) * sy;
+    let px_dist = px_dx.hypot(px_dy);
+    let px_per_mm = px_dist / bed_dist;
+
+    let bed_ang = bed_dy.atan2(bed_dx);
+    let img_ang = px_dy.atan2(px_dx);
+    let mut rot_rad = img_ang - bed_ang;
+    while rot_rad > std::f64::consts::PI {
+        rot_rad -= 2.0 * std::f64::consts::PI;
+    }
+    while rot_rad < -std::f64::consts::PI {
+        rot_rad += 2.0 * std::f64::consts::PI;
+    }
+
+    // Midpoint in pixel coords relative to image center, de-rotated into bed coords
+    let mid_px = 0.5 * (candidates[0].cx_px + candidates[1].cx_px);
+    let mid_py = 0.5 * (candidates[0].cy_px + candidates[1].cy_px);
+    let ex_img = (mid_px - w as f64 / 2.0) * sx / px_per_mm;
+    let ey_img = (mid_py - h as f64 / 2.0) * sy / px_per_mm;
+    let c = rot_rad.cos();
+    let s = rot_rad.sin();
+    let ex_bed = c * ex_img + s * ey_img;
+    let ey_bed = -s * ex_img + c * ey_img;
+
+    let mid_bed_x = 0.5 * (dot1_mm.0 + dot2_mm.0);
+    let mid_bed_y = 0.5 * (dot1_mm.1 + dot2_mm.1);
+    let cam_center_bed_x = mid_bed_x - ex_bed;
+    let cam_center_bed_y = mid_bed_y - ey_bed;
+
+    let offset_x_mm = cam_pos_mm.0 - cam_center_bed_x;
+    let offset_y_mm = cam_pos_mm.1 - cam_center_bed_y;
+
+    if let Some(ov) = overlay.as_mut() {
+        let cx = (w / 2) as i32;
+        let cy = (h / 2) as i32;
+        ov.draw_cross(cx, cy, 18, [0, 220, 255]);
+        for d in &candidates {
+            ov.draw_cross(d.cx_px.round() as i32, d.cy_px.round() as i32, 14, [0, 255, 80]);
+        }
+        ov.draw_line(
+            candidates[0].cx_px.round() as i32,
+            candidates[0].cy_px.round() as i32,
+            candidates[1].cx_px.round() as i32,
+            candidates[1].cy_px.round() as i32,
+            [255, 220, 0],
+        );
+    }
+
+    OffsetCalResult {
+        ok: true,
+        reason: None,
+        px_per_mm,
+        offset_x_mm,
+        offset_y_mm,
+        cam_rotation_deg: rot_rad.to_degrees(),
+        image_width: w,
+        image_height: h,
+        dots: candidates,
+    }
+}

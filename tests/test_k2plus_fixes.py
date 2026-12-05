@@ -1134,6 +1134,7 @@ class NativeHelpersLifecycleTest(unittest.TestCase):
         for flag, dst in (
             ("--k2pa", '"k2pa" / "k2pa"'),
             ("--k2busd", '"k2busd" / "k2busd"'),
+            ("--k2vision", '"k2vision" / "k2vision"'),
             ("--k2relay", '"host" / "k2" / "k2relay"'),
         ):
             self.assertIn(flag, text)
