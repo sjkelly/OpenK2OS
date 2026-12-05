@@ -341,10 +341,14 @@ class K2NozzleCam:
             cfs = self.printer.lookup_object('k2_cfs', None)
             has_wipe = (cfs is not None
                         and getattr(cfs, 'allow_actuation', False))
-            # Cool nozzle to 140 C and wipe tip spotless before nozzle-tap G28 Z
+            # Double cool-wipe down to 140 C (matching START_PRINT) so no soft
+            # plastic speck can damp the strain-gauge Z tap.
+            if has_wipe:
+                self.gcode.run_script_from_command(
+                    "M106 S255\nNOZZLE_WIPE CONFIRM=1 PARK=0\n")
             self.gcode.run_script_from_command(
-                "M104 S140\nM106 S255\n"
-                "TEMPERATURE_WAIT SENSOR=extruder MAXIMUM=145\nM106 S0\n")
+                "M104 S138\nM106 S255\n"
+                "TEMPERATURE_WAIT SENSOR=extruder MAXIMUM=140\nM106 S0\n")
             if has_wipe:
                 self.gcode.run_script_from_command("NOZZLE_WIPE CONFIRM=1")
             self.gcode.run_script_from_command("G28 Z")
