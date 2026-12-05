@@ -845,8 +845,8 @@ gcode:
 [k2_nozzle_cam]
 gpio_value: /sys/class/gpio/gpio162/value
 by_id_dir: /dev/v4l/by-id
-offset_x: -0.35
-offset_y: -20.81
+offset_x: -0.25
+offset_y: -20.80
 capture_z: 12.0
 px_per_mm: 48.5
 flip_x: False

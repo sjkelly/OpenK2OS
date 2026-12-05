@@ -67,8 +67,8 @@ class K2NozzleCam:
         self.gpio_value = config.get(
             'gpio_value', '/sys/class/gpio/gpio162/value')
         self.by_id_dir = config.get('by_id_dir', '/dev/v4l/by-id')
-        self.offset_x = config.getfloat('offset_x', -0.35)
-        self.offset_y = config.getfloat('offset_y', -20.81)
+        self.offset_x = config.getfloat('offset_x', -0.25)
+        self.offset_y = config.getfloat('offset_y', -20.80)
         self.capture_z = config.getfloat('capture_z', 12.0, above=0.5, maxval=50.0)
         self.px_per_mm = config.getfloat('px_per_mm', 48.5, above=5.0)
         self.flip_x = config.getboolean('flip_x', False)
@@ -633,23 +633,23 @@ class K2NozzleCam:
         centre_pa = float(rec.get('pressure_advance') or 0.044)
         default_start = max(0.0, round(centre_pa - step * (count // 2), 4))
         start = gcmd.get_float('START', default_start, minval=0.0)
-        speed = gcmd.get_float('SPEED', 150.0, above=30.0, maxval=400.0)
+        speed = gcmd.get_float('SPEED', 120.0, above=30.0, maxval=400.0)
         accel = gcmd.get_float('ACCEL', 10000.0, above=1000.0, maxval=25000.0)
         x0 = gcmd.get_float('X', self.cal_origin_x)
         y0 = gcmd.get_float('Y', self.cal_origin_y)
         z_cap = gcmd.get_float('Z', self.capture_z, above=0.5)
-        apex_dir = gcmd.get('APEX_DIR', 'auto').strip().lower()
+        apex_dir = gcmd.get('APEX_DIR', 'right').strip().lower()
         do_print = bool(gcmd.get_int('PRINT', 1))
         do_save = bool(gcmd.get_int('SAVE', 0))
         exposure = gcmd.get_int('EXPOSURE', None)
         keep_heat = bool(gcmd.get_int('KEEP_HEAT', 0))
 
-        # 2-layer 90-deg chevrons pointing +X, leg length 7.5 mm (dxy=5.30 mm) plus a
+        # 3-layer 90-deg chevrons pointing +X, leg length 7.5 mm (dxy=5.30 mm) plus a
         # collinear 3.0 mm slow anchor lead-in so every chevron fits cleanly inside the
-        # bright coaxial-LED spotlight (~16x14 mm at Z=12 mm) and stays isolated at 22 mm Y pitch.
+        # bright coaxial-LED spotlight (~16x14 mm at Z=12 mm) and stays isolated at 20 mm Y pitch.
         leg = 7.5
         dxy = leg * math.cos(math.radians(45.0))
-        pitch_y = 22.0
+        pitch_y = 20.0
         pas = [round(start + i * step, 4) for i in range(count)]
         # Each chevron's apex is at (x0 + dxy, y0 + i * pitch_y)
         apexes = [(x0 + dxy, y0 + i * pitch_y) for i in range(count)]
@@ -680,16 +680,17 @@ class K2NozzleCam:
                 prime_y = max(self.bed_min_y + 5.0, y0 - 18.0)
                 self._prime_line(x0 - 4.0, prime_y, length=28.0, flow=flow)
 
-                # Print BOTH layers with each chevron's test PA using standard 0.6 mm
-                # direct-drive retraction: L1 at 70 mm/s (wide 0.50 mm bead for rock-solid
-                # textured-PEI adhesion while still expressing PA at 10k accel), L2 at full
-                # SPEED (150 mm/s) with fan so over-PA corner pinch is never hidden by L1.
+                # Print 3 stacked layers with each chevron's test PA using 0.6 mm direct-drive
+                # retraction: L1 at 40 mm/s (Z=0.18, 0.55 mm wide bead for 100% textured-PEI
+                # corner adhesion while still applying PA at 10k accel), L2 & L3 at full SPEED
+                # (120 mm/s) with fan so corner bulge/pinch stands out opaque and razor-sharp.
                 d_anchor = 3.0
                 anchor_dxy = d_anchor * math.cos(math.radians(45.0))
                 for layer, (lz, fan, l_speed, l_w, l_flow) in enumerate((
-                        (0.20, 0, min(speed, 70.0), 0.50, flow * 1.06),
-                        (0.40, 200, speed, 0.46, flow))):
-                    e_mm = _line_e_per_mm(l_w, 0.20, l_flow)
+                        (0.18, 0, min(speed, 40.0), 0.55, flow * 1.12),
+                        (0.38, 180, speed, 0.46, flow),
+                        (0.58, 220, speed, 0.46, flow))):
+                    e_mm = _line_e_per_mm(l_w, 0.18 if layer == 0 else 0.20, l_flow)
                     f_print = int(l_speed * 60.0)
                     if fan:
                         self.gcode.run_script_from_command("M106 S%d" % fan)
@@ -792,7 +793,7 @@ class K2NozzleCam:
         self._require_not_printing('NOZZLE_CAM_FLOW_CAL')
         self._ensure_output_dir()
         slot, rec = self._resolve_slot(gcmd)
-        mode = gcmd.get('MODE', 'lines').strip().lower()
+        mode = gcmd.get('MODE', 'patch').strip().lower()
         if mode not in ('lines', 'patch'):
             raise gcmd.error("MODE must be 'lines' or 'patch'")
         temp = gcmd.get_float('TEMP', rec.get('nozzle_temp') or 220.0)

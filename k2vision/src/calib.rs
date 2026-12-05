@@ -106,73 +106,99 @@ pub fn calibrate_offset_two_dots(
     let h = img.height;
     let blur_r = (w.min(h) / 14).max(12);
     let contrast = img.filament_contrast(blur_r);
-    // Secondary isotropic octagonal opening (~0.8 mm diameter at 50 px/mm) severs silk/PETG
-    // stringing bridges and chute-drag strands while keeping solid 1.5-2.5 mm calibration discs
-    // completely intact with unbiased centroids.
-    let r_dot = (w.min(h) / 42).clamp(4, 30);
-    let dot_map = contrast.open_gray(r_dot);
-    let (raw_mask, _thr, snr) = dot_map.otsu_mask(16.0);
-    let mask = raw_mask.clean();
     let min_area = ((w * h) / 1_500).max(20);
-    let blobs = mask.connected_components(min_area);
 
-    // Filter out border-touching blobs and keep compact circular-ish dot candidates
-    let mut candidates: Vec<DetectedDot> = Vec::new();
-    for b in blobs {
-        if b.min_x <= 2 || b.min_y <= 2 || b.max_x + 2 >= w || b.max_y + 2 >= h {
+    // Try progressively stronger isotropic octagonal openings so silk/PETG bridges and
+    // chute-drag strands are cleanly severed into the two solid circular calibration discs
+    // with minimal centroid pull, while still working on smaller/clean dots at the first pass.
+    let min_dim = w.min(h);
+    let radii = [
+        (min_dim / 48).clamp(4, 25),
+        (min_dim / 34).clamp(6, 36),
+        (min_dim / 26).clamp(8, 46),
+        (min_dim / 21).clamp(10, 56),
+    ];
+
+    let mut best_candidates: Vec<DetectedDot> = Vec::new();
+    let mut best_snr = 0.0f32;
+    let mut prev_r = 0usize;
+
+    for &r_dot in &radii {
+        if r_dot == prev_r {
             continue;
         }
-        let bw = (b.max_x - b.min_x + 1) as f64;
-        let bh = (b.max_y - b.min_y + 1) as f64;
-        let aspect = (bw / bh).max(bh / bw);
-        if aspect > 2.2 {
-            continue;
+        prev_r = r_dot;
+        let dot_map = contrast.open_gray(r_dot);
+        let (raw_mask, _thr, snr) = dot_map.otsu_mask(16.0);
+        if snr > best_snr {
+            best_snr = snr;
         }
-        let fill = b.area as f64 / (bw * bh);
-        if fill < 0.40 {
-            continue;
+        let mask = raw_mask.clean();
+        let blobs = mask.connected_components(min_area);
+
+        let mut candidates: Vec<DetectedDot> = Vec::new();
+        for b in blobs {
+            if b.min_x <= 2 || b.min_y <= 2 || b.max_x + 2 >= w || b.max_y + 2 >= h {
+                continue;
+            }
+            let bw = (b.max_x - b.min_x + 1) as f64;
+            let bh = (b.max_y - b.min_y + 1) as f64;
+            let aspect = (bw / bh).max(bh / bw);
+            if aspect > 2.2 {
+                continue;
+            }
+            let fill = b.area as f64 / (bw * bh);
+            if fill < 0.40 {
+                continue;
+            }
+            let mut sw = 0.0f64;
+            let mut sx = 0.0f64;
+            let mut sy = 0.0f64;
+            for &(px, py) in &b.pixels {
+                let wt = dot_map.get(px, py).max(0.0) as f64;
+                sw += wt;
+                sx += wt * px as f64;
+                sy += wt * py as f64;
+            }
+            let (cx, cy) = if sw > 0.0 {
+                (sx / sw, sy / sw)
+            } else {
+                (b.cx, b.cy)
+            };
+            let diam = (4.0 * b.area as f64 / std::f64::consts::PI).sqrt();
+            candidates.push(DetectedDot {
+                cx_px: cx,
+                cy_px: cy,
+                area_px: b.area,
+                diameter_px: diam,
+            });
+            if candidates.len() >= 6 {
+                break;
+            }
         }
-        // Refine centroid with contrast-weighted center of mass inside the blob
-        let mut sw = 0.0f64;
-        let mut sx = 0.0f64;
-        let mut sy = 0.0f64;
-        for &(px, py) in &b.pixels {
-            let wt = dot_map.get(px, py).max(0.0) as f64;
-            sw += wt;
-            sx += wt * px as f64;
-            sy += wt * py as f64;
+
+        // Pick the largest pair of comparable-size calibration dots (reject stray ooze/specks)
+        let mut pair: Vec<DetectedDot> = Vec::new();
+        'find_pair: for i in 0..candidates.len() {
+            for j in (i + 1)..candidates.len() {
+                let a_max = candidates[i].area_px.max(candidates[j].area_px) as f64;
+                let a_min = candidates[i].area_px.min(candidates[j].area_px).max(1) as f64;
+                if a_max / a_min <= 3.5 {
+                    pair.push(candidates[i].clone());
+                    pair.push(candidates[j].clone());
+                    break 'find_pair;
+                }
+            }
         }
-        let (cx, cy) = if sw > 0.0 {
-            (sx / sw, sy / sw)
-        } else {
-            (b.cx, b.cy)
-        };
-        let diam = (4.0 * b.area as f64 / std::f64::consts::PI).sqrt();
-        candidates.push(DetectedDot {
-            cx_px: cx,
-            cy_px: cy,
-            area_px: b.area,
-            diameter_px: diam,
-        });
-        if candidates.len() >= 6 {
+        if pair.len() == 2 && snr >= 12.0 {
+            best_candidates = pair;
+            best_snr = snr;
             break;
         }
     }
 
-    // Pick the largest pair of comparable-size calibration dots (reject stray ooze/specks)
-    let mut pair: Vec<DetectedDot> = Vec::new();
-    'find_pair: for i in 0..candidates.len() {
-        for j in (i + 1)..candidates.len() {
-            let a_max = candidates[i].area_px.max(candidates[j].area_px) as f64;
-            let a_min = candidates[i].area_px.min(candidates[j].area_px).max(1) as f64;
-            if a_max / a_min <= 3.5 {
-                pair.push(candidates[i].clone());
-                pair.push(candidates[j].clone());
-                break 'find_pair;
-            }
-        }
-    }
-    candidates = pair;
+    let mut candidates = best_candidates;
+    let snr = best_snr;
 
     if candidates.len() < 2 || snr < 12.0 {
         return OffsetCalResult {
