@@ -332,6 +332,44 @@
             '';
           };
 
+          # Pinned upstream Moonraker v0.9.3 (API 1.4.0, pure Python, runs on
+          # stock /usr/share/moonraker-env Python 3.9 without modifying stock
+          # /usr/share/moonraker).
+          moonraker = pkgs.stdenvNoCC.mkDerivation {
+            pname = "moonraker-upstream";
+            version = "0.9.3";
+            src = pkgs.fetchFromGitHub {
+              owner = "Arksine";
+              repo = "moonraker";
+              rev = "71f9e677b81afcc6b99dd5002f595025c38edc7b";
+              hash = "sha256-g6YnDrQqA1ZvSbIjcjCMQqpko3pwe8yfFqSopDGB3Wg=";
+            };
+
+            nativeBuildInputs = [
+              pkgs.gnupatch
+              pkgs.python3
+            ];
+
+            dontConfigure = true;
+            dontBuild = true;
+            dontFixup = true;
+
+            installPhase = ''
+              runHook preInstall
+              mkdir -p "$out"
+              cp -r moonraker "$out/moonraker"
+              chmod -R u+w "$out/moonraker"
+              for pf in ${./patches/moonraker}/*.patch; do
+                [ -f "$pf" ] || continue
+                patch -d "$out" -p1 --batch --forward --no-backup-if-mismatch -F 0 -i "$pf"
+              done
+              printf 'v0.9.3-k2-open\n' > "$out/moonraker/.version"
+              python3 -m compileall -q "$out/moonraker"
+              find "$out/moonraker" -name '__pycache__' -type d -exec rm -rf {} +
+              runHook postInstall
+            '';
+          };
+
           mkBundle = { includeTests ? false }:
             pkgs.stdenvNoCC.mkDerivation {
               pname = if includeTests then "k2-openklipper-test-tree" else "k2-openklipper-bundle";
@@ -360,6 +398,7 @@
                   --k2cam "${k2cam}/bin/k2cam" \
                   ${pkgs.lib.optionalString (!includeTests) nativeBinFlags} \
                   --mainsail "${mainsail}" \
+                  --moonraker "${moonraker}" \
                   ${pkgs.lib.optionalString (!includeTests) "--no-tests"}
                 runHook postInstall
               '';
@@ -371,7 +410,7 @@
           test-tree = mkBundle { includeTests = true; };
         in
         {
-          inherit c-helper k2cam mainsail bundle test-tree;
+          inherit c-helper k2cam mainsail moonraker bundle test-tree;
           default = bundle;
         } // nativeBins
       );
@@ -422,6 +461,7 @@
             "system/bin/systemctl"
             "system/bin/shutdown"
             "system/bin/systemd-detect-virt"
+            "moonraker/moonraker/moonraker.py"
             "host/k2/start.sh"
             "host/k2/relay.py"
           ];

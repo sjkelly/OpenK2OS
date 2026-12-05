@@ -532,6 +532,11 @@ t_mach = re.sub(r"(?ms)^\[machine\]\n.*?(?=^\[|\Z)", _enable_systemd_cli, t, cou
 if t_mach != t:
     t = t_mach
     print("    moonraker.conf: [machine] provider set to systemd_cli (OpenWrt procd shims)")
+# Strip deprecated [file_manager] enable_inotify_warnings (removed in Moonraker v0.9+)
+t_fm = re.sub(r"(?m)^enable_inotify_warnings:\s*.*\n?", "", t)
+if t_fm != t:
+    t = t_fm
+    print("    moonraker.conf: removed deprecated enable_inotify_warnings")
 if disable_updaters:
     t = re.sub(r"(?ms)^\[update_manager mainsail\]\n.*?(?=^\[|\Z)", "", t)
     t = re.sub(r"(?ms)^\[announcements\]\n.*?(?=^\[|\Z)", "", t)
@@ -541,13 +546,22 @@ if disable_updaters:
 if t != s:
     open(p, "w").write(t)
 PY
-# Creality's Moonraker does not know OrcaSlicer files: they are read as an
-# unknown slicer, which skips the thumbnails (no print preview in Mainsail
-# or on the touchscreen, nur00 11-01). Read them as PrusaSlicer-style, as
-# current Moonraker does.
-MD=/usr/share/moonraker/components/file_manager/metadata.py
-if [ -f "$MD" ]; then
-    python3 - "$MD" <<'PY'
+# Prefer the declaratively packaged upstream Moonraker (v0.9.3, API 1.4.0)
+# installed to /mnt/UDISK/moonraker-mainline, leaving stock /usr/share/moonraker
+# untouched. Fall back to patching stock Moonraker only for legacy non-Nix
+# bundles that omit moonraker/.
+if [ -f "$BUILD/moonraker/moonraker/moonraker.py" ]; then
+    rm -rf /mnt/UDISK/moonraker-mainline.new
+    cp -a "$BUILD/moonraker" /mnt/UDISK/moonraker-mainline.new
+    rm -rf /mnt/UDISK/moonraker-mainline
+    mv /mnt/UDISK/moonraker-mainline.new /mnt/UDISK/moonraker-mainline
+    chmod 755 /mnt/UDISK/moonraker-mainline/moonraker/moonraker.py
+    echo "    Moonraker: installed upstream $(cat /mnt/UDISK/moonraker-mainline/moonraker/.version 2>/dev/null || echo 'bundled') to /mnt/UDISK/moonraker-mainline"
+else
+    # Legacy fallback: patch Creality's older /usr/share/moonraker in place.
+    MD=/usr/share/moonraker/components/file_manager/metadata.py
+    if [ -f "$MD" ]; then
+        python3 - "$MD" <<'PY'
 import sys
 p = sys.argv[1]
 s = open(p).read()
@@ -560,15 +574,13 @@ if "'OrcaSlicer'" not in s and old in s:
     open(p, "w").write(s)
     print("    Moonraker: OrcaSlicer files now read with their thumbnails")
 PY
-    python3 -m py_compile "$MD" 2>/dev/null || {
-        echo "    Moonraker metadata patch did not compile: restoring the original"
-        [ -f "$BACKUP/metadata.py" ] && cp "$BACKUP/metadata.py" "$MD"; }
-fi
-# Newer Mainsail and Fluidd hide webcams without an "enabled" field, which
-# Creality's older Moonraker does not send.
-WC=/usr/share/moonraker/components/webcam.py
-if [ -f "$WC" ]; then
-    python3 - "$WC" <<'PY'
+        python3 -m py_compile "$MD" 2>/dev/null || {
+            echo "    Moonraker metadata patch did not compile: restoring the original"
+            [ -f "$BACKUP/metadata.py" ] && cp "$BACKUP/metadata.py" "$MD"; }
+    fi
+    WC=/usr/share/moonraker/components/webcam.py
+    if [ -f "$WC" ]; then
+        python3 - "$WC" <<'PY'
 import sys
 p = sys.argv[1]
 s = open(p).read()
@@ -585,9 +597,13 @@ if old in s:
     open(p, "w").write(s.replace(old, new, 1))
     print("    Moonraker: webcams now show in newer Mainsail and Fluidd")
 PY
-    python3 -m py_compile "$WC" 2>/dev/null || {
-        echo "    Moonraker webcam patch did not compile: restoring the original"
-        [ -f "$BACKUP/webcam.py" ] && cp "$BACKUP/webcam.py" "$WC"; }
+        python3 -m py_compile "$WC" 2>/dev/null || {
+            echo "    Moonraker webcam patch did not compile: restoring the original"
+            [ -f "$BACKUP/webcam.py" ] && cp "$BACKUP/webcam.py" "$WC"; }
+    fi
+    cp "$BUILD/system/moonraker-compat/update_manager.py" /usr/share/moonraker/components/update_manager/update_manager.py
+    rm -f /usr/share/moonraker/components/timelapse.py
+    cp "$BUILD/system/moonraker-compat/.version" /usr/share/moonraker/.version
 fi
 cp "$BUILD/system/moonraker-mainline.init" /etc/init.d/moonraker-mainline
 chmod 755 /etc/init.d/moonraker-mainline
@@ -603,10 +619,7 @@ case ":$PATH:" in
 esac
 EOF
 fi
-cp "$BUILD/system/moonraker-compat/update_manager.py" /usr/share/moonraker/components/update_manager/update_manager.py
-rm -f /usr/share/moonraker/components/timelapse.py
 chmod 755 "$BUILD/system/storage-links.sh"
-cp "$BUILD/system/moonraker-compat/.version" /usr/share/moonraker/.version
 
 # Printer configuration: k2-openklipper.cfg (managed, written by the switch
 # script on every start) plus printer-overrides.cfg (this printer's settings,

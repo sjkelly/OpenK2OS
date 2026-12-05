@@ -294,6 +294,11 @@ def main() -> int:
         help="Prebuilt Mainsail dist/ directory to install into system/mainsail/",
     )
     ap.add_argument(
+        "--moonraker",
+        default=None,
+        help="Prebuilt upstream Moonraker directory to install into moonraker/",
+    )
+    ap.add_argument(
         "--klipper-version",
         default=None,
         help="Override klippy/.version string (default: detected from submodule/manifest)",
@@ -333,9 +338,14 @@ def main() -> int:
         if sp.is_dir():
             copy_tree_clean(sp, out_dir / dname)
 
-    # Assemble system/ (including Mainsail) and k2cam/
+    # Assemble system/ (including Mainsail), moonraker/, and k2cam/
     mainsail_path = Path(args.mainsail).resolve() if args.mainsail else None
     assemble_system(src_root, out_dir, mainsail_path)
+    if args.moonraker:
+        moonraker_src = Path(args.moonraker).resolve()
+        if not (moonraker_src / "moonraker" / "moonraker.py").is_file():
+            raise RuntimeError(f"moonraker entrypoint missing under {moonraker_src}")
+        copy_tree_clean(moonraker_src, out_dir / "moonraker")
     k2cam_bin = Path(args.k2cam).resolve() if args.k2cam else None
     assemble_k2cam(src_root, out_dir, k2cam_bin)
 
@@ -380,6 +390,7 @@ def main() -> int:
         "k2pa/k2pa",
         "k2busd/k2busd",
         "host/k2/k2relay",
+        "moonraker/moonraker/moonraker.py",
     ):
         p = out_dir / rel
         if p.is_file():

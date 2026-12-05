@@ -6,7 +6,8 @@ USE_PROCD=1
 DEPEND=fstab,mcu_update
 
 PROG=/usr/share/moonraker-env/bin/python
-APP=/usr/share/moonraker/moonraker.py
+APP=/mnt/UDISK/moonraker-mainline/moonraker/moonraker.py
+[ -f "$APP" ] || APP=/usr/share/moonraker/moonraker.py
 DATA=/mnt/UDISK/printer_data_mainline
 CONF=$DATA/config/moonraker.conf
 LOG=$DATA/logs/moonraker.log
