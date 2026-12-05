@@ -632,8 +632,8 @@ class K2NozzleCam:
         temp = gcmd.get_float('TEMP', rec.get('nozzle_temp') or 220.0)
         bed = gcmd.get_float('BED', rec.get('bed_temp') or 60.0)
         flow = float(rec.get('flow_ratio') or 1.0)
-        count = gcmd.get_int('COUNT', 9, minval=3, maxval=15)
-        step = gcmd.get_float('STEP', 0.008, above=0.001, maxval=0.05)
+        count = gcmd.get_int('COUNT', 7, minval=3, maxval=11)
+        step = gcmd.get_float('STEP', 0.012, above=0.001, maxval=0.05)
         centre_pa = float(rec.get('pressure_advance') or 0.044)
         default_start = max(0.0, round(centre_pa - step * (count // 2), 4))
         start = gcmd.get_float('START', default_start, minval=0.0)
@@ -641,8 +641,8 @@ class K2NozzleCam:
         accel = gcmd.get_float('ACCEL', 5000.0, above=1000.0, maxval=25000.0)
         scv = gcmd.get_float('SCV', 1.0, above=0.2, maxval=20.0)
         smooth_time = gcmd.get_float('SMOOTH_TIME', 0.02, above=0.005, maxval=0.2)
-        x0 = gcmd.get_float('X', self.cal_origin_x)
-        y0 = gcmd.get_float('Y', self.cal_origin_y)
+        x0 = gcmd.get_float('X', 155.0)
+        y0 = gcmd.get_float('Y', 70.0)
         z_cap = gcmd.get_float('Z', self.capture_z, above=0.5)
         apex_dir = gcmd.get('APEX_DIR', 'right').strip().lower()
         do_print = bool(gcmd.get_int('PRINT', 1))
@@ -650,17 +650,19 @@ class K2NozzleCam:
         exposure = gcmd.get_int('EXPOSURE', None)
         keep_heat = bool(gcmd.get_int('KEEP_HEAT', 0))
 
-        # 3-layer 90-deg chevrons pointing +X, leg length 7.5 mm (dxy=5.30 mm) plus a
-        # collinear 3.0 mm slow anchor lead-in so every chevron fits cleanly inside the
-        # bright coaxial-LED spotlight (~16x14 mm at Z=12 mm) and stays isolated at 20 mm Y pitch.
-        leg = 7.5
-        dxy = leg * math.cos(math.radians(45.0))
-        pitch_y = 20.0
+        # Single continuous unbroken 3-layer 90-deg zigzag ribbon (/\/\/\/\) pointing +X:
+        # ZERO retractions or travel strings between PA steps! With dxy=13.0 mm (leg=18.38 mm,
+        # pitch_y=26.0 mm), the left reversal turns sit at y = +/-13.0 mm, cleanly outside the
+        # Z=12 mm vertical camera FOV (+/-12.37 mm), so every frame sees one spotless 90-deg apex.
+        dxy = 13.0
+        leg = dxy * math.sqrt(2.0)
+        pitch_y = 2.0 * dxy
         pas = [round(start + i * step, 4) for i in range(count)]
-        # Each chevron's apex is at (x0 + dxy, y0 + i * pitch_y)
         apexes = [(x0 + dxy, y0 + i * pitch_y) for i in range(count)]
-        if apexes[-1][1] + dxy + 3.0 > self.bed_max_y - 5.0:
-            raise gcmd.error("PA chevron strip exceeds bed Y range; lower Y or COUNT")
+        if y0 - dxy < self.bed_min_y + 18.0:
+            raise gcmd.error("PA zigzag strip starts too close to front bed edge; raise Y")
+        if apexes[-1][1] + dxy > self.bed_max_y - 5.0:
+            raise gcmd.error("PA zigzag strip exceeds bed Y range; lower Y or COUNT")
 
         ov_dir = os.path.join(self.output_dir, 'pa_overlays')
         samples = []
@@ -669,6 +671,7 @@ class K2NozzleCam:
         orig_scv = None
         orig_pa = None
         orig_smooth = None
+        orig_shaper = None
         try:
             th = self._ensure_homed_and_mesh()
             th_st = th.get_status(self.reactor.monotonic())
@@ -679,6 +682,12 @@ class K2NozzleCam:
                 ext_st = ext.get_status(self.reactor.monotonic())
                 orig_pa = ext_st.get('pressure_advance')
                 orig_smooth = ext_st.get('smooth_time')
+            cf = self.printer.lookup_object('configfile', None)
+            if cf is not None and self.printer.lookup_object('input_shaper', None) is not None:
+                sh = (cf.get_status(self.reactor.monotonic())
+                      .get('settings', {}).get('input_shaper'))
+                if sh:
+                    orig_shaper = dict(sh)
             if do_print:
                 self._require_filament('NOZZLE_CAM_PA_CAL')
                 comp = self._first_layer_z_comp(temp, rec.get('type', ''))
@@ -688,66 +697,81 @@ class K2NozzleCam:
                     "SET_VELOCITY_LIMIT ACCEL=%.0f SQUARE_CORNER_VELOCITY=%.2f "
                     "MINIMUM_CRUISE_RATIO=0.0\n"
                     % (-comp, accel, scv))
-                prime_y = max(self.bed_min_y + 5.0, y0 - 18.0)
-                self._prime_line(x0 - 4.0, prime_y, length=28.0, flow=flow)
+                if orig_shaper is not None:
+                    # Disable input shaper temporarily so shaper smoothing does not mask
+                    # the PA corner bulge (Klipper Pressure_Advance.md recommendation).
+                    self.gcode.run_script_from_command(
+                        "SET_INPUT_SHAPER SHAPER_FREQ_X=0 SHAPER_FREQ_Y=0")
+                prime_y = max(self.bed_min_y + 5.0, y0 - dxy - 12.0)
+                self._prime_line(x0 - 15.0, prime_y, length=28.0, flow=flow)
 
-                # Print 3 stacked layers with each chevron's test PA using 0.6 mm direct-drive
-                # retraction: L1 at 40 mm/s (Z=0.18, 0.55 mm wide bead for 100% textured-PEI
-                # corner adhesion while still applying PA at 10k accel), L2 & L3 at full SPEED
-                # (120 mm/s) with fan so corner bulge/pinch stands out opaque and razor-sharp.
-                d_anchor = 3.0
-                anchor_dxy = d_anchor * math.cos(math.radians(45.0))
-                for layer, (lz, fan, l_speed, l_w, l_flow) in enumerate((
-                        (0.18, 0, min(speed, 40.0), 0.55, flow * 1.12),
-                        (0.38, 180, speed, 0.46, flow),
-                        (0.58, 220, speed, 0.46, flow))):
-                    e_mm = _line_e_per_mm(l_w, 0.18 if layer == 0 else 0.20, l_flow)
+                # Print 3 continuous stacked layers in ONE unbroken boustrophedon path
+                # (UP on L1 & L3, DOWN on L2) with ZERO inter-chevron retractions.
+                y_bot = y0 - dxy
+                y_top = apexes[-1][1] + dxy
+                x_lead = max(self.bed_min_x + 5.0, x0 - 14.0)
+                lead_len = abs(x0 - x_lead)
+                e_l1 = _line_e_per_mm(0.52, 0.20, flow * 1.08)
+                cmds = [
+                    "G90", "M83",
+                    "SET_PRESSURE_ADVANCE ADVANCE=%.4f SMOOTH_TIME=%.3f"
+                    % (pas[0], smooth_time),
+                    "G1 Z2.5 F1500",
+                    "G1 X%.3f Y%.3f F12000" % (x_lead, y_bot),
+                    "G1 Z0.20 F900",
+                    "G1 E0.6 F2400",
+                    # Slow continuous anchor lead-in straight into the first left turn
+                    "G1 X%.3f Y%.3f E%.5f F1500" % (x0, y_bot, lead_len * e_l1),
+                ]
+                self.gcode.run_script_from_command('\n'.join(cmds))
+
+                layers = (
+                    (0.20, 0, min(speed, 45.0), 0.52, flow * 1.08, False),
+                    (0.40, 200, speed, 0.46, flow, True),
+                    (0.60, 220, speed, 0.46, flow, False),
+                )
+                for layer_idx, (lz, fan, l_speed, l_w, l_flow, reverse) in enumerate(layers):
+                    e_mm = _line_e_per_mm(l_w, 0.20, l_flow)
                     f_print = int(l_speed * 60.0)
+                    l_cmds = ["G90", "M83"]
+                    if layer_idx > 0:
+                        l_cmds.append("G1 Z%.2f F900" % lz)
                     if fan:
-                        self.gcode.run_script_from_command("M106 S%d" % fan)
-                    for pa_val, (ax, ay) in zip(pas, apexes):
-                        p_start = (ax - dxy, ay + dxy)
-                        p_end = (ax - dxy, ay - dxy)
-                        # Collinear anchor lead-in & finish tail along the +/-45 deg legs
-                        p_anchor = (p_start[0] - anchor_dxy, p_start[1] + anchor_dxy)
-                        p_tail = (p_end[0] - 0.5 * anchor_dxy, p_end[1] - 0.5 * anchor_dxy)
-                        d_tail = 1.5
-                        cmds = [
-                            "G90", "M83",
+                        l_cmds.append("M106 S%d" % fan)
+                    order = list(range(count - 1, -1, -1)) if reverse else list(range(count))
+                    for i in order:
+                        pa_val = pas[i]
+                        ax, ay = apexes[i]
+                        y_exit = ay - dxy if reverse else ay + dxy
+                        l_cmds += [
                             "SET_PRESSURE_ADVANCE ADVANCE=%.4f SMOOTH_TIME=%.3f"
                             % (pa_val, smooth_time),
-                            "G1 Z%.2f F1500" % (lz + 2.0),
-                            "G1 X%.3f Y%.3f F12000" % p_anchor,
-                            "G1 Z%.2f F900" % lz,
-                            "G1 E0.6 F2400",
-                            "G1 X%.3f Y%.3f E%.5f F1200"
-                            % (p_start[0], p_start[1], d_anchor * e_mm),
-                            "G1 X%.3f Y%.3f E%.5f F%d"
-                            % (ax, ay, leg * e_mm, f_print),
-                            "G1 X%.3f Y%.3f E%.5f F%d"
-                            % (p_end[0], p_end[1], leg * e_mm, f_print),
-                            "G1 X%.3f Y%.3f E%.5f F1200"
-                            % (p_tail[0], p_tail[1], d_tail * e_mm),
-                            "G1 E-0.6 F2400",
-                            "G1 Z%.2f F1500" % (lz + 2.0),
+                            "G1 X%.3f Y%.3f E%.5f F%d" % (ax, ay, leg * e_mm, f_print),
+                            "G1 X%.3f Y%.3f E%.5f F%d" % (x0, y_exit, leg * e_mm, f_print),
                         ]
-                        self.gcode.run_script_from_command('\n'.join(cmds))
+                    self.gcode.run_script_from_command('\n'.join(l_cmds))
+
+                # Run out 14 mm left off-frame before retracting so zero strand crosses any apex
+                e_exit = _line_e_per_mm(0.46, 0.20, flow)
                 self.gcode.run_script_from_command(
-                    "M400\nM106 S0\nSET_GCODE_OFFSET Z=0\n"
+                    "G90\nM83\n"
+                    "G1 X%.3f Y%.3f E%.5f F1500\n"
+                    "G1 E-0.6 F2400\nG1 Z3.0 F1500\nM400\nM106 S0\nSET_GCODE_OFFSET Z=0\n"
                     "SET_VELOCITY_LIMIT ACCEL=%.0f SQUARE_CORNER_VELOCITY=%.2f"
-                    % (orig_accel, orig_scv))
+                    % (x_lead, y_top, lead_len * e_exit, orig_accel, orig_scv))
                 self._post_print_park_clean()
                 if not keep_heat:
                     self.gcode.run_script_from_command("M104 S0\nM140 S0")
 
-            # Scan each chevron centered slightly left of apex so both legs sit inside the LED zone
+            # Scan each apex centered 2.8 mm left of apex so the apex sits dead inside the
+            # coaxial LED spotlight while both left reversal turns remain completely off-frame.
             for idx, (pa_val, (ax, ay)) in enumerate(zip(pas, apexes)):
                 img_p = os.path.join(
                     self.output_dir, 'pa_%.4f.jpg' % pa_val)
                 first = (idx == 0)
                 last = (idx + 1 == len(pas))
                 self._capture_at(
-                    ax - 0.35 * dxy, ay, z_cap, img_p,
+                    ax - 2.8, ay, z_cap, img_p,
                     keep_power=not last,
                     no_power=not first,
                     warmup=self.warmup_frames if first else 3,
@@ -756,6 +780,17 @@ class K2NozzleCam:
         finally:
             self._power_off_gpio()
             self.gcode.run_script_from_command("SET_GCODE_OFFSET Z=0")
+            if orig_shaper is not None:
+                self.gcode.run_script_from_command(
+                    "SET_INPUT_SHAPER SHAPER_TYPE_X=%s SHAPER_FREQ_X=%.3f "
+                    "DAMPING_RATIO_X=%.3f SHAPER_TYPE_Y=%s SHAPER_FREQ_Y=%.3f "
+                    "DAMPING_RATIO_Y=%.3f"
+                    % (orig_shaper.get('shaper_type_x', 'mzv'),
+                       float(orig_shaper.get('shaper_freq_x', 0.0)),
+                       float(orig_shaper.get('damping_ratio_x', 0.1)),
+                       orig_shaper.get('shaper_type_y', 'mzv'),
+                       float(orig_shaper.get('shaper_freq_y', 0.0)),
+                       float(orig_shaper.get('damping_ratio_y', 0.1))))
             if orig_accel is not None:
                 self.gcode.run_script_from_command(
                     "SET_VELOCITY_LIMIT ACCEL=%.0f SQUARE_CORNER_VELOCITY=%.2f"
