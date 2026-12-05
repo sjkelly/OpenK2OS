@@ -69,3 +69,11 @@ cfs_fitted: __CFS_FITTED__
 # finds the CFS by itself at startup.
 [k2_motor_bus]
 cfs_uniid: __CFS_UNIID__
+
+# Optional rear spool-rack filament switch (stock [filament_rack] pin !PA5).
+# Uncomment only if you print from the rear spool holder and want early
+# runout detection at the rack in addition to the toolhead sensor:
+#
+#[filament_switch_sensor rear_spool_sensor]
+#pause_on_runout: True
+#switch_pin: ^!PA5

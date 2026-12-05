@@ -262,6 +262,14 @@ pins: PB1, PB3
 [multi_pin exhaust_fan_pins]
 pins: PA0
 """),
+    ("K2 Plus: PA0 is exhaust_fan, not F021 board_dissipation_fan",
+     """# F021 mainboard cooling fan (PA0). Removed on K2 Plus where PA0 drives exhaust_fan.
+[output_pin board_dissipation_fan]
+pin: PA0
+value: 0
+shutdown_value: 0
+""", """# (K2 Plus: PA0 is used by [multi_pin exhaust_fan_pins]; no separate board_dissipation_fan)
+"""),
     ("M141: above 40C also heats the chamber (stock rule), through "
      "hark_chamber",
      """    RESPOND MSG="Chamber target {use|int}C: the exhaust fan vents above {(use + 2)|int}C while printing"

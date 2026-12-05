@@ -211,7 +211,7 @@ Every change in this plan must satisfy all of the following before commit:
   - **Verification:** Verify `tests/test_resume_reheat.py` + new pause/resume and
     cooldown macro unit tests.
 
-- [ ] **M7 — Missing sensors (`mcu_temp`, `nozzle_mcu_temp`), F021 `board_dissipation_fan` (`PA0`), & optional rear spool switch (`!PA5`)**
+- [x] **M7 — Missing sensors (`mcu_temp`, `nozzle_mcu_temp`), F021 `board_dissipation_fan` (`PA0`), & optional rear spool switch (`!PA5`)**
   - **Source:** `K2_Series_Klipper` (`F008`/`F021` `printer.cfg`).
   - **Plan:**
     - Add `[temperature_sensor mcu_temp]` and `[temperature_sensor nozzle_mcu_temp]`

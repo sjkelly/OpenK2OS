@@ -247,6 +247,43 @@ class K2PlusConfigFixesTest(unittest.TestCase):
         self.assertNotIn("SET_FAN_SPEED FAN=auxiliary_fan SPEED=0.6", out_mid)
         self.assertIn("CHAMBER_HEAT TARGET=55.0 WAIT=1", out_mid)
 
+    def test_mcu_temp_sensors_and_pa0_pin_exclusivity(self):
+        base = (ROOT / "config" / "mainline_stage2.cfg").read_text(encoding="utf-8")
+        for label, text in (("f021", base), ("k2plus", self.cfg)):
+            self.assertIn("[temperature_sensor mcu_temp]", text, label)
+            self.assertIn("[temperature_sensor nozzle_mcu_temp]", text, label)
+            self.assertIn("sensor_mcu: nozzle_mcu", text, label)
+        # F021 has board_dissipation_fan on PA0; K2 Plus strips it because PA0 is exhaust_fan
+        self.assertIn("[output_pin board_dissipation_fan]\npin: PA0", base)
+        self.assertNotIn("[output_pin board_dissipation_fan]", self.cfg)
+        self.assertIn("[multi_pin exhaust_fan_pins]\npins: PA0", self.cfg)
+
+    def test_temperature_mcu_supports_gd32f303_family(self):
+        if not (ROOT / "klippy" / "extras" / "temperature_mcu.py").is_file():
+            self.skipTest("requires assembled test-tree")
+        sys.path.insert(0, str(ROOT / "klippy"))
+        tmcu = _load_extra("temperature_mcu")
+        for chip in ("gd32f303xe", "gd32f303xb"):
+            sensor = tmcu.PrinterTemperatureMCU.__new__(tmcu.PrinterTemperatureMCU)
+            sensor.temp1 = sensor.temp2 = sensor.adc1 = sensor.adc2 = None
+            sensor.min_temp, sensor.max_temp = -30.0, 100.0
+            fake_mcu = types.SimpleNamespace(
+                get_name=lambda: "mcu",
+                get_constants=lambda c=chip: {"MCU": c},
+                lookup_query_command=lambda *a, **k: None,
+            )
+            sensor.mcu_adc = types.SimpleNamespace(
+                get_mcu=lambda m=fake_mcu: m,
+                setup_adc_sample=lambda *a, **k: None,
+            )
+            sensor.diag_helper = types.SimpleNamespace(
+                setup_diag_minmax=lambda *a, **k: None
+            )
+            sensor.printer = types.SimpleNamespace(config_error=RuntimeError)
+            sensor.handle_mcu_identify()
+            self.assertAlmostEqual(sensor.calc_temp(1.45 / 3.3), 25.0, places=5)
+            self.assertLess(sensor.slope, 0.0)
+
 
 class BeltTensionSafetyTest(unittest.TestCase):
     def test_parks_at_purge_safe_y_lifts_z_and_disables_only_xy(self):
