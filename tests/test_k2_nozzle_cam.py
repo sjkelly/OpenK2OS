@@ -1,0 +1,237 @@
+import os
+import pathlib
+import sys
+import tempfile
+import time
+import types
+import unittest
+from unittest import mock
+
+ROOT = pathlib.Path(__file__).parents[1]
+EXTRAS_DIRS = [ROOT / "klippy" / "extras", ROOT / "k2-extras"]
+for _d in EXTRAS_DIRS:
+    if _d.is_dir() and str(_d) not in sys.path:
+        sys.path.insert(0, str(_d))
+
+import k2_nozzle_cam as nc  # noqa: E402
+
+
+class FakeConfig:
+    def __init__(self, printer, vals=None):
+        self._printer = printer
+        self._vals = dict(vals or {})
+
+    def get_printer(self):
+        return self._printer
+
+    def get(self, key, default=None):
+        return self._vals.get(key, default)
+
+    def getfloat(self, key, default=None, **_kw):
+        return float(self._vals.get(key, default))
+
+    def getint(self, key, default=None, **_kw):
+        return int(self._vals.get(key, default))
+
+    def getboolean(self, key, default=False):
+        return bool(self._vals.get(key, default))
+
+
+class FakeGcmd:
+    def __init__(self, params=None):
+        self._params = dict(params or {})
+        self.responses = []
+
+    def error(self, msg):
+        return RuntimeError(msg)
+
+    def get(self, key, default=None):
+        return self._params.get(key, default)
+
+    def get_float(self, key, default=None, **_kw):
+        v = self._params.get(key, None)
+        return default if v is None else float(v)
+
+    def get_int(self, key, default=None, **_kw):
+        v = self._params.get(key, None)
+        return default if v is None else int(v)
+
+    def respond_info(self, msg):
+        self.responses.append(msg)
+
+
+class FakeReactor:
+    def monotonic(self):
+        return time.monotonic()
+
+    def pause(self, waketime):
+        dt = waketime - time.monotonic()
+        if dt > 0:
+            time.sleep(min(dt, 0.02))
+        return time.monotonic()
+
+
+class FakeGcode:
+    def __init__(self):
+        self.commands = {}
+        self.scripts = []
+
+    def register_command(self, name, func, desc=None):
+        self.commands[name] = func
+
+    def run_script_from_command(self, script):
+        self.scripts.append(script)
+
+
+class FakePrinter:
+    command_error = RuntimeError
+
+    def __init__(self, state='standby', homed='xyz', filament=True):
+        self.reactor = FakeReactor()
+        self.gcode = FakeGcode()
+        self.handlers = {}
+        self.toolhead = types.SimpleNamespace(
+            wait_moves=mock.Mock(),
+            get_position=lambda: [175.0, 196.0, 4.0, 0.0],
+            get_status=lambda _t: {'homed_axes': homed, 'max_accel': 20000.0},
+        )
+        self.objs = {
+            'gcode': self.gcode,
+            'toolhead': self.toolhead,
+            'print_stats': types.SimpleNamespace(
+                get_status=lambda _t: {'state': state}
+            ),
+            'filament_switch_sensor filament_sensor': types.SimpleNamespace(
+                get_status=lambda _t: {'filament_detected': filament}
+            ),
+            'z_tilt': types.SimpleNamespace(
+                get_status=lambda _t: {'applied': True}
+            ),
+            'bed_mesh': types.SimpleNamespace(
+                get_status=lambda _t: {'profile_name': 'default', 'profiles': {'default': {}}}
+            ),
+            'hark_cfs_slots': types.SimpleNamespace(
+                get_status=lambda _t: {
+                    'slots': {
+                        'E': {
+                            'loaded': True,
+                            'type': 'PLA',
+                            'nozzle_temp': 220,
+                            'bed_temp': 60,
+                            'pressure_advance': 0.044,
+                            'flow_ratio': 0.96,
+                        }
+                    }
+                }
+            ),
+            'k2_cfs': types.SimpleNamespace(
+                get_status=lambda _t: {'fitted': False, 'active_slot': '', 'feed_slot': ''}
+            ),
+            'gcode_macro START_PRINT': types.SimpleNamespace(
+                get_status=lambda _t: {
+                    'hot_z_comp': 0.017316,
+                    'hot_z_rate': 0.0,
+                    'hot_z_ref_temp': 220.0,
+                    'hot_z_tap_temp': 140.0,
+                    'hot_z_quad': 5.1e-6,
+                    'z_offset': 0.0,
+                    'hot_z_material': {},
+                }
+            ),
+        }
+
+    def get_reactor(self):
+        return self.reactor
+
+    def lookup_object(self, name, default=None):
+        return self.objs.get(name, default)
+
+    def register_event_handler(self, event, cb):
+        self.handlers.setdefault(event, []).append(cb)
+
+
+class K2NozzleCamTest(unittest.TestCase):
+    def test_k2plus_cfg_declares_k2_nozzle_cam_section(self):
+        cfg = (ROOT / "config" / "mainline_stage2_k2plus.cfg").read_text(encoding="utf-8")
+        self.assertIn("[k2_nozzle_cam]", cfg)
+        self.assertIn("gpio_value: /sys/class/gpio/gpio162/value", cfg)
+        k2_cfg = (ROOT / "config" / "mainline_stage2.cfg").read_text(encoding="utf-8")
+        self.assertNotIn("[k2_nozzle_cam]", k2_cfg)
+
+    def test_shutdown_handler_always_powers_off_gpio(self):
+        with tempfile.TemporaryDirectory() as td:
+            gpio = pathlib.Path(td) / "value"
+            gpio.write_text("0\n", encoding="utf-8")
+            p = FakePrinter()
+            cam = nc.K2NozzleCam(FakeConfig(p, {'gpio_value': str(gpio), 'output_dir': td}))
+            self.assertIn('klippy:shutdown', p.handlers)
+            for cb in p.handlers['klippy:shutdown']:
+                cb()
+            self.assertEqual(gpio.read_text(encoding="utf-8").strip(), "1")
+            self.assertIn('NOZZLE_CAM_PA_CAL', p.gcode.commands)
+            self.assertIn('NOZZLE_CAM_FLOW_CAL', p.gcode.commands)
+            self.assertIsNotNone(cam.get_status(0.0))
+
+    def test_refuses_to_run_while_printing(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = FakePrinter(state='printing')
+            cam = nc.K2NozzleCam(FakeConfig(p, {'output_dir': td}))
+            with self.assertRaises(RuntimeError):
+                cam.cmd_PA_CAL(FakeGcmd({'SLOT': 'E'}))
+            with self.assertRaises(RuntimeError):
+                cam.cmd_FLOW_CAL(FakeGcmd({'SLOT': 'E'}))
+            with self.assertRaises(RuntimeError):
+                cam.cmd_SNAPSHOT(FakeGcmd({}))
+
+    def test_host_k2vision_binary_power_off_and_first_layer_z_comp(self):
+        exe = nc.find_k2vision()
+        if exe is None:
+            self.skipTest("K2VISION_BIN not set")
+        with tempfile.TemporaryDirectory() as td:
+            gpio = pathlib.Path(td) / "value"
+            gpio.write_text("0\n", encoding="utf-8")
+            p = FakePrinter()
+            cam = nc.K2NozzleCam(FakeConfig(p, {'gpio_value': str(gpio), 'output_dir': td}))
+            res = cam._run_k2vision(['power-off', '--gpio', str(gpio)])
+            self.assertTrue(res['ok'])
+            self.assertFalse(res['powered'])
+            self.assertEqual(gpio.read_text(encoding="utf-8").strip(), "1")
+            p.toolhead.wait_moves.assert_called_once()
+            # Matches K2 Plus START_PRINT hot_z_comp at 220 C (~0.050 mm)
+            self.assertAlmostEqual(cam._first_layer_z_comp(220.0, 'PLA'), 0.049956, places=4)
+
+    def test_pa_cal_saves_slot_only_when_ok_and_save_enabled(self):
+        with tempfile.TemporaryDirectory() as td:
+            gpio = pathlib.Path(td) / "value"
+            gpio.write_text("1\n", encoding="utf-8")
+            p = FakePrinter()
+            cam = nc.K2NozzleCam(FakeConfig(p, {'gpio_value': str(gpio), 'output_dir': td}))
+            calls = []
+
+            def fake_run(args, timeout=None):
+                calls.append(args[0])
+                if args[0] == 'capture':
+                    return {'ok': True, 'width': 1600, 'height': 1200, 'bytes': 1000, 'stats': {}}
+                return {
+                    'ok': True,
+                    'best_pa': 0.048,
+                    'zero_crossing_pa': 0.0475,
+                    'min_score_pa': 0.049,
+                    'confidence': 0.88,
+                    'bulge_correlation': -0.96,
+                    'candidates': [],
+                }
+
+            cam._run_k2vision = fake_run
+            gcmd = FakeGcmd({'SLOT': 'E', 'COUNT': '3', 'PRINT': '0', 'SAVE': '1'})
+            cam.cmd_PA_CAL(gcmd)
+            self.assertEqual(calls.count('capture'), 3)
+            self.assertEqual(calls[-1], 'analyze-pa')
+            joined = '\n'.join(p.gcode.scripts)
+            self.assertIn('SET_PRESSURE_ADVANCE ADVANCE=0.0480', joined)
+            self.assertIn('CFS_SLOT_SET SLOT=E PA=0.0480', joined)
+            self.assertEqual(gpio.read_text(encoding="utf-8").strip(), "1")
+
+
+if __name__ == "__main__":
+    unittest.main()

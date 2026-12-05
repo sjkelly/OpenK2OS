@@ -838,6 +838,25 @@ gcode:
         G4 P{wait}
     {% endfor %}
     RESPOND MSG="Position check done. Note any stop that was off or close to something."
+
+# Pure-Rust open-source K2 Plus nozzle camera capture & optical calibration
+# (k2vision: NOZZLE_CAM_SNAPSHOT, NOZZLE_CAM_FOCUS_SWEEP,
+# NOZZLE_CAM_CALIBRATE_OFFSET, NOZZLE_CAM_PA_CAL, NOZZLE_CAM_FLOW_CAL).
+[k2_nozzle_cam]
+gpio_value: /sys/class/gpio/gpio162/value
+by_id_dir: /dev/v4l/by-id
+offset_x: 0.0
+offset_y: 21.0
+capture_z: 4.0
+px_per_mm: 65.0
+flip_x: False
+flip_y: False
+width: 1600
+height: 1200
+warmup_frames: 5
+output_dir: /mnt/UDISK/printer_data_mainline/config/nozzle_cam
+cal_origin_x: 35.0
+cal_origin_y: 45.0
 """
 
 
