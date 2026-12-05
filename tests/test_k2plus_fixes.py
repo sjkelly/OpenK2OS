@@ -96,6 +96,22 @@ class K2PlusConfigFixesTest(unittest.TestCase):
                 homing.index("PRTOUCH_HOME_Z"),
             )
 
+    def test_heater_max_temp_has_pid_overshoot_headroom(self):
+        cases = [
+            (ROOT / "config" / "mainline_stage2.cfg", 110, 350),
+            (ROOT / "config" / "mainline_stage2_k2plus.cfg", 120, 350),
+        ]
+        for path, bed_cap, ext_cap in cases:
+            text = path.read_text(encoding="utf-8")
+            ext = re.search(r"(?ms)^\[extruder\]\n(.*?)(?=^\[)", text).group(1)
+            bed = re.search(r"(?ms)^\[heater_bed\]\n(.*?)(?=^\[)", text).group(1)
+            ext_max = float(re.search(r"^max_temp:\s*([0-9.]+)", ext, re.M).group(1))
+            bed_max = float(re.search(r"^max_temp:\s*([0-9.]+)", bed, re.M).group(1))
+            self.assertGreaterEqual(ext_max, ext_cap + 15, path.name)
+            self.assertGreaterEqual(bed_max, bed_cap + 15, path.name)
+            self.assertEqual(ext_max, 390.0, path.name)
+            self.assertEqual(bed_max, 135.0, path.name)
+
 
 class BeltTensionSafetyTest(unittest.TestCase):
     def test_parks_at_purge_safe_y_lifts_z_and_disables_only_xy(self):

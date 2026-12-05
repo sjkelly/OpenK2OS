@@ -55,12 +55,12 @@ Every change in this plan must satisfy all of the following before commit:
   - **Verification:** Unit test covering config presence and macro lifecycle on
     both F021 and K2 Plus; live query of `output_pin extruder_fan`.
 
-- [ ] **H2 — Restore heater `max_temp` PID overshoot headroom**
+- [x] **H2 — Restore heater `max_temp` PID overshoot headroom**
   - **Source:** `K2_Series_Klipper` (`F008`/`F021` `printer.cfg`).
-  - **Gap:** K2 Plus sets `[heater_bed] max_temp: 125` and `[extruder] max_temp: 350`,
-    which matches the exact `START_PRINT` maximums (`120 °C` bed / `350 °C` nozzle)
-    with little or zero PID overshoot headroom (stock uses `135` / `390`). F021
-    similarly sets `[heater_bed] max_temp: 115` vs `110 °C` cap and `[extruder]
+  - **Gap:** K2 Plus set `[heater_bed] max_temp: 120` and `[extruder] max_temp: 350`,
+    which matched the exact `START_PRINT` maximums (`120 °C` bed / `350 °C` nozzle)
+    with zero PID overshoot headroom (stock uses `135` / `390`). F021
+    similarly set `[heater_bed] max_temp: 115` vs `110 °C` cap and `[extruder]
     max_temp: 350` vs `350 °C` cap (stock F021 uses `135` / `390`).
   - **Plan:**
     - Set `[heater_bed] max_temp: 135` and `[extruder] max_temp: 390` in

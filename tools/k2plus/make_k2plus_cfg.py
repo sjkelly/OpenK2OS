@@ -216,7 +216,9 @@ pid_kp: 18.578
 pid_ki: 0.152
 pid_kd: 298.489
 min_temp: -30
-max_temp: 115
+# Stock K2 hardware limit (135 C) gives PID overshoot headroom above
+# START_PRINT's 110 C bed cap.
+max_temp: 135
 """, """sensor_type: EPCOS 100K B57560G104F
 sensor_pin: PC4
 control: pid
@@ -224,7 +226,9 @@ pid_kp: 37
 pid_ki: 0.18
 pid_kd: 280
 min_temp: -30
-max_temp: 120
+# Stock K2 Plus hardware limit (135 C) gives +15 C PID overshoot headroom above
+# START_PRINT's 120 C bed cap.
+max_temp: 135
 """),
     # --- fans ---------------------------------------------------------
     ("hotend fan: two fans, toolhead PB7 + MAIN board PB1 (stock\n"
