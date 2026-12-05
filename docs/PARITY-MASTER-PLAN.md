@@ -265,10 +265,10 @@ of [`Jacob10383/k2-plus-custom-firmware`](https://github.com/Jacob10383/k2-plus-
 
 | ID | Priority | Area | Details |
 | --- | --- | --- | --- |
-| **G1** | Medium-High | **Upstream Moonraker packaging (replace Creality `api-1.0.5` fork)** | Live printer runs `/usr/share/moonraker` (`creality-packaged-api-1.0.5`, 24 MB RSS, Python 3.9). Newer HelixScreen/Mainsail features probe unsupported endpoints (`DetectionManager: capability probe failed`, `Key 'plugin_features' in namespace 'helix-screen' not found`), and native Spoolman/newer APIs are unavailable. Packaging a pinned upstream Moonraker in Nix would eliminate Creality fork quirks cleanly. |
-| **G2** | Medium | **Cutter & motor calibration commands (`CALIBRATE_CUT_POS`, `MOTOR_CALIBRATE`)** | `[k2_cfs]` currently uses a fixed `cutter_cut_x: -7.2` with no per-machine stall-based `CALIBRATE_CUT_POS` (which reuses `MOTOR_SYS_PARAM ID=70` `300 → 100`), and replacement motors have no `MOTOR_CALIBRATE` (encoder/offset opcodes `0x03`/`0x04`). |
-| **G3** | Low-Medium | **Motor MCU native `temperature_sensor` objects & extruder build-default check** | Expose motor controller MCU temperatures as Klipper temperature sensors (graphed in Mainsail/HelixScreen) instead of `MOTOR_TEMPS`-only, and add a read-only startup warning if an extruder controller matches bus-motor build defaults (`0x1e=0.05`, `0x29=0.78`). |
-| **G4** | Low-Medium | **`k2busd` (Rust) protocol guardrails & CLI parity** | Enforce the D5 safety blocklist (block opcode `0x07` flash and IDs `0x09`/`0x0a`/`0x19`/`0x5e`/`0x6e`) at the `k2busd` daemon boundary, add `k2busd ctl param` / `faults` / `temps`, and consider moving periodic motor health/temp polling into `k2busd`. |
+| **G1** | Medium-High | **Upstream Moonraker packaging (replace Creality `api-1.0.5` fork)** | **Completed (`10d29dd`) & live-verified.** Packaged upstream `Arksine/moonraker` `v0.9.3` (`API 1.4.0`) declaratively via `pkgs.fetchFromGitHub` in `flake.nix` + `patches/moonraker/0001-pillow-8-compat.patch`, installed atomically to `/mnt/UDISK/moonraker-mainline` leaving stock `/usr/share/moonraker` untouched. Auto-migrated LMDB → SQLite (`moonraker-sql.db`) on live printer with `warnings: []`, `failed_components: []`, and all 5 `systemd_cli` services `active/running`. |
+| **G2** | Medium | **Cutter & motor calibration commands (`CALIBRATE_CUT_POS`, `MOTOR_CALIBRATE`)** | **Completed (`b86bb57`) & live-verified.** Added `MOTOR_CALIBRATE` (opcodes `0x04` electrical offset & `0x03` 2-stage extruder encoder with `0xC0` progress filtering, `CONFIRM=1`, filament-unload, and printing interlocks), `CFS_CUTTER_CALIBRATE METHOD=STALL` automatic `x` `0x46` Kp `300 → 100` stiffening/restore, and stock-compatible `[gcode_macro CALIBRATE_CUT_POS]`. |
+| **G3** | Low-Medium | **Motor MCU native `temperature_sensor` objects & extruder build-default check** | **Completed (`1b4e5d2`) & live-verified.** Added `mcu_temperature_sensors` registering native `temperature_sensor motor_<axis>_mcu` objects in `heaters.available_sensors` (`x, y, e` on K2; `x, y, z, z1, e` on K2 Plus, 15 s idle poll deferred while `stall_armed`), plus read-only wake check of `0x29`/`0x2b` (`R=2.00 ohm, Ke=0.0463 (ok)` on live printer). |
+| **G4** | Low-Medium | **`k2busd` (Rust) protocol guardrails & CLI parity** | **Completed (`53d0561`) & live-verified.** Enforced motor TX safety guardrails inside `BusController::xfer` (blocking opcode `0x07` flash and `0x09`/`0x0a`/`0x19`/`0x5e`/`0x6e` writes before hitting `/dev/ttyS5`) and added `k2busd ctl faults|temps|param read|param write` (560.9 KiB static ARMv7 musl binary). |
 | **G5** | High (Ops) | **Supervised physical-hardware validation backlog (`192.168.1.146`)** | Run supervised motion/thermal tests: `G28` (verify D5 `0x46` `300 → 100` toggle under motion), `KZ_ALIGN_BOTTOM` multi-pass (`H3`), `SCREWS_TILT_CALCULATE` (`M1`), high-temp extruder PID `>280 °C` (`H5`), `M191` chamber soak (`M4`), full print + `PAUSE`/`RESUME` (`M6`) + PLR (`M5`), and optional `--ssh-key` Dropbear hardening (`H6`) when ready. |
 | **G6** | Low | **Self-healing `x` Kp restore after aborted homing & MCU deprecation watch** | If XY homing aborts mid-move, `x` (`0x81`) remains at safe factory `kp=300` until the next `G28` or `MOTOR_INIT`; restoring configured `x` Kp on `MOTOR_STALL_MODE DATA=2` or `START_PRINT` would make recovery automatic. Also track upstream Klipper deprecation of stock MCU features (`STEPPER_BOTH_EDGE`, `spi_set_sw_bus`). |
 
@@ -334,6 +334,19 @@ Audited on 2026-12-05 prior to deploy:
     100`) verified, FAL write (`ID=94`) refused cleanly, and >6.5 min idle
     stability check passed (`11 ok / 0 mismatch / 0 error`, all 5 motors `ok`,
     temps `43.5–52.7 °C`).
+  - **G1–G4 post-sprint items (`53d0561`–`10d29dd`):**
+    - `G1`: Upstream Moonraker `v0.9.3-k2-open` (`API 1.4.0`) running from
+      `/mnt/UDISK/moonraker-mainline` (26 MB RSS), auto-migrated `data.mdb` →
+      `moonraker-sql.db`, `warnings: []`, `failed_components: []`, all 5
+      `systemd_cli` services `active/running`.
+    - `G2`: `MOTOR_CALIBRATE` filament-loaded interlock and `CALIBRATE_CUT_POS`
+      `CONFIRM=1` guard verified non-destructively.
+    - `G3`: All 5 `temperature_sensor motor_{x,y,z,z1,e}_mcu` objects live in
+      `heaters.available_sensors` & Moonraker `data_store` (`41.2–51.2 °C`),
+      extruder check `R=2.00 ohm Ke=0.0463 (ok)`.
+    - `G4`: `k2busd ctl faults|temps|param read x 0x46` verified live with `0`
+      bus errors; `k2busd ctl xfer` hard-blocked both `0x07` flash and `0x5e`
+      FAL writes at the Rust daemon boundary.
 
 ---
 
