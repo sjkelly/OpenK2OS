@@ -92,6 +92,7 @@ class K2NozzleCam:
         self.last_offset = {}
         self.last_pa = {}
         self.last_flow = {}
+        self._clean_z_done = False
 
         self.printer.register_event_handler(
             'klippy:shutdown', self._handle_shutdown)
@@ -324,6 +325,52 @@ class K2NozzleCam:
             "NOZZLE_WIPE CONFIRM=1\n"
             % float(purge_mm))
 
+    def _prepare_print_surface(self, bed, temp, force_z_tap=False):
+        """Heat, purge over chute, and run a clean 140 C nozzle-tap Z home + Z_TILT
+        so a cold-crusted nozzle tip can never shift Z=0 upward."""
+        self.gcode.run_script_from_command(
+            "SET_GCODE_OFFSET Z=0\nM107\nM140 S%.1f\nM104 S140\n" % float(bed))
+        th = self._ensure_homed_and_mesh()
+        self.gcode.run_script_from_command("G90\nG1 Z15.0 F600\nM400")
+        self.gcode.run_script_from_command(
+            "TEMPERATURE_WAIT SENSOR=heater_bed MINIMUM=%.1f\nM109 S%.1f\n"
+            % (max(float(bed) - 2.0, 20.0), float(temp)))
+        self._chute_purge()
+
+        if force_z_tap or not self._clean_z_done:
+            cfs = self.printer.lookup_object('k2_cfs', None)
+            has_wipe = (cfs is not None
+                        and getattr(cfs, 'allow_actuation', False))
+            # Cool nozzle to 140 C and wipe tip spotless before nozzle-tap G28 Z
+            self.gcode.run_script_from_command(
+                "M104 S140\nM106 S255\n"
+                "TEMPERATURE_WAIT SENSOR=extruder MAXIMUM=145\nM106 S0\n")
+            if has_wipe:
+                self.gcode.run_script_from_command("NOZZLE_WIPE CONFIRM=1")
+            self.gcode.run_script_from_command("G28 Z")
+            zt = self.printer.lookup_object('z_tilt', None)
+            if zt is not None:
+                self.gcode.run_script_from_command("Z_TILT_ADJUST\nG28 Z")
+            bm = self.printer.lookup_object('bed_mesh', None)
+            if bm is not None:
+                st = bm.get_status(self.reactor.monotonic())
+                if 'default' in st.get('profiles', {}):
+                    self.gcode.run_script_from_command(
+                        "BED_MESH_PROFILE LOAD=default")
+            self._clean_z_done = True
+            self.gcode.run_script_from_command("G90\nG1 Z15.0 F600\nM400")
+            if has_wipe:
+                # Reheat over the rear chute so zero ooze can drip onto the bed
+                self.gcode.run_script_from_command(
+                    "CFS_PURGE_POSITION CONFIRM=1\n"
+                    "M109 S%.1f\n"
+                    "M83\nG1 E10.0 F240\nG1 E-0.8 F2400\nG4 P300\nM400\n"
+                    "NOZZLE_WIPE CONFIRM=1\n"
+                    % float(temp))
+            else:
+                self.gcode.run_script_from_command("M109 S%.1f\n" % float(temp))
+        return th
+
     def _prime_line(self, x0, y0, length=28.0, layer_h=0.22, width=0.55,
                     flow=1.0):
         e_mm = _line_e_per_mm(width, layer_h, flow)
@@ -465,35 +512,32 @@ class K2NozzleCam:
             if do_print:
                 self._require_filament('NOZZLE_CAM_CALIBRATE_OFFSET')
                 comp = self._first_layer_z_comp(temp, rec.get('type', ''))
+                self._prepare_print_surface(bed, temp)
                 self.gcode.run_script_from_command(
-                    "M140 S%.1f\nM104 S%.1f\nM190 S%.1f\nM109 S%.1f\nM106 S0\n"
-                    % (bed, temp, bed, temp))
-                self._chute_purge()
-                self.gcode.run_script_from_command(
-                    "SET_GCODE_OFFSET Z=%.4f\n" % (-comp))
+                    "SET_GCODE_OFFSET Z=%.4f\nM106 S0\n" % (-comp))
                 # Prime well outside the 32x24 mm Z=12 camera FOV
                 prime_y = cy - 18.0 if cy >= 30.0 else cy + 18.0
                 self._prime_line(cx - 14.0, prime_y, length=28.0,
                                  flow=rec.get('flow_ratio') or 1.0)
-                # Print two opaque 2-layer solid 2.0 mm alignment discs (inner + outer rings)
+                # Print two opaque 2-layer solid 2.0 mm alignment discs (outer + inner rings)
                 flow_r = float(rec.get('flow_ratio') or 1.0)
-                for layer, (lz, fan, f_dot) in enumerate(((0.22, 0, 500),
-                                                          (0.42, 180, 600))):
-                    e_mm = _line_e_per_mm(0.50, 0.22 if layer == 0 else 0.20,
-                                          flow_r * (1.05 if layer == 0 else 1.0))
+                for layer, (lz, fan, f_dot) in enumerate(((0.20, 0, 450),
+                                                          (0.40, 180, 600))):
+                    e_mm = _line_e_per_mm(0.50, 0.20,
+                                          flow_r * (1.08 if layer == 0 else 1.0))
                     if fan:
                         self.gcode.run_script_from_command("M106 S%d" % fan)
                     for (dx, dy) in (dot1, dot2):
                         cmds = [
                             "G90", "M83",
                             "G1 Z%.2f F900" % (lz + 2.5),
-                            "G1 X%.3f Y%.3f F12000" % (dx, dy),
+                            "G1 X%.3f Y%.3f F12000" % (dx + 0.78, dy),
                             "G1 Z%.2f F600" % lz,
                             "G1 E1.15 F2400",
                             "G1 E0.10 F240",
                         ]
-                        prev = (dx, dy)
-                        for rad in (0.35, 0.78):
+                        prev = (dx + 0.78, dy)
+                        for rad in (0.78, 0.35):
                             for k in range(13):
                                 ang = 2.0 * math.pi * k / 12.0
                                 px = dx + rad * math.cos(ang)
@@ -543,18 +587,27 @@ class K2NozzleCam:
                 self.gcode.run_script_from_command("M104 S0\nM140 S0\nM107")
 
         if res.get('ok'):
-            self.offset_x = float(res['offset_x_mm'])
-            self.offset_y = float(res['offset_y_mm'])
-            self.px_per_mm = float(res['px_per_mm'])
-            gcmd.respond_info(
-                "Nozzle cam offset calibrated (applied for this session):\n"
-                "  offset_x: %.3f\n"
-                "  offset_y: %.3f\n"
-                "  px_per_mm: %.2f\n"
-                "  cam_rotation_deg: %.2f\n"
-                "  overlay: %s"
-                % (self.offset_x, self.offset_y, self.px_per_mm,
-                   res.get('cam_rotation_deg', 0.0), ov_p))
+            ox = float(res['offset_x_mm'])
+            oy = float(res['offset_y_mm'])
+            ppm = float(res['px_per_mm'])
+            if abs(ox) <= 35.0 and abs(oy) <= 35.0 and 15.0 <= ppm <= 200.0:
+                self.offset_x = ox
+                self.offset_y = oy
+                self.px_per_mm = ppm
+                gcmd.respond_info(
+                    "Nozzle cam offset calibrated (applied for this session):\n"
+                    "  offset_x: %.3f\n"
+                    "  offset_y: %.3f\n"
+                    "  px_per_mm: %.2f\n"
+                    "  cam_rotation_deg: %.2f\n"
+                    "  overlay: %s"
+                    % (self.offset_x, self.offset_y, self.px_per_mm,
+                       res.get('cam_rotation_deg', 0.0), ov_p))
+            else:
+                gcmd.respond_info(
+                    "Nozzle cam offset rejected (out of bounds: ox=%.2f oy=%.2f "
+                    "px_per_mm=%.1f; check %s)"
+                    % (ox, oy, ppm, ov_p))
         else:
             gcmd.respond_info(
                 "Nozzle cam offset calibration failed: %s (photo: %s)"
@@ -611,12 +664,9 @@ class K2NozzleCam:
             if do_print:
                 self._require_filament('NOZZLE_CAM_PA_CAL')
                 comp = self._first_layer_z_comp(temp, rec.get('type', ''))
+                self._prepare_print_surface(bed, temp)
                 self.gcode.run_script_from_command(
-                    "M140 S%.1f\nM104 S%.1f\nM190 S%.1f\nM109 S%.1f\nM106 S0\n"
-                    % (bed, temp, bed, temp))
-                self._chute_purge()
-                self.gcode.run_script_from_command(
-                    "SET_GCODE_OFFSET Z=%.4f\n"
+                    "SET_GCODE_OFFSET Z=%.4f\nM106 S0\n"
                     "SET_VELOCITY_LIMIT ACCEL=%.0f MINIMUM_CRUISE_RATIO=0.0\n"
                     % (-comp, accel))
                 prime_y = max(self.bed_min_y + 5.0, y0 - 18.0)
@@ -763,12 +813,9 @@ class K2NozzleCam:
             if do_print:
                 self._require_filament('NOZZLE_CAM_FLOW_CAL')
                 comp = self._first_layer_z_comp(temp, rec.get('type', ''))
+                self._prepare_print_surface(bed, temp)
                 self.gcode.run_script_from_command(
-                    "M140 S%.1f\nM104 S%.1f\nM190 S%.1f\nM109 S%.1f\nM106 S0\n"
-                    % (bed, temp, bed, temp))
-                self._chute_purge()
-                self.gcode.run_script_from_command(
-                    "SET_GCODE_OFFSET Z=%.4f\n" % (-comp))
+                    "SET_GCODE_OFFSET Z=%.4f\nM106 S0\n" % (-comp))
                 prime_y = max(self.bed_min_y + 5.0, y0 - 18.0)
                 self._prime_line(x0 - 10.0, prime_y, length=28.0, flow=base)
 

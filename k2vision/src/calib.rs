@@ -149,16 +149,31 @@ pub fn calibrate_offset_two_dots(
             area_px: b.area,
             diameter_px: diam,
         });
-        if candidates.len() >= 2 {
+        if candidates.len() >= 6 {
             break;
         }
     }
+
+    // Pick the largest pair of comparable-size calibration dots (reject stray ooze/specks)
+    let mut pair: Vec<DetectedDot> = Vec::new();
+    'find_pair: for i in 0..candidates.len() {
+        for j in (i + 1)..candidates.len() {
+            let a_max = candidates[i].area_px.max(candidates[j].area_px) as f64;
+            let a_min = candidates[i].area_px.min(candidates[j].area_px).max(1) as f64;
+            if a_max / a_min <= 3.5 {
+                pair.push(candidates[i].clone());
+                pair.push(candidates[j].clone());
+                break 'find_pair;
+            }
+        }
+    }
+    candidates = pair;
 
     if candidates.len() < 2 || snr < 12.0 {
         return OffsetCalResult {
             ok: false,
             reason: Some(format!(
-                "expected 2 calibration dots (found {}, snr={:.1})",
+                "expected 2 matching calibration dots (found {}, snr={:.1})",
                 candidates.len(),
                 snr
             )),
@@ -231,6 +246,7 @@ pub fn calibrate_offset_two_dots(
 
     let offset_x_mm = cam_pos_mm.0 - cam_center_bed_x;
     let offset_y_mm = cam_pos_mm.1 - cam_center_bed_y;
+    let cam_rotation_deg = rot_rad.to_degrees();
 
     if let Some(ov) = overlay.as_mut() {
         let cx = (w / 2) as i32;
@@ -248,13 +264,30 @@ pub fn calibrate_offset_two_dots(
         );
     }
 
+    // Sanity bounds so a misprinted/dragged noodle can never poison session camera geometry
+    if !(15.0..=200.0).contains(&px_per_mm) || cam_rotation_deg.abs() > 20.0 {
+        return OffsetCalResult {
+            ok: false,
+            reason: Some(format!(
+                "dot geometry out of physical bounds (px_per_mm={px_per_mm:.1}, rot={cam_rotation_deg:.1} deg)"
+            )),
+            px_per_mm,
+            offset_x_mm,
+            offset_y_mm,
+            cam_rotation_deg,
+            image_width: w,
+            image_height: h,
+            dots: candidates,
+        };
+    }
+
     OffsetCalResult {
         ok: true,
         reason: None,
         px_per_mm,
         offset_x_mm,
         offset_y_mm,
-        cam_rotation_deg: rot_rad.to_degrees(),
+        cam_rotation_deg,
         image_width: w,
         image_height: h,
         dots: candidates,
