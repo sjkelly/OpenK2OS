@@ -125,10 +125,11 @@ pub fn analyze_flow_lines_single(
     let blur_r = (w.min(h) / 10).max(16);
     let contrast = img.filament_contrast(blur_r);
 
-    // Central 70% ROI along the line length avoids line start/end blobs
-    let x0 = w / 7;
+    // Central 50% ROI along the line length cleanly excludes line start/end seams and
+    // serpentine U-turn loops (~sy +/- 7.5 mm at 48.5 px/mm sit outside y=300..900).
+    let x0 = w / 4;
     let x1 = w - x0;
-    let y0 = h / 7;
+    let y0 = h / 4;
     let y1 = h - y0;
 
     let mut col_prof = vec![0.0f64; w];

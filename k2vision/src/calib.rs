@@ -106,7 +106,12 @@ pub fn calibrate_offset_two_dots(
     let h = img.height;
     let blur_r = (w.min(h) / 14).max(12);
     let contrast = img.filament_contrast(blur_r);
-    let (raw_mask, _thr, snr) = contrast.otsu_mask(16.0);
+    // Secondary isotropic octagonal opening (~0.8 mm diameter at 50 px/mm) severs silk/PETG
+    // stringing bridges and chute-drag strands while keeping solid 1.5-2.5 mm calibration discs
+    // completely intact with unbiased centroids.
+    let r_dot = (w.min(h) / 42).clamp(4, 30);
+    let dot_map = contrast.open_gray(r_dot);
+    let (raw_mask, _thr, snr) = dot_map.otsu_mask(16.0);
     let mask = raw_mask.clean();
     let min_area = ((w * h) / 1_500).max(20);
     let blobs = mask.connected_components(min_area);
@@ -132,7 +137,7 @@ pub fn calibrate_offset_two_dots(
         let mut sx = 0.0f64;
         let mut sy = 0.0f64;
         for &(px, py) in &b.pixels {
-            let wt = contrast.get(px, py).max(0.0) as f64;
+            let wt = dot_map.get(px, py).max(0.0) as f64;
             sw += wt;
             sx += wt * px as f64;
             sy += wt * py as f64;

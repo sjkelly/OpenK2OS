@@ -765,6 +765,12 @@ mod tests {
             }
         }
         crate::synth::inject_pei_specular_glints(&mut dot_img, 911, 110.0);
+        // Also paint a realistic 14 px silk-PLA molten bridge connecting Dot 1 and Dot 2
+        for y in 233..247 {
+            for x in 170..470 {
+                dot_img.set(x, y, [226, 212, 160]);
+            }
+        }
         let off = calibrate_offset_two_dots(&dot_img, dot1, dot2, cam_pos, false, false, None);
         assert!(off.ok, "glint offset cal failed: {:?}", off.reason);
         assert!((off.offset_x_mm - true_off.0).abs() < 0.12, "ox={:.3}", off.offset_x_mm);

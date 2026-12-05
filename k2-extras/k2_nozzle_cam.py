@@ -67,10 +67,10 @@ class K2NozzleCam:
         self.gpio_value = config.get(
             'gpio_value', '/sys/class/gpio/gpio162/value')
         self.by_id_dir = config.get('by_id_dir', '/dev/v4l/by-id')
-        self.offset_x = config.getfloat('offset_x', -0.8)
-        self.offset_y = config.getfloat('offset_y', -21.0)
+        self.offset_x = config.getfloat('offset_x', -0.35)
+        self.offset_y = config.getfloat('offset_y', -20.81)
         self.capture_z = config.getfloat('capture_z', 12.0, above=0.5, maxval=50.0)
-        self.px_per_mm = config.getfloat('px_per_mm', 50.0, above=5.0)
+        self.px_per_mm = config.getfloat('px_per_mm', 48.5, above=5.0)
         self.flip_x = config.getboolean('flip_x', False)
         self.flip_y = config.getboolean('flip_y', False)
         self.width = config.getint('width', 1600, minval=160)
@@ -372,11 +372,11 @@ class K2NozzleCam:
         return th
 
     def _post_print_park_clean(self):
-        """Retract cleanly and wipe/clear the nozzle tip so no molten drool strand
-        can cross the freshly printed calibration marks during photography."""
+        """Retract modestly (never above the direct-drive heatbreak) and wipe the
+        nozzle tip so no molten strand crosses calibration marks during photography."""
         cfs = self.printer.lookup_object('k2_cfs', None)
         self.gcode.run_script_from_command(
-            "M83\nG1 E-3.0 F3000\nG90\nG1 Z15.0 F1500\nM400")
+            "M83\nG1 E-0.8 F2400\nG90\nG1 Z15.0 F1500\nM400")
         if cfs is not None and getattr(cfs, 'allow_actuation', False):
             self.gcode.run_script_from_command("NOZZLE_WIPE CONFIRM=1")
 
@@ -388,15 +388,15 @@ class K2NozzleCam:
         x1 = _clamp(x0 + length, self.bed_min_x + 5.0, self.bed_max_x - 5.0)
         self.gcode.run_script_from_command(
             "G90\nM83\n"
-            "G1 Z3.0 F1500\n"
+            "G1 Z2.5 F1500\n"
             "G1 X%.3f Y%.3f F12000\n"
             "G1 Z%.3f F900\n"
-            "G1 E1.0 F2400\n"
+            "G1 E0.8 F2400\n"
             "G1 X%.3f Y%.3f E%.5f F1200\n"
             "G1 Y%.3f E%.5f F1200\n"
             "G1 X%.3f Y%.3f E%.5f F1200\n"
-            "G1 E-2.2 F3000\n"
-            "G1 Z3.5 F1500\n"
+            "G1 E-0.6 F2400\n"
+            "G1 Z2.5 F1500\n"
             % (x0, y0, layer_h,
                x1, y0, abs(x1 - x0) * e_mm,
                y0 + 0.65, 0.65 * e_mm,
@@ -507,7 +507,7 @@ class K2NozzleCam:
         bed = gcmd.get_float('BED', rec.get('bed_temp') or 60.0)
         cx = gcmd.get_float('X', 175.0)
         cy = gcmd.get_float('Y', 175.0)
-        spacing = gcmd.get_float('SPACING', 6.0, above=1.5, maxval=14.0)
+        spacing = gcmd.get_float('SPACING', 7.0, above=1.5, maxval=14.0)
         z_cap = gcmd.get_float('Z', self.capture_z, above=0.5)
         do_print = bool(gcmd.get_int('PRINT', 1))
         exposure = gcmd.get_int('EXPOSURE', None)
@@ -539,10 +539,10 @@ class K2NozzleCam:
                     for (dx, dy) in (dot1, dot2):
                         cmds = [
                             "G90", "M83",
-                            "G1 Z%.2f F1500" % (lz + 3.0),
+                            "G1 Z%.2f F1500" % (lz + 2.5),
                             "G1 X%.3f Y%.3f F12000" % (dx + 0.72, dy),
                             "G1 Z%.2f F900" % lz,
-                            "G1 E2.2 F3000",
+                            "G1 E0.6 F2400",
                         ]
                         prev = (dx + 0.72, dy)
                         for rad in (0.72, 0.34):
@@ -554,11 +554,10 @@ class K2NozzleCam:
                                 cmds.append("G1 X%.3f Y%.3f E%.5f F%d"
                                             % (px, py, dist * e_mm, f_dot))
                                 prev = (px, py)
-                        # Fast 2.2 mm Unicorn retract + inward wipe + crisp Z-hop prevents bridging
                         cmds += [
-                            "G1 E-2.2 F3000",
+                            "G1 E-0.6 F2400",
                             "G1 X%.3f Y%.3f F4800" % (dx, dy),
-                            "G1 Z%.2f F1500" % (lz + 3.5),
+                            "G1 Z%.2f F1500" % (lz + 2.5),
                             "M400",
                         ]
                         self.gcode.run_script_from_command('\n'.join(cmds))
@@ -646,15 +645,15 @@ class K2NozzleCam:
         keep_heat = bool(gcmd.get_int('KEEP_HEAT', 0))
 
         # 2-layer 90-deg chevrons pointing +X, leg length 7.5 mm (dxy=5.30 mm) plus a
-        # collinear 2.0 mm slow anchor lead-in so every chevron fits cleanly inside the
-        # bright coaxial-LED spotlight (~16x14 mm at Z=12 mm) and stays isolated at 18 mm Y pitch.
+        # collinear 3.0 mm slow anchor lead-in so every chevron fits cleanly inside the
+        # bright coaxial-LED spotlight (~16x14 mm at Z=12 mm) and stays isolated at 22 mm Y pitch.
         leg = 7.5
         dxy = leg * math.cos(math.radians(45.0))
-        pitch_y = 18.0
+        pitch_y = 22.0
         pas = [round(start + i * step, 4) for i in range(count)]
         # Each chevron's apex is at (x0 + dxy, y0 + i * pitch_y)
         apexes = [(x0 + dxy, y0 + i * pitch_y) for i in range(count)]
-        if apexes[-1][1] + dxy + 2.5 > self.bed_max_y - 5.0:
+        if apexes[-1][1] + dxy + 3.0 > self.bed_max_y - 5.0:
             raise gcmd.error("PA chevron strip exceeds bed Y range; lower Y or COUNT")
 
         ov_dir = os.path.join(self.output_dir, 'pa_overlays')
@@ -681,15 +680,16 @@ class K2NozzleCam:
                 prime_y = max(self.bed_min_y + 5.0, y0 - 18.0)
                 self._prime_line(x0 - 4.0, prime_y, length=28.0, flow=flow)
 
-                # Print BOTH layers with each chevron's test PA and high corner speed so
-                # Layer 1 never masks Layer 2 over-PA corner pinch, while 2 stacked layers
-                # keep translucent/silk filaments opaque with crisp textured-PEI adhesion.
-                anchor_dxy = 2.0 * math.cos(math.radians(45.0))
-                d_anchor = 2.0
-                for layer, (lz, fan, l_speed, l_flow) in enumerate((
-                        (0.22, 0, min(speed, 120.0), flow * 1.05),
-                        (0.42, 200, speed, flow))):
-                    e_mm = _line_e_per_mm(0.45, 0.22 if layer == 0 else 0.20, l_flow)
+                # Print BOTH layers with each chevron's test PA using standard 0.6 mm
+                # direct-drive retraction: L1 at 70 mm/s (wide 0.50 mm bead for rock-solid
+                # textured-PEI adhesion while still expressing PA at 10k accel), L2 at full
+                # SPEED (150 mm/s) with fan so over-PA corner pinch is never hidden by L1.
+                d_anchor = 3.0
+                anchor_dxy = d_anchor * math.cos(math.radians(45.0))
+                for layer, (lz, fan, l_speed, l_w, l_flow) in enumerate((
+                        (0.20, 0, min(speed, 70.0), 0.50, flow * 1.06),
+                        (0.40, 200, speed, 0.46, flow))):
+                    e_mm = _line_e_per_mm(l_w, 0.20, l_flow)
                     f_print = int(l_speed * 60.0)
                     if fan:
                         self.gcode.run_script_from_command("M106 S%d" % fan)
@@ -698,25 +698,25 @@ class K2NozzleCam:
                         p_end = (ax - dxy, ay - dxy)
                         # Collinear anchor lead-in & finish tail along the +/-45 deg legs
                         p_anchor = (p_start[0] - anchor_dxy, p_start[1] + anchor_dxy)
-                        p_tail = (p_end[0] - 0.7 * anchor_dxy, p_end[1] - 0.7 * anchor_dxy)
-                        d_tail = 1.4
+                        p_tail = (p_end[0] - 0.5 * anchor_dxy, p_end[1] - 0.5 * anchor_dxy)
+                        d_tail = 1.5
                         cmds = [
                             "G90", "M83",
                             "SET_PRESSURE_ADVANCE ADVANCE=%.4f" % pa_val,
-                            "G1 Z%.2f F1500" % (lz + 2.5),
+                            "G1 Z%.2f F1500" % (lz + 2.0),
                             "G1 X%.3f Y%.3f F12000" % p_anchor,
                             "G1 Z%.2f F900" % lz,
-                            "G1 E2.2 F3000",
-                            "G1 X%.3f Y%.3f E%.5f F1500"
+                            "G1 E0.6 F2400",
+                            "G1 X%.3f Y%.3f E%.5f F1200"
                             % (p_start[0], p_start[1], d_anchor * e_mm),
                             "G1 X%.3f Y%.3f E%.5f F%d"
                             % (ax, ay, leg * e_mm, f_print),
                             "G1 X%.3f Y%.3f E%.5f F%d"
                             % (p_end[0], p_end[1], leg * e_mm, f_print),
-                            "G1 X%.3f Y%.3f E%.5f F1500"
+                            "G1 X%.3f Y%.3f E%.5f F1200"
                             % (p_tail[0], p_tail[1], d_tail * e_mm),
-                            "G1 E-2.2 F3000",
-                            "G1 Z%.2f F1500" % (lz + 2.5),
+                            "G1 E-0.6 F2400",
+                            "G1 Z%.2f F1500" % (lz + 2.0),
                         ]
                         self.gcode.run_script_from_command('\n'.join(cmds))
                 self.gcode.run_script_from_command(
@@ -812,7 +812,7 @@ class K2NozzleCam:
         pitch_mm = 2.0
         target_w = 0.45
         line_spacing = 0.40
-        station_pitch_y = 20.0
+        station_pitch_y = 22.0
         stations = [(x0, y0 + i * station_pitch_y) for i in range(count)]
         if stations[-1][1] + 10.0 > self.bed_max_y - 5.0:
             raise gcmd.error("Flow test strip exceeds bed Y range; lower Y or COUNT")
@@ -830,32 +830,44 @@ class K2NozzleCam:
                 self._prime_line(x0 - 10.0, prime_y, length=28.0, flow=base)
 
                 if mode == 'lines':
-                    # 2-layer isolated vertical lines (12 mm long, 2.0 mm pitch) per station,
-                    # printing BOTH layers at flow_val so translucent filaments stay opaque
-                    # and line width tracks flow_val cleanly both above and below 1.0.
-                    line_len = 12.0
+                    # 2-layer continuous serpentine of 4 isolated vertical lines (15 mm long,
+                    # 2.0 mm pitch) per station: ZERO retracts inside a station eliminates
+                    # start blobs and heatbreak starvation, and the top/bottom U-turns at
+                    # sy +/- 7.5 mm sit cleanly outside flow.rs's central 50% ROI (+/- 6 mm).
+                    line_len = 15.0
                     for layer, (lz, fan, f_line) in enumerate((
-                            (0.22, 0, 1800), (0.42, 200, 2400))):
+                            (0.20, 0, 1800), (0.40, 200, 2400))):
                         if fan:
                             self.gcode.run_script_from_command("M106 S%d" % fan)
                         for flow_val, (sx, sy) in zip(flows, stations):
-                            e_mm = _line_e_per_mm(
-                                target_w, 0.22 if layer == 0 else 0.20, flow_val)
-                            cmds = ["G90", "M83"]
+                            e_mm = _line_e_per_mm(target_w, 0.20, flow_val)
+                            ya = sy - 0.5 * line_len
+                            yb = sy + 0.5 * line_len
+                            lx0 = sx - 1.5 * pitch_mm
+                            cmds = [
+                                "G90", "M83",
+                                "G1 Z%.2f F1500" % (lz + 2.0),
+                                "G1 X%.3f Y%.3f F12000" % (lx0, ya),
+                                "G1 Z%.2f F900" % lz,
+                                "G1 E0.6 F2400",
+                            ]
                             for k in range(4):
                                 lx = sx + (k - 1.5) * pitch_mm
-                                ya = sy - 0.5 * line_len
-                                yb = sy + 0.5 * line_len
-                                cmds += [
-                                    "G1 Z%.2f F1500" % (lz + 2.5),
-                                    "G1 X%.3f Y%.3f F12000" % (lx, ya),
-                                    "G1 Z%.2f F900" % lz,
-                                    "G1 E2.2 F3000",
-                                    "G1 X%.3f Y%.3f E%.5f F%d"
-                                    % (lx, yb, line_len * e_mm, f_line),
-                                    "G1 E-2.2 F3000",
-                                ]
-                            cmds.append("G1 Z%.2f F1500" % (lz + 2.5))
+                                if k % 2 == 0:
+                                    if k > 0:
+                                        cmds.append("G1 X%.3f Y%.3f E%.5f F%d"
+                                                    % (lx, ya, pitch_mm * e_mm, f_line))
+                                    cmds.append("G1 X%.3f Y%.3f E%.5f F%d"
+                                                % (lx, yb, line_len * e_mm, f_line))
+                                else:
+                                    cmds.append("G1 X%.3f Y%.3f E%.5f F%d"
+                                                % (lx, yb, pitch_mm * e_mm, f_line))
+                                    cmds.append("G1 X%.3f Y%.3f E%.5f F%d"
+                                                % (lx, ya, line_len * e_mm, f_line))
+                            cmds += [
+                                "G1 E-0.6 F2400",
+                                "G1 Z%.2f F1500" % (lz + 2.0),
+                            ]
                             self.gcode.run_script_from_command('\n'.join(cmds))
                     self.gcode.run_script_from_command("M106 S0")
                 else:
@@ -866,10 +878,9 @@ class K2NozzleCam:
                     n_pass = int(size_x / line_spacing)
                     for flow_val, (sx, sy) in zip(flows, stations):
                         for layer in (0, 1):
-                            lz = 0.22 if layer == 0 else 0.42
+                            lz = 0.20 if layer == 0 else 0.40
                             e_mm = _line_e_per_mm(
-                                0.42, 0.22 if layer == 0 else 0.20,
-                                base if layer == 0 else flow_val)
+                                0.42, 0.20, base if layer == 0 else flow_val)
                             cmds = ["G90", "M83"]
                             if layer == 1:
                                 cmds.append("M106 S200")
@@ -880,7 +891,7 @@ class K2NozzleCam:
                                 "G1 Z%.2f F1500" % (lz + 2.0),
                                 "G1 X%.3f Y%.3f F12000" % (x_start, y_lo),
                                 "G1 Z%.2f F900" % lz,
-                                "G1 E2.2 F3000",
+                                "G1 E0.6 F2400",
                             ]
                             for p_idx in range(n_pass):
                                 px = x_start + p_idx * line_spacing
@@ -895,7 +906,7 @@ class K2NozzleCam:
                                                 % (px, y_hi, line_spacing * e_mm))
                                     cmds.append("G1 X%.3f Y%.3f E%.5f F2400"
                                                 % (px, y_lo, size_y * e_mm))
-                            cmds += ["G1 E-2.2 F3000", "G1 Z%.2f F1500" % (lz + 2.5)]
+                            cmds += ["G1 E-0.6 F2400", "G1 Z%.2f F1500" % (lz + 2.0)]
                             self.gcode.run_script_from_command('\n'.join(cmds))
                         self.gcode.run_script_from_command("M106 S0")
 
