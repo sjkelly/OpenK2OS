@@ -233,13 +233,13 @@ Every change in this plan must satisfy all of the following before commit:
       `BELT_TENSION` completion in `k2-extras/k2_belt_tension.py`.
   - **Verification:** Macro tests + `tests/test_k2_belt_tension.py`.
 
-- [ ] **M9 — K2 Plus kinematic limits alignment (`max_accel`, `max_z_velocity`, `max_z_accel`)**
+- [x] **M9 — K2 Plus kinematic limits alignment (`max_accel`, `max_z_velocity`, `max_z_accel`)**
   - **Source:** `K2_Series_Klipper` (`F008` `printer.cfg`).
-  - **Plan:** Review conservative beta caps in `tools/k2plus/make_k2plus_cfg.py`
-    (`max_accel: 12000`, `max_z_velocity: 10`, `max_z_accel: 200`) against stock
-    validated K2 Plus limits (`30000`, `30`, `1000`) and align cleanly while
-    keeping safe `START_PRINT` / probing speeds and passing all existing K2 Plus
-    tests.
+  - **Plan:** Align K2 Plus `[printer]` limits in `tools/k2plus/make_k2plus_cfg.py`
+    from inherited F021 beta caps (`max_accel: 20000`, `max_z_velocity: 20`,
+    `max_z_accel: 500`) to stock validated K2 Plus limits (`30000`, `30`,
+    `1000`) while keeping safe probing/homing speeds and passing all existing
+    K2 Plus tests.
   - **Verification:** Unit tests + `k2plus-cfg-sync`.
 
 ---

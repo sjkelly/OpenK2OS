@@ -145,9 +145,21 @@ horizontal_move_z: 5
 retries: 10
 retry_tolerance: 0.1
 """),
-    ("Z speeds: keep the K2 limits for the beta (stock Plus allows 30)",
-     "max_z_velocity: 20  # stock K2\n",
-     "max_z_velocity: 20  # stock K2 Plus allows 30; K2 limit kept for the beta\n"),
+    ("kinematic limits: align K2 Plus [printer] to stock F008 validated limits (30000 / 30 / 1000)",
+     """max_accel: 20000
+minimum_cruise_ratio: 0.0  # stock runs accel_to_decel = accel; mainline ignores ACCEL_TO_DECEL from Orca
+square_corner_velocity: 10
+max_z_velocity: 20  # stock K2
+max_z_accel: 500  # stock K2
+""", """max_accel: 30000  # stock K2 Plus
+minimum_cruise_ratio: 0.0  # stock runs accel_to_decel = accel; mainline ignores ACCEL_TO_DECEL from Orca
+square_corner_velocity: 10
+max_z_velocity: 30  # stock K2 Plus
+max_z_accel: 1000  # stock K2 Plus
+"""),
+    ("START_PRINT velocity limit: match K2 Plus stock 30000 accel ceiling",
+     "    SET_VELOCITY_LIMIT ACCEL=20000 MINIMUM_CRUISE_RATIO=0.0\n",
+     "    SET_VELOCITY_LIMIT ACCEL=30000 MINIMUM_CRUISE_RATIO=0.0\n"),
     ("extruder PID: stock K2 Plus (its below-280C set; mainline Klipper has\n"
      "one set, Creality switches to 16.443/1.370/49.329 above 280C).\n"
      "Reviewed against a live K2 Plus by nur00's Claude, 11-02",
@@ -561,6 +573,7 @@ variable_hot_z_comp: 0.017316
 # Several identical lines: replace them all, but check the count
 CHANGES_ALL = [
     ("bed centre for the Z tap (175,175)", "G1 X130 Y125 F6000", "G1 X175 Y175 F6000", 3),
+    ("homing_override accel restore: match K2 Plus 30000 max_accel", "M204 S20000", "M204 S30000", 2),
     ("line purge bed span: 350 mm bed (345 mm inside margin)", "250 - total", "345 - total", 2),
     ("lower the bed with BOTH Z motors (one alone tilts the bed), but not "
      "when a bottom switch says the bed is already at the bottom",

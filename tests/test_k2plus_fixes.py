@@ -342,6 +342,14 @@ class K2PlusConfigFixesTest(unittest.TestCase):
             ["SHAPER_CALIBRATE", "MAINTENANCE_DONE ITEM=shaper_calibrate"],
         )
 
+    def test_k2plus_kinematic_limits_match_stock_f008(self):
+        pr = re.search(r"(?ms)^\[printer\]\n(.*?)(?=^\[)", self.cfg).group(1)
+        self.assertIn("max_accel: 30000", pr)
+        self.assertIn("max_z_velocity: 30", pr)
+        self.assertIn("max_z_accel: 1000", pr)
+        self.assertIn("SET_VELOCITY_LIMIT ACCEL=30000 MINIMUM_CRUISE_RATIO=0.0", self.cfg)
+        self.assertNotIn("M204 S20000", self.cfg)
+
 
 class BeltTensionSafetyTest(unittest.TestCase):
     def test_parks_at_purge_safe_y_lifts_z_and_disables_only_xy(self):
