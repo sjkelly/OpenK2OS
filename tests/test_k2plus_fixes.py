@@ -746,7 +746,19 @@ class NativeHelpersLifecycleTest(unittest.TestCase):
         )
 
     def test_tune_open_pins_k2busd_to_cpu0(self):
-        self.assertIn("pin_proc_cpu0 k2busd", self._text("system/tune-open.init"))
+        text = self._text("system/tune-open.init")
+        self.assertIn("pin_proc_cpu0 k2busd", text)
+        self.assertIn("pin_proc_cpu0 helix-screen", text)
+        self.assertIn("pin_proc_cpu0 helix-watchdog", text)
+        self.assertIn("pin_irq '(uart2|uart3)([[:space:]]|$)' 2", text)
+        self.assertIn("if pidof k2busd >/dev/null 2>&1; then", text)
+        self.assertIn("pin_irq 'uart5([[:space:]]|$)' 1", text)
+        self.assertIn("pin_irq 'uart5([[:space:]]|$)' 2", text)
+
+    def test_helixscreen_plugins_dir_ensured(self):
+        self.assertIn('${HELIX_PD_HELIX}/plugins', self._text("system/helixscreen.init"))
+        self.assertIn('/plugins', self._text("system/helixscreen/hooks-k2-openklipper.sh"))
+        self.assertIn('mkdir -p "$CONF/helixscreen/plugins"', self._text("install.sh"))
 
     def test_assemble_places_native_binaries(self):
         text = self._text("tools/assemble.py")

@@ -41,6 +41,7 @@ import json
 import logging
 import math
 import os
+import threading
 import time
 import uuid
 
@@ -96,6 +97,16 @@ class HarkPLR:
         # long before they are made (lookahead); a note matures after that
         self.mature_margin = config.getfloat(
             'mature_margin', 1., minval=0., maxval=5.)
+        # Offload journal write + fsync off Klipper's reactor thread so eMMC
+        # flush latency can never stall step generation on dual-core boards.
+        self.async_write = config.getboolean('async_write', True)
+        self._io_cond = threading.Condition()
+        self._fs_lock = threading.Lock()
+        self._io_gen = 0
+        self._pending_write = None   # (gen, serialized_json)
+        self._io_busy = False
+        self._io_stop = False
+        self._io_thread = None
         self.last_note = 0.
         self.session = None
         self.candidates = []
@@ -111,6 +122,8 @@ class HarkPLR:
                        'filename': '', 'z': 0., 'saved_at': 0.,
                        'checkpoints': 0, 'last_error': ''}
         self.printer.register_event_handler('klippy:ready', self._ready)
+        self.printer.register_event_handler('klippy:disconnect',
+                                            self._handle_disconnect)
         for name, fn, desc in (
                 ('PLR_STATUS', self.cmd_PLR_STATUS,
                  "Report the power-loss recovery journal"),
@@ -122,7 +135,85 @@ class HarkPLR:
 
     # --- journal ---------------------------------------------------------
 
+    def _ensure_io_thread(self):
+        if self._io_thread is not None and self._io_thread.is_alive():
+            return
+        self._io_stop = False
+        t = threading.Thread(target=self._io_loop, name='hark-plr-io',
+                             daemon=True)
+        self._io_thread = t
+        t.start()
+
+    def _io_loop(self):
+        # Keep background eMMC fsyncs on CPU0 when multiple cores exist so
+        # Klipper's CPU1 core stays undisturbed.
+        if (os.cpu_count() or 1) > 1 and hasattr(os, 'sched_setaffinity'):
+            try:
+                os.sched_setaffinity(0, {0})
+            except OSError:
+                pass
+        while True:
+            with self._io_cond:
+                while self._pending_write is None and not self._io_stop:
+                    self._io_cond.wait()
+                if self._pending_write is None and self._io_stop:
+                    return
+                item = self._pending_write
+                self._pending_write = None
+                self._io_busy = True
+            gen, payload = item
+            try:
+                self._write_payload_sync(payload, expected_gen=gen)
+            except Exception as exc:
+                logging.exception("hark_plr: async checkpoint write failed")
+                self.status['last_error'] = str(exc)[:200]
+            finally:
+                with self._io_cond:
+                    self._io_busy = False
+                    self._io_cond.notify_all()
+
+    def _write_payload_sync(self, payload, expected_gen=None):
+        tmp = self.state_path + '.tmp'
+        with self._fs_lock:
+            if expected_gen is not None:
+                with self._io_cond:
+                    if expected_gen != self._io_gen:
+                        return
+            with open(tmp, 'w', encoding='utf-8') as f:
+                f.write(payload)
+                f.flush()
+                os.fsync(f.fileno())
+            if expected_gen is not None:
+                with self._io_cond:
+                    if expected_gen != self._io_gen:
+                        try:
+                            os.remove(tmp)
+                        except OSError:
+                            pass
+                        return
+            os.replace(tmp, self.state_path)
+
+    def flush_journal(self, timeout=5.):
+        """Wait for any queued or in-flight async journal write to finish."""
+        deadline = time.monotonic() + timeout
+        with self._io_cond:
+            while self._pending_write is not None or self._io_busy:
+                rem = deadline - time.monotonic()
+                if rem <= 0.:
+                    return False
+                self._io_cond.wait(rem)
+        return True
+
+    def _handle_disconnect(self):
+        with self._io_cond:
+            self._io_stop = True
+            self._io_cond.notify_all()
+            t = self._io_thread
+        if t is not None and t.is_alive():
+            t.join(timeout=2.)
+
     def _read_journal(self):
+        self.flush_journal()
         try:
             with open(self.state_path, encoding='utf-8') as f:
                 data = json.load(f)
@@ -133,19 +224,28 @@ class HarkPLR:
         return data
 
     def _write_journal(self, data):
-        tmp = self.state_path + '.tmp'
-        with open(tmp, 'w', encoding='utf-8') as f:
-            json.dump(data, f)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, self.state_path)
+        payload = json.dumps(data)
+        if not self.async_write:
+            self._write_payload_sync(payload)
+            return
+        with self._io_cond:
+            self._io_gen += 1
+            self._pending_write = (self._io_gen, payload)
+            self._ensure_io_thread()
+            self._io_cond.notify_all()
 
     def _delete_journal(self):
-        for path in (self.state_path, self.state_path + '.tmp'):
-            try:
-                os.remove(path)
-            except OSError:
-                pass
+        # Bump generation and cancel any queued write BEFORE taking _fs_lock
+        # so an in-flight background write cannot resurrect a deleted journal.
+        with self._io_cond:
+            self._io_gen += 1
+            self._pending_write = None
+        with self._fs_lock:
+            for path in (self.state_path, self.state_path + '.tmp'):
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
         self.journal = None
         self.status.update(available=False, filename='', z=0.,
                            saved_at=0.)

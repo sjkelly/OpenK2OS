@@ -73,7 +73,7 @@ platform_pre_start() {
     export HELIX_LOG_ROTATE_FILES="${HELIX_LOG_ROTATE_FILES:-2}"
     export HELIX_DISABLE_SSL="${HELIX_DISABLE_SSL:-1}"
     export HELIX_DISABLE_AUTO_UPDATES="${HELIX_DISABLE_AUTO_UPDATES:-1}"
-    mkdir -p "$HELIX_CACHE_DIR" 2>/dev/null || true
+    mkdir -p "$HELIX_CACHE_DIR" "${HELIX_PD_HELIX_DIR:-/mnt/UDISK/printer_data_mainline/config/helixscreen}/plugins" 2>/dev/null || true
 }
 
 platform_post_stop() {

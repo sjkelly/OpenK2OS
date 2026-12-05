@@ -60,17 +60,26 @@ apply_tuning() {
     fi
 
     # 5. IRQ steering:
-    #    - Klipper MCU serial UARTs (uart2, uart3, uart5) -> CPU1 (mask 2),
+    #    - Klipper MCU serial UARTs (uart2 main MCU, uart3 nozzle MCU) -> CPU1 (mask 2),
     #      co-located with Klipper's klippy/serialq threads.
+    #    - RS485 motor/CFS bus (uart5): CPU0 (mask 1) when k2busd owns /dev/ttyS5
+    #      on CPU0, else CPU1 (mask 2) if Klipper uses the UART directly.
     #    - USB camera, Wi-Fi SDIO, eMMC, display, Ethernet -> CPU0 (mask 1),
     #      isolated away from Klipper's real-time core.
-    pin_irq '(uart2|uart3|uart5)([[:space:]]|$)' 2
+    pin_irq '(uart2|uart3)([[:space:]]|$)' 2
+    if pidof k2busd >/dev/null 2>&1; then
+        pin_irq 'uart5([[:space:]]|$)' 1
+    else
+        pin_irq 'uart5([[:space:]]|$)' 2
+    fi
     pin_irq '(ehci_hcd|ohci_hcd|mmc1|mmc2|dispaly|display|4500000\.eth|bcmsdh_sdmmc)' 1
 
     # 6. Keep non-Klipper infrastructure daemons off CPU1.
     pin_proc_cpu0 nginx
     pin_proc_cpu0 k2cam
     pin_proc_cpu0 k2busd
+    pin_proc_cpu0 helix-screen
+    pin_proc_cpu0 helix-watchdog
     pin_proc_cpu0 wpa_supplicant
     pin_proc_cpu0 udhcpc
 }

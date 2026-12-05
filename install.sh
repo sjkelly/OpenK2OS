@@ -658,6 +658,9 @@ if [ -d "$BUILD/k2cam" ]; then
     fi
 fi
 chmod 755 /mnt/UDISK/harkscreen/start.sh
+if [ -d "$CONF/helixscreen" ]; then
+    mkdir -p "$CONF/helixscreen/plugins"
+fi
 if [ -f "$BUILD/system/k2cam.init" ]; then
     cp "$BUILD/system/k2cam.init" /etc/init.d/k2cam
     chmod 755 /etc/init.d/k2cam
@@ -735,6 +738,9 @@ touch "$FLAGS/boot-mainline"
 if [ "${OKL_HARDEN:-0}" = 1 ] && [ -f "$BUILD/system/harden-open.sh" ]; then
     say "Applying reversible de-Creality hardening (OKL_HARDEN=1)"
     sh "$BUILD/system/harden-open.sh" apply "$BACKUP"
+elif [ -f /etc/init.d/tune-open ] && [ -f "$BUILD/system/tune-open.init" ]; then
+    cp "$BUILD/system/tune-open.init" /etc/init.d/tune-open
+    chmod 755 /etc/init.d/tune-open
 fi
 
 # ---------------------------------------------------------------- start

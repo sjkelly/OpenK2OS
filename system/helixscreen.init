@@ -39,7 +39,7 @@ start() {
         return 0
     fi
 
-    mkdir -p /var/lib/helixscreen 2>/dev/null || true
+    mkdir -p /var/lib/helixscreen "${HELIX_PD_HELIX}/plugins" 2>/dev/null || true
 
     if [ -f "$LOGFILE" ]; then
         _logsize=$(wc -c < "$LOGFILE" 2>/dev/null || echo 0)

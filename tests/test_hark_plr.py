@@ -4,7 +4,10 @@ import os
 import pathlib
 import sys
 import tempfile
+import threading
+import time
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).parents[1] / "klippy"))
 plr_mod = importlib.import_module("extras.hark_plr")
@@ -184,12 +187,17 @@ def make(steppers=None, bottom=None):
 
 
 class HarkPLRTest(unittest.TestCase):
+    def _make(self, steppers=None, bottom=None):
+        plr, objects, reactor = make(steppers=steppers, bottom=bottom)
+        self.addCleanup(plr._handle_disconnect)
+        return plr, objects, reactor
+
     def start_print(self, plr, objects, reactor):
         objects['print_stats'].status['state'] = 'printing'
         plr._tick(reactor.now)
 
     def test_notes_only_after_moves_and_once_done(self):
-        plr, objects, reactor = make()
+        plr, objects, reactor = self._make()
         self.start_print(plr, objects, reactor)
         sd = objects['virtual_sdcard']
         sd.next_file_position = 600
@@ -204,6 +212,7 @@ class HarkPLRTest(unittest.TestCase):
         reactor.now += 20
         plr._tick(reactor.now)
         self.assertEqual(plr.safe['file_position'], 600)
+        self.assertTrue(plr.flush_journal())
         with open(plr.state_path) as f:
             j = json.load(f)
         self.assertEqual(j['file']['position'], 600)
@@ -216,13 +225,14 @@ class HarkPLRTest(unittest.TestCase):
                                     ('cancelled', False, False),
                                     ('error', False, False),
                                     ('error', True, True)):
-            plr, objects, reactor = make()
+            plr, objects, reactor = self._make()
             self.start_print(plr, objects, reactor)
             objects['virtual_sdcard'].next_file_position = 300
             plr.after_line("G1 X1")
             objects['toolhead'].est = 99.
             reactor.now += 20
             plr._tick(reactor.now)
+            self.assertTrue(plr.flush_journal())
             self.assertTrue(os.path.exists(plr.state_path))
             plr.printer.shutdown = shutdown
             objects['print_stats'].status['state'] = end
@@ -230,20 +240,22 @@ class HarkPLRTest(unittest.TestCase):
             self.assertEqual(os.path.exists(plr.state_path), kept, end)
 
     def test_restart_offers_the_journal(self):
-        plr, objects, reactor = make()
+        plr, objects, reactor = self._make()
         self.start_print(plr, objects, reactor)
         objects['virtual_sdcard'].next_file_position = 300
         plr.after_line("G1 X1")
         objects['toolhead'].est = 99.
         reactor.now += 20
         plr._tick(reactor.now)
+        plr._handle_disconnect()
         again = plr_mod.HarkPLR(FakeConfig(plr.printer))
+        self.addCleanup(again._handle_disconnect)
         again._ready()
         self.assertTrue(again.status['available'])
         self.assertEqual(again.status['z'], 2.4)
 
     def test_z_frame_maps_the_switches_into_the_print(self):
-        plr, objects, reactor = make()
+        plr, objects, reactor = self._make()
         th = objects['toolhead']
         th.pos = [0., 0., 263. - 5., 0.]    # KZ_ALIGN_BOTTOM retracted 5
         plr._apply_z_frame(FakeGcode(), {
@@ -252,7 +264,7 @@ class HarkPLRTest(unittest.TestCase):
         self.assertEqual(th.set_calls[-1][1], 'z')
 
     def test_validate_refuses_a_changed_file(self):
-        plr, objects, reactor = make()
+        plr, objects, reactor = self._make()
         self.start_print(plr, objects, reactor)
         objects['virtual_sdcard'].next_file_position = 300
         plr.after_line("G1 X1")
@@ -270,7 +282,7 @@ class HarkPLRTest(unittest.TestCase):
             plr._validate(journal)
 
     def test_resume_order_and_file_start(self):
-        plr, objects, reactor = make()
+        plr, objects, reactor = self._make()
         self.start_print(plr, objects, reactor)
         objects['virtual_sdcard'].next_file_position = 300
         plr.after_line("G1 X1")
@@ -314,7 +326,7 @@ class HarkPLRTest(unittest.TestCase):
         self.assertNotIn("NOZZLE_WIPE", text)
 
     def interrupted(self, excluded=None, z=None):
-        plr, objects, reactor = make()
+        plr, objects, reactor = self._make()
         self.start_print(plr, objects, reactor)
         objects['virtual_sdcard'].next_file_position = 300
         plr.after_line("G1 X1")
@@ -365,7 +377,7 @@ class HarkPLRTest(unittest.TestCase):
                         text.index("M24"))
 
     def test_resume_needs_confirm(self):
-        plr, objects, reactor = make()
+        plr, objects, reactor = self._make()
 
         class Cmd(FakeGcode):
             def get_int(self, name, default=None, **kw):
@@ -377,9 +389,84 @@ class HarkPLRTest(unittest.TestCase):
             plr.cmd_PLR_RESUME(Cmd())
 
     def test_line_watch_passes_through(self):
-        plr, objects, reactor = make()
+        plr, objects, reactor = self._make()
         watch = objects['virtual_sdcard'].gcode
         self.assertIsInstance(watch, plr_mod._LineWatch)
+
+    def test_async_write_runs_off_main_thread(self):
+        plr, objects, reactor = self._make()
+        caller_threads = []
+        real_fsync = os.fsync
+
+        def spy_fsync(fd):
+            caller_threads.append(threading.current_thread().name)
+            return real_fsync(fd)
+
+        with mock.patch.object(plr_mod.os, 'fsync', side_effect=spy_fsync):
+            plr._write_journal({'version': 1, 'seq': 42})
+            self.assertTrue(plr.flush_journal())
+        self.assertEqual(caller_threads, ['hark-plr-io'])
+        self.assertEqual(plr._read_journal()['seq'], 42)
+
+    def test_async_write_coalesces_rapid_checkpoints(self):
+        plr, objects, reactor = self._make()
+        entered = threading.Event()
+        release = threading.Event()
+        calls = []
+        real_fsync = os.fsync
+
+        def slow_first_fsync(fd):
+            calls.append(len(calls) + 1)
+            if len(calls) == 1:
+                entered.set()
+                release.wait(timeout=5.)
+            return real_fsync(fd)
+
+        with mock.patch.object(plr_mod.os, 'fsync', side_effect=slow_first_fsync):
+            plr._write_journal({'version': 1, 'seq': 1})
+            self.assertTrue(entered.wait(timeout=5.))
+            # Queue two newer checkpoints while #1 is blocked in fsync; #2 must
+            # be superseded by #3 so only 2 disk syncs happen in total.
+            plr._write_journal({'version': 1, 'seq': 2})
+            plr._write_journal({'version': 1, 'seq': 3})
+            release.set()
+            self.assertTrue(plr.flush_journal())
+
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(plr._read_journal()['seq'], 3)
+
+    def test_delete_journal_cancels_inflight_async_write(self):
+        plr, objects, reactor = self._make()
+        entered = threading.Event()
+        release = threading.Event()
+        real_fsync = os.fsync
+
+        def blocking_fsync(fd):
+            entered.set()
+            release.wait(timeout=5.)
+            return real_fsync(fd)
+
+        with mock.patch.object(plr_mod.os, 'fsync', side_effect=blocking_fsync):
+            plr._write_journal({'version': 1, 'seq': 1})
+            self.assertTrue(entered.wait(timeout=5.))
+            gen_before = plr._io_gen
+
+            # _delete_journal bumps _io_gen before waiting on _fs_lock, so the
+            # in-flight worker must drop its .tmp file instead of calling
+            # os.replace() and resurrecting hark_plr.json.
+            deleter = threading.Thread(target=plr._delete_journal)
+            deleter.start()
+            deadline = time.monotonic() + 5.
+            while plr._io_gen == gen_before and time.monotonic() < deadline:
+                time.sleep(0.005)
+            self.assertGreater(plr._io_gen, gen_before)
+            release.set()
+            deleter.join(timeout=5.)
+            self.assertFalse(deleter.is_alive())
+            self.assertTrue(plr.flush_journal())
+
+        self.assertFalse(os.path.exists(plr.state_path))
+        self.assertFalse(os.path.exists(plr.state_path + '.tmp'))
 
 
 if __name__ == '__main__':
