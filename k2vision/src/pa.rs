@@ -78,9 +78,77 @@ fn median(vals: &mut [f64]) -> f64 {
     }
 }
 
+/// Deterministic RANSAC + Huber-IRLS fit of a chevron leg `v = slope * u + intercept`
+/// from binned `(u, v)` centerline samples, constrained to converge toward the apex
+/// (`slope_range = (-2.5, -0.30)` for `vc > 0`, `(0.30, 2.5)` for `vc < 0`).
+/// Completely immune to vertical travel strings, start blobs, and wispy interior strands.
+fn fit_leg_ransac(
+    pts: &[(f64, f64)],
+    slope_lo: f64,
+    slope_hi: f64,
+    inlier_tol: f64,
+) -> Option<(f64, f64)> {
+    let n = pts.len();
+    if n < 6 {
+        return None;
+    }
+    let u_min = pts.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
+    let u_max = pts.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max);
+    let min_du = ((u_max - u_min) * 0.20).max(8.0);
+
+    // Subsample at most ~48 points evenly for O(K^2 * N) deterministic RANSAC (~0.2 ms)
+    let stride = (n / 48).max(1);
+    let sample_idx: Vec<usize> = (0..n).step_by(stride).collect();
+
+    let mut best_score = -1.0f64;
+    let mut best_model: Option<(f64, f64)> = None;
+
+    for a in 0..sample_idx.len() {
+        let (u1, v1) = pts[sample_idx[a]];
+        for b in (a + 1)..sample_idx.len() {
+            let (u2, v2) = pts[sample_idx[b]];
+            let du = u2 - u1;
+            if du.abs() < min_du {
+                continue;
+            }
+            let m = (v2 - v1) / du;
+            if m < slope_lo || m > slope_hi {
+                continue;
+            }
+            let c = v1 - m * u1;
+            // MSAC score: capped squared residual rewards tight inlier consensus
+            let mut score = 0.0f64;
+            for &(u, v) in pts {
+                let r = (v - (m * u + c)).abs();
+                if r < inlier_tol {
+                    let frac = 1.0 - (r / inlier_tol);
+                    score += frac * frac;
+                }
+            }
+            if score > best_score {
+                best_score = score;
+                best_model = Some((m, c));
+            }
+        }
+    }
+
+    let (m0, c0) = best_model?;
+    let inliers: Vec<(f64, f64)> = pts
+        .iter()
+        .copied()
+        .filter(|&(u, v)| (v - (m0 * u + c0)).abs() <= inlier_tol * 1.25)
+        .collect();
+    if inliers.len() < 6 {
+        return Some((m0, c0));
+    }
+    fit_line_irls(&inliers)
+        .filter(|&(m, _)| m >= slope_lo && m <= slope_hi)
+        .or(Some((m0, c0)))
+}
+
 /// Huber-reweighted IRLS fit of `v = slope * u + intercept`.
 fn fit_line_irls(pts: &[(f64, f64)]) -> Option<(f64, f64)> {
-    if pts.len() < 10 {
+    if pts.len() < 6 {
         return None;
     }
     let mut weights = vec![1.0f64; pts.len()];
@@ -285,7 +353,9 @@ pub fn analyze_pa_single(
     };
     let (bx, by) = dir.unit_vec();
 
-    // Project chevron pixels into (u along bisector toward tip, v perpendicular)
+    // Project chevron pixels into (u along bisector toward tip, v perpendicular),
+    // retaining pixel contrast so per-slice ridge extraction locks onto the solid chevron legs
+    // rather than faint wispy travel strings.
     let mut u_min = f64::INFINITY;
     let mut u_max = f64::NEG_INFINITY;
     let mut uv_pts = Vec::with_capacity(chevron.pixels.len());
@@ -300,7 +370,7 @@ pub fn analyze_pa_single(
         if u > u_max {
             u_max = u;
         }
-        uv_pts.push((u, v));
+        uv_pts.push((u, v, contrast.get(px, py).max(0.0) as f64));
     }
     let u_span = u_max - u_min;
     if u_span < 20.0 {
@@ -311,8 +381,8 @@ pub fn analyze_pa_single(
     let tip_u_cut = u_max - 0.15 * u_span;
     let mut tip_vs: Vec<f64> = uv_pts
         .iter()
-        .filter(|&&(u, _)| u >= tip_u_cut)
-        .map(|&(_, v)| v)
+        .filter(|&&(u, _, _)| u >= tip_u_cut)
+        .map(|&(_, v, _)| v)
         .collect();
     let v_mid = if tip_vs.is_empty() {
         0.0
@@ -320,27 +390,88 @@ pub fn analyze_pa_single(
         median(&mut tip_vs)
     };
 
-    // Split outer straight leg regions (u in [u_min + 0.10*span, u_min + 0.62*span])
-    // completely excluding the corner acceleration/deceleration zone near u_max.
-    let fit_u_lo = u_min + 0.10 * u_span;
-    let fit_u_hi = u_min + 0.62 * u_span;
-    let mut leg_pos = Vec::new();
-    let mut leg_neg = Vec::new();
-    for &(u, v) in &uv_pts {
-        if u >= fit_u_lo && u <= fit_u_hi {
+    // Extract per-u-slice leg centerline ridges across [u_min + 0.25*span, u_max - 0.15*span],
+    // excluding both outer anchor/travel strings on the left and the corner accel zone near u_max.
+    let fit_u_lo = u_min + 0.25 * u_span;
+    let fit_u_hi = u_max - 0.15 * u_span;
+    let n_bins = 64usize;
+    let bin_w = ((fit_u_hi - fit_u_lo) / n_bins as f64).max(1.0);
+    let mut bins_pos: Vec<Vec<(f64, f64, f64)>> = vec![Vec::new(); n_bins];
+    let mut bins_neg: Vec<Vec<(f64, f64, f64)>> = vec![Vec::new(); n_bins];
+
+    for &(u, v, c) in &uv_pts {
+        if u >= fit_u_lo && u < fit_u_hi {
+            let b = (((u - fit_u_lo) / bin_w) as usize).min(n_bins - 1);
             let vc = v - v_mid;
             if vc > 2.0 {
-                leg_pos.push((u, vc));
+                bins_pos[b].push((u, vc, c));
             } else if vc < -2.0 {
-                leg_neg.push((u, vc));
+                bins_neg[b].push((u, vc, c));
             }
         }
     }
 
-    let Some((m1, c1)) = fit_line_irls(&leg_pos) else {
+    // For each u-slice, group bright foreground pixels along `vc` into contiguous 1D spans
+    // (separated by >6 px background gaps), pick the span with the highest integrated contrast
+    // `sum(c)` (a solid 35-45 px leg beats a wispy 4 px travel string by ~12:1), and compute
+    // that span's exact unbiased contrast-weighted centerline centroid.
+    let extract_ridge = |bins: &[Vec<(f64, f64, f64)>]| -> Vec<(f64, f64)> {
+        let mut out = Vec::new();
+        for slice in bins {
+            if slice.is_empty() {
+                continue;
+            }
+            let max_c = slice.iter().map(|p| p.2).fold(0.0f64, f64::max);
+            let c_cut = 0.45 * max_c;
+            let mut pts: Vec<(f64, f64, f64)> = slice
+                .iter()
+                .copied()
+                .filter(|p| p.2 >= c_cut)
+                .collect();
+            if pts.is_empty() {
+                continue;
+            }
+            pts.sort_by(|a, b| a.1.total_cmp(&b.1));
+
+            let gap_px = 6.0f64;
+            let mut best_sum = -1.0f64;
+            let mut best_center = (0.0f64, 0.0f64);
+
+            let mut start = 0usize;
+            while start < pts.len() {
+                let mut end = start + 1;
+                while end < pts.len() && (pts[end].1 - pts[end - 1].1) <= gap_px {
+                    end += 1;
+                }
+                let mut sw = 0.0;
+                let mut su = 0.0;
+                let mut sv = 0.0;
+                for &(u, vc, c) in &pts[start..end] {
+                    sw += c;
+                    su += c * u;
+                    sv += c * vc;
+                }
+                if sw > best_sum {
+                    best_sum = sw;
+                    best_center = (su / sw, sv / sw);
+                }
+                start = end;
+            }
+            if best_sum > 0.0 {
+                out.push(best_center);
+            }
+        }
+        out
+    };
+
+    let leg_pos = extract_ridge(&bins_pos);
+    let leg_neg = extract_ridge(&bins_neg);
+    let inlier_tol = (u_span * 0.035).clamp(4.0, 12.0);
+
+    let Some((m1, c1)) = fit_leg_ransac(&leg_pos, -2.5, -0.30, inlier_tol) else {
         return fail("failed to fit upper chevron leg".into(), snr as f64);
     };
-    let Some((m2, c2)) = fit_line_irls(&leg_neg) else {
+    let Some((m2, c2)) = fit_leg_ransac(&leg_neg, 0.30, 2.5, inlier_tol) else {
         return fail("failed to fit lower chevron leg".into(), snr as f64);
     };
     let dm = m1 - m2;

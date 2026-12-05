@@ -634,7 +634,9 @@ class K2NozzleCam:
         default_start = max(0.0, round(centre_pa - step * (count // 2), 4))
         start = gcmd.get_float('START', default_start, minval=0.0)
         speed = gcmd.get_float('SPEED', 120.0, above=30.0, maxval=400.0)
-        accel = gcmd.get_float('ACCEL', 10000.0, above=1000.0, maxval=25000.0)
+        accel = gcmd.get_float('ACCEL', 5000.0, above=1000.0, maxval=25000.0)
+        scv = gcmd.get_float('SCV', 1.0, above=0.2, maxval=20.0)
+        smooth_time = gcmd.get_float('SMOOTH_TIME', 0.02, above=0.005, maxval=0.2)
         x0 = gcmd.get_float('X', self.cal_origin_x)
         y0 = gcmd.get_float('Y', self.cal_origin_y)
         z_cap = gcmd.get_float('Z', self.capture_z, above=0.5)
@@ -660,23 +662,28 @@ class K2NozzleCam:
         samples = []
         th = None
         orig_accel = None
+        orig_scv = None
         orig_pa = None
+        orig_smooth = None
         try:
             th = self._ensure_homed_and_mesh()
-            orig_accel = th.get_status(self.reactor.monotonic()).get(
-                'max_accel', 20000.0)
+            th_st = th.get_status(self.reactor.monotonic())
+            orig_accel = th_st.get('max_accel', 20000.0)
+            orig_scv = th_st.get('square_corner_velocity', 5.0)
             ext = self.printer.lookup_object('extruder', None)
             if ext is not None:
-                orig_pa = ext.get_status(self.reactor.monotonic()).get(
-                    'pressure_advance')
+                ext_st = ext.get_status(self.reactor.monotonic())
+                orig_pa = ext_st.get('pressure_advance')
+                orig_smooth = ext_st.get('smooth_time')
             if do_print:
                 self._require_filament('NOZZLE_CAM_PA_CAL')
                 comp = self._first_layer_z_comp(temp, rec.get('type', ''))
                 self._prepare_print_surface(bed, temp)
                 self.gcode.run_script_from_command(
                     "SET_GCODE_OFFSET Z=%.4f\nM106 S0\n"
-                    "SET_VELOCITY_LIMIT ACCEL=%.0f MINIMUM_CRUISE_RATIO=0.0\n"
-                    % (-comp, accel))
+                    "SET_VELOCITY_LIMIT ACCEL=%.0f SQUARE_CORNER_VELOCITY=%.2f "
+                    "MINIMUM_CRUISE_RATIO=0.0\n"
+                    % (-comp, accel, scv))
                 prime_y = max(self.bed_min_y + 5.0, y0 - 18.0)
                 self._prime_line(x0 - 4.0, prime_y, length=28.0, flow=flow)
 
@@ -703,7 +710,8 @@ class K2NozzleCam:
                         d_tail = 1.5
                         cmds = [
                             "G90", "M83",
-                            "SET_PRESSURE_ADVANCE ADVANCE=%.4f" % pa_val,
+                            "SET_PRESSURE_ADVANCE ADVANCE=%.4f SMOOTH_TIME=%.3f"
+                            % (pa_val, smooth_time),
                             "G1 Z%.2f F1500" % (lz + 2.0),
                             "G1 X%.3f Y%.3f F12000" % p_anchor,
                             "G1 Z%.2f F900" % lz,
@@ -721,8 +729,9 @@ class K2NozzleCam:
                         ]
                         self.gcode.run_script_from_command('\n'.join(cmds))
                 self.gcode.run_script_from_command(
-                    "M400\nM106 S0\nSET_GCODE_OFFSET Z=0\nSET_VELOCITY_LIMIT ACCEL=%.0f"
-                    % orig_accel)
+                    "M400\nM106 S0\nSET_GCODE_OFFSET Z=0\n"
+                    "SET_VELOCITY_LIMIT ACCEL=%.0f SQUARE_CORNER_VELOCITY=%.2f"
+                    % (orig_accel, orig_scv))
                 self._post_print_park_clean()
                 if not keep_heat:
                     self.gcode.run_script_from_command("M104 S0\nM140 S0")
@@ -745,10 +754,14 @@ class K2NozzleCam:
             self.gcode.run_script_from_command("SET_GCODE_OFFSET Z=0")
             if orig_accel is not None:
                 self.gcode.run_script_from_command(
-                    "SET_VELOCITY_LIMIT ACCEL=%.0f" % orig_accel)
+                    "SET_VELOCITY_LIMIT ACCEL=%.0f SQUARE_CORNER_VELOCITY=%.2f"
+                    % (orig_accel, orig_scv if orig_scv is not None else 5.0))
             if orig_pa is not None:
+                st_arg = (" SMOOTH_TIME=%.3f" % float(orig_smooth)
+                          if orig_smooth is not None else "")
                 self.gcode.run_script_from_command(
-                    "SET_PRESSURE_ADVANCE ADVANCE=%.4f" % float(orig_pa))
+                    "SET_PRESSURE_ADVANCE ADVANCE=%.4f%s"
+                    % (float(orig_pa), st_arg))
             if do_print and not keep_heat:
                 self.gcode.run_script_from_command("M104 S0\nM140 S0\nM107")
 
