@@ -188,7 +188,7 @@ Every change in this plan must satisfy all of the following before commit:
       (preserving existing behavior when omitted).
   - **Verification:** Macro rendering + `hark_chamber` unit tests.
 
-- [ ] **M5 — `hark_plr.py` K2 Plus saved Z-tilt restore, chamber fan target restore, & optional `resume_z_offset`**
+- [x] **M5 — `hark_plr.py` K2 Plus saved Z-tilt restore, chamber fan target restore, & optional `resume_z_offset`**
   - **Source:** `K2_Series_Klipper` (`virtual_sdcard.py`, `z_tilt.py`).
   - **Plan:**
     - On K2 Plus PLR resume after `KZ_ALIGN_BOTTOM`, reapply saved `z_tilt`

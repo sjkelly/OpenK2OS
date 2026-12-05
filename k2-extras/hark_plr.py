@@ -93,6 +93,10 @@ class HarkPLR:
             'prime_length', 40., minval=0., maxval=150.)
         self.tilt_warn = config.getfloat(
             'tilt_warn', .05, minval=0., maxval=1.)
+        # Optional fine Z clearance adjustment on PLR resume (mm; positive =
+        # nozzle higher above the resumed layer, matching stock offset_value)
+        self.resume_z_offset = config.getfloat(
+            'resume_z_offset', 0., minval=-1., maxval=1.)
         # The print's own moves are in the toolhead queue for about this
         # long before they are made (lookahead); a note matures after that
         self.mature_margin = config.getfloat(
@@ -399,11 +403,19 @@ class HarkPLR:
                 heaters[name] = obj.get_status(eventtime).get('target', 0.)
         out['heaters'] = heaters
         fans = {}
-        for name in ('fan', 'fan_generic auxiliary_fan'):
+        for name in ('fan', 'fan_generic auxiliary_fan',
+                     'fan_generic exhaust_fan'):
             obj = self.printer.lookup_object(name, None)
             if obj is not None:
                 fans[name] = obj.get_status(eventtime).get('speed', 0.)
         out['fans'] = fans
+        cf = self.printer.lookup_object('gcode_macro _CHAMBER_FAN', None)
+        if cf is not None:
+            cf_st = cf.get_status(eventtime)
+            out['chamber_fan'] = {
+                'target': float(cf_st.get('target', 35.)),
+                'manual': int(cf_st.get('manual', 0)),
+            }
         ext = self.printer.lookup_object('extruder').get_status(eventtime)
         out['pressure_advance'] = [ext.get('pressure_advance', 0.),
                                    ext.get('smooth_time', .04)]
@@ -427,6 +439,10 @@ class HarkPLR:
             cs = cfs.get_status(eventtime)
             slot = cs.get('feed_slot') or cs.get('active_slot')
         out['cfs_slot'] = slot
+        z_tilt = self.printer.lookup_object('z_tilt', None)
+        if z_tilt is not None and hasattr(z_tilt, 'load_saved'):
+            adj = z_tilt.load_saved()
+            out['z_tilt_adjustments'] = list(adj) if adj is not None else None
         out['z_frame'] = self._z_frame()
         return out
 
@@ -582,6 +598,15 @@ class HarkPLR:
         if chamber > 40. and self.printer.lookup_object(
                 'heater_generic chamber_heater', None) is not None:
             self._run("CHAMBER_HEAT TARGET=%.1f" % chamber)
+        cf_saved = journal.get('chamber_fan')
+        if (cf_saved and self.printer.lookup_object(
+                'gcode_macro _CHAMBER_FAN', None) is not None):
+            cf_target = float(cf_saved.get('target', 0.))
+            if cf_target > 0.:
+                self._run("M141 S%.1f" % cf_target)
+            if int(cf_saved.get('manual', 0)):
+                self._run("SET_GCODE_VARIABLE MACRO=_CHAMBER_FAN "
+                          "VARIABLE=manual VALUE=1")
         # The nozzle is set into the part until it is back at print
         # temperature, and the part holds best on a hot bed: heat both
         # before anything moves
@@ -597,7 +622,17 @@ class HarkPLR:
         gcmd.respond_info("Power-loss recovery: Z from the bottom switches")
         self._run("KZ_ALIGN_BOTTOM CONFIRM=1")
         self._run("M104 S%.1f" % min(nozzle, self.nozzle_standby))
-        self._apply_z_frame(gcmd, journal['z_frame'])
+        applied_tilt = None
+        z_tilt = self.printer.lookup_object('z_tilt', None)
+        if z_tilt is not None and hasattr(z_tilt, 'load_saved'):
+            saved_adj = z_tilt.load_saved()
+            if saved_adj is not None:
+                gcmd.respond_info(
+                    "Power-loss recovery: reapplying saved Z tilt")
+                self._run("Z_TILT_APPLY_SAVED")
+                applied_tilt = list(saved_adj)
+        self._apply_z_frame(gcmd, journal['z_frame'],
+                            z_tilt_adjustments=applied_tilt)
         self._run("G28 X Y")
         self._restore_mesh(journal.get('mesh'))
         # Over the chute, raise the bed to clear the part
@@ -640,25 +675,47 @@ class HarkPLR:
             else:
                 self._run("SET_FAN_SPEED FAN=%s SPEED=%.3f"
                           % (name.split()[-1], float(speed)))
+        if self.printer.lookup_object('output_pin extruder_fan', None) is not None:
+            self._run("SET_PIN PIN=extruder_fan VALUE=1")
 
-    def _apply_z_frame(self, gcmd, frame):
+    def _apply_z_frame(self, gcmd, frame, z_tilt_adjustments=None):
         motors = frame['motors']
         names = [s.get_name() for s in
                  self.toolhead.get_kinematics().rails[2].get_steppers()]
         if set(names) != set(motors):
             raise ValueError("the Z motors differ from the saved ones")
         offsets = [float(motors[n]) for n in names]
-        spread = max(offsets) - min(offsets)
-        if spread > self.tilt_warn:
-            gcmd.respond_info(
-                "Power-loss recovery: the Z motors were %.3f mm apart in the"
-                " print (Z tilt); the resume uses their average. Watch the"
-                " first layer." % spread)
-        bottom_in_print = sum(offsets) / len(offsets)
         pos = self.toolhead.get_position()
-        # The switches are at position_endstop now and at bottom_in_print
-        # in the print's frame
-        pos[2] = pos[2] - float(frame['position_endstop']) + bottom_in_print
+        endstop = float(frame['position_endstop'])
+        if (z_tilt_adjustments is not None
+                and len(z_tilt_adjustments) == len(names)):
+            # Z_TILT_APPLY_SAVED shifted each motor i's switch to
+            # endstop - adj[i] in current coordinates; compare each motor
+            # against its saved print-frame switch position.
+            shifts = [
+                float(motors[n]) - (endstop - float(adj))
+                for n, adj in zip(names, z_tilt_adjustments)
+            ]
+            residual = max(shifts) - min(shifts)
+            if residual > self.tilt_warn:
+                gcmd.respond_info(
+                    "Power-loss recovery: Z motor residual %.3f mm after "
+                    "reapplying saved Z tilt; watch the first layer."
+                    % residual)
+            pos[2] = pos[2] + (sum(shifts) / len(shifts))
+        else:
+            spread = max(offsets) - min(offsets)
+            if spread > self.tilt_warn:
+                gcmd.respond_info(
+                    "Power-loss recovery: the Z motors were %.3f mm apart in the"
+                    " print (Z tilt); the resume uses their average. Watch the"
+                    " first layer." % spread)
+            bottom_in_print = sum(offsets) / len(offsets)
+            # The switches are at position_endstop now and at bottom_in_print
+            # in the print's frame
+            pos[2] = pos[2] - endstop + bottom_in_print
+        if self.resume_z_offset:
+            pos[2] -= self.resume_z_offset
         self.toolhead.set_position(pos, homing_axes="z")
 
     def _restore_mesh(self, state):

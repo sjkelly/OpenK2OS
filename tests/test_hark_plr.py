@@ -468,6 +468,80 @@ class HarkPLRTest(unittest.TestCase):
         self.assertFalse(os.path.exists(plr.state_path))
         self.assertFalse(os.path.exists(plr.state_path + '.tmp'))
 
+    def test_k2plus_saved_z_tilt_reapplied_and_exact_z_frame_math(self):
+        steppers = [FakeStepper('stepper_z', 0.), FakeStepper('stepper_z1', 0.)]
+        bottom = {'stepper_z': 34830, 'stepper_z1': 34870}
+        plr, objects, reactor = self._make(steppers=steppers, bottom=bottom)
+        objects['k2_z_align'].position_endstop = 350.0
+        objects['z_tilt'] = mock.Mock(load_saved=mock.Mock(return_value=[0.2, -0.2]))
+        objects['fan_generic exhaust_fan'] = Obj({'speed': 0.75})
+        objects['gcode_macro _CHAMBER_FAN'] = Obj({'target': 50.0, 'manual': 1})
+        objects['output_pin extruder_fan'] = Obj({'value': 1})
+
+        self.start_print(plr, objects, reactor)
+        objects['virtual_sdcard'].next_file_position = 300
+        plr.after_line("G1 X1")
+        objects['toolhead'].est = 99.
+        reactor.now += 20
+        plr._tick(reactor.now)
+        objects['print_stats'].status['state'] = 'error'
+        plr.printer.shutdown = True
+        plr._tick(reactor.now + 1)
+
+        journal = plr._read_journal()
+        self.assertEqual(journal['z_tilt_adjustments'], [0.2, -0.2])
+        self.assertEqual(journal['chamber_fan'], {'target': 50.0, 'manual': 1})
+        self.assertAlmostEqual(journal['fans']['fan_generic exhaust_fan'], 0.75)
+
+        # Simulate KZ_ALIGN_BOTTOM (Z=340.0) followed by Z_TILT_APPLY_SAVED
+        # which shifts logical Z by max(-a0, -a1) = +0.2 -> 340.2.
+        gcode = objects['gcode']
+        gcode.scripts[:] = []
+        th = objects['toolhead']
+        orig_run = gcode.run_script_from_command
+
+        def sim_run(script):
+            orig_run(script)
+            if script == "KZ_ALIGN_BOTTOM CONFIRM=1":
+                th.pos[2] = 340.0
+            elif script == "Z_TILT_APPLY_SAVED":
+                th.pos[2] += 0.2
+
+        gcode.run_script_from_command = sim_run
+        plr.journal = journal
+
+        class Cmd(FakeGcode):
+            def get_int(self, name, default=None, **kw):
+                return 1
+
+            def error(self, msg):
+                return RuntimeError(msg)
+
+        cmd = Cmd()
+        plr.cmd_PLR_RESUME(cmd)
+        text = "\n".join(gcode.scripts)
+        self.assertIn("Z_TILT_APPLY_SAVED", text)
+        self.assertLess(text.index("KZ_ALIGN_BOTTOM CONFIRM=1"),
+                        text.index("Z_TILT_APPLY_SAVED"))
+        self.assertIn("M141 S50.0", text)
+        self.assertIn("SET_FAN_SPEED FAN=exhaust_fan SPEED=0.750", text)
+        self.assertIn("SET_PIN PIN=extruder_fan VALUE=1", text)
+        # Exact shift: 348.3 - (350.0 - 0.2) = -1.5; 340.2 - 1.5 = 338.7
+        self.assertAlmostEqual(th.set_calls[-1][0][2], 338.7)
+        # Residual is 0.0 -> no tilt warning emitted
+        self.assertFalse(any("apart" in m or "residual" in m for m in cmd.info))
+
+    def test_resume_z_offset_shifts_resumed_frame(self):
+        plr, objects, _ = self._make()
+        plr.resume_z_offset = 0.05
+        th = objects['toolhead']
+        th.pos = [0., 0., 263. - 5., 0.]
+        plr._apply_z_frame(FakeGcode(), {
+            'motors': {'stepper_z': 261.3}, 'position_endstop': 263.})
+        # Positive resume_z_offset shifts logical Z down by 0.05 so subsequent
+        # G1 Z<saved> leaves the nozzle 0.05 mm higher above the part.
+        self.assertAlmostEqual(th.pos[2], 261.3 - 5. - 0.05)
+
 
 if __name__ == '__main__':
     unittest.main()
