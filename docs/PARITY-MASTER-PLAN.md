@@ -70,7 +70,7 @@ Every change in this plan must satisfy all of the following before commit:
     - Add unit test ensuring `max_temp >= START_PRINT_max + 15 °C` on both models.
   - **Verification:** Unit tests + `k2plus-cfg-sync`.
 
-- [ ] **H3 — `k2_z_align.py` dual-Z `retry_tolerance` loop & `zdown_force_stop` webhook**
+- [x] **H3 — `k2_z_align.py` dual-Z `retry_tolerance` loop & `zdown_force_stop` webhook**
   - **Source:** `K2_Series_Klipper` (`z_align.py`), `k2-improvements`.
   - **Gap:** `KZ_ALIGN_BOTTOM` currently runs a single pass even on dual-Z K2 Plus
     when `abs(delta)` is large, and `zdown_force_stop` is not wired as a webhook

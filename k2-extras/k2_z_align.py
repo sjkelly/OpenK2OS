@@ -21,6 +21,7 @@ import mcu
 
 
 _RESP_Z_ALIGN = "z_align_status oid=%c flag=%i deltaError1=%i"
+_ABORTED = ("aborted", 0)
 
 
 class K2ZAlign:
@@ -38,6 +39,8 @@ class K2ZAlign:
         self.filter_count = config.getint(
             "filter_count", 10, minval=1, maxval=255)
         self.timeout = config.getfloat("timeout", 60.0, above=0.0)
+        self.retries = config.getint("retries", 5, minval=1, maxval=20)
+        self.retry_tolerance = config.getint("retry_tolerance", 10, minval=1)
         self.position_endstop = config.getfloat(
             "position_endstop", 263.12734375)
         self.bottom_mcu = None
@@ -73,6 +76,7 @@ class K2ZAlign:
         self.abort_cmd = None
         self.last_flag = None
         self.last_delta = None
+        self.last_passes = 0
         self.switch_triggered = None
         self.switches = [None] * len(self.endstop_pins)
         # The buttons module assumes every pin starts low and only calls back
@@ -81,6 +85,7 @@ class K2ZAlign:
         # same all-low state.
         self._handle_switch(None, 0)
         self.active = False
+        self.force_stop = False
         self.completion = None
 
         self.mcu.register_config_callback(self._build_config)
@@ -89,6 +94,11 @@ class K2ZAlign:
 
         buttons = self.printer.load_object(config, "buttons")
         buttons.register_buttons(self.endstop_pins, self._handle_switch)
+
+        webhooks = self.printer.lookup_object("webhooks", None)
+        if webhooks is not None and hasattr(webhooks, "register_endpoint"):
+            webhooks.register_endpoint(
+                "zdown_force_stop", self._handle_webhook_abort)
 
         self.gcode.register_command(
             "KZ_ALIGN_STATUS", self.cmd_KZ_ALIGN_STATUS,
@@ -134,15 +144,25 @@ class K2ZAlign:
     def _handle_z_align_status(self, params):
         self.last_flag = int(params.get("flag", 0))
         self.last_delta = int(params.get("deltaError1", 0))
-        if self.active and self.last_flag in (1, 2):
-            self.completion.complete((self.last_flag, self.last_delta))
+        comp = self.completion
+        if self.active and comp is not None and self.last_flag in (1, 2):
+            comp.complete((self.last_flag, self.last_delta))
 
     def _handle_shutdown(self):
-        if self.active and self.abort_cmd is not None:
+        self.force_stop = True
+        if self.active:
             try:
-                self.abort_cmd.send([self.oid])
+                self._abort()
             except Exception:
                 logging.exception("k2_z_align: shutdown abort failed")
+
+    def _handle_webhook_abort(self, web_request):
+        was_active = self.active
+        self.force_stop = True
+        self._abort()
+        logging.info("k2_z_align: zdown_force_stop webhook (active=%s)",
+                     was_active)
+        web_request.send({"result": "success", "was_active": was_active})
 
     def _timings(self):
         # Match the shipping K2 host calculation byte-for-byte. The custom MCU
@@ -164,6 +184,9 @@ class K2ZAlign:
     def _abort(self):
         if self.abort_cmd is not None:
             self.abort_cmd.send([self.oid])
+        comp = self.completion
+        if comp is not None:
+            comp.complete(_ABORTED)
 
     def get_status(self, eventtime):
         return {
@@ -172,6 +195,9 @@ class K2ZAlign:
             "switches": list(self.switches),
             "last_flag": self.last_flag,
             "last_delta": self.last_delta,
+            "last_passes": self.last_passes,
+            "retries": self.retries,
+            "retry_tolerance": self.retry_tolerance,
         }
 
     def _describe_switches(self):
@@ -276,6 +302,7 @@ class K2ZAlign:
         gcmd.respond_info("KZ_ALIGN_MEASURE:\n" + "\n".join(lines))
 
     def cmd_KZ_ALIGN_ABORT(self, gcmd):
+        self.force_stop = True
         self._abort()
         gcmd.respond_info("K2 Z bottom-reference abort sent")
 
@@ -326,31 +353,66 @@ class K2ZAlign:
             self.gcode.run_script_from_command(
                 "SET_STEPPER_ENABLE STEPPER=%s ENABLE=1" % (name,))
         quick, slow, rising, safe = self._timings()
+        dual_z = len(self.z_motors) > 1
+        max_passes = gcmd.get_int(
+            "RETRIES", self.retries if dual_z else 1, minval=1, maxval=20)
+        tolerance = gcmd.get_int(
+            "RETRY_TOLERANCE", self.retry_tolerance, minval=1)
         self.last_flag = 0
         self.last_delta = 0
-        self.completion = self.reactor.completion()
+        self.last_passes = 0
+        self.force_stop = False
         self.active = True
         started = self.reactor.monotonic()
         logging.info(
             "k2_z_align: start oid=%d quick=%d slow=%d rising=%d "
-            "filter=%d safe=%d timeout=%.1f",
+            "filter=%d safe=%d timeout=%.1f retries=%d tol=%d",
             self.oid, quick, slow, rising, self.filter_count, safe,
-            self.timeout)
+            self.timeout, max_passes, tolerance)
+        aborted_sent = False
         try:
-            self.query_cmd.send(
-                [self.oid, 1, quick, slow, rising, self.filter_count, safe])
-            result = self.completion.wait(started + self.timeout)
-            if result is None:
-                self._abort()
-                raise gcmd.error(
-                    "K2 Z bottom reference timed out after %.1fs; abort sent"
-                    % (self.timeout,))
-            flag, delta = result
-            if flag != 1:
-                self._abort()
-                raise gcmd.error(
-                    "K2 Z bottom reference failed: flag=%d delta=%d"
-                    % (flag, delta))
+            delta = 0
+            passes = 0
+            for attempt in range(1, max_passes + 1):
+                if self.force_stop:
+                    aborted_sent = True
+                    raise gcmd.error("K2 Z bottom reference aborted")
+                self.completion = self.reactor.completion()
+                pass_started = self.reactor.monotonic()
+                self.query_cmd.send(
+                    [self.oid, 1, quick, slow, rising, self.filter_count, safe])
+                result = self.completion.wait(pass_started + self.timeout)
+                passes = attempt
+                self.last_passes = passes
+                if result is None:
+                    self._abort()
+                    aborted_sent = True
+                    raise gcmd.error(
+                        "K2 Z bottom reference timed out after %.1fs; abort sent"
+                        % (self.timeout,))
+                if result == _ABORTED or self.force_stop:
+                    if not self.force_stop:
+                        self._abort()
+                    aborted_sent = True
+                    raise gcmd.error("K2 Z bottom reference aborted")
+                flag, delta = result
+                if flag != 1:
+                    self._abort()
+                    aborted_sent = True
+                    raise gcmd.error(
+                        "K2 Z bottom reference failed: flag=%d delta=%d"
+                        % (flag, delta))
+                if not dual_z or abs(delta) < tolerance:
+                    break
+                if attempt < max_passes:
+                    gcmd.respond_info(
+                        "K2 Z bottom reference pass %d/%d: delta=%d >= %d, "
+                        "retrying" % (attempt, max_passes, delta, tolerance))
+                else:
+                    raise gcmd.error(
+                        "K2 Z bottom reference did not converge after %d "
+                        "passes: delta=%d (tolerance=%d)"
+                        % (max_passes, delta, tolerance))
 
             now = toolhead.get_position()
             now[2] = self.position_endstop
@@ -367,18 +429,21 @@ class K2ZAlign:
                 toolhead.wait_moves()
             elapsed = self.reactor.monotonic() - started
             gcmd.respond_info(
-                "K2 Z bottom reference complete in %.3fs: "
+                "K2 Z bottom reference complete in %.3fs (%d %s): "
                 "Z=%.6f, retracted to Z=%.6f, delta=%d"
-                % (elapsed, self.position_endstop,
+                % (elapsed, passes, "pass" if passes == 1 else "passes",
+                   self.position_endstop,
                    self.position_endstop - self.retract_dist, delta))
         except Exception:
-            try:
-                self._abort()
-            except Exception:
-                logging.exception("k2_z_align: secondary abort failed")
+            if not aborted_sent:
+                try:
+                    self._abort()
+                except Exception:
+                    logging.exception("k2_z_align: secondary abort failed")
             raise
         finally:
             self.active = False
+            self.force_stop = False
             self.completion = None
 
 
