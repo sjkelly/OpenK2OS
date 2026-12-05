@@ -9,7 +9,7 @@ against:
 - Live K2 Plus stock firmware `1.1.8.0` (`F008_CR0CN240319C13`)
 
 Baseline commit: `88fd1c7` (`0.4.25-alpha.1`).
-Current deployed commit: `27bdebf` (544 Python unit tests + 20 `k2busd` Rust tests + all 14 `nix flake check` checks green).
+Current deployed commit: `7ca951c`+ (549 Python unit tests + 20 `k2busd` Rust tests + 16 `k2vision` Rust tests + all 16 `nix flake check` checks green).
 Verification printer: K2 Plus (`F008` / `CR0CN240319C13`, stock FW `1.1.8.0`).
 
 ### Progress Summary
@@ -18,8 +18,8 @@ Verification printer: K2 Plus (`F008` / `CR0CN240319C13`, stock FW `1.1.8.0`).
 | --- | --- | --- |
 | High-Impact (`H1`–`H6`) | **6 / 6** (`H1`–`H6`) | — |
 | Medium-Impact (`M1`–`M9`) | **9 / 9** (`M1`–`M9`) | — |
-| Deferred / Post-Sprint (`D5`, `G1`–`G6`) | **5 / 7** (`D5`, `G1`–`G4`) | `G5` (supervised physical tests), `G6` (minor polish) |
-| Hardware-Gated / Omitted (`D1`–`D4`, `D6`) | — | `D1` (multi-CFS), `D2` (F012 / rev1), `D3` (Cartographer), `D4` (bed shimming script), `D6` (omitted) |
+| Deferred / Post-Sprint (`D5`, `D6-cam`, `G1`–`G6`) | **6 / 8** (`D5`, `D6-cam`, `G1`–`G4`) | `G5` (remaining supervised physical tests), `G6` (minor polish) |
+| Hardware-Gated / Omitted (`D1`–`D4`, `D6-other`) | — | `D1` (multi-CFS), `D2` (F012 / rev1), `D3` (Cartographer), `D4` (bed shimming script), `D6` (Creality closed AI/cloud omitted) |
 
 ---
 
@@ -265,7 +265,7 @@ Every change in this plan must satisfy all of the following before commit:
 | **D3** | Cartographer v3/v4 probe support | Requires `usb_bridge_new` / USB serial helper and `is_non_critical` MCU patch from `k2-improvements/features/cartographer`. |
 | **D4** | PC bed-shimming calculator (`bedlevel.py`) | Optional workstation script that reads a Moonraker bed mesh and computes physical foil/tape shim thickness per grid point (`k2-improvements/tools/bedlevel.py`). |
 | **D5** | Stock `1.1.8.0` FOC servo tuning params (`motor_control.cfg`) | **Completed (`64990cc`) & live-verified.** Ported RAM-only (`0x06`) parameter encode/decode, safety blocklist (calibration `0x09`/`0x0a`/`0x19` & FAL `0x5e`/`0x6e`, never flash `0x07`), read-before-write + apply + read-back verification at wake, `MOTOR_SYS_PARAM`, `MOTOR_PARAM_STATUS`, and full stock `1.1.8.0` K2 Plus defaults (`0xbc=0.1` on `x/y/z/z1`, `x` `0x46=100` with `300 → 100` XY homing toggle, `z/z1` leadscrew `0x46=100 / 0x56=0.035 / 0x57=2.0`) informed by Jacob10383's `motor_control.py` / `motor_map.json`. |
-| **D6** | Intentionally omitted / replaced features | On-board Creality closed AI (`EMdetection`/`yolo_attention`, replaced by external AI / `k2cam`), cached `MESH_IF_NEEDED` (replaced by validated adaptive mesh with contamination guard), Entware/Fluidd/Obico/Tailscale overlays (replaced by declarative Nix deploy + Mainsail + HelixScreen), and stock MCU firmware sources. |
+| **D6** | Intentionally omitted / replaced features | **Nozzle-camera optical calibration (`k2vision` + `k2_nozzle_cam.py`) — Completed & live-verified (`docs/NOZZLE-CAM-VISION.md`).** Replaced Creality's closed `master-server` + `EMdetection` + `cam_sub_app` nozzle-cam calibration with a 100% open-source pure-Rust static ARMv7 musl CV binary (`k2vision`, zero OpenCV/NCNN/cloud deps) and `[k2_nozzle_cam]` Klipper extra (`NOZZLE_CAM_SNAPSHOT`, `NOZZLE_CAM_FOCUS_SWEEP`, `NOZZLE_CAM_CALIBRATE_OFFSET`, `NOZZLE_CAM_PA_CAL`, `NOZZLE_CAM_FLOW_CAL`). Live-verified on `192.168.1.146`: calibrated `offset_x=-0.25 mm`, `offset_y=-20.80 mm` (`±0.03 mm` across 4 prints), `capture_z=12.0 mm` (`48.5 px/mm`), live `NOZZLE_CAM_FLOW_CAL MODE=patch` **`0.9705`** (`confidence=0.87`), and live `NOZZLE_CAM_PA_CAL` (`90.0° ± 1.5°` RANSAC leg locks, strictly monotonic corner thickness `r=-0.985`). Still intentionally omitted: closed spaghetti/first-layer NCNN models (`yolo_attention`), cached `MESH_IF_NEEDED`, Entware/Fluidd/Obico/Tailscale overlays, and stock MCU firmware sources. |
 
 ---
 
@@ -291,9 +291,11 @@ of [`Jacob10383/k2-plus-custom-firmware`](https://github.com/Jacob10383/k2-plus-
 Measured on live K2 Plus (`192.168.1.146`, dual-core ARMv7, 488 MB RAM, **393 MB
 available**, load average `0.09`):
 
-- **Already in Rust (~10.9k LOC, 4 static ARMv7 musl crates):** `k2busd` (428 KB RSS,
-  now with daemon-level safety guardrails & `ctl faults|temps|param` from `G4`),
-  `k2cam` (2.3 MB RSS), `k2pa`, and `k2relay`. `helix-screen` (30 MB RSS, C++) and
+- **Already in Rust (~13.5k LOC, 5 static ARMv7 musl crates):** `k2busd` (428 KB RSS,
+  with daemon-level safety guardrails & `ctl faults|temps|param` from `G4`),
+  `k2cam` (2.3 MB RSS), `k2pa`, `k2relay`, and `k2vision` (~835 KB static binary,
+  pure-Rust nozzle-camera capture + sparkle-immune classical CV for offset, PA,
+  and flow calibration). `helix-screen` (30 MB RSS, C++) and
   `nginx` (7.5 MB RSS, C) are already native.
 - **Still Python:** `klippy` (25 MB RSS; motion/step hot path already in C
   `c_helper.so`) + `k2-extras/*.py` (~15.5k LOC) and declaratively packaged upstream

@@ -624,15 +624,20 @@ pub fn analyze_pa_single(
 
     let rel_apex_peak = ((apex_peak - bg_floor) / (c_nom - bg_floor).max(1.0)).clamp(0.0, 1.5);
 
-    // Find outermost crossing above half_thr (scanning inward from +r_hi) and innermost crossing
-    // (scanning outward from r_lo), anchored around the filament ridge.
+    // Find outer and inner half-max edges by walking OUTWARD and INWARD from the
+    // actual filament apex ridge (`peak_idx`), so isolated bare-PEI glare clusters
+    // further out along the bisector can never hijack `r_outer`.
+    let peak_idx = ((r_at_peak - r_lo) / dr)
+        .round()
+        .clamp(0.0, (r_vals.len() - 1) as f64) as usize;
+
     let mut r_outer = r_inner_ideal;
     let mut found_outer = false;
-    for i in (1..r_vals.len()).rev() {
-        if r_vals[i - 1].1 >= half_thr && r_vals[i].1 < half_thr {
-            let denom = (r_vals[i - 1].1 - r_vals[i].1).max(1e-6);
-            let frac = (r_vals[i - 1].1 - half_thr) / denom;
-            r_outer = r_vals[i - 1].0 + frac * dr;
+    for i in peak_idx..(r_vals.len().saturating_sub(1)) {
+        if r_vals[i].1 >= half_thr && r_vals[i + 1].1 < half_thr {
+            let denom = (r_vals[i].1 - r_vals[i + 1].1).max(1e-6);
+            let frac = (r_vals[i].1 - half_thr) / denom;
+            r_outer = r_vals[i].0 + frac * dr;
             found_outer = true;
             break;
         }
@@ -640,7 +645,6 @@ pub fn analyze_pa_single(
 
     let mut r_inner = r_inner_ideal;
     let mut found_inner = false;
-    let peak_idx = ((r_at_peak - r_lo) / dr).round().clamp(0.0, (r_vals.len() - 1) as f64) as usize;
     for i in (1..=peak_idx).rev() {
         if r_vals[i - 1].1 < half_thr && r_vals[i].1 >= half_thr {
             let denom = (r_vals[i].1 - r_vals[i - 1].1).max(1e-6);
@@ -674,7 +678,8 @@ pub fn analyze_pa_single(
     };
 
     // Signed bulge index: positive for under-PA (bulging corner), ~0 at optimal PA, negative for over-PA.
-    let bulge_index = 0.65 * outer_err + 0.35 * thick_err;
+    // Weight `thick_err` (r_outer - r_inner, invariant to small apex_x fit jitter) above `outer_err`.
+    let bulge_index = 0.40 * outer_err + 0.60 * thick_err;
     let score = (bulge_index * bulge_index + 0.55 * width_rmse * width_rmse).sqrt()
         + 2.0 * gap_penalty;
 

@@ -794,6 +794,17 @@ mod tests {
                 920 + idx as u64,
             );
             crate::synth::inject_pei_specular_glints(&mut img, 950 + idx as u64, 70.0);
+            // Place a large bright PEI glare cluster directly outside the apex bisector (+65 px)
+            // to ensure `r_outer` scans outward from the chevron peak rather than inward from +r_hi.
+            for dy in -8isize..=8 {
+                for dx in -8isize..=8 {
+                    let gx = (305isize + dx) as usize;
+                    let gy = (150isize + dy) as usize;
+                    if gx < img.width && gy < img.height {
+                        img.set(gx, gy, [252, 252, 255]);
+                    }
+                }
+            }
             let m = analyze_pa_single(k, "pei.png", &img, ApexDir::Auto, None);
             assert!(m.valid, "glint PA={k} invalid: {:?}", m.reason);
             cands.push(m);

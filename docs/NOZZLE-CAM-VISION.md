@@ -21,7 +21,8 @@ Live-probed directly on the printer:
 | **Kernel driver** | Standard Linux `uvcvideo` |
 | **Device symlink** | `/dev/v4l/by-id/sub-video*` (created by `/etc/hotplug.d/usb/60-v4l`) |
 | **Capture formats** | Discrete `MJPG`: `1600×1200`, `1280×720`, `800×600`, `640×480`, `640×360` @ `5 fps` |
-| **Nominal stock offset** | `dx ≈ 0 mm`, `dy ≈ +21 mm`, capture Z ≈ `3–5 mm` (to be exact-calibrated live in Phase 1) |
+| **Lighting & AE** | Built-in coaxial white LEDs turn on automatically with `gpio162 = 0`; V4L2 AE (`exposure_auto=3`) needs `warmup_frames=10` (~2.0 s) on cold power-up and `3` on subsequent `--no-power` frames |
+| **Live-calibrated geometry** | `offset_x ≈ -0.25 mm`, `offset_y ≈ -20.80 mm` (`±0.03 mm` repeatability across 4 independent prints; camera sits ~`20.8 mm` behind `+Y` and `0.25 mm` right `+X` of nozzle, pointing straight down with zero Z-parallax), `cam_rotation ≈ +1.2°`, sharpest focus at **`Z = 12.0 mm`** (`~48.5 px/mm`, FOV `33 × 25 mm`, bright coaxial-LED center `~16 × 14 mm`) |
 
 *(Distinct from the chamber camera `1d6c:0103 CREALITY CAM` on `3-1:1.0` →
 `/dev/v4l/by-id/main-video0` H.264 stream owned by `k2cam`.)*
@@ -30,13 +31,19 @@ Live-probed directly on the printer:
 
 ## 2. Why Pure-Rust Classical CV (Not Black-Box Neural Nets)
 
-1. **Resolution advantage:** At `1600×1200` over a ~`15–25 mm` field of view
-   (`~65–100 px/mm`, i.e., **10–15 µm/px**), a `0.42 mm` extrusion line spans
-   ~`30–40 px` — plenty of resolution for sub-pixel edge and geometry fitting.
-2. **Material & plate independence:** Using local illumination flattening +
-   luminance/chroma contrast against the local bed background works across PLA,
-   PETG, ABS, ASA, TPU, matte/glossy, and light/dark filaments (stock
-   `EMdetection` is restricted to PLA).
+1. **Resolution advantage:** At `1600×1200` and `Z = 12.0 mm` (`~48.5 px/mm`,
+   i.e., **~20.6 µm/px**), a `0.45 mm` extrusion bead spans ~`22–40 px` —
+   plenty of resolution for sub-pixel edge and geometry fitting.
+2. **Sparkle-immune textured-PEI segmentation:** Textured black PEI under the
+   coaxial white LED produces intense `220–255` specular glints (`5–14 px`) next
+   to pitch-black valleys (`0–5`). `k2vision` applies an exact O(W·H) separable
+   isotropic octagonal grayscale morphological opening (`erode → dilate`, `r = 7`
+   at `1600×1200`, 99.5% circular) plus closing (`dilate → erode`), flattened
+   against a single halo-free 2-pass masked IRLS 2D quadratic `open_luma`
+   surface (`bright_fg = (open_luma - bg_open)+`, `dark_fg = (bg_open - close_luma)+`,
+   plus border-neutralized opened chroma). Bare-PEI glints drop from `255` to
+   `< 8` while opaque, dark, and colored/translucent filaments remain `150–230`
+   SNR across PLA, PETG, ABS, ASA, and TPU.
 3. **Self-calibrating scale:** Known pattern spacing (chevron leg length or
    parallel-line pitch) provides an in-frame `px/mm` ruler, eliminating
    sensitivity to small Z focus variations.
@@ -166,12 +173,12 @@ e.g. `0.88 .. 1.08`), combining two complementary physical cues:
 
 ---
 
-## 4. Phased Bring-Up Plan
+## 4. Phased Bring-Up & Live Verification (`192.168.1.146`)
 
-| Phase | Scope | Printer Needed? |
+| Phase | Scope | Status |
 | --- | --- | --- |
-| **Phase 0 (Now)** | Build `k2vision` Rust crate, synthetic textured-PEI + filament image test harness (PA chevrons, Flow patches & isolated lines, 2-dot offset, focus sweep), Nix ARMv7 static musl build + ABI/unit checks | **No** (100% offline) |
-| **Phase 1 (Hardware Bring-Up)** | Deploy `k2vision`, take first real nozzle-cam snapshot over bed, check built-in LEDs & auto-exposure, run `focus` sweep (`Z=2..14 mm`), run 2-dot `calibrate-offset` to lock exact `(offset_x, offset_y, px_per_mm)` | Yes (idle bed, 2 dots) |
-| **Phase 2 (Optical PA Calibration)** | Print compact 9-chevron PA strip, capture real frames, tune `analyze-pa` against real filament/PEI lighting, cross-check against visual inspection & `PA_CAL_STATIC` | Yes (1 PLA strip) |
-| **Phase 3 (Optical Flow Ratio Calibration)** | Print compact 7-step flow patch/line strip, capture real frames, tune `analyze-flow` across PLA + PETG | Yes (1–2 strips) |
-| **Phase 4 (Klipper & UI Integration)** | Add `k2-extras/k2_nozzle_cam.py`, `RUN_SAFE`-guarded `NOZZLE_CAM_SNAPSHOT` / `NOZZLE_CAM_PA_CAL` / `NOZZLE_CAM_FLOW_CAL` macros, automatic `hark_cfs_slots.json` updates, Mainsail diagnostic PNG viewer, and `PARITY-MASTER-PLAN.md` update | Yes (end-to-end test) |
+| **Phase 0 (Crate + Nix)** | `k2vision` pure-Rust crate (~835 KB stripped static ARMv7 musl ELF; zero OpenCV/NCNN), synthetic textured-PEI + specular-glint + bridged-dot + bisector-glare test suite (16/16 Rust tests), declarative Nix `k2vision-abi` & `k2vision-unit-tests` checks | **Done** (`e786b6d`..head) |
+| **Phase 1 (Hardware Bring-Up & Offset)** | Verified `/dev/v4l/by-id/sub-video2`, `gpio162` RAII power-off, `NOZZLE_CAM_FOCUS_SWEEP` peak at `Z = 12–15 mm`, and live 2-dot `NOZZLE_CAM_CALIBRATE_OFFSET` with adaptive octagonal bridge splitting: **4/4** independent live prints across `Y = 130..270 mm` (`6 mm` & `7 mm` spacing) locked `offset_x = -0.25 ± 0.08 mm`, `offset_y = -20.80 ± 0.03 mm`, `cam_rotation = +1.3°`, `px_per_mm ≈ 48.5` (live `ok: true` on printer!) | **Live-verified** |
+| **Phase 2 (Optical Flow Calibration)** | Live `NOZZLE_CAM_FLOW_CAL MODE=patch` (5 solid 2-layer `15×12 mm` raster patches across `0.88..1.04`, central 40% interior ROI) passed on the first run: symmetric defect bowl `0.224 → 0.186 → 0.151 → 0.149 → 0.235`, **`best_flow_ratio = 0.9705`**, **`confidence = 0.87`**, visually confirmed smooth at `0.96`, gaps at `0.88`, plowed ridges at `1.04`. Made `MODE=patch` the default (`MODE=lines` serpentine also verified self-calibrating `px_per_mm = 48.0–49.4` on all 5 stations, though single-line width is sensitive to first-layer squish on translucent filament). | **Live-verified** |
+| **Phase 3 (Optical PA Calibration)** | Live `NOZZLE_CAM_PA_CAL` (3-layer 90° chevrons, `40/120/120 mm/s`, `SCV=1.0`, `ACCEL=5000`, `SMOOTH_TIME=0.02`, double cool-wipe at `140 °C` before `G28 Z`) with unbiased contiguous-span RANSAC leg fitting + outward-from-peak `r_outer` scan. All intact chevrons locked `90.0° ± 1.5°` (`~40 µm` apex repeatability) with strictly monotonic corner thickness (`54.5 → 54.3 → 53.1 → 49.7 px`, `r = -0.985`) across `0.015..0.075` and `pa_live_v3` zero-crossing `0.0735` vs `PA_CAL_STATIC`'s `0.0775` (note: silk/translucent PLA strings heavily across corners and `mzv @ 40.8 Hz` input shaper rounds corners inward ~`0.15 mm`; opaque matte/standard PLA gives the cleanest corner edge signal). | **Live-verified** |
+| **Phase 4 (Klipper Integration)** | `k2-extras/k2_nozzle_cam.py` + `[k2_nozzle_cam]` in `tools/k2plus/make_k2plus_cfg.py` (`NOZZLE_CAM_POWER_OFF`, `NOZZLE_CAM_SNAPSHOT`, `NOZZLE_CAM_FOCUS_SWEEP`, `NOZZLE_CAM_CALIBRATE_OFFSET`, `NOZZLE_CAM_PA_CAL`, `NOZZLE_CAM_FLOW_CAL`), non-blocking reactor execution, shutdown/disconnect GPIO power-off guard, automatic kinematics/offset/heater restore in `finally:`, Mainsail-viewable overlay PNGs in `config/nozzle_cam/`, and `nix/deploy.py` `--checksum` rsync fix for epoch-mtime Nix store files. | **Done & Deployed** |
