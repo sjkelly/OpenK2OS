@@ -29,8 +29,32 @@ CREALITY_REMOVE = (
     "usr/bin/Monitor",
     "usr/bin/display-server",
     "usr/bin/audio-server",
+    "usr/bin/wipe_data",
+    "usr/bin/device_manager",
+    "usr/bin/cam_app",
+    "usr/bin/cam_sub_app",
+    "usr/bin/webrtc_local",
+    "usr/bin/auto_uvc.sh",
+    "usr/bin/log_main",
+    "usr/bin/report.sh",
+    "usr/bin/yolo_attention",
+    "usr/bin/ai_engine",
+    "usr/bin/EMdetection",
+    "usr/bin/cam_util",
+    "usr/bin/burn-server",
+    "usr/bin/ai_capture",
+    "usr/bin/detection",
+    "usr/bin/pit_server",
+    "usr/bin/factory_stress_test.sh",
+    "usr/bin/klipper_mcu",
     "usr/lib/libcrealitycloud.so",
     "usr/lib/libalibabacloud-oss-cpp-sdk.so",
+    "usr/lib/liboss_c_sdk.so",
+    "usr/lib/liboss_c_sdk.so.3.0.0",
+    "usr/lib/libvod_sdk.so",
+    "usr/lib/libvod_sdk.so.3.0.0",
+    "usr/lib/libai_capture.so",
+    "usr/lib/libncnn_yolov5.so",
     "usr/lib/libpaho-mqtt3a.so",
     "usr/lib/libpaho-mqtt3a.so.1",
     "usr/lib/libpaho-mqtt3a.so.1.3.1",
@@ -45,7 +69,23 @@ CREALITY_REMOVE = (
     "usr/lib/libpaho-mqtt3cs.so.1.3.1",
 )
 
-DISABLE_SERVICES = ("app", "webrtc", "mdns", "adbd")
+# OpenCV is linked exclusively by the deleted Creality AI binaries above.
+CREALITY_REMOVE_GLOBS = ("usr/lib/libopencv_*.so*",)
+
+DISABLE_SERVICES = (
+    "app",
+    "webrtc",
+    "mdns",
+    "adbd",
+    "wipe_data",
+    "device_manager",
+    "refresh_device_status",
+    "klipper",
+    "klipper_mcu",
+    "dbus",
+    "cron",
+    "tee-supplicant",
+)
 
 
 def md5_file(path: Path) -> str:
@@ -137,16 +177,31 @@ def main() -> int:
         if res.returncode != 0:
             sys.exit(f"ERROR: unsquashfs failed:\n{res.stdout}\n{res.stderr}")
 
-        # 3. Physically delete Creality cloud/UI binaries & telemetry libs
+        # 3. Physically delete Creality cloud/UI/camera/AI binaries & telemetry libs
         removed_count = 0
         removed_bytes = 0
-        for rel in CREALITY_REMOVE:
-            p = sq_dir / rel
+        remove_paths = [sq_dir / rel for rel in CREALITY_REMOVE]
+        for pattern in CREALITY_REMOVE_GLOBS:
+            remove_paths.extend(sorted(sq_dir.glob(pattern)))
+        for p in remove_paths:
             if p.is_symlink() or p.exists():
                 if not p.is_symlink() and p.is_file():
                     removed_bytes += p.stat().st_size
                 p.unlink()
                 removed_count += 1
+
+        # Disable auto_uvc.sh launch in USB hotplug while preserving /dev/v4l/by-id symlinks
+        v4l_hotplug = sq_dir / "etc" / "hotplug.d" / "usb" / "60-v4l"
+        if v4l_hotplug.is_file():
+            out_lines = []
+            for line in v4l_hotplug.read_text(encoding="utf-8", errors="replace").splitlines(True):
+                stripped = line.lstrip(" \t")
+                if "/usr/bin/auto_uvc.sh" in line and not stripped.startswith("#"):
+                    indent = line[:len(line) - len(stripped)]
+                    out_lines.append(f"{indent}# K2-OPENKLIPPER-DISABLED: {stripped}")
+                else:
+                    out_lines.append(line)
+            v4l_hotplug.write_text("".join(out_lines), encoding="utf-8", newline="\n")
 
         # 4. Disable Creality init scripts in etc/rc.d
         rc_dir = sq_dir / "etc" / "rc.d"

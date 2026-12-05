@@ -271,8 +271,26 @@ class HardenOpenRoundTripTest(unittest.TestCase):
                 "usr/bin/cam_sub_app",
                 "usr/bin/webrtc_local",
                 "usr/bin/auto_uvc.sh",
+                "usr/bin/log_main",
+                "usr/bin/report.sh",
+                "usr/bin/yolo_attention",
+                "usr/bin/ai_engine",
+                "usr/bin/EMdetection",
+                "usr/bin/cam_util",
+                "usr/bin/burn-server",
+                "usr/bin/ai_capture",
+                "usr/bin/detection",
+                "usr/bin/pit_server",
+                "usr/bin/factory_stress_test.sh",
+                "usr/bin/klipper_mcu",
+                "usr/bin/keybox",
+                "usr/bin/mcu_util",
                 "usr/lib/libcrealitycloud.so",
                 "usr/lib/libalibabacloud-oss-cpp-sdk.so",
+                "usr/lib/liboss_c_sdk.so.3.0.0",
+                "usr/lib/libvod_sdk.so.3.0.0",
+                "usr/lib/libai_capture.so",
+                "usr/lib/libncnn_yolov5.so",
                 "usr/lib/libpaho-mqtt3a.so.1.3.1",
             ):
                 p = root / rel
@@ -379,7 +397,21 @@ class HardenOpenRoundTripTest(unittest.TestCase):
             self.assertFalse((root / "usr" / "bin" / "cam_sub_app").exists())
             self.assertFalse((root / "usr" / "bin" / "webrtc_local").exists())
             self.assertFalse((root / "usr" / "bin" / "auto_uvc.sh").exists())
+            self.assertFalse((root / "usr" / "bin" / "log_main").exists())
+            self.assertFalse((root / "usr" / "bin" / "report.sh").exists())
+            self.assertFalse((root / "usr" / "bin" / "yolo_attention").exists())
+            self.assertFalse((root / "usr" / "bin" / "ai_engine").exists())
+            self.assertFalse((root / "usr" / "bin" / "EMdetection").exists())
+            self.assertFalse((root / "usr" / "bin" / "burn-server").exists())
+            self.assertFalse((root / "usr" / "bin" / "klipper_mcu").exists())
             self.assertFalse((root / "usr" / "lib" / "libcrealitycloud.so").exists())
+            self.assertFalse((root / "usr" / "lib" / "liboss_c_sdk.so.3.0.0").exists())
+            self.assertFalse((root / "usr" / "lib" / "libvod_sdk.so.3.0.0").exists())
+            self.assertFalse((root / "usr" / "lib" / "libai_capture.so").exists())
+            self.assertFalse((root / "usr" / "lib" / "libncnn_yolov5.so").exists())
+            # Boot-required hardware helpers must never be removed
+            self.assertTrue((root / "usr" / "bin" / "keybox").is_file())
+            self.assertTrue((root / "usr" / "bin" / "mcu_util").is_file())
             self.assertTrue((root / "etc" / "init.d" / "wifi-open").is_file())
             self.assertTrue((root / "etc" / "rc.d" / "S21wifi-open").is_symlink())
             self.assertTrue((root / "etc" / "init.d" / "tune-open").is_file())
@@ -435,7 +467,14 @@ class HardenOpenRoundTripTest(unittest.TestCase):
             self.assertTrue((root / "usr" / "bin" / "cam_sub_app").is_file())
             self.assertTrue((root / "usr" / "bin" / "webrtc_local").is_file())
             self.assertTrue((root / "usr" / "bin" / "auto_uvc.sh").is_file())
+            self.assertTrue((root / "usr" / "bin" / "log_main").is_file())
+            self.assertTrue((root / "usr" / "bin" / "report.sh").is_file())
+            self.assertTrue((root / "usr" / "bin" / "yolo_attention").is_file())
+            self.assertTrue((root / "usr" / "bin" / "klipper_mcu").is_file())
             self.assertTrue((root / "usr" / "lib" / "libcrealitycloud.so").is_file())
+            self.assertTrue((root / "usr" / "lib" / "liboss_c_sdk.so.3.0.0").is_file())
+            self.assertTrue((root / "usr" / "lib" / "libvod_sdk.so.3.0.0").is_file())
+            self.assertTrue((root / "usr" / "lib" / "libncnn_yolov5.so").is_file())
             self.assertFalse((root / "etc" / "init.d" / "wifi-open").exists())
             self.assertFalse((root / "etc" / "rc.d" / "S21wifi-open").exists())
             self.assertFalse((root / "etc" / "init.d" / "tune-open").exists())
@@ -655,6 +694,7 @@ class InstallHelpersTest(unittest.TestCase):
                     "manual-keep",
                 ],
             )
+
 
 
 if __name__ == "__main__":
