@@ -110,6 +110,11 @@ def main() -> int:
         default="",
         help="Optional SSH public key file to pre-install in /etc/dropbear/authorized_keys",
     )
+    ap.add_argument(
+        "--disable-ssh-password",
+        action="store_true",
+        help="Disable Dropbear SSH password auth in the stripped image (requires --ssh-pubkey)",
+    )
     args = ap.parse_args()
 
     in_img = Path(args.input_img).resolve()
@@ -120,12 +125,25 @@ def main() -> int:
         sys.exit(f"ERROR: input image not found: {in_img}")
     if not wifi_init.is_file():
         sys.exit(f"ERROR: wifi-open.init not found: {wifi_init}")
+    if args.disable_ssh_password and not args.ssh_pubkey:
+        sys.exit("ERROR: --disable-ssh-password requires --ssh-pubkey so SSH access cannot be locked out")
+    ssh_key_re = re.compile(
+        r"^\s*(?:ssh-(?:ed25519|rsa|dss)|ecdsa-sha2-nistp(?:256|384|521)|"
+        r"sk-(?:ssh-ed25519|ecdsa-sha2-nistp256)@openssh\.com)\s+[A-Za-z0-9+/=]+"
+    )
     pubkey_text = ""
     if args.ssh_pubkey:
         pk = Path(args.ssh_pubkey).resolve()
         if not pk.is_file():
             sys.exit(f"ERROR: SSH pubkey not found: {pk}")
-        pubkey_text = pk.read_text(encoding="utf-8").strip() + "\n"
+        valid_lines = [
+            line.strip()
+            for line in pk.read_text(encoding="utf-8", errors="replace").splitlines()
+            if line.strip() and not line.strip().startswith("#") and ssh_key_re.match(line.strip())
+        ]
+        if not valid_lines:
+            sys.exit(f"ERROR: SSH pubkey file contains no valid SSH public key: {pk}")
+        pubkey_text = "\n".join(valid_lines) + "\n"
 
     with tempfile.TemporaryDirectory(prefix="okl-strip-img-") as td:
         work = Path(td)
@@ -259,8 +277,38 @@ def main() -> int:
         if pubkey_text:
             ak = sq_dir / "etc" / "dropbear" / "authorized_keys"
             ak.parent.mkdir(parents=True, exist_ok=True)
+            ak.parent.chmod(0o700)
             ak.write_text(pubkey_text, encoding="utf-8", newline="\n")
             ak.chmod(0o600)
+        if args.disable_ssh_password:
+            db_cfg = sq_dir / "etc" / "config" / "dropbear"
+            db_cfg.parent.mkdir(parents=True, exist_ok=True)
+            db_text = db_cfg.read_text(encoding="utf-8") if db_cfg.is_file() else ""
+            stanza_re = re.compile(
+                r"(?ms)^config\s+['\"]?dropbear['\"]?[^\n]*\n(?:[ \t]+[^\n]*\n?)*"
+            )
+
+            def _disable_pw(m):
+                block = m.group(0)
+                for opt in ("PasswordAuth", "RootPasswordAuth"):
+                    opt_re = re.compile(
+                        r"(?m)^([ \t]+option[ \t]+" + opt + r"[ \t]+)['\"]?[^'\"\n]+['\"]?"
+                    )
+                    if opt_re.search(block):
+                        block = opt_re.sub(r"\g<1>'off'", block, count=1)
+                    else:
+                        block = block.rstrip("\n") + f"\n\toption {opt} 'off'\n"
+                return block
+
+            if stanza_re.search(db_text):
+                db_updated = stanza_re.sub(_disable_pw, db_text)
+            else:
+                db_updated = (
+                    db_text.rstrip("\n")
+                    + "\n\nconfig dropbear\n\toption PasswordAuth 'off'\n"
+                    "\toption RootPasswordAuth 'off'\n\toption Port '22'\n"
+                ).lstrip("\n")
+            db_cfg.write_text(db_updated, encoding="utf-8", newline="\n")
 
         # 9. Repack SquashFS with exact stock geometry & special entries
         tmp_dir = sq_dir / "tmp"

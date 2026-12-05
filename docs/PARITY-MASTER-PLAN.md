@@ -117,7 +117,7 @@ Every change in this plan must satisfy all of the following before commit:
   - **Verification:** Expand `tests/test_pid_high_temp.py` for both `heaters.py`
     integral clamping and `pid_calibrate.py` save routing; full Nix check.
 
-- [ ] **H6 — Declarative Dropbear SSH key provisioning & guarded password hardening**
+- [x] **H6 — Declarative Dropbear SSH key provisioning & guarded password hardening**
   - **Source:** `k2-improvements` (`features/ssh`).
   - **Gap:** `system/harden-open.sh` and `nix/deploy.py` do not declaratively
     install SSH public keys or optionally lock down Dropbear password auth, and

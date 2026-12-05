@@ -123,6 +123,36 @@ try:
 except Exception:
     out["hosts_sinkhole"] = False
 
+# Dropbear SSH key & password-auth state
+key_pat = re.compile(
+    r"^\s*(?:ssh-(?:ed25519|rsa|dss)|ecdsa-sha2-nistp(?:256|384|521)|"
+    r"sk-(?:ssh-ed25519|ecdsa-sha2-nistp256)@openssh\.com)\s+[A-Za-z0-9+/=]+"
+)
+ak_count = 0
+try:
+    with open("/etc/dropbear/authorized_keys") as f:
+        for line in f:
+            s = line.strip()
+            if s and not s.startswith("#") and key_pat.match(s):
+                ak_count += 1
+except Exception:
+    pass
+out["ssh_authorized_keys"] = ak_count
+db_pass = "on"
+db_root_pass = "on"
+try:
+    db_cfg = open("/etc/config/dropbear").read()
+    m_pa = re.findall(r"(?m)^\s+option\s+PasswordAuth\s+['\"]?([^'\"\s]+)['\"]?", db_cfg)
+    if m_pa:
+        db_pass = m_pa[-1]
+    m_rpa = re.findall(r"(?m)^\s+option\s+RootPasswordAuth\s+['\"]?([^'\"\s]+)['\"]?", db_cfg)
+    if m_rpa:
+        db_root_pass = m_rpa[-1]
+except Exception:
+    pass
+out["ssh_password_auth"] = db_pass
+out["ssh_root_password_auth"] = db_root_pass
+
 print(json.dumps(out, indent=2))
 PY
 """
@@ -183,6 +213,9 @@ def print_report(info: dict, host: str) -> None:
     print(f"  De-Creality State:  wifi-open={'enabled' if info['wifi_open_enabled'] else 'off'}, "
           f"sinkhole={'active' if info['hosts_sinkhole'] else 'off'}, "
           f"NTP={', '.join(info['ntp_servers']) or 'unknown'}")
+    print(f"  Dropbear SSH:       authorized_keys={info.get('ssh_authorized_keys', 0)}, "
+          f"PasswordAuth={info.get('ssh_password_auth', 'unknown')}, "
+          f"RootPasswordAuth={info.get('ssh_root_password_auth', 'unknown')}")
 
     warnings = []
     if info["print_state"] in ("printing", "paused"):

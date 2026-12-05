@@ -6,9 +6,13 @@
 #   sh system/harden-open.sh restore [BACKUP_DIR]
 #   sh system/harden-open.sh audit
 #
-# Environment (for offline unit tests):
+# Environment (for offline unit tests & SSH hardening):
 #   OKL_ROOT=/tmp/sandbox          root filesystem prefix (default: /)
 #   OKL_OVERLAY_UPPER=/path        overlayfs upper dir (default: /overlay/upper)
+#   OKL_SSH_AUTHORIZED_KEYS=/path  optional SSH public key file to install into
+#                                  /etc/dropbear/authorized_keys
+#   OKL_DISABLE_SSH_PASSWORD=1     disable Dropbear password auth (ONLY allowed
+#                                  when /etc/dropbear/authorized_keys has a valid key)
 set -eu
 
 SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
@@ -305,6 +309,123 @@ open(path, "w", encoding="utf-8", newline="\n").write(clean)
 PY
 }
 
+valid_ssh_key_file() {
+    keyfile=$1
+    [ -r "$keyfile" ] || return 1
+    python3 - "$keyfile" <<'PY'
+import re, sys
+
+pat = re.compile(
+    r"^\s*(?:ssh-(?:ed25519|rsa|dss)|ecdsa-sha2-nistp(?:256|384|521)|"
+    r"sk-(?:ssh-ed25519|ecdsa-sha2-nistp256)@openssh\.com)\s+[A-Za-z0-9+/=]+"
+)
+with open(sys.argv[1], encoding="utf-8", errors="replace") as f:
+    for line in f:
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        if pat.match(s):
+            raise SystemExit(0)
+raise SystemExit(1)
+PY
+}
+
+install_ssh_authorized_keys() {
+    src_keys=$1
+    valid_ssh_key_file "$src_keys" || die "no valid SSH public key found in $src_keys"
+    db_dir="$ROOT_PREFIX/etc/dropbear"
+    ak="$db_dir/authorized_keys"
+    mkdir -p "$db_dir"
+    chmod 700 "$db_dir"
+    python3 - "$src_keys" "$ak" <<'PY'
+import os, re, sys
+
+src, dst = sys.argv[1:3]
+pat = re.compile(
+    r"^\s*(?:ssh-(?:ed25519|rsa|dss)|ecdsa-sha2-nistp(?:256|384|521)|"
+    r"sk-(?:ssh-ed25519|ecdsa-sha2-nistp256)@openssh\.com)\s+[A-Za-z0-9+/=]+"
+)
+existing = []
+if os.path.isfile(dst):
+    with open(dst, encoding="utf-8", errors="replace") as f:
+        existing = [l.rstrip("\r\n") for l in f if l.strip()]
+seen = set(existing)
+added = 0
+with open(src, encoding="utf-8", errors="replace") as f:
+    for line in f:
+        s = line.strip()
+        if not s or s.startswith("#") or not pat.match(s):
+            continue
+        if s not in seen:
+            existing.append(s)
+            seen.add(s)
+            added += 1
+with open(dst, "w", encoding="utf-8", newline="\n") as f:
+    for line in existing:
+        f.write(line + "\n")
+os.chmod(dst, 0o600)
+PY
+}
+
+rewrite_dropbear_password_off() {
+    db_cfg="$ROOT_PREFIX/etc/config/dropbear"
+    [ -f "$db_cfg" ] || die "Dropbear config not found at $db_cfg"
+    python3 - "$db_cfg" <<'PY'
+import re, sys
+
+path = sys.argv[1]
+text = open(path, encoding="utf-8").read()
+stanza_re = re.compile(
+    r"(?ms)^config\s+['\"]?dropbear['\"]?[^\n]*\n(?:[ \t]+[^\n]*\n?)*"
+)
+
+def update_stanza(m):
+    block = m.group(0)
+    for opt in ("PasswordAuth", "RootPasswordAuth"):
+        opt_re = re.compile(
+            r"(?m)^([ \t]+option[ \t]+" + opt + r"[ \t]+)['\"]?[^'\"\n]+['\"]?"
+        )
+        if opt_re.search(block):
+            block = opt_re.sub(r"\g<1>'off'", block, count=1)
+        else:
+            block = block.rstrip("\n") + f"\n\toption {opt} 'off'\n"
+    return block
+
+if stanza_re.search(text):
+    updated = stanza_re.sub(update_stanza, text)
+else:
+    updated = (
+        text.rstrip("\n")
+        + "\n\nconfig dropbear\n\toption PasswordAuth 'off'\n"
+        "\toption RootPasswordAuth 'off'\n\toption Port '22'\n"
+    ).lstrip("\n")
+
+open(path, "w", encoding="utf-8", newline="\n").write(updated)
+PY
+}
+
+dropbear_password_disabled() {
+    db_cfg="$ROOT_PREFIX/etc/config/dropbear"
+    [ -f "$db_cfg" ] || return 1
+    python3 - "$db_cfg" <<'PY'
+import re, sys
+
+text = open(sys.argv[1], encoding="utf-8").read()
+off_vals = {"0", "off", "false", "no"}
+found = {}
+for opt in ("PasswordAuth", "RootPasswordAuth"):
+    m = re.findall(
+        r"(?m)^[ \t]+option[ \t]+" + opt + r"[ \t]+['\"]?([^'\"\s]+)['\"]?",
+        text,
+    )
+    if m:
+        found[opt] = m[-1].lower()
+if found.get("PasswordAuth") in off_vals or found.get("RootPasswordAuth") in off_vals:
+    raise SystemExit(0)
+raise SystemExit(1)
+PY
+}
+
 do_apply() {
     backup=$(resolve_backup_dir "${1:-}")
     hbackup="$backup/harden"
@@ -322,6 +443,16 @@ do_apply() {
     fi
     if [ ! -f "$hbackup/etc-hotplug-60-v4l" ] && [ -f "$ROOT_PREFIX/etc/hotplug.d/usb/60-v4l" ]; then
         cp -a "$ROOT_PREFIX/etc/hotplug.d/usb/60-v4l" "$hbackup/etc-hotplug-60-v4l"
+    fi
+    if [ ! -f "$hbackup/etc-config-dropbear" ] && [ -f "$ROOT_PREFIX/etc/config/dropbear" ]; then
+        cp -a "$ROOT_PREFIX/etc/config/dropbear" "$hbackup/etc-config-dropbear"
+    fi
+    if [ ! -f "$hbackup/etc-dropbear-authorized_keys" ] && [ ! -f "$hbackup/etc-dropbear-authorized_keys.absent" ]; then
+        if [ -f "$ROOT_PREFIX/etc/dropbear/authorized_keys" ]; then
+            cp -a "$ROOT_PREFIX/etc/dropbear/authorized_keys" "$hbackup/etc-dropbear-authorized_keys"
+        else
+            : > "$hbackup/etc-dropbear-authorized_keys.absent"
+        fi
     fi
     [ -f "$hbackup/enabled-services.list" ] || : > "$hbackup/enabled-services.list"
     for svc in $CREALITY_SERVICES; do
@@ -411,6 +542,22 @@ do_apply() {
         fi
     fi
 
+    # 10. Optional declarative SSH authorized_keys and guarded Dropbear password lockout
+    if [ -n "${OKL_SSH_AUTHORIZED_KEYS:-}" ]; then
+        say "Installing SSH public key(s) into /etc/dropbear/authorized_keys"
+        install_ssh_authorized_keys "$OKL_SSH_AUTHORIZED_KEYS"
+    fi
+    if [ "${OKL_DISABLE_SSH_PASSWORD:-0}" = 1 ]; then
+        if ! valid_ssh_key_file "$ROOT_PREFIX/etc/dropbear/authorized_keys"; then
+            die "refusing to disable Dropbear password auth: no valid SSH public key in $ROOT_PREFIX/etc/dropbear/authorized_keys"
+        fi
+        say "Disabling Dropbear password authentication (key-only SSH)"
+        rewrite_dropbear_password_off
+        if [ "$LIVE" = 1 ] && [ -x /etc/init.d/dropbear ]; then
+            /etc/init.d/dropbear reload >/dev/null 2>&1 || /etc/init.d/dropbear restart >/dev/null 2>&1 || true
+        fi
+    fi
+
     say "De-Creality hardening and eMMC/kernel tuning applied"
 }
 
@@ -492,6 +639,20 @@ do_restore() {
     else
         remove_hosts_sinkhole
     fi
+    if [ -f "$hbackup/etc-config-dropbear" ]; then
+        cp -a "$hbackup/etc-config-dropbear" "$ROOT_PREFIX/etc/config/dropbear"
+        if [ "$LIVE" = 1 ] && [ -x /etc/init.d/dropbear ]; then
+            /etc/init.d/dropbear reload >/dev/null 2>&1 || /etc/init.d/dropbear restart >/dev/null 2>&1 || true
+        fi
+    fi
+    if [ -f "$hbackup/etc-dropbear-authorized_keys" ]; then
+        mkdir -p "$ROOT_PREFIX/etc/dropbear"
+        chmod 700 "$ROOT_PREFIX/etc/dropbear"
+        cp -a "$hbackup/etc-dropbear-authorized_keys" "$ROOT_PREFIX/etc/dropbear/authorized_keys"
+        chmod 600 "$ROOT_PREFIX/etc/dropbear/authorized_keys"
+    elif [ -f "$hbackup/etc-dropbear-authorized_keys.absent" ] && [ -f "$hbackup/etc-config-dropbear" ]; then
+        rm -f "$ROOT_PREFIX/etc/dropbear/authorized_keys"
+    fi
 
     say "Stock state restored from $hbackup"
 }
@@ -553,6 +714,16 @@ do_audit() {
 
     if [ ! -f "$ROOT_PREFIX/$RAM_LOGS_FLAG_REL" ]; then
         echo "FAIL: RAM logs flag missing at $ROOT_PREFIX/$RAM_LOGS_FLAG_REL"
+        fail=1
+    fi
+
+    if dropbear_password_disabled; then
+        if ! valid_ssh_key_file "$ROOT_PREFIX/etc/dropbear/authorized_keys"; then
+            echo "FAIL: Dropbear password auth is disabled but $ROOT_PREFIX/etc/dropbear/authorized_keys has no valid SSH key"
+            fail=1
+        fi
+    elif [ "${OKL_DISABLE_SSH_PASSWORD:-0}" = 1 ]; then
+        echo "FAIL: OKL_DISABLE_SSH_PASSWORD=1 requested but Dropbear password auth is still enabled"
         fail=1
     fi
 

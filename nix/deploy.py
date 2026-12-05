@@ -11,11 +11,27 @@ without modifying the printer.
 
 import argparse
 import os
+import re
 import shlex
 import shutil
 import subprocess
 import sys
 from pathlib import Path
+
+SSH_KEY_RE = re.compile(
+    r"^\s*(?:ssh-(?:ed25519|rsa|dss)|ecdsa-sha2-nistp(?:256|384|521)|"
+    r"sk-(?:ssh-ed25519|ecdsa-sha2-nistp256)@openssh\.com)\s+[A-Za-z0-9+/=]+"
+)
+
+
+def validate_ssh_pubkey_file(path: Path) -> None:
+    if not path.is_file():
+        sys.exit(f"ERROR: --ssh-pubkey file not found: {path}")
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        s = line.strip()
+        if s and not s.startswith("#") and SSH_KEY_RE.match(s):
+            return
+    sys.exit(f"ERROR: --ssh-pubkey file contains no valid SSH public key: {path}")
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import importlib.util
@@ -56,6 +72,10 @@ def main() -> int:
     ap.add_argument("--extruder", choices=("stock", "dxc2"), default="stock")
     ap.add_argument("--cfs", choices=("no", "yes", "auto"), default="no")
     ap.add_argument("--overrides", default="", help="Optional custom printer-overrides.cfg template")
+    ap.add_argument("--ssh-pubkey", default="",
+                    help="Optional SSH public key file to install into /etc/dropbear/authorized_keys")
+    ap.add_argument("--disable-ssh-password", action="store_true",
+                    help="Disable Dropbear SSH password auth (requires --ssh-pubkey or existing remote authorized_keys)")
     ap.add_argument("--no-harden", action="store_true", help="Skip OKL_HARDEN=1 de-Creality hardening")
     ap.add_argument("--enable-updaters", action="store_true", help="Keep upstream self-updaters enabled")
     ap.add_argument("--update", action="store_true", help="Force --update mode")
@@ -75,6 +95,14 @@ def main() -> int:
         if not overrides_path.is_file():
             sys.exit(f"ERROR: --overrides file not found: {overrides_path}")
 
+    ssh_pubkey_path = None
+    if args.ssh_pubkey:
+        ssh_pubkey_path = Path(args.ssh_pubkey).resolve()
+        validate_ssh_pubkey_file(ssh_pubkey_path)
+
+    if (ssh_pubkey_path or args.disable_ssh_password) and args.no_harden:
+        sys.exit("ERROR: --ssh-pubkey / --disable-ssh-password cannot be combined with --no-harden")
+
     # 1. Read-only pre-flight audit
     info = check_printer.query_printer(args.host, args.user, args.port)
     check_printer.print_report(info, args.host)
@@ -84,6 +112,11 @@ def main() -> int:
         sys.exit(f"ABORT: printer is currently {info['print_state']}. Wait until idle.")
     if info["udisk_free_mb"] < 200:
         sys.exit(f"ABORT: insufficient free space on /mnt/UDISK ({info['udisk_free_mb']} MiB < 200 MiB).")
+    if args.disable_ssh_password and not ssh_pubkey_path and info.get("ssh_authorized_keys", 0) < 1:
+        sys.exit(
+            "ABORT: --disable-ssh-password requested, but neither --ssh-pubkey nor "
+            "an existing valid /etc/dropbear/authorized_keys on the printer is present."
+        )
 
     # Soft blockers (enforced unless --force or --dry-run)
     soft_issues = []
@@ -109,6 +142,10 @@ def main() -> int:
     }
     if overrides_path:
         env_vars["OKL_OVERRIDES_FILE"] = f"{REMOTE_STAGE}/user-overrides.cfg"
+    if ssh_pubkey_path:
+        env_vars["OKL_SSH_AUTHORIZED_KEYS"] = f"{REMOTE_STAGE}/authorized_keys"
+    if args.disable_ssh_password:
+        env_vars["OKL_DISABLE_SSH_PASSWORD"] = "1"
 
     env_str = " ".join(f"{k}={shlex.quote(v)}" for k, v in env_vars.items())
     mode_flag = "--update " if is_update else ""
@@ -140,10 +177,13 @@ def main() -> int:
     if args.dry_run:
         print("\n=== [DRY-RUN] Planned Remote Commands (NOT executed) ===")
         if overrides_path:
-            print(f"  scp {overrides_path} {args.user}@{args.host}:{REMOTE_STAGE}/user-overrides.cfg")
+            print(f"  rsync {overrides_path} {args.user}@{args.host}:{REMOTE_STAGE}/user-overrides.cfg")
+        if ssh_pubkey_path:
+            print(f"  rsync {ssh_pubkey_path} {args.user}@{args.host}:{REMOTE_STAGE}/authorized_keys")
         print(f"  {remote_install_cmd}")
         if not args.no_harden:
-            print(f"  sh {REMOTE_BUILD}/system/harden-open.sh audit")
+            audit_prefix = "OKL_DISABLE_SSH_PASSWORD=1 " if args.disable_ssh_password else ""
+            print(f"  {audit_prefix}sh {REMOTE_BUILD}/system/harden-open.sh audit")
         print("\nDRY-RUN COMPLETE: zero changes were made to the printer.")
         return 0
 
@@ -159,6 +199,16 @@ def main() -> int:
         ]
         subprocess.run(ov_cmd, env=env, check=True)
 
+    if ssh_pubkey_path:
+        pk_cmd = [
+            "rsync",
+            "-az",
+            "-e", rsync_rsh(args.port),
+            str(ssh_pubkey_path),
+            f"{args.user}@{args.host}:{REMOTE_STAGE}/authorized_keys",
+        ]
+        subprocess.run(pk_cmd, env=env, check=True)
+
     # 3. Execute offline staged install.sh
     print(f"\n=== Running Offline Install on {args.host} ===")
     ssh_cmd = check_printer.ssh_base_cmd(args.host, args.user, args.port) + [remote_install_cmd]
@@ -167,10 +217,27 @@ def main() -> int:
     # 4. Post-deploy hardening audit
     if not args.no_harden:
         print(f"\n=== Verifying De-Creality Hardening on {args.host} ===")
-        audit_cmd = check_printer.ssh_base_cmd(args.host, args.user, args.port) + [
-            f"sh {REMOTE_BUILD}/system/harden-open.sh audit"
+        audit_prefix = "OKL_DISABLE_SSH_PASSWORD=1 " if args.disable_ssh_password else ""
+        audit_env = dict(env)
+        if args.disable_ssh_password:
+            # Password auth was just turned off; verify key-based SSH works!
+            audit_env.pop("K2_PASSWORD", None)
+            audit_env.pop("SSHPASS", None)
+            audit_base = [
+                "ssh",
+                "-p", str(args.port),
+                "-o", "ControlMaster=no",
+                "-o", "ControlPath=none",
+                "-o", "ConnectTimeout=8",
+                "-o", "StrictHostKeyChecking=accept-new",
+                f"{args.user}@{args.host}",
+            ]
+        else:
+            audit_base = check_printer.ssh_base_cmd(args.host, args.user, args.port)
+        audit_cmd = audit_base + [
+            f"{audit_prefix}sh {REMOTE_BUILD}/system/harden-open.sh audit"
         ]
-        subprocess.run(audit_cmd, env=env, check=True)
+        subprocess.run(audit_cmd, env=audit_env, check=True)
 
     return 0
 

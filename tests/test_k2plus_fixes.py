@@ -544,6 +544,90 @@ class HardenOpenRoundTripTest(unittest.TestCase):
                 orig_hosts,
             )
 
+    def test_dropbear_ssh_key_and_guarded_password_hardening(self):
+        script = ROOT / "system" / "harden-open.sh"
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td) / "root"
+            backup = pathlib.Path(td) / "backup"
+            (root / "etc" / "config").mkdir(parents=True, exist_ok=True)
+            (root / "etc" / "rc.d").mkdir(parents=True, exist_ok=True)
+            (root / "etc" / "init.d").mkdir(parents=True, exist_ok=True)
+            (root / "etc" / "hosts").write_text("127.0.0.1 localhost\n", encoding="utf-8")
+            (root / "etc" / "config" / "system").write_text(
+                "config system\n\toption hostname 'k2'\n", encoding="utf-8"
+            )
+            orig_dropbear = (
+                "config dropbear\n"
+                "\toption PasswordAuth 'on'\n"
+                "\toption RootPasswordAuth 'on'\n"
+                "\toption Port '22'\n"
+            )
+            (root / "etc" / "config" / "dropbear").write_text(orig_dropbear, encoding="utf-8")
+
+            # 1. Fail-closed: refusing to disable password auth when no SSH key exists
+            env_nokey = dict(os.environ, OKL_ROOT=str(root), OKL_DISABLE_SSH_PASSWORD="1")
+            res_fail = subprocess.run(
+                ["sh", str(script), "apply", str(backup)],
+                env=env_nokey, capture_output=True, text=True,
+            )
+            self.assertNotEqual(res_fail.returncode, 0)
+            self.assertIn("refusing to disable Dropbear password auth", res_fail.stderr)
+            self.assertEqual(
+                (root / "etc" / "config" / "dropbear").read_text(encoding="utf-8"),
+                orig_dropbear,
+            )
+
+            # 2. Succeeds when valid SSH pubkey is provided; restores cleanly
+            pubkey = pathlib.Path(td) / "id_ed25519.pub"
+            key_line = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKeyMaterialForUnitTestOnly user@host"
+            pubkey.write_text(key_line + "\n", encoding="utf-8")
+            env_key = dict(
+                os.environ,
+                OKL_ROOT=str(root),
+                OKL_SSH_AUTHORIZED_KEYS=str(pubkey),
+                OKL_DISABLE_SSH_PASSWORD="1",
+            )
+            res_ok = subprocess.run(
+                ["sh", str(script), "apply", str(backup)],
+                env=env_key, capture_output=True, text=True,
+            )
+            self.assertEqual(res_ok.returncode, 0, msg=res_ok.stdout + res_ok.stderr)
+            ak = root / "etc" / "dropbear" / "authorized_keys"
+            self.assertTrue(ak.is_file())
+            self.assertEqual(ak.stat().st_mode & 0o777, 0o600)
+            self.assertIn(key_line, ak.read_text(encoding="utf-8"))
+            db_after = (root / "etc" / "config" / "dropbear").read_text(encoding="utf-8")
+            self.assertIn("option PasswordAuth 'off'", db_after)
+            self.assertIn("option RootPasswordAuth 'off'", db_after)
+
+            # Audit passes with key present
+            aud_ok = subprocess.run(
+                ["sh", str(script), "audit"],
+                env=env_key, capture_output=True, text=True,
+            )
+            self.assertEqual(aud_ok.returncode, 0, msg=aud_ok.stdout + aud_ok.stderr)
+
+            # Audit fails if authorized_keys disappears while password auth is off
+            ak.unlink()
+            aud_bad = subprocess.run(
+                ["sh", str(script), "audit"],
+                env=env_key, capture_output=True, text=True,
+            )
+            self.assertNotEqual(aud_bad.returncode, 0)
+            self.assertIn("no valid SSH key", aud_bad.stdout)
+
+            # Restore recovers original dropbear config cleanly
+            rest = subprocess.run(
+                ["sh", str(script), "restore", str(backup)],
+                env=env_key, capture_output=True, text=True,
+            )
+            self.assertEqual(rest.returncode, 0, msg=rest.stdout + rest.stderr)
+            self.assertEqual(
+                (root / "etc" / "config" / "dropbear").read_text(encoding="utf-8"),
+                orig_dropbear,
+            )
+            self.assertFalse(ak.exists())
+
 
 class RamLogsAndQueueLoggerTest(unittest.TestCase):
     def test_storage_links_routes_logs_to_ram_when_flagged(self):
