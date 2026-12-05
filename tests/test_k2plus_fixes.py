@@ -113,6 +113,50 @@ class K2PlusConfigFixesTest(unittest.TestCase):
             self.assertEqual(ext_max, 390.0, path.name)
             self.assertEqual(bed_max, 135.0, path.name)
 
+    def test_k2plus_screws_tilt_adjust_configured(self):
+        import jinja2
+
+        sec = re.search(
+            r"(?ms)^\[screws_tilt_adjust\]\n(.*?)(?=^\[)", self.cfg
+        ).group(1)
+        self.assertIn("screw1: 45, 28", sec)
+        self.assertIn("screw2: 307, 28", sec)
+        self.assertIn("screw3: 307, 314", sec)
+        self.assertIn("screw4: 45, 314", sec)
+        self.assertIn("screw_thread: CW-M4", sec)
+        # Wrapper runs Z_TILT_ADJUST when not yet applied, skips with SKIP_Z_TILT=1
+        macro = re.search(
+            r"(?ms)^\[gcode_macro SCREWS_TILT_CALCULATE\]\n(.*?)(?=^\[)", self.cfg
+        ).group(1)
+        body = "\n".join(
+            l.strip() for l in macro.split("gcode:\n", 1)[1].splitlines() if l.strip()
+        )
+        env = jinja2.Environment('{%', '%}', '{', '}')
+        p = {
+            "toolhead": {"homed_axes": "xyz"},
+            "z_tilt": {"applied": False},
+        }
+        out = [
+            l.strip()
+            for l in env.from_string(body).render(
+                printer=p, params={"MAX_DEVIATION": "0.05"}
+            ).splitlines()
+            if l.strip() and not l.strip().startswith("#")
+        ]
+        self.assertEqual(
+            out, ["Z_TILT_ADJUST", "_SCREWS_TILT_CALCULATE_BASE MAX_DEVIATION=0.05"]
+        )
+        out_skip = [
+            l.strip()
+            for l in env.from_string(body).render(
+                printer=p, params={"SKIP_Z_TILT": "1", "MAX_DEVIATION": "0.05"}
+            ).splitlines()
+            if l.strip() and not l.strip().startswith("#")
+        ]
+        self.assertEqual(
+            out_skip, ["_SCREWS_TILT_CALCULATE_BASE MAX_DEVIATION=0.05"]
+        )
+
 
 class BeltTensionSafetyTest(unittest.TestCase):
     def test_parks_at_purge_safe_y_lifts_z_and_disables_only_xy(self):

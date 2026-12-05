@@ -143,7 +143,7 @@ Every change in this plan must satisfy all of the following before commit:
 
 ## Medium-Impact Items (Active Sprint)
 
-- [ ] **M1 — Configure `[screws_tilt_adjust]` for K2 Plus**
+- [x] **M1 — Configure `[screws_tilt_adjust]` for K2 Plus**
   - **Source:** `k2-improvements` (`features/screws_tilt_adjust`).
   - **Plan:** Add `[screws_tilt_adjust]` with K2 Plus bed screw coordinates
     (`45,28`, `307,28`, `307,314`, `45,314`, `CW-M4`) and a `SCREWS_TILT_CALCULATE`
