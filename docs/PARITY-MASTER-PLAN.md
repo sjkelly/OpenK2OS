@@ -257,6 +257,43 @@ Every change in this plan must satisfy all of the following before commit:
 
 ---
 
+## Newly Identified Gaps & Next-Phase Opportunities (Post-Sprint Audit)
+
+Items surfaced during H1–H6, M1–M9, D5, live `192.168.1.146` testing, and review
+of [`Jacob10383/k2-plus-custom-firmware`](https://github.com/Jacob10383/k2-plus-custom-firmware)
+(`54d761bf`):
+
+| ID | Priority | Area | Details |
+| --- | --- | --- | --- |
+| **G1** | Medium-High | **Upstream Moonraker packaging (replace Creality `api-1.0.5` fork)** | Live printer runs `/usr/share/moonraker` (`creality-packaged-api-1.0.5`, 24 MB RSS, Python 3.9). Newer HelixScreen/Mainsail features probe unsupported endpoints (`DetectionManager: capability probe failed`, `Key 'plugin_features' in namespace 'helix-screen' not found`), and native Spoolman/newer APIs are unavailable. Packaging a pinned upstream Moonraker in Nix would eliminate Creality fork quirks cleanly. |
+| **G2** | Medium | **Cutter & motor calibration commands (`CALIBRATE_CUT_POS`, `MOTOR_CALIBRATE`)** | `[k2_cfs]` currently uses a fixed `cutter_cut_x: -7.2` with no per-machine stall-based `CALIBRATE_CUT_POS` (which reuses `MOTOR_SYS_PARAM ID=70` `300 → 100`), and replacement motors have no `MOTOR_CALIBRATE` (encoder/offset opcodes `0x03`/`0x04`). |
+| **G3** | Low-Medium | **Motor MCU native `temperature_sensor` objects & extruder build-default check** | Expose motor controller MCU temperatures as Klipper temperature sensors (graphed in Mainsail/HelixScreen) instead of `MOTOR_TEMPS`-only, and add a read-only startup warning if an extruder controller matches bus-motor build defaults (`0x1e=0.05`, `0x29=0.78`). |
+| **G4** | Low-Medium | **`k2busd` (Rust) protocol guardrails & CLI parity** | Enforce the D5 safety blocklist (block opcode `0x07` flash and IDs `0x09`/`0x0a`/`0x19`/`0x5e`/`0x6e`) at the `k2busd` daemon boundary, add `k2busd ctl param` / `faults` / `temps`, and consider moving periodic motor health/temp polling into `k2busd`. |
+| **G5** | High (Ops) | **Supervised physical-hardware validation backlog (`192.168.1.146`)** | Run supervised motion/thermal tests: `G28` (verify D5 `0x46` `300 → 100` toggle under motion), `KZ_ALIGN_BOTTOM` multi-pass (`H3`), `SCREWS_TILT_CALCULATE` (`M1`), high-temp extruder PID `>280 °C` (`H5`), `M191` chamber soak (`M4`), full print + `PAUSE`/`RESUME` (`M6`) + PLR (`M5`), and optional `--ssh-key` Dropbear hardening (`H6`) when ready. |
+| **G6** | Low | **Self-healing `x` Kp restore after aborted homing & MCU deprecation watch** | If XY homing aborts mid-move, `x` (`0x81`) remains at safe factory `kp=300` until the next `G28` or `MOTOR_INIT`; restoring configured `x` Kp on `MOTOR_STALL_MODE DATA=2` or `START_PRINT` would make recovery automatic. Also track upstream Klipper deprecation of stock MCU features (`STEPPER_BOTH_EDGE`, `spi_set_sw_bus`). |
+
+---
+
+## Architecture Note: Rust Rewrite Assessment
+
+Measured on live K2 Plus (`192.168.1.146`, dual-core ARMv7, 488 MB RAM, **393 MB
+available**, load average `0.09`):
+
+- **Already in Rust (~10.1k LOC, 4 static ARMv7 musl crates):** `k2busd` (428 KB RSS),
+  `k2cam` (2.3 MB RSS), `k2pa`, and `k2relay`. `helix-screen` (30 MB RSS, C++) and
+  `nginx` (7.5 MB RSS, C) are already native.
+- **Still Python:** `klippy` (25 MB RSS; motion/step hot path already in C
+  `c_helper.so`) + `k2-extras/*.py` (~15k LOC) and stock `moonraker` (24 MB RSS).
+- **Decision:** **Do not rewrite Klipper or in-process `k2-extras` in Rust.** The
+  host is neither CPU- nor memory-bound, and rewriting Klipper extras out-of-process
+  would break tight reactor/motion synchronization and upstream Klipper sync for zero
+  print-quality gain. **Continue targeted Rust investment at clean daemon/math
+  boundaries** — specifically extending `k2busd` (G4: bus-layer safety blocklist,
+  CLI diagnostics, optional offloaded health/temp polling) and pure-math helpers
+  (`k2pa`-style) if any heavy waveform/FFT processing is added later.
+
+---
+
 ## Live Printer Audit (`192.168.1.146`, Stock `1.1.8.0` & Deployed OpenKlipper)
 
 Audited on 2026-12-05 prior to deploy:

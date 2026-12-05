@@ -1,7 +1,9 @@
 # Project status
 
-Status at `v0.2.0-alpha.1`. The development printer is a Creality K2 (F021);
-earlier notes calling it a K2 Plus were wrong.
+Status at `v0.4.25-alpha.1` (originally developed on K2 `F021`, now also deployed
+and live-verified on K2 Plus `F008` / `CR0CN240319C13` running stock FW `1.1.8.0`).
+Active feature parity, newly identified gaps, and verification logs are tracked
+in [PARITY-MASTER-PLAN.md](PARITY-MASTER-PLAN.md).
 
 ## What works on the development K2 (F021)
 
@@ -21,7 +23,8 @@ earlier notes calling it a K2 Plus were wrong.
 
 ## Known limitations
 
-- One printer and one CFS firmware combination tested. K2 Pro and K2 Plus are
+- One K2 (`F021`) and one K2 Plus (`F008`, `1.1.8.0`, no CFS attached) have been
+  verified so far; K2 Pro (`F012`) and K2 Plus `structure_version=1` remain
   untested.
 - The board MCUs run Creality firmware. Klipper warns about deprecated
   features (`STEPPER_STEP_BOTH_EDGE`, `spi_set_sw_bus`); the fallbacks work
