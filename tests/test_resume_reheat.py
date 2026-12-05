@@ -208,5 +208,56 @@ class ResumeLoadTest(unittest.TestCase):
             render("_RESUME_LOAD", paused(feed=None, last=None))
 
 
+class SilentModeLifecycleTest(unittest.TestCase):
+    def _render_params(self, name, printer_state, params=None):
+        env = jinja2.Environment('{%', '%}', '{', '}')
+        out = env.from_string(macro_gcode(name)).render(
+            printer=printer_state, params=params or {},
+            action_raise_error=raise_error, rawparams="S10000")
+        return [l.strip() for l in out.splitlines()
+                if l.strip() and not l.strip().startswith('#')]
+
+    def test_start_end_and_cancel_reset_silent_mode(self):
+        for name in ("START_PRINT", "END_PRINT", "CANCEL_PRINT"):
+            body = macro_gcode(name)
+            self.assertIn("SILENT_MODE ENABLE=0", body, name)
+        # END_PRINT and CANCEL_PRINT SAFE=1 reset silent mode before M220 S100
+        end_body = macro_gcode("END_PRINT")
+        self.assertLess(end_body.index("SILENT_MODE ENABLE=0"),
+                        end_body.index("M220 S100"))
+        cancel_body = macro_gcode("CANCEL_PRINT")
+        self.assertLess(cancel_body.index("SILENT_MODE ENABLE=0"),
+                        cancel_body.index("M220 S100"))
+
+    def test_silent_mode_off_restores_limits_and_unclamps_m204(self):
+        p = {
+            'gcode_macro SILENT_MODE': {
+                'on': 1,
+                'saved': {'accel': 20000, 'velocity': 800, 'scv': 10,
+                          'mcr': 0.0, 'speed': 1.0},
+            },
+            'toolhead': {'max_accel': 2500, 'max_velocity': 150,
+                         'square_corner_velocity': 5,
+                         'minimum_cruise_ratio': 0.0},
+            'gcode_move': {'speed_factor': 0.5},
+            'configfile': {'settings': {'printer': {
+                'max_accel': 20000, 'max_velocity': 800,
+                'square_corner_velocity': 10, 'minimum_cruise_ratio': 0.0,
+            }}},
+        }
+        out = self._render_params("SILENT_MODE", p, {'ENABLE': '0'})
+        self.assertIn(
+            "SET_VELOCITY_LIMIT ACCEL=20000 VELOCITY=800 SQUARE_CORNER_VELOCITY=10 MINIMUM_CRUISE_RATIO=0.0",
+            out,
+        )
+        self.assertIn("SET_GCODE_VARIABLE MACRO=SILENT_MODE VARIABLE=on VALUE=0", out)
+        # M204 clamps while on=1, passes through when on=0
+        clamped = self._render_params("M204", p, {'S': '10000'})
+        self.assertEqual(clamped, ["M204.1 S2500"])
+        p['gcode_macro SILENT_MODE']['on'] = 0
+        unclamped = self._render_params("M204", p, {'S': '10000'})
+        self.assertEqual(unclamped, ["M204.1 S10000"])
+
+
 if __name__ == "__main__":
     unittest.main()

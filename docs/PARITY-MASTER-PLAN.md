@@ -86,7 +86,7 @@ Every change in this plan must satisfy all of the following before commit:
     multi-pass convergence, retry exhaustion, single-Z single-pass, and webhook
     preemption.
 
-- [ ] **H4 — Reset `SILENT_MODE` cleanly across print lifecycle**
+- [x] **H4 — Reset `SILENT_MODE` cleanly across print lifecycle**
   - **Source:** `K2_Series_Klipper` (`Qmode` / `Qmode_exit`).
   - **Gap:** `SILENT_MODE ENABLE=1` clamps `M204` to `2500 mm/s²` and lowers
     velocity/SCV/speed factor, but `END_PRINT`, `CANCEL_PRINT`, and `START_PRINT`
