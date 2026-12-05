@@ -43,6 +43,10 @@ usr/bin/display-server
 usr/bin/audio-server
 usr/bin/wipe_data
 usr/bin/device_manager
+usr/bin/cam_app
+usr/bin/cam_sub_app
+usr/bin/webrtc_local
+usr/bin/auto_uvc.sh
 "
 
 CREALITY_LIBS="
@@ -321,7 +325,7 @@ do_apply() {
     say "Disabling Creality and unused services ($CREALITY_SERVICES)"
     if [ "$LIVE" = 1 ]; then
         killall -9 wifi-server 2>/dev/null || true
-        killall -9 app-server web-server master-server upgrade-server Monitor display-server audio-server webrtc wipe_data device_manager 2>/dev/null || true
+        killall -9 app-server web-server master-server upgrade-server Monitor display-server audio-server webrtc wipe_data device_manager cam_app cam_sub_app webrtc_local 2>/dev/null || true
         for svc in webrtc mdns adbd wipe_data device_manager refresh_device_status klipper klipper_mcu dbus cron tee-supplicant; do
             [ -x "/etc/init.d/$svc" ] && "/etc/init.d/$svc" stop >/dev/null 2>&1 || true
         done
@@ -535,7 +539,7 @@ do_audit() {
     fi
 
     if [ "$LIVE" = 1 ]; then
-        running=$(ps w 2>/dev/null | grep -E '(^|/)(app-server|web-server|wifi-server|master-server|upgrade-server|display-server|audio-server|Monitor|webrtc|wipe_data|device_manager|klipper_mcu)([[:space:]]|$)' | grep -v -E 'grep|webrtc_local' || true)
+        running=$(ps w 2>/dev/null | grep -E '(^|/)(app-server|web-server|wifi-server|master-server|upgrade-server|display-server|audio-server|Monitor|webrtc|webrtc_local|cam_app|cam_sub_app|wipe_data|device_manager|klipper_mcu)([[:space:]]|$)' | grep -v grep || true)
         if [ -n "$running" ]; then
             echo "FAIL: Creality/unused daemons still running:"
             echo "$running"

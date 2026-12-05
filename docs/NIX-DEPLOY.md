@@ -2,26 +2,27 @@
 
 This repository builds, cross-compiles, tests, and deploys K2-OpenKlipper declaratively via [flake.nix](../flake.nix).
 
-> **Note on submodules:** Evaluate Nix flake commands with `'.?submodules=1'` so pinned upstream submodules (`upstream/klipper`, `upstream/moonraker-timelapse`, `upstream/mainsail`) are included in the flake source.
+> **Note on submodules:** Evaluate Nix flake commands with `'.?submodules=1'` so pinned upstream submodules (`upstream/klipper`, `upstream/mainsail`) are included in the flake source.
 
 ## Repository Architecture
 
 - `upstream/klipper` — pinned upstream Klipper submodule (`d7cea5bb`)
-- `upstream/moonraker-timelapse` — pinned upstream `moonraker-timelapse` submodule (`c7fff11e`)
 - `upstream/mainsail` — pinned Hark K2 Mainsail submodule (`v2.18.2-hark.3`), built from source via `buildNpmPackage`
-- `patches/klipper/` & `patches/moonraker-timelapse/` — minimal zero-fuzz numbered patch queues applied by `tools/assemble.py`
+- `patches/klipper/` — minimal zero-fuzz numbered patch queue applied by `tools/assemble.py`
 - `k2-extras/` — K2/Hark-specific Klipper extra modules overlaid into `klippy/extras/` during assembly
-- `system/wifi-open.init` & `system/harden-open.sh` — reversible de-Creality OpenWrt overlay hardening (`apply`, `restore`, `audit`)
+- `k2cam/` — pure-Rust static ARMv7 V4L2 H.264 → WebRTC (WHEP) daemon (`str0m` + `dimpl`), cross-compiled via `oxalica/rust-overlay` + `zig cc`
+- `system/wifi-open.init`, `system/tune-open.init`, `system/k2cam.init`, & `system/harden-open.sh` — reversible de-Creality hardening, eMMC/IRQ/CPU tuning, and camera service (`apply`, `restore`, `audit`)
 - `config/k2plus-overrides.cfg` — commissioned K2 Plus (`F008`, `CR0CN240319C13`) overrides (stock extruder, no CFS, calibrated Z endstop, belt tensioned shaper, PID tunes)
 
 ## Common Commands
 
 ```bash
-# Run full test suite (470 unit tests, ARMv7 glibc<=2.29 ABI check, shellcheck, K2 Plus config sync)
+# Run full test suite (Python + Rust unit tests, ARMv7 ABI checks, shellcheck, K2 Plus config sync)
 nix flake check '.?submodules=1'
 
 # Build artifacts locally
 nix build '.?submodules=1#c-helper'   # ARMv7-A Cortex-A7 hard-float glibc 2.28 via Zig cc
+nix build '.?submodules=1#k2cam'      # Static ARMv7 musl Rust V4L2 H.264 -> WebRTC WHEP binary
 nix build '.?submodules=1#mainsail'   # Hark Mainsail built from source
 nix build '.?submodules=1#bundle'     # Complete offline deploy bundle
 

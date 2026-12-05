@@ -30,7 +30,6 @@ ROOT_FILES = (
 ROOT_DIRS = (
     "config",
     "harkscreen",
-    "harkcam",
     "host",
     "orca",
     "tools",
@@ -190,27 +189,17 @@ def assemble_klippy(
         install_c_helper(c_helper, out_klippy)
 
 
-def assemble_timelapse(src_root: Path, out_dir: Path) -> None:
-    upstream_tl = src_root / "upstream" / "moonraker-timelapse" / "component" / "timelapse.py"
-    if not upstream_tl.is_file():
-        raise RuntimeError(
-            f"Missing upstream moonraker-timelapse submodule at {upstream_tl}. "
-            "Run: git submodule update --init --recursive"
-        )
-    with tempfile.TemporaryDirectory() as tmp:
-        tmp_path = Path(tmp)
-        comp = tmp_path / "component"
-        comp.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(upstream_tl, comp / "timelapse.py")
-        make_writable(comp)
-        patch_dir = src_root / "patches" / "moonraker-timelapse"
-        if patch_dir.is_dir():
-            for pf in sorted(patch_dir.glob("*.patch")):
-                apply_patch(tmp_path, pf, strip=1)
-        dst = out_dir / "system" / "moonraker-compat" / "timelapse.py"
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(comp / "timelapse.py", dst)
-        dst.chmod(0o644)
+def assemble_k2cam(src_root: Path, out_dir: Path, k2cam_bin: Path | None) -> None:
+    dst_dir = out_dir / "k2cam"
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    cfg_ex = src_root / "k2cam" / "k2cam.cfg.example"
+    if cfg_ex.is_file():
+        shutil.copy2(cfg_ex, dst_dir / "k2cam.cfg.example")
+        (dst_dir / "k2cam.cfg.example").chmod(0o644)
+    if k2cam_bin is not None:
+        dst_bin = dst_dir / "k2cam"
+        shutil.copy2(k2cam_bin, dst_bin)
+        dst_bin.chmod(0o755)
 
 
 def assemble_system(src_root: Path, out_dir: Path, mainsail_dir: Path | None) -> None:
@@ -226,7 +215,6 @@ def assemble_system(src_root: Path, out_dir: Path, mainsail_dir: Path | None) ->
         return ignored
 
     copy_tree_clean(src_system, dst_system, ignore=ignore_system)
-    assemble_timelapse(src_root, out_dir)
 
     dst_mainsail = dst_system / "mainsail"
     if mainsail_dir is not None:
@@ -261,6 +249,11 @@ def main() -> int:
         "--c-helper",
         default=None,
         help="Prebuilt ARMv7 c_helper.so to install into klippy/chelper/",
+    )
+    ap.add_argument(
+        "--k2cam",
+        default=None,
+        help="Prebuilt ARMv7 static k2cam binary to install into k2cam/k2cam",
     )
     ap.add_argument(
         "--mainsail",
@@ -307,9 +300,11 @@ def main() -> int:
         if sp.is_dir():
             copy_tree_clean(sp, out_dir / dname)
 
-    # Assemble system/ (including patched timelapse.py + Mainsail)
+    # Assemble system/ (including Mainsail) and k2cam/
     mainsail_path = Path(args.mainsail).resolve() if args.mainsail else None
     assemble_system(src_root, out_dir, mainsail_path)
+    k2cam_bin = Path(args.k2cam).resolve() if args.k2cam else None
+    assemble_k2cam(src_root, out_dir, k2cam_bin)
 
     # Assemble klippy/ (upstream + patches + k2-extras + c_helper.so)
     k2_extras = Path(args.k2_extras).resolve() if args.k2_extras else (src_root / "k2-extras")
@@ -331,13 +326,13 @@ def main() -> int:
         "switch-to-stock.sh",
         "creality-update.sh",
         "system/moonraker-mainline.init",
-        "system/timelapse-ffmpeg.sh",
         "system/storage-links.sh",
         "system/harden-open.sh",
         "system/wifi-open.init",
         "system/tune-open.init",
+        "system/k2cam.init",
         "harkscreen/start.sh",
-        "harkcam/start.sh",
+        "k2cam/k2cam",
     ):
         p = out_dir / rel
         if p.is_file():

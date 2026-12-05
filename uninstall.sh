@@ -38,6 +38,9 @@ rm -f "$FLAGS/boot-mainline"
 [ -x "$BUILD/switch-to-stock.sh" ] && sh "$BUILD/switch-to-stock.sh" || true
 /etc/init.d/moonraker-mainline stop >/dev/null 2>&1 || true
 /etc/init.d/moonraker-mainline disable >/dev/null 2>&1 || true
+/etc/init.d/k2cam stop >/dev/null 2>&1 || true
+/etc/init.d/k2cam disable >/dev/null 2>&1 || true
+rm -f /etc/init.d/k2cam
 
 say "Restoring stock files from $BACKUP"
 cp "$BACKUP/app.init" /etc/init.d/app
@@ -69,7 +72,7 @@ fi
 
 if [ "$PURGE" = 1 ]; then
     say "Deleting the open-stack files and settings"
-    rm -rf "$BUILD" "$PDATA" /mnt/UDISK/mainsail-mainline /mnt/UDISK/harkscreen /mnt/UDISK/harkcam
+    rm -rf "$BUILD" "$PDATA" /mnt/UDISK/mainsail-mainline /mnt/UDISK/harkscreen /mnt/UDISK/k2cam /mnt/UDISK/harkcam
 fi
 
 cat <<EOF

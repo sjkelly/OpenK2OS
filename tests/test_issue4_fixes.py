@@ -63,17 +63,12 @@ class NozzleScrub(unittest.TestCase):
 
 
 class CamRoute(unittest.TestCase):
-    def test_only_video_reaches_go2rtc(self):
+    def test_nginx_proxies_webcam_to_k2cam_and_drops_go2rtc(self):
         text = (ROOT / "system-nginx.conf").read_text()
         self.assertNotIn("location /cam/", text)
-        routes = re.findall(r"location ~ (\^/cam/\S+)", text)
-        self.assertEqual(len(routes), 2)
-        for good in ("/cam/api/ws", "/cam/api/frame.jpeg",
-                     "/cam/api/stream.mp4"):
-            self.assertTrue(re.match(routes[0], good), good)
-        for bad in ("/cam", "/cam/", "/cam/editor.html", "/cam/api/config",
-                    "/cam/api/streams", "/cam/api/exit", "/cam/api/log"):
-            self.assertIsNone(re.match(routes[0], bad), bad)
+        self.assertNotIn("127.0.0.1:1984", text)
+        self.assertIn("proxy_pass http://k2cam/;", text)
+        self.assertIn("server 127.0.0.1:8080;", text)
 
 
 class LightIcon(unittest.TestCase):

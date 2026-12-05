@@ -45,6 +45,5 @@ if [ -f "$RAM_LOGS_FLAG" ]; then
 fi
 
 point gcodes "$USB/gcodes" "$DATA/gcodes"
-point timelapse "$USB/timelapse" "$DATA/timelapse"
 point logs "$USB/k2-logs" "$LOGS_INTERNAL" "$PDATA/logs.internal"
 exit 0

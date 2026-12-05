@@ -1,0 +1,17 @@
+# k2cam settings (chamber camera WebRTC H.264 WHEP server on :8080, Mainsail /webcam/).
+# Configure Mainsail: Settings -> Webcams -> Service: "WebRTC (MediaMTX)", URL Stream: /webcam/
+# Run "/etc/init.d/k2cam restart" over SSH or reboot after editing.
+
+# Video size (640x360, 640x480, 800x600, 1280x720, 1920x1080)
+size: 1280x720
+
+# Hardware H.264 frame rate (5 to 30). 15 fps at 720p uses ~140 KB/s over Wi-Fi.
+fps: 15
+
+# Simultaneous WebRTC viewers (1 to 4). A new viewer past the cap closes the oldest.
+max_viewers: 2
+
+# Seconds to keep V4L2 capture open after the last viewer disconnects (0 to 3600).
+# A short grace window avoids restarting USB capture when switching Mainsail pages;
+# after this expires the camera closes completely (0 USB IRQs/s, 0% CPU).
+idle_timeout: 10

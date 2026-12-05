@@ -70,96 +70,28 @@ colours, font or pages, see **[customising the screen](SCREEN-CUSTOMISE.md)**.
 `tools/bootanim/make_bootanim.py` builds a custom boot animation for
 `/usr/res/boot-play`. Back up the stock one first.
 
-## Camera (harkcam)
+## Camera (`k2cam`)
 
-The chamber camera is a USB UVC device (`/dev/video0`, MJPEG/YUYV/H264).
-Creality serves it through its own WebRTC apps, which Mainsail cannot use.
-`harkcam/harkcam.py` stops those and serves the camera's own MJPEG stream
-with no re-encoding:
+The K2 Plus chamber camera (`/dev/v4l/by-id/main-video0`) is a standard UVC
+camera that outputs hardware-encoded H.264 natively (`1280x720 @ 15 fps`,
+Main Profile Level 3.1, ~140 KB/s over Wi-Fi — ~6× lighter than MJPEG).
 
-- `ffmpeg -f v4l2 -input_format mjpeg -video_size 1280x720 -framerate 10
-  -i /dev/video0 -c:v copy -f mjpeg pipe:1`, split into frames
-- `http://<printer>:8080/?action=stream` and `/?action=snapshot`, the same
-  URLs as mjpg-streamer, so Mainsail, Obico-style AI detectors and the like
-  work as-is
-- about 5% CPU
+`k2cam` is a static ARMv7 Rust daemon (`k2cam/`, built via Nix with `str0m` +
+pure-Rust `dimpl` DTLS/SRTP and direct Linux V4L2 `mmap` ioctls) managed by
+OpenWrt `procd` (`/etc/init.d/k2cam`, pinned to CPU0 at `nice 10`):
 
-The printer's WiFi is the limit, not the CPU. A 720p frame is about 85 KB
-with the chamber light on, so 15 fps to one viewer was about 1.3 MB/s and
-pushed ping to about 1 s; with two viewers the network stopped answering,
-and a print stopped with `Stepper too far in past` (issue #4). So:
-
-- **10 fps shared by all viewers.** Streams and snapshots draw on one frame
-  budget, so two open tabs get 5 fps each and the data sent stays the same.
-- **At most 2 streams.** A new stream closes the oldest, so switching to a
-  fullscreen camera page never comes up blank.
-- `printer_data_mainline/config/harkcam.cfg` (editable in Mainsail) sets
-  `size` (1280x720, 800x600, 640x480), `fps` (1 to 15) and `max_streams`
-  (1 to 4). Run `sh /mnt/UDISK/harkcam/start.sh` or reboot after a change.
-  `fps: 5` or `size: 640x480` leaves more room on a weak WiFi signal.
-- If the camera drops off USB and comes back, Creality's `cam_sub_app` or
-  `cam_app` can start by itself and take it. `harkcam` stops whichever holds
-  the camera and carries on, and restarts `ffmpeg` if it goes silent. While
-  no frames are arriving, snapshots and new streams answer 503 and open
-  streams close, so a frozen picture can't pass as live and an AI watcher
-  sees the camera as down.
-
-### WebRTC mode (H.264, much lighter on WiFi) - in testing
-
-Creality's own camera path (`cam_app` + `webrtc_local` on :8000) has the
-camera compress to H.264 and sends it over WebRTC. Measured on a K2 on
-5 Nov 2026: 1280x720 at 15 fps for **224 KB/s per viewer** (MJPEG at 10 fps
-is about 820), `webrtc_local` at 4% CPU, ping to the printer unchanged.
-`mode: webrtc` in `harkcam.cfg` switches to it:
-
-1. In `harkcam.cfg` (Mainsail: Machine > config files) set `mode: webrtc`,
-   then run `sh /mnt/UDISK/harkcam/start.sh` over SSH, or reboot.
-2. In Mainsail: Settings > Webcams > K2 Chamber: **Service** "WebRTC
-   (go2rtc)", **URL Stream** `http://<printer IP>:8080/?src=k2`. Fluidd: the
-   same camera type and URL. Use this type only: "WebRTC (MediaMTX)" is
-   refused, as `webrtc_local` never connects that way.
-3. `http://<printer IP>:8080/` is a test page that plays the stream on its
-   own.
-
-**At most `max_streams` viewers (2).** Every viewer is its own session in
-`webrtc_local` and the work multiplies: three at 1080p on a K2 Plus filled
-the core that also serves WiFi and the MCU serial lines (issue #4), so a
-third is refused after waiting 3 s for a place. `start.sh` always runs
-`cam_app` at 1280x720; Creality's own start picks 1080p on some models.
-
-How it works: `start.sh` starts Creality's `cam_app` and `webrtc_local`
-through Creality's own `/usr/bin/auto_uvc.sh` (with the K2's crop
-settings), after the MJPEG `ffmpeg` has let go of the camera, and tries
-again up to four times if either does not stay up. `harkcam.py` takes Mainsail's go2rtc WebSocket, collects the
-browser's offer and its ICE candidates for about a second, and passes them
-to `webrtc_local` in one base64 JSON call (`webrtc_local` takes no
-candidates afterwards and never connects without them: seen in its log,
-`/mnt/UDISK/creality/userdata/log/webrtc_local.log`). Browsers hide their
-LAN address behind a random `.local` name that `webrtc_local` cannot look
-up, so that name is replaced by the address the browser connected from.
-`webrtc_local` sends video only; the audio Mainsail asks for is refused in
-the answer. WHEP (`POST /whep`) is there for the test page, which waits
-for its candidates. Mainsail's "WebRTC (MediaMTX)" type sends its offer
-before it has any, which left a session in `webrtc_local` running with no
-video and nobody watching (96% on that core until `webrtc_local` was
-restarted), so such an offer is refused before it gets there.
-
-The camera sends one format at a time, so in this mode there is **no MJPEG
-stream or snapshot**: time-lapse, the AI watcher and anything reading
-`/webcam/?action=snapshot` need `mode: mjpeg` (the default). `mode: mjpeg`
-and `start.sh` again switch back.
-
-nginx proxy for the Mainsail server block:
-
-```nginx
-location /webcam/ {
-    proxy_pass http://127.0.0.1:8080/;
-    proxy_buffering off;
-    proxy_read_timeout 3600s;
-}
-```
-
-Register the camera in Moonraker (`POST /server/webcams/item` on Creality's
-older Moonraker). Mainsail 2.18 and Fluidd 1.37 hide webcams without an
-`enabled` field, which that Moonraker does not send; `install.sh` adds the
-defaults (the change is `system/moonraker-webcam-defaults.patch`).
+- **Zero `ffmpeg`, zero Python, zero Creality blobs** (`cam_app`,
+  `cam_sub_app`, `webrtc_local`, and `auto_uvc.sh` are whited out by
+  `system/harden-open.sh`).
+- **On-demand V4L2 capture**: `/dev/v4l/by-id/main-video0` is only opened when
+  a browser connects and is closed automatically after `idle_timeout` seconds
+  (default `10s`) with zero viewers (**0.0 USB IRQs/s** and **0% CPU** at idle).
+- **Standard WHEP signaling on `:8080/whep`** (proxied at `/webcam/` on
+  Mainsail `:4409`):
+  1. In Mainsail: **Settings → Webcams → Add / Edit Webcam**
+  2. Set **Service** to **`WebRTC (MediaMTX)`**
+  3. Set **URL Stream** to **`/webcam/`**
+  4. A standalone test page is also served at `http://<printer-ip>:4409/webcam/`.
+- Settings live in `printer_data_mainline/config/k2cam.cfg` (editable in
+  Mainsail: `size`, `fps`, `max_viewers`, `idle_timeout`). Run
+  `/etc/init.d/k2cam restart` or reboot after changes.

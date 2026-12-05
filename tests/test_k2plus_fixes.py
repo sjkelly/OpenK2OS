@@ -229,13 +229,14 @@ class ScriptAndNginxFixesTest(unittest.TestCase):
         idx = text.index("listen 4409;")
         block_4409 = text[idx:]
         self.assertIn("location /webcam/", block_4409)
-        self.assertIn("proxy_pass http://mjpgstreamer1/;", block_4409)
+        self.assertIn("proxy_pass http://k2cam/;", block_4409)
         self.assertIn("proxy_read_timeout 600s;", block_4409)
 
-    def test_harkcam_resolves_by_id_in_mjpeg_mode(self):
-        text = (ROOT / "harkcam" / "start.sh").read_text(encoding="utf-8")
-        self.assertIn('CAM_DEV="/dev/v4l/by-id/$MAIN"', text)
-        self.assertIn('harkcam.py 8080 "$CAM_DEV"', text)
+    def test_k2cam_init_pins_cpu0_and_nice(self):
+        text = (ROOT / "system" / "k2cam.init").read_text(encoding="utf-8")
+        self.assertIn("/mnt/UDISK/k2cam/k2cam", text)
+        self.assertIn("/usr/bin/taskset 0x1", text)
+        self.assertIn("/bin/nice -n 10", text)
 
     def test_k2plus_overrides_example_defaults(self):
         text = (ROOT / "config" / "k2plus-overrides.example.cfg").read_text(encoding="utf-8")
@@ -265,6 +266,10 @@ class HardenOpenRoundTripTest(unittest.TestCase):
                 "usr/bin/audio-server",
                 "usr/bin/wipe_data",
                 "usr/bin/device_manager",
+                "usr/bin/cam_app",
+                "usr/bin/cam_sub_app",
+                "usr/bin/webrtc_local",
+                "usr/bin/auto_uvc.sh",
                 "usr/lib/libcrealitycloud.so",
                 "usr/lib/libalibabacloud-oss-cpp-sdk.so",
                 "usr/lib/libpaho-mqtt3a.so.1.3.1",
@@ -369,6 +374,10 @@ class HardenOpenRoundTripTest(unittest.TestCase):
             self.assertFalse((root / "usr" / "bin" / "app-server").exists())
             self.assertFalse((root / "usr" / "bin" / "wipe_data").exists())
             self.assertFalse((root / "usr" / "bin" / "device_manager").exists())
+            self.assertFalse((root / "usr" / "bin" / "cam_app").exists())
+            self.assertFalse((root / "usr" / "bin" / "cam_sub_app").exists())
+            self.assertFalse((root / "usr" / "bin" / "webrtc_local").exists())
+            self.assertFalse((root / "usr" / "bin" / "auto_uvc.sh").exists())
             self.assertFalse((root / "usr" / "lib" / "libcrealitycloud.so").exists())
             self.assertTrue((root / "etc" / "init.d" / "wifi-open").is_file())
             self.assertTrue((root / "etc" / "rc.d" / "S21wifi-open").is_symlink())
@@ -421,6 +430,10 @@ class HardenOpenRoundTripTest(unittest.TestCase):
             self.assertTrue((root / "usr" / "bin" / "app-server").is_file())
             self.assertTrue((root / "usr" / "bin" / "wipe_data").is_file())
             self.assertTrue((root / "usr" / "bin" / "device_manager").is_file())
+            self.assertTrue((root / "usr" / "bin" / "cam_app").is_file())
+            self.assertTrue((root / "usr" / "bin" / "cam_sub_app").is_file())
+            self.assertTrue((root / "usr" / "bin" / "webrtc_local").is_file())
+            self.assertTrue((root / "usr" / "bin" / "auto_uvc.sh").is_file())
             self.assertTrue((root / "usr" / "lib" / "libcrealitycloud.so").is_file())
             self.assertFalse((root / "etc" / "init.d" / "wifi-open").exists())
             self.assertFalse((root / "etc" / "rc.d" / "S21wifi-open").exists())

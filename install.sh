@@ -389,7 +389,7 @@ if [ -n "$PREV" ] && [ -d "$PREV/harden" ] && [ ! -d "$BACKUP/harden" ]; then
 fi
 [ -d "$CONF" ] && cp -a "$CONF" "$BACKUP/printer_data_mainline-config"
 [ -e "$BUILD" ] && mv "$BUILD" "$BACKUP/build.previous"
-for d in mainsail-mainline harkscreen harkcam; do
+for d in mainsail-mainline harkscreen k2cam harkcam; do
     [ -e "/mnt/UDISK/$d" ] && mv "/mnt/UDISK/$d" "$BACKUP/$d.previous"
 done
 echo "$BACKUP" > /mnt/UDISK/openklipper-backups/LATEST
@@ -399,7 +399,7 @@ say "Installing K2 OpenKlipper $NEW_VERSION to $BUILD"
 cp -a "$SRC" "$BUILD"
 echo "$NEW_VERSION" > "$BUILD/VERSION"
 chmod 755 "$BUILD/switch-to-mainline.sh" "$BUILD/switch-to-stock.sh" "$BUILD/install.sh" "$BUILD/creality-update.sh" \
-    "$BUILD/system/moonraker-mainline.init" "$BUILD/system/harden-open.sh" "$BUILD/system/wifi-open.init" "$BUILD/system/tune-open.init" "$BUILD/uninstall.sh" 2>/dev/null || true
+    "$BUILD/system/moonraker-mainline.init" "$BUILD/system/harden-open.sh" "$BUILD/system/wifi-open.init" "$BUILD/system/tune-open.init" "$BUILD/system/k2cam.init" "$BUILD/uninstall.sh" 2>/dev/null || true
 python3 -m py_compile "$BUILD/system/moonraker-compat/update_manager.py"
 
 if [ -L "$PDATA/logs" ]; then
@@ -431,16 +431,11 @@ if t != s:
 if not re.search(r"(?m)^\[zeroconf\]", t):
     t = t.rstrip("\n") + "\n\n[zeroconf]\n"
     print("    moonraker.conf: network announce ([zeroconf]) on")
-# Time-lapse (off until switched on) for installs made before it
-if not re.search(r"(?m)^\[timelapse\]", t):
-    t = t.rstrip("\n") + (
-        "\n\n[timelapse]\n"
-        "output_path: /mnt/UDISK/printer_data_mainline/timelapse/\n"
-        "frame_path: /tmp/timelapse/\n"
-        "ffmpeg_binary_path: /mnt/UDISK/k2-mainline-20260729-v62/system/"
-        "timelapse-ffmpeg.sh\n"
-        "snapshoturl: http://127.0.0.1:8080/?action=snapshot\n")
-    print("    moonraker.conf: time-lapse added (off until switched on)")
+# Strip legacy [timelapse] section (replaced by pure-WebRTC k2cam, no MJPEG snapshots)
+if re.search(r"(?m)^\[timelapse\]", t):
+    t = re.sub(r"(?ms)^\[timelapse\]\n.*?(?=^\[|\Z)", "", t)
+    t = re.sub(r"\n{3,}", "\n\n", t).rstrip("\n") + "\n"
+    print("    moonraker.conf: removed legacy [timelapse] section")
 if disable_updaters:
     t = re.sub(r"(?ms)^\[update_manager mainsail\]\n.*?(?=^\[|\Z)", "", t)
     t = re.sub(r"(?ms)^\[announcements\]\n.*?(?=^\[|\Z)", "", t)
@@ -501,9 +496,8 @@ fi
 cp "$BUILD/system/moonraker-mainline.init" /etc/init.d/moonraker-mainline
 chmod 755 /etc/init.d/moonraker-mainline
 cp "$BUILD/system/moonraker-compat/update_manager.py" /usr/share/moonraker/components/update_manager/update_manager.py
-# Time-lapse: moonraker-timelapse (vendored, frames fetched without wget)
-cp "$BUILD/system/moonraker-compat/timelapse.py" /usr/share/moonraker/components/timelapse.py
-chmod 755 "$BUILD/system/timelapse-ffmpeg.sh" "$BUILD/system/storage-links.sh"
+rm -f /usr/share/moonraker/components/timelapse.py
+chmod 755 "$BUILD/system/storage-links.sh"
 cp "$BUILD/system/moonraker-compat/.version" /usr/share/moonraker/.version
 
 # Printer configuration: k2-openklipper.cfg (managed, written by the switch
@@ -567,17 +561,27 @@ if grep -q "^timezone: uk$" "$CONF/harkscreen.cfg" 2>/dev/null \
     sed -i 's/^timezone: uk$/timezone: auto/' "$CONF/harkscreen.cfg"
     echo "    harkscreen.cfg: clock follows the printer's time zone ($(uci -q get system.@system[0].zonename))"
 fi
-cp -a "$BUILD/harkcam" /mnt/UDISK/harkcam
-chmod 755 /mnt/UDISK/harkscreen/start.sh /mnt/UDISK/harkcam/start.sh
-# Camera settings (size, frame rate, viewer cap), editable in Mainsail. An
-# existing harkcam.cfg is kept.
-if [ ! -f "$CONF/harkcam.cfg" ]; then
-    cp "$BUILD/harkcam/harkcam.cfg.example" "$CONF/harkcam.cfg"
-    echo "    harkcam.cfg: camera at 10 fps shared by all viewers (was 15 each)"
+# Stop legacy Python harkcam if upgrading from an earlier release
+if [ -f /tmp/harkcam.pid ]; then
+    kill "$(cat /tmp/harkcam.pid)" 2>/dev/null || true
+    rm -f /tmp/harkcam.pid
 fi
-# A camera already running picks up the new streamer now, not at the next boot
-if [ -f /tmp/harkcam.pid ] && kill -0 "$(cat /tmp/harkcam.pid)" 2>/dev/null; then
-    sh /mnt/UDISK/harkcam/start.sh >/dev/null 2>&1 && echo "    camera restarted"
+killall -9 ffmpeg 2>/dev/null || true
+# k2cam: pure-Rust V4L2 H.264 -> WebRTC (WHEP) daemon managed by procd
+if [ -d "$BUILD/k2cam" ]; then
+    cp -a "$BUILD/k2cam" /mnt/UDISK/k2cam
+    [ -f /mnt/UDISK/k2cam/k2cam ] && chmod 755 /mnt/UDISK/k2cam/k2cam
+    if [ ! -f "$CONF/k2cam.cfg" ] && [ -f "$BUILD/k2cam/k2cam.cfg.example" ]; then
+        cp "$BUILD/k2cam/k2cam.cfg.example" "$CONF/k2cam.cfg"
+        echo "    k2cam.cfg: WebRTC H.264 720p@15fps (Mainsail: WebRTC MediaMTX, URL /webcam/)"
+    fi
+fi
+chmod 755 /mnt/UDISK/harkscreen/start.sh
+if [ -f "$BUILD/system/k2cam.init" ]; then
+    cp "$BUILD/system/k2cam.init" /etc/init.d/k2cam
+    chmod 755 /etc/init.d/k2cam
+    /etc/init.d/k2cam enable >/dev/null 2>&1 || true
+    /etc/init.d/k2cam restart >/dev/null 2>&1 || true
 fi
 
 # Boot animation: the frames the panel shows while the printer boots, before

@@ -1,5 +1,6 @@
 #!/bin/sh
 # Hand the camera back to Creality cam_app/webrtc
+[ -x /etc/init.d/k2cam ] && /etc/init.d/k2cam stop >/dev/null 2>&1 || true
 [ -f /tmp/harkcam.pid ] && kill $(cat /tmp/harkcam.pid) 2>/dev/null
 /etc/init.d/webrtc start 2>/dev/null
 # Hand the panel back to the stock UI

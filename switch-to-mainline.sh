@@ -118,8 +118,8 @@ echo "log: $PDATA/logs/klippy.log"
 echo "switch back with: sh $MAINLINE/switch-to-stock.sh"
 # Hark Screen touchscreen UI (takes the panel over from the boot animation)
 [ -x /mnt/UDISK/harkscreen/start.sh ] && sh /mnt/UDISK/harkscreen/start.sh
-# Hark Cam: USB camera as MJPEG on :8080 (Mainsail /webcam/), replacing cam_app/webrtc
-[ -x /mnt/UDISK/harkcam/start.sh ] && sh /mnt/UDISK/harkcam/start.sh
+# k2cam: pure-Rust V4L2 H.264 -> WebRTC (WHEP) daemon on :8080 (Mainsail /webcam/)
+[ -x /etc/init.d/k2cam ] && /etc/init.d/k2cam start >/dev/null 2>&1 || true
 # Re-apply IRQ & CPU pinning now and again after Klipper opens MCU serial ports
 # (the kernel resets UART IRQ smp_affinity to default on request_irq()).
 if [ -x /etc/init.d/tune-open ]; then

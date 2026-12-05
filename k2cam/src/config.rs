@@ -1,0 +1,216 @@
+use std::fs;
+use std::path::Path;
+
+pub const DEFAULT_CFG_PATH: &str = "/mnt/UDISK/printer_data_mainline/config/k2cam.cfg";
+pub const DEFAULT_DEVICE_BY_ID: &str = "/dev/v4l/by-id/main-video0";
+pub const DEFAULT_DEVICE_FALLBACK: &str = "/dev/video0";
+pub const DEFAULT_LISTEN: &str = "0.0.0.0:8080";
+
+const ALLOWED_SIZES: &[(u32, u32)] = &[
+    (640, 360),
+    (640, 480),
+    (800, 600),
+    (1280, 720),
+    (1920, 1080),
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Config {
+    pub device: String,
+    pub listen: String,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub max_viewers: usize,
+    pub idle_timeout_secs: u64,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            device: detect_default_device(),
+            listen: DEFAULT_LISTEN.to_string(),
+            width: 1280,
+            height: 720,
+            fps: 15,
+            max_viewers: 2,
+            idle_timeout_secs: 10,
+        }
+    }
+}
+
+pub fn detect_default_device() -> String {
+    if Path::new(DEFAULT_DEVICE_BY_ID).exists() {
+        DEFAULT_DEVICE_BY_ID.to_string()
+    } else {
+        DEFAULT_DEVICE_FALLBACK.to_string()
+    }
+}
+
+pub fn parse_size(s: &str) -> Option<(u32, u32)> {
+    let (w, h) = s.trim().split_once('x')?;
+    let w: u32 = w.parse().ok()?;
+    let h: u32 = h.parse().ok()?;
+    ALLOWED_SIZES.iter().copied().find(|&sz| sz == (w, h))
+}
+
+impl Config {
+    pub fn apply_cfg_text(&mut self, text: &str) {
+        for raw in text.lines() {
+            let line = raw.split('#').next().unwrap_or("").trim();
+            let Some((k, v)) = line.split_once(':') else {
+                continue;
+            };
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim();
+            match key.as_str() {
+                "device" if !val.is_empty() => self.device = val.to_string(),
+                "listen" if !val.is_empty() => self.listen = val.to_string(),
+                "size" => {
+                    if let Some((w, h)) = parse_size(val) {
+                        self.width = w;
+                        self.height = h;
+                    }
+                }
+                "fps" => {
+                    if let Ok(n) = val.parse::<u32>() {
+                        self.fps = n.clamp(5, 30);
+                    }
+                }
+                "max_viewers" | "max_streams" => {
+                    if let Ok(n) = val.parse::<usize>() {
+                        self.max_viewers = n.clamp(1, 4);
+                    }
+                }
+                "idle_timeout" => {
+                    if let Ok(n) = val.parse::<u64>() {
+                        self.idle_timeout_secs = n.min(3600);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub fn from_args(args: &[String]) -> Result<Self, String> {
+        let mut cfg_path: Option<String> = None;
+        let mut i = 1;
+        while i < args.len() {
+            if args[i] == "--config" {
+                i += 1;
+                cfg_path = Some(
+                    args.get(i)
+                        .ok_or_else(|| "--config requires a path".to_string())?
+                        .clone(),
+                );
+            }
+            i += 1;
+        }
+
+        let mut cfg = Config::default();
+        let path = cfg_path.as_deref().unwrap_or(DEFAULT_CFG_PATH);
+        if let Ok(text) = fs::read_to_string(path) {
+            cfg.apply_cfg_text(&text);
+        }
+
+        // CLI flags override config file values.
+        let mut i = 1;
+        while i < args.len() {
+            let flag = args[i].as_str();
+            match flag {
+                "--config" => {
+                    i += 1;
+                }
+                "--device" => {
+                    i += 1;
+                    cfg.device = args
+                        .get(i)
+                        .ok_or_else(|| "--device requires a value".to_string())?
+                        .clone();
+                }
+                "--listen" => {
+                    i += 1;
+                    cfg.listen = args
+                        .get(i)
+                        .ok_or_else(|| "--listen requires host:port".to_string())?
+                        .clone();
+                }
+                "--size" => {
+                    i += 1;
+                    let s = args
+                        .get(i)
+                        .ok_or_else(|| "--size requires WxH".to_string())?;
+                    if let Some((w, h)) = parse_size(s) {
+                        cfg.width = w;
+                        cfg.height = h;
+                    } else {
+                        return Err(format!("unsupported --size {s}"));
+                    }
+                }
+                "--fps" => {
+                    i += 1;
+                    let n: u32 = args
+                        .get(i)
+                        .ok_or_else(|| "--fps requires an integer".to_string())?
+                        .parse()
+                        .map_err(|_| "invalid --fps".to_string())?;
+                    cfg.fps = n.clamp(5, 30);
+                }
+                "--max-viewers" => {
+                    i += 1;
+                    let n: usize = args
+                        .get(i)
+                        .ok_or_else(|| "--max-viewers requires an integer".to_string())?
+                        .parse()
+                        .map_err(|_| "invalid --max-viewers".to_string())?;
+                    cfg.max_viewers = n.clamp(1, 4);
+                }
+                "--idle-timeout" => {
+                    i += 1;
+                    let n: u64 = args
+                        .get(i)
+                        .ok_or_else(|| "--idle-timeout requires seconds".to_string())?
+                        .parse()
+                        .map_err(|_| "invalid --idle-timeout".to_string())?;
+                    cfg.idle_timeout_secs = n.min(3600);
+                }
+                "--help" | "-h" => {
+                    return Err("usage: k2cam [--config PATH] [--device DEV] [--listen HOST:PORT] [--size WxH] [--fps N] [--max-viewers N] [--idle-timeout SECS]".to_string());
+                }
+                other => return Err(format!("unknown argument: {other}")),
+            }
+            i += 1;
+        }
+        Ok(cfg)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_and_clamps_cfg() {
+        let mut cfg = Config::default();
+        cfg.apply_cfg_text(
+            "# comment\n\
+             size: 1920x1080  # full hd\n\
+             fps: 99\n\
+             max_viewers: 0\n\
+             idle_timeout: 99999\n\
+             unknown: whatever\n",
+        );
+        assert_eq!((cfg.width, cfg.height), (1920, 1080));
+        assert_eq!(cfg.fps, 30);
+        assert_eq!(cfg.max_viewers, 1);
+        assert_eq!(cfg.idle_timeout_secs, 3600);
+    }
+
+    #[test]
+    fn invalid_size_keeps_default() {
+        let mut cfg = Config::default();
+        cfg.apply_cfg_text("size: 4096x2160\nfps: nope\n");
+        assert_eq!((cfg.width, cfg.height), (1280, 720));
+        assert_eq!(cfg.fps, 15);
+    }
+}

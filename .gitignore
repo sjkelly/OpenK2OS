@@ -9,5 +9,6 @@ _test_.log
 /result-*
 /.assembled/
 /backups/
+/k2cam/target/
 .DS_Store
 Thumbs.db
