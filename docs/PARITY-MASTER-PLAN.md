@@ -5,9 +5,21 @@ against:
 
 - [`CrealityOfficial/K2_Series_Klipper`](https://github.com/CrealityOfficial/K2_Series_Klipper) (snapshot `bc0a520`)
 - [`Jacob10383/k2-improvements`](https://github.com/Jacob10383/k2-improvements) (snapshot `cc487ab`)
+- [`Jacob10383/k2-plus-custom-firmware`](https://github.com/Jacob10383/k2-plus-custom-firmware) (snapshot `54d761bf`, `motor_control.py` / `motor_map.json`)
+- Live K2 Plus stock firmware `1.1.8.0` (`F008_CR0CN240319C13`)
 
 Baseline commit: `88fd1c7` (`0.4.25-alpha.1`).
+Current deployed commit: `10d29dd` (540 Python unit tests + 20 `k2busd` Rust tests + all 14 `nix flake check` checks green).
 Verification printer: K2 Plus (`F008` / `CR0CN240319C13`, stock FW `1.1.8.0`).
+
+### Progress Summary
+
+| Track | Completed | Remaining |
+| --- | --- | --- |
+| High-Impact (`H1`–`H6`) | **6 / 6** (`H1`–`H6`) | — |
+| Medium-Impact (`M1`–`M9`) | **9 / 9** (`M1`–`M9`) | — |
+| Deferred / Post-Sprint (`D5`, `G1`–`G6`) | **5 / 7** (`D5`, `G1`–`G4`) | `G5` (supervised physical tests), `G6` (minor polish) |
+| Hardware-Gated / Omitted (`D1`–`D4`, `D6`) | — | `D1` (multi-CFS), `D2` (F012 / rev1), `D3` (Cartographer), `D4` (bed shimming script), `D6` (omitted) |
 
 ---
 
@@ -164,14 +176,14 @@ Every change in this plan must satisfy all of the following before commit:
 
 - [x] **M3 — Moonraker `[machine]` service control & host power shims for OpenWrt `procd`**
   - **Source:** `k2-improvements` (`features/moonraker-services`).
-  - **Plan:** Inspect Creality Moonraker's `SupervisordProvider` on `192.168.1.146`
-    and ship shellcheck-clean OpenWrt wrapper shims under `system/bin/` deployed
-    declaratively to `/mnt/UDISK/okl-bin` (added to `moonraker-mainline.init`
-    `PATH` and `/etc/profile.d/okl-bin.sh`, removed by `uninstall.sh`). Switch
-    `system/moonraker-mainline.conf` and `install.sh` migration from
-    `provider: none` to the exact supported provider so Mainsail/Fluidd/HelixScreen
-    can inspect and restart `klipper`, `moonraker`, `k2busd`, `k2cam`,
-    `helixscreen`, `nginx`, and `wifi-open`, plus reboot/shutdown cleanly.
+  - **Implemented (`1d01ecd`, `80be708`):** Shipped shellcheck-clean OpenWrt `procd`
+    wrapper shims under `system/bin/` (`sudo`, `systemctl`, `shutdown`,
+    `systemd-detect-virt`), deployed declaratively to `/mnt/UDISK/okl-bin` (added
+    to `moonraker-mainline.init` `PATH` and `/etc/profile.d/okl-bin.sh`, removed
+    by `uninstall.sh`). Switched `system/moonraker-mainline.conf` and `install.sh`
+    from `provider: none` to `provider: systemd_cli`, tracking `klipper`,
+    `moonraker`, `klipper-k2busd`, `webcamd`, and `KlipperScreen` cleanly under
+    both stock and upstream Moonraker `v0.9.3` (G1).
   - **Verification:** Unit tests for shims, `shellcheck`, `bundle-no-nix-shebangs`,
     `bundle-layout`, and live `/machine/system_info` check on `192.168.1.146`.
 
@@ -257,20 +269,20 @@ Every change in this plan must satisfy all of the following before commit:
 
 ---
 
-## Newly Identified Gaps & Next-Phase Opportunities (Post-Sprint Audit)
+## Post-Sprint Items (`G1`–`G6`)
 
 Items surfaced during H1–H6, M1–M9, D5, live `192.168.1.146` testing, and review
 of [`Jacob10383/k2-plus-custom-firmware`](https://github.com/Jacob10383/k2-plus-custom-firmware)
 (`54d761bf`):
 
-| ID | Priority | Area | Details |
-| --- | --- | --- | --- |
-| **G1** | Medium-High | **Upstream Moonraker packaging (replace Creality `api-1.0.5` fork)** | **Completed (`10d29dd`) & live-verified.** Packaged upstream `Arksine/moonraker` `v0.9.3` (`API 1.4.0`) declaratively via `pkgs.fetchFromGitHub` in `flake.nix` + `patches/moonraker/0001-pillow-8-compat.patch`, installed atomically to `/mnt/UDISK/moonraker-mainline` leaving stock `/usr/share/moonraker` untouched. Auto-migrated LMDB → SQLite (`moonraker-sql.db`) on live printer with `warnings: []`, `failed_components: []`, and all 5 `systemd_cli` services `active/running`. |
-| **G2** | Medium | **Cutter & motor calibration commands (`CALIBRATE_CUT_POS`, `MOTOR_CALIBRATE`)** | **Completed (`b86bb57`) & live-verified.** Added `MOTOR_CALIBRATE` (opcodes `0x04` electrical offset & `0x03` 2-stage extruder encoder with `0xC0` progress filtering, `CONFIRM=1`, filament-unload, and printing interlocks), `CFS_CUTTER_CALIBRATE METHOD=STALL` automatic `x` `0x46` Kp `300 → 100` stiffening/restore, and stock-compatible `[gcode_macro CALIBRATE_CUT_POS]`. |
-| **G3** | Low-Medium | **Motor MCU native `temperature_sensor` objects & extruder build-default check** | **Completed (`1b4e5d2`) & live-verified.** Added `mcu_temperature_sensors` registering native `temperature_sensor motor_<axis>_mcu` objects in `heaters.available_sensors` (`x, y, e` on K2; `x, y, z, z1, e` on K2 Plus, 15 s idle poll deferred while `stall_armed`), plus read-only wake check of `0x29`/`0x2b` (`R=2.00 ohm, Ke=0.0463 (ok)` on live printer). |
-| **G4** | Low-Medium | **`k2busd` (Rust) protocol guardrails & CLI parity** | **Completed (`53d0561`) & live-verified.** Enforced motor TX safety guardrails inside `BusController::xfer` (blocking opcode `0x07` flash and `0x09`/`0x0a`/`0x19`/`0x5e`/`0x6e` writes before hitting `/dev/ttyS5`) and added `k2busd ctl faults|temps|param read|param write` (560.9 KiB static ARMv7 musl binary). |
-| **G5** | High (Ops) | **Supervised physical-hardware validation backlog (`192.168.1.146`)** | Run supervised motion/thermal tests: `G28` (verify D5 `0x46` `300 → 100` toggle under motion), `KZ_ALIGN_BOTTOM` multi-pass (`H3`), `SCREWS_TILT_CALCULATE` (`M1`), high-temp extruder PID `>280 °C` (`H5`), `M191` chamber soak (`M4`), full print + `PAUSE`/`RESUME` (`M6`) + PLR (`M5`), and optional `--ssh-key` Dropbear hardening (`H6`) when ready. |
-| **G6** | Low | **Self-healing `x` Kp restore after aborted homing & MCU deprecation watch** | If XY homing aborts mid-move, `x` (`0x81`) remains at safe factory `kp=300` until the next `G28` or `MOTOR_INIT`; restoring configured `x` Kp on `MOTOR_STALL_MODE DATA=2` or `START_PRINT` would make recovery automatic. Also track upstream Klipper deprecation of stock MCU features (`STEPPER_BOTH_EDGE`, `spi_set_sw_bus`). |
+| ID | Status | Priority | Area | Details |
+| --- | --- | --- | --- | --- |
+| **G1** | **Done** (`10d29dd`) | Medium-High | **Upstream Moonraker packaging (`v0.9.3`, API `1.4.0`)** | Packaged upstream `Arksine/moonraker` `v0.9.3` declaratively via `pkgs.fetchFromGitHub` in `flake.nix` + `patches/moonraker/0001-pillow-8-compat.patch`, installed atomically to `/mnt/UDISK/moonraker-mainline` leaving stock `/usr/share/moonraker` untouched. Auto-migrated LMDB → SQLite (`moonraker-sql.db`) on live printer with `warnings: []`, `failed_components: []`, and all 5 `systemd_cli` services `active/running`. |
+| **G2** | **Done** (`b86bb57`) | Medium | **Cutter & motor calibration commands (`CALIBRATE_CUT_POS`, `MOTOR_CALIBRATE`)** | Added `MOTOR_CALIBRATE` (opcodes `0x04` electrical offset & `0x03` 2-stage extruder encoder with `0xC0` progress filtering, `CONFIRM=1`, filament-unload, and printing interlocks), `CFS_CUTTER_CALIBRATE METHOD=STALL` automatic `x` `0x46` Kp `300 → 100` stiffening/restore, and stock-compatible `[gcode_macro CALIBRATE_CUT_POS]`. |
+| **G3** | **Done** (`1b4e5d2`) | Low-Medium | **Motor MCU native `temperature_sensor` objects & extruder build-default check** | Added `mcu_temperature_sensors` registering native `temperature_sensor motor_<axis>_mcu` objects in `heaters.available_sensors` (`x, y, e` on K2; `x, y, z, z1, e` on K2 Plus, 15 s idle poll deferred while `stall_armed`), plus read-only wake check of `0x29`/`0x2b` (`R=2.00 ohm, Ke=0.0463 (ok)` on live printer). |
+| **G4** | **Done** (`53d0561`) | Low-Medium | **`k2busd` (Rust) protocol guardrails & CLI parity** | Enforced motor TX safety guardrails inside `BusController::xfer` (blocking opcode `0x07` flash and `0x09`/`0x0a`/`0x19`/`0x5e`/`0x6e` writes before hitting `/dev/ttyS5`) and added `k2busd ctl faults|temps|param read|param write` (560.9 KiB static ARMv7 musl binary). |
+| **G5** | **Open** | High (Ops) | **Supervised physical-hardware validation backlog (`192.168.1.146`)** | Run supervised motion/thermal tests: `G28` (verify D5 `0x46` `300 → 100` toggle under motion), `KZ_ALIGN_BOTTOM` multi-pass (`H3`), `SCREWS_TILT_CALCULATE` (`M1`), high-temp extruder PID `>280 °C` (`H5`), `M191` chamber soak (`M4`), full print + `PAUSE`/`RESUME` (`M6`) + PLR (`M5`), and optional `--ssh-key` Dropbear hardening (`H6`) when ready. |
+| **G6** | **Open** | Low | **Self-healing `x` Kp restore after aborted homing & MCU deprecation watch** | If XY homing aborts mid-move, `x` (`0x81`) remains at safe factory `kp=300` until the next `G28` or `MOTOR_INIT`; restoring configured `x` Kp on `MOTOR_STALL_MODE DATA=2` or `START_PRINT` would make recovery automatic. Also track upstream Klipper deprecation of stock MCU features (`STEPPER_BOTH_EDGE`, `spi_set_sw_bus`). |
 
 ---
 
@@ -279,18 +291,20 @@ of [`Jacob10383/k2-plus-custom-firmware`](https://github.com/Jacob10383/k2-plus-
 Measured on live K2 Plus (`192.168.1.146`, dual-core ARMv7, 488 MB RAM, **393 MB
 available**, load average `0.09`):
 
-- **Already in Rust (~10.1k LOC, 4 static ARMv7 musl crates):** `k2busd` (428 KB RSS),
+- **Already in Rust (~10.9k LOC, 4 static ARMv7 musl crates):** `k2busd` (428 KB RSS,
+  now with daemon-level safety guardrails & `ctl faults|temps|param` from `G4`),
   `k2cam` (2.3 MB RSS), `k2pa`, and `k2relay`. `helix-screen` (30 MB RSS, C++) and
   `nginx` (7.5 MB RSS, C) are already native.
 - **Still Python:** `klippy` (25 MB RSS; motion/step hot path already in C
-  `c_helper.so`) + `k2-extras/*.py` (~15k LOC) and stock `moonraker` (24 MB RSS).
+  `c_helper.so`) + `k2-extras/*.py` (~15.5k LOC) and declaratively packaged upstream
+  Moonraker `v0.9.3` (26 MB RSS, SQLite, `G1`).
 - **Decision:** **Do not rewrite Klipper or in-process `k2-extras` in Rust.** The
   host is neither CPU- nor memory-bound, and rewriting Klipper extras out-of-process
   would break tight reactor/motion synchronization and upstream Klipper sync for zero
   print-quality gain. **Continue targeted Rust investment at clean daemon/math
-  boundaries** — specifically extending `k2busd` (G4: bus-layer safety blocklist,
-  CLI diagnostics, optional offloaded health/temp polling) and pure-math helpers
-  (`k2pa`-style) if any heavy waveform/FFT processing is added later.
+  boundaries** — e.g. optional background health/temp polling in `k2busd` and
+  pure-math CLI helpers (`k2pa`-style) if any heavy waveform/FFT processing is added
+  later.
 
 ---
 
@@ -367,5 +381,5 @@ Audited on 2026-12-05 prior to deploy:
   calibration (`hark_bed_power.py`), saved Z-tilt (`0007-z-tilt-save-load.patch`),
   maintenance counters (`hark_maintenance.py`), first-layer pause
   (`FIRST_LAYER_PAUSE`), silent mode (`SILENT_MODE`), and chamber fan control
-  (`_CHAMBER_FAN`) are already implemented in K2-OpenKlipper; remaining rough
-  edges are tracked in H4, H5, M4, M5, and M8 above.
+  (`_CHAMBER_FAN`) are implemented in K2-OpenKlipper, and all rough edges from
+  that pass (`H4`, `H5`, `M4`, `M5`, `M8`) are now resolved above.
