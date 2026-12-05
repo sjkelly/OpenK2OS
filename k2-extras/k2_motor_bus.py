@@ -1509,6 +1509,8 @@ class K2MotorBus:
         return not (last and eventtime - last < CFS_QUIET_TIME)
 
     def _poll_temps(self, eventtime):
+        if self.printer.is_shutdown():
+            return self.reactor.NEVER
         if not self.motors_ready:
             return eventtime + self.temp_poll_interval
         if not self._bus_quiet(eventtime):

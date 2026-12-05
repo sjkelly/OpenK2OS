@@ -1226,5 +1226,97 @@ class MoonrakerMachineShimsTest(unittest.TestCase):
         self.assertIn("/mnt/UDISK/okl-bin", uninst)
 
 
+class LiveCalibrationReliabilityTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.k2_cfg = (ROOT / "config" / "mainline_stage2.cfg").read_text(encoding="utf-8")
+        cls.k2plus_cfg = (ROOT / "config" / "mainline_stage2_k2plus.cfg").read_text(encoding="utf-8")
+
+    def test_shaper_calibrate_patch_drains_moves_before_numpy_import(self):
+        assembled = ROOT / "klippy" / "extras" / "shaper_calibrate.py"
+        if not assembled.exists():
+            self.skipTest("requires assembled test-tree")
+        mod = _load_extra("shaper_calibrate")
+
+        events = []
+
+        class FakeToolhead:
+            def wait_moves(self):
+                events.append("wait_moves")
+
+        class FakePrinter:
+            command_error = RuntimeError
+
+            def lookup_object(self, name, default=None):
+                return FakeToolhead() if name == "toolhead" else default
+
+        fake_np = object()
+        with mock.patch.object(
+            mod.importlib,
+            "import_module",
+            side_effect=lambda name: (events.append("import:" + name), fake_np)[1],
+        ):
+            sc = mod.ShaperCalibrate(FakePrinter())
+
+        self.assertIs(sc.numpy, fake_np)
+        self.assertEqual(events, ["wait_moves", "import:numpy"])
+
+    def test_pa_and_flow_cal_macros_fallback_when_slot_nozzle_temp_is_zero(self):
+        for cfg_name, cfg in (("k2", self.k2_cfg), ("k2plus", self.k2plus_cfg)):
+            for macro in ("PA_CAL_RUN", "PA_CAL_STATIC", "FLOW_CAL_STATIC"):
+                m = re.search(
+                    r"(?ms)^\[gcode_macro %s\]\n(.*?)(?=^\[)" % macro, cfg
+                )
+                self.assertIsNotNone(m, "%s/%s" % (cfg_name, macro))
+                self.assertIn(
+                    "if slot and slot in slots and slots[slot].nozzle_temp else 220",
+                    m.group(1),
+                    "%s/%s" % (cfg_name, macro),
+                )
+
+    def test_k2plus_g28_z_preserves_applied_z_tilt_outside_print(self):
+        import jinja2
+
+        m = re.search(r"(?ms)^\[homing_override\]\n(.*?)(?=^\[)", self.k2plus_cfg)
+        self.assertIsNotNone(m)
+        body = "\n".join(
+            l.strip() for l in m.group(1).split("gcode:\n", 1)[1].splitlines() if l.strip()
+        )
+        env = jinja2.Environment('{%', '%}', '{', '}')
+        base_printer = {
+            "print_stats": {"state": "standby"},
+            "k2_motor_bus": {"motors_ready": True},
+            "configfile": {"settings": {"k2_motor_bus": {"x_controller_pos_loop_pid_param_kp": 100.0}}},
+            "filament_switch_sensor filament_sensor": {"filament_detected": False},
+            "gcode_macro START_PRINT": {"skip_home_wipe": 0},
+            "extruder": {"target": 0.0},
+        }
+        def _active_lines(p, params):
+            return [
+                l.strip()
+                for l in env.from_string(body).render(printer=p, params=params).splitlines()
+                if l.strip() and not l.strip().startswith("#")
+            ]
+
+        # Cold G28 (unhomed, z_tilt not applied): must run KZ_ALIGN_BOTTOM
+        p_cold = dict(
+            base_printer,
+            toolhead={"homed_axes": "", "position": {"z": 0.0}},
+            z_tilt={"applied": False},
+        )
+        out_cold = _active_lines(p_cold, {})
+        self.assertIn("KZ_ALIGN_BOTTOM CONFIRM=1", out_cold)
+
+        # G28 Z after Z_TILT_ADJUST on a homed bed: must NOT wipe tilt via KZ_ALIGN_BOTTOM
+        p_tilted = dict(
+            base_printer,
+            toolhead={"homed_axes": "xyz", "position": {"z": 10.0}},
+            z_tilt={"applied": True},
+        )
+        out_tilted = _active_lines(p_tilted, {"Z": ""})
+        self.assertNotIn("KZ_ALIGN_BOTTOM CONFIRM=1", out_tilted)
+        self.assertIn("PRTOUCH_HOME_Z PROBE_SPEED=1", out_tilted)
+
+
 if __name__ == "__main__":
     unittest.main()

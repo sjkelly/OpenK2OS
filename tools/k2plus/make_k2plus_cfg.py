@@ -555,8 +555,10 @@ scrub_y_max: 356.5
     # switches (KZ_ALIGN_BOTTOM), then taps from 5 mm. A Z kept from an
     # earlier tap that fired early, or a 350 mm climb with the gauge armed,
     # could otherwise leave Z wrong by the whole bed travel (10-31). A print
-    # already parks on the switches in START_PRINT and keeps that Z.
-    {% set z_from_bottom = home_z and printer.print_stats.state not in ("printing", "paused") %}
+    # already parks on the switches in START_PRINT and keeps that Z, and once
+    # Z_TILT_ADJUST has been applied on a homed bed we keep that tram instead
+    # of smashing back onto the bottom switches on a follow-up G28 Z.
+    {% set z_from_bottom = home_z and not (z_was_homed and printer.z_tilt.applied) and printer.print_stats.state not in ("printing", "paused") %}
 """),
     ("G28 outside a print: park on the bottom switches before XY homing",
      """    {% if home_z %}

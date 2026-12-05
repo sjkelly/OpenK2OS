@@ -449,6 +449,17 @@ class MotorTempSensorsAndExtruderCheckTest(unittest.TestCase):
         bus.stall_armed = False
         self.assertTrue(bus._bus_quiet(100.))
 
+    def test_poll_temps_stops_on_shutdown(self):
+        bus = mb.K2MotorBus.__new__(mb.K2MotorBus)
+        bus.motors_ready = True
+        bus.temp_poll_interval = 15.
+        bus.reactor = types.SimpleNamespace(NEVER=9999999999999999.)
+        bus.printer = types.SimpleNamespace(is_shutdown=lambda: True)
+        called = []
+        bus.read_temps = lambda: called.append(True)
+        self.assertEqual(bus._poll_temps(100.), bus.reactor.NEVER)
+        self.assertEqual(called, [])
+
     def test_extruder_bus_default_diagnostic(self):
         # Healthy extruder params (R=2.0, Ke=0.0463): no warning
         dev_x = FakeMotorDevice(0x81, {})
