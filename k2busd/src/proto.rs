@@ -12,10 +12,47 @@ pub const PACK_HEAD: u8 = 0xF7;
 pub const PACK_LEN_MIN: u8 = 3; // status + func + crc
 pub const MOTOR_ADDR_MIN: u8 = 0x81;
 pub const MOTOR_ADDR_MAX: u8 = 0x8F;
+pub const FUNC_SYS_PARAM: u8 = 0x06;
+pub const FUNC_FLASH_PARAM: u8 = 0x07;
 pub const FUNC_GET: u8 = 0x08;
+pub const FUNC_PROTECTION: u8 = 0x0C;
+
+pub const SYS_PARAM_WRITE: u8 = 0x01;
+pub const SYS_PARAM_READ: u8 = 0x02;
+pub const SYS_PARAM_APPLY: u8 = 0x03;
+pub const SYS_PARAM_UNREADABLE: u8 = 0xAF;
+pub const GET_MCU_TEMP: u8 = 0x11;
+
+/// Motor parameters blocked from RAM writes at the bus daemon boundary:
+///   0x09, 0x0A, 0x19 - factory encoder/phase calibration values
+///   0x5E, 0x6E       - speed/current FAL enable (idle bus lockup bug)
+pub const BLOCKED_WRITE_PARAM_IDS: [u8; 5] = [0x09, 0x0A, 0x19, 0x5E, 0x6E];
 
 /// Read-only motor requests that can safely be retried once in strict mode.
 const READ_REQUESTS: [(u8, u8); 3] = [(0x0C, 0x0B), (0x06, 0x02), (0x11, 0x04)];
+
+const ERROR_CODE_LABELS: [&str; 14] = [
+    "encoder mutation",
+    "encoder read error",
+    "software peak overcurrent",
+    "software continuous overcurrent",
+    "hardware overcurrent",
+    "speed feedback continuously over limit",
+    "position feedback over limit",
+    "position command mutation",
+    "excessive position tracking error",
+    "motor check value abnormal",
+    "motor check unstable",
+    "motor phase not connected",
+    "motor phase resistance mismatch",
+    "motor check other error",
+];
+
+const WARNING_CODE_LABELS: [&str; 3] = [
+    "communication error",
+    "motor power supply too low",
+    "MCU overheating",
+];
 
 const fn make_crc8_table() -> [u8; 256] {
     let mut table = [0u8; 256];
@@ -206,6 +243,248 @@ pub fn find_raw_frame(buf: &[u8], read_len: usize) -> (Option<Vec<u8>>, Vec<u8>)
     (None, slice.to_vec())
 }
 
+/// Enforce daemon-level motor transmit guardrails before any byte hits `/dev/ttyS5`.
+///
+/// Always blocks:
+/// - Opcode `0x07` (motor flash write/save) on motor or broadcast addresses.
+/// - Opcode `0x06` sub-command `0x01` (RAM write) targeting factory calibration
+///   IDs (`0x09`, `0x0A`, `0x19`) or FAL enables (`0x5E`, `0x6E`).
+pub fn validate_motor_tx_safety(addr: u8, payload: &[u8]) -> Result<(), String> {
+    if !(is_motor_addr(addr) || addr == 0xFF) || payload.len() < 2 {
+        return Ok(());
+    }
+    let func = payload[1];
+    if func == FUNC_FLASH_PARAM {
+        return Err(
+            "blocked for safety: motor opcode 0x07 (flash parameter access) is forbidden"
+                .to_string(),
+        );
+    }
+    if func == FUNC_SYS_PARAM
+        && payload.len() >= 4
+        && payload[2] == SYS_PARAM_WRITE
+        && BLOCKED_WRITE_PARAM_IDS.contains(&payload[3])
+    {
+        return Err(format!(
+            "blocked for safety: writing motor param 0x{:02x} (calibration or FAL) is forbidden",
+            payload[3]
+        ));
+    }
+    Ok(())
+}
+
+/// Decoded reply frame (`f7 addr len status func payload... crc`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedFrame {
+    pub addr: u8,
+    pub status: u8,
+    pub func: u8,
+    pub payload: Vec<u8>,
+}
+
+pub fn parse_frame(rx: &[u8]) -> Result<ParsedFrame, String> {
+    if rx.len() < 6 {
+        return Err(format!("short reply ({} bytes)", rx.len()));
+    }
+    if rx[0] != PACK_HEAD {
+        return Err(format!("bad reply head 0x{:02x}", rx[0]));
+    }
+    if rx[2] < PACK_LEN_MIN || rx.len() != (rx[2] as usize) + 3 {
+        return Err(format!("bad reply length ({})", encode_hex(rx)));
+    }
+    if !check_crc(rx) {
+        return Err(format!("bad reply crc ({})", encode_hex(rx)));
+    }
+    Ok(ParsedFrame {
+        addr: rx[1],
+        status: rx[3],
+        func: rx[4],
+        payload: rx[5..rx.len() - 1].to_vec(),
+    })
+}
+
+fn decode_bits(mut mask: u32, labels: &[&str]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut bit = 0usize;
+    while mask != 0 {
+        if (mask & 1) != 0 {
+            if let Some(label) = labels.get(bit) {
+                out.push((*label).to_string());
+            } else {
+                out.push(format!("bit {bit}"));
+            }
+        }
+        mask >>= 1;
+        bit += 1;
+    }
+    out
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProtectionDetail {
+    pub status: u8,
+    pub stalled: bool,
+    pub faulted: bool,
+    pub warned: bool,
+    pub error_code: u32,
+    pub warning_code: u32,
+    pub errors: Vec<String>,
+    pub warnings: Vec<String>,
+    pub has_error: bool,
+}
+
+pub fn decode_protection(frame: &ParsedFrame) -> ProtectionDetail {
+    let mut err_bytes = [0u8; 4];
+    let mut warn_bytes = [0u8; 4];
+    let n_err = frame.payload.len().min(4);
+    err_bytes[..n_err].copy_from_slice(&frame.payload[..n_err]);
+    if frame.payload.len() > 4 {
+        let n_warn = (frame.payload.len() - 4).min(4);
+        warn_bytes[..n_warn].copy_from_slice(&frame.payload[4..4 + n_warn]);
+    }
+    let error_code = u32::from_le_bytes(err_bytes);
+    let warning_code = u32::from_le_bytes(warn_bytes);
+    ProtectionDetail {
+        status: frame.status,
+        stalled: (frame.status & 0x01) != 0,
+        faulted: (frame.status & 0x02) != 0,
+        warned: (frame.status & 0x04) != 0,
+        error_code,
+        warning_code,
+        errors: decode_bits(error_code, &ERROR_CODE_LABELS),
+        warnings: decode_bits(warning_code, &WARNING_CODE_LABELS),
+        has_error: error_code != 0,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ParamType {
+    Float,
+    Int16,
+    Uint16,
+    Int32,
+    Uint32,
+}
+
+impl ParamType {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ParamType::Float => "float",
+            ParamType::Int16 => "int16_t",
+            ParamType::Uint16 => "uint16_t",
+            ParamType::Int32 => "int32_t",
+            ParamType::Uint32 => "uint32_t",
+        }
+    }
+
+    pub fn width(self) -> usize {
+        match self {
+            ParamType::Int16 | ParamType::Uint16 => 2,
+            ParamType::Float | ParamType::Int32 | ParamType::Uint32 => 4,
+        }
+    }
+}
+
+pub fn parse_param_type(s: &str) -> Result<ParamType, String> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "float" | "f32" => Ok(ParamType::Float),
+        "int16_t" | "int16" | "i16" => Ok(ParamType::Int16),
+        "uint16_t" | "uint16" | "u16" => Ok(ParamType::Uint16),
+        "int32_t" | "int32" | "i32" | "int" => Ok(ParamType::Int32),
+        "uint32_t" | "uint32" | "u32" => Ok(ParamType::Uint32),
+        _ => Err(format!(
+            "invalid param type {s:?} (expected float, int16_t, uint16_t, int32_t, or uint32_t)"
+        )),
+    }
+}
+
+/// Default wire type for known configurable motor parameter IDs (`mot2_002_081`).
+pub fn default_param_type(pid: u8) -> ParamType {
+    match pid {
+        0x0A => ParamType::Int16,
+        0x0C | 0x42 | 0x43 | 0x5E | 0x6E | 0x7A | 0x80 | 0xAD | 0xC8 | 0xD9 => ParamType::Uint16,
+        _ => ParamType::Float,
+    }
+}
+
+pub fn encode_param_str(raw: &str, vtype: ParamType) -> Result<Vec<u8>, String> {
+    match vtype {
+        ParamType::Float => {
+            let v = raw
+                .trim()
+                .parse::<f32>()
+                .map_err(|_| format!("invalid float value {raw:?}"))?;
+            if !v.is_finite() {
+                return Err("float value must be finite".to_string());
+            }
+            Ok(v.to_le_bytes().to_vec())
+        }
+        ParamType::Int16 => {
+            let v = raw
+                .trim()
+                .parse::<i16>()
+                .map_err(|_| format!("invalid int16_t value {raw:?}"))?;
+            Ok(v.to_le_bytes().to_vec())
+        }
+        ParamType::Uint16 => {
+            let v = raw
+                .trim()
+                .parse::<u16>()
+                .map_err(|_| format!("invalid uint16_t value {raw:?}"))?;
+            Ok(v.to_le_bytes().to_vec())
+        }
+        ParamType::Int32 => {
+            let v = raw
+                .trim()
+                .parse::<i32>()
+                .map_err(|_| format!("invalid int32_t value {raw:?}"))?;
+            Ok(v.to_le_bytes().to_vec())
+        }
+        ParamType::Uint32 => {
+            let v = raw
+                .trim()
+                .parse::<u32>()
+                .map_err(|_| format!("invalid uint32_t value {raw:?}"))?;
+            Ok(v.to_le_bytes().to_vec())
+        }
+    }
+}
+
+pub fn decode_param_f64(payload: &[u8], vtype: ParamType) -> Result<f64, String> {
+    if payload == [SYS_PARAM_UNREADABLE] {
+        return Err("parameter not readable (0xaf)".to_string());
+    }
+    if payload.len() != vtype.width() {
+        return Err(format!(
+            "expected {} bytes for {}, got {} ({})",
+            vtype.width(),
+            vtype.as_str(),
+            payload.len(),
+            encode_hex(payload)
+        ));
+    }
+    Ok(match vtype {
+        ParamType::Float => f32::from_le_bytes(payload.try_into().unwrap()) as f64,
+        ParamType::Int16 => i16::from_le_bytes(payload.try_into().unwrap()) as f64,
+        ParamType::Uint16 => u16::from_le_bytes(payload.try_into().unwrap()) as f64,
+        ParamType::Int32 => i32::from_le_bytes(payload.try_into().unwrap()) as f64,
+        ParamType::Uint32 => u32::from_le_bytes(payload.try_into().unwrap()) as f64,
+    })
+}
+
+pub fn param_values_match(actual: f64, expected: f64, vtype: ParamType) -> bool {
+    match vtype {
+        ParamType::Float => {
+            let a = (actual as f32) as f64;
+            let b = (expected as f32) as f64;
+            let scale = a.abs().max(b.abs());
+            (a - b).abs() <= (1e-6_f64).max(1e-6_f64 * scale)
+        }
+        _ => actual == expected,
+    }
+}
+
 pub fn encode_hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -393,5 +672,52 @@ mod tests {
         assert!(decode_hex("0").is_err());
         assert!(decode_hex("0g").is_err());
         assert!(build_frame(0x81, &[0u8; 255]).is_err());
+    }
+
+    #[test]
+    fn safety_guardrails_block_flash_and_dangerous_ram_writes() {
+        // Flash opcode 0x07 always blocked on motor & broadcast addresses
+        assert!(validate_motor_tx_safety(0x81, &[0x00, 0x07, 0x06, 0x46]).is_err());
+        assert!(validate_motor_tx_safety(0x84, &[0x00, 0x07, 0x03]).is_err());
+        assert!(validate_motor_tx_safety(0xFF, &[0x00, 0x07, 0x05, 0x46, 0, 0, 0, 0]).is_err());
+
+        // Blocked calibration & FAL RAM writes rejected
+        for &pid in &BLOCKED_WRITE_PARAM_IDS {
+            assert!(
+                validate_motor_tx_safety(0x81, &[0x00, 0x06, 0x01, pid, 1, 0]).is_err(),
+                "expected param 0x{pid:02x} write to be blocked"
+            );
+            // Reading the same IDs is allowed!
+            assert!(validate_motor_tx_safety(0x81, &[0x00, 0x06, 0x02, pid]).is_ok());
+        }
+
+        // Safe RAM writes & apply allowed
+        assert!(
+            validate_motor_tx_safety(0x81, &[0x00, 0x06, 0x01, 0x46, 0x00, 0x00, 0xc8, 0x42])
+                .is_ok()
+        );
+        assert!(validate_motor_tx_safety(0x81, &[0x00, 0x06, 0x03]).is_ok());
+        // CFS traffic unaffected
+        assert!(validate_motor_tx_safety(0x01, &[0xFF, 0x07, 0x01]).is_ok());
+    }
+
+    #[test]
+    fn param_and_protection_decoders_match_python() {
+        let raw = encode_param_str("0.1", ParamType::Float).unwrap();
+        let val = decode_param_f64(&raw, ParamType::Float).unwrap();
+        assert!(param_values_match(val, 0.1, ParamType::Float));
+
+        assert_eq!(default_param_type(0x0A), ParamType::Int16);
+        assert_eq!(default_param_type(0x46), ParamType::Float);
+        assert_eq!(decode_param_f64(&[0x01, 0x00], ParamType::Int16).unwrap(), 1.0);
+        assert!(decode_param_f64(&[0xAF], ParamType::Float).is_err());
+
+        let faulted = build_frame(0x81, &[0x02, 0x0C, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).unwrap();
+        let parsed = parse_frame(&faulted).unwrap();
+        let det = decode_protection(&parsed);
+        assert!(det.has_error);
+        assert!(det.faulted);
+        assert_eq!(det.error_code, 0x100);
+        assert_eq!(det.errors, vec!["excessive position tracking error"]);
     }
 }

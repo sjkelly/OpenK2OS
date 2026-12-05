@@ -230,6 +230,7 @@ impl<T: BusTransport> BusController<T> {
                 params.timeout_ms, MAX_TIMEOUT_MS
             ));
         }
+        proto::validate_motor_tx_safety(params.addr, &params.payload)?;
 
         let frame = proto::build_frame(params.addr, &params.payload)?;
 

@@ -6,9 +6,10 @@ use std::sync::Arc;
 
 use k2busd::bus::{BusController, CheckMode, VERSION};
 use k2busd::client::{
-    ctl_close, ctl_ping, ctl_quiet, ctl_stats, ctl_xfer, parse_addr, parse_bool_word, parse_mode,
-    CtlXferArgs,
+    ctl_close, ctl_faults, ctl_param_read, ctl_param_write, ctl_ping, ctl_quiet, ctl_stats,
+    ctl_temps, ctl_xfer, parse_addr, parse_bool_word, parse_mode, parse_u8_id, CtlXferArgs,
 };
+use k2busd::proto::{default_param_type, parse_param_type, ParamType};
 use k2busd::server::{bind_unix_socket, serve, StopPipe, DEFAULT_SOCKET_PATH};
 
 const DEFAULT_SERIAL: &str = "/dev/ttyS5";
@@ -38,6 +39,10 @@ USAGE:
   k2busd ctl [--socket /var/run/k2busd.sock] close
   k2busd ctl [--socket /var/run/k2busd.sock] quiet <on|off> [--ttl-ms MS]
   k2busd ctl [--socket /var/run/k2busd.sock] xfer <addr> <hex> [OPTIONS]
+  k2busd ctl [--socket /var/run/k2busd.sock] faults [x|y|z|z1|addr...]
+  k2busd ctl [--socket /var/run/k2busd.sock] temps [x|y|z|z1|addr...]
+  k2busd ctl [--socket /var/run/k2busd.sock] param read <motor|addr> <id> [--type TYPE]
+  k2busd ctl [--socket /var/run/k2busd.sock] param write <motor|addr> <id> <val> [--type TYPE]
 
 XFER OPTIONS:
   --read-len N       Maximum reply frame length (default: 64)
@@ -45,7 +50,8 @@ XFER OPTIONS:
   --mode MODE        strict | log | off (default: strict)
   --retry            Force one retry on empty reply
   --no-retry         Disable automatic read retry
-  --force            Allow xfer while quiet mode is active"
+  --force            Allow xfer while quiet mode is active
+  --type TYPE        Param wire type: float|int16_t|uint16_t|int32_t|uint32_t"
 }
 
 fn main() {
@@ -177,6 +183,7 @@ fn run_ctl(args: &[String]) -> Result<(), String> {
     let mut retry: Option<bool> = None;
     let mut force = false;
     let mut ttl_ms: Option<u64> = None;
+    let mut param_type: Option<ParamType> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -205,6 +212,10 @@ fn run_ctl(args: &[String]) -> Result<(), String> {
                         .map_err(|_| format!("invalid --ttl-ms {s:?}"))?,
                 );
             }
+            "--type" => {
+                let s = next_arg(args, &mut i, "--type")?;
+                param_type = Some(parse_param_type(s)?);
+            }
             other if other.starts_with('-') => {
                 return Err(format!("unknown ctl option {other:?}"));
             }
@@ -216,7 +227,12 @@ fn run_ctl(args: &[String]) -> Result<(), String> {
     let sub = positional
         .first()
         .map(|s| s.as_str())
-        .ok_or_else(|| format!("missing ctl subcommand (ping|stats|xfer|quiet|close)\n\n{}", usage()))?;
+        .ok_or_else(|| {
+            format!(
+                "missing ctl subcommand (ping|stats|xfer|quiet|close|faults|temps|param)\n\n{}",
+                usage()
+            )
+        })?;
 
     let resp = match sub {
         "ping" => ctl_ping(&socket)?,
@@ -227,6 +243,61 @@ fn run_ctl(args: &[String]) -> Result<(), String> {
                 .get(1)
                 .ok_or_else(|| "usage: k2busd ctl quiet <on|off> [--ttl-ms MS]".to_string())?;
             ctl_quiet(&socket, parse_bool_word(val)?, ttl_ms)?
+        }
+        "faults" => {
+            let addrs: Vec<u8> = if positional.len() > 1 {
+                positional[1..]
+                    .iter()
+                    .map(|a| parse_addr(a))
+                    .collect::<Result<Vec<_>, _>>()?
+            } else {
+                vec![0x81, 0x82, 0x83, 0x84]
+            };
+            ctl_faults(&socket, &addrs, timeout_ms, force)?
+        }
+        "temps" => {
+            let addrs: Vec<u8> = if positional.len() > 1 {
+                positional[1..]
+                    .iter()
+                    .map(|a| parse_addr(a))
+                    .collect::<Result<Vec<_>, _>>()?
+            } else {
+                vec![0x81, 0x82, 0x83, 0x84]
+            };
+            ctl_temps(&socket, &addrs, timeout_ms, force)?
+        }
+        "param" => {
+            let action = positional
+                .get(1)
+                .map(|s| s.as_str())
+                .ok_or_else(|| {
+                    "usage: k2busd ctl param <read|write> <motor|addr> <id> [value] [--type TYPE]"
+                        .to_string()
+                })?;
+            let addr_str = positional
+                .get(2)
+                .ok_or_else(|| "missing motor address (e.g. x, y, z, z1, 0x81)".to_string())?;
+            let id_str = positional
+                .get(3)
+                .ok_or_else(|| "missing parameter id (e.g. 70 or 0x46)".to_string())?;
+            let addr = parse_addr(addr_str)?;
+            let pid = parse_u8_id(id_str)?;
+            let vtype = param_type.unwrap_or_else(|| default_param_type(pid));
+            match action {
+                "read" => ctl_param_read(&socket, addr, pid, vtype, timeout_ms, force)?,
+                "write" => {
+                    let val_str = positional
+                        .get(4)
+                        .ok_or_else(|| "usage: k2busd ctl param write <motor|addr> <id> <val>"
+                            .to_string())?;
+                    ctl_param_write(&socket, addr, pid, val_str, vtype, timeout_ms, force)?
+                }
+                other => {
+                    return Err(format!(
+                        "unknown param action {other:?} (expected read or write)"
+                    ))
+                }
+            }
         }
         "xfer" => {
             let addr_str = positional

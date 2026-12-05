@@ -533,3 +533,132 @@ fn serial_port_configures_raw_termios_and_exclusive_lock() {
     let reopened = SerialPort::open(&pty.slave_path, 230400);
     assert!(reopened.is_ok());
 }
+
+#[test]
+fn daemon_blocks_unsafe_writes_and_serves_ctl_param_faults_temps() {
+    use crate::client::{ctl_faults, ctl_param_read, ctl_param_write, ctl_temps};
+    use crate::proto::ParamType;
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    let dir = temp_dir("guardrails-ctl");
+    let sock = dir.join("k2busd.sock");
+    let pty = Arc::new(PtyPair::open().expect("openpty"));
+    let mut daemon = RunningDaemon::start(&pty.slave_path, sock.clone());
+
+    let stop_m = Arc::new(AtomicBool::new(false));
+    let stop_cl = Arc::clone(&stop_m);
+    let pty_cl = Arc::clone(&pty);
+    let ram = Arc::new(Mutex::new(HashMap::<u8, Vec<u8>>::from([(
+        0x46,
+        100.0_f32.to_le_bytes().to_vec(),
+    )])));
+    let ram_cl = Arc::clone(&ram);
+    let tx_seen = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+    let tx_cl = Arc::clone(&tx_seen);
+
+    let m = thread::spawn(move || {
+        let mut staged = HashMap::<u8, Vec<u8>>::new();
+        while !stop_cl.load(Ordering::Acquire) {
+            if let Some(req) = pty_cl.read_frame(Duration::from_millis(50)) {
+                tx_cl.lock().unwrap().push(req.clone());
+                let addr = req[1];
+                let func = req[4];
+                let payload = &req[5..req.len() - 1];
+                let rep = match (func, payload.first().copied()) {
+                    (0x0C, Some(0x0B)) => {
+                        proto::build_frame(addr, &[0x00, 0x0C, 0, 0, 0, 0, 0, 0, 0, 0]).unwrap()
+                    }
+                    (0x08, Some(0x11)) => {
+                        let mut p = vec![0x00, 0x08];
+                        p.extend_from_slice(&48.5_f32.to_le_bytes());
+                        proto::build_frame(addr, &p).unwrap()
+                    }
+                    (0x06, Some(0x02)) if payload.len() >= 2 => {
+                        let pid = payload[1];
+                        let guard = ram_cl.lock().unwrap();
+                        if let Some(bytes) = guard.get(&pid) {
+                            let mut p = vec![0x00, 0x06];
+                            p.extend_from_slice(bytes);
+                            proto::build_frame(addr, &p).unwrap()
+                        } else {
+                            proto::build_frame(addr, &[0x00, 0x06, 0xAF]).unwrap()
+                        }
+                    }
+                    (0x06, Some(0x01)) if payload.len() >= 2 => {
+                        let pid = payload[1];
+                        let val = payload[2..].to_vec();
+                        staged.insert(pid, val.clone());
+                        let mut p = vec![0x00, 0x06];
+                        p.extend_from_slice(&val);
+                        proto::build_frame(addr, &p).unwrap()
+                    }
+                    (0x06, Some(0x03)) => {
+                        let mut guard = ram_cl.lock().unwrap();
+                        for (k, v) in staged.drain() {
+                            guard.insert(k, v);
+                        }
+                        proto::build_frame(addr, &[0x00, 0x06, 0x01]).unwrap()
+                    }
+                    _ => continue,
+                };
+                pty_cl.write_all(&rep);
+            }
+        }
+    });
+
+    // 1. Flash opcode 0x07 & blocked RAM writes (0x09, 0x5e) are blocked BEFORE TX
+    for bad_hex in ["000703", "000705460000c842", "0006015e0100", "0006010900000000"] {
+        let resp = ctl_xfer(
+            &sock,
+            &CtlXferArgs {
+                addr: 0x81,
+                payload_hex: bad_hex.into(),
+                read_len: 64,
+                timeout_ms: 200,
+                mode: CheckMode::Strict,
+                retry: Some(false),
+                force: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(resp["ok"], false, "expected {bad_hex} to be blocked");
+        assert!(
+            resp["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("blocked for safety"),
+            "unexpected error for {bad_hex}: {resp}"
+        );
+    }
+    assert!(
+        tx_seen.lock().unwrap().is_empty(),
+        "blocked frames must never hit the serial bus"
+    );
+
+    // 2. ctl_faults & ctl_temps
+    let faults = ctl_faults(&sock, &[0x81], 300, false).unwrap();
+    assert_eq!(faults["ok"], true);
+    assert_eq!(faults["motors"]["x"]["has_error"], false);
+
+    let temps = ctl_temps(&sock, &[0x81], 300, false).unwrap();
+    assert_eq!(temps["ok"], true);
+    assert_eq!(temps["motors"]["x"]["temp_c"], 48.5);
+
+    // 3. ctl_param_read & ctl_param_write (apply + readback verify)
+    let r1 = ctl_param_read(&sock, 0x81, 0x46, ParamType::Float, 300, false).unwrap();
+    assert_eq!(r1["value"], 100.0);
+
+    let w1 = ctl_param_write(&sock, 0x81, 0x46, "300", ParamType::Float, 300, false).unwrap();
+    assert_eq!(w1["ok"], true);
+    assert_eq!(w1["verified"], true);
+    assert_eq!(w1["value"], 300.0);
+
+    // Blocked write rejected via ctl_param_write too
+    assert!(ctl_param_write(&sock, 0x81, 0x5E, "1", ParamType::Uint16, 300, false).is_err());
+
+    stop_m.store(true, Ordering::SeqCst);
+    daemon.stop();
+    m.join().unwrap();
+    let _ = fs::remove_dir_all(&dir);
+}
