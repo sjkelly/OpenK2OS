@@ -932,4 +932,52 @@ mod tests {
             res.best_pa
         );
     }
+
+    #[test]
+    fn pa_nested_08mm_nozzle_wide_bead_and_narrow_low_pa_sweep() {
+        let true_pa = 0.023;
+        let pas = [0.005, 0.011, 0.017, 0.023, 0.029, 0.035, 0.041];
+        let ppm = 20.0;
+        let pair_mm = 3.2;
+        let fast_mm = 10.0;
+        let mut cands = Vec::new();
+        for (idx, &k) in pas.iter().enumerate() {
+            let mut img = crate::synth::render_pa_nested_hairpin_w(
+                480,
+                360,
+                k,
+                true_pa,
+                ppm,
+                pair_mm,
+                fast_mm,
+                0.92,
+                [8.0, 8.0, 10.0],
+                [215.0, 165.0, 55.0],
+                -0.6,
+                false,
+                1200 + idx as u64,
+            );
+            crate::synth::inject_pei_specular_glints(&mut img, 1250 + idx as u64, 65.0);
+            let m = analyze_pa_nested_single(k, "n08.png", &img, pair_mm, fast_mm, false, None);
+            assert!(m.valid, "0.8mm nested PA={k} invalid: {:?}", m.reason);
+            let est_ppm = m.px_per_mm.unwrap_or(0.0);
+            assert!(
+                (est_ppm - ppm).abs() / ppm < 0.05,
+                "0.8mm nested PA={k} bad px_per_mm={est_ppm:.2}"
+            );
+            let est_w_mm = m.steady_width_px / est_ppm;
+            assert!(
+                (est_w_mm - 0.92).abs() < 0.12,
+                "0.8mm steady width mismatch: {est_w_mm:.3} mm"
+            );
+            cands.push(m);
+        }
+        let res = analyze_pa_sweep(cands);
+        assert!(res.ok, "0.8mm nested PA sweep failed: {:?}", res.reason);
+        assert!(
+            (res.best_pa - true_pa).abs() < 0.004,
+            "0.8mm expected ~{true_pa:.4}, got {:.4}",
+            res.best_pa
+        );
+    }
 }

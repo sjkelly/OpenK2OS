@@ -291,6 +291,102 @@ class K2NozzleCamTest(unittest.TestCase):
             self.assertIn('BED_MESH_PROFILE LOAD=default', joined)
             self.assertIn('BED_MESH_PROFILE REMOVE=_nozzle_cam_tmp', joined)
 
+    def test_08mm_nozzle_scaling_and_loadcell_sensor_fusion(self):
+        with tempfile.TemporaryDirectory() as td:
+            gpio = pathlib.Path(td) / "value"
+            gpio.write_text("1\n", encoding="utf-8")
+            p = FakePrinter()
+            p.objs['extruder'] = types.SimpleNamespace(
+                nozzle_diameter=0.8,
+                get_status=lambda _t: {'pressure_advance': 0.0775, 'smooth_time': 0.02},
+            )
+            p.objs['hark_flow_cal'] = types.SimpleNamespace(
+                get_status=lambda _t: {
+                    'last': {'cap': 24.0, 'knee': 27.0, 'temperature': 220.0}
+                }
+            )
+            p.objs['pa_tester'] = types.SimpleNamespace(
+                get_status=lambda _t: {
+                    'last_pressure_advance': 0.020,
+                    'last_measured_pressure_advance': [0.019, 0.021],
+                }
+            )
+            p.objs['pa_pressure_log'] = types.SimpleNamespace()
+            cam = nc.K2NozzleCam(FakeConfig(p, {'gpio_value': str(gpio), 'output_dir': td}))
+            calls = []
+
+            def fake_run(args, timeout=None):
+                calls.append(list(args))
+                if args[0] == 'capture':
+                    return {'ok': True, 'width': 1600, 'height': 1200, 'bytes': 1000, 'stats': {}}
+                return {
+                    'ok': True,
+                    'best_pa': 0.024,
+                    'zero_crossing_pa': 0.0235,
+                    'min_score_pa': 0.0245,
+                    'confidence': 0.90,
+                    'bulge_correlation': -0.97,
+                    'candidates': [
+                        {'pa': 0.006, 'valid': True, 'bulge_index': 0.20, 'width_rmse': 0.21,
+                         'gap_penalty': 0.0, 'steady_width_px': 46.0, 'px_per_mm': 50.0,
+                         'contrast_snr': 35.0, 'score': 0.25},
+                        {'pa': 0.024, 'valid': True, 'bulge_index': 0.00, 'width_rmse': 0.03,
+                         'gap_penalty': 0.0, 'steady_width_px': 46.0, 'px_per_mm': 50.0,
+                         'contrast_snr': 35.0, 'score': 0.03},
+                        {'pa': 0.042, 'valid': True, 'bulge_index': -0.22, 'width_rmse': 0.23,
+                         'gap_penalty': 0.0, 'steady_width_px': 46.0, 'px_per_mm': 50.0,
+                         'contrast_snr': 35.0, 'score': 0.28},
+                    ],
+                }
+
+            cam._run_k2vision = fake_run
+            gcmd = FakeGcmd({'SLOT': 'E', 'COUNT': '7', 'PRINT': '1', 'SAVE': '0'})
+            cam.cmd_PA_FUSED(gcmd)
+            joined = '\n'.join(p.gcode.scripts)
+            # Load-cell flow + static PA ran over chute BEFORE 140 C cool-wipe
+            self.assertIn('FLOW_CAL_RUN APPLY=0', joined)
+            self.assertIn('PA_GAUGE_SETUP SRC=0', joined)
+            self.assertIn('TEST_PRESSURE_ADVANCE METHOD=step_response SLOW_FLOW=2.0 HIGH_FLOW=14.0', joined)
+            self.assertLess(joined.index('TEST_PRESSURE_ADVANCE'), joined.index('MAXIMUM=140'))
+            self.assertIn('G4 P6000', joined)
+            # 0.8 mm nozzle geometry: pair_spacing=3.200 mm, lz=0.36 mm
+            self.assertIn('G1 Z0.36 F900', joined)
+            an_args = calls[-1]
+            self.assertEqual(an_args[0], 'analyze-pa')
+            self.assertIn('3.200', an_args)
+            # Auto-bracketed around load-cell prior 0.020 * 1.00 = 0.020 (step 0.006 -> 0.002..0.038)
+            sample_pas = [float(an_args[i + 1].split('=')[0])
+                          for i, a in enumerate(an_args) if a == '--sample']
+            self.assertEqual(len(sample_pas), 7)
+            self.assertLess(sample_pas[0], 0.010)
+            self.assertGreater(sample_pas[-1], 0.030)
+            self.assertLess(sample_pas[-1], 0.050)
+            # Fusion & optical squish telemetry populated
+            self.assertEqual(cam.last_pa['nozzle_diameter'], 0.8)
+            self.assertAlmostEqual(cam.last_pa['measured_width_mm'], 0.92, places=2)
+            self.assertAlmostEqual(cam.last_pa['squish_ratio'], 1.00, places=2)
+            fusion = cam.last_pa['fusion']
+            self.assertAlmostEqual(fusion['loadcell_pa_raw'], 0.020, places=4)
+            self.assertAlmostEqual(fusion['empirical_scale'], 1.20, places=2)
+            self.assertEqual(fusion['sensor_agreement'], 'strong')
+            self.assertAlmostEqual(fusion['flow_cap_mm3s'], 24.0, places=1)
+            # Flow cal also scales to 0.8 mm (pitch=3.6, target_w=0.90, line_spacing=0.78)
+            calls.clear()
+            cam._run_k2vision = lambda args, timeout=None: (
+                calls.append(list(args)) or (
+                    {'ok': True, 'width': 1600, 'height': 1200, 'bytes': 1000, 'stats': {}}
+                    if args[0] == 'capture'
+                    else {'ok': True, 'best_flow_ratio': 0.98, 'confidence': 0.85,
+                          'r_squared': None, 'candidates': []}
+                )
+            )
+            cam.cmd_FLOW_CAL(FakeGcmd({'SLOT': 'E', 'MODE': 'patch', 'COUNT': '3', 'PRINT': '0'}))
+            flow_args = calls[-1]
+            self.assertEqual(flow_args[0], 'analyze-flow')
+            self.assertIn('0.780', flow_args)
+            self.assertIn('3.600', flow_args)
+            self.assertIn('0.900', flow_args)
+
 
 if __name__ == "__main__":
     unittest.main()

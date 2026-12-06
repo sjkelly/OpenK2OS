@@ -104,14 +104,19 @@ on Creality's own profile and changes only the start G-code, the
 filament-change G-code and the connection.
 
 1. In OrcaSlicer, add Creality's printer if it is not there yet: **Creality
-   K2** or **Creality K2 Plus**, 0.4 nozzle (printer list > Add/Remove
-   printers). The profile builds on it and does not import without it.
+   K2** or **Creality K2 Plus**, 0.4 nozzle (or 0.8 nozzle; printer list >
+   Add/Remove printers). The profile builds on it and does not import without it.
 2. Download the profile for your printer:
-   [Creality K2 OpenKlipper.json](../orca/Creality%20K2%20OpenKlipper.json) or
-   [Creality K2 Plus OpenKlipper.json](../orca/Creality%20K2%20Plus%20OpenKlipper.json)
+   [Creality K2 OpenKlipper.json](../orca/Creality%20K2%20OpenKlipper.json),
+   [Creality K2 Plus OpenKlipper.json](../orca/Creality%20K2%20Plus%20OpenKlipper.json),
+   or for a 0.8 mm nozzle
+   [Creality K2 Plus 0.8 nozzle OpenKlipper.json](../orca/Creality%20K2%20Plus%200.8%20nozzle%20OpenKlipper.json)
+   + [0.32mm Optimal @Creality K2 Plus 0.8 nozzle OpenKlipper.json](../orca/0.32mm%20Optimal%20%40Creality%20K2%20Plus%200.8%20nozzle%20OpenKlipper.json)
    (on GitHub, open it and press the download button, "Download raw file").
 3. **File > Import > Import Configs**, pick the file. "Creality K2
-   OpenKlipper" (or K2 Plus) is now in the printer list: select it.
+   OpenKlipper" (or K2 Plus) is now in the printer list: select it. In your
+   process profile, turn **Accel to decel** off (`accel_to_decel_enable = 0`)
+   so OrcaSlicer does not emit deprecated `ACCEL_TO_DECEL` overrides.
 4. Click the Wi-Fi icon next to the printer name and replace `PRINTER-IP`
    with your printer's IP address, keeping `:7126`. **Test**, then **OK**.
 

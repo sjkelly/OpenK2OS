@@ -417,6 +417,39 @@ pub fn render_pa_nested_hairpin(
     flip_y: bool,
     seed: u64,
 ) -> RgbImage {
+    render_pa_nested_hairpin_w(
+        width,
+        height,
+        pa,
+        true_pa,
+        px_per_mm,
+        pair_spacing_mm,
+        fast_len_mm,
+        0.50,
+        bed_rgb,
+        fil_rgb,
+        cam_rot_deg,
+        flip_y,
+        seed,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_pa_nested_hairpin_w(
+    width: usize,
+    height: usize,
+    pa: f64,
+    true_pa: f64,
+    px_per_mm: f64,
+    pair_spacing_mm: f64,
+    fast_len_mm: f64,
+    line_width_mm: f64,
+    bed_rgb: [f64; 3],
+    fil_rgb: [f64; 3],
+    cam_rot_deg: f64,
+    flip_y: bool,
+    seed: u64,
+) -> RgbImage {
     let mut img = make_pei_bed(width, height, bed_rgb, 6.0, seed);
     let err = (true_pa - pa) / 0.04; // >0 under-PA, <0 over-PA
     let cx = width as f64 * 0.5;
@@ -424,7 +457,7 @@ pub fn render_pa_nested_hairpin(
     let half_pair = 0.5 * pair_spacing_mm * px_per_mm;
     let half_fast = 0.5 * fast_len_mm;
     let slope = cam_rot_deg.to_radians().tan();
-    let hw_nom = 0.25 * px_per_mm; // 0.50 mm nominal line width
+    let hw_nom = 0.5 * line_width_mm * px_per_mm;
     let edge_px = 1.6;
 
     // Deliberately inject asymmetric left-right & top-bottom lighting tilt to verify

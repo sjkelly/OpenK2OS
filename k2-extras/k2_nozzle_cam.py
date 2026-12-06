@@ -10,12 +10,15 @@
 #   NOZZLE_CAM_SNAPSHOT [X=] [Y=] [Z=] [NAME=latest] [WARMUP=5] [EXPOSURE=]
 #   NOZZLE_CAM_FOCUS_SWEEP [X=175] [Y=175] [ZS=2,4,6,8,10,12,15] [EXPOSURE=]
 #   NOZZLE_CAM_CALIBRATE_OFFSET [SLOT=E] [TEMP=] [BED=] [X=175] [Y=175]
-#       [SPACING=6.0] [Z=] [PRINT=1] [EXPOSURE=]
+#       [SPACING=6.0] [Z=] [NOZZLE=] [PRINT=1] [EXPOSURE=]
 #   NOZZLE_CAM_PA_CAL [SLOT=E] [MODE=nested|chevron] [TEMP=] [BED=] [START=]
-#       [STEP=0.015] [COUNT=7] [SLOW_SPEED=20] [SPEED=95] [ACCEL=5000] [SCV=1.0]
-#       [SMOOTH_TIME=0.02] [X=] [Y=] [Z=] [PRINT=1] [SAVE=0] [EXPOSURE=]
+#       [STEP=] [COUNT=7] [SLOW_SPEED=] [SPEED=] [ACCEL=5000] [SCV=1.0]
+#       [SMOOTH_TIME=0.02] [NOZZLE=] [USE_LOADCELL=0] [MEASURE_FLOW=0]
+#       [X=] [Y=] [Z=] [PRINT=1] [SAVE=0] [EXPOSURE=]
+#   NOZZLE_CAM_PA_FUSED [SLOT=E] [TEMP=] [BED=] [COUNT=7] [NOZZLE=]
+#       [MEASURE_FLOW=1] [X=] [Y=] [Z=] [SAVE=0] [EXPOSURE=]
 #   NOZZLE_CAM_FLOW_CAL [SLOT=E] [MODE=lines|patch] [TEMP=] [BED=] [BASE=]
-#       [STEP=0.03] [COUNT=7] [X=] [Y=] [Z=] [PRINT=1] [SAVE=0] [EXPOSURE=]
+#       [STEP=0.03] [COUNT=7] [NOZZLE=] [X=] [Y=] [Z=] [PRINT=1] [SAVE=0] [EXPOSURE=]
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
 import json
@@ -113,7 +116,10 @@ class K2NozzleCam:
             desc="Print 2 alignment dots and calibrate nozzle-camera offset & scale")
         self.gcode.register_command(
             'NOZZLE_CAM_PA_CAL', self.cmd_PA_CAL,
-            desc="Print 90-deg chevrons and optically calibrate pressure advance")
+            desc="Print nested speed-change hairpins (or chevrons) and optically calibrate PA")
+        self.gcode.register_command(
+            'NOZZLE_CAM_PA_FUSED', self.cmd_PA_FUSED,
+            desc="Fused load-cell + nozzle-camera PA & flow-limit calibration")
         self.gcode.register_command(
             'NOZZLE_CAM_FLOW_CAL', self.cmd_FLOW_CAL,
             desc="Print flow test lines/patches and optically calibrate flow ratio")
@@ -195,6 +201,179 @@ class K2NozzleCam:
             if not st.get('filament_detected', False):
                 raise self.printer.command_error(
                     "%s needs filament loaded in the toolhead" % cmd_name)
+
+    def _get_nozzle_diameter(self, gcmd=None):
+        """Resolve installed nozzle diameter from NOZZLE= param, [extruder], or configfile."""
+        if gcmd is not None:
+            override = gcmd.get_float('NOZZLE', None, minval=0.2, maxval=1.2)
+            if override is not None:
+                return float(override)
+        ext = self.printer.lookup_object('extruder', None)
+        if ext is not None:
+            nd = getattr(ext, 'nozzle_diameter', None)
+            if nd is not None:
+                return _clamp(float(nd), 0.2, 1.2)
+        cf = self.printer.lookup_object('configfile', None)
+        if cf is not None:
+            settings = cf.get_status(self.reactor.monotonic()).get('settings', {}) or {}
+            nd = (settings.get('extruder') or {}).get('nozzle_diameter')
+            if nd is not None:
+                return _clamp(float(nd), 0.2, 1.2)
+        return 0.4
+
+    def _cached_flow_cap(self, temp):
+        """Return a recent load-cell max-flow cap (mm^3/s) if measured near `temp`."""
+        fc = self.printer.lookup_object('hark_flow_cal', None)
+        if fc is None:
+            return None, None
+        last = fc.get_status(self.reactor.monotonic()).get('last', {}) or {}
+        l_temp = last.get('temperature')
+        if l_temp is not None and abs(float(l_temp) - float(temp)) > 15.0:
+            return None, None
+        cap = last.get('cap')
+        if cap is None:
+            cap = last.get('at_least')
+        knee = last.get('knee')
+        return (float(cap) if cap is not None and float(cap) > 4.0 else None,
+                float(knee) if knee is not None else None)
+
+    def _prior_pa_scale(self, material, nozzle_d):
+        """Initial chute-to-bed PA scale prior before optical verification."""
+        if nozzle_d <= 0.48:
+            mac = self.printer.lookup_object('gcode_macro _PA_STATIC_SAVE', None)
+            if mac is not None:
+                v = mac.get_status(self.reactor.monotonic())
+                mats = v.get('scale_material', {}) or {}
+                m = (material or '').upper()
+                if m in mats:
+                    return float(mats[m])
+                return float(v.get('scale', 1.0))
+            return 1.34 if (material or '').upper() == 'PLA' else 1.13
+        # Larger orifices (0.6-0.8+ mm) have much lower 1/d^4 hydraulic backpressure
+        # difference between free-air chute extrusion and on-bed printing (~1.0x vs 1.34x).
+        return 1.00
+
+    def _run_loadcell_chute_phase(self, gcmd, slot, temp, nozzle_d,
+                                  measure_flow=False, measure_pa=False):
+        """Run optional load-cell max-flow ramp and/or static PA step-response over the
+        rear purge chute while the hotend is already heated before the 140 C cool-wipe."""
+        out = {
+            'flow_cap': None,
+            'flow_knee': None,
+            'pa_raw': None,
+            'pa_steps': [],
+            'pa_spread': None,
+            'pa_error': None,
+            'flow_error': None,
+        }
+        if not measure_flow and not measure_pa:
+            return out
+
+        cfs = self.printer.lookup_object('k2_cfs', None)
+        has_act = cfs is not None and getattr(cfs, 'allow_actuation', False)
+        cfs_fitted = bool(
+            cfs is not None
+            and cfs.get_status(self.reactor.monotonic()).get('fitted', False))
+        feed_armed = False
+        try:
+            if has_act:
+                self.gcode.run_script_from_command("CFS_PURGE_POSITION CONFIRM=1")
+                if cfs_fitted and slot and slot != 'E':
+                    self.gcode.run_script_from_command(
+                        "CFS_FEED_START SLOT=%s CONFIRM=1" % slot)
+                    feed_armed = True
+
+            if measure_flow:
+                fc = self.printer.lookup_object('hark_flow_cal', None)
+                if fc is None:
+                    out['flow_error'] = 'hark_flow_cal not configured'
+                else:
+                    try:
+                        self.gcode.run_script_from_command(
+                            "M106 S0\nM83\nG1 E10.0 F300\nM400\nFLOW_CAL_RUN APPLY=0")
+                        last = fc.get_status(self.reactor.monotonic()).get('last', {}) or {}
+                        cap = last.get('cap')
+                        if cap is None:
+                            cap = last.get('at_least')
+                        if cap is not None and float(cap) > 4.0:
+                            out['flow_cap'] = float(cap)
+                        if last.get('knee') is not None:
+                            out['flow_knee'] = float(last['knee'])
+                    except Exception as e:
+                        out['flow_error'] = str(e)
+                        gcmd.respond_info(
+                            "Nozzle cam sensor fusion: load-cell flow test failed (%s); "
+                            "using nozzle-scaled default flow budget" % e)
+
+            if measure_pa:
+                pt = self.printer.lookup_object('pa_tester', None)
+                if pt is None:
+                    out['pa_error'] = 'pa_tester not configured'
+                else:
+                    q_cap = out['flow_cap']
+                    if q_cap is None:
+                        q_cap, _ = self._cached_flow_cap(temp)
+                    # Always keep SLOW_FLOW=2.0 so the gauge sees a >=5x pressure step
+                    # (4->10 mm^3/s drops signal step 3x on a 0.8 mm nozzle).
+                    lc_slow = gcmd.get_float('LC_SLOW_FLOW', 2.0, above=0.5, maxval=6.0)
+                    default_lc_high = 10.0
+                    if q_cap is not None:
+                        default_lc_high = round(
+                            _clamp(q_cap * 0.95, max(10.0, lc_slow * 4.0), 14.0), 1)
+                    lc_high = gcmd.get_float(
+                        'LC_HIGH_FLOW', default_lc_high, above=lc_slow + 2.0, maxval=30.0)
+                    lc_reps = gcmd.get_int('LC_REPS', 0, minval=0, maxval=30)
+                    try:
+                        cmds = ["M106 S0", "M83", "G1 E10.0 F300", "M400"]
+                        if self.printer.lookup_object('pa_pressure_log', None) is not None:
+                            cmds.append("PA_GAUGE_SETUP SRC=0")
+                        rep_arg = (" TEST_REPETITIONS=%d" % lc_reps) if lc_reps > 0 else ""
+                        cmds.append(
+                            "TEST_PRESSURE_ADVANCE METHOD=step_response "
+                            "SLOW_FLOW=%.1f HIGH_FLOW=%.1f%s"
+                            % (lc_slow, lc_high, rep_arg))
+                        self.gcode.run_script_from_command('\n'.join(cmds))
+                        pst = pt.get_status(self.reactor.monotonic()) or {}
+                        pa_raw = pst.get('last_pressure_advance')
+                        steps = list(pst.get('last_measured_pressure_advance') or [])
+                        spread = (max(steps) - min(steps)) if len(steps) > 1 else 0.0
+                        if pa_raw is not None:
+                            pa_f = float(pa_raw)
+                            if 0.004 <= pa_f <= 0.25 and spread <= 0.06:
+                                out['pa_raw'] = pa_f
+                                out['pa_steps'] = [round(float(s), 4) for s in steps]
+                                out['pa_spread'] = round(float(spread), 4)
+                            else:
+                                out['pa_error'] = (
+                                    "implausible load-cell PA %.4f (spread %.4f)"
+                                    % (pa_f, spread))
+                                gcmd.respond_info(
+                                    "Nozzle cam sensor fusion: %s; ignoring prior"
+                                    % out['pa_error'])
+                        else:
+                            out['pa_error'] = 'no PA result'
+                    except Exception as e:
+                        out['pa_error'] = str(e)
+                        gcmd.respond_info(
+                            "Nozzle cam sensor fusion: load-cell PA prior failed (%s); "
+                            "continuing with optical sweep" % e)
+        finally:
+            try:
+                self.gcode.run_script_from_command("M83\nG1 E-1.2 F1800\nM400")
+            except Exception:
+                pass
+            if feed_armed:
+                try:
+                    self.gcode.run_script_from_command(
+                        "CFS_FEED_STOP\nCFS_PRELOAD ENABLE=1")
+                except Exception:
+                    pass
+            if has_act:
+                try:
+                    self.gcode.run_script_from_command("NOZZLE_WIPE CONFIRM=1")
+                except Exception:
+                    pass
+        return out
 
     def _first_layer_z_comp(self, temp, material=''):
         """Match START_PRINT's first-layer thermal Z compensation."""
@@ -325,10 +504,12 @@ class K2NozzleCam:
             "NOZZLE_WIPE CONFIRM=1\n"
             % float(purge_mm))
 
-    def _prepare_print_surface(self, bed, temp, force_z_tap=False, mesh_area=None):
-        """Heat, purge over chute, run a clean 140 C nozzle-tap Z home + Z_TILT,
-        and probe a fast 3x3 local bed mesh over `mesh_area` so first-layer squish
-        is exact (<0.01 mm) even if the PEI sheet was moved or `default` mesh is stale."""
+    def _prepare_print_surface(self, bed, temp, force_z_tap=False, mesh_area=None,
+                               chute_hook=None):
+        """Heat, purge over chute, run optional hot-chute load-cell hook, run a clean
+        140 C nozzle-tap Z home + Z_TILT, and probe a fast 3x3 local bed mesh over
+        `mesh_area` so first-layer squish is exact (<0.01 mm) even if the PEI sheet
+        was moved or `default` mesh is stale."""
         self.gcode.run_script_from_command(
             "SET_GCODE_OFFSET Z=0\nM107\nM140 S%.1f\nM104 S140\n" % float(bed))
         th = self._ensure_homed_and_mesh(skip_z_tilt=True)
@@ -337,6 +518,8 @@ class K2NozzleCam:
             "TEMPERATURE_WAIT SENSOR=heater_bed MINIMUM=%.1f\nM109 S%.1f\n"
             % (max(float(bed) - 2.0, 20.0), float(temp)))
         self._chute_purge()
+        if chute_hook is not None:
+            chute_hook()
 
         if force_z_tap or not self._clean_z_done or mesh_area is not None:
             cfs = self.printer.lookup_object('k2_cfs', None)
@@ -375,15 +558,18 @@ class K2NozzleCam:
             self._clean_z_done = True
             self.gcode.run_script_from_command("G90\nG1 Z15.0 F600\nM400")
             if has_wipe:
-                # Reheat over the rear chute so zero ooze can drip onto the bed
+                # Reheat over the rear chute with a 6 s thermal settle so PID reheat
+                # overshoot decays before printing PA[0].
                 self.gcode.run_script_from_command(
                     "CFS_PURGE_POSITION CONFIRM=1\n"
                     "M109 S%.1f\n"
+                    "G4 P6000\n"
                     "M83\nG1 E10.0 F240\nG1 E-0.8 F2400\nG4 P300\nM400\n"
                     "NOZZLE_WIPE CONFIRM=1\n"
                     % float(temp))
             else:
-                self.gcode.run_script_from_command("M109 S%.1f\n" % float(temp))
+                self.gcode.run_script_from_command(
+                    "M109 S%.1f\nG4 P6000\n" % float(temp))
         return th
 
     def _restore_default_mesh(self):
@@ -541,6 +727,12 @@ class K2NozzleCam:
         do_print = bool(gcmd.get_int('PRINT', 1))
         exposure = gcmd.get_int('EXPOSURE', None)
         keep_heat = bool(gcmd.get_int('KEEP_HEAT', 0))
+        nozzle_d = self._get_nozzle_diameter(gcmd)
+        dot_lh = round(_clamp(0.50 * nozzle_d if nozzle_d <= 0.45 else 0.45 * nozzle_d,
+                              0.16, 0.44), 2)
+        dot_w = round(max(0.46, 1.12 * nozzle_d), 2)
+        r_outer = round(max(0.72, 1.35 * nozzle_d), 2)
+        r_inner = round(0.47 * r_outer, 2)
 
         dot1 = (cx - 0.5 * spacing, cy)
         dot2 = (cx + 0.5 * spacing, cy)
@@ -556,12 +748,13 @@ class K2NozzleCam:
                 # Prime well outside the 32x24 mm Z=12 camera FOV
                 prime_y = cy - 18.0 if cy >= 30.0 else cy + 18.0
                 self._prime_line(cx - 14.0, prime_y, length=28.0,
+                                 layer_h=dot_lh, width=max(0.55, dot_w),
                                  flow=rec.get('flow_ratio') or 1.0)
-                # Print two opaque 2-layer solid 2.0 mm alignment discs (outer + inner rings)
+                # Print two opaque 2-layer solid alignment discs (outer + inner rings)
                 flow_r = float(rec.get('flow_ratio') or 1.0)
-                for layer, (lz, fan, f_dot) in enumerate(((0.20, 0, 500),
-                                                          (0.40, 200, 600))):
-                    e_mm = _line_e_per_mm(0.46, 0.20,
+                for layer, (lz, fan, f_dot) in enumerate(((dot_lh, 0, 500),
+                                                          (round(2.0 * dot_lh, 2), 200, 600))):
+                    e_mm = _line_e_per_mm(dot_w, dot_lh,
                                           flow_r * (1.05 if layer == 0 else 1.0))
                     if fan:
                         self.gcode.run_script_from_command("M106 S%d" % fan)
@@ -569,12 +762,12 @@ class K2NozzleCam:
                         cmds = [
                             "G90", "M83",
                             "G1 Z%.2f F1500" % (lz + 2.5),
-                            "G1 X%.3f Y%.3f F12000" % (dx + 0.72, dy),
+                            "G1 X%.3f Y%.3f F12000" % (dx + r_outer, dy),
                             "G1 Z%.2f F900" % lz,
                             "G1 E0.6 F2400",
                         ]
-                        prev = (dx + 0.72, dy)
-                        for rad in (0.72, 0.34):
+                        prev = (dx + r_outer, dy)
+                        for rad in (r_outer, r_inner):
                             for k in range(13):
                                 ang = 2.0 * math.pi * k / 12.0
                                 px = dx + rad * math.cos(ang)
@@ -651,24 +844,60 @@ class K2NozzleCam:
                 "Nozzle cam offset calibration failed: %s (photo: %s)"
                 % (res.get('reason', 'unknown'), img_p))
 
+    def cmd_PA_FUSED(self, gcmd):
+        self._run_pa_cal(gcmd, default_loadcell=1, default_measure_flow=1)
+
     def cmd_PA_CAL(self, gcmd):
+        self._run_pa_cal(gcmd, default_loadcell=0, default_measure_flow=0)
+
+    def _run_pa_cal(self, gcmd, default_loadcell=0, default_measure_flow=0):
         self._require_not_printing('NOZZLE_CAM_PA_CAL')
         self._ensure_output_dir()
         slot, rec = self._resolve_slot(gcmd)
         mode = gcmd.get('MODE', 'nested').strip().lower()
         if mode not in ('nested', 'chevron'):
             raise gcmd.error("MODE must be 'nested' or 'chevron'")
+        nozzle_d = self._get_nozzle_diameter(gcmd)
         temp = gcmd.get_float('TEMP', rec.get('nozzle_temp') or 220.0)
         bed = gcmd.get_float('BED', rec.get('bed_temp') or 60.0)
         flow = float(rec.get('flow_ratio') or 1.0)
         count = gcmd.get_int('COUNT', 7, minval=3, maxval=11)
-        step = gcmd.get_float('STEP', 0.015, above=0.001, maxval=0.05)
-        centre_pa = float(rec.get('pressure_advance') or 0.044)
+        use_loadcell = bool(gcmd.get_int('USE_LOADCELL', default_loadcell))
+        measure_flow = bool(gcmd.get_int('MEASURE_FLOW', default_measure_flow))
+
+        raw_step = gcmd.get('STEP', None)
+        raw_start = gcmd.get('START', None)
+        raw_speed = gcmd.get('SPEED', None)
+        raw_slow = gcmd.get('SLOW_SPEED', None)
+
+        default_step = 0.008 if nozzle_d >= 0.6 else 0.015
+        step = gcmd.get_float('STEP', default_step, above=0.001, maxval=0.05)
+        centre_pa = float(rec.get('pressure_advance')
+                          or (0.025 if nozzle_d >= 0.6 else 0.044))
         default_start = max(0.0, round(centre_pa - step * (count // 2), 4))
         start = gcmd.get_float('START', default_start, minval=0.0)
-        slow_speed = gcmd.get_float('SLOW_SPEED', 20.0, above=5.0, maxval=80.0)
-        default_speed = 95.0 if mode == 'nested' else 120.0
-        speed = gcmd.get_float('SPEED', default_speed, above=30.0, maxval=400.0)
+
+        # Nozzle-aware bead geometry (exact 0.4 mm defaults preserved when nozzle_d == 0.4)
+        w_line = round(max(0.48, 1.15 * nozzle_d), 2)
+        e_h = round(_clamp(0.50 * nozzle_d if nozzle_d <= 0.45 else 0.45 * nozzle_d,
+                           0.16, 0.44), 2)
+        # On 0.4 mm keep -0.01 mm squish (0.19 mm) for PEI grip; larger nozzles already
+        # have wide flat tips and thermal Z-comp, so print at nominal layer height e_h.
+        lz = round(max(0.14, e_h - (0.01 if nozzle_d <= 0.45 else 0.0)), 2)
+        bead_area = _extrusion_area(w_line, e_h)
+
+        cached_cap, cached_knee = self._cached_flow_cap(temp)
+        default_slow = 20.0 if nozzle_d <= 0.5 else 15.0
+        slow_speed = gcmd.get_float('SLOW_SPEED', default_slow, above=5.0, maxval=80.0)
+
+        def _auto_speed(q_cap_val):
+            if mode != 'nested':
+                return 120.0
+            q_budget = min(22.0, 0.85 * q_cap_val) if q_cap_val is not None else 18.0
+            return round(_clamp(q_budget / bead_area, 45.0, 95.0), 1)
+
+        speed = (gcmd.get_float('SPEED', _auto_speed(cached_cap), above=30.0, maxval=400.0)
+                 if raw_speed is not None else _auto_speed(cached_cap))
         accel = gcmd.get_float('ACCEL', 5000.0, above=1000.0, maxval=25000.0)
         scv = gcmd.get_float('SCV', 1.0, above=0.2, maxval=20.0)
         smooth_time = gcmd.get_float('SMOOTH_TIME', 0.02, above=0.005, maxval=0.2)
@@ -682,15 +911,13 @@ class K2NozzleCam:
         exposure = gcmd.get_int('EXPOSURE', None)
         keep_heat = bool(gcmd.get_int('KEEP_HEAT', 0))
 
-        pas = [round(start + i * step, 4) for i in range(count)]
-
         if mode == 'nested':
             # Single-layer closely nested zero-retract speed-change hairpin zigzag
             # (slow -> FAST -> slow along +X at y-dy/2 and return -X at y+dy/2 for each PA).
             # Matched counter-propagating pairs cancel LED illumination gradients, bed tilt,
-            # and flow bias identically while printing all PA steps in ~18 s on a ~33x44 mm patch.
-            pair_dy = 2.6
-            pitch_y = 6.2
+            # and flow bias identically while scaling cleanly across 0.4-1.0 mm nozzles.
+            pair_dy = max(2.6, round(4.0 * nozzle_d, 1))
+            pitch_y = round(pair_dy + max(3.6, 5.2 * nozzle_d), 1)
             half_total = 17.0
             fast_len = 10.0
             half_fast = 0.5 * fast_len
@@ -714,6 +941,17 @@ class K2NozzleCam:
                 raise gcmd.error("PA zigzag strip starts too close to front bed edge; raise Y")
             if apexes[-1][1] + dxy > self.bed_max_y - 5.0:
                 raise gcmd.error("PA zigzag strip exceeds bed Y range; lower Y or COUNT")
+
+        pas = [round(start + i * step, 4) for i in range(count)]
+        lc_data = {
+            'flow_cap': cached_cap,
+            'flow_knee': cached_knee,
+            'pa_raw': None,
+            'pa_steps': [],
+            'pa_spread': None,
+            'pa_error': None,
+            'flow_error': None,
+        }
 
         ov_dir = os.path.join(self.output_dir, 'pa_overlays')
         samples = []
@@ -748,7 +986,40 @@ class K2NozzleCam:
                 else:
                     mesh_box = (x0 - 14.0, y0 - dxy,
                                 x0 + dxy, apexes[-1][1] + dxy)
-                self._prepare_print_surface(bed, temp, mesh_area=mesh_box)
+
+                def _chute_fusion_hook():
+                    nonlocal start, step, pas, speed
+                    res_lc = self._run_loadcell_chute_phase(
+                        gcmd, slot, temp, nozzle_d,
+                        measure_flow=measure_flow, measure_pa=use_loadcell)
+                    if res_lc['flow_cap'] is not None:
+                        lc_data['flow_cap'] = res_lc['flow_cap']
+                        lc_data['flow_knee'] = res_lc['flow_knee']
+                        if raw_speed is None:
+                            speed = _auto_speed(lc_data['flow_cap'])
+                    if res_lc['flow_error']:
+                        lc_data['flow_error'] = res_lc['flow_error']
+                    lc_data['pa_raw'] = res_lc['pa_raw']
+                    lc_data['pa_steps'] = res_lc['pa_steps']
+                    lc_data['pa_spread'] = res_lc['pa_spread']
+                    lc_data['pa_error'] = res_lc['pa_error']
+                    if res_lc['pa_raw'] is not None:
+                        prior_scale = self._prior_pa_scale(rec.get('type', ''), nozzle_d)
+                        prior_pa = _clamp(res_lc['pa_raw'] * prior_scale, 0.008, 0.16)
+                        if raw_step is None:
+                            step = _clamp(round(prior_pa * 0.25, 4), 0.006, 0.015)
+                        if raw_start is None:
+                            start = max(0.0, round(prior_pa - step * (count // 2), 4))
+                        pas = [round(start + i * step, 4) for i in range(count)]
+                        gcmd.respond_info(
+                            "Sensor fusion prior: load-cell PA=%.4f (x%.2f -> %.4f); "
+                            "optical sweep [%.4f .. %.4f] step=%.4f at %.0f mm/s (%.1f mm^3/s)"
+                            % (res_lc['pa_raw'], prior_scale, prior_pa,
+                               pas[0], pas[-1], step, speed, speed * bead_area))
+
+                self._prepare_print_surface(
+                    bed, temp, mesh_area=mesh_box,
+                    chute_hook=_chute_fusion_hook if (use_loadcell or measure_flow) else None)
                 self.gcode.run_script_from_command(
                     "SET_GCODE_OFFSET Z=%.4f\nM106 S0\n"
                     "SET_VELOCITY_LIMIT ACCEL=%.0f SQUARE_CORNER_VELOCITY=%.2f "
@@ -761,13 +1032,13 @@ class K2NozzleCam:
                         "SET_INPUT_SHAPER SHAPER_FREQ_X=0 SHAPER_FREQ_Y=0")
 
                 if mode == 'nested':
-                    # Firm flat first-layer squish (Z=0.19 mm with 0.48x0.20 mm bead over
-                    # fresh 3x3 local mesh) avoids both under-squish stretching and excess
-                    # 1/h^3 backpressure inflation.
-                    lz = 0.19
-                    e_mm = _line_e_per_mm(0.48, 0.20, max(flow, 1.00))
+                    # Firm flat first-layer squish over fresh 3x3 local mesh avoids both
+                    # under-squish stretching and excess 1/h^3 backpressure inflation.
+                    nest_flow = max(flow, 1.00) if nozzle_d <= 0.45 else flow
+                    e_mm = _line_e_per_mm(w_line, e_h, nest_flow)
                     f_slow = int(slow_speed * 60.0)
                     f_fast = int(speed * 60.0)
+                    f_prime = int(_clamp(10.0 / bead_area, 12.0, 20.0) * 60.0)
                     x_l = x0 - half_total
                     x_fl = x0 - half_fast
                     x_fr = x0 + half_fast
@@ -786,22 +1057,22 @@ class K2NozzleCam:
                         "G1 X%.3f Y%.3f F12000" % (x_l, y_p1),
                         "G1 Z%.2f F900" % lz,
                         "G1 E1.6 F1200",
-                        # 3-pass continuous prime fully pressurizes the hotend after wiping
+                        # 4-pass continuous prime fully pressurizes the hotend after wiping
                         # before entering PA[0] with zero retraction.
-                        "G1 X%.3f Y%.3f E%.5f F1200"
-                        % (x_r, y_p1, (2.0 * half_total) * e_mm * 1.25),
-                        "G1 X%.3f Y%.3f E%.5f F1200"
-                        % (x_r, y_p2, 2.0 * e_mm * 1.15),
-                        "G1 X%.3f Y%.3f E%.5f F1200"
-                        % (x_l, y_p2, (2.0 * half_total) * e_mm * 1.15),
-                        "G1 X%.3f Y%.3f E%.5f F1200"
-                        % (x_l, y_p3, 2.0 * e_mm * 1.10),
-                        "G1 X%.3f Y%.3f E%.5f F1200"
-                        % (x_r, y_p3, (2.0 * half_total) * e_mm * 1.10),
-                        "G1 X%.3f Y%.3f E%.5f F1200"
-                        % (x_r, y_p3 + 2.0, 2.0 * e_mm * 1.05),
-                        "G1 X%.3f Y%.3f E%.5f F1200"
-                        % (x_l, y_p3 + 2.0, (2.0 * half_total) * e_mm * 1.05),
+                        "G1 X%.3f Y%.3f E%.5f F%d"
+                        % (x_r, y_p1, (2.0 * half_total) * e_mm * 1.25, f_prime),
+                        "G1 X%.3f Y%.3f E%.5f F%d"
+                        % (x_r, y_p2, 2.0 * e_mm * 1.15, f_prime),
+                        "G1 X%.3f Y%.3f E%.5f F%d"
+                        % (x_l, y_p2, (2.0 * half_total) * e_mm * 1.15, f_prime),
+                        "G1 X%.3f Y%.3f E%.5f F%d"
+                        % (x_l, y_p3, 2.0 * e_mm * 1.10, f_prime),
+                        "G1 X%.3f Y%.3f E%.5f F%d"
+                        % (x_r, y_p3, (2.0 * half_total) * e_mm * 1.10, f_prime),
+                        "G1 X%.3f Y%.3f E%.5f F%d"
+                        % (x_r, y_p3 + 2.0, 2.0 * e_mm * 1.05, f_prime),
+                        "G1 X%.3f Y%.3f E%.5f F%d"
+                        % (x_l, y_p3 + 2.0, (2.0 * half_total) * e_mm * 1.05, f_prime),
                         "G1 X%.3f Y%.3f E%.5f F%d"
                         % (x_l, y_first, abs(y_first - (y_p3 + 2.0)) * e_mm, f_slow),
                     ]
@@ -839,7 +1110,8 @@ class K2NozzleCam:
                     self.gcode.run_script_from_command('\n'.join(cmds))
                 else:
                     prime_y = max(self.bed_min_y + 5.0, y0 - dxy - 12.0)
-                    self._prime_line(x0 - 15.0, prime_y, length=28.0, flow=flow)
+                    self._prime_line(x0 - 15.0, prime_y, length=28.0,
+                                     layer_h=e_h, width=max(0.55, w_line), flow=flow)
 
                     # Print 3 continuous stacked layers in ONE unbroken boustrophedon path
                     # (UP on L1 & L3, DOWN on L2) with ZERO inter-chevron retractions.
@@ -847,30 +1119,32 @@ class K2NozzleCam:
                     y_top = apexes[-1][1] + dxy
                     x_lead = max(self.bed_min_x + 5.0, x0 - 14.0)
                     lead_len = abs(x0 - x_lead)
-                    e_l1 = _line_e_per_mm(0.52, 0.20, flow * 1.08)
+                    l1_w = round(max(0.52, 1.25 * nozzle_d), 2)
+                    l2_w = round(max(0.46, 1.12 * nozzle_d), 2)
+                    e_l1 = _line_e_per_mm(l1_w, e_h, flow * 1.08)
                     cmds = [
                         "G90", "M83",
                         "SET_PRESSURE_ADVANCE ADVANCE=%.4f SMOOTH_TIME=%.3f"
                         % (pas[0], smooth_time),
                         "G1 Z2.5 F1500",
                         "G1 X%.3f Y%.3f F12000" % (x_lead, y_bot),
-                        "G1 Z0.20 F900",
+                        "G1 Z%.2f F900" % e_h,
                         "G1 E0.6 F2400",
                         "G1 X%.3f Y%.3f E%.5f F1500" % (x0, y_bot, lead_len * e_l1),
                     ]
                     self.gcode.run_script_from_command('\n'.join(cmds))
 
                     layers = (
-                        (0.20, 0, min(speed, 45.0), 0.52, flow * 1.08, False),
-                        (0.40, 200, speed, 0.46, flow, True),
-                        (0.60, 220, speed, 0.46, flow, False),
+                        (e_h, 0, min(speed, 45.0), l1_w, flow * 1.08, False),
+                        (round(2.0 * e_h, 2), 200, speed, l2_w, flow, True),
+                        (round(3.0 * e_h, 2), 220, speed, l2_w, flow, False),
                     )
-                    for layer_idx, (lz, fan, l_speed, l_w, l_flow, reverse) in enumerate(layers):
-                        e_mm = _line_e_per_mm(l_w, 0.20, l_flow)
+                    for layer_idx, (l_z, fan, l_speed, l_w, l_flow, reverse) in enumerate(layers):
+                        e_mm = _line_e_per_mm(l_w, e_h, l_flow)
                         f_print = int(l_speed * 60.0)
                         l_cmds = ["G90", "M83"]
                         if layer_idx > 0:
-                            l_cmds.append("G1 Z%.2f F900" % lz)
+                            l_cmds.append("G1 Z%.2f F900" % l_z)
                         if fan:
                             l_cmds.append("M106 S%d" % fan)
                         order = list(range(count - 1, -1, -1)) if reverse else list(range(count))
@@ -887,7 +1161,7 @@ class K2NozzleCam:
                         self.gcode.run_script_from_command('\n'.join(l_cmds))
 
                     # Run out 14 mm left off-frame before retracting so zero strand crosses any apex
-                    e_exit = _line_e_per_mm(0.46, 0.20, flow)
+                    e_exit = _line_e_per_mm(l2_w, e_h, flow)
                     self.gcode.run_script_from_command(
                         "G90\nM83\n"
                         "G1 X%.3f Y%.3f E%.5f F1500\n"
@@ -959,12 +1233,65 @@ class K2NozzleCam:
         for pa_val, p in samples:
             args += ['--sample', '%.4f=%s' % (pa_val, p)]
         res = self._run_k2vision(args, timeout=120.0)
+
+        # Optical first-layer squish / thermal Z-comp check from self-calibrated bead width
+        widths_mm = sorted(
+            float(c['steady_width_px']) / float(c['px_per_mm'])
+            for c in res.get('candidates', [])
+            if c.get('valid') and c.get('px_per_mm') and float(c['px_per_mm']) > 5.0
+            and float(c.get('steady_width_px') or 0.0) > 2.0)
+        meas_w_mm = None
+        squish_ratio = None
+        est_z_err_mm = None
+        if widths_mm:
+            mid = len(widths_mm) // 2
+            meas_w_mm = (widths_mm[mid] if len(widths_mm) % 2
+                         else 0.5 * (widths_mm[mid - 1] + widths_mm[mid]))
+            squish_ratio = meas_w_mm / w_line
+            eff_flow = max(flow, 1.00) if nozzle_d <= 0.45 else flow
+            est_z_actual = (e_h * eff_flow) * (w_line / meas_w_mm)
+            est_z_err_mm = est_z_actual - lz
+
+        # Sensor-fusion corroboration & empirical chute-to-bed scale calibration
+        emp_scale = None
+        agreement = None
+        opt_pa = float(res['best_pa']) if res.get('ok') else None
+        if lc_data['pa_raw'] is not None and opt_pa is not None:
+            emp_scale = opt_pa / lc_data['pa_raw']
+            if 0.65 <= emp_scale <= 1.65:
+                agreement = 'strong'
+            elif 0.45 <= emp_scale <= 2.25:
+                agreement = 'moderate'
+            else:
+                agreement = 'divergent'
+
+        res['nozzle_diameter'] = round(nozzle_d, 2)
+        res['commanded_width_mm'] = w_line
+        if meas_w_mm is not None:
+            res['measured_width_mm'] = round(meas_w_mm, 3)
+            res['squish_ratio'] = round(squish_ratio, 3)
+            res['est_z_error_mm'] = round(est_z_err_mm, 3)
+        res['fusion'] = {
+            'use_loadcell': use_loadcell,
+            'measure_flow': measure_flow,
+            'flow_cap_mm3s': lc_data['flow_cap'],
+            'flow_knee_mm3s': lc_data['flow_knee'],
+            'print_speed_mm_s': round(speed, 1),
+            'print_flow_mm3s': round(speed * bead_area, 1),
+            'loadcell_pa_raw': lc_data['pa_raw'],
+            'loadcell_pa_steps': lc_data['pa_steps'],
+            'loadcell_pa_spread': lc_data['pa_spread'],
+            'loadcell_pa_error': lc_data['pa_error'],
+            'optical_pa': opt_pa,
+            'empirical_scale': round(emp_scale, 3) if emp_scale is not None else None,
+            'sensor_agreement': agreement,
+        }
         self.last_pa = res
 
         lines = [
-            "Nozzle cam PA calibration (%s, mode=%s): ok=%s best_pa=%.4f "
+            "Nozzle cam PA calibration (%s, %.2fmm nozzle, mode=%s): ok=%s best_pa=%.4f "
             "(zero=%s min=%s conf=%.2f corr=%.2f)"
-            % (slot, mode, res.get('ok'), res.get('best_pa', 0.0),
+            % (slot, nozzle_d, mode, res.get('ok'), res.get('best_pa', 0.0),
                res.get('zero_crossing_pa'), res.get('min_score_pa'),
                res.get('confidence', 0.0), res.get('bulge_correlation', 0.0))
         ]
@@ -982,6 +1309,26 @@ class K2NozzleCam:
             else:
                 lines.append("  PA=%.4f: INVALID (%s)"
                              % (c['pa'], c.get('reason')))
+        if meas_w_mm is not None:
+            lines.append(
+                "  Optical Z-squish check: bead=%.2fmm vs cmd=%.2fmm (ratio=%.2f, est Z err=%+.3fmm)"
+                % (meas_w_mm, w_line, squish_ratio, est_z_err_mm))
+        if lc_data['flow_cap'] is not None:
+            lines.append(
+                "  Load-cell flow ceiling: cap=%.1f mm^3/s (knee=%s), optical speed=%.0f mm/s (%.1f mm^3/s)"
+                % (lc_data['flow_cap'],
+                   '%.1f' % lc_data['flow_knee'] if lc_data['flow_knee'] is not None else 'none',
+                   speed, speed * bead_area))
+        if lc_data['pa_raw'] is not None:
+            if emp_scale is not None:
+                lines.append(
+                    "  Sensor fusion: loadcell_raw=%.4f optical=%.4f -> empirical_scale=%.2f (%s)"
+                    % (lc_data['pa_raw'], opt_pa, emp_scale, agreement))
+            else:
+                lines.append(
+                    "  Sensor fusion: loadcell_raw=%.4f (steps=%s); optical failed - "
+                    "load-cell PA remains usable as fallback"
+                    % (lc_data['pa_raw'], lc_data['pa_steps']))
         if res.get('reason'):
             lines.append("  Note: %s" % res['reason'])
         gcmd.respond_info('\n'.join(lines))
@@ -1014,14 +1361,20 @@ class K2NozzleCam:
         do_save = bool(gcmd.get_int('SAVE', 0))
         exposure = gcmd.get_int('EXPOSURE', None)
         keep_heat = bool(gcmd.get_int('KEEP_HEAT', 0))
+        nozzle_d = self._get_nozzle_diameter(gcmd)
 
         flows = [round(base + (i - count // 2) * step, 4) for i in range(count)]
-        pitch_mm = 2.0
-        target_w = 0.45
-        line_spacing = 0.40
-        station_pitch_y = 22.0
+        layer_h = round(_clamp(0.50 * nozzle_d if nozzle_d <= 0.45 else 0.45 * nozzle_d,
+                               0.16, 0.44), 2)
+        pitch_mm = max(2.0, round(4.5 * nozzle_d, 1))
+        target_w = round(max(0.45, 1.12 * nozzle_d), 2)
+        patch_w = round(max(0.42, 1.05 * nozzle_d), 2)
+        line_spacing = round(max(0.40, 0.98 * nozzle_d), 2)
+        size_x = max(15.0, round(20.0 * nozzle_d, 1))
+        size_y = max(12.0, round(16.0 * nozzle_d, 1))
+        station_pitch_y = max(22.0, round(size_y + 10.0, 1))
         stations = [(x0, y0 + i * station_pitch_y) for i in range(count)]
-        if stations[-1][1] + 10.0 > self.bed_max_y - 5.0:
+        if stations[-1][1] + 0.5 * size_y + 4.0 > self.bed_max_y - 5.0:
             raise gcmd.error("Flow test strip exceeds bed Y range; lower Y or COUNT")
 
         samples = []
@@ -1030,26 +1383,28 @@ class K2NozzleCam:
             if do_print:
                 self._require_filament('NOZZLE_CAM_FLOW_CAL')
                 comp = self._first_layer_z_comp(temp, rec.get('type', ''))
-                flow_box = (x0 - 10.0, y0 - 10.0,
-                            x0 + 10.0, stations[-1][1] + 10.0)
+                flow_box = (x0 - 0.5 * size_x - 3.0, y0 - 0.5 * size_y - 3.0,
+                            x0 + 0.5 * size_x + 3.0, stations[-1][1] + 0.5 * size_y + 3.0)
                 self._prepare_print_surface(bed, temp, mesh_area=flow_box)
                 self.gcode.run_script_from_command(
                     "SET_GCODE_OFFSET Z=%.4f\nM106 S0\n" % (-comp))
                 prime_y = max(self.bed_min_y + 5.0, y0 - 18.0)
-                self._prime_line(x0 - 10.0, prime_y, length=28.0, flow=base)
+                self._prime_line(x0 - 10.0, prime_y, length=28.0,
+                                 layer_h=layer_h, width=max(0.55, target_w), flow=base)
 
                 if mode == 'lines':
-                    # 2-layer continuous serpentine of 4 isolated vertical lines (15 mm long,
-                    # 2.0 mm pitch) per station: ZERO retracts inside a station eliminates
-                    # start blobs and heatbreak starvation, and the top/bottom U-turns at
-                    # sy +/- 7.5 mm sit cleanly outside flow.rs's central 50% ROI (+/- 6 mm).
+                    # 2-layer continuous serpentine of 4 isolated vertical lines (15 mm long)
+                    # per station: ZERO retracts inside a station eliminates start blobs and
+                    # heatbreak starvation, and U-turns sit outside flow.rs's central 50% ROI.
                     line_len = 15.0
+                    f_l1 = int(_clamp(10.0 / _extrusion_area(target_w, layer_h), 15.0, 30.0) * 60.0)
+                    f_l2 = int(_clamp(13.0 / _extrusion_area(target_w, layer_h), 18.0, 40.0) * 60.0)
                     for layer, (lz, fan, f_line) in enumerate((
-                            (0.20, 0, 1800), (0.40, 200, 2400))):
+                            (layer_h, 0, f_l1), (round(2.0 * layer_h, 2), 200, f_l2))):
                         if fan:
                             self.gcode.run_script_from_command("M106 S%d" % fan)
                         for flow_val, (sx, sy) in zip(flows, stations):
-                            e_mm = _line_e_per_mm(target_w, 0.20, flow_val)
+                            e_mm = _line_e_per_mm(target_w, layer_h, flow_val)
                             ya = sy - 0.5 * line_len
                             yb = sy + 0.5 * line_len
                             lx0 = sx - 1.5 * pitch_mm
@@ -1080,41 +1435,69 @@ class K2NozzleCam:
                             self.gcode.run_script_from_command('\n'.join(cmds))
                     self.gcode.run_script_from_command("M106 S0")
                 else:
-                    # 2-layer 15x12 mm solid raster patch per station (L1=base, L2=flow_val),
-                    # sized to completely cover the central 40% ROI (~12.8x9.6 mm at Z=12 mm).
-                    size_x = 15.0
-                    size_y = 12.0
-                    n_pass = int(size_x / line_spacing)
+                    # 3-layer cross-hatched solid raster patch per station:
+                    #   L0 (vertical, 0.92*base): anchors to PEI without doming L1 squish upward
+                    #   L1 (horizontal, flow_val): orthogonal bridge flattens any bed texture
+                    #   L2 (vertical, flow_val): pure top surface decoupled from first-layer Z
+                    # Sized to cover the central 40% ROI (~12.8x9.6 mm at Z=12 mm).
+                    n_pass_x = int(size_x / line_spacing)
+                    n_pass_y = int(size_y / line_spacing)
+                    f_patch = int(_clamp(12.0 / _extrusion_area(patch_w, layer_h),
+                                         15.0, 40.0) * 60.0)
                     for flow_val, (sx, sy) in zip(flows, stations):
-                        for layer in (0, 1):
-                            lz = 0.20 if layer == 0 else 0.40
-                            e_mm = _line_e_per_mm(
-                                0.42, 0.20, base if layer == 0 else flow_val)
+                        x_lo = sx - 0.5 * size_x
+                        x_hi = sx + 0.5 * size_x
+                        y_lo = sy - 0.5 * size_y
+                        y_hi = sy + 0.5 * size_y
+                        for layer in (0, 1, 2):
+                            lz = round((layer + 1) * layer_h, 2)
+                            l_flow = base * 0.92 if layer == 0 else flow_val
+                            e_mm = _line_e_per_mm(patch_w, layer_h, l_flow)
                             cmds = ["G90", "M83"]
                             if layer == 1:
                                 cmds.append("M106 S200")
-                            x_start = sx - 0.5 * size_x
-                            y_lo = sy - 0.5 * size_y
-                            y_hi = sy + 0.5 * size_y
-                            cmds += [
-                                "G1 Z%.2f F1500" % (lz + 2.0),
-                                "G1 X%.3f Y%.3f F12000" % (x_start, y_lo),
-                                "G1 Z%.2f F900" % lz,
-                                "G1 E0.6 F2400",
-                            ]
-                            for p_idx in range(n_pass):
-                                px = x_start + p_idx * line_spacing
-                                if p_idx % 2 == 0:
-                                    if p_idx > 0:
-                                        cmds.append("G1 X%.3f Y%.3f E%.5f F2400"
-                                                    % (px, y_lo, line_spacing * e_mm))
-                                    cmds.append("G1 X%.3f Y%.3f E%.5f F2400"
-                                                % (px, y_hi, size_y * e_mm))
-                                else:
-                                    cmds.append("G1 X%.3f Y%.3f E%.5f F2400"
-                                                % (px, y_hi, line_spacing * e_mm))
-                                    cmds.append("G1 X%.3f Y%.3f E%.5f F2400"
-                                                % (px, y_lo, size_y * e_mm))
+                            if layer == 1:
+                                # Horizontal cross-layer (+X / -X)
+                                cmds += [
+                                    "G1 Z%.2f F1500" % (lz + 2.0),
+                                    "G1 X%.3f Y%.3f F12000" % (x_lo, y_lo),
+                                    "G1 Z%.2f F900" % lz,
+                                    "G1 E0.6 F2400",
+                                ]
+                                for p_idx in range(n_pass_y):
+                                    py = y_lo + p_idx * line_spacing
+                                    if p_idx % 2 == 0:
+                                        if p_idx > 0:
+                                            cmds.append("G1 X%.3f Y%.3f E%.5f F%d"
+                                                        % (x_lo, py, line_spacing * e_mm, f_patch))
+                                        cmds.append("G1 X%.3f Y%.3f E%.5f F%d"
+                                                    % (x_hi, py, size_x * e_mm, f_patch))
+                                    else:
+                                        cmds.append("G1 X%.3f Y%.3f E%.5f F%d"
+                                                    % (x_hi, py, line_spacing * e_mm, f_patch))
+                                        cmds.append("G1 X%.3f Y%.3f E%.5f F%d"
+                                                    % (x_lo, py, size_x * e_mm, f_patch))
+                            else:
+                                # Vertical raster (+Y / -Y) for L0 base and L2 inspected top
+                                cmds += [
+                                    "G1 Z%.2f F1500" % (lz + 2.0),
+                                    "G1 X%.3f Y%.3f F12000" % (x_lo, y_lo),
+                                    "G1 Z%.2f F900" % lz,
+                                    "G1 E0.6 F2400",
+                                ]
+                                for p_idx in range(n_pass_x):
+                                    px = x_lo + p_idx * line_spacing
+                                    if p_idx % 2 == 0:
+                                        if p_idx > 0:
+                                            cmds.append("G1 X%.3f Y%.3f E%.5f F%d"
+                                                        % (px, y_lo, line_spacing * e_mm, f_patch))
+                                        cmds.append("G1 X%.3f Y%.3f E%.5f F%d"
+                                                    % (px, y_hi, size_y * e_mm, f_patch))
+                                    else:
+                                        cmds.append("G1 X%.3f Y%.3f E%.5f F%d"
+                                                    % (px, y_hi, line_spacing * e_mm, f_patch))
+                                        cmds.append("G1 X%.3f Y%.3f E%.5f F%d"
+                                                    % (px, y_lo, size_y * e_mm, f_patch))
                             cmds += ["G1 E-0.6 F2400", "G1 Z%.2f F1500" % (lz + 2.0)]
                             self.gcode.run_script_from_command('\n'.join(cmds))
                         self.gcode.run_script_from_command("M106 S0")
@@ -1154,12 +1537,13 @@ class K2NozzleCam:
         for flow_val, p in samples:
             args += ['--sample', '%.4f=%s' % (flow_val, p)]
         res = self._run_k2vision(args, timeout=120.0)
+        res['nozzle_diameter'] = round(nozzle_d, 2)
         self.last_flow = res
 
         lines = [
-            "Nozzle cam flow calibration (%s, mode=%s): ok=%s best_flow=%.4f "
+            "Nozzle cam flow calibration (%s, %.2fmm nozzle, mode=%s): ok=%s best_flow=%.4f "
             "(conf=%.2f r2=%s)"
-            % (slot, mode, res.get('ok'), res.get('best_flow_ratio', 1.0),
+            % (slot, nozzle_d, mode, res.get('ok'), res.get('best_flow_ratio', 1.0),
                res.get('confidence', 0.0), res.get('r_squared'))
         ]
         for c in res.get('candidates', []):

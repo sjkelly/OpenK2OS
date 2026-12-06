@@ -1,0 +1,9 @@
+{
+    "from": "User",
+    "inherits": "0.32mm Optimal @Creality K2 Plus 0.8 nozzle",
+    "name": "0.32mm Optimal @Creality K2 Plus 0.8 nozzle OpenKlipper",
+    "print_settings_id": "0.32mm Optimal @Creality K2 Plus 0.8 nozzle OpenKlipper",
+    "version": "2.3.1.20",
+    "accel_to_decel_enable": "0",
+    "exclude_object": "1"
+}

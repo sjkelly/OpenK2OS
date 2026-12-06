@@ -153,7 +153,10 @@ Supports two zero-retract continuous PA patterns (`--mode nested` default, or `-
 Analyzes stepped Extrusion Multiplier / Flow Ratio test patches (`m_1 .. m_n`,
 e.g. `0.88 .. 1.08`), combining two complementary physical cues:
 
-- **Mode `patch` (solid 2-layer raster patches at known line spacing):**
+- **Mode `patch` (solid 3-layer cross-hatched raster patches at nozzle-scaled line spacing):**
+  - Prints L0 (vertical, `0.92 × base`) to anchor without doming first-layer squish,
+    L1 (horizontal cross-bridge, `flow_val`) to flatten bed texture, and L2 (vertical,
+    `flow_val`) as an isolated top surface completely decoupled from first-layer Z.
   - Measures **inter-line gap depth** (periodic dark valleys aligned with the
     raster direction at the known line spacing `s_mm`, detected via 1D projected
     periodogram/profile along the cross-raster axis) — high when under-extruded,
@@ -171,12 +174,56 @@ e.g. `0.88 .. 1.08`), combining two complementary physical cues:
 
 ---
 
-## 4. Phased Bring-Up & Live Verification (`192.168.1.146`)
+## 4. Load-Cell + Camera Sensor Fusion & Multi-Nozzle Support (`NOZZLE_CAM_PA_FUSED`)
+
+The K2 Plus has **two complementary pure-Rust calibration sensors** — the hotend
+strain-gauge load cell (`k2pa` + `hark_flow_cal` + `prtouch_v3`) and the coaxial-LED
+nozzle camera (`k2vision`). Running them together in a single unified heat cycle
+(`NOZZLE_CAM_PA_FUSED` or `NOZZLE_CAM_PA_CAL USE_LOADCELL=1 MEASURE_FLOW=1`)
+eliminates every blind spot of either sensor alone:
+
+1. **Load-cell max-flow ceiling (`FLOW_CAL_RUN`) → Optical speed cap:** While the
+   hotend is heated over the rear purge chute, `FLOW_CAL_RUN APPLY=0` ramps
+   volumetric extrusion to locate the exact hotend melt knee (`mm³/s`). The
+   optical PA pass automatically caps `SPEED` so `Q_fast <= min(22, 0.85 × cap)` —
+   preventing melt-zone starvation on large `0.6–0.8+ mm` nozzles while maximizing
+   speed-step contrast.
+2. **Load-cell static PA (`TEST_PRESSURE_ADVANCE` via `k2pa`) → Auto-bracketed
+   narrow optical sweep:** Still over the chute (zero extra heat cycles, zero
+   bed space), `pa_tester` runs a `5×+` pressure step (`SLOW_FLOW=2.0`,
+   `HIGH_FLOW=10..14 mm³/s`) to measure the raw hydraulic time constant `τ_chute`.
+   `k2_nozzle_cam.py` automatically centers and narrows the optical hairpin sweep
+   around `τ_chute × prior_scale` (`1.34` PLA / `1.13` PETG for `0.4 mm`, `1.00`
+   for `>= 0.6 mm`) unless `START=` / `STEP=` are overridden.
+3. **Cross-sensor corroboration & empirical `k_bed` self-calibration:** After
+   `k2vision analyze-pa --mode nested` solves the on-bed zero-crossing `PA_optical`,
+   `k2_nozzle_cam.py` computes `empirical_scale = PA_optical / τ_chute` and grades
+   cross-sensor agreement (`strong`: `0.65–1.65`, `moderate`: `0.45–2.25`, else
+   `divergent`). On a `0.8 mm` nozzle this immediately exposed that `PA_bed / τ_chute`
+   is **`0.94`** (not the `0.4 mm` default `1.34`), letting future spool swaps run
+   chute-only `PA_CAL_STATIC` with the calibrated nozzle factor and zero bed prints.
+4. **Load-cell `140 °C` `3×3` local mesh + Optical first-layer Z-squish check:**
+   After double cool-wiping at `140 °C`, `PRTouch` probes a transient local `3×3`
+   Lagrange mesh (`_nozzle_cam_tmp`, auto-restored to `default` in `finally:`)
+   followed by a `6 s` post-reheat thermal settle over the chute (`G4 P6000`).
+   From the self-calibrated `px_per_mm` and steady bead width `w_steady_px`,
+   every PA run also reports `measured_width_mm` vs `commanded_width_mm`,
+   `squish_ratio`, and estimated first-layer Z offset error (`est_z_error_mm`).
+5. **Automatic `nozzle_diameter` scaling (`0.2–1.2 mm`):** All optical macros
+   (`NOZZLE_CAM_PA_CAL`, `NOZZLE_CAM_PA_FUSED`, `NOZZLE_CAM_FLOW_CAL`,
+   `NOZZLE_CAM_CALIBRATE_OFFSET`) read `[extruder] nozzle_diameter` (overridable
+   via `NOZZLE=`) and scale bead width, layer height, hairpin pair spacing (`2.6 mm`
+   at `0.4 mm` → `3.2 mm` at `0.8 mm`), patch raster spacing (`0.40 mm` → `0.78 mm`),
+   and volumetric feedrate caps automatically.
+
+---
+
+## 5. Phased Bring-Up & Live Verification (`192.168.1.146`)
 
 | Phase | Scope | Status |
 | --- | --- | --- |
-| **Phase 0 (Crate + Nix)** | `k2vision` pure-Rust crate (~840 KB stripped static ARMv7 musl ELF; zero OpenCV/NCNN), synthetic textured-PEI + specular-glint + bridged-dot + bisector-glare + nested lighting-tilt/dark-filament test suite (18/18 Rust tests), declarative Nix `k2vision-abi` & `k2vision-unit-tests` checks | **Done** (`e786b6d`..head) |
+| **Phase 0 (Crate + Nix)** | `k2vision` pure-Rust crate (~840 KB stripped static ARMv7 musl ELF; zero OpenCV/NCNN), synthetic textured-PEI + specular-glint + bridged-dot + bisector-glare + nested lighting-tilt/dark-filament/`0.8 mm`-wide-bead test suite (19/19 Rust tests), declarative Nix `k2vision-abi` & `k2vision-unit-tests` checks | **Done** (`e786b6d`..head) |
 | **Phase 1 (Hardware Bring-Up & Offset)** | Verified `/dev/v4l/by-id/sub-video2`, `gpio162` RAII power-off, `NOZZLE_CAM_FOCUS_SWEEP` peak at `Z = 12–15 mm`, and live 2-dot `NOZZLE_CAM_CALIBRATE_OFFSET` with adaptive octagonal bridge splitting: **4/4** independent live prints across `Y = 130..270 mm` (`6 mm` & `7 mm` spacing) locked `offset_x = -0.25 ± 0.08 mm`, `offset_y = -20.80 ± 0.03 mm`, `cam_rotation = +1.3°`, `px_per_mm ≈ 48.5` (live `ok: true` on printer!) | **Live-verified** |
-| **Phase 2 (Optical Flow Calibration)** | Live `NOZZLE_CAM_FLOW_CAL MODE=patch` (5 solid 2-layer `15×12 mm` raster patches across `0.88..1.04`, central 40% interior ROI) passed on the first run: symmetric defect bowl `0.224 → 0.186 → 0.151 → 0.149 → 0.235`, **`best_flow_ratio = 0.9705`**, **`confidence = 0.87`**, visually confirmed smooth at `0.96`, gaps at `0.88`, plowed ridges at `1.04`. Made `MODE=patch` the default (`MODE=lines` serpentine also verified self-calibrating `px_per_mm = 48.0–49.4` on all 5 stations). | **Live-verified** |
-| **Phase 3 (Optical PA Calibration)** | Live `NOZZLE_CAM_PA_CAL MODE=nested` (default — single-layer zero-retract closely nested speed-change hairpin zigzag, `20 → 95 → 20 mm/s`, `ACCEL=5000`, `SCV=1.0`, `SMOOTH_TIME=0.02`, temporary Input Shaper disable/restore, 4-pass continuous prime, fresh 3×3 local Lagrange bed mesh at `140 °C`). On flat central-left PEI (`pa_nested_v3`, 8 steps `0.000..0.105`): **8/8 valid**, self-calibrated `50.0 ± 0.4 px/mm`, strictly monotonic `w_decel` (`36.7 → 36.6 → 32.8 → 31.0 → 29.2 → 26.8 → 20.2 → 13.2 px`), symmetric score bowl (`0.603 → 0.520 → 0.499 → 0.452 → 0.381 → 0.315 → 0.764 → 1.369`), **`ok: true`**, **`corr = -0.935`**, **`confidence = 0.77`**, **`best_pa = 0.0720`**, and **`zero_crossing_pa = 0.0771`** matching `PA_CAL_STATIC`'s **`0.0775`** to `0.0004` (`0.5%`). Full cold-start on-printer macro (`pa_nested_live3`, `X=215, Y=240`) also completed end-to-end with `ok: true` and automatic `_nozzle_cam_tmp` / shaper / kinematics restore (`MODE=chevron` continuous 3-layer 90° ribbon also kept as an explicit option, locking `90.0° ± 0.9°` on 8/8 frames). Note: run in the flat central bed region (`X=95, Y=70` default) rather than steep un-trammed bed edges (`-0.41 mm` right-edge warp) for uniform first-layer squish. | **Live-verified** |
-| **Phase 4 (Klipper Integration)** | `k2-extras/k2_nozzle_cam.py` + `[k2_nozzle_cam]` in `tools/k2plus/make_k2plus_cfg.py` (`NOZZLE_CAM_POWER_OFF`, `NOZZLE_CAM_SNAPSHOT`, `NOZZLE_CAM_FOCUS_SWEEP`, `NOZZLE_CAM_CALIBRATE_OFFSET`, `NOZZLE_CAM_PA_CAL`, `NOZZLE_CAM_FLOW_CAL`), non-blocking reactor execution, cold-start `BED_MESH_CLEAR` + `140 °C` double cool-wipe + `Z_TILT_ADJUST` + local 3×3 adaptive Lagrange mesh (`_nozzle_cam_tmp`, auto-restored to `default`), shutdown/disconnect GPIO power-off guard, automatic shaper/kinematics/offset/heater restore in `finally:`, Mainsail-viewable overlay PNGs in `config/nozzle_cam/`, and `nix/deploy.py` `--checksum` rsync fix for epoch-mtime Nix store files. | **Done & Deployed** |
+| **Phase 2 (Optical Flow Calibration)** | Live `NOZZLE_CAM_FLOW_CAL MODE=patch` verified across `0.88..1.04` (`0.4 mm` params gave symmetric defect bowl `0.224 → 0.149 → 0.235`, `best_flow_ratio = 0.9705`, `confidence = 0.87`; `MODE=lines` serpentine also verified `px_per_mm = 48.0–49.4`). Upgraded `MODE=patch` to nozzle-scaled 3-layer cross-hatched tiles (`0.8 mm` live check across `0.84..1.08` confirmed clean fused surface at `0.900`, `gap = 0.012` minimum, and plowed over-extrusion ridges at `0.960..1.080`; glossy translucent PLA specular clipping at `0.840` properly gated `ok: false` rather than saving a boundary point). | **Live-verified** |
+| **Phase 3 (Optical PA & Load-Cell Fusion)** | Live `NOZZLE_CAM_PA_CAL MODE=nested` + **`NOZZLE_CAM_PA_FUSED`** verified end-to-end on the installed **`0.8 mm` Unicorn nozzle** (translucent gold PLA at `220 °C / 60 °C`, `X=150 Y=85`): Load-cell `FLOW_CAL_RUN` measured melt knee **`20.0 mm³/s`** (`cap = 16.5 mm³/s`) and auto-capped optical speed to **`46.2 mm/s`** (`14.0 mm³/s`); Load-cell `TEST_PRESSURE_ADVANCE` (`2.0 → 14.0 mm³/s`) measured **`loadcell_pa_raw = 0.0492 s`** and auto-centered the 7-point optical sweep (`0.0123 .. 0.0861`); Optical `k2vision analyze-pa --mode nested` (`pair_dy = 3.2 mm`, `w = 0.92 mm`, `Z = 0.36 mm`) returned **7/7 valid**, `SNR = 141–157`, `50.8 ± 0.7 px/mm`, strictly monotonic `bulge` (`+0.268 → +0.143 → +0.120 → -0.013 → -0.051 → -0.063 → -0.167`), **`corr = -0.977`**, **`confidence = 0.83`**, **`best_pa = 0.0461`** (`zero_crossing = 0.0480`, `min_score = 0.0427`), **`empirical_scale = 0.94` (`strong` agreement)**, and optical Z-squish check **`1.13 mm`** vs `0.92 mm` commanded (`squish_ratio = 1.23`). Visually verified on all 7 overlays (fixing the stale `+68%` over-PA `0.0775` from `0.4 mm` `1.34×` scaling; saved `PA = 0.0461` to Slot `E`). `MODE=chevron` continuous 3-layer 90° ribbon also retained as an explicit option. | **Live-verified** |
+| **Phase 4 (Klipper Integration)** | `k2-extras/k2_nozzle_cam.py` + `[k2_nozzle_cam]` in `tools/k2plus/make_k2plus_cfg.py` (`NOZZLE_CAM_POWER_OFF`, `NOZZLE_CAM_SNAPSHOT`, `NOZZLE_CAM_FOCUS_SWEEP`, `NOZZLE_CAM_CALIBRATE_OFFSET`, `NOZZLE_CAM_PA_CAL`, `NOZZLE_CAM_PA_FUSED`, `NOZZLE_CAM_FLOW_CAL`), automatic `nozzle_diameter` scaling, load-cell + camera sensor fusion, non-blocking reactor execution, cold-start `BED_MESH_CLEAR` + `140 °C` double cool-wipe + `Z_TILT_ADJUST` + local 3×3 adaptive Lagrange mesh (`_nozzle_cam_tmp`, auto-restored to `default`), `6 s` post-reheat settle, shutdown/disconnect GPIO power-off guard, automatic shaper/kinematics/offset/heater restore in `finally:`, Mainsail-viewable overlay PNGs in `config/nozzle_cam/`, and `nix/deploy.py` `--checksum` rsync fix. | **Done & Deployed** |
