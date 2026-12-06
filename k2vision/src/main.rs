@@ -21,7 +21,7 @@ use crate::flow::{
 };
 use crate::gpio::{NozzleCamPower, DEFAULT_GPIO_VALUE, DEFAULT_V4L_BY_ID_DIR};
 use crate::img::{decode_jpeg, load_image, FrameStats};
-use crate::pa::{analyze_pa_single, analyze_pa_sweep, ApexDir};
+use crate::pa::{analyze_pa_nested_single, analyze_pa_single, analyze_pa_sweep, ApexDir, PaMode};
 use crate::v4l2::{CaptureOptions, MjpegCamera};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -46,7 +46,7 @@ fn usage() {
            power-off        Explicitly drive nozzle cam power GPIO off (gpio162 = 1)\n\
            focus            Score Z=image samples and report sharpest focal Z height\n\
            calibrate-offset Detect 2 printed fiducial dots -> px_per_mm & (offset_x, offset_y)\n\
-           analyze-pa       Analyze PA=image chevron sweep -> optimal pressure_advance\n\
+           analyze-pa       Analyze PA=image sweep (nested speed-change or chevron) -> optimal PA\n\
            analyze-flow     Analyze FLOW=image lines or patches -> optimal flow_ratio\n"
     );
 }
@@ -293,14 +293,30 @@ fn cmd_calibrate_offset(args: &[String]) -> Result<(), String> {
 
 fn cmd_analyze_pa(args: &[String]) -> Result<(), String> {
     let mut samples = Vec::new();
+    let mut mode = PaMode::Chevron;
     let mut apex_dir = ApexDir::Auto;
+    let mut pair_spacing_mm = 2.6f64;
+    let mut fast_len_mm = 10.0f64;
+    let mut flip_y = false;
     let mut overlay_dir: Option<PathBuf> = None;
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--sample" => samples.push(parse_kv_f64_path(&next_arg(args, &mut i, "--sample")?)?),
+            "--mode" => mode = PaMode::parse(&next_arg(args, &mut i, "--mode")?)?,
             "--apex-dir" => apex_dir = ApexDir::parse(&next_arg(args, &mut i, "--apex-dir")?)?,
+            "--pair-spacing-mm" => {
+                pair_spacing_mm = next_arg(args, &mut i, "--pair-spacing-mm")?
+                    .parse()
+                    .map_err(|_| "invalid --pair-spacing-mm")?
+            }
+            "--fast-len-mm" => {
+                fast_len_mm = next_arg(args, &mut i, "--fast-len-mm")?
+                    .parse()
+                    .map_err(|_| "invalid --fast-len-mm")?
+            }
+            "--flip-y" => flip_y = true,
             "--overlay-dir" => {
                 overlay_dir = Some(PathBuf::from(next_arg(args, &mut i, "--overlay-dir")?))
             }
@@ -319,7 +335,18 @@ fn cmd_analyze_pa(args: &[String]) -> Result<(), String> {
     for (pa_val, path) in samples {
         let img = load_image(&path).map_err(|e| format!("load {path}: {e}"))?;
         let mut ov = overlay_dir.as_ref().map(|_| img.clone());
-        let metrics = analyze_pa_single(pa_val, &path, &img, apex_dir, ov.as_mut());
+        let metrics = match mode {
+            PaMode::Chevron => analyze_pa_single(pa_val, &path, &img, apex_dir, ov.as_mut()),
+            PaMode::Nested => analyze_pa_nested_single(
+                pa_val,
+                &path,
+                &img,
+                pair_spacing_mm,
+                fast_len_mm,
+                flip_y,
+                ov.as_mut(),
+            ),
+        };
         if let (Some(dir), Some(ov_img)) = (&overlay_dir, ov) {
             let out_p = dir.join(format!("pa_{:.4}.png", pa_val));
             ov_img
@@ -815,6 +842,94 @@ mod tests {
             (pa_res.best_pa - true_pa).abs() < 0.008,
             "expected ~{true_pa:.4}, got {:.4}",
             pa_res.best_pa
+        );
+    }
+
+    #[test]
+    fn pa_nested_recovers_true_pa_over_harsh_pei_glints_and_lighting_tilt() {
+        let true_pa = 0.062;
+        let pas = [0.000, 0.015, 0.030, 0.045, 0.060, 0.075, 0.090, 0.105];
+        let ppm = 20.0;
+        let pair_mm = 2.6;
+        let fast_mm = 10.0;
+        let mut cands = Vec::new();
+        for (idx, &k) in pas.iter().enumerate() {
+            let mut img = crate::synth::render_pa_nested_hairpin(
+                480,
+                360,
+                k,
+                true_pa,
+                ppm,
+                pair_mm,
+                fast_mm,
+                [8.0, 8.0, 10.0],
+                [215.0, 165.0, 55.0],
+                -0.8,
+                false,
+                1000 + idx as u64,
+            );
+            crate::synth::inject_pei_specular_glints(&mut img, 1050 + idx as u64, 70.0);
+            let mut ov = img.clone();
+            let m = analyze_pa_nested_single(k, "nested.png", &img, pair_mm, fast_mm, false, Some(&mut ov));
+            assert!(m.valid, "nested PA={k} invalid: {:?}", m.reason);
+            let est_ppm = m.px_per_mm.unwrap_or(0.0);
+            assert!(
+                (est_ppm - ppm).abs() / ppm < 0.05,
+                "nested PA={k} bad px_per_mm={est_ppm:.2} (expected {ppm})"
+            );
+            cands.push(m);
+        }
+        let res = analyze_pa_sweep(cands);
+        assert!(res.ok, "nested PA sweep failed: {:?}", res.reason);
+        assert!(
+            res.bulge_correlation < -0.92,
+            "expected strong negative corr, got {:.3}",
+            res.bulge_correlation
+        );
+        assert!(
+            res.confidence >= 0.70,
+            "expected high confidence, got {:.2}",
+            res.confidence
+        );
+        assert!(
+            (res.best_pa - true_pa).abs() < 0.007,
+            "expected ~{true_pa:.4}, got {:.4} (zero={:?} min={:?})",
+            res.best_pa,
+            res.zero_crossing_pa,
+            res.min_score_pa
+        );
+    }
+
+    #[test]
+    fn pa_nested_flip_y_and_dark_filament_on_gold_pei() {
+        let true_pa = 0.048;
+        let pas = [0.012, 0.024, 0.036, 0.048, 0.060, 0.072, 0.084];
+        let mut cands = Vec::new();
+        for (idx, &k) in pas.iter().enumerate() {
+            let img = crate::synth::render_pa_nested_hairpin(
+                480,
+                360,
+                k,
+                true_pa,
+                20.0,
+                2.6,
+                10.0,
+                [175.0, 145.0, 75.0],
+                [26.0, 26.0, 28.0],
+                1.1,
+                true,
+                1100 + idx as u64,
+            );
+            let m = analyze_pa_nested_single(k, "dark.png", &img, 2.6, 10.0, true, None);
+            assert!(m.valid, "dark nested PA={k} invalid: {:?}", m.reason);
+            cands.push(m);
+        }
+        let res = analyze_pa_sweep(cands);
+        assert!(res.ok, "dark nested PA sweep failed: {:?}", res.reason);
+        assert!(
+            (res.best_pa - true_pa).abs() < 0.007,
+            "expected ~{true_pa:.4}, got {:.4}",
+            res.best_pa
         );
     }
 }

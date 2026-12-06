@@ -119,37 +119,35 @@ k2vision calibrate-offset \
 ```
 
 ### 3.4 `k2vision analyze-pa`
-Analyzes a sweep of printed 90° high-speed chevron corners (`PA = k_1 .. k_n`):
+Supports two zero-retract continuous PA patterns (`--mode nested` default, or `--mode chevron`):
 
-1. **Background flattening & filament contrast:** Estimates low-frequency
-   illumination via wide separable box blur and computes signed luminance +
-   chroma contrast against the local bed background.
-2. **Segmentation:** Robust MAD/Otsu foreground mask with 3×3 morphological
-   open/close to suppress textured-PEI speckle while preserving filament edges.
-3. **Leg line fitting & ideal apex:** Finds the chevron ridge points on the
-   outer steady-state regions of the two orthogonal legs (away from the corner
-   accel/decel zone), fits both leg centerlines via IRLS, intersects them for
-   the ideal geometric apex `(x_apex, y_apex)`, and measures steady-state line
-   width `w_nom` (in pixels).
-4. **Arc-length width profiling:** Samples perpendicular cross-sections at
-   sub-pixel steps from `s = -4 mm` (approaching apex) through `s = 0` (apex)
-   to `s = +4 mm` (exiting apex), measuring local line width `w(s)` and
-   continuity.
-5. **Per-chevron physical metrics:**
-   - **Signed bulge index** `B(k) = (w_apex - w_nom) / w_nom` — transitions
-     monotonically from `B > 0` (under-PA bulge) through `0` (ideal) to
-     `B < 0` (over-PA pinch/void).
-   - **Width uniformity RMSE** `U(k) = rms((w(s) - w_nom) / w_nom)` across the
-     corner transition zone.
-   - **Apex protrusion / rounding error** `A(k)`: signed radial error between
-     the ideal intersection apex and actual outer material boundary.
-   - **Starvation gap penalty** `G(k)`: fraction of cross-sections near the apex
-     that drop below continuity threshold (flags over-PA breaks).
-   - **Composite error** `E(k)` (convex bowl around true `k*`).
-6. **Global sweep fit (sub-step precision):** Fits both a weighted linear
-   zero-crossing on `B(k)` (monotonicity check) and a local quadratic minimum on
-   `E(k)` across all valid chevrons, combines them with a confidence score
-   (`0.0–1.0`), and writes an annotated diagnostic contact-sheet PNG.
+- **Mode `nested` (default — single-layer closely nested speed-change hairpin zigzag):**
+  1. Prints a compact single-layer (`~34 × 50 mm`, ~18 s) unbroken closely nested
+     hairpin zigzag directly on the bed (`20 → 95 → 20 mm/s`, `ACCEL=5000`,
+     `SCV=1.0`, `SMOOTH_TIME=0.02`, Input Shaper temporarily disabled and
+     auto-restored in `finally:`). Each PA step prints a matched counter-propagating
+     `+X` forward and `-X` return line `2.6 mm` apart.
+  2. **Self-calibrating scale & tilt fit:** Locates both parallel lines via vertical
+     projection, fits their shared camera rotation angle via Huber-IRLS, and
+     self-calibrates `px_per_mm` directly from `2.6 mm` line spacing on every frame.
+  3. **Illumination-cancelling double-difference:** Measures twin-normalized
+     effective bead width (`peak_col = max(peak_top, peak_bot)`) across symmetric
+     left (`L_win`) and right (`R_win`) transition windows (`±2.2..±7.8 mm`) and
+     computes `bulge_index = 0.5 * ((w_top - w_bot)_L + (w_bot - w_top)_R) / w_steady`
+     (10% trimmed mean). Comparing counter-propagating twins at the exact same
+     image column cancels horizontal & vertical LED illumination gradients, bed
+     tilt, and filament color/translucency bias while achieving 2× PA sensitivity
+     (`bulge > 0` under-PA → `0` optimal → `bulge < 0` over-PA pinch/gap).
+  4. Writes annotated overlay PNGs (green fitted centerlines, cyan transition boxes,
+     orange/magenta detected decel/accel bead edges) and solves sub-step optimal PA
+     by combining signed zero-crossing and local quadratic score minimum.
+- **Mode `chevron` (unbroken 3-layer 90° continuous zigzag ribbon `/\/\/\/\`):**
+  1. Uses sparkle-immune octagonal morphological opening (`open_gray`) and
+     unbiased contiguous-span `sum(c)` per-slice ridge centroids with deterministic
+     RANSAC leg fitting (`90.0° ± 0.9°`, `±3 px` apex repeatability).
+  2. Measures steady-state leg width inside the bright coaxial-LED center (`s_eff_len`
+     clamped to `0.32 * min(w,h)`) and radial apex bisector edges scanning outward
+     from `peak_idx` at local FWHM (`apex_peak.max(c_nom)`).
 
 ### 3.5 `k2vision analyze-flow`
 Analyzes stepped Extrusion Multiplier / Flow Ratio test patches (`m_1 .. m_n`,
@@ -177,8 +175,8 @@ e.g. `0.88 .. 1.08`), combining two complementary physical cues:
 
 | Phase | Scope | Status |
 | --- | --- | --- |
-| **Phase 0 (Crate + Nix)** | `k2vision` pure-Rust crate (~835 KB stripped static ARMv7 musl ELF; zero OpenCV/NCNN), synthetic textured-PEI + specular-glint + bridged-dot + bisector-glare test suite (16/16 Rust tests), declarative Nix `k2vision-abi` & `k2vision-unit-tests` checks | **Done** (`e786b6d`..head) |
+| **Phase 0 (Crate + Nix)** | `k2vision` pure-Rust crate (~840 KB stripped static ARMv7 musl ELF; zero OpenCV/NCNN), synthetic textured-PEI + specular-glint + bridged-dot + bisector-glare + nested lighting-tilt/dark-filament test suite (18/18 Rust tests), declarative Nix `k2vision-abi` & `k2vision-unit-tests` checks | **Done** (`e786b6d`..head) |
 | **Phase 1 (Hardware Bring-Up & Offset)** | Verified `/dev/v4l/by-id/sub-video2`, `gpio162` RAII power-off, `NOZZLE_CAM_FOCUS_SWEEP` peak at `Z = 12–15 mm`, and live 2-dot `NOZZLE_CAM_CALIBRATE_OFFSET` with adaptive octagonal bridge splitting: **4/4** independent live prints across `Y = 130..270 mm` (`6 mm` & `7 mm` spacing) locked `offset_x = -0.25 ± 0.08 mm`, `offset_y = -20.80 ± 0.03 mm`, `cam_rotation = +1.3°`, `px_per_mm ≈ 48.5` (live `ok: true` on printer!) | **Live-verified** |
-| **Phase 2 (Optical Flow Calibration)** | Live `NOZZLE_CAM_FLOW_CAL MODE=patch` (5 solid 2-layer `15×12 mm` raster patches across `0.88..1.04`, central 40% interior ROI) passed on the first run: symmetric defect bowl `0.224 → 0.186 → 0.151 → 0.149 → 0.235`, **`best_flow_ratio = 0.9705`**, **`confidence = 0.87`**, visually confirmed smooth at `0.96`, gaps at `0.88`, plowed ridges at `1.04`. Made `MODE=patch` the default (`MODE=lines` serpentine also verified self-calibrating `px_per_mm = 48.0–49.4` on all 5 stations, though single-line width is sensitive to first-layer squish on translucent filament). | **Live-verified** |
-| **Phase 3 (Optical PA Calibration)** | Live `NOZZLE_CAM_PA_CAL` (3-layer 90° chevrons, `40/120/120 mm/s`, `SCV=1.0`, `ACCEL=5000`, `SMOOTH_TIME=0.02`, double cool-wipe at `140 °C` before `G28 Z`) with unbiased contiguous-span RANSAC leg fitting + outward-from-peak `r_outer` scan. All intact chevrons locked `90.0° ± 1.5°` (`~40 µm` apex repeatability) with strictly monotonic corner thickness (`54.5 → 54.3 → 53.1 → 49.7 px`, `r = -0.985`) across `0.015..0.075` and `pa_live_v3` zero-crossing `0.0735` vs `PA_CAL_STATIC`'s `0.0775` (note: silk/translucent PLA strings heavily across corners and `mzv @ 40.8 Hz` input shaper rounds corners inward ~`0.15 mm`; opaque matte/standard PLA gives the cleanest corner edge signal). | **Live-verified** |
-| **Phase 4 (Klipper Integration)** | `k2-extras/k2_nozzle_cam.py` + `[k2_nozzle_cam]` in `tools/k2plus/make_k2plus_cfg.py` (`NOZZLE_CAM_POWER_OFF`, `NOZZLE_CAM_SNAPSHOT`, `NOZZLE_CAM_FOCUS_SWEEP`, `NOZZLE_CAM_CALIBRATE_OFFSET`, `NOZZLE_CAM_PA_CAL`, `NOZZLE_CAM_FLOW_CAL`), non-blocking reactor execution, shutdown/disconnect GPIO power-off guard, automatic kinematics/offset/heater restore in `finally:`, Mainsail-viewable overlay PNGs in `config/nozzle_cam/`, and `nix/deploy.py` `--checksum` rsync fix for epoch-mtime Nix store files. | **Done & Deployed** |
+| **Phase 2 (Optical Flow Calibration)** | Live `NOZZLE_CAM_FLOW_CAL MODE=patch` (5 solid 2-layer `15×12 mm` raster patches across `0.88..1.04`, central 40% interior ROI) passed on the first run: symmetric defect bowl `0.224 → 0.186 → 0.151 → 0.149 → 0.235`, **`best_flow_ratio = 0.9705`**, **`confidence = 0.87`**, visually confirmed smooth at `0.96`, gaps at `0.88`, plowed ridges at `1.04`. Made `MODE=patch` the default (`MODE=lines` serpentine also verified self-calibrating `px_per_mm = 48.0–49.4` on all 5 stations). | **Live-verified** |
+| **Phase 3 (Optical PA Calibration)** | Live `NOZZLE_CAM_PA_CAL MODE=nested` (default — single-layer zero-retract closely nested speed-change hairpin zigzag, `20 → 95 → 20 mm/s`, `ACCEL=5000`, `SCV=1.0`, `SMOOTH_TIME=0.02`, temporary Input Shaper disable/restore, 4-pass continuous prime, fresh 3×3 local Lagrange bed mesh at `140 °C`). On flat central-left PEI (`pa_nested_v3`, 8 steps `0.000..0.105`): **8/8 valid**, self-calibrated `50.0 ± 0.4 px/mm`, strictly monotonic `w_decel` (`36.7 → 36.6 → 32.8 → 31.0 → 29.2 → 26.8 → 20.2 → 13.2 px`), symmetric score bowl (`0.603 → 0.520 → 0.499 → 0.452 → 0.381 → 0.315 → 0.764 → 1.369`), **`ok: true`**, **`corr = -0.935`**, **`confidence = 0.77`**, **`best_pa = 0.0720`**, and **`zero_crossing_pa = 0.0771`** matching `PA_CAL_STATIC`'s **`0.0775`** to `0.0004` (`0.5%`). Full cold-start on-printer macro (`pa_nested_live3`, `X=215, Y=240`) also completed end-to-end with `ok: true` and automatic `_nozzle_cam_tmp` / shaper / kinematics restore (`MODE=chevron` continuous 3-layer 90° ribbon also kept as an explicit option, locking `90.0° ± 0.9°` on 8/8 frames). Note: run in the flat central bed region (`X=95, Y=70` default) rather than steep un-trammed bed edges (`-0.41 mm` right-edge warp) for uniform first-layer squish. | **Live-verified** |
+| **Phase 4 (Klipper Integration)** | `k2-extras/k2_nozzle_cam.py` + `[k2_nozzle_cam]` in `tools/k2plus/make_k2plus_cfg.py` (`NOZZLE_CAM_POWER_OFF`, `NOZZLE_CAM_SNAPSHOT`, `NOZZLE_CAM_FOCUS_SWEEP`, `NOZZLE_CAM_CALIBRATE_OFFSET`, `NOZZLE_CAM_PA_CAL`, `NOZZLE_CAM_FLOW_CAL`), non-blocking reactor execution, cold-start `BED_MESH_CLEAR` + `140 °C` double cool-wipe + `Z_TILT_ADJUST` + local 3×3 adaptive Lagrange mesh (`_nozzle_cam_tmp`, auto-restored to `default`), shutdown/disconnect GPIO power-off guard, automatic shaper/kinematics/offset/heater restore in `finally:`, Mainsail-viewable overlay PNGs in `config/nozzle_cam/`, and `nix/deploy.py` `--checksum` rsync fix for epoch-mtime Nix store files. | **Done & Deployed** |

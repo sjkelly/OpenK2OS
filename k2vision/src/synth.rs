@@ -392,3 +392,88 @@ pub fn render_offset_dots(
     }
     img
 }
+
+/// Render a synthetic closely-nested speed-change PA hairpin pair (`+X` forward & `-X` return
+/// at the same PA value, spaced `pair_spacing_mm` apart, with fast segment length `fast_len_mm`).
+///
+/// Models real Klipper speed-change physics:
+/// - `err = (true_pa - pa) / 0.04`:
+///   - `err > 0` (under-PA): DECEL transition bulges wider and ACCEL transition pinches narrower.
+///   - `err == 0`: flat uniform bead across both transitions.
+///   - `err < 0` (over-PA): ACCEL transition bulges wider and DECEL transition pinches / opens
+///     into a gap just into the slow segment.
+#[allow(clippy::too_many_arguments)]
+pub fn render_pa_nested_hairpin(
+    width: usize,
+    height: usize,
+    pa: f64,
+    true_pa: f64,
+    px_per_mm: f64,
+    pair_spacing_mm: f64,
+    fast_len_mm: f64,
+    bed_rgb: [f64; 3],
+    fil_rgb: [f64; 3],
+    cam_rot_deg: f64,
+    flip_y: bool,
+    seed: u64,
+) -> RgbImage {
+    let mut img = make_pei_bed(width, height, bed_rgb, 6.0, seed);
+    let err = (true_pa - pa) / 0.04; // >0 under-PA, <0 over-PA
+    let cx = width as f64 * 0.5;
+    let cy = height as f64 * 0.5;
+    let half_pair = 0.5 * pair_spacing_mm * px_per_mm;
+    let half_fast = 0.5 * fast_len_mm;
+    let slope = cam_rot_deg.to_radians().tan();
+    let hw_nom = 0.25 * px_per_mm; // 0.50 mm nominal line width
+    let edge_px = 1.6;
+
+    // Deliberately inject asymmetric left-right & top-bottom lighting tilt to verify
+    // double-difference illumination cancellation.
+    for y in 0..height {
+        for x in 0..width {
+            let dx_px = x as f64 - cx;
+            let x_mm = dx_px / px_per_mm;
+            let yt = cy - half_pair + slope * dx_px;
+            let yb = cy + half_pair + slope * dx_px;
+
+            // Default (!flip_y): top line = -X (DECEL at -half_fast, ACCEL at +half_fast),
+            //                    bot line = +X (ACCEL at -half_fast, DECEL at +half_fast).
+            let eval_line = |is_top: bool| -> f64 {
+                let y_line = if is_top { yt } else { yb };
+                let dy = (y as f64 - y_line).abs();
+                let moves_pos_x = if flip_y { is_top } else { !is_top };
+                let (x_acc, x_dec) = if moves_pos_x {
+                    (-half_fast + 0.6, half_fast + 1.1)
+                } else {
+                    (half_fast - 0.6, -half_fast - 1.1)
+                };
+                let g_acc = (-((x_mm - x_acc) / 1.1).powi(2)).exp();
+                let g_dec = (-((x_mm - x_dec) / 1.1).powi(2)).exp();
+
+                // Under-PA (err > 0): decel widens, accel thins; over-PA (err < 0): opposite
+                let scale = (1.0 + 0.45 * err * g_dec - 0.35 * err * g_acc).max(0.0);
+                // Severe over-PA opens a real gap on the decel side
+                if err < -0.55 && g_dec > 0.45 {
+                    let gap_s = ((-err - 0.55) / 0.50).clamp(0.0, 1.0);
+                    let hw = hw_nom * scale * (1.0 - 0.95 * gap_s);
+                    if hw < 0.8 {
+                        return 0.0;
+                    }
+                    return smooth_edge(dy - hw, edge_px) * (1.0 - 0.85 * gap_s);
+                }
+                let hw = (hw_nom * scale).max(0.5);
+                smooth_edge(dy - hw, edge_px)
+            };
+
+            let a = eval_line(true).max(eval_line(false));
+            if a > 1e-3 {
+                // Asymmetric illumination shading: brighter on left & top
+                let nx = (x as f64 / width as f64) - 0.5;
+                let ny = (y as f64 / height as f64) - 0.5;
+                let shade = (1.0 - 0.25 * nx - 0.18 * ny - 0.45 * (nx * nx + ny * ny)).clamp(0.45, 1.15);
+                blend_pixel(&mut img, x, y, fil_rgb, a, shade);
+            }
+        }
+    }
+    img
+}

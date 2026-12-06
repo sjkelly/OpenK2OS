@@ -214,7 +214,7 @@ class K2NozzleCamTest(unittest.TestCase):
             calls = []
 
             def fake_run(args, timeout=None):
-                calls.append(args[0])
+                calls.append(list(args))
                 if args[0] == 'capture':
                     return {'ok': True, 'width': 1600, 'height': 1200, 'bytes': 1000, 'stats': {}}
                 return {
@@ -230,12 +230,66 @@ class K2NozzleCamTest(unittest.TestCase):
             cam._run_k2vision = fake_run
             gcmd = FakeGcmd({'SLOT': 'E', 'COUNT': '3', 'PRINT': '0', 'SAVE': '1'})
             cam.cmd_PA_CAL(gcmd)
-            self.assertEqual(calls.count('capture'), 3)
-            self.assertEqual(calls[-1], 'analyze-pa')
+            self.assertEqual(sum(1 for c in calls if c[0] == 'capture'), 3)
+            self.assertEqual(calls[-1][0], 'analyze-pa')
+            self.assertIn('--mode', calls[-1])
+            self.assertIn('nested', calls[-1])
             joined = '\n'.join(p.gcode.scripts)
             self.assertIn('SET_PRESSURE_ADVANCE ADVANCE=0.0480', joined)
             self.assertIn('CFS_SLOT_SET SLOT=E PA=0.0480', joined)
             self.assertEqual(gpio.read_text(encoding="utf-8").strip(), "1")
+
+            # Explicit MODE=chevron still routes to chevron analyzer
+            calls.clear()
+            cam.cmd_PA_CAL(FakeGcmd({'SLOT': 'E', 'MODE': 'chevron', 'COUNT': '3', 'PRINT': '0'}))
+            self.assertEqual(calls[-1][0], 'analyze-pa')
+            self.assertIn('chevron', calls[-1])
+
+    def test_pa_cal_print_clears_mesh_probes_local_3x3_and_restores_shaper(self):
+        with tempfile.TemporaryDirectory() as td:
+            gpio = pathlib.Path(td) / "value"
+            gpio.write_text("1\n", encoding="utf-8")
+            p = FakePrinter(homed='')
+            p.objs['z_tilt'] = types.SimpleNamespace(get_status=lambda _t: {'applied': False})
+            p.objs['bed_mesh'] = types.SimpleNamespace(
+                get_status=lambda _t: {
+                    'profile_name': '_nozzle_cam_tmp',
+                    'profiles': {'default': {}, '_nozzle_cam_tmp': {}},
+                }
+            )
+            p.objs['input_shaper'] = types.SimpleNamespace()
+            p.objs['configfile'] = types.SimpleNamespace(
+                get_status=lambda _t: {
+                    'settings': {
+                        'input_shaper': {
+                            'shaper_type_x': '3hump_ei',
+                            'shaper_freq_x': 83.6,
+                            'damping_ratio_x': 0.1,
+                            'shaper_type_y': 'mzv',
+                            'shaper_freq_y': 40.8,
+                            'damping_ratio_y': 0.1,
+                        }
+                    }
+                }
+            )
+            cam = nc.K2NozzleCam(FakeConfig(p, {'gpio_value': str(gpio), 'output_dir': td}))
+            cam._run_k2vision = lambda args, timeout=None: (
+                {'ok': True, 'width': 1600, 'height': 1200, 'bytes': 1000, 'stats': {}}
+                if args[0] == 'capture'
+                else {'ok': True, 'best_pa': 0.068, 'confidence': 0.85,
+                      'bulge_correlation': -0.95, 'candidates': []}
+            )
+            cam.cmd_PA_CAL(FakeGcmd({'SLOT': 'E', 'COUNT': '3', 'PRINT': '1', 'SAVE': '0'}))
+            joined = '\n'.join(p.gcode.scripts)
+            self.assertIn('MAXIMUM=140', joined)
+            self.assertIn('BED_MESH_CLEAR\nG28 Z', joined)
+            self.assertIn('BED_MESH_CALIBRATE MESH_MIN=', joined)
+            self.assertIn('PROBE_COUNT=3,3 ALGORITHM=lagrange PROFILE=_nozzle_cam_tmp', joined)
+            self.assertLess(joined.index('MAXIMUM=140'), joined.index('Z_TILT_ADJUST'))
+            self.assertIn('SET_INPUT_SHAPER SHAPER_FREQ_X=0 SHAPER_FREQ_Y=0', joined)
+            self.assertIn('SHAPER_TYPE_X=3hump_ei SHAPER_FREQ_X=83.600', joined)
+            self.assertIn('BED_MESH_PROFILE LOAD=default', joined)
+            self.assertIn('BED_MESH_PROFILE REMOVE=_nozzle_cam_tmp', joined)
 
 
 if __name__ == "__main__":

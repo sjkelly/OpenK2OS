@@ -11,9 +11,9 @@
 #   NOZZLE_CAM_FOCUS_SWEEP [X=175] [Y=175] [ZS=2,4,6,8,10,12,15] [EXPOSURE=]
 #   NOZZLE_CAM_CALIBRATE_OFFSET [SLOT=E] [TEMP=] [BED=] [X=175] [Y=175]
 #       [SPACING=6.0] [Z=] [PRINT=1] [EXPOSURE=]
-#   NOZZLE_CAM_PA_CAL [SLOT=E] [TEMP=] [BED=] [START=] [STEP=0.008] [COUNT=9]
-#       [SPEED=150] [ACCEL=10000] [X=] [Y=] [Z=] [APEX_DIR=auto] [PRINT=1]
-#       [SAVE=0] [EXPOSURE=]
+#   NOZZLE_CAM_PA_CAL [SLOT=E] [MODE=nested|chevron] [TEMP=] [BED=] [START=]
+#       [STEP=0.015] [COUNT=7] [SLOW_SPEED=20] [SPEED=95] [ACCEL=5000] [SCV=1.0]
+#       [SMOOTH_TIME=0.02] [X=] [Y=] [Z=] [PRINT=1] [SAVE=0] [EXPOSURE=]
 #   NOZZLE_CAM_FLOW_CAL [SLOT=E] [MODE=lines|patch] [TEMP=] [BED=] [BASE=]
 #       [STEP=0.03] [COUNT=7] [X=] [Y=] [Z=] [PRINT=1] [SAVE=0] [EXPOSURE=]
 #
@@ -154,22 +154,22 @@ class K2NozzleCam:
                 "Home the printer first (G28)")
         return th
 
-    def _ensure_homed_and_mesh(self):
+    def _ensure_homed_and_mesh(self, skip_z_tilt=False):
         th = self.printer.lookup_object('toolhead')
         homed = th.get_status(self.reactor.monotonic()).get('homed_axes', '')
         if 'x' not in homed or 'y' not in homed or 'z' not in homed:
             self.gcode.run_script_from_command("G28")
-        zt = self.printer.lookup_object('z_tilt', None)
-        if zt is not None and not zt.get_status(
-                self.reactor.monotonic()).get('applied', False):
-            self.gcode.run_script_from_command("Z_TILT_ADJUST")
-            self.gcode.run_script_from_command("G28 Z")
-        bm = self.printer.lookup_object('bed_mesh', None)
-        if bm is not None:
-            st = bm.get_status(self.reactor.monotonic())
-            if not st.get('profile_name') and 'default' in st.get('profiles', {}):
-                self.gcode.run_script_from_command(
-                    "BED_MESH_PROFILE LOAD=default")
+        if not skip_z_tilt:
+            zt = self.printer.lookup_object('z_tilt', None)
+            if zt is not None and not zt.get_status(
+                    self.reactor.monotonic()).get('applied', False):
+                self.gcode.run_script_from_command("BED_MESH_CLEAR\nZ_TILT_ADJUST\nG28 Z")
+            bm = self.printer.lookup_object('bed_mesh', None)
+            if bm is not None:
+                st = bm.get_status(self.reactor.monotonic())
+                if not st.get('profile_name') and 'default' in st.get('profiles', {}):
+                    self.gcode.run_script_from_command(
+                        "BED_MESH_PROFILE LOAD=default")
         return th
 
     def _resolve_slot(self, gcmd):
@@ -325,19 +325,20 @@ class K2NozzleCam:
             "NOZZLE_WIPE CONFIRM=1\n"
             % float(purge_mm))
 
-    def _prepare_print_surface(self, bed, temp, force_z_tap=False):
-        """Heat, purge over chute, and run a clean 140 C nozzle-tap Z home + Z_TILT
-        so a cold-crusted nozzle tip can never shift Z=0 upward."""
+    def _prepare_print_surface(self, bed, temp, force_z_tap=False, mesh_area=None):
+        """Heat, purge over chute, run a clean 140 C nozzle-tap Z home + Z_TILT,
+        and probe a fast 3x3 local bed mesh over `mesh_area` so first-layer squish
+        is exact (<0.01 mm) even if the PEI sheet was moved or `default` mesh is stale."""
         self.gcode.run_script_from_command(
             "SET_GCODE_OFFSET Z=0\nM107\nM140 S%.1f\nM104 S140\n" % float(bed))
-        th = self._ensure_homed_and_mesh()
+        th = self._ensure_homed_and_mesh(skip_z_tilt=True)
         self.gcode.run_script_from_command("G90\nG1 Z15.0 F600\nM400")
         self.gcode.run_script_from_command(
             "TEMPERATURE_WAIT SENSOR=heater_bed MINIMUM=%.1f\nM109 S%.1f\n"
             % (max(float(bed) - 2.0, 20.0), float(temp)))
         self._chute_purge()
 
-        if force_z_tap or not self._clean_z_done:
+        if force_z_tap or not self._clean_z_done or mesh_area is not None:
             cfs = self.printer.lookup_object('k2_cfs', None)
             has_wipe = (cfs is not None
                         and getattr(cfs, 'allow_actuation', False))
@@ -351,16 +352,26 @@ class K2NozzleCam:
                 "TEMPERATURE_WAIT SENSOR=extruder MAXIMUM=140\nM106 S0\n")
             if has_wipe:
                 self.gcode.run_script_from_command("NOZZLE_WIPE CONFIRM=1")
-            self.gcode.run_script_from_command("G28 Z")
+            self.gcode.run_script_from_command("BED_MESH_CLEAR\nG28 Z")
             zt = self.printer.lookup_object('z_tilt', None)
-            if zt is not None:
+            if zt is not None and (force_z_tap or not self._clean_z_done):
                 self.gcode.run_script_from_command("Z_TILT_ADJUST\nG28 Z")
             bm = self.printer.lookup_object('bed_mesh', None)
             if bm is not None:
-                st = bm.get_status(self.reactor.monotonic())
-                if 'default' in st.get('profiles', {}):
+                if mesh_area is not None:
+                    x_lo = _clamp(mesh_area[0] - 5.0, self.bed_min_x + 5.0, self.bed_max_x - 35.0)
+                    y_lo = _clamp(mesh_area[1] - 5.0, self.bed_min_y + 5.0, self.bed_max_y - 35.0)
+                    x_hi = _clamp(mesh_area[2] + 5.0, x_lo + 30.0, self.bed_max_x - 5.0)
+                    y_hi = _clamp(mesh_area[3] + 5.0, y_lo + 30.0, self.bed_max_y - 5.0)
                     self.gcode.run_script_from_command(
-                        "BED_MESH_PROFILE LOAD=default")
+                        "BED_MESH_CALIBRATE MESH_MIN=%.1f,%.1f MESH_MAX=%.1f,%.1f "
+                        "PROBE_COUNT=3,3 ALGORITHM=lagrange PROFILE=_nozzle_cam_tmp"
+                        % (x_lo, y_lo, x_hi, y_hi))
+                else:
+                    st = bm.get_status(self.reactor.monotonic())
+                    if 'default' in st.get('profiles', {}):
+                        self.gcode.run_script_from_command(
+                            "BED_MESH_PROFILE LOAD=default")
             self._clean_z_done = True
             self.gcode.run_script_from_command("G90\nG1 Z15.0 F600\nM400")
             if has_wipe:
@@ -374,6 +385,20 @@ class K2NozzleCam:
             else:
                 self.gcode.run_script_from_command("M109 S%.1f\n" % float(temp))
         return th
+
+    def _restore_default_mesh(self):
+        bm = self.printer.lookup_object('bed_mesh', None)
+        if bm is None:
+            return
+        st = bm.get_status(self.reactor.monotonic())
+        profs = st.get('profiles', {}) or {}
+        if '_nozzle_cam_tmp' in profs:
+            if 'default' in profs:
+                self.gcode.run_script_from_command("BED_MESH_PROFILE LOAD=default")
+            else:
+                self.gcode.run_script_from_command("BED_MESH_CLEAR")
+            self.gcode.run_script_from_command(
+                "BED_MESH_PROFILE REMOVE=_nozzle_cam_tmp")
 
     def _post_print_park_clean(self):
         """Retract modestly (never above the direct-drive heatbreak) and wipe the
@@ -521,7 +546,7 @@ class K2NozzleCam:
         dot2 = (cx + 0.5 * spacing, cy)
 
         try:
-            self._ensure_homed_and_mesh()
+            self._ensure_homed_and_mesh(skip_z_tilt=do_print)
             if do_print:
                 self._require_filament('NOZZLE_CAM_CALIBRATE_OFFSET')
                 comp = self._first_layer_z_comp(temp, rec.get('type', ''))
@@ -595,6 +620,7 @@ class K2NozzleCam:
         finally:
             self._power_off_gpio()
             self.gcode.run_script_from_command("SET_GCODE_OFFSET Z=0")
+            self._restore_default_mesh()
             if do_print and not keep_heat:
                 self.gcode.run_script_from_command("M104 S0\nM140 S0\nM107")
 
@@ -629,19 +655,25 @@ class K2NozzleCam:
         self._require_not_printing('NOZZLE_CAM_PA_CAL')
         self._ensure_output_dir()
         slot, rec = self._resolve_slot(gcmd)
+        mode = gcmd.get('MODE', 'nested').strip().lower()
+        if mode not in ('nested', 'chevron'):
+            raise gcmd.error("MODE must be 'nested' or 'chevron'")
         temp = gcmd.get_float('TEMP', rec.get('nozzle_temp') or 220.0)
         bed = gcmd.get_float('BED', rec.get('bed_temp') or 60.0)
         flow = float(rec.get('flow_ratio') or 1.0)
         count = gcmd.get_int('COUNT', 7, minval=3, maxval=11)
-        step = gcmd.get_float('STEP', 0.012, above=0.001, maxval=0.05)
+        step = gcmd.get_float('STEP', 0.015, above=0.001, maxval=0.05)
         centre_pa = float(rec.get('pressure_advance') or 0.044)
         default_start = max(0.0, round(centre_pa - step * (count // 2), 4))
         start = gcmd.get_float('START', default_start, minval=0.0)
-        speed = gcmd.get_float('SPEED', 120.0, above=30.0, maxval=400.0)
+        slow_speed = gcmd.get_float('SLOW_SPEED', 20.0, above=5.0, maxval=80.0)
+        default_speed = 95.0 if mode == 'nested' else 120.0
+        speed = gcmd.get_float('SPEED', default_speed, above=30.0, maxval=400.0)
         accel = gcmd.get_float('ACCEL', 5000.0, above=1000.0, maxval=25000.0)
         scv = gcmd.get_float('SCV', 1.0, above=0.2, maxval=20.0)
         smooth_time = gcmd.get_float('SMOOTH_TIME', 0.02, above=0.005, maxval=0.2)
-        x0 = gcmd.get_float('X', 155.0)
+        default_x = 95.0 if mode == 'nested' else 155.0
+        x0 = gcmd.get_float('X', default_x)
         y0 = gcmd.get_float('Y', 70.0)
         z_cap = gcmd.get_float('Z', self.capture_z, above=0.5)
         apex_dir = gcmd.get('APEX_DIR', 'right').strip().lower()
@@ -650,19 +682,38 @@ class K2NozzleCam:
         exposure = gcmd.get_int('EXPOSURE', None)
         keep_heat = bool(gcmd.get_int('KEEP_HEAT', 0))
 
-        # Single continuous unbroken 3-layer 90-deg zigzag ribbon (/\/\/\/\) pointing +X:
-        # ZERO retractions or travel strings between PA steps! With dxy=13.0 mm (leg=18.38 mm,
-        # pitch_y=26.0 mm), the left reversal turns sit at y = +/-13.0 mm, cleanly outside the
-        # Z=12 mm vertical camera FOV (+/-12.37 mm), so every frame sees one spotless 90-deg apex.
-        dxy = 13.0
-        leg = dxy * math.sqrt(2.0)
-        pitch_y = 2.0 * dxy
         pas = [round(start + i * step, 4) for i in range(count)]
-        apexes = [(x0 + dxy, y0 + i * pitch_y) for i in range(count)]
-        if y0 - dxy < self.bed_min_y + 18.0:
-            raise gcmd.error("PA zigzag strip starts too close to front bed edge; raise Y")
-        if apexes[-1][1] + dxy > self.bed_max_y - 5.0:
-            raise gcmd.error("PA zigzag strip exceeds bed Y range; lower Y or COUNT")
+
+        if mode == 'nested':
+            # Single-layer closely nested zero-retract speed-change hairpin zigzag
+            # (slow -> FAST -> slow along +X at y-dy/2 and return -X at y+dy/2 for each PA).
+            # Matched counter-propagating pairs cancel LED illumination gradients, bed tilt,
+            # and flow bias identically while printing all PA steps in ~18 s on a ~33x44 mm patch.
+            pair_dy = 2.6
+            pitch_y = 6.2
+            half_total = 17.0
+            fast_len = 10.0
+            half_fast = 0.5 * fast_len
+            stations = [(x0, y0 + i * pitch_y) for i in range(count)]
+            if x0 - half_total < self.bed_min_x + 5.0 or x0 + half_total > self.bed_max_x - 5.0:
+                raise gcmd.error("Nested PA zigzag exceeds bed X range; adjust X")
+            if y0 - 15.0 < self.bed_min_y + 5.0:
+                raise gcmd.error("Nested PA zigzag starts too close to front bed edge; raise Y")
+            if stations[-1][1] + 0.5 * pair_dy > self.bed_max_y - 5.0:
+                raise gcmd.error("Nested PA zigzag exceeds bed Y range; lower Y or COUNT")
+        else:
+            # Single continuous unbroken 3-layer 90-deg zigzag ribbon (/\/\/\/\) pointing +X:
+            # ZERO retractions or travel strings between PA steps! With dxy=13.0 mm (leg=18.38 mm,
+            # pitch_y=26.0 mm), the left reversal turns sit at y = +/-13.0 mm, cleanly outside the
+            # Z=12 mm vertical camera FOV (+/-12.37 mm), so every frame sees one spotless 90-deg apex.
+            dxy = 13.0
+            leg = dxy * math.sqrt(2.0)
+            pitch_y = 2.0 * dxy
+            apexes = [(x0 + dxy, y0 + i * pitch_y) for i in range(count)]
+            if y0 - dxy < self.bed_min_y + 18.0:
+                raise gcmd.error("PA zigzag strip starts too close to front bed edge; raise Y")
+            if apexes[-1][1] + dxy > self.bed_max_y - 5.0:
+                raise gcmd.error("PA zigzag strip exceeds bed Y range; lower Y or COUNT")
 
         ov_dir = os.path.join(self.output_dir, 'pa_overlays')
         samples = []
@@ -673,7 +724,7 @@ class K2NozzleCam:
         orig_smooth = None
         orig_shaper = None
         try:
-            th = self._ensure_homed_and_mesh()
+            th = self._ensure_homed_and_mesh(skip_z_tilt=do_print)
             th_st = th.get_status(self.reactor.monotonic())
             orig_accel = th_st.get('max_accel', 20000.0)
             orig_scv = th_st.get('square_corner_velocity', 5.0)
@@ -691,7 +742,13 @@ class K2NozzleCam:
             if do_print:
                 self._require_filament('NOZZLE_CAM_PA_CAL')
                 comp = self._first_layer_z_comp(temp, rec.get('type', ''))
-                self._prepare_print_surface(bed, temp)
+                if mode == 'nested':
+                    mesh_box = (x0 - half_total, y0 - 13.0,
+                                x0 + half_total, stations[-1][1] + 0.5 * pair_dy)
+                else:
+                    mesh_box = (x0 - 14.0, y0 - dxy,
+                                x0 + dxy, apexes[-1][1] + dxy)
+                self._prepare_print_surface(bed, temp, mesh_area=mesh_box)
                 self.gcode.run_script_from_command(
                     "SET_GCODE_OFFSET Z=%.4f\nM106 S0\n"
                     "SET_VELOCITY_LIMIT ACCEL=%.0f SQUARE_CORNER_VELOCITY=%.2f "
@@ -699,79 +756,158 @@ class K2NozzleCam:
                     % (-comp, accel, scv))
                 if orig_shaper is not None:
                     # Disable input shaper temporarily so shaper smoothing does not mask
-                    # the PA corner bulge (Klipper Pressure_Advance.md recommendation).
+                    # the PA pressure impulse (Klipper Pressure_Advance.md recommendation).
                     self.gcode.run_script_from_command(
                         "SET_INPUT_SHAPER SHAPER_FREQ_X=0 SHAPER_FREQ_Y=0")
-                prime_y = max(self.bed_min_y + 5.0, y0 - dxy - 12.0)
-                self._prime_line(x0 - 15.0, prime_y, length=28.0, flow=flow)
 
-                # Print 3 continuous stacked layers in ONE unbroken boustrophedon path
-                # (UP on L1 & L3, DOWN on L2) with ZERO inter-chevron retractions.
-                y_bot = y0 - dxy
-                y_top = apexes[-1][1] + dxy
-                x_lead = max(self.bed_min_x + 5.0, x0 - 14.0)
-                lead_len = abs(x0 - x_lead)
-                e_l1 = _line_e_per_mm(0.52, 0.20, flow * 1.08)
-                cmds = [
-                    "G90", "M83",
-                    "SET_PRESSURE_ADVANCE ADVANCE=%.4f SMOOTH_TIME=%.3f"
-                    % (pas[0], smooth_time),
-                    "G1 Z2.5 F1500",
-                    "G1 X%.3f Y%.3f F12000" % (x_lead, y_bot),
-                    "G1 Z0.20 F900",
-                    "G1 E0.6 F2400",
-                    # Slow continuous anchor lead-in straight into the first left turn
-                    "G1 X%.3f Y%.3f E%.5f F1500" % (x0, y_bot, lead_len * e_l1),
-                ]
-                self.gcode.run_script_from_command('\n'.join(cmds))
-
-                layers = (
-                    (0.20, 0, min(speed, 45.0), 0.52, flow * 1.08, False),
-                    (0.40, 200, speed, 0.46, flow, True),
-                    (0.60, 220, speed, 0.46, flow, False),
-                )
-                for layer_idx, (lz, fan, l_speed, l_w, l_flow, reverse) in enumerate(layers):
-                    e_mm = _line_e_per_mm(l_w, 0.20, l_flow)
-                    f_print = int(l_speed * 60.0)
-                    l_cmds = ["G90", "M83"]
-                    if layer_idx > 0:
-                        l_cmds.append("G1 Z%.2f F900" % lz)
-                    if fan:
-                        l_cmds.append("M106 S%d" % fan)
-                    order = list(range(count - 1, -1, -1)) if reverse else list(range(count))
-                    for i in order:
-                        pa_val = pas[i]
-                        ax, ay = apexes[i]
-                        y_exit = ay - dxy if reverse else ay + dxy
-                        l_cmds += [
+                if mode == 'nested':
+                    # Firm flat first-layer squish (Z=0.19 mm with 0.48x0.20 mm bead over
+                    # fresh 3x3 local mesh) avoids both under-squish stretching and excess
+                    # 1/h^3 backpressure inflation.
+                    lz = 0.19
+                    e_mm = _line_e_per_mm(0.48, 0.20, max(flow, 1.00))
+                    f_slow = int(slow_speed * 60.0)
+                    f_fast = int(speed * 60.0)
+                    x_l = x0 - half_total
+                    x_fl = x0 - half_fast
+                    x_fr = x0 + half_fast
+                    x_r = x0 + half_total
+                    l_slow = half_total - half_fast
+                    l_fast = fast_len
+                    y_p1 = y0 - 13.0
+                    y_p2 = y0 - 11.0
+                    y_p3 = y0 - 9.0
+                    y_first = y0 - 0.5 * pair_dy
+                    cmds = [
+                        "G90", "M83",
+                        "SET_PRESSURE_ADVANCE ADVANCE=%.4f SMOOTH_TIME=%.3f"
+                        % (pas[0], smooth_time),
+                        "G1 Z2.5 F1500",
+                        "G1 X%.3f Y%.3f F12000" % (x_l, y_p1),
+                        "G1 Z%.2f F900" % lz,
+                        "G1 E1.6 F1200",
+                        # 3-pass continuous prime fully pressurizes the hotend after wiping
+                        # before entering PA[0] with zero retraction.
+                        "G1 X%.3f Y%.3f E%.5f F1200"
+                        % (x_r, y_p1, (2.0 * half_total) * e_mm * 1.25),
+                        "G1 X%.3f Y%.3f E%.5f F1200"
+                        % (x_r, y_p2, 2.0 * e_mm * 1.15),
+                        "G1 X%.3f Y%.3f E%.5f F1200"
+                        % (x_l, y_p2, (2.0 * half_total) * e_mm * 1.15),
+                        "G1 X%.3f Y%.3f E%.5f F1200"
+                        % (x_l, y_p3, 2.0 * e_mm * 1.10),
+                        "G1 X%.3f Y%.3f E%.5f F1200"
+                        % (x_r, y_p3, (2.0 * half_total) * e_mm * 1.10),
+                        "G1 X%.3f Y%.3f E%.5f F1200"
+                        % (x_r, y_p3 + 2.0, 2.0 * e_mm * 1.05),
+                        "G1 X%.3f Y%.3f E%.5f F1200"
+                        % (x_l, y_p3 + 2.0, (2.0 * half_total) * e_mm * 1.05),
+                        "G1 X%.3f Y%.3f E%.5f F%d"
+                        % (x_l, y_first, abs(y_first - (y_p3 + 2.0)) * e_mm, f_slow),
+                    ]
+                    for i, (pa_val, (_, yc)) in enumerate(zip(pas, stations)):
+                        y_lo = yc - 0.5 * pair_dy
+                        y_hi = yc + 0.5 * pair_dy
+                        if i > 0:
+                            prev_hi = stations[i - 1][1] + 0.5 * pair_dy
+                            cmds.append(
+                                "G1 X%.3f Y%.3f E%.5f F%d"
+                                % (x_l, y_lo, abs(y_lo - prev_hi) * e_mm, f_slow))
+                        cmds += [
                             "SET_PRESSURE_ADVANCE ADVANCE=%.4f SMOOTH_TIME=%.3f"
                             % (pa_val, smooth_time),
-                            "G1 X%.3f Y%.3f E%.5f F%d" % (ax, ay, leg * e_mm, f_print),
-                            "G1 X%.3f Y%.3f E%.5f F%d" % (x0, y_exit, leg * e_mm, f_print),
+                            # Forward (+X) at y_lo: slow -> FAST -> slow
+                            "G1 X%.3f Y%.3f E%.5f F%d" % (x_fl, y_lo, l_slow * e_mm, f_slow),
+                            "G1 X%.3f Y%.3f E%.5f F%d" % (x_fr, y_lo, l_fast * e_mm, f_fast),
+                            "G1 X%.3f Y%.3f E%.5f F%d" % (x_r, y_lo, l_slow * e_mm, f_slow),
+                            # Slow hairpin U-turn up by pair_dy
+                            "G1 X%.3f Y%.3f E%.5f F%d" % (x_r, y_hi, pair_dy * e_mm, f_slow),
+                            # Return (-X) at y_hi: slow -> FAST -> slow
+                            "G1 X%.3f Y%.3f E%.5f F%d" % (x_fr, y_hi, l_slow * e_mm, f_slow),
+                            "G1 X%.3f Y%.3f E%.5f F%d" % (x_fl, y_hi, l_fast * e_mm, f_fast),
+                            "G1 X%.3f Y%.3f E%.5f F%d" % (x_l, y_hi, l_slow * e_mm, f_slow),
                         ]
-                    self.gcode.run_script_from_command('\n'.join(l_cmds))
+                    cmds += [
+                        "G1 E-0.6 F2400",
+                        "G1 Z3.0 F1500",
+                        "M400",
+                        "M106 S0",
+                        "SET_GCODE_OFFSET Z=0",
+                        "SET_VELOCITY_LIMIT ACCEL=%.0f SQUARE_CORNER_VELOCITY=%.2f"
+                        % (orig_accel, orig_scv),
+                    ]
+                    self.gcode.run_script_from_command('\n'.join(cmds))
+                else:
+                    prime_y = max(self.bed_min_y + 5.0, y0 - dxy - 12.0)
+                    self._prime_line(x0 - 15.0, prime_y, length=28.0, flow=flow)
 
-                # Run out 14 mm left off-frame before retracting so zero strand crosses any apex
-                e_exit = _line_e_per_mm(0.46, 0.20, flow)
-                self.gcode.run_script_from_command(
-                    "G90\nM83\n"
-                    "G1 X%.3f Y%.3f E%.5f F1500\n"
-                    "G1 E-0.6 F2400\nG1 Z3.0 F1500\nM400\nM106 S0\nSET_GCODE_OFFSET Z=0\n"
-                    "SET_VELOCITY_LIMIT ACCEL=%.0f SQUARE_CORNER_VELOCITY=%.2f"
-                    % (x_lead, y_top, lead_len * e_exit, orig_accel, orig_scv))
+                    # Print 3 continuous stacked layers in ONE unbroken boustrophedon path
+                    # (UP on L1 & L3, DOWN on L2) with ZERO inter-chevron retractions.
+                    y_bot = y0 - dxy
+                    y_top = apexes[-1][1] + dxy
+                    x_lead = max(self.bed_min_x + 5.0, x0 - 14.0)
+                    lead_len = abs(x0 - x_lead)
+                    e_l1 = _line_e_per_mm(0.52, 0.20, flow * 1.08)
+                    cmds = [
+                        "G90", "M83",
+                        "SET_PRESSURE_ADVANCE ADVANCE=%.4f SMOOTH_TIME=%.3f"
+                        % (pas[0], smooth_time),
+                        "G1 Z2.5 F1500",
+                        "G1 X%.3f Y%.3f F12000" % (x_lead, y_bot),
+                        "G1 Z0.20 F900",
+                        "G1 E0.6 F2400",
+                        "G1 X%.3f Y%.3f E%.5f F1500" % (x0, y_bot, lead_len * e_l1),
+                    ]
+                    self.gcode.run_script_from_command('\n'.join(cmds))
+
+                    layers = (
+                        (0.20, 0, min(speed, 45.0), 0.52, flow * 1.08, False),
+                        (0.40, 200, speed, 0.46, flow, True),
+                        (0.60, 220, speed, 0.46, flow, False),
+                    )
+                    for layer_idx, (lz, fan, l_speed, l_w, l_flow, reverse) in enumerate(layers):
+                        e_mm = _line_e_per_mm(l_w, 0.20, l_flow)
+                        f_print = int(l_speed * 60.0)
+                        l_cmds = ["G90", "M83"]
+                        if layer_idx > 0:
+                            l_cmds.append("G1 Z%.2f F900" % lz)
+                        if fan:
+                            l_cmds.append("M106 S%d" % fan)
+                        order = list(range(count - 1, -1, -1)) if reverse else list(range(count))
+                        for i in order:
+                            pa_val = pas[i]
+                            ax, ay = apexes[i]
+                            y_exit = ay - dxy if reverse else ay + dxy
+                            l_cmds += [
+                                "SET_PRESSURE_ADVANCE ADVANCE=%.4f SMOOTH_TIME=%.3f"
+                                % (pa_val, smooth_time),
+                                "G1 X%.3f Y%.3f E%.5f F%d" % (ax, ay, leg * e_mm, f_print),
+                                "G1 X%.3f Y%.3f E%.5f F%d" % (x0, y_exit, leg * e_mm, f_print),
+                            ]
+                        self.gcode.run_script_from_command('\n'.join(l_cmds))
+
+                    # Run out 14 mm left off-frame before retracting so zero strand crosses any apex
+                    e_exit = _line_e_per_mm(0.46, 0.20, flow)
+                    self.gcode.run_script_from_command(
+                        "G90\nM83\n"
+                        "G1 X%.3f Y%.3f E%.5f F1500\n"
+                        "G1 E-0.6 F2400\nG1 Z3.0 F1500\nM400\nM106 S0\nSET_GCODE_OFFSET Z=0\n"
+                        "SET_VELOCITY_LIMIT ACCEL=%.0f SQUARE_CORNER_VELOCITY=%.2f"
+                        % (x_lead, y_top, lead_len * e_exit, orig_accel, orig_scv))
+
                 self._post_print_park_clean()
                 if not keep_heat:
                     self.gcode.run_script_from_command("M104 S0\nM140 S0")
 
-            # Scan each apex centered 2.8 mm left of apex so the apex sits dead inside the
-            # coaxial LED spotlight while both left reversal turns remain completely off-frame.
-            for idx, (pa_val, (ax, ay)) in enumerate(zip(pas, apexes)):
+            # Capture each PA station centered inside the bright coaxial LED spotlight
+            targets = stations if mode == 'nested' else [(ax - 2.8, ay) for (ax, ay) in apexes]
+            for idx, (pa_val, (cx, cy)) in enumerate(zip(pas, targets)):
                 img_p = os.path.join(
                     self.output_dir, 'pa_%.4f.jpg' % pa_val)
                 first = (idx == 0)
                 last = (idx + 1 == len(pas))
                 self._capture_at(
-                    ax - 2.8, ay, z_cap, img_p,
+                    cx, cy, z_cap, img_p,
                     keep_power=not last,
                     no_power=not first,
                     warmup=self.warmup_frames if first else 3,
@@ -780,6 +916,7 @@ class K2NozzleCam:
         finally:
             self._power_off_gpio()
             self.gcode.run_script_from_command("SET_GCODE_OFFSET Z=0")
+            self._restore_default_mesh()
             if orig_shaper is not None:
                 self.gcode.run_script_from_command(
                     "SET_INPUT_SHAPER SHAPER_TYPE_X=%s SHAPER_FREQ_X=%.3f "
@@ -804,26 +941,43 @@ class K2NozzleCam:
             if do_print and not keep_heat:
                 self.gcode.run_script_from_command("M104 S0\nM140 S0\nM107")
 
-        args = ['analyze-pa', '--apex-dir', apex_dir, '--overlay-dir', ov_dir]
+        if mode == 'nested':
+            args = [
+                'analyze-pa', '--mode', 'nested',
+                '--pair-spacing-mm', '%.3f' % pair_dy,
+                '--fast-len-mm', '%.3f' % fast_len,
+                '--overlay-dir', ov_dir,
+            ]
+            if self.flip_y:
+                args.append('--flip-y')
+        else:
+            args = [
+                'analyze-pa', '--mode', 'chevron',
+                '--apex-dir', apex_dir,
+                '--overlay-dir', ov_dir,
+            ]
         for pa_val, p in samples:
             args += ['--sample', '%.4f=%s' % (pa_val, p)]
         res = self._run_k2vision(args, timeout=120.0)
         self.last_pa = res
 
         lines = [
-            "Nozzle cam PA calibration (%s): ok=%s best_pa=%.4f "
+            "Nozzle cam PA calibration (%s, mode=%s): ok=%s best_pa=%.4f "
             "(zero=%s min=%s conf=%.2f corr=%.2f)"
-            % (slot, res.get('ok'), res.get('best_pa', 0.0),
+            % (slot, mode, res.get('ok'), res.get('best_pa', 0.0),
                res.get('zero_crossing_pa'), res.get('min_score_pa'),
                res.get('confidence', 0.0), res.get('bulge_correlation', 0.0))
         ]
         for c in res.get('candidates', []):
             if c.get('valid'):
+                extra = ""
+                if c.get('decel_width_px') is not None and c.get('accel_width_px') is not None:
+                    extra = " dec=%.1f acc=%.1f" % (c['decel_width_px'], c['accel_width_px'])
                 lines.append(
-                    "  PA=%.4f: bulge=%+.3f rmse=%.3f gap=%.2f w=%.1fpx "
+                    "  PA=%.4f: bulge=%+.3f rmse=%.3f gap=%.2f w=%.1fpx%s "
                     "snr=%.1f score=%.3f"
                     % (c['pa'], c['bulge_index'], c['width_rmse'],
-                       c['gap_penalty'], c['steady_width_px'],
+                       c['gap_penalty'], c['steady_width_px'], extra,
                        c['contrast_snr'], c['score']))
             else:
                 lines.append("  PA=%.4f: INVALID (%s)"
@@ -872,11 +1026,13 @@ class K2NozzleCam:
 
         samples = []
         try:
-            self._ensure_homed_and_mesh()
+            self._ensure_homed_and_mesh(skip_z_tilt=do_print)
             if do_print:
                 self._require_filament('NOZZLE_CAM_FLOW_CAL')
                 comp = self._first_layer_z_comp(temp, rec.get('type', ''))
-                self._prepare_print_surface(bed, temp)
+                flow_box = (x0 - 10.0, y0 - 10.0,
+                            x0 + 10.0, stations[-1][1] + 10.0)
+                self._prepare_print_surface(bed, temp, mesh_area=flow_box)
                 self.gcode.run_script_from_command(
                     "SET_GCODE_OFFSET Z=%.4f\nM106 S0\n" % (-comp))
                 prime_y = max(self.bed_min_y + 5.0, y0 - 18.0)
@@ -983,6 +1139,7 @@ class K2NozzleCam:
         finally:
             self._power_off_gpio()
             self.gcode.run_script_from_command("SET_GCODE_OFFSET Z=0")
+            self._restore_default_mesh()
             if do_print and not keep_heat:
                 self.gcode.run_script_from_command("M104 S0\nM140 S0\nM107")
 

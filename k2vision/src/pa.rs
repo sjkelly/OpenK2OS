@@ -4,6 +4,23 @@ use crate::img::{GrayF32, RgbImage};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
+pub enum PaMode {
+    Chevron,
+    Nested,
+}
+
+impl PaMode {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.to_ascii_lowercase().as_str() {
+            "chevron" | "v" => Ok(Self::Chevron),
+            "nested" | "zigzag" | "lines" => Ok(Self::Nested),
+            other => Err(format!("invalid pa mode '{other}' (use chevron|nested)")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum ApexDir {
     Auto,
     Right,
@@ -51,6 +68,12 @@ pub struct PaCandidateMetrics {
     pub gap_penalty: f64,
     pub contrast_snr: f64,
     pub score: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub px_per_mm: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decel_width_px: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub accel_width_px: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -319,6 +342,9 @@ pub fn analyze_pa_single(
         gap_penalty: 0.0,
         contrast_snr: snr,
         score: f64::INFINITY,
+        px_per_mm: None,
+        decel_width_px: None,
+        accel_width_px: None,
     };
 
     let w = img.width;
@@ -524,13 +550,15 @@ pub fn analyze_pa_single(
     let leg_len = (u_apex - u_min) / (-d1_uv.0).max(0.3).min((-d2_uv.0).max(0.3));
     let leg_len = leg_len.max(20.0);
 
-    // Pass 1: measure steady-state nominal line width and steady contrast on outer legs (40%..82%)
+    // Pass 1: measure steady-state nominal line width and steady contrast on the well-lit
+    // straight legs past the corner accel zone (~3..6 mm) without drifting into dark vignette corners.
     let rough_half_span = (u_span * 0.25).clamp(16.0, 60.0);
     let mut steady_widths = Vec::new();
     let mut steady_peaks = Vec::new();
     let ds = 2.0f64;
-    let s_steady_lo = 0.40 * leg_len;
-    let s_steady_hi = 0.82 * leg_len;
+    let s_eff_len = leg_len.min(0.32 * (w.min(h) as f64));
+    let s_steady_lo = 0.38 * s_eff_len;
+    let s_steady_hi = 0.78 * s_eff_len;
 
     for &(dx, dy) in &[d1_img, d2_img] {
         let (nx, ny) = (-dy, dx);
@@ -604,7 +632,6 @@ pub fn analyze_pa_single(
     let r_inner_ideal = -0.5 * w_nom / sin_half;
     let t_ideal = r_outer_ideal - r_inner_ideal;
 
-    let half_thr = bg_floor + 0.50 * (c_nom - bg_floor);
     let r_lo = -2.2 * w_nom / sin_half;
     let r_hi = 2.6 * w_nom;
     let dr = 0.25f64;
@@ -623,6 +650,9 @@ pub fn analyze_pa_single(
     }
 
     let rel_apex_peak = ((apex_peak - bg_floor) / (c_nom - bg_floor).max(1.0)).clamp(0.0, 1.5);
+    // Use local apex FWHM when the apex sits brighter in the coaxial LED center, while
+    // keeping `c_nom` as a floor so starved/gapped over-PA corners still shrink/open cleanly.
+    let half_thr = bg_floor + 0.50 * (apex_peak.max(c_nom) - bg_floor);
 
     // Find outer and inner half-max edges by walking OUTWARD and INWARD from the
     // actual filament apex ridge (`peak_idx`), so isolated bare-PEI glare clusters
@@ -714,6 +744,485 @@ pub fn analyze_pa_single(
         gap_penalty,
         contrast_snr: snr as f64,
         score,
+        px_per_mm: None,
+        decel_width_px: None,
+        accel_width_px: None,
+    }
+}
+
+fn trimmed_mean(vals: &mut [f64], trim_frac: f64) -> f64 {
+    if vals.is_empty() {
+        return 0.0;
+    }
+    vals.sort_by(|a, b| a.total_cmp(b));
+    let k = ((vals.len() as f64) * trim_frac).floor() as usize;
+    let slice = if 2 * k < vals.len() {
+        &vals[k..vals.len() - k]
+    } else {
+        vals
+    };
+    slice.iter().sum::<f64>() / slice.len() as f64
+}
+
+/// Measure smooth, cliff-free effective width of a filament cross-section relative to a shared
+/// column peak reference `peak_ref` (so a gap smoothly reads 0.0 px while solid beads read exact width).
+fn measure_strip_eff_width(
+    prof: &[f64],
+    dt: f64,
+    bg_floor: f64,
+    peak_ref: f64,
+) -> (f64, f64, f64, f64) {
+    let n = prof.len();
+    if n < 5 {
+        return (0.0, 0.0, 0.0, 0.0);
+    }
+    let lo_c = n / 5;
+    let hi_c = (4 * n) / 5;
+    let mut peak_i = n / 2;
+    let mut peak_v = -1.0f64;
+    for (i, &v) in prof.iter().enumerate().take(hi_c + 1).skip(lo_c) {
+        if v > peak_v {
+            peak_v = v;
+            peak_i = i;
+        }
+    }
+    let denom = (peak_ref - bg_floor).max(8.0);
+    let cut = bg_floor + 0.14 * denom;
+    if peak_v <= cut {
+        return (0.0, peak_v, 0.0, 0.0);
+    }
+
+    // Walk outward from peak_i to contiguous lobe bounds above `cut`
+    let mut l_idx = peak_i;
+    while l_idx > 0 && prof[l_idx - 1] > cut {
+        l_idx -= 1;
+    }
+    let mut r_idx = peak_i;
+    while r_idx + 1 < n && prof[r_idx + 1] > cut {
+        r_idx += 1;
+    }
+    let mut sum = 0.0f64;
+    for &v in &prof[l_idx..=r_idx] {
+        sum += ((v - bg_floor) / denom).clamp(0.0, 1.25);
+    }
+    let half_span = 0.5 * (n - 1) as f64 * dt;
+    let l_off = -half_span + l_idx as f64 * dt;
+    let r_off = -half_span + r_idx as f64 * dt;
+    (sum * dt, peak_v, l_off, r_off)
+}
+
+/// Analyze a single closely-nested speed-change hairpin pair (`+X` forward & `-X` return at the
+/// same PA value, spaced `pair_spacing_mm` apart, with fast segment length `fast_len_mm`).
+///
+/// Computing the matched double-difference `(w_top - w_bot)_L + (w_bot - w_top)_R` between the
+/// two counter-propagating lines mathematically cancels horizontal & vertical LED illumination
+/// gradients, bed tilt, flow-ratio bias, and filament translucency while achieving 2x PA sensitivity.
+pub fn analyze_pa_nested_single(
+    pa: f64,
+    path: &str,
+    img: &RgbImage,
+    pair_spacing_mm: f64,
+    fast_len_mm: f64,
+    flip_y: bool,
+    mut overlay: Option<&mut RgbImage>,
+) -> PaCandidateMetrics {
+    let fail = |reason: String, snr: f64| PaCandidateMetrics {
+        pa,
+        path: path.to_string(),
+        valid: false,
+        reason: Some(reason),
+        apex_x: 0.0,
+        apex_y: 0.0,
+        corner_angle_deg: 0.0,
+        steady_width_px: 0.0,
+        outer_radius_px: 0.0,
+        inner_radius_px: 0.0,
+        bulge_index: 0.0,
+        width_rmse: 0.0,
+        gap_penalty: 0.0,
+        contrast_snr: snr,
+        score: f64::INFINITY,
+        px_per_mm: None,
+        decel_width_px: None,
+        accel_width_px: None,
+    };
+
+    let w = img.width;
+    let h = img.height;
+    if w < 64 || h < 64 || pair_spacing_mm <= 0.2 || fast_len_mm <= 1.0 {
+        return fail("invalid image size or nested pattern parameters".into(), 0.0);
+    }
+    let blur_r = (w.min(h) / 10).max(16);
+    let contrast = img.filament_contrast(blur_r);
+    let (_mask, _thr, snr) = contrast.otsu_mask(14.0);
+    if snr < 10.0 {
+        return fail(format!("low contrast snr={snr:.1}"), snr as f64);
+    }
+
+    // 1. Locate the two parallel horizontal hairpin lines in the central vertical band
+    let x_proj_lo = (0.28 * w as f64).round() as usize;
+    let x_proj_hi = (0.72 * w as f64).round() as usize;
+    let y_band_lo = (0.34 * h as f64).round() as usize;
+    let y_band_hi = (0.66 * h as f64).round() as usize;
+
+    let mut row_prof = vec![0.0f64; h];
+    for y in y_band_lo..y_band_hi {
+        let mut s = 0.0f64;
+        for x in x_proj_lo..x_proj_hi {
+            s += contrast.get(x, y) as f64;
+        }
+        row_prof[y] = s / (x_proj_hi - x_proj_lo).max(1) as f64;
+    }
+
+    // Smooth vertical projection lightly (r=3) before peak picking
+    let mut smooth = vec![0.0f64; h];
+    let sr = 3isize;
+    for y in y_band_lo..y_band_hi {
+        let mut s = 0.0;
+        let mut cnt = 0;
+        for dy in -sr..=sr {
+            let yy = y as isize + dy;
+            if yy >= y_band_lo as isize && yy < y_band_hi as isize {
+                s += row_prof[yy as usize];
+                cnt += 1;
+            }
+        }
+        smooth[y] = s / cnt.max(1) as f64;
+    }
+
+    // Collect local maxima with greedy NMS separated by at least 0.05 * h
+    let min_sep = (0.05 * h as f64).max(10.0);
+    let max_sep = (0.24 * h as f64).max(min_sep + 8.0);
+    let mut raw_peaks = Vec::new();
+    for y in (y_band_lo + 2)..(y_band_hi.saturating_sub(2)) {
+        if smooth[y] >= smooth[y - 1] && smooth[y] >= smooth[y + 1] && smooth[y] > 4.0 {
+            raw_peaks.push((smooth[y], y as f64));
+        }
+    }
+    raw_peaks.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let mut peaks: Vec<(f64, f64)> = Vec::new();
+    for (v, y) in raw_peaks {
+        if peaks.iter().all(|&(_, py)| (py - y).abs() >= min_sep) {
+            peaks.push((v, y));
+            if peaks.len() >= 6 {
+                break;
+            }
+        }
+    }
+
+    let y_mid_img = 0.5 * h as f64;
+    let mut best_pair: Option<(f64, f64, f64)> = None;
+    let mut best_pair_score = -1.0f64;
+    for i in 0..peaks.len() {
+        for j in (i + 1)..peaks.len() {
+            let (v1, y1) = peaks[i];
+            let (v2, y2) = peaks[j];
+            let sep = (y1 - y2).abs();
+            if sep < min_sep || sep > max_sep {
+                continue;
+            }
+            let mid = 0.5 * (y1 + y2);
+            if (mid - y_mid_img).abs() > 0.12 * h as f64 {
+                continue;
+            }
+            let ratio = v1.min(v2) / v1.max(v2).max(1e-6);
+            if ratio < 0.25 {
+                continue;
+            }
+            let score = (v1 + v2) * (1.0 - 2.0 * (mid - y_mid_img).abs() / h as f64);
+            if score > best_pair_score {
+                best_pair_score = score;
+                let (yt, yb) = if y1 < y2 { (y1, y2) } else { (y2, y1) };
+                best_pair = Some((yt, yb, 0.5 * (v1 + v2)));
+            }
+        }
+    }
+    let Some((y_top0, y_bot0, approx_peak)) = best_pair else {
+        return fail("could not locate paired nested PA hairpin lines".into(), snr as f64);
+    };
+    let sep0 = y_bot0 - y_top0;
+
+    // 2. Fit exact parallel tilted centerlines y_top(x), y_bot(x) across well-lit center band
+    let x_mid_img = 0.5 * w as f64;
+    let fit_dx = ((w as f64) / 100.0).max(2.0);
+    let search_r = (0.35 * sep0).max(6.0);
+    let mut top_pts = Vec::new();
+    let mut bot_pts = Vec::new();
+    let mut x = 0.26 * w as f64;
+    while x <= 0.74 * w as f64 {
+        let xi = x.round() as usize;
+        for (y0, dst) in [(y_top0, &mut top_pts), (y_bot0, &mut bot_pts)] {
+            let y_lo = (y0 - search_r).round().max(0.0) as usize;
+            let y_hi = (y0 + search_r).round().min((h - 1) as f64) as usize;
+            let mut pk_y = y_lo;
+            let mut pk_v = -1.0f64;
+            for yy in y_lo..=y_hi {
+                let v = contrast.get(xi, yy) as f64;
+                if v > pk_v {
+                    pk_v = v;
+                    pk_y = yy;
+                }
+            }
+            if pk_v > approx_peak * 0.40 {
+                let c_lo = pk_y.saturating_sub((0.18 * sep0).round().max(3.0) as usize);
+                let c_hi = (pk_y + (0.18 * sep0).round().max(3.0) as usize).min(h - 1);
+                let mut sw = 0.0;
+                let mut sy = 0.0;
+                let thr_c = pk_v * 0.45;
+                for yy in c_lo..=c_hi {
+                    let v = contrast.get(xi, yy) as f64;
+                    if v >= thr_c {
+                        sw += v;
+                        sy += v * yy as f64;
+                    }
+                }
+                if sw > 0.0 {
+                    dst.push((x - x_mid_img, sy / sw));
+                }
+            }
+        }
+        x += fit_dx;
+    }
+
+    let (m_top, c_top) = fit_line_irls(&top_pts)
+        .filter(|&(m, _)| m.abs() < 0.15)
+        .unwrap_or((0.0, y_top0));
+    let (m_bot, c_bot) = fit_line_irls(&bot_pts)
+        .filter(|&(m, _)| m.abs() < 0.15)
+        .unwrap_or((0.0, y_bot0));
+    let slope = 0.5 * (m_top + m_bot);
+    let sep_px = (c_bot - c_top) / (1.0 + slope * slope).sqrt();
+    if sep_px < min_sep * 0.8 {
+        return fail(format!("collapsed hairpin line spacing ({sep_px:.1}px)"), snr as f64);
+    }
+    let px_per_mm = sep_px / pair_spacing_mm;
+    let y_top_at = |x_px: f64| c_top + slope * (x_px - x_mid_img);
+    let y_bot_at = |x_px: f64| c_bot + slope * (x_px - x_mid_img);
+
+    // 3. Background floor from the dark gap midway between the two hairpin lines
+    let mut bg_vals = Vec::new();
+    let gap_half = (0.16 * sep_px).round().max(2.0) as isize;
+    for xi in (x_proj_lo..x_proj_hi).step_by(4) {
+        let ym = (0.5 * (y_top_at(xi as f64) + y_bot_at(xi as f64))).round() as isize;
+        for dy in -gap_half..=gap_half {
+            let yy = ym + dy;
+            if yy >= 0 && yy < h as isize {
+                bg_vals.push(contrast.get(xi, yy as usize) as f64);
+            }
+        }
+    }
+    bg_vals.sort_by(|a, b| a.total_cmp(b));
+    let bg_floor = if bg_vals.is_empty() {
+        0.0
+    } else {
+        bg_vals[(bg_vals.len() * 3) / 10]
+    };
+
+    // 4. First pass on central steady fast zone to establish reference center peak `p_center`
+    let half_fast = 0.5 * fast_len_mm;
+    let half_span = (0.42 * sep_px).max(8.0);
+    let n_prof = ((half_span * 2.0).round() as usize).max(16);
+    let dt = (2.0 * half_span) / n_prof as f64;
+    let col_dx = (px_per_mm / 24.0).clamp(1.0, 2.5);
+
+    let sample_strip = |x_px: f64, y_c: f64, out: &mut Vec<f64>| {
+        out.clear();
+        for k in 0..=n_prof {
+            let t = -half_span + k as f64 * dt;
+            out.push(contrast.sample(x_px, y_c + t));
+        }
+    };
+
+    let mut prof_t = Vec::with_capacity(n_prof + 1);
+    let mut prof_b = Vec::with_capacity(n_prof + 1);
+    let mut center_peaks = Vec::new();
+    let c_lo_mm = -0.40 * half_fast;
+    let c_hi_mm = 0.40 * half_fast;
+    let mut x_px = (x_mid_img + c_lo_mm * px_per_mm).max(8.0);
+    let x_c_end = (x_mid_img + c_hi_mm * px_per_mm).min((w - 9) as f64);
+    while x_px <= x_c_end {
+        sample_strip(x_px, y_top_at(x_px), &mut prof_t);
+        sample_strip(x_px, y_bot_at(x_px), &mut prof_b);
+        let lo_c = prof_t.len() / 5;
+        let hi_c = (4 * prof_t.len()) / 5;
+        let pt = prof_t[lo_c..=hi_c].iter().copied().fold(0.0f64, f64::max);
+        let pb = prof_b[lo_c..=hi_c].iter().copied().fold(0.0f64, f64::max);
+        center_peaks.push(pt.max(pb));
+        x_px += col_dx;
+    }
+    let p_center = median(&mut center_peaks);
+    if p_center <= bg_floor + 10.0 {
+        return fail(
+            format!("weak nested hairpin center contrast ({p_center:.1})"),
+            snr as f64,
+        );
+    }
+
+    // 5. Measure twin-normalized effective width across C_steady, L_win, and R_win
+    let l_lo_mm = -(half_fast + 2.8);
+    let l_hi_mm = -(half_fast - 2.2);
+    let r_lo_mm = half_fast - 2.2;
+    let r_hi_mm = half_fast + 2.8;
+    let sign = if flip_y { -1.0 } else { 1.0 };
+
+    let mut steady_widths = Vec::new();
+    let mut l_diffs = Vec::new();
+    let mut r_diffs = Vec::new();
+    let mut decel_ws = Vec::new();
+    let mut accel_ws = Vec::new();
+    let mut trans_sq = 0.0f64;
+    let mut trans_cnt = 0usize;
+    let mut gap_cnt = 0usize;
+
+    // Collect width samples for overlay drawing
+    let mut ov_edges: Vec<(i32, i32, i32, bool)> = Vec::new();
+
+    let scan_lo_px = (x_mid_img + l_lo_mm * px_per_mm).max(8.0);
+    let scan_hi_px = (x_mid_img + r_hi_mm * px_per_mm).min((w - 9) as f64);
+
+    // First compute steady center width
+    x_px = (x_mid_img + c_lo_mm * px_per_mm).max(8.0);
+    while x_px <= x_c_end {
+        sample_strip(x_px, y_top_at(x_px), &mut prof_t);
+        sample_strip(x_px, y_bot_at(x_px), &mut prof_b);
+        let lo_c = prof_t.len() / 5;
+        let hi_c = (4 * prof_t.len()) / 5;
+        let pt = prof_t[lo_c..=hi_c].iter().copied().fold(0.0f64, f64::max);
+        let pb = prof_b[lo_c..=hi_c].iter().copied().fold(0.0f64, f64::max);
+        let p_ref = pt.max(pb).max(0.30 * p_center);
+        let (wt, _, _, _) = measure_strip_eff_width(&prof_t, dt, bg_floor, p_ref);
+        let (wb, _, _, _) = measure_strip_eff_width(&prof_b, dt, bg_floor, p_ref);
+        if wt > 2.0 {
+            steady_widths.push(wt);
+        }
+        if wb > 2.0 {
+            steady_widths.push(wb);
+        }
+        x_px += col_dx;
+    }
+    if steady_widths.len() < 8 {
+        return fail("too few valid steady-state hairpin samples".into(), snr as f64);
+    }
+    let w_steady = median(&mut steady_widths);
+    if w_steady < 3.0 {
+        return fail(format!("invalid steady line width ({w_steady:.1}px)"), snr as f64);
+    }
+
+    // Scan left and right transition windows
+    x_px = scan_lo_px;
+    while x_px <= scan_hi_px {
+        let x_mm = (x_px - x_mid_img) / px_per_mm;
+        let in_l = x_mm >= l_lo_mm && x_mm <= l_hi_mm;
+        let in_r = x_mm >= r_lo_mm && x_mm <= r_hi_mm;
+        if in_l || in_r {
+            let yt = y_top_at(x_px);
+            let yb = y_bot_at(x_px);
+            sample_strip(x_px, yt, &mut prof_t);
+            sample_strip(x_px, yb, &mut prof_b);
+            let lo_c = prof_t.len() / 5;
+            let hi_c = (4 * prof_t.len()) / 5;
+            let pt = prof_t[lo_c..=hi_c].iter().copied().fold(0.0f64, f64::max);
+            let pb = prof_b[lo_c..=hi_c].iter().copied().fold(0.0f64, f64::max);
+            let p_ref = pt.max(pb).max(bg_floor + 14.0).max(0.12 * p_center);
+            let (wt, _, lt, rt) = measure_strip_eff_width(&prof_t, dt, bg_floor, p_ref);
+            let (wb, _, lb, rb) = measure_strip_eff_width(&prof_b, dt, bg_floor, p_ref);
+
+            let (w_dec, w_acc) = if (in_l && !flip_y) || (in_r && flip_y) {
+                (wt, wb)
+            } else {
+                (wb, wt)
+            };
+            decel_ws.push(w_dec);
+            accel_ws.push(w_acc);
+            if in_l {
+                l_diffs.push(sign * (wt - wb));
+            } else {
+                r_diffs.push(sign * (wb - wt));
+            }
+
+            let rel_d = (w_dec - w_acc) / w_steady;
+            trans_sq += rel_d * rel_d;
+            trans_cnt += 1;
+            let w_hi_col = w_dec.max(w_acc).max(0.35 * w_steady);
+            if w_dec.min(w_acc) < 0.30 * w_hi_col {
+                gap_cnt += 1;
+            }
+
+            if overlay.is_some() {
+                let xi = x_px.round() as i32;
+                let top_is_decel = (in_l && !flip_y) || (in_r && flip_y);
+                if wt > 1.0 {
+                    ov_edges.push((xi, (yt + lt).round() as i32, (yt + rt).round() as i32, top_is_decel));
+                }
+                if wb > 1.0 {
+                    ov_edges.push((xi, (yb + lb).round() as i32, (yb + rb).round() as i32, !top_is_decel));
+                }
+            }
+        }
+        x_px += col_dx;
+    }
+
+    if l_diffs.len() < 8 || r_diffs.len() < 8 {
+        return fail("insufficient transition window samples".into(), snr as f64);
+    }
+    let d_l = trimmed_mean(&mut l_diffs, 0.10);
+    let d_r = trimmed_mean(&mut r_diffs, 0.10);
+    let bulge_index = 0.5 * (d_l + d_r) / w_steady;
+    let width_rmse = (trans_sq / trans_cnt.max(1) as f64).sqrt();
+    let gap_penalty = gap_cnt as f64 / trans_cnt.max(1) as f64;
+    let decel_mean = trimmed_mean(&mut decel_ws, 0.10);
+    let accel_mean = trimmed_mean(&mut accel_ws, 0.10);
+    let score = (bulge_index * bulge_index + 0.55 * width_rmse * width_rmse).sqrt()
+        + 1.5 * gap_penalty;
+
+    // Optional rich visual diagnostic overlay
+    if let Some(ov) = overlay.as_mut() {
+        let x0 = scan_lo_px.round() as i32;
+        let x1 = scan_hi_px.round() as i32;
+        // Green fitted hairpin centerlines
+        ov.draw_line(x0, y_top_at(x0 as f64).round() as i32, x1, y_top_at(x1 as f64).round() as i32, [0, 255, 80]);
+        ov.draw_line(x0, y_bot_at(x0 as f64).round() as i32, x1, y_bot_at(x1 as f64).round() as i32, [0, 255, 80]);
+        // Window boundary boxes (cyan) for L_win and R_win
+        let y_box_lo = (c_top - 0.55 * sep_px).round().max(0.0) as i32;
+        let y_box_hi = (c_bot + 0.55 * sep_px).round().min((h - 1) as f64) as i32;
+        for (a_mm, b_mm) in [(l_lo_mm, l_hi_mm), (r_lo_mm, r_hi_mm)] {
+            let xa = (x_mid_img + a_mm * px_per_mm).round().clamp(0.0, (w - 1) as f64) as i32;
+            let xb = (x_mid_img + b_mm * px_per_mm).round().clamp(0.0, (w - 1) as f64) as i32;
+            ov.draw_rect(xa, y_box_lo, xb, y_box_hi, [0, 220, 255]);
+        }
+        // Detected bead edges: orange = DECEL side, magenta = ACCEL side
+        for (xi, y_lo, y_hi, is_decel) in ov_edges {
+            let col = if is_decel { [255, 140, 0] } else { [220, 60, 255] };
+            if xi >= 0 && (xi as usize) < w {
+                if y_lo >= 0 && (y_lo as usize) < h {
+                    ov.set(xi as usize, y_lo as usize, col);
+                }
+                if y_hi >= 0 && (y_hi as usize) < h {
+                    ov.set(xi as usize, y_hi as usize, col);
+                }
+            }
+        }
+    }
+
+    PaCandidateMetrics {
+        pa,
+        path: path.to_string(),
+        valid: true,
+        reason: None,
+        apex_x: x_mid_img,
+        apex_y: 0.5 * (c_top + c_bot),
+        corner_angle_deg: slope.atan().to_degrees(),
+        steady_width_px: w_steady,
+        outer_radius_px: decel_mean,
+        inner_radius_px: accel_mean,
+        bulge_index,
+        width_rmse,
+        gap_penalty,
+        contrast_snr: snr as f64,
+        score,
+        px_per_mm: Some(px_per_mm),
+        decel_width_px: Some(decel_mean),
+        accel_width_px: Some(accel_mean),
     }
 }
 
