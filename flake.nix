@@ -578,6 +578,24 @@
               ${./system/storage-links.sh}
             touch "$out"
           '';
+
+          stripped-img-tests = pkgs.runCommand "k2-stripped-img-tests" {
+            nativeBuildInputs = [
+              pkgs.python3
+              pkgs.cpio
+              pkgs.squashfsTools
+            ];
+          } ''
+            mkdir -p "$TMPDIR/repo"
+            cp -r ${./nix} "$TMPDIR/repo/nix"
+            cp -r ${./system} "$TMPDIR/repo/system"
+            mkdir -p "$TMPDIR/repo/tests"
+            cp ${./tests/test_stripped_img.py} "$TMPDIR/repo/tests/test_stripped_img.py"
+            chmod -R u+w "$TMPDIR/repo"
+            cd "$TMPDIR/repo"
+            python3 -m unittest tests/test_stripped_img.py -v
+            touch "$out"
+          '';
         }
       );
 
@@ -630,6 +648,7 @@
             pkgs.squashfsTools
           ] ''
             export OKL_WIFI_OPEN_INIT="${./system/wifi-open.init}"
+            export OKL_TUNE_OPEN_INIT="${./system/tune-open.init}"
           '';
         }
       );

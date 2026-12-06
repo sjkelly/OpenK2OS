@@ -2,19 +2,22 @@
 """Read-only inspector for Creality K2 / K2 Plus OTA .img files.
 
 Unpacks the SVR4 CRC CPIO archive in a temporary directory, validates
-cpio_item_md5, parses sw-description, inspects SquashFS firmware images,
-glibc ABI, install.sh/Moonraker patch anchors, and audits Creality cloud/
-telemetry daemons and NTP configuration.
+cpio_item_md5, parses sw-description, checks partition size budgets, inspects
+SquashFS firmware images, glibc ABI, install.sh/Moonraker patch anchors, and
+audits Creality cloud/telemetry daemons, bloat directories, eMMC tuning, and
+NTP configuration.
 """
 
 import argparse
 import hashlib
-import os
 import re
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
+
+MAX_BOOT_BYTES = 16 * 1024 * 1024
+MAX_ROOTFS_BYTES = 300 * 1024 * 1024
 
 CREALITY_BINS = (
     "usr/bin/app-server",
@@ -133,17 +136,27 @@ def main() -> int:
             sd = sw_desc.read_text(encoding="utf-8", errors="replace")
             ver = re.search(r'version\s*=\s*"([^"]+)"', sd)
             desc = re.search(r'description\s*=\s*"([^"]+)"', sd)
+            has_uboot = bool(re.search(r'filename\s*=\s*"uboot"', sd))
             print("\n=== sw-description ===")
             print(f"  version:     {ver.group(1) if ver else 'unknown'}")
             print(f"  description: {desc.group(1) if desc else 'unknown'}")
             slots = sorted(set(re.findall(r'/dev/by-name/[A-Za-z0-9_]+', sd)))
             print(f"  partitions:  {', '.join(slots)}")
+            print(f"  uboot flash: {'INCLUDED (awuboot)' if has_uboot else 'OMITTED (bootloader untouched)'}")
             has_sig = "sha256" in sd or "sig" in sd
             print(f"  signed/hash: {'yes' if has_sig else 'no (unverified sw-description)'}")
 
+        kernel = work / "kernel"
         rootfs = work / "rootfs"
         if not rootfs.is_file():
             sys.exit("ERROR: rootfs member not found in .img")
+
+        print("\n=== Partition Budget Check ===")
+        if kernel.is_file():
+            ksz = kernel.stat().st_size
+            print(f"  kernel:      {ksz / (1024*1024):.2f} / 16.00 MiB ({'OK' if ksz <= MAX_BOOT_BYTES else 'OVER LIMIT'})")
+        rsz = rootfs.stat().st_size
+        print(f"  rootfs:      {rsz / (1024*1024):.2f} / 300.00 MiB ({'OK' if rsz <= MAX_ROOTFS_BYTES else 'OVER LIMIT'})")
 
         # List squashfs contents
         ll = run(["unsquashfs", "-ll", str(rootfs)]).stdout
@@ -158,8 +171,13 @@ def main() -> int:
         targets = [
             "etc/init.d/app",
             "etc/init.d/wifi-open",
+            "etc/init.d/tune-open",
+            "etc/sysctl.d/99-k2-openklipper.conf",
+            "etc/config/fstab",
             "etc/config/system",
             "etc/hosts",
+            "etc/hotplug.d/usb/60-v4l",
+            "etc/k2-openklipper-image-release",
             "etc/rc.d",
             "usr/share/klipper/fw/F008",
             "usr/share/moonraker/components/file_manager/metadata.py",
@@ -169,9 +187,15 @@ def main() -> int:
         if existing_targets:
             run(["unsquashfs", "-q", "-f", "-d", str(extract_dir), str(rootfs)] + existing_targets, check=False)
 
-        # glibc version
+        # glibc version & image release marker
         glibc_files = sorted(e for e in entries if re.match(r"lib/libc-[0-9.]+\.so$", e))
         print("\n=== Runtime & MCU Firmware ===")
+        rel_marker = extract_dir / "etc/k2-openklipper-image-release"
+        if rel_marker.is_file():
+            info = " ".join(l.strip() for l in rel_marker.read_text(encoding="utf-8", errors="replace").splitlines() if l.strip())
+            print(f"  image tag:   {info}")
+        else:
+            print("  image tag:   stock (no k2-openklipper-image-release marker)")
         print(f"  glibc:       {', '.join(glibc_files) if glibc_files else 'unknown'}")
         fw_dir = extract_dir / "usr/share/klipper/fw/F008"
         if fw_dir.is_dir():
@@ -198,23 +222,47 @@ def main() -> int:
             ok_wc = 'return {k: v for k, v in self.__dict__.items() if k[0] != "_"}' in t
             print(f"  Moonraker webcam.py anchor:      {'MATCH' if ok_wc else 'MISMATCH'}")
 
-        # Creality telemetry / phone-home audit
-        print("\n=== Creality Cloud / Telemetry Audit ===")
+        # Creality telemetry / phone-home & bloat audit
+        print("\n=== Creality Cloud / Telemetry & Bloat Audit ===")
         present_bins = [b for b in CREALITY_BINS if b in entries]
         present_libs = [l for l in CREALITY_LIBS if l in entries]
         print(f"  Creality binaries present ({len(present_bins)}/{len(CREALITY_BINS)}): {', '.join(Path(b).name for b in present_bins) or 'NONE'}")
         print(f"  Creality cloud libs ({len(present_libs)}/{len(CREALITY_LIBS)}): {', '.join(Path(l).name for l in present_libs) or 'NONE'}")
 
+        bloat_checks = {
+            "sample gcodes": any(e.startswith("usr/share/klipper/gcodes/") for e in entries),
+            "yolov5 weights": any(e.startswith("usr/lib/yolov5/") for e in entries),
+            "stock fluidd": any(e.startswith("usr/share/fluidd/") for e in entries),
+            "opencv libs": any(e.startswith("usr/lib/libopencv_") for e in entries),
+            "ffmpeg/libav": "usr/bin/ffmpeg" in entries or any(e.startswith("usr/lib/libavcodec") for e in entries),
+            "cjk font (10 MiB)": "etc/sysConfig/defData/SourceHanSansCN-Normal.otf" in entries,
+            "boot-play anim": any(e.startswith("usr/res/boot-play/") for e in entries),
+        }
+        present_bloat = [k for k, v in bloat_checks.items() if v]
+        print(f"  Stock bloat present: {', '.join(present_bloat) or 'NONE'}")
+
         rc_dir = extract_dir / "etc/rc.d"
         if rc_dir.is_dir():
             rc_names = sorted(p.name for p in rc_dir.iterdir())
-            watch = [n for n in rc_names if any(n.endswith(s) for s in ("app", "webrtc", "mdns", "adbd", "wifi-open", "dropbear"))]
+            watch = [
+                n for n in rc_names
+                if any(n.endswith(s) for s in ("app", "webrtc", "mdns", "adbd", "wifi-open", "tune-open", "dropbear", "moonraker", "klipper", "play"))
+            ]
             print(f"  Key rc.d links: {', '.join(watch)}")
 
         sys_cfg = extract_dir / "etc/config/system"
         if sys_cfg.is_file():
             ntp = re.findall(r"list\s+server\s+(\S+)", sys_cfg.read_text(encoding="utf-8", errors="replace"))
             print(f"  NTP servers:    {', '.join(ntp)}")
+
+        fstab = extract_dir / "etc/config/fstab"
+        if fstab.is_file():
+            ft = fstab.read_text(encoding="utf-8", errors="replace")
+            has_async_udisk = "commit=60" in ft and "rw,sync" not in ft
+            print(f"  fstab eMMC opt: {'async/noatime/commit=60' if has_async_udisk else 'stock (sync)'}")
+
+        sysctl_ok = (extract_dir / "etc/sysctl.d/99-k2-openklipper.conf").is_file()
+        print(f"  sysctl tuning:  {'PRESENT' if sysctl_ok else 'not present (stock)'}")
 
         hosts = extract_dir / "etc/hosts"
         if hosts.is_file():

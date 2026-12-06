@@ -35,6 +35,11 @@ out["structure_version"] = sh("get_sn_mac.sh structure_version")
 out["firmware"] = sh("fw_printenv -n version") or "unknown"
 out["boot_partition"] = sh("fw_printenv -n boot_partition") or "unknown"
 out["root_partition"] = sh("fw_printenv -n root_partition") or "unknown"
+rel_path = "/etc/k2-openklipper-image-release"
+if os.path.isfile(rel_path):
+    out["stripped_image"] = " ".join(l.strip() for l in open(rel_path).read().splitlines() if l.strip())
+else:
+    out["stripped_image"] = ""
 out["kernel"] = sh("uname -a")
 out["glibc"] = sorted(os.path.basename(p) for p in glob.glob("/lib/libc-*.so"))
 
@@ -198,6 +203,8 @@ def print_report(info: dict, host: str) -> None:
     print(f"=== K2 Pre-Flight Audit ({host}) [READ-ONLY] ===")
     print(f"  Model / Board:      {info['model']} / {info['board']} (structure_version={info['structure_version']})")
     print(f"  Creality Firmware:  {info['firmware']} (slot: {info['boot_partition']} / {info['root_partition']})")
+    if info.get("stripped_image"):
+        print(f"  Stripped RootFS:    {info['stripped_image']}")
     print(f"  glibc:              {', '.join(info['glibc']) or 'unknown'}")
     print(f"  K2-OpenKlipper:     {info['okl_installed']}")
     print(f"  Print State:        {info['print_state']}")

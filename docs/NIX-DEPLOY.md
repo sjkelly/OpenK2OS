@@ -52,12 +52,22 @@ nix run '.?submodules=1#rollback' -- --host 192.168.1.146
 # Read-only inspection of any Creality OTA .img
 nix run '.?submodules=1#inspect-img' -- ./CR0CN240110C10_R_202611020923_ota_img_V1.1.8.01.img
 
-# Optional: build a physically stripped SquashFS A/B OTA .img (validate with `swupdate -c` first)
+# Phase 1: build a deeply stripped, hardened SquashFS A/B OTA .img
+# (omits uboot by default; removes Creality binaries/cloud libs/OpenCV/YOLOv5/
+#  122 MiB factory gcodes/Fluidd/FFmpeg; installs wifi-open, tune-open, async
+#  fstab, sysctl, OpenWrt NTP, and /etc/hosts sinkhole)
 nix run '.?submodules=1#build-stripped-img' -- \
   ./CR0CN240110C10_R_202611020923_ota_img_V1.1.8.01.img \
   ./k2plus-1.1.8.0-stripped.img \
-  --ssh-pubkey ~/.ssh/id_ed25519.pub
+  --strip-cjk-font --strip-boot-anim --strip-stock-klipper
+# Optional flags: --keep-ffmpeg, --include-uboot, --ssh-pubkey <file>, --disable-ssh-password
+
+# Validate strictly read-only on the printer BEFORE flashing (see docs/HARDWARE-AND-OS.md):
+#   swupdate -c -i /mnt/UDISK/k2plus-1.1.8.0-stripped.img
+#   swupdate -n -v -i /mnt/UDISK/k2plus-1.1.8.0-stripped.img -e stable,now_A_next_B
 ```
+
+See [HARDWARE-AND-OS.md](HARDWARE-AND-OS.md) for the full live K2 Plus hardware probe, eMMC A/B partition table (`bootA/B` 16 MiB, `rootfsA/B` 300 MiB), and the Phase 2/3 custom kernel + NixOS roadmap.
 
 ## Native Rust Binaries
 
