@@ -19,6 +19,7 @@ if [ "$FORCE" = 0 ] && [ -d /run/service ]; then
             s6-svc -d "/run/service/$svc" 2>/dev/null || true
         fi
     done
+    killall helix-watchdog helix-screen helix-splash 2>/dev/null || true
     sleep 1
     sync
     # Cleanly remount writable ext4 partitions read-only before kernel reset

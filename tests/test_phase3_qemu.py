@@ -275,6 +275,19 @@ def run_suite(args: argparse.Namespace) -> int:
         (ov_seed / "upper" / "etc" / "phase1-sentinel").write_text(
             "untouched-phase1-openwrt\n", encoding="utf-8"
         )
+        # Synthetic ephemeral SHA-256 ($5$) root password hash + TZ to verify
+        # Dropbear password auth and timezone migration match stock K2 Plus format.
+        test_pw = "k2os-qemu-ephemeral-pw"
+        test_pw_hash = subprocess.check_output(
+            ["openssl", "passwd", "-5", test_pw],
+            text=True,
+        ).strip()
+        (ov_seed / "upper" / "etc" / "shadow").write_text(
+            f"root:{test_pw_hash}:19000:0:99999:7:::\nnobody:!:19000:0:99999:7:::\n",
+            encoding="utf-8",
+        )
+        os.chmod(ov_seed / "upper" / "etc" / "shadow", 0o600)
+        (ov_seed / "upper" / "etc" / "TZ").write_text("EST5EDT,M3.2.0,M11.1.0\n", encoding="utf-8")
         overlay_img = work / "rootfs_data.ext4"
         make_ext4_image(overlay_img, 32, "rootfs_data", ov_seed)
 
@@ -413,7 +426,7 @@ def run_suite(args: argparse.Namespace) -> int:
 
             def t_dropbear_ssh():
                 # Verify real end-to-end SSH connection from host using the migrated ed25519 key!
-                deadline = time.monotonic() + 25.0
+                deadline = time.monotonic() + 60.0
                 last_res = None
                 while time.monotonic() < deadline:
                     res = subprocess.run(
@@ -553,6 +566,49 @@ def run_suite(args: argparse.Namespace) -> int:
                 assert_in("get_sn_mac mac", "AABBCC112233", out)
 
             check("HelixScreen /lib glibc+libstdc++ ABI + open get_sn_mac.sh", t_helixscreen_abi_libs)
+
+            def t_password_tz_and_usb_automount():
+                # 1. Verify Dropbear accepts migrated $5$ SHA-256 root password (stock K2 hash format)
+                pw_res = subprocess.run(
+                    [
+                        "sshpass", "-p", test_pw,
+                        "ssh",
+                        "-F", "/dev/null",
+                        "-p", str(ssh_port),
+                        "-o", "PreferredAuthentications=password",
+                        "-o", "PubkeyAuthentication=no",
+                        "-o", "StrictHostKeyChecking=no",
+                        "-o", "UserKnownHostsFile=/dev/null",
+                        "-o", "ConnectTimeout=5",
+                        "root@127.0.0.1",
+                        ". /etc/profile >/dev/null 2>&1; echo PW_AUTH_OK && cat /etc/TZ && date +%z",
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+                assert_eq(f"Dropbear $5$ password login rc (stderr={pw_res.stderr})", pw_res.returncode, 0)
+                assert_in("Password auth succeeded", "PW_AUTH_OK", pw_res.stdout)
+                assert_in("Migrated /etc/TZ", "EST5EDT,M3.2.0,M11.1.0", pw_res.stdout)
+                if "-0500" not in pw_res.stdout and "-0400" not in pw_res.stdout:
+                    raise AssertionError(f"Expected EST/EDT UTC offset (-0500/-0400), got:\n{pw_res.stdout}")
+
+                # 2. Verify k2-usb-mount mounts/unmounts a real ext4 loopback block device at /mnt/exUDISK
+                rc, out = vm.run_cmd(
+                    "dd if=/dev/zero of=/tmp/usb.img bs=1M count=2 2>/dev/null && "
+                    "mke2fs -t ext4 -q -F /tmp/usb.img && "
+                    "losetup /dev/loop0 /tmp/usb.img && "
+                    "ACTION=add MDEV=loop0 /usr/libexec/k2-usb-mount && "
+                    "mountpoint /mnt/exUDISK && echo usb-ok > /mnt/exUDISK/probe.txt && "
+                    "cat /mnt/exUDISK/probe.txt && "
+                    "ACTION=remove MDEV=loop0 /usr/libexec/k2-usb-mount && "
+                    "! mountpoint -q /mnt/exUDISK && echo USB_UMOUNT_OK && "
+                    "losetup -d /dev/loop0 && rm -f /tmp/usb.img"
+                )
+                assert_eq("k2-usb-mount roundtrip rc", rc, 0)
+                assert_in("USB write/read ok", "usb-ok", out)
+                assert_in("USB clean unmount", "USB_UMOUNT_OK", out)
+
+            check("Dropbear $5$ password auth + /etc/TZ migration + USB /mnt/exUDISK automount", t_password_tz_and_usb_automount)
 
             def t_persistence_and_clean_poweroff():
                 rc, _ = vm.run_cmd(

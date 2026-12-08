@@ -618,6 +618,7 @@
               ${./os/bin/k2-power} \
               ${./os/bin/udhcpc-script} \
               ${./os/bin/k2-v4l-hotplug} \
+              ${./os/bin/k2-usb-mount} \
               ${./os/bin/get_sn_mac.sh} \
               ${./os/s6/services/getty/run} \
               ${./os/s6/services/net-eth0/run} \
@@ -736,6 +737,8 @@
                   pkgs.qemu
                   pkgs.e2fsprogs
                   pkgs.openssh
+                  pkgs.sshpass
+                  pkgs.openssl
                 ];
                 text = ''
                   exec python3 ${./tests/test_phase3_qemu.py} \

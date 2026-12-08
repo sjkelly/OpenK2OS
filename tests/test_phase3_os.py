@@ -25,6 +25,7 @@ class TestPhase3OsScripts(unittest.TestCase):
             "bin/k2-power",
             "bin/udhcpc-script",
             "bin/k2-v4l-hotplug",
+            "bin/k2-usb-mount",
             "bin/get_sn_mac.sh",
             "s6/services/getty/run",
             "s6/services/net-eth0/run",
@@ -53,6 +54,9 @@ class TestPhase3OsScripts(unittest.TestCase):
         self.assertIn("/overlay/k2os/upper", text)
         self.assertIn("/overlay/k2os/work", text)
         self.assertIn("exec /bin/s6-svscan /run/service", text)
+        self.assertIn("/overlay/upper/etc/shadow", text)
+        self.assertIn("/overlay/upper/etc/TZ", text)
+        self.assertIn("k2-usb-mount coldplug", text)
         # Never mount /mnt/UDISK synchronously
         self.assertIn("noatime,nodiratime,commit=60", text)
         self.assertNotIn(",sync", text)
@@ -83,6 +87,10 @@ class TestPhase3OsScripts(unittest.TestCase):
         for svc in ("moonraker", "nginx", "k2cam", "k2busd", "dropbear", "net-eth0", "net-wlan0", "helixscreen"):
             txt = (OS_DIR / "s6" / "services" / svc / "run").read_text(encoding="utf-8")
             self.assertIn("taskset 0x1", txt, f"{svc} must be pinned to CPU0 (taskset 0x1)")
+        helix = (OS_DIR / "s6" / "services" / "helixscreen" / "run").read_text(encoding="utf-8")
+        self.assertIn("HELIX_PD_HELIX_DIR", helix)
+        self.assertIn("helix-launcher.sh", helix)
+        self.assertIn("270", helix)
 
     def test_systemctl_shim_state_dir_contract(self):
         with tempfile.TemporaryDirectory() as td:

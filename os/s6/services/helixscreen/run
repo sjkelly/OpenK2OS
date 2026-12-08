@@ -6,13 +6,19 @@ exec >>/tmp/okl-logs/helixscreen-svc.log 2>&1
 HELIX_DIR=/mnt/UDISK/helixscreen
 HELIX_BIN="$HELIX_DIR/bin/helix-screen"
 HELIX_WD="$HELIX_DIR/bin/helix-watchdog"
-ENV_FILE=/mnt/UDISK/printer_data_mainline/config/helixscreen/helixscreen.env
+HELIX_LAUNCHER="$HELIX_DIR/bin/helix-launcher.sh"
+HELIX_SPLASH="$HELIX_DIR/bin/helix-splash"
+HELIX_PD_HELIX=/mnt/UDISK/printer_data_mainline/config/helixscreen
+ENV_FILE="$HELIX_PD_HELIX/helixscreen.env"
 
 if [ ! -x "$HELIX_BIN" ] || [ ! -c /dev/fb0 ]; then
     s6-svc -d . 2>/dev/null || true
     exit 0
 fi
 
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+export HOME="/root"
+export HELIX_PD_HELIX_DIR="$HELIX_PD_HELIX"
 export HELIX_DISPLAY_BACKEND=fbdev
 export HELIX_FB_DEVICE=/dev/fb0
 export HELIX_DISPLAY_ROTATION=270
@@ -24,13 +30,31 @@ export HELIX_DISABLE_SSL=1
 export HELIX_DISABLE_AUTO_UPDATES=1
 export HELIX_MOONRAKER_READY_URL=http://127.0.0.1:7126/server/info
 export HELIX_DATA_DIR="$HELIX_DIR"
+export HELIX_SUPERVISED=1
+
+if [ -r /etc/TZ ]; then
+    TZ=$(head -n 1 /etc/TZ 2>/dev/null || true)
+    [ -n "$TZ" ] && export TZ
+fi
 
 if [ -r "$ENV_FILE" ]; then
     # shellcheck disable=SC1090
     . "$ENV_FILE"
 fi
 
-mkdir -p "$HELIX_CACHE_DIR" /mnt/UDISK/printer_data_mainline/config/helixscreen/plugins 2>/dev/null || true
+mkdir -p /var/lib/helixscreen "$HELIX_CACHE_DIR" "$HELIX_PD_HELIX/plugins" 2>/dev/null || true
+
+if [ -f "$HELIX_DIR/config/restore-user-config.sh" ]; then
+    sh "$HELIX_DIR/config/restore-user-config.sh" >/dev/null 2>&1 || true
+fi
+
+# Start early splash while waiting for Moonraker so boot transition is flicker-free
+EARLY_SPLASH_PID=""
+if [ -x "$HELIX_SPLASH" ] && [ "${HELIX_NO_SPLASH:-0}" != "1" ]; then
+    taskset 0x1 "$HELIX_SPLASH" >/dev/null 2>&1 &
+    EARLY_SPLASH_PID=$!
+    export HELIX_SPLASH_PID="$EARLY_SPLASH_PID"
+fi
 
 # Wait up to 60s for Moonraker HTTP readiness so HelixScreen connects immediately
 n=0
@@ -45,11 +69,19 @@ done
 echo "${HELIX_OOM_SCORE_ADJ:-500}" > /proc/self/oom_score_adj 2>/dev/null || true
 cd "$HELIX_DIR" || exit 1
 
+# Prefer HelixScreen's official launcher (handles --rotate=270, splash handoff,
+# watchdog crash recovery, hooks.sh, and HELIX_PD_HELIX_DIR config discovery).
+if [ -x "$HELIX_LAUNCHER" ]; then
+    exec taskset 0x1 "$HELIX_LAUNCHER"
+fi
+
+ROT_ARG="--rotate=${HELIX_DISPLAY_ROTATION:-270}"
 if [ -x "$HELIX_WD" ]; then
     exec taskset 0x1 nice -n "${HELIX_NICE:-10}" "$HELIX_WD" -- \
-        "$HELIX_BIN" --log-level="${HELIX_LOG_LEVEL}" \
+        "$HELIX_BIN" "$ROT_ARG" --log-level="${HELIX_LOG_LEVEL}" \
         --log-dest="${HELIX_LOG_DEST}" --log-file="${HELIX_LOG_FILE}"
 fi
 exec taskset 0x1 nice -n "${HELIX_NICE:-10}" "$HELIX_BIN" \
+    "$ROT_ARG" \
     --log-level="${HELIX_LOG_LEVEL}" \
     --log-dest="${HELIX_LOG_DEST}" --log-file="${HELIX_LOG_FILE}"

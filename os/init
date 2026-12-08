@@ -116,7 +116,8 @@ fi
 mkdir -p /overlay/k2os/upper /overlay/k2os/work
 
 # Zero-touch first-boot migration from Phase 1 OpenWrt overlay (read-only copy
-# of Dropbear keys and Wi-Fi credentials; never modifies /overlay/upper).
+# of Dropbear keys, root shadow hash, timezone, and Wi-Fi config; never modifies
+# /overlay/upper).
 if [ ! -f /overlay/k2os/upper/.seeded ] && [ -d /overlay/upper/etc ]; then
     if [ -d /overlay/upper/etc/dropbear ]; then
         mkdir -p /overlay/k2os/upper/dropbear
@@ -129,14 +130,23 @@ if [ ! -f /overlay/k2os/upper/.seeded ] && [ -d /overlay/upper/etc ]; then
         chmod 700 /overlay/k2os/upper/dropbear
         chmod 600 /overlay/k2os/upper/dropbear/* 2>/dev/null || true
     fi
+    if [ -f /overlay/upper/etc/shadow ] && [ ! -f /overlay/k2os/upper/shadow ]; then
+        cp /overlay/upper/etc/shadow /overlay/k2os/upper/shadow
+        chown 0:0 /overlay/k2os/upper/shadow 2>/dev/null || true
+        chmod 600 /overlay/k2os/upper/shadow
+    fi
+    if [ -f /overlay/upper/etc/TZ ] && [ ! -f /overlay/k2os/upper/TZ ]; then
+        cp /overlay/upper/etc/TZ /overlay/k2os/upper/TZ
+        chmod 644 /overlay/k2os/upper/TZ
+    fi
     if [ -f /overlay/upper/etc/wifi/wpa_supplicant/wpa_supplicant.conf ] \
             && [ ! -f /overlay/k2os/upper/wifi/wpa_supplicant/wpa_supplicant.conf ]; then
         mkdir -p /overlay/k2os/upper/wifi/wpa_supplicant
-        cp -a /overlay/upper/etc/wifi/wpa_supplicant/wpa_supplicant.conf \
+        cp /overlay/upper/etc/wifi/wpa_supplicant/wpa_supplicant.conf \
             /overlay/k2os/upper/wifi/wpa_supplicant/wpa_supplicant.conf
     fi
     : > /overlay/k2os/upper/.seeded
-    log "Seeded SSH/Wi-Fi state from Phase 1 overlay (non-destructive)"
+    log "Seeded SSH/Wi-Fi/shadow/TZ state from Phase 1 overlay (non-destructive)"
 fi
 
 if mount -t overlay overlay \
@@ -239,12 +249,15 @@ init_k2plus_gpios() {
 }
 init_k2plus_gpios
 
-# 9. Device hotplug daemon (mdev -d) + UVC camera coldplug scan
+# 9. Device hotplug daemon (mdev -d) + UVC camera & USB storage coldplug scans
 if [ -x /bin/mdev ]; then
     mdev -d 2>/dev/null || true
 fi
 if [ -x /usr/libexec/k2-v4l-hotplug ]; then
     /usr/libexec/k2-v4l-hotplug coldplug 2>/dev/null || true
+fi
+if [ -x /usr/libexec/k2-usb-mount ]; then
+    /usr/libexec/k2-usb-mount coldplug 2>/dev/null || true
 fi
 
 # 10. Stage s6 supervision directory in RAM (/run/service) and exec s6-svscan as PID 1

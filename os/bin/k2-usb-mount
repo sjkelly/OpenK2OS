@@ -1,0 +1,68 @@
+#!/bin/sh
+# USB flash drive automount helper for K2-OpenKlipper OS (/mnt/exUDISK).
+# Called by mdev on sd[a-z][0-9]* add/remove events and by os/init ('coldplug').
+set -u
+
+MNT=${OKL_EXUDISK:-/mnt/exUDISK}
+STATE_FILE=${OKL_EXUDISK_STATE:-/run/exudisk.dev}
+STORAGE_LINKS=/opt/k2-openklipper/system/storage-links.sh
+
+mount_dev() {
+    dev=$1
+    [ -b "$dev" ] || return 0
+    # Skip if already mounted
+    if mountpoint -q "$MNT" 2>/dev/null; then
+        return 0
+    fi
+    mkdir -p "$MNT"
+    # Prefer vfat/exfat with UTF-8, falling back to generic auto-mount (ext4, etc.)
+    if mount -t vfat -o rw,noatime,nodiratime,utf8 "$dev" "$MNT" 2>/dev/null \
+            || mount -t exfat -o rw,noatime,nodiratime "$dev" "$MNT" 2>/dev/null \
+            || mount -t ext4 -o rw,noatime,nodiratime "$dev" "$MNT" 2>/dev/null \
+            || mount -o rw,noatime,nodiratime "$dev" "$MNT" 2>/dev/null; then
+        mkdir -p "$(dirname "$STATE_FILE")"
+        printf '%s\n' "$dev" > "$STATE_FILE"
+        if [ -x "$STORAGE_LINKS" ]; then
+            sh "$STORAGE_LINKS" >/dev/null 2>&1 || true
+        fi
+    fi
+}
+
+unmount_dev() {
+    dev=$1
+    cur=""
+    [ -r "$STATE_FILE" ] && cur=$(cat "$STATE_FILE" 2>/dev/null || true)
+    if [ -n "$cur" ] && [ "$cur" != "$dev" ]; then
+        return 0
+    fi
+    if mountpoint -q "$MNT" 2>/dev/null; then
+        umount "$MNT" 2>/dev/null || umount -l "$MNT" 2>/dev/null || true
+    fi
+    rm -f "$STATE_FILE"
+    if [ -x "$STORAGE_LINKS" ]; then
+        sh "$STORAGE_LINKS" >/dev/null 2>&1 || true
+    fi
+}
+
+if [ "${1:-}" = "coldplug" ]; then
+    # Prefer partition nodes (sda1..) over whole-disk nodes (sda)
+    for d in /dev/sd[a-z][0-9]* /dev/sd[a-z]; do
+        [ -b "$d" ] || continue
+        mount_dev "$d"
+    done
+    exit 0
+fi
+
+DEV_NAME=${MDEV:-${1:-}}
+ACT=${ACTION:-add}
+[ -n "$DEV_NAME" ] || exit 0
+case "$DEV_NAME" in
+    /dev/*) DEV_PATH=$DEV_NAME ;;
+    *)      DEV_PATH="/dev/$DEV_NAME" ;;
+esac
+
+case "$ACT" in
+    remove) unmount_dev "$DEV_PATH" ;;
+    *)      mount_dev "$DEV_PATH" ;;
+esac
+exit 0

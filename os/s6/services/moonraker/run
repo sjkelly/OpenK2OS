@@ -3,6 +3,11 @@ set -u
 mkdir -p /tmp/okl-logs
 exec >>/tmp/okl-logs/moonraker-svc.log 2>&1
 
+if [ -r /etc/TZ ]; then
+    TZ=$(head -n 1 /etc/TZ 2>/dev/null || true)
+    [ -n "$TZ" ] && export TZ
+fi
+
 BUNDLE=/opt/k2-openklipper
 PDATA=/mnt/UDISK/printer_data_mainline
 CONF=$PDATA/config/moonraker.conf

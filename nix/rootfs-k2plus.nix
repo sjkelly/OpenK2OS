@@ -173,6 +173,11 @@ let
     '';
   };
 
+  # Dropbear linked against libxcrypt-legacy (--enable-hashes=all) so stock Creality /
+  # OpenWrt $5$ (SHA-256) and $1$ (MD5) root shadow hashes authenticate cleanly (default
+  # nixpkgs libxcrypt uses --enable-hashes=strong and rejects $5$ with EINVAL).
+  dropbearPkg = arm.dropbear.override { libxcrypt = arm.libxcrypt-legacy; };
+
   # Core runtime packages whose transitive Nix store closure is packed into SquashFS.
   # Includes glibc + libstdc++/libgcc_s so prebuilt ARMv7 HelixScreen runs natively.
   runtimePackages = [
@@ -180,7 +185,7 @@ let
     arm.stdenv.cc.cc.lib
     arm.zlib
     arm.busybox
-    arm.dropbear
+    dropbearPkg
     s6Pkg
     arm.iw
     wpaLean
@@ -264,8 +269,8 @@ pkgs.stdenvNoCC.mkDerivation {
     link_bins "${s6Pkg}/bin" "bin"
 
     # Core daemons & system tools
-    link_bins "${arm.dropbear}/bin" "usr/bin"
-    link_bins "${arm.dropbear}/sbin" "usr/sbin"
+    link_bins "${dropbearPkg}/bin" "usr/bin"
+    link_bins "${dropbearPkg}/sbin" "usr/sbin"
     link_bins "${arm.iw}/bin" "usr/sbin"
     link_bins "${arm.iw}/sbin" "usr/sbin"
     link_bins "${wpaLean}/bin" "usr/sbin"
@@ -354,6 +359,7 @@ pkgs.stdenvNoCC.mkDerivation {
     ln -sfn /usr/libexec/k2-power "$ROOT/bin/halt"
     install -Dm755 "${osDir}/bin/udhcpc-script" "$ROOT/usr/libexec/udhcpc-script"
     install -Dm755 "${osDir}/bin/k2-v4l-hotplug" "$ROOT/usr/libexec/k2-v4l-hotplug"
+    install -Dm755 "${osDir}/bin/k2-usb-mount" "$ROOT/usr/libexec/k2-usb-mount"
     install -Dm755 "${osDir}/bin/get_sn_mac.sh" "$ROOT/usr/bin/get_sn_mac.sh"
 
     # Moonraker sudo / shutdown / systemd-detect-virt shims
@@ -454,6 +460,10 @@ export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 export HOME="/root"
 export TERM="''${TERM:-xterm}"
 export SSL_CERT_FILE="/etc/ssl/certs/ca-bundle.crt"
+if [ -r /etc/TZ ]; then
+    TZ=$(head -n 1 /etc/TZ 2>/dev/null || true)
+    [ -n "$TZ" ] && export TZ
+fi
 for f in /etc/profile.d/*.sh; do
     [ -r "$f" ] && . "$f"
 done
@@ -472,9 +482,10 @@ EOF
 /dev/by-name/env-redund  0x0000 0x20000 0x20000
 EOF
 
-    # BusyBox mdev hotplug rule for chamber & nozzle UVC cameras
+    # BusyBox mdev hotplug rules for chamber/nozzle UVC cameras and USB flash drives
     cat <<'EOF' > "$ROOT/etc/mdev.conf"
 video[0-9]+ 0:0 660 */usr/libexec/k2-v4l-hotplug
+sd[a-z][0-9]* 0:0 660 */usr/libexec/k2-usb-mount
 EOF
 
     # TLS root certificates for HTTPS (Moonraker / Python)
