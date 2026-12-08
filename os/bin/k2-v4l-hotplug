@@ -1,0 +1,47 @@
+#!/bin/sh
+# UVC camera /dev/v4l/by-id/{main,sub}-video* symlink helper for K2OS.
+# Called both by mdev on video* add/remove events and at boot via 'coldplug'.
+set -u
+
+BY_ID=/dev/v4l/by-id
+mkdir -p "$BY_ID"
+
+classify_video() {
+    node=$1
+    sys_node="/sys/class/video4linux/$node"
+    [ -e "$sys_node/device" ] || return 0
+    real=$(readlink -f "$sys_node/device" 2>/dev/null || true)
+    [ -n "$real" ] || return 0
+
+    case "$real" in
+        *4101000.*|*ehci0*|*ohci0*)
+            ln -sfn "/dev/$node" "$BY_ID/main-$node"
+            ;;
+        *4200000.*|*ehci1*|*ohci1*)
+            ln -sfn "/dev/$node" "$BY_ID/sub-$node"
+            ;;
+    esac
+}
+
+remove_video() {
+    node=$1
+    rm -f "$BY_ID/main-$node" "$BY_ID/sub-$node"
+}
+
+if [ "${1:-}" = "coldplug" ]; then
+    for d in /sys/class/video4linux/video*; do
+        [ -e "$d" ] || continue
+        classify_video "$(basename "$d")"
+    done
+    exit 0
+fi
+
+DEV=${MDEV:-${1:-}}
+ACT=${ACTION:-add}
+[ -n "$DEV" ] || exit 0
+
+case "$ACT" in
+    remove) remove_video "$DEV" ;;
+    *)      classify_video "$DEV" ;;
+esac
+exit 0

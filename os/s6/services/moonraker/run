@@ -1,0 +1,25 @@
+#!/bin/sh
+set -u
+mkdir -p /tmp/okl-logs
+exec >>/tmp/okl-logs/moonraker-svc.log 2>&1
+
+BUNDLE=/opt/k2-openklipper
+PDATA=/mnt/UDISK/printer_data_mainline
+CONF=$PDATA/config/moonraker.conf
+RAM_LOGS=/tmp/okl-logs
+
+mkdir -p "$PDATA/config" "$PDATA/database" "$PDATA/comms" "$RAM_LOGS"
+[ -e "$PDATA/gcodes" ] || ln -sfn /mnt/UDISK/printer_data/gcodes "$PDATA/gcodes"
+[ -e "$PDATA/logs" ] || ln -sfn "$RAM_LOGS" "$PDATA/logs"
+mkdir -p "$PDATA/logs" 2>/dev/null || true
+
+if [ ! -f "$CONF" ] && [ -f "$BUNDLE/system/moonraker-mainline.conf" ]; then
+    cp "$BUNDLE/system/moonraker-mainline.conf" "$CONF"
+fi
+
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+exec taskset 0x1 /usr/bin/python3 \
+    "$BUNDLE/moonraker/moonraker/moonraker.py" \
+    -d "$PDATA" \
+    -c "$CONF" \
+    -l "$PDATA/logs/moonraker.log"

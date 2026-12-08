@@ -1,0 +1,238 @@
+#!/bin/sh
+# Native s6 supervision shim for Moonraker's SystemdCliProvider (provider: systemd_cli).
+#
+# Maps Moonraker ALLOWED_SERVICES unit names to K2OS s6 services under /run/service:
+#   klipper        -> /run/service/klipper
+#   moonraker      -> /run/service/moonraker
+#   klipper-k2busd -> /run/service/k2busd
+#   webcamd        -> /run/service/k2cam
+#   KlipperScreen  -> /run/service/helixscreen
+# Also supports inspecting/controlling core K2OS services (nginx, dropbear, net-eth0,
+# net-wlan0, ntpd).
+set -eu
+
+SVC_ROOT=${OKL_S6_SERVICE_DIR:-/run/service}
+
+strip_suffix() {
+    printf '%s\n' "${1%.service}"
+}
+
+map_s6_dir() {
+    svc=$(strip_suffix "$1")
+    case "$svc" in
+        klipper) printf '%s/klipper\n' "$SVC_ROOT" ;;
+        moonraker) printf '%s/moonraker\n' "$SVC_ROOT" ;;
+        klipper-k2busd|k2busd) printf '%s/k2busd\n' "$SVC_ROOT" ;;
+        webcamd|k2cam) printf '%s/k2cam\n' "$SVC_ROOT" ;;
+        KlipperScreen|helixscreen) printf '%s/helixscreen\n' "$SVC_ROOT" ;;
+        nginx|dropbear|net-eth0|net-wlan0|ntpd|getty|tune-irq)
+            printf '%s/%s\n' "$SVC_ROOT" "$svc"
+            ;;
+        *) return 1 ;;
+    esac
+}
+
+available_services() {
+    if [ -n "${OKL_SHIM_STATE_DIR:-}" ]; then
+        if [ -f "$OKL_SHIM_STATE_DIR/services.list" ]; then
+            cat "$OKL_SHIM_STATE_DIR/services.list"
+        else
+            printf '%s\n' klipper moonraker klipper-k2busd webcamd KlipperScreen
+        fi
+        return 0
+    fi
+    printf '%s\n' klipper moonraker
+    [ -d "$SVC_ROOT/k2busd" ] && printf '%s\n' klipper-k2busd
+    [ -d "$SVC_ROOT/k2cam" ] && printf '%s\n' webcamd
+    [ -d "$SVC_ROOT/helixscreen" ] && [ -x /mnt/UDISK/helixscreen/bin/helix-screen ] \
+        && printf '%s\n' KlipperScreen
+    return 0
+}
+
+is_running() {
+    svc=$(strip_suffix "$1")
+    if [ -n "${OKL_SHIM_STATE_DIR:-}" ]; then
+        [ -f "$OKL_SHIM_STATE_DIR/$svc.running" ]
+        return $?
+    fi
+    dir=$(map_s6_dir "$svc" 2>/dev/null) || return 1
+    [ -d "$dir" ] || return 1
+    if command -v s6-svstat >/dev/null 2>&1; then
+        s6-svstat -o up "$dir" 2>/dev/null | grep -qx 'true'
+        return $?
+    fi
+    return 1
+}
+
+do_service_action() {
+    action=$1
+    svc=$(strip_suffix "$2")
+
+    if [ -n "${OKL_SHIM_STATE_DIR:-}" ]; then
+        echo "$action $svc" >> "$OKL_SHIM_STATE_DIR/actions.log"
+        case "$action" in
+            start|restart) : > "$OKL_SHIM_STATE_DIR/$svc.running" ;;
+            stop) rm -f "$OKL_SHIM_STATE_DIR/$svc.running" ;;
+        esac
+        return 0
+    fi
+
+    dir=$(map_s6_dir "$svc" 2>/dev/null) || {
+        echo "Unknown service: $svc" >&2
+        return 1
+    }
+    [ -d "$dir" ] || {
+        echo "Service directory missing: $dir" >&2
+        return 1
+    }
+
+    case "$action" in
+        start)
+            s6-svc -u "$dir"
+            ;;
+        stop)
+            s6-svc -d "$dir"
+            ;;
+        restart)
+            if [ "$svc" = "moonraker" ]; then
+                # Background restart so Moonraker finishes sending its HTTP response.
+                (sleep 1; s6-svc -r "$dir") >/dev/null 2>&1 &
+            else
+                s6-svc -r "$dir"
+            fi
+            ;;
+        *)
+            echo "Unsupported action: $action" >&2
+            return 1
+            ;;
+    esac
+}
+
+cmd=${1:-}
+[ -n "$cmd" ] || { echo "usage: systemctl <list-units|show|status|start|stop|restart|is-active|reboot|poweroff> ..." >&2; exit 2; }
+shift
+
+case "$cmd" in
+    list-units)
+        for svc in $(available_services); do
+            if is_running "$svc"; then
+                echo "${svc}.service loaded active running K2-OpenKlipper ${svc}"
+            else
+                echo "${svc}.service loaded inactive dead K2-OpenKlipper ${svc}"
+            fi
+        done
+        ;;
+    show)
+        value_only=0
+        props=""
+        while [ $# -gt 0 ]; do
+            case "$1" in
+                -p)
+                    shift
+                    props=${1:-}
+                    [ $# -gt 0 ] && shift
+                    ;;
+                --property=*)
+                    props=${1#--property=}
+                    shift
+                    ;;
+                --value)
+                    value_only=1
+                    shift
+                    ;;
+                -*)
+                    shift
+                    ;;
+                *)
+                    break
+                    ;;
+            esac
+        done
+        first=1
+        for raw_svc in "$@"; do
+            if [ "$first" = 0 ]; then
+                echo ""
+            fi
+            first=0
+            if is_running "$raw_svc"; then
+                astate="active"
+                sstate="running"
+            else
+                astate="inactive"
+                sstate="dead"
+            fi
+            if [ "$value_only" = 1 ]; then
+                echo "$astate"
+                echo "$sstate"
+            else
+                old_ifs=$IFS
+                IFS=,
+                for prop in $props; do
+                    case "$prop" in
+                        ActiveState) echo "ActiveState=$astate" ;;
+                        SubState) echo "SubState=$sstate" ;;
+                        Description) echo "Description=K2-OpenKlipper $(strip_suffix "$raw_svc")" ;;
+                        User) echo "User=root" ;;
+                        FragmentPath) echo "FragmentPath=/etc/s6/services/$(strip_suffix "$raw_svc")/run" ;;
+                        *) echo "${prop}=" ;;
+                    esac
+                done
+                IFS=$old_ifs
+            fi
+        done
+        ;;
+    status)
+        target=${1:-}
+        [ -n "$target" ] || exit 2
+        unit=""
+        if [ -n "${OKL_SHIM_STATE_DIR:-}" ] && [ -f "$OKL_SHIM_STATE_DIR/pid.$target" ]; then
+            unit=$(cat "$OKL_SHIM_STATE_DIR/pid.$target")
+        elif [ -r "/proc/$target/cmdline" ]; then
+            cmd_text=$(tr '\0' ' ' < "/proc/$target/cmdline" 2>/dev/null || true)
+            case "$cmd_text" in
+                *klippy.py*) unit="klipper.service" ;;
+                *moonraker.py*) unit="moonraker.service" ;;
+                *k2busd*) unit="klipper-k2busd.service" ;;
+                *k2cam*) unit="webcamd.service" ;;
+                *helix-screen*|*harkscreen*) unit="KlipperScreen.service" ;;
+            esac
+        fi
+        if [ -z "$unit" ]; then
+            unit="$(strip_suffix "$target").service"
+        fi
+        svc_name=$(strip_suffix "$unit")
+        if is_running "$svc_name"; then
+            echo "* ${unit} - K2-OpenKlipper ${svc_name}"
+            echo "   Active: active (running)"
+            exit 0
+        else
+            echo "* ${unit} - K2-OpenKlipper ${svc_name}"
+            echo "   Active: inactive (dead)"
+            exit 3
+        fi
+        ;;
+    start|stop|restart)
+        [ $# -ge 1 ] || { echo "systemctl $cmd requires a service name" >&2; exit 2; }
+        do_service_action "$cmd" "$1"
+        ;;
+    is-active)
+        [ $# -ge 1 ] || exit 3
+        if is_running "$1"; then
+            echo "active"
+            exit 0
+        else
+            echo "inactive"
+            exit 3
+        fi
+        ;;
+    reboot)
+        exec /usr/bin/shutdown -r now
+        ;;
+    poweroff)
+        exec /usr/bin/shutdown now
+        ;;
+    *)
+        echo "Unsupported systemctl command: $cmd" >&2
+        exit 1
+        ;;
+esac

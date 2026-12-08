@@ -1,0 +1,255 @@
+#!/bin/sh
+# Stage-1 PID 1 init for K2-OpenKlipper OS (Phase 3 Nix-built zstd SquashFS).
+#
+# Designed for Allwinner T113-i (Creality K2 Plus) with mainline Linux 6.18+,
+# and equally bootable under QEMU ARMv7 (-M virt) for automated CI validation.
+#
+# Key invariants:
+#   - Never touches Phase 1 OpenWrt /overlay/upper (stores K2OS writable /etc
+#     in an isolated /overlay/k2os/{upper,work} subdirectory for lossless A/B
+#     rollback to Phase 1 rootfsB).
+#   - Zero idle eMMC writes: /tmp, /run, /var, and s6 supervision directories
+#     all live on RAM tmpfs; /mnt/UDISK mounts async/noatime/commit=60.
+#   - Execs /bin/s6-svscan /run/service as PID 1.
+set -u
+
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+umask 022
+
+log() {
+    if [ -w /dev/kmsg ]; then
+        echo "[k2os-init] $*" > /dev/kmsg 2>/dev/null || echo "[k2os-init] $*"
+    else
+        echo "[k2os-init] $*"
+    fi
+}
+
+cmdline_param() {
+    key=$1
+    [ -r /proc/cmdline ] || return 1
+    for tok in $(cat /proc/cmdline); do
+        case "$tok" in
+            "${key}="*)
+                printf '%s\n' "${tok#*=}"
+                return 0
+                ;;
+        esac
+    done
+    return 1
+}
+
+# 1. Core virtual filesystems
+mount -t proc proc /proc 2>/dev/null || true
+mount -t sysfs sysfs /sys 2>/dev/null || true
+if ! mountpoint -q /dev 2>/dev/null; then
+    mount -t devtmpfs -o mode=0755,nosuid devtmpfs /dev 2>/dev/null || true
+fi
+mkdir -p /dev/pts /dev/shm /dev/by-name /run /tmp /sys/fs/cgroup
+mount -t devpts -o gid=5,mode=0620,noexec,nosuid devpts /dev/pts 2>/dev/null || true
+mount -t tmpfs -o mode=1777,nosuid,nodev tmpfs /dev/shm 2>/dev/null || true
+mount -t tmpfs -o mode=0755,nosuid,nodev,size=32M tmpfs /run 2>/dev/null || true
+mount -t tmpfs -o mode=1777,nosuid,nodev,size=128M tmpfs /tmp 2>/dev/null || true
+mount -t cgroup2 -o nsdelegate,memory_recursiveprot cgroup2 /sys/fs/cgroup 2>/dev/null \
+    || mount -t cgroup2 cgroup2 /sys/fs/cgroup 2>/dev/null || true
+
+mkdir -p /run/lock /run/log /run/log/nginx /run/nginx /run/service /run/resolv /tmp/okl-logs
+chmod 1777 /tmp /tmp/okl-logs
+
+log "Booting K2-OpenKlipper OS (kernel $(uname -r))"
+
+# 2. Populate /dev/by-name/* symlinks from GPT PARTNAME uevents
+populate_by_name() {
+    mkdir -p /dev/by-name
+    for uev in /sys/class/block/*/uevent; do
+        [ -r "$uev" ] || continue
+        devname=""
+        partname=""
+        while IFS='=' read -r k v; do
+            case "$k" in
+                DEVNAME) devname=$v ;;
+                PARTNAME) partname=$v ;;
+            esac
+        done < "$uev"
+        if [ -n "$devname" ] && [ -n "$partname" ] && [ -b "/dev/$devname" ]; then
+            ln -sfn "/dev/$devname" "/dev/by-name/$partname"
+        fi
+    done
+}
+populate_by_name
+
+# 3. Mount /overlay (rootfs_data) and set up isolated /etc overlay
+resolve_block_dev() {
+    spec=$1
+    case "$spec" in
+        LABEL=*|UUID=*)
+            findfs "$spec" 2>/dev/null || true
+            ;;
+        *)
+            printf '%s\n' "$spec"
+            ;;
+    esac
+}
+
+OVERLAY_SPEC=$(cmdline_param okl.overlay 2>/dev/null || true)
+OVERLAY_DEV=$(resolve_block_dev "$OVERLAY_SPEC")
+if [ -z "$OVERLAY_DEV" ] && [ -b /dev/by-name/rootfs_data ]; then
+    OVERLAY_DEV=/dev/by-name/rootfs_data
+fi
+
+OVERLAY_MOUNTED=0
+if [ -n "$OVERLAY_DEV" ] && [ -b "$OVERLAY_DEV" ]; then
+    if command -v e2fsck >/dev/null 2>&1; then
+        e2fsck -p "$OVERLAY_DEV" >/dev/null 2>&1 || true
+    fi
+    if mount -t ext4 -o rw,noatime,nodiratime,commit=60 "$OVERLAY_DEV" /overlay 2>/dev/null; then
+        OVERLAY_MOUNTED=1
+        log "Mounted /overlay from $OVERLAY_DEV"
+    else
+        log "WARN: failed to mount $OVERLAY_DEV on /overlay; falling back to tmpfs"
+    fi
+fi
+if [ "$OVERLAY_MOUNTED" = 0 ]; then
+    mount -t tmpfs -o mode=0755,size=16M tmpfs /overlay 2>/dev/null || true
+    log "Mounted tmpfs fallback on /overlay"
+fi
+
+mkdir -p /overlay/k2os/upper /overlay/k2os/work
+
+# Zero-touch first-boot migration from Phase 1 OpenWrt overlay (read-only copy
+# of Dropbear keys and Wi-Fi credentials; never modifies /overlay/upper).
+if [ ! -f /overlay/k2os/upper/.seeded ] && [ -d /overlay/upper/etc ]; then
+    if [ -d /overlay/upper/etc/dropbear ]; then
+        mkdir -p /overlay/k2os/upper/dropbear
+        for f in authorized_keys dropbear_ed25519_host_key dropbear_rsa_host_key dropbear_ecdsa_host_key; do
+            if [ -f "/overlay/upper/etc/dropbear/$f" ] && [ ! -f "/overlay/k2os/upper/dropbear/$f" ]; then
+                cp "/overlay/upper/etc/dropbear/$f" "/overlay/k2os/upper/dropbear/$f"
+            fi
+        done
+        chown -R 0:0 /overlay/k2os/upper/dropbear 2>/dev/null || true
+        chmod 700 /overlay/k2os/upper/dropbear
+        chmod 600 /overlay/k2os/upper/dropbear/* 2>/dev/null || true
+    fi
+    if [ -f /overlay/upper/etc/wifi/wpa_supplicant/wpa_supplicant.conf ] \
+            && [ ! -f /overlay/k2os/upper/wifi/wpa_supplicant/wpa_supplicant.conf ]; then
+        mkdir -p /overlay/k2os/upper/wifi/wpa_supplicant
+        cp -a /overlay/upper/etc/wifi/wpa_supplicant/wpa_supplicant.conf \
+            /overlay/k2os/upper/wifi/wpa_supplicant/wpa_supplicant.conf
+    fi
+    : > /overlay/k2os/upper/.seeded
+    log "Seeded SSH/Wi-Fi state from Phase 1 overlay (non-destructive)"
+fi
+
+if mount -t overlay overlay \
+        -o "lowerdir=/etc,upperdir=/overlay/k2os/upper,workdir=/overlay/k2os/work" \
+        /etc 2>/dev/null; then
+    log "Mounted writable /etc overlay on /overlay/k2os/upper"
+else
+    log "WARN: overlayfs mount on /etc failed; continuing with read-only /etc"
+fi
+
+# 4. Mount /mnt/UDISK (async, noatime, commit=60 for minimal eMMC wear)
+UDISK_SPEC=$(cmdline_param okl.udisk 2>/dev/null || true)
+UDISK_DEV=$(resolve_block_dev "$UDISK_SPEC")
+if [ -z "$UDISK_DEV" ] && [ -b /dev/by-name/UDISK ]; then
+    UDISK_DEV=/dev/by-name/UDISK
+fi
+
+mkdir -p /mnt/UDISK /mnt/exUDISK
+if [ -n "$UDISK_DEV" ] && [ -b "$UDISK_DEV" ]; then
+    if command -v e2fsck >/dev/null 2>&1; then
+        e2fsck -p "$UDISK_DEV" >/dev/null 2>&1 || true
+    fi
+    if mount -t ext4 -o rw,noatime,nodiratime,commit=60,data=ordered "$UDISK_DEV" /mnt/UDISK 2>/dev/null \
+            || mount -t ext4 -o rw,noatime,nodiratime "$UDISK_DEV" /mnt/UDISK 2>/dev/null; then
+        log "Mounted /mnt/UDISK from $UDISK_DEV"
+    else
+        log "WARN: failed to mount $UDISK_DEV on /mnt/UDISK"
+    fi
+else
+    mount -t tmpfs -o mode=0755,size=64M tmpfs /mnt/UDISK 2>/dev/null || true
+    log "WARN: no UDISK block device found; mounted tmpfs fallback on /mnt/UDISK"
+fi
+
+mkdir -p \
+    /mnt/UDISK/.system \
+    /mnt/UDISK/printer_data/gcodes \
+    /mnt/UDISK/printer_data_mainline/config \
+    /mnt/UDISK/printer_data_mainline/database \
+    /mnt/UDISK/printer_data_mainline/comms \
+    /mnt/UDISK/printer_data_mainline/systemd \
+    /mnt/UDISK/printer_data_mainline/logs.internal
+
+# Bind proprietary Broadcom Wi-Fi firmware from /mnt/UDISK/firmware/brcm if present
+# (proprietary blobs are never shipped in git or the SquashFS image).
+if [ -d /mnt/UDISK/firmware/brcm ] && [ -d /lib/firmware/brcm ]; then
+    mount --bind /mnt/UDISK/firmware/brcm /lib/firmware/brcm 2>/dev/null || true
+fi
+
+# 5. zram0 zstd compressed swap (128 MiB)
+if [ -e /sys/block/zram0/disksize ]; then
+    if [ -w /sys/block/zram0/comp_algorithm ] \
+            && grep -qw zstd /sys/block/zram0/comp_algorithm 2>/dev/null; then
+        echo zstd > /sys/block/zram0/comp_algorithm 2>/dev/null || true
+    fi
+    echo 134217728 > /sys/block/zram0/disksize 2>/dev/null || true
+    if mkswap /dev/zram0 >/dev/null 2>&1 && swapon -p 100 /dev/zram0 2>/dev/null; then
+        log "Enabled 128 MiB zstd swap on /dev/zram0"
+    fi
+fi
+
+# 6. Kernel sysctl & eMMC queue tuning
+if [ -f /etc/sysctl.d/99-k2-openklipper.conf ]; then
+    sysctl -e -p /etc/sysctl.d/99-k2-openklipper.conf >/dev/null 2>&1 || true
+fi
+if [ -w /sys/block/mmcblk0/queue/scheduler ] \
+        && grep -qw none /sys/block/mmcblk0/queue/scheduler 2>/dev/null; then
+    echo none > /sys/block/mmcblk0/queue/scheduler 2>/dev/null || true
+fi
+
+# 7. Hostname & loopback networking
+if [ -r /etc/hostname ]; then
+    hostname -F /etc/hostname 2>/dev/null || hostname "$(cat /etc/hostname)" 2>/dev/null || true
+else
+    hostname k2plus 2>/dev/null || true
+fi
+ip link set lo up 2>/dev/null || ifconfig lo 127.0.0.1 up 2>/dev/null || true
+: > /run/resolv/resolv.conf
+
+# 8. K2 Plus hardware GPIO initialization (strictly gated on Allwinner T113 pinctrl)
+init_k2plus_gpios() {
+    [ -d /sys/bus/platform/drivers/sun20i-d1-pinctrl ] || return 0
+    [ -w /sys/class/gpio/export ] || return 0
+    export_gpio() {
+        pin=$1
+        val=$2
+        [ -d "/sys/class/gpio/gpio${pin}" ] || echo "$pin" > /sys/class/gpio/export 2>/dev/null || true
+        if [ -w "/sys/class/gpio/gpio${pin}/direction" ]; then
+            echo out > "/sys/class/gpio/gpio${pin}/direction" 2>/dev/null || true
+        fi
+        if [ -w "/sys/class/gpio/gpio${pin}/value" ]; then
+            echo "$val" > "/sys/class/gpio/gpio${pin}/value" 2>/dev/null || true
+        fi
+    }
+    # PE12=140 (MCU power active-low on), PF2=162 (nozzle cam active-low off),
+    # PF5=165 (USB hub reset active-high run), PG18=210 (USB UDISK 5V active-low on)
+    export_gpio 140 0
+    export_gpio 162 1
+    export_gpio 165 0
+    export_gpio 210 0
+}
+init_k2plus_gpios
+
+# 9. Device hotplug daemon (mdev -d) + UVC camera coldplug scan
+if [ -x /bin/mdev ]; then
+    mdev -d 2>/dev/null || true
+fi
+if [ -x /usr/libexec/k2-v4l-hotplug ]; then
+    /usr/libexec/k2-v4l-hotplug coldplug 2>/dev/null || true
+fi
+
+# 10. Stage s6 supervision directory in RAM (/run/service) and exec s6-svscan as PID 1
+rm -rf /run/service/*
+cp -a /etc/s6/services/. /run/service/
+# Ensure s6-svscan runs with clean stdio on the active console
+log "Handing PID 1 to s6-svscan (/run/service)"
+exec /bin/s6-svscan /run/service

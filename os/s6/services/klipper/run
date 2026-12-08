@@ -1,0 +1,78 @@
+#!/bin/sh
+set -u
+mkdir -p /tmp/okl-logs
+exec >>/tmp/okl-logs/klipper-svc.log 2>&1
+
+BUNDLE=/opt/k2-openklipper
+PDATA=/mnt/UDISK/printer_data_mainline
+CONF=$PDATA/config
+FLAGS=/mnt/UDISK/.system
+RAM_LOGS=/tmp/okl-logs
+
+mkdir -p "$CONF" "$RAM_LOGS" /mnt/UDISK/printer_data/gcodes
+
+# Maintain RAM-backed logs & shared G-code symlinks (matches Phase 1 storage-links.sh)
+if [ -x "$BUNDLE/system/storage-links.sh" ]; then
+    OKL_RAM_LOGS_FLAG="$FLAGS/ram-logs"
+    [ -f "$OKL_RAM_LOGS_FLAG" ] || : > "$OKL_RAM_LOGS_FLAG"
+    sh "$BUNDLE/system/storage-links.sh" >/dev/null 2>&1 || true
+fi
+[ -e "$PDATA/gcodes" ] || ln -sfn /mnt/UDISK/printer_data/gcodes "$PDATA/gcodes"
+[ -e "$PDATA/logs" ] || ln -sfn "$RAM_LOGS" "$PDATA/logs"
+mkdir -p "$PDATA/logs" 2>/dev/null || true
+
+# Refresh managed K2-OpenKlipper config when printer-overrides.cfg is present,
+# or seed a standalone printer.cfg if none exists yet.
+STAGE_CFG="mainline_stage2_k2plus.cfg"
+if [ -r "$FLAGS/stage-cfg" ]; then
+    _cfg=$(tr -d '\r\n' < "$FLAGS/stage-cfg")
+    [ -n "$_cfg" ] && [ -f "$BUNDLE/config/$_cfg" ] && STAGE_CFG=$_cfg
+fi
+
+if [ -f "$CONF/printer-overrides.cfg" ] && [ -f "$BUNDLE/config/$STAGE_CFG" ]; then
+    {
+        echo "# MANAGED BY K2-OpenKlipper OS: replaced from /opt/k2-openklipper on start."
+        echo "# Put printer-specific settings in printer-overrides.cfg."
+        echo
+        cat "$BUNDLE/config/$STAGE_CFG"
+    } > "$CONF/k2-openklipper.cfg"
+    SAVED=$(sed -n '/^#\*# <-* SAVE_CONFIG -*>/,$p' "$CONF/printer.cfg" 2>/dev/null || true)
+    {
+        echo "# Active K2-OpenKlipper OS configuration."
+        echo "[include k2-openklipper.cfg]"
+        echo "[include printer-overrides.cfg]"
+        if [ -n "$SAVED" ]; then
+            echo
+            echo "$SAVED"
+        fi
+    } > "$CONF/printer.cfg"
+elif [ ! -f "$CONF/printer.cfg" ] && [ -f "$BUNDLE/config/$STAGE_CFG" ]; then
+    cp "$BUNDLE/config/$STAGE_CFG" "$CONF/printer.cfg"
+fi
+
+# Wait briefly for k2busd socket if /dev/ttyS5 hardware is present
+if [ -c /dev/ttyS5 ] && [ -x "$BUNDLE/k2busd/k2busd" ]; then
+    n=0
+    while [ "$n" -lt 8 ]; do
+        "$BUNDLE/k2busd/k2busd" ctl --socket /var/run/k2busd.sock ping >/dev/null 2>&1 && break
+        sleep 1
+        n=$((n + 1))
+    done
+fi
+
+# Bound Klipper's log in RAM (2 x 8 MiB max)
+LOG_REAL=$(readlink -f "$PDATA/logs" 2>/dev/null || echo "$PDATA/logs")
+case "$LOG_REAL" in
+    /tmp/*)
+        KLIPPER_LOG_MAX_BYTES=8388608
+        KLIPPER_LOG_BACKUPS=1
+        export KLIPPER_LOG_MAX_BYTES KLIPPER_LOG_BACKUPS
+        ;;
+esac
+
+rm -f /tmp/klippy_uds
+exec taskset 0x2 /usr/bin/python3 \
+    "$BUNDLE/klippy/klippy.py" \
+    "$CONF/printer.cfg" \
+    -l "$PDATA/logs/klippy.log" \
+    -a /tmp/klippy_uds

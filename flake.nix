@@ -419,9 +419,43 @@
             mkbootimgScript = ./kernel/mkbootimg.py;
             patchesDir = ./patches/kernel;
           };
+
+          # Phase 3 kernel targeting rootfsA (/dev/mmcblk0p6) so Phase 1 rootfsB stays untouched.
+          kernel-k2plus-phase3 = import ./nix/kernel-k2plus.nix {
+            inherit pkgs;
+            dtsFile = ./kernel/sun8i-t113i-creality-k2plus.dts;
+            configFragment = ./kernel/k2plus.config;
+            mkbootimgScript = ./kernel/mkbootimg.py;
+            patchesDir = ./patches/kernel;
+            rootDev = "/dev/mmcblk0p6";
+          };
+
+          # Phase 3: Minimal declarative Nix-built ARMv7 zstd SquashFS OS
+          # (BusyBox + s6-svscan + Dropbear + nginx + Python 3.12 + K2-OpenKlipper bundle).
+          rootfs-k2plus = import ./nix/rootfs-k2plus.nix {
+            inherit pkgs bundle;
+            osDir = ./os;
+            systemBinDir = ./system/bin;
+          };
+
+          # QEMU ARMv7 Cortex-A7 `virt` 6.18 test kernel sharing K2 Plus OS features.
+          kernel-qemu-arm = import ./nix/kernel-qemu-arm.nix {
+            inherit pkgs;
+          };
         in
         {
-          inherit c-helper k2cam mainsail moonraker bundle test-tree kernel-k2plus;
+          inherit
+            c-helper
+            k2cam
+            mainsail
+            moonraker
+            bundle
+            test-tree
+            kernel-k2plus
+            kernel-k2plus-phase3
+            rootfs-k2plus
+            kernel-qemu-arm
+            ;
           default = bundle;
         } // nativeBins
       );
@@ -578,7 +612,25 @@
               ${./system/bin/systemctl} \
               ${./system/bin/shutdown} \
               ${./system/bin/systemd-detect-virt} \
-              ${./host/k2/start.sh}
+              ${./host/k2/start.sh} \
+              ${./os/init} \
+              ${./os/bin/systemctl} \
+              ${./os/bin/k2-power} \
+              ${./os/bin/udhcpc-script} \
+              ${./os/bin/k2-v4l-hotplug} \
+              ${./os/bin/get_sn_mac.sh} \
+              ${./os/s6/services/getty/run} \
+              ${./os/s6/services/net-eth0/run} \
+              ${./os/s6/services/net-wlan0/run} \
+              ${./os/s6/services/dropbear/run} \
+              ${./os/s6/services/ntpd/run} \
+              ${./os/s6/services/nginx/run} \
+              ${./os/s6/services/k2busd/run} \
+              ${./os/s6/services/klipper/run} \
+              ${./os/s6/services/moonraker/run} \
+              ${./os/s6/services/k2cam/run} \
+              ${./os/s6/services/helixscreen/run} \
+              ${./os/s6/services/tune-irq/run}
             shellcheck -S error \
               ${./install.sh} \
               ${./uninstall.sh} \
@@ -606,6 +658,18 @@
             chmod -R u+w "$TMPDIR/repo"
             cd "$TMPDIR/repo"
             python3 -m unittest tests/test_stripped_img.py tests/test_kernel_bootimg.py -v
+            touch "$out"
+          '';
+
+          phase3-os-tests = pkgs.runCommand "k2-phase3-os-tests" {
+            nativeBuildInputs = [ pkgs.python3 ];
+          } ''
+            mkdir -p "$TMPDIR/repo/tests"
+            cp -r ${./os} "$TMPDIR/repo/os"
+            cp ${./tests/test_phase3_os.py} "$TMPDIR/repo/tests/test_phase3_os.py"
+            chmod -R u+w "$TMPDIR/repo"
+            cd "$TMPDIR/repo"
+            python3 -m unittest tests/test_phase3_os.py -v
             touch "$out"
           '';
         }
@@ -662,6 +726,30 @@
             export OKL_WIFI_OPEN_INIT="${./system/wifi-open.init}"
             export OKL_TUNE_OPEN_INIT="${./system/tune-open.init}"
           '';
+
+          qemu-test =
+            let
+              bin = pkgs.writeShellApplication {
+                name = "qemu-test";
+                runtimeInputs = [
+                  pkgs.python3
+                  pkgs.qemu
+                  pkgs.e2fsprogs
+                  pkgs.openssh
+                ];
+                text = ''
+                  exec python3 ${./tests/test_phase3_qemu.py} \
+                    --kernel "${packages.kernel-qemu-arm}/zImage" \
+                    --rootfs "${packages.rootfs-k2plus}/rootfs-k2plus.sqfs" \
+                    --qemu "${pkgs.qemu}/bin/qemu-system-arm" \
+                    "$@"
+                '';
+              };
+            in
+            {
+              type = "app";
+              program = "${bin}/bin/qemu-test";
+            };
         }
       );
 

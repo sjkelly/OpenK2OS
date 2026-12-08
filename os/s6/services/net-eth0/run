@@ -1,0 +1,37 @@
+#!/bin/sh
+set -u
+mkdir -p /tmp/okl-logs
+exec >>/tmp/okl-logs/net-eth0.log 2>&1
+
+IFACE=eth0
+n=0
+while [ ! -d "/sys/class/net/$IFACE" ] && [ "$n" -lt 10 ]; do
+    sleep 1
+    n=$((n + 1))
+done
+if [ ! -d "/sys/class/net/$IFACE" ]; then
+    s6-svc -d . 2>/dev/null || true
+    exit 0
+fi
+
+# Mainline dwmac-sun8i assigns a random MAC (addr_assign_type=1). Derive a
+# deterministic locally-administered unicast MAC (02:<last 5 octets of factory MAC>).
+if [ -r "/sys/class/net/$IFACE/addr_assign_type" ] \
+        && [ "$(cat "/sys/class/net/$IFACE/addr_assign_type" 2>/dev/null || true)" = "1" ] \
+        && [ -x /usr/bin/get_sn_mac.sh ]; then
+    eth_raw=$(/usr/bin/get_sn_mac.sh mac 2>/dev/null | tr -d ' \t\r\n:-' | tr 'A-F' 'a-f')
+    case "$eth_raw" in
+        000000000000|ffffffffffff) ;;
+        [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f])
+            eth_mac=$(printf '%s\n' "$eth_raw" | sed 's/^..\(..\)\(..\)\(..\)\(..\)\(..\)$/02:\1:\2:\3:\4:\5/')
+            if [ -n "$eth_mac" ]; then
+                ip link set dev "$IFACE" down 2>/dev/null || true
+                ip link set dev "$IFACE" address "$eth_mac" 2>/dev/null \
+                    || ifconfig "$IFACE" hw ether "$eth_mac" 2>/dev/null || true
+            fi
+            ;;
+    esac
+fi
+
+ip link set dev "$IFACE" up 2>/dev/null || ifconfig "$IFACE" up 2>/dev/null || true
+exec taskset 0x1 /sbin/udhcpc -i "$IFACE" -f -S -t 5 -T 5 -s /usr/libexec/udhcpc-script

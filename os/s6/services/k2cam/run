@@ -1,0 +1,17 @@
+#!/bin/sh
+set -u
+mkdir -p /tmp/okl-logs
+exec >>/tmp/okl-logs/k2cam.log 2>&1
+
+BIN=/opt/k2-openklipper/k2cam/k2cam
+CONF=/mnt/UDISK/printer_data_mainline/config/k2cam.cfg
+EXAMPLE=/opt/k2-openklipper/k2cam/k2cam.cfg.example
+
+[ -x "$BIN" ] || { s6-svc -d . 2>/dev/null || true; exit 0; }
+
+mkdir -p "$(dirname "$CONF")"
+if [ ! -f "$CONF" ] && [ -f "$EXAMPLE" ]; then
+    cp "$EXAMPLE" "$CONF"
+fi
+
+exec taskset 0x1 nice -n 10 "$BIN" --config "$CONF"

@@ -1,0 +1,36 @@
+#!/bin/sh
+# Clean shutdown/reboot wrapper for K2OS (s6-svscan PID 1).
+# Invoked via symlinks /sbin/reboot, /sbin/poweroff, /sbin/halt.
+set -u
+
+ACTION=$(basename "$0")
+FORCE=0
+for arg in "$@"; do
+    case "$arg" in
+        -f) FORCE=1 ;;
+    esac
+done
+
+if [ "$FORCE" = 0 ] && [ -d /run/service ]; then
+    echo "[k2os] Stopping services for ${ACTION}..." > /dev/kmsg 2>/dev/null || true
+    # Stop user-facing daemons cleanly first (keep getty/dropbear until the end)
+    for svc in helixscreen klipper moonraker k2cam k2busd nginx ntpd net-wlan0 net-eth0; do
+        if [ -d "/run/service/$svc" ] && command -v s6-svc >/dev/null 2>&1; then
+            s6-svc -d "/run/service/$svc" 2>/dev/null || true
+        fi
+    done
+    sleep 1
+    sync
+    # Cleanly remount writable ext4 partitions read-only before kernel reset
+    umount /mnt/exUDISK 2>/dev/null || true
+    mount -o remount,ro /mnt/UDISK 2>/dev/null || true
+    mount -o remount,ro /overlay 2>/dev/null || true
+    sync
+fi
+
+case "$ACTION" in
+    reboot)   exec /bin/busybox reboot -f ;;
+    poweroff) exec /bin/busybox poweroff -f ;;
+    halt)     exec /bin/busybox halt -f ;;
+    *)        exec /bin/busybox reboot -f ;;
+esac

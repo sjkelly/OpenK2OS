@@ -1,0 +1,75 @@
+#!/bin/sh
+# Minimal BusyBox udhcpc hook for K2-OpenKlipper OS.
+# Assigns per-interface route metrics (eth0=100, wlan0=200) so wired Ethernet
+# is preferred whenever both interfaces are active simultaneously.
+set -u
+
+EVENT=${1:-}
+IFACE=${interface:-}
+[ -n "$IFACE" ] || exit 0
+
+RESOLV_DIR=/run/resolv
+mkdir -p "$RESOLV_DIR"
+
+rebuild_resolv() {
+    tmp="$RESOLV_DIR/resolv.conf.tmp"
+    : > "$tmp"
+    # Prefer eth0 DNS entries first, then wlan0, then any other interface
+    for f in "$RESOLV_DIR/eth0.dns" "$RESOLV_DIR/wlan0.dns" "$RESOLV_DIR"/*.dns; do
+        [ -r "$f" ] || continue
+        cat "$f" >> "$tmp"
+    done
+    if [ -s "$tmp" ]; then
+        awk '!seen[$0]++' "$tmp" > "$RESOLV_DIR/resolv.conf"
+    fi
+    rm -f "$tmp"
+}
+
+metric_for_iface() {
+    case "$1" in
+        eth*)  echo 100 ;;
+        wlan*) echo 200 ;;
+        *)     echo 300 ;;
+    esac
+}
+
+case "$EVENT" in
+    deconfig)
+        ip addr flush dev "$IFACE" 2>/dev/null || ifconfig "$IFACE" 0.0.0.0 2>/dev/null || true
+        ip link set dev "$IFACE" up 2>/dev/null || ifconfig "$IFACE" up 2>/dev/null || true
+        rm -f "$RESOLV_DIR/${IFACE}.dns"
+        rebuild_resolv
+        ;;
+    renew|bound)
+        IP=${ip:-}
+        [ -n "$IP" ] || exit 0
+        mask=${subnet:-255.255.255.0}
+        bcast_arg=""
+        [ -n "${broadcast:-}" ] && bcast_arg="broadcast $broadcast"
+        # shellcheck disable=SC2086
+        ifconfig "$IFACE" "$IP" netmask "$mask" $bcast_arg up 2>/dev/null \
+            || ip addr replace "$IP/${mask}" dev "$IFACE" 2>/dev/null || true
+
+        if [ -n "${router:-}" ]; then
+            metric=$(metric_for_iface "$IFACE")
+            ip route del default dev "$IFACE" 2>/dev/null || true
+            for gw in $router; do
+                ip route replace default via "$gw" dev "$IFACE" metric "$metric" 2>/dev/null \
+                    || route add default gw "$gw" dev "$IFACE" metric "$metric" 2>/dev/null || true
+                break
+            done
+        fi
+
+        if [ -n "${dns:-}" ]; then
+            : > "$RESOLV_DIR/${IFACE}.dns"
+            if [ -n "${domain:-}" ]; then
+                echo "search $domain" >> "$RESOLV_DIR/${IFACE}.dns"
+            fi
+            for ns in $dns; do
+                echo "nameserver $ns" >> "$RESOLV_DIR/${IFACE}.dns"
+            done
+            rebuild_resolv
+        fi
+        ;;
+esac
+exit 0

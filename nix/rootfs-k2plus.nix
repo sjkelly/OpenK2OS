@@ -1,0 +1,602 @@
+{ pkgs
+, bundle
+, osDir ? ../os
+, systemBinDir ? ../system/bin
+, rootPasswordHash ? "!"
+, authorizedKeys ? ""
+}:
+
+let
+  arm = pkgs.pkgsCross.armv7l-hf-multiplatform;
+  crossCC = arm.buildPackages.gcc;
+  crossPrefix = arm.stdenv.cc.targetPrefix;
+
+  # Lean ARMv7 Python 3.12 runtime with all Klipper + Moonraker v0.9.3 dependencies
+  # (omits heavy GUI/imaging deps like Pillow/Tk/X11; Orca/Prusa/Creality slicers
+  # embed PNG thumbnails natively).
+  python312Lean = arm.python312.override {
+    stripIdlelib = true;
+    stripTests = true;
+    stripTkinter = true;
+    withGdbm = false;
+    withReadline = false;
+    withMpdecimal = false;
+    bluezSupport = false;
+    withZstd = false;
+    withSqlite = true;
+    withOpenssl = true;
+    withExpat = true;
+  };
+
+  # Ultra-lean ARMv7 Pillow (PNG/zlib + JPEG only; reuses arm.zlib already in closure;
+  # zero X11/Tk/freetype/webp/tiff/avif) for Moonraker's G-code thumbnail extractor.
+  pillowLean = arm.python312Packages.pillow.overrideAttrs (old:
+    let
+      getLibAndInclude = pkg: ''"${pkgs.lib.getLib pkg}/lib", "${pkgs.lib.getDev pkg}/include"'';
+    in
+    {
+      buildInputs = [ arm.libjpeg arm.zlib ];
+      preConfigure = ''
+        substituteInPlace setup.py \
+          --replace-fail 'JPEG_ROOT = None' 'JPEG_ROOT = ${getLibAndInclude arm.libjpeg}' \
+          --replace-fail 'ZLIB_ROOT = None' 'ZLIB_ROOT = ${getLibAndInclude arm.zlib}'
+      '';
+      pypaBuildFlags = [
+        "--config-setting=--disable-platform-guessing"
+        "--config-setting=zlib=enable"
+        "--config-setting=jpeg=enable"
+        "--config-setting=freetype=disable"
+        "--config-setting=lcms=disable"
+        "--config-setting=webp=disable"
+        "--config-setting=tiff=disable"
+        "--config-setting=jpeg2000=disable"
+        "--config-setting=xcb=disable"
+        "--config-setting=raqm=disable"
+        "--config-setting=imagequant=disable"
+        "--config-setting=avif=disable"
+      ];
+      doCheck = false;
+    });
+
+  # Pure-Python dbus-next without check-time dbus/systemd/X11 dependencies
+  dbusNextLean = arm.python312Packages.dbus-next.overrideAttrs (_: {
+    nativeCheckInputs = [ ];
+    checkInputs = [ ];
+    doCheck = false;
+  });
+
+  pythonEnv = python312Lean.withPackages (ps: [
+    ps.cffi
+    ps.greenlet
+    ps.jinja2
+    ps.markupsafe
+    ps.pyserial
+    ps.pyserial-asyncio
+    ps.tornado
+    ps.lmdb
+    ps.streaming-form-data
+    ps.distro
+    ps.inotify-simple
+    ps.zeroconf
+    ps.preprocess-cancellation
+    ps.pyyaml
+    ps.importlib-metadata
+    dbusNextLean
+    ps.libnacl
+    pillowLean
+  ]);
+
+  wpaLean = arm.wpa_supplicant.override {
+    dbusSupport = false;
+    withPcsclite = false;
+    withReadline = false;
+    wpa_supplicant_gui = null;
+  };
+
+  nginxLean = arm.nginxStable.override {
+    modules = [ ];
+    withStream = false;
+    withMail = false;
+    withPerl = false;
+    withKTLS = false;
+  };
+
+  rsyncLean = arm.rsync.override {
+    enableACLs = false;
+    enableLZ4 = false;
+    enableXXHash = false;
+    enableZstd = false;
+    enableOpenSSL = false;
+  };
+
+  e2fsLean = arm.e2fsprogs.override {
+    withFuse = false;
+  };
+
+  # Full iproute2 `ip` (for Moonraker's `ip -json -det address` network discovery)
+  iproute2Lean = arm.iproute2.override {
+    db = null;
+    elfutils = null;
+    iptables = null;
+    libbpf = null;
+  };
+
+  # Work around nixpkgs skawarePackages cross-build invoking bare `pkg-config`
+  crossPkgConfigShim = pkgs.writeShellScriptBin "pkg-config" ''
+    exec ${arm.buildPackages.pkg-config}/bin/${crossPrefix}pkg-config "$@"
+  '';
+
+  fixSkawareCross = pkg: pkg.overrideAttrs (old: {
+    nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [
+      arm.buildPackages.pkg-config
+      crossPkgConfigShim
+    ];
+  });
+
+  s6Pkg = fixSkawareCross (arm.s6.override {
+    execline = fixSkawareCross arm.execline;
+  });
+
+  # Cross-compile genuine upstream U-Boot envtools (fw_printenv / fw_setenv)
+  # directly without pulling in ubootTools' Python/cryptography/Sphinx host deps.
+  fwEnvTools = pkgs.stdenv.mkDerivation {
+    pname = "k2plus-uboot-envtools";
+    version = pkgs.ubootTools.version;
+    src = pkgs.ubootTools.src;
+
+    nativeBuildInputs = [
+      crossCC
+      pkgs.gnumake
+      pkgs.bison
+      pkgs.flex
+      pkgs.openssl
+      pkgs.pkg-config
+      pkgs.perl
+      pkgs.bc
+    ];
+
+    dontConfigure = true;
+    dontFixup = true;
+
+    buildPhase = ''
+      runHook preBuild
+      make tools-only_defconfig
+      make -j"$NIX_BUILD_CORES" CROSS_COMPILE=${crossPrefix} NO_SDL=1 envtools
+      runHook postBuild
+    '';
+
+    installPhase = ''
+      runHook preInstall
+      install -Dm755 tools/env/fw_printenv "$out/sbin/fw_printenv"
+      ln -s fw_printenv "$out/sbin/fw_setenv"
+      runHook postInstall
+    '';
+  };
+
+  # Core runtime packages whose transitive Nix store closure is packed into SquashFS.
+  # Includes glibc + libstdc++/libgcc_s so prebuilt ARMv7 HelixScreen runs natively.
+  runtimePackages = [
+    arm.glibc
+    arm.stdenv.cc.cc.lib
+    arm.zlib
+    arm.busybox
+    arm.dropbear
+    s6Pkg
+    arm.iw
+    wpaLean
+    nginxLean
+    rsyncLean
+    e2fsLean
+    iproute2Lean
+    fwEnvTools
+    pythonEnv
+    pkgs.cacert
+  ];
+
+  closure = pkgs.closureInfo { rootPaths = runtimePackages; };
+  version = pkgs.lib.strings.trim (builtins.readFile ../VERSION);
+in
+pkgs.stdenvNoCC.mkDerivation {
+  pname = "k2plus-os-rootfs";
+  inherit version;
+
+  dontUnpack = true;
+  dontConfigure = true;
+  dontFixup = true;
+
+  nativeBuildInputs = [
+    pkgs.squashfsTools
+    pkgs.python3
+    pkgs.binutils
+  ];
+
+  buildPhase = ''
+    runHook preBuild
+
+    ROOT="$TMPDIR/rootfs"
+    mkdir -p "$ROOT"/{bin,sbin,usr/bin,usr/sbin,usr/libexec,lib,usr/lib,etc,dev,proc,sys,run,tmp,overlay,mnt/UDISK,mnt/exUDISK,root,opt,nix/store}
+    mkdir -p "$ROOT"/lib/firmware/brcm
+    mkdir -p "$ROOT"/etc/{dropbear,nginx,sysctl.d,wifi/wpa_supplicant/sockets,s6/services,ssl/certs,profile.d}
+    chmod 1777 "$ROOT/tmp"
+    chmod 700 "$ROOT/root" "$ROOT/etc/dropbear"
+    # Upstream Dropbear reads /root/.ssh/authorized_keys while OpenWrt tooling uses
+    # /etc/dropbear/authorized_keys; symlinking unifies both onto /overlay/k2os/upper/dropbear.
+    ln -s /etc/dropbear "$ROOT/root/.ssh"
+
+    # /var lives on RAM tmpfs (/run) so idle eMMC writes stay at 0
+    ln -s run "$ROOT/var"
+
+    # 1. Copy minimal ARMv7 Nix runtime closure into /nix/store and strip dead bloat
+    echo "==> Copying ARMv7 runtime closure..."
+    while IFS= read -r sp; do
+      [ -n "$sp" ] || continue
+      cp -a "$sp" "$ROOT/nix/store/"
+    done < ${closure}/store-paths
+    chmod -R u+w "$ROOT/nix/store"
+
+    # Strip documentation, headers, static archives, tests, and unneeded locales/gconv
+    find "$ROOT/nix/store" -type d \( \
+      -name "man" -o -name "doc" -o -name "info" -o -name "gtk-doc" \
+      -o -name "include" -o -name "pkgconfig" -o -name "aclocal" \
+      -o -name "locale" -o -name "i18n" -o -name "gconv" \
+      -o -name "test" -o -name "tests" -o -name "idlelib" -o -name "tkinter" \
+    \) -prune -exec rm -rf {} + 2>/dev/null || true
+    find "$ROOT/nix/store" -type f \( -name "*.a" -o -name "*.la" \) -delete 2>/dev/null || true
+
+    # 2. Populate standard FHS /bin, /sbin, /usr/bin, /usr/sbin symlinks
+    link_bins() {
+      src_dir=$1
+      dst_dir=$2
+      [ -d "$src_dir" ] || return 0
+      for item in "$src_dir"/*; do
+        [ -e "$item" ] || [ -L "$item" ] || continue
+        name=$(basename "$item")
+        ln -sfn "$item" "$ROOT/$dst_dir/$name"
+      done
+    }
+
+    # BusyBox base utilities
+    link_bins "${arm.busybox}/bin" "bin"
+    link_bins "${arm.busybox}/sbin" "sbin"
+    ln -sfn "${arm.busybox}/bin/busybox" "$ROOT/bin/busybox"
+
+    # s6 supervision binaries (s6-svscan, s6-supervise, s6-svc, s6-svstat, ...)
+    link_bins "${s6Pkg}/bin" "bin"
+
+    # Core daemons & system tools
+    link_bins "${arm.dropbear}/bin" "usr/bin"
+    link_bins "${arm.dropbear}/sbin" "usr/sbin"
+    link_bins "${arm.iw}/bin" "usr/sbin"
+    link_bins "${arm.iw}/sbin" "usr/sbin"
+    link_bins "${wpaLean}/bin" "usr/sbin"
+    link_bins "${wpaLean}/sbin" "usr/sbin"
+    link_bins "${nginxLean}/bin" "usr/sbin"
+    link_bins "${nginxLean}/sbin" "usr/sbin"
+    link_bins "${rsyncLean}/bin" "usr/bin"
+    link_bins "${e2fsLean}/bin" "sbin"
+    link_bins "${e2fsLean}/sbin" "sbin"
+    link_bins "${iproute2Lean}/bin" "sbin"
+    link_bins "${iproute2Lean}/sbin" "sbin"
+    if [ -e "$ROOT/sbin/ip" ]; then
+      ln -sfn /sbin/ip "$ROOT/bin/ip"
+    fi
+    link_bins "${fwEnvTools}/sbin" "sbin"
+    ln -sfn /sbin/fw_printenv "$ROOT/usr/sbin/fw_printenv"
+    ln -sfn /sbin/fw_setenv "$ROOT/usr/sbin/fw_setenv"
+
+    # Python 3.12 runtime (for Klipper, Moonraker, and scripts)
+    ln -sfn "${pythonEnv}/bin/python3" "$ROOT/usr/bin/python3"
+    ln -sfn "${pythonEnv}/bin/python3" "$ROOT/usr/bin/python"
+    ln -sfn /usr/bin/python3 "$ROOT/usr/bin/env-python3"
+
+    # Common PATH compatibility symlinks (some upstream scripts expect /usr/bin/taskset, /usr/sbin/ntpd, etc.)
+    for util in taskset awk sed grep env tr cut head tail sort uniq wc readlink pidof killall nice; do
+      if [ ! -e "$ROOT/usr/bin/$util" ] && [ -e "$ROOT/bin/$util" ]; then
+        ln -sfn "/bin/$util" "$ROOT/usr/bin/$util"
+      fi
+    done
+    for sutil in udhcpc ip ifconfig route sysctl swapon swapoff mkswap mdev getty; do
+      if [ ! -e "$ROOT/sbin/$sutil" ] && [ -e "$ROOT/bin/$sutil" ]; then
+        ln -sfn "/bin/$sutil" "$ROOT/sbin/$sutil"
+      fi
+    done
+    if [ ! -e "$ROOT/usr/sbin/ntpd" ] && [ -e "$ROOT/bin/ntpd" ]; then
+      ln -sfn "/bin/ntpd" "$ROOT/usr/sbin/ntpd"
+    elif [ ! -e "$ROOT/usr/sbin/ntpd" ] && [ -e "$ROOT/sbin/ntpd" ]; then
+      ln -sfn "/sbin/ntpd" "$ROOT/usr/sbin/ntpd"
+    fi
+
+    # 3. Standard /lib loader & shared library symlinks for prebuilt ARMv7 binaries
+    #    (HelixScreen /mnt/UDISK/helixscreen/bin/helix-screen + Klipper c_helper.so)
+    link_libs() {
+      src_dir=$1
+      [ -d "$src_dir" ] || return 0
+      for so in "$src_dir"/*.so*; do
+        [ -e "$so" ] || [ -L "$so" ] || continue
+        name=$(basename "$so")
+        ln -sfn "$so" "$ROOT/lib/$name"
+      done
+    }
+    link_libs "${arm.glibc}/lib"
+    link_libs "${arm.stdenv.cc.cc.lib}/lib"
+    link_libs "${arm.zlib}/lib"
+    if [ ! -e "$ROOT/lib/ld-linux-armhf.so.3" ]; then
+      echo "ERROR: /lib/ld-linux-armhf.so.3 missing from ARMv7 glibc!" >&2
+      exit 1
+    fi
+
+    # 4. Install K2-OpenKlipper application bundle into immutable /opt/k2-openklipper
+    cp -a "${bundle}" "$ROOT/opt/k2-openklipper"
+    chmod -R u+w "$ROOT/opt/k2-openklipper"
+    # Ensure cross-compiled c_helper.so is never older than chelper C sources
+    # (prevents Klipper from attempting an on-printer gcc rebuild when RTC reads 1970)
+    if [ -f "$ROOT/opt/k2-openklipper/klippy/chelper/c_helper.so" ]; then
+      touch -d "2026-01-01 00:00:00 UTC" "$ROOT/opt/k2-openklipper/klippy/chelper"/* 2>/dev/null || true
+      touch -d "2026-01-02 00:00:00 UTC" "$ROOT/opt/k2-openklipper/klippy/chelper/c_helper.so"
+    fi
+    # Convenience symlinks for static Rust helpers
+    for bin_rel in k2cam/k2cam k2busd/k2busd k2pa/k2pa k2vision/k2vision host/k2/k2relay; do
+      if [ -x "$ROOT/opt/k2-openklipper/$bin_rel" ]; then
+        bname=$(basename "$bin_rel")
+        ln -sfn "/opt/k2-openklipper/$bin_rel" "$ROOT/usr/bin/$bname"
+      fi
+    done
+
+    # 5. Install Phase 3 OS init, s6 service definitions, shims, and configuration
+    install -Dm755 "${osDir}/init" "$ROOT/init"
+    install -Dm755 "${osDir}/bin/systemctl" "$ROOT/usr/bin/systemctl"
+    install -Dm755 "${osDir}/bin/k2-power" "$ROOT/usr/libexec/k2-power"
+    ln -sfn /usr/libexec/k2-power "$ROOT/sbin/reboot"
+    ln -sfn /usr/libexec/k2-power "$ROOT/sbin/poweroff"
+    ln -sfn /usr/libexec/k2-power "$ROOT/sbin/halt"
+    ln -sfn /usr/libexec/k2-power "$ROOT/bin/reboot"
+    ln -sfn /usr/libexec/k2-power "$ROOT/bin/poweroff"
+    ln -sfn /usr/libexec/k2-power "$ROOT/bin/halt"
+    install -Dm755 "${osDir}/bin/udhcpc-script" "$ROOT/usr/libexec/udhcpc-script"
+    install -Dm755 "${osDir}/bin/k2-v4l-hotplug" "$ROOT/usr/libexec/k2-v4l-hotplug"
+    install -Dm755 "${osDir}/bin/get_sn_mac.sh" "$ROOT/usr/bin/get_sn_mac.sh"
+
+    # Moonraker sudo / shutdown / systemd-detect-virt shims
+    install -Dm755 "${systemBinDir}/sudo" "$ROOT/usr/bin/sudo"
+    install -Dm755 "${systemBinDir}/shutdown" "$ROOT/usr/bin/shutdown"
+    install -Dm755 "${systemBinDir}/systemd-detect-virt" "$ROOT/usr/bin/systemd-detect-virt"
+
+    # s6 service definitions
+    cp -a "${osDir}/s6/services/." "$ROOT/etc/s6/services/"
+    chmod 755 "$ROOT"/etc/s6/services/*/run
+
+    # nginx config + mime.types
+    install -Dm644 "${osDir}/etc/nginx.conf" "$ROOT/etc/nginx/nginx.conf"
+    if [ -f "${nginxLean}/conf/mime.types" ]; then
+      install -Dm644 "${nginxLean}/conf/mime.types" "$ROOT/etc/nginx/mime.types"
+    else
+      cat <<'EOF' > "$ROOT/etc/nginx/mime.types"
+types {
+    text/html                             html htm;
+    text/css                              css;
+    text/plain                            txt;
+    application/javascript                js mjs;
+    application/json                      json;
+    image/png                             png;
+    image/jpeg                            jpg jpeg;
+    image/svg+xml                         svg svgz;
+    image/x-icon                          ico;
+    image/webp                            webp;
+    font/woff                             woff;
+    font/woff2                            woff2;
+    application/wasm                      wasm;
+}
+EOF
+    fi
+
+    # Base /etc system files
+    cat <<'EOF' > "$ROOT/etc/os-release"
+NAME="K2-OpenKlipper OS"
+ID=k2os
+VERSION="${version}"
+VERSION_ID="${version}"
+PRETTY_NAME="K2-OpenKlipper OS ${version} (Nix/BusyBox/s6)"
+HOME_URL="https://github.com/grant0013/K2-OpenKlipper"
+EOF
+
+    cat <<'EOF' > "$ROOT/etc/k2-openklipper-image-release"
+IMAGE_TYPE=k2-openklipper-nix-phase3
+VERSION=${version}
+INIT=s6-svscan
+COMPRESSION=zstd
+EOF
+
+    printf 'k2plus\n' > "$ROOT/etc/hostname"
+
+    cat <<'EOF' > "$ROOT/etc/hosts"
+127.0.0.1 localhost k2plus
+::1       localhost ip6-localhost ip6-loopback
+
+# BEGIN K2-OPENKLIPPER SINKHOLE
+0.0.0.0 mqtt.crealitycloud.com api.crealitycloud.com admin-pre.crealitycloud.com
+0.0.0.0 mommes-api.creality.com pic-cdn.creality.com crealitycloud.com
+0.0.0.0 oss-cn-hangzhou.aliyuncs.com oss-us-east-1.aliyuncs.com ntp5.aliyun.com
+# END K2-OPENKLIPPER SINKHOLE
+EOF
+
+    ln -sfn /run/resolv/resolv.conf "$ROOT/etc/resolv.conf"
+
+    cat <<'EOF' > "$ROOT/etc/nsswitch.conf"
+passwd: files
+group: files
+shadow: files
+hosts: files dns
+networks: files
+protocols: files
+services: files
+EOF
+
+    cat <<'EOF' > "$ROOT/etc/passwd"
+root:x:0:0:root:/root:/bin/sh
+nobody:x:65534:65534:nobody:/nonexistent:/bin/false
+EOF
+
+    cat <<'EOF' > "$ROOT/etc/group"
+root:x:0:
+tty:x:5:
+nogroup:x:65534:
+EOF
+
+    printf 'root:%s:19000:0:99999:7:::\nnobody:!:19000:0:99999:7:::\n' '${rootPasswordHash}' > "$ROOT/etc/shadow"
+    chmod 600 "$ROOT/etc/shadow"
+
+    cat <<'EOF' > "$ROOT/etc/shells"
+/bin/sh
+EOF
+
+    cat <<'EOF' > "$ROOT/etc/profile"
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+export HOME="/root"
+export TERM="''${TERM:-xterm}"
+export SSL_CERT_FILE="/etc/ssl/certs/ca-bundle.crt"
+for f in /etc/profile.d/*.sh; do
+    [ -r "$f" ] && . "$f"
+done
+EOF
+
+    cat <<'EOF' > "$ROOT/etc/sysctl.d/99-k2-openklipper.conf"
+# K2-OpenKlipper OS eMMC wear reduction & zram tuning
+vm.dirty_writeback_centisecs=3000
+vm.dirty_expire_centisecs=6000
+vm.swappiness=60
+EOF
+
+    # K2 Plus redundant U-Boot environment layout (mmcblk0p2 + mmcblk0p3)
+    cat <<'EOF' > "$ROOT/etc/fw_env.config"
+/dev/by-name/env         0x0000 0x20000 0x20000
+/dev/by-name/env-redund  0x0000 0x20000 0x20000
+EOF
+
+    # BusyBox mdev hotplug rule for chamber & nozzle UVC cameras
+    cat <<'EOF' > "$ROOT/etc/mdev.conf"
+video[0-9]+ 0:0 660 */usr/libexec/k2-v4l-hotplug
+EOF
+
+    # TLS root certificates for HTTPS (Moonraker / Python)
+    ln -sfn "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt" "$ROOT/etc/ssl/certs/ca-bundle.crt"
+    ln -sfn "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt" "$ROOT/etc/ssl/certs/ca-certificates.crt"
+
+    ${pkgs.lib.optionalString (authorizedKeys != "") ''
+      printf '%s\n' ${pkgs.lib.escapeShellArg authorizedKeys} > "$ROOT/etc/dropbear/authorized_keys"
+      chmod 600 "$ROOT/etc/dropbear/authorized_keys"
+    ''}
+
+    # 6. Pre-pack ELF ABI & dynamic linker verification (every key binary must be ARMv7
+    #    and have its PT_INTERP / NEEDED libraries present inside $ROOT!)
+    python3 - "$ROOT" <<'PY'
+import os, subprocess, sys
+root = sys.argv[1]
+check_bins = [
+    "bin/busybox",
+    "bin/s6-svscan",
+    "bin/s6-supervise",
+    "usr/sbin/dropbear",
+    "usr/sbin/nginx",
+    "usr/sbin/wpa_supplicant",
+    "usr/sbin/iw",
+    "sbin/e2fsck",
+    "sbin/fw_printenv",
+    "usr/bin/rsync",
+    "usr/bin/python3",
+    "opt/k2-openklipper/klippy/chelper/c_helper.so",
+    "opt/k2-openklipper/k2cam/k2cam",
+    "opt/k2-openklipper/k2busd/k2busd",
+    "opt/k2-openklipper/k2pa/k2pa",
+    "opt/k2-openklipper/k2vision/k2vision",
+    "opt/k2-openklipper/host/k2/k2relay",
+]
+def resolve_in_root(p):
+    cur = p
+    for _ in range(16):
+        full = os.path.join(root, cur.lstrip("/"))
+        if os.path.islink(full):
+            t = os.readlink(full)
+            if t.startswith("/"):
+                cur = t
+            else:
+                cur = os.path.normpath(os.path.join(os.path.dirname(cur), t))
+        else:
+            return full
+    return os.path.join(root, cur.lstrip("/"))
+
+for rel in check_bins:
+    fp = resolve_in_root("/" + rel)
+    if not os.path.isfile(fp):
+        sys.exit(f"ERROR: required binary missing from rootfs: /{rel} -> {fp}")
+    out = subprocess.check_output(["readelf", "-h", "-l", fp], text=True)
+    if "ELF32" not in out or "ARM" not in out:
+        sys.exit(f"ERROR: /{rel} is not ARM ELF32!")
+    for line in out.splitlines():
+        if "Requesting program interpreter:" in line:
+            interp = line.split(":", 1)[1].strip().rstrip("]")
+            ip = resolve_in_root(interp)
+            if not os.path.isfile(ip):
+                sys.exit(f"ERROR: /{rel} interpreter {interp} missing in rootfs!")
+# Verify standard /lib loader + C++ runtime for prebuilt HelixScreen
+for req_lib in ("ld-linux-armhf.so.3", "libc.so.6", "libm.so.6", "libpthread.so.0", "libstdc++.so.6", "libgcc_s.so.1"):
+    lp = resolve_in_root("/lib/" + req_lib)
+    if not os.path.isfile(lp):
+        sys.exit(f"ERROR: required /lib/{req_lib} missing for HelixScreen ABI compatibility!")
+print(f"Verified {len(check_bins)} ARMv7 ELF binaries + /lib glibc/libstdc++ ABI.")
+PY
+
+    # 7. Build zstd-compressed SquashFS (256 KiB blocks, level 19, deterministic timestamps)
+    PSEUDO="$TMPDIR/pseudo.txt"
+    cat <<'EOF' > "$PSEUDO"
+dev/console c 600 0 0 5 1
+dev/null    c 666 0 0 1 3
+EOF
+
+    UNCOMP_MB=$(du -sm "$ROOT" | awk '{print $1}')
+    mkdir -p "$TMPDIR/out"
+    mksquashfs "$ROOT" "$TMPDIR/out/rootfs-k2plus.sqfs" \
+      -comp zstd \
+      -Xcompression-level 19 \
+      -b 262144 \
+      -no-xattrs \
+      -all-root \
+      -noappend \
+      -pf "$PSEUDO" \
+      -processors "$NIX_BUILD_CORES" \
+      -quiet
+
+    SQFS_BYTES=$(stat -c %s "$TMPDIR/out/rootfs-k2plus.sqfs")
+    SQFS_MIB=$((SQFS_BYTES / 1024 / 1024))
+    echo "Built rootfs-k2plus.sqfs: ''${SQFS_BYTES} bytes (''${SQFS_MIB} MiB compressed from ~''${UNCOMP_MB} MiB uncompressed)"
+
+    # Budget guardrail: must fit well within K2 Plus 300 MiB rootfsA/rootfsB slot (target <= 150 MiB)
+    if [ "$SQFS_BYTES" -gt $((150 * 1024 * 1024)) ]; then
+      echo "ERROR: rootfs-k2plus.sqfs (''${SQFS_MIB} MiB) exceeds 150 MiB Phase 3 budget!" >&2
+      exit 1
+    fi
+
+    # Write size & store-path manifest
+    {
+      echo "K2-OpenKlipper OS Phase 3 SquashFS Manifest"
+      echo "Version: ${version}"
+      echo "Compressed bytes: ''${SQFS_BYTES} (''${SQFS_MIB} MiB)"
+      echo "Uncompressed MiB: ''${UNCOMP_MB}"
+      echo ""
+      echo "=== Top directories (uncompressed KiB) ==="
+      du -sk "$ROOT"/* "$ROOT"/opt/k2-openklipper/* 2>/dev/null | sort -rn | head -n 30
+      echo ""
+      echo "=== Runtime Nix store paths ==="
+      du -sk "$ROOT"/nix/store/* 2>/dev/null | sort -rn
+    } > "$TMPDIR/out/manifest.txt"
+
+    runHook postBuild
+  '';
+
+  installPhase = ''
+    runHook preInstall
+    mkdir -p "$out"
+    install -Dm644 "$TMPDIR/out/rootfs-k2plus.sqfs" "$out/rootfs-k2plus.sqfs"
+    install -Dm644 "$TMPDIR/out/manifest.txt" "$out/manifest.txt"
+    runHook postInstall
+  '';
+}

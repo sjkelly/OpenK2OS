@@ -1,0 +1,32 @@
+#!/bin/sh
+set -u
+mkdir -p /tmp/okl-logs
+exec >>/tmp/okl-logs/dropbear.log 2>&1
+
+DB_DIR=/etc/dropbear
+mkdir -p "$DB_DIR"
+chown 0:0 "$DB_DIR" 2>/dev/null || true
+chmod 700 "$DB_DIR"
+if [ -f "$DB_DIR/authorized_keys" ]; then
+    chown 0:0 "$DB_DIR/authorized_keys" 2>/dev/null || true
+    chmod 600 "$DB_DIR/authorized_keys" 2>/dev/null || true
+fi
+
+# Generate persistent host keys on first boot (stored on /overlay/k2os/upper/dropbear)
+if [ ! -f "$DB_DIR/dropbear_ed25519_host_key" ]; then
+    dropbearkey -t ed25519 -f "$DB_DIR/dropbear_ed25519_host_key" >/dev/null 2>&1 || true
+fi
+if [ ! -f "$DB_DIR/dropbear_rsa_host_key" ]; then
+    dropbearkey -t rsa -s 2048 -f "$DB_DIR/dropbear_rsa_host_key" >/dev/null 2>&1 || true
+fi
+
+EXTRA_FLAGS=""
+if [ -f "$DB_DIR/password-auth-off" ] && [ -s "$DB_DIR/authorized_keys" ]; then
+    EXTRA_FLAGS="-s -g"
+fi
+
+# shellcheck disable=SC2086
+exec taskset 0x1 /usr/sbin/dropbear -F -E -p 22 \
+    -r "$DB_DIR/dropbear_ed25519_host_key" \
+    -r "$DB_DIR/dropbear_rsa_host_key" \
+    $EXTRA_FLAGS

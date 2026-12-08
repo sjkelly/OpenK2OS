@@ -1,0 +1,19 @@
+#!/bin/sh
+set -u
+
+CONSOLE=""
+for dev in ttyS0 ttyAMA0; do
+    if [ -c "/dev/$dev" ]; then
+        CONSOLE=$dev
+        break
+    fi
+done
+[ -n "$CONSOLE" ] || { s6-svc -d . 2>/dev/null || true; exit 0; }
+
+# Only allow serial console auto-shell when explicitly requested by QEMU test harness
+# via kernel cmdline okl.autologin=1 (never present in K2 Plus production DTS).
+if grep -qw 'okl.autologin=1' /proc/cmdline 2>/dev/null; then
+    exec /bin/sh +m </dev/"${CONSOLE}" >/dev/"${CONSOLE}" 2>&1
+fi
+
+exec /sbin/getty -L 115200 "$CONSOLE" vt100

@@ -1,0 +1,65 @@
+#!/bin/sh
+set -u
+mkdir -p /tmp/okl-logs
+exec >>/tmp/okl-logs/net-wlan0.log 2>&1
+
+IFACE=wlan0
+WPA_CONF=/etc/wifi/wpa_supplicant/wpa_supplicant.conf
+WPA_SOCK=/etc/wifi/wpa_supplicant/sockets
+
+# Wait for brcmfmac on mmc1; rebind 4021000.mmc once if firmware became visible after /mnt/UDISK mounted.
+n=0
+rebound=0
+while [ ! -d "/sys/class/net/$IFACE" ] && [ "$n" -lt 12 ]; do
+    if [ "$n" -eq 2 ] && [ "$rebound" -eq 0 ] \
+            && [ -e /sys/bus/platform/drivers/sunxi-mmc/4021000.mmc ] \
+            && [ -r /lib/firmware/brcm/brcmfmac43456-sdio.bin ]; then
+        rebound=1
+        echo 4021000.mmc > /sys/bus/platform/drivers/sunxi-mmc/unbind 2>/dev/null || true
+        sleep 1
+        echo 4021000.mmc > /sys/bus/platform/drivers/sunxi-mmc/bind 2>/dev/null || true
+    fi
+    sleep 1
+    n=$((n + 1))
+done
+
+if [ ! -d "/sys/class/net/$IFACE" ]; then
+    # No Wi-Fi adapter present (e.g., QEMU or disconnected RF module)
+    s6-svc -d . 2>/dev/null || true
+    exit 0
+fi
+
+# Preserve factory Wi-Fi MAC when known
+if [ -x /usr/bin/get_sn_mac.sh ] && [ -r "/sys/class/net/$IFACE/address" ]; then
+    raw_mac=$(/usr/bin/get_sn_mac.sh mac 2>/dev/null | tr -d ' \t\r\n:-' | tr 'A-F' 'a-f')
+    case "$raw_mac" in
+        000000000000|ffffffffffff) ;;
+        [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f])
+            fmt_mac=$(printf '%s\n' "$raw_mac" | sed 's/\(..\)\(..\)\(..\)\(..\)\(..\)\(..\)/\1:\2:\3:\4:\5:\6/')
+            cur_mac=$(tr 'A-F' 'a-f' < "/sys/class/net/$IFACE/address" 2>/dev/null || true)
+            if [ -n "$fmt_mac" ] && [ "$cur_mac" != "$fmt_mac" ]; then
+                ip link set dev "$IFACE" down 2>/dev/null || true
+                ip link set dev "$IFACE" address "$fmt_mac" 2>/dev/null \
+                    || ifconfig "$IFACE" hw ether "$fmt_mac" 2>/dev/null || true
+            fi
+            ;;
+    esac
+fi
+
+mkdir -p "$WPA_SOCK"
+ip link set dev "$IFACE" up 2>/dev/null || ifconfig "$IFACE" up 2>/dev/null || true
+if command -v iw >/dev/null 2>&1; then
+    iw dev "$IFACE" set power_save off 2>/dev/null || true
+fi
+
+if [ ! -f "$WPA_CONF" ]; then
+    mkdir -p "$(dirname "$WPA_CONF")"
+    printf 'ctrl_interface=%s\nupdate_config=1\ncountry=US\n' "$WPA_SOCK" > "$WPA_CONF"
+fi
+
+# Launch udhcpc in background tied to this supervisor's lifetime via trap
+taskset 0x1 /sbin/udhcpc -i "$IFACE" -f -S -t 5 -T 7 -s /usr/libexec/udhcpc-script >/dev/null 2>&1 &
+DHCP_PID=$!
+trap 'kill "$DHCP_PID" 2>/dev/null || true' EXIT INT TERM
+
+exec taskset 0x1 /usr/sbin/wpa_supplicant -i "$IFACE" -D nl80211 -c "$WPA_CONF" -O "$WPA_SOCK"

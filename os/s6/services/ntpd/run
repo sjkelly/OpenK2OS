@@ -1,0 +1,16 @@
+#!/bin/sh
+set -u
+mkdir -p /tmp/okl-logs
+exec >>/tmp/okl-logs/ntpd.log 2>&1
+
+if grep -qw 'okl.offline=1' /proc/cmdline 2>/dev/null; then
+    s6-svc -d . 2>/dev/null || true
+    exit 0
+fi
+
+# OpenWrt / NTP.org pool only (zero Aliyun/China NTP)
+exec taskset 0x1 /usr/sbin/ntpd -n \
+    -p 0.openwrt.pool.ntp.org \
+    -p 1.openwrt.pool.ntp.org \
+    -p 2.openwrt.pool.ntp.org \
+    -p pool.ntp.org

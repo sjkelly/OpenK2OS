@@ -1,0 +1,55 @@
+#!/bin/sh
+set -u
+mkdir -p /tmp/okl-logs
+exec >>/tmp/okl-logs/helixscreen-svc.log 2>&1
+
+HELIX_DIR=/mnt/UDISK/helixscreen
+HELIX_BIN="$HELIX_DIR/bin/helix-screen"
+HELIX_WD="$HELIX_DIR/bin/helix-watchdog"
+ENV_FILE=/mnt/UDISK/printer_data_mainline/config/helixscreen/helixscreen.env
+
+if [ ! -x "$HELIX_BIN" ] || [ ! -c /dev/fb0 ]; then
+    s6-svc -d . 2>/dev/null || true
+    exit 0
+fi
+
+export HELIX_DISPLAY_BACKEND=fbdev
+export HELIX_FB_DEVICE=/dev/fb0
+export HELIX_DISPLAY_ROTATION=270
+export HELIX_CACHE_DIR=/mnt/UDISK/helixscreen-state/cache
+export HELIX_LOG_DEST=file
+export HELIX_LOG_FILE=/tmp/helixscreen.log
+export HELIX_LOG_LEVEL=warn
+export HELIX_DISABLE_SSL=1
+export HELIX_DISABLE_AUTO_UPDATES=1
+export HELIX_MOONRAKER_READY_URL=http://127.0.0.1:7126/server/info
+export HELIX_DATA_DIR="$HELIX_DIR"
+
+if [ -r "$ENV_FILE" ]; then
+    # shellcheck disable=SC1090
+    . "$ENV_FILE"
+fi
+
+mkdir -p "$HELIX_CACHE_DIR" /mnt/UDISK/printer_data_mainline/config/helixscreen/plugins 2>/dev/null || true
+
+# Wait up to 60s for Moonraker HTTP readiness so HelixScreen connects immediately
+n=0
+while [ "$n" -lt 60 ]; do
+    if python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:7126/server/info', timeout=2).read()" >/dev/null 2>&1; then
+        break
+    fi
+    sleep 1
+    n=$((n + 1))
+done
+
+echo "${HELIX_OOM_SCORE_ADJ:-500}" > /proc/self/oom_score_adj 2>/dev/null || true
+cd "$HELIX_DIR" || exit 1
+
+if [ -x "$HELIX_WD" ]; then
+    exec taskset 0x1 nice -n "${HELIX_NICE:-10}" "$HELIX_WD" -- \
+        "$HELIX_BIN" --log-level="${HELIX_LOG_LEVEL}" \
+        --log-dest="${HELIX_LOG_DEST}" --log-file="${HELIX_LOG_FILE}"
+fi
+exec taskset 0x1 nice -n "${HELIX_NICE:-10}" "$HELIX_BIN" \
+    --log-level="${HELIX_LOG_LEVEL}" \
+    --log-dest="${HELIX_LOG_DEST}" --log-file="${HELIX_LOG_FILE}"
