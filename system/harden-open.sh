@@ -248,6 +248,13 @@ for line in lines:
     if "/usr/bin/auto_uvc.sh" in line and not stripped.startswith("#"):
         indent = line[:len(line) - len(stripped)]
         out.append("%s# K2-OPENKLIPPER-DISABLED: %s" % (indent, stripped))
+    elif stripped.startswith('if [ "$DEVICENAME" = "3-1:1.0" ]; then'):
+        indent = line[:len(line) - len(stripped)]
+        eol = "\n" if line.endswith("\n") else ""
+        out.append(
+            '%sif [ "${DEVPATH#*4101000.}" != "$DEVPATH" ] || { [ "$DEVICENAME" = "3-1:1.0" ] && [ "${DEVPATH#*4200000.}" = "$DEVPATH" ]; }; then%s'
+            % (indent, eol)
+        )
     else:
         out.append(line)
 open(path, "w", encoding="utf-8", newline="\n").writelines(out)

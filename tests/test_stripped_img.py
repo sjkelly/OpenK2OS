@@ -148,8 +148,10 @@ def _create_mock_stock_img(out_path: Path) -> None:
             "etc/init.d/dropbear": b"#!/bin/sh\n",
             "etc/init.d/play": b"#!/bin/sh\n",
             "etc/hotplug.d/usb/60-v4l": (
-                b'ln -s /dev/$node /dev/v4l/by-id/main-$node\n'
-                b'MDEV=main-$node ACTION=add /usr/bin/auto_uvc.sh &\n'
+                b'if [ "$DEVICENAME" = "3-1:1.0" ]; then\n'
+                b'    ln -s /dev/$node /dev/v4l/by-id/main-$node\n'
+                b'    MDEV=main-$node ACTION=add /usr/bin/auto_uvc.sh &\n'
+                b'fi\n'
             ),
             "usr/bin/app-server": b"x" * 2048,
             "usr/bin/display-server": b"x" * 4096,
@@ -357,7 +359,9 @@ class TestStrippedImgEndToEnd(unittest.TestCase):
             self.assertIn("commit=60,data=ordered", (sq / "etc/config/fstab").read_text())
             self.assertNotIn("aliyun", (sq / "etc/config/system").read_text())
             self.assertIn("BEGIN K2-OPENKLIPPER SINKHOLE", (sq / "etc/hosts").read_text())
-            self.assertIn("K2-OPENKLIPPER-DISABLED", (sq / "etc/hotplug.d/usb/60-v4l").read_text())
+            v4l_text = (sq / "etc/hotplug.d/usb/60-v4l").read_text()
+            self.assertIn("K2-OPENKLIPPER-DISABLED", v4l_text)
+            self.assertIn("DEVPATH#*4101000.", v4l_text)
             self.assertIn("IMAGE_TYPE=k2-openklipper-stripped", (sq / "etc/k2-openklipper-image-release").read_text())
 
             # inspect-img.py succeeds and validates MD5s

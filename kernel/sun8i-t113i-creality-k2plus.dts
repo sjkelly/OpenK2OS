@@ -1,0 +1,507 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+/*
+ * Device Tree for Creality K2 Plus (F008 / CR0CN240319C13, Allwinner T113-i).
+ *
+ * Derived from live hardware probing and the stock 1.1.8.0 firmware DTB
+ * (see docs/HARDWARE-AND-OS.md). Designed to boot cleanly under stock
+ * Allwinner U-Boot 2018.07 + OP-TEE (PSCI via SMC) using CONFIG_ARM_APPENDED_DTB.
+ */
+
+/dts-v1/;
+
+#include "sun8i-t113s.dtsi"
+
+#include <dt-bindings/clock/sun20i-d1-ccu.h>
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/interrupt-controller/irq.h>
+#include <dt-bindings/leds/common.h>
+
+/ {
+	model = "Creality K2 Plus (Allwinner T113-i)";
+	compatible = "creality,k2-plus", "allwinner,sun8i-t113s";
+
+	aliases {
+		serial0 = &uart0;	/* Console UART (115200) */
+		serial2 = &uart2;	/* Mainboard STM32/GD32 MCU */
+		serial3 = &uart3;	/* Nozzle/toolhead MCU */
+		serial4 = &uart4;	/* Auxiliary UART */
+		serial5 = &uart5;	/* RS485 closed-loop motor & CFS bus */
+		mmc0 = &mmc2;		/* Onboard 32 GB eMMC -> /dev/mmcblk0 */
+		mmc1 = &mmc1;		/* Broadcom AP6256 / BCM43456 SDIO Wi-Fi */
+		ethernet0 = &emac;	/* Realtek RTL8201F RMII Ethernet */
+	};
+
+	chosen {
+		stdout-path = "serial0:115200n8";
+		bootargs = "clk_ignore_unused console=tty0 console=ttyS0,115200 loglevel=4 panic=10 root=/dev/mmcblk0p7 rootfstype=squashfs rootwait init=/init partitions=boot-resource@mmcblk0p1:env@mmcblk0p2:env-redund@mmcblk0p3:bootA@mmcblk0p4:bootB@mmcblk0p5:rootfsA@mmcblk0p6:rootfsB@mmcblk0p7:dsp0@mmcblk0p8:private@mmcblk0p9:rootfs_data@mmcblk0p10:rvA@mmcblk0p11:rvB@mmcblk0p12:rv_data@mmcblk0p13:UDISK@mmcblk0p14 cma=16M boot_type=2 gpt=1";
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+
+		/*
+		 * U-Boot initializes the GalaxyCore GC9503CV 480x800 RGB panel
+		 * and leaves its 32-bpp ARGB framebuffer scanning out of
+		 * 0x5c91f000 (disp_reserve=1536000,0x5c91f000). Binding
+		 * simple-framebuffer exposes /dev/fb0 directly to HelixScreen
+		 * and HarkScreen without resetting the active TCON/DE2 pipeline.
+		 */
+		framebuffer@5c91f000 {
+			compatible = "simple-framebuffer";
+			reg = <0x5c91f000 0x00177000>;
+			width = <480>;
+			height = <800>;
+			stride = <1920>;
+			format = "a8r8g8b8";
+			memory-region = <&fb_reserved>;
+			status = "okay";
+		};
+	};
+
+	memory@40000000 {
+		device_type = "memory";
+		reg = <0x40000000 0x20000000>; /* 512 MiB DDR3L */
+	};
+
+	reserved-memory {
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+
+		/* Stock OP-TEE TEE_RAM + SHM + TA_RAM (0x41900000..0x42000000) */
+		optee_reserved: optee@41900000 {
+			reg = <0x41900000 0x00700000>;
+			no-map;
+		};
+
+		/* Stock HiFi4 DSP + rpbuf reserved DDR (0x42000000..0x4224c000) */
+		dsp_reserved: dsp@42000000 {
+			reg = <0x42000000 0x0024c000>;
+			no-map;
+		};
+
+		/* U-Boot pre-initialized display framebuffer (480x800x4 = 0x177000) */
+		fb_reserved: framebuffer@5c91f000 {
+			reg = <0x5c91f000 0x00177000>;
+			no-map;
+		};
+	};
+
+	psci {
+		compatible = "arm,psci-1.0";
+		method = "smc";
+	};
+
+	/*
+	 * Stock Allwinner OP-TEE enters Linux in non-secure SVC mode without
+	 * configuring CNTVOFF/virtual timer (stock 5.4 uses GIC PPI 14 physical
+	 * timer via arm,cpu-registers-not-fw-configured).
+	 */
+	timer {
+		interrupts = <GIC_PPI 13 (GIC_CPU_MASK_SIMPLE(2) | IRQ_TYPE_LEVEL_LOW)>,
+			     <GIC_PPI 14 (GIC_CPU_MASK_SIMPLE(2) | IRQ_TYPE_LEVEL_LOW)>,
+			     <GIC_PPI 11 (GIC_CPU_MASK_SIMPLE(2) | IRQ_TYPE_LEVEL_LOW)>,
+			     <GIC_PPI 10 (GIC_CPU_MASK_SIMPLE(2) | IRQ_TYPE_LEVEL_LOW)>;
+		clock-frequency = <24000000>;
+		arm,cpu-registers-not-fw-configured;
+		arm,no-tick-in-suspend;
+	};
+
+	leds {
+		compatible = "gpio-leds";
+
+		sys-led {
+			label = "sys-led";
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_HEARTBEAT;
+			gpios = <&pio 6 6 GPIO_ACTIVE_HIGH>; /* PG6 */
+			linux,default-trigger = "heartbeat";
+		};
+	};
+
+	reg_vcc5v: regulator-5v {
+		compatible = "regulator-fixed";
+		regulator-name = "vcc-5v";
+		regulator-min-microvolt = <5000000>;
+		regulator-max-microvolt = <5000000>;
+		regulator-always-on;
+	};
+
+	reg_3v3: regulator-3v3 {
+		compatible = "regulator-fixed";
+		regulator-name = "vcc-3v3";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		vin-supply = <&reg_vcc5v>;
+		regulator-always-on;
+	};
+
+	reg_1v8: regulator-1v8 {
+		compatible = "regulator-fixed";
+		regulator-name = "vcc-1v8";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+		vin-supply = <&reg_3v3>;
+		regulator-always-on;
+	};
+
+	/*
+	 * VDD-CPU is driven by PWM7 (kept at ~1.0V by U-Boot for 1.2 GHz).
+	 * Mainline 6.18 does not yet include pwm-sun20i, so keep it fixed.
+	 */
+	reg_vdd_cpu: regulator-vdd-cpu {
+		compatible = "regulator-fixed";
+		regulator-name = "vdd-cpu";
+		regulator-min-microvolt = <1000000>;
+		regulator-max-microvolt = <1000000>;
+		vin-supply = <&reg_vcc5v>;
+		regulator-always-on;
+	};
+
+	/* USB0 VBUS (PF3, active-low) feeds the chamber UVC camera on EHCI0.
+	 * Match stock DTS (not always-on) so EHCI0/usbphy cleanly power-cycles
+	 * the camera on enumeration. */
+	reg_usb0_vbus: regulator-usb0-vbus {
+		compatible = "regulator-fixed";
+		regulator-name = "usb0-vbus";
+		regulator-min-microvolt = <5000000>;
+		regulator-max-microvolt = <5000000>;
+		gpio = <&pio 5 3 GPIO_ACTIVE_LOW>; /* PF3 */
+		startup-delay-us = <1000>;
+	};
+
+	/* Broadcom AP6256 / BCM43456 RFKILL power switch (PG16, active-high) */
+	reg_wifi_pwr: regulator-wifi-pwr {
+		compatible = "regulator-fixed";
+		regulator-name = "wifi-pwr";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		gpio = <&pio 6 16 GPIO_ACTIVE_HIGH>; /* PG16 */
+		enable-active-high;
+		startup-delay-us = <10000>;
+		vin-supply = <&reg_3v3>;
+		regulator-always-on;
+		regulator-boot-on;
+	};
+
+	/* Broadcom AP6256 WL_REG_ON (PG15) + 32.768 kHz sleep clock on PG11 */
+	wifi_pwrseq: wifi-pwrseq {
+		compatible = "mmc-pwrseq-simple";
+		clocks = <&ccu CLK_FANOUT1>;
+		clock-names = "ext_clock";
+		assigned-clocks = <&ccu CLK_FANOUT1>;
+		assigned-clock-parents = <&ccu CLK_FANOUT_32K>;
+		pinctrl-0 = <&clk_pg11_pin>;
+		pinctrl-names = "default";
+		reset-gpios = <&pio 6 15 GPIO_ACTIVE_LOW>; /* PG15 = WL_REG_ON */
+		post-power-on-delay-ms = <100>;
+	};
+
+	soc {
+		/*
+		 * Allwinner D1/T113 SoC die thermal sensor (supported by
+		 * sun8i_thermal.c, not yet instantiated in upstream
+		 * sunxi-d1s-t113.dtsi).
+		 */
+		ths: thermal-sensor@2009400 {
+			compatible = "allwinner,sun20i-d1-ths";
+			reg = <0x02009400 0x400>;
+			interrupts = <SOC_PERIPHERAL_IRQ(58) IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&ccu CLK_BUS_THS>;
+			clock-names = "bus";
+			resets = <&ccu RST_BUS_THS>;
+			nvmem-cells = <&ths_calibration>;
+			nvmem-cell-names = "calibration";
+			#thermal-sensor-cells = <0>;
+		};
+	};
+
+	thermal-zones {
+		cpu-thermal {
+			polling-delay-passive = <500>;
+			polling-delay = <1000>;
+			thermal-sensors = <&ths>;
+
+			trips {
+				cpu_hot: cpu-hot {
+					temperature = <85000>;
+					hysteresis = <5000>;
+					type = "hot";
+				};
+
+				cpu_crit: cpu-crit {
+					temperature = <105000>;
+					hysteresis = <2000>;
+					type = "critical";
+				};
+			};
+		};
+	};
+};
+
+&cpu0 {
+	enable-method = "psci";
+	cpu-supply = <&reg_vdd_cpu>;
+};
+
+&cpu1 {
+	enable-method = "psci";
+	cpu-supply = <&reg_vdd_cpu>;
+};
+
+&ccu {
+	/*
+	 * Stock U-Boot leaves APB1 at 24 MHz (base_baud=1.5 MHz -> -7% error at
+	 * 230400 baud, breaking MCU UARTs ttyS2/ttyS3/ttyS5). Run APB1 at 100 MHz
+	 * from PLL_PERIPH0 (600 MHz / 6) for +0.47% baud accuracy at 115200/230400.
+	 */
+	assigned-clocks = <&ccu CLK_APB1>;
+	assigned-clock-parents = <&ccu CLK_PLL_PERIPH0>;
+	assigned-clock-rates = <100000000>;
+};
+
+&dcxo {
+	clock-frequency = <24000000>;
+};
+
+/* Keep display-engine disabled while simple-framebuffer owns U-Boot's live scanout */
+&de {
+	status = "disabled";
+};
+
+&pio {
+	/* Verified live bank voltages: PB/PD/PE are 3.3V; PC/PF/PG are 1.8V */
+	vcc-pb-supply = <&reg_3v3>;
+	vcc-pc-supply = <&reg_1v8>;
+	vcc-pd-supply = <&reg_3v3>;
+	vcc-pe-supply = <&reg_3v3>;
+	vcc-pf-supply = <&reg_1v8>;
+	vcc-pg-supply = <&reg_1v8>;
+
+	uart0_pb0_pins: uart0-pb0-pins {
+		pins = "PB0", "PB1";
+		function = "uart0";
+		bias-pull-up;
+	};
+
+	uart2_pc0_pins: uart2-pc0-pins {
+		pins = "PC0", "PC1";
+		function = "uart2";
+		bias-pull-up;
+	};
+
+	uart4_pb2_pins: uart4-pb2-pins {
+		pins = "PB2", "PB3";
+		function = "uart4";
+		bias-pull-up;
+	};
+
+	uart5_pb4_pins: uart5-pb4-pins {
+		pins = "PB4", "PB5";
+		function = "uart5";
+		bias-pull-up;
+	};
+
+	i2c1_pg8_pins: i2c1-pg8-pins {
+		pins = "PG8", "PG9";
+		function = "i2c1";
+	};
+
+	i2c3_pe16_pins: i2c3-pe16-pins {
+		pins = "PE16", "PE17";
+		function = "i2c3";
+	};
+
+	rmii_pe_ephy25m_pins: rmii-pe-ephy25m-pins {
+		pins = "PE0", "PE1", "PE2", "PE3", "PE4",
+		       "PE5", "PE6", "PE7", "PE8", "PE9", "PE10";
+		function = "emac";
+		drive-strength = <20>;
+	};
+};
+
+/* Console UART */
+&uart0 {
+	pinctrl-0 = <&uart0_pb0_pins>;
+	pinctrl-names = "default";
+	status = "okay";
+};
+
+/* Mainboard MCU UART (/dev/ttyS2) */
+&uart2 {
+	pinctrl-0 = <&uart2_pc0_pins>;
+	pinctrl-names = "default";
+	status = "okay";
+};
+
+/* Nozzle/toolhead MCU UART (/dev/ttyS3) */
+&uart3 {
+	pinctrl-0 = <&uart3_pb_pins>;
+	pinctrl-names = "default";
+	status = "okay";
+};
+
+/* Auxiliary UART (/dev/ttyS4) */
+&uart4 {
+	pinctrl-0 = <&uart4_pb2_pins>;
+	pinctrl-names = "default";
+	status = "okay";
+};
+
+/* RS485 closed-loop motor & CFS bus (/dev/ttyS5) */
+&uart5 {
+	pinctrl-0 = <&uart5_pb4_pins>;
+	pinctrl-names = "default";
+	status = "okay";
+};
+
+&i2c1 {
+	pinctrl-0 = <&i2c1_pg8_pins>;
+	pinctrl-names = "default";
+	clock-frequency = <400000>;
+	status = "okay";
+};
+
+/* Touchscreen I2C bus (Goodix GT9xx @ 0x14, PE14 reset, PE15 IRQ) */
+&i2c3 {
+	pinctrl-0 = <&i2c3_pe16_pins>;
+	pinctrl-names = "default";
+	clock-frequency = <400000>;
+	status = "okay";
+
+	touchscreen@14 {
+		compatible = "goodix,gt911";
+		reg = <0x14>;
+		interrupt-parent = <&pio>;
+		interrupts = <4 15 IRQ_TYPE_EDGE_FALLING>; /* PE15 */
+		irq-gpios = <&pio 4 15 GPIO_ACTIVE_HIGH>;  /* PE15 */
+		reset-gpios = <&pio 4 14 GPIO_ACTIVE_HIGH>; /* PE14 */
+		touchscreen-size-x = <480>;
+		touchscreen-size-y = <800>;
+	};
+};
+
+/* Onboard 32 GB eMMC (SanDisk/WD DV4032, 4-bit 1.8V DDR52) -> /dev/mmcblk0 */
+&mmc2 {
+	pinctrl-0 = <&mmc2_pins>;
+	pinctrl-names = "default";
+	vmmc-supply = <&reg_3v3>;
+	vqmmc-supply = <&reg_1v8>;
+	bus-width = <4>;
+	non-removable;
+	cap-mmc-highspeed;
+	mmc-ddr-1_8v;
+	/delete-property/ mmc-ddr-3_3v;
+	status = "okay";
+};
+
+/* Broadcom BCM43456 / AP6256 SDIO Wi-Fi (02d0:a9bf, 1.8V UHS SDR25 50 MHz)
+ * Note: mainline sunxi-mmc does not implement clock-doubling for UHS DDR50,
+ * so keep SDIO on SDR25 (50 MHz x 4-bit = 200 Mbps, tuning-free). */
+&mmc1 {
+	pinctrl-0 = <&mmc1_pins>;
+	pinctrl-names = "default";
+	vmmc-supply = <&reg_wifi_pwr>;
+	vqmmc-supply = <&reg_1v8>;
+	mmc-pwrseq = <&wifi_pwrseq>;
+	bus-width = <4>;
+	non-removable;
+	cap-sd-highspeed;
+	sd-uhs-sdr12;
+	sd-uhs-sdr25;
+	cap-sdio-irq;
+	keep-power-in-suspend;
+	status = "okay";
+
+	ap6256: wifi@1 {
+		compatible = "brcm,bcm43456-fmac", "brcm,bcm4329-fmac";
+		reg = <1>;
+		interrupt-parent = <&pio>;
+		interrupts = <6 10 IRQ_TYPE_LEVEL_HIGH>; /* PG10 = WL_WAKE_AP (idles low) */
+		interrupt-names = "host-wake";
+	};
+};
+
+/* Realtek RTL8201F RMII Ethernet PHY (phy_id=0x001cc816, PE11 reset, PE10 25 MHz)
+ * Note: keep tx-delay/rx-delay unset (0 ns, EMAC_EPHY_CLK_REG0=0x2001) in RMII
+ * mode, matching upstream D1/T113 RMII boards; stock DTS's RGMII delay values
+ * (700/3100 ps) skew 50 MHz RMII sampling and cause TCP retransmits. */
+&emac {
+	clocks = <&ccu CLK_BUS_EMAC>, <&ccu CLK_EMAC_25M>;
+	clock-names = "stmmaceth", "pclk";
+	pinctrl-0 = <&rmii_pe_ephy25m_pins>;
+	pinctrl-names = "default";
+	phy-handle = <&ext_rmii_phy>;
+	phy-mode = "rmii";
+	phy-supply = <&reg_3v3>;
+	status = "okay";
+};
+
+&mdio {
+	ext_rmii_phy: ethernet-phy@1 {
+		compatible = "ethernet-phy-ieee802.3-c22";
+		reg = <1>;
+		reset-gpios = <&pio 4 11 GPIO_ACTIVE_LOW>; /* PE11 */
+		reset-assert-us = <10000>;
+		reset-deassert-us = <50000>;
+	};
+};
+
+/*
+ * USB0 hosts the internal chamber UVC camera (1d6c:0103) via EHCI0/OHCI0.
+ * Keep MUSB (&usb_otg) disabled and supply CLK_BUS_OTG/RST_BUS_OTG plus
+ * dr_mode="host" directly on &ehci0/&ohci0 so EHCI0/OHCI0 deassert
+ * RST_BUS_EHCI0 & RST_BUS_OTG before phy-sun4i-usb runs sun4i_usb_phy_init
+ * and clears PHY_CTL_SIDDQ (pmu0 + 0x10 = 0x04101810 bit 3).
+ */
+&usbphy {
+	usb0_vbus-supply = <&reg_usb0_vbus>;
+	usb1_vbus-supply = <&reg_vcc5v>;
+	status = "okay";
+};
+
+&usb_otg {
+	status = "disabled";
+};
+
+&ehci0 {
+	dr_mode = "host";
+	clocks = <&ccu CLK_BUS_OHCI0>,
+		 <&ccu CLK_BUS_EHCI0>,
+		 <&ccu CLK_USB_OHCI0>,
+		 <&ccu CLK_BUS_OTG>;
+	resets = <&ccu RST_BUS_OHCI0>,
+		 <&ccu RST_BUS_EHCI0>,
+		 <&ccu RST_BUS_OTG>;
+	status = "okay";
+};
+
+&ohci0 {
+	dr_mode = "host";
+	clocks = <&ccu CLK_BUS_OHCI0>,
+		 <&ccu CLK_USB_OHCI0>,
+		 <&ccu CLK_BUS_EHCI0>,
+		 <&ccu CLK_BUS_OTG>;
+	resets = <&ccu RST_BUS_OHCI0>,
+		 <&ccu RST_BUS_EHCI0>,
+		 <&ccu RST_BUS_OTG>;
+	status = "okay";
+};
+
+/* USB1 hosts Genesys Logic USB 2.0 Hub (05e3:0610) -> nozzle cam + USB flash */
+&ehci1 {
+	status = "okay";
+};
+
+&ohci1 {
+	status = "okay";
+};
+
+&sid {
+	ths_calibration: thermal-sensor-calibration@14 {
+		reg = <0x14 0x08>;
+	};
+};
+
+&wdt {
+	status = "okay";
+};

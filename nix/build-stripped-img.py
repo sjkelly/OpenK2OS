@@ -294,6 +294,12 @@ def patch_v4l_hotplug_text(text: str) -> str:
         if "/usr/bin/auto_uvc.sh" in line and not stripped.startswith("#"):
             indent = line[:len(line) - len(stripped)]
             out_lines.append(f"{indent}# K2-OPENKLIPPER-DISABLED: {stripped}")
+        elif stripped.startswith('if [ "$DEVICENAME" = "3-1:1.0" ]; then'):
+            indent = line[:len(line) - len(stripped)]
+            eol = "\n" if line.endswith("\n") else ""
+            out_lines.append(
+                f'{indent}if [ "${{DEVPATH#*4101000.}}" != "$DEVPATH" ] || {{ [ "$DEVICENAME" = "3-1:1.0" ] && [ "${{DEVPATH#*4200000.}}" = "$DEVPATH" ]; }}; then{eol}'
+            )
         else:
             out_lines.append(line)
     return "".join(out_lines)
@@ -374,6 +380,11 @@ def main() -> int:
         "--include-uboot",
         action="store_true",
         help="Keep uboot in sw-description and CPIO (default omits uboot so bootloader flash is never touched)",
+    )
+    ap.add_argument(
+        "--kernel",
+        default="",
+        help="Optional custom Android bootimg v2 file to replace the stock kernel member in the OTA .img",
     )
     args = ap.parse_args()
 
@@ -458,6 +469,15 @@ def main() -> int:
             omitted_uboot = True
 
         kernel_path = cpio_dir / "kernel"
+        custom_kernel = False
+        if args.kernel:
+            custom_k = Path(args.kernel).resolve()
+            if not custom_k.is_file():
+                sys.exit(f"ERROR: --kernel file not found: {custom_k}")
+            if custom_k.read_bytes()[:8] != b"ANDROID!":
+                sys.exit(f"ERROR: --kernel must be an Android bootimg (ANDROID! magic): {custom_k}")
+            shutil.copy2(custom_k, kernel_path)
+            custom_kernel = True
         if kernel_path.is_file():
             ksz = kernel_path.stat().st_size
             if ksz > MAX_BOOT_BYTES:
@@ -602,6 +622,21 @@ def main() -> int:
             db_text = db_cfg.read_text(encoding="utf-8", errors="replace") if db_cfg.is_file() else ""
             db_cfg.write_text(rewrite_dropbear_password_off_text(db_text), encoding="utf-8", newline="\n")
 
+        # 9b. Add mainline brcmfmac firmware symlinks if stock Broadcom blobs exist
+        fw_dir = sq_dir / "lib" / "firmware"
+        if (fw_dir / "fw_bcm43456c5_ag.bin").is_file():
+            brcm_dir = fw_dir / "brcm"
+            brcm_dir.mkdir(parents=True, exist_ok=True)
+            for dst_name, src_target in (
+                ("brcmfmac43456-sdio.bin", "../fw_bcm43456c5_ag.bin"),
+                ("brcmfmac43456-sdio.txt", "../nvram_ap6256.txt"),
+            ):
+                if (fw_dir / src_target.lstrip("./")).is_file():
+                    lp = brcm_dir / dst_name
+                    if lp.is_symlink() or lp.exists():
+                        lp.unlink()
+                    os.symlink(src_target, lp)
+
         # 10. Write image release metadata marker
         flags = []
         if not args.keep_ffmpeg:
@@ -614,6 +649,8 @@ def main() -> int:
             flags.append("no-stock-klipper")
         if omitted_uboot:
             flags.append("omit-uboot")
+        if custom_kernel:
+            flags.append("custom-kernel")
         release_marker = sq_dir / "etc" / "k2-openklipper-image-release"
         release_marker.write_text(
             "\n".join([

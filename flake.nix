@@ -409,9 +409,18 @@
           # The test-tree omits the native ARM helpers: host Python tests get
           # host-built binaries via K2PA_BIN / K2BUSD_BIN / K2RELAY_BIN instead.
           test-tree = mkBundle { includeTests = true; };
+
+          # Phase 2: Mainline Linux 6.18 LTS kernel + sun8i-t113i-creality-k2plus.dtb
+          # packaged as a stock-compatible Android bootimg v2 (<= 16 MiB).
+          kernel-k2plus = import ./nix/kernel-k2plus.nix {
+            inherit pkgs;
+            dtsFile = ./kernel/sun8i-t113i-creality-k2plus.dts;
+            configFragment = ./kernel/k2plus.config;
+            mkbootimgScript = ./kernel/mkbootimg.py;
+          };
         in
         {
-          inherit c-helper k2cam mainsail moonraker bundle test-tree;
+          inherit c-helper k2cam mainsail moonraker bundle test-tree kernel-k2plus;
           default = bundle;
         } // nativeBins
       );
@@ -589,11 +598,13 @@
             mkdir -p "$TMPDIR/repo"
             cp -r ${./nix} "$TMPDIR/repo/nix"
             cp -r ${./system} "$TMPDIR/repo/system"
+            cp -r ${./kernel} "$TMPDIR/repo/kernel"
             mkdir -p "$TMPDIR/repo/tests"
             cp ${./tests/test_stripped_img.py} "$TMPDIR/repo/tests/test_stripped_img.py"
+            cp ${./tests/test_kernel_bootimg.py} "$TMPDIR/repo/tests/test_kernel_bootimg.py"
             chmod -R u+w "$TMPDIR/repo"
             cd "$TMPDIR/repo"
-            python3 -m unittest tests/test_stripped_img.py -v
+            python3 -m unittest tests/test_stripped_img.py tests/test_kernel_bootimg.py -v
             touch "$out"
           '';
         }

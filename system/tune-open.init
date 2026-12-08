@@ -66,13 +66,13 @@ apply_tuning() {
     #      on CPU0, else CPU1 (mask 2) if Klipper uses the UART directly.
     #    - USB camera, Wi-Fi SDIO, eMMC, display, Ethernet -> CPU0 (mask 1),
     #      isolated away from Klipper's real-time core.
-    pin_irq '(uart2|uart3)([[:space:]]|$)' 2
+    pin_irq '(uart2|uart3|ttyS2|ttyS3)([[:space:]]|$)' 2
     if pidof k2busd >/dev/null 2>&1; then
-        pin_irq 'uart5([[:space:]]|$)' 1
+        pin_irq '(uart5|ttyS5)([[:space:]]|$)' 1
     else
-        pin_irq 'uart5([[:space:]]|$)' 2
+        pin_irq '(uart5|ttyS5)([[:space:]]|$)' 2
     fi
-    pin_irq '(ehci_hcd|ohci_hcd|mmc1|mmc2|dispaly|display|4500000\.eth|bcmsdh_sdmmc)' 1
+    pin_irq '(ehci_hcd|ohci_hcd|mmc1|mmc2|sunxi-mmc|dispaly|display|4500000\.eth|eth0|bcmsdh_sdmmc|brcmf_oob_intr)' 1
 
     # 6. Keep non-Klipper infrastructure daemons off CPU1.
     pin_proc_cpu0 nginx
@@ -82,6 +82,16 @@ apply_tuning() {
     pin_proc_cpu0 helix-watchdog
     pin_proc_cpu0 wpa_supplicant
     pin_proc_cpu0 udhcpc
+
+    # 7. On monolithic mainline kernels (uvcvideo=y), the internal USB0 chamber
+    #    camera binds before procd hotplugd starts. Replay bind uevents once if
+    #    /dev/v4l/by-id/main-video0 is missing so 60-v4l creates the symlinks.
+    if [ -e /dev/video0 ] && [ ! -e /dev/v4l/by-id/main-video0 ]; then
+        for uvc_dev in /sys/bus/usb/drivers/uvcvideo/*:*; do
+            [ -w "$uvc_dev/uevent" ] || continue
+            echo bind > "$uvc_dev/uevent" 2>/dev/null || true
+        done
+    fi
 }
 
 start() {

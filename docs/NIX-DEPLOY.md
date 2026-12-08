@@ -15,6 +15,7 @@ This repository builds, cross-compiles, tests, and deploys K2-OpenKlipper declar
 - `k2busd/` — pure-Rust RS485 motor-bus daemon owning `/dev/ttyS5` (CRC8 framing, retries, `bus_errors`), serving `k2_motor_bus` over `/var/run/k2busd.sock`; `k2busd ctl stats|ping|xfer` for live inspection
 - `k2relay/` — pure-Rust External Host USB-gadget ↔ UART relay (`/dev/ttyGS{0,1,2}` ↔ `/dev/ttyS{2,3,5}`) with independent per-link forwarding; `host/k2/start.sh` falls back to `relay.py` without it
 - `system/wifi-open.init`, `system/tune-open.init`, `system/k2cam.init`, `system/k2busd.init` & `system/harden-open.sh` — reversible de-Creality hardening, eMMC/IRQ/CPU tuning, camera and motor-bus services (`apply`, `restore`, `audit`)
+- `kernel/` (`sun8i-t113i-creality-k2plus.dts`, `k2plus.config`, `mkbootimg.py`) & `nix/kernel-k2plus.nix` — Phase 2 cross-compiled monolithic mainline Linux `6.18.64-k2plus` LTS kernel + Android `bootimg` v2 packager (with OP-TEE `0x41900000` memory-map guard)
 - `config/k2plus-overrides.cfg` — commissioned K2 Plus (`F008`, `CR0CN240319C13`) overrides (stock extruder, no CFS, calibrated Z endstop, belt tensioned shaper, PID tunes)
 
 ## Common Commands
@@ -29,8 +30,9 @@ nix build '.?submodules=1#k2cam'      # Static ARMv7 musl Rust V4L2 H.264 -> Web
 nix build '.?submodules=1#k2pa'       # Static ARMv7 musl Rust PA calibration math
 nix build '.?submodules=1#k2busd'     # Static ARMv7 musl Rust RS485 motor-bus daemon
 nix build '.?submodules=1#k2relay'    # Static ARMv7 musl Rust External Host serial relay
-nix build '.?submodules=1#mainsail'   # Hark Mainsail built from source
-nix build '.?submodules=1#bundle'     # Complete offline deploy bundle
+nix build '.?submodules=1#mainsail'      # Hark Mainsail built from source
+nix build '.?submodules=1#kernel-k2plus' # Phase 2 mainline Linux 6.18.64-k2plus Android boot.img + DTB
+nix build '.?submodules=1#bundle'        # Complete offline deploy bundle
 
 # Read-only pre-flight audit of a live K2 / K2 Plus
 export K2_PASSWORD='<root-password>'  # or configure SSH key auth
@@ -60,14 +62,44 @@ nix run '.?submodules=1#build-stripped-img' -- \
   ./CR0CN240110C10_R_202611020923_ota_img_V1.1.8.01.img \
   ./k2plus-1.1.8.0-stripped.img \
   --strip-cjk-font --strip-boot-anim --strip-stock-klipper
-# Optional flags: --keep-ffmpeg, --include-uboot, --ssh-pubkey <file>, --disable-ssh-password
+# Optional flags: --keep-ffmpeg, --include-uboot, --kernel <boot.img>, --ssh-pubkey <file>, --disable-ssh-password
 
 # Validate strictly read-only on the printer BEFORE flashing (see docs/HARDWARE-AND-OS.md):
 #   swupdate -c -i /mnt/UDISK/k2plus-1.1.8.0-stripped.img
 #   swupdate -n -v -i /mnt/UDISK/k2plus-1.1.8.0-stripped.img -e stable,now_A_next_B
+
+# Phase 2: cross-compile the mainline 6.18.64-k2plus kernel (outputs boot.img, zImage, DTB, config)
+nix build '.?submodules=1#kernel-k2plus' -o result-kernel
 ```
 
-See [HARDWARE-AND-OS.md](HARDWARE-AND-OS.md) for the full live K2 Plus hardware probe, eMMC A/B partition table (`bootA/B` 16 MiB, `rootfsA/B` 300 MiB), and the Phase 2/3 custom kernel + NixOS roadmap.
+## Phase 2: Mainline Kernel (`6.18.64-k2plus`) Safe A/B Flashing
+
+Keep the working stock `5.4.61` kernel untouched in `bootB` (`boot_safe`) and flash `result-kernel/boot.img` only into `bootA` after verifying readback MD5:
+
+```bash
+# On the printer (confirm idle first, back up stock bootA once to /mnt/UDISK):
+dd if=/tmp/boot-6.18.img of=/dev/by-name/bootA bs=65536 conv=fsync
+head -c "$(stat -c%s /tmp/boot-6.18.img)" /dev/by-name/bootA | md5sum
+
+# Ensure fallback boot_safe + bootdelay=2 are set:
+fw_setenv bootdelay 2
+fw_setenv boot_safe 'sunxi_flash read 43000000 bootB;bootm 43000000'
+
+# Arm ONE-SHOT trial (U-Boot immediately saves boot_normal=run boot_safe before bootm):
+EXPECTED='setenv boot_normal run boot_safe;saveenv;sunxi_flash read 43000000 bootA;bootm 43000000'
+fw_setenv boot_normal "$EXPECTED"
+test "$(fw_printenv -n boot_normal)" = "$EXPECTED"
+
+# Once verified live on 6.18.64-k2plus, persist bootA (bootB remains intact fallback):
+PERSIST='sunxi_flash read 43000000 bootA;bootm 43000000'
+fw_setenv boot_normal "$PERSIST"
+test "$(fw_printenv -n boot_normal)" = "$PERSIST"
+```
+
+> [!CAUTION]
+> **Never put double quotes (`"`) inside `boot_normal`!** Creality's U-Boot 2018.07 uses `cli_simple_parse_line` (no Hush parser) and does not strip quotes; embedded quotes will break auto-boot. Always compare `fw_printenv -n boot_normal` byte-for-byte against the unquoted string above before rebooting.
+
+See [HARDWARE-AND-OS.md](HARDWARE-AND-OS.md) for the full live K2 Plus hardware probe, eMMC A/B partition table (`bootA/B` 16 MiB, `rootfsA/B` 300 MiB), verified Phase 2 kernel findings, and the Phase 3 minimal Nix SquashFS roadmap.
 
 ## Native Rust Binaries
 

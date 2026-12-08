@@ -633,8 +633,10 @@ class HardenOpenRoundTripTest(unittest.TestCase):
 
             orig_v4l = (
                 '[ "$ACTION" = "bind" ] && {\n'
-                '    ln -s /dev/$node /dev/v4l/by-id/main-$node\n'
-                '    MDEV=main-$node ACTION=add /usr/bin/auto_uvc.sh &\n'
+                '    if [ "$DEVICENAME" = "3-1:1.0" ]; then\n'
+                '        ln -s /dev/$node /dev/v4l/by-id/main-$node\n'
+                '        MDEV=main-$node ACTION=add /usr/bin/auto_uvc.sh &\n'
+                '    fi\n'
                 '}\n'
                 '[ "$ACTION" = "unbind" ] && {\n'
                 '    MDEV=${node_path##*/} ACTION=remove /usr/bin/auto_uvc.sh\n'
@@ -715,6 +717,7 @@ class HardenOpenRoundTripTest(unittest.TestCase):
             v4l_after = (root / "etc" / "hotplug.d" / "usb" / "60-v4l").read_text(encoding="utf-8")
             self.assertIn("ln -s /dev/$node /dev/v4l/by-id/main-$node", v4l_after)
             self.assertIn("# K2-OPENKLIPPER-DISABLED: MDEV=main-$node", v4l_after)
+            self.assertIn('DEVPATH#*4101000.', v4l_after)
 
             # Second apply is idempotent (no duplicate sinkhole blocks or comments)
             res2 = subprocess.run(
@@ -1113,10 +1116,10 @@ class NativeHelpersLifecycleTest(unittest.TestCase):
         self.assertIn("pin_proc_cpu0 k2busd", text)
         self.assertIn("pin_proc_cpu0 helix-screen", text)
         self.assertIn("pin_proc_cpu0 helix-watchdog", text)
-        self.assertIn("pin_irq '(uart2|uart3)([[:space:]]|$)' 2", text)
+        self.assertIn("pin_irq '(uart2|uart3|ttyS2|ttyS3)([[:space:]]|$)' 2", text)
         self.assertIn("if pidof k2busd >/dev/null 2>&1; then", text)
-        self.assertIn("pin_irq 'uart5([[:space:]]|$)' 1", text)
-        self.assertIn("pin_irq 'uart5([[:space:]]|$)' 2", text)
+        self.assertIn("pin_irq '(uart5|ttyS5)([[:space:]]|$)' 1", text)
+        self.assertIn("pin_irq '(uart5|ttyS5)([[:space:]]|$)' 2", text)
 
     def test_helixscreen_plugins_dir_ensured(self):
         self.assertIn('${HELIX_PD_HELIX}/plugins', self._text("system/helixscreen.init"))

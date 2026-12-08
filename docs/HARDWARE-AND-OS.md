@@ -53,19 +53,26 @@ Onboard flash is a 32 GB SanDisk/WD eMMC (`DV4032`, `manfid=0x45`, `mmcblk0`, `3
   1. **UART0 (`ttyS0`, 115200) + `fw_setenv bootdelay 2`**: lets you interrupt U-Boot and flip `boot_partition`/`root_partition` back to the known-good A/B slot.
   2. **Hardware FEL mode**: physical **FEL** + **RST** buttons on the T113-i board + Micro/Mini-USB (`VID 1f3a:PID efe8`, `sunxi-fel` / PhoenixSuit).
 
+> [!CAUTION]
+> **Creality U-Boot `cli_simple` Quoting Rule:** Creality's U-Boot 2018.07 does **not** include the Hush shell parser — `cli_simple_parse_line` splits strictly on spaces/tabs and **does not strip `"`**. **Never** embed double quotes inside `boot_normal` (e.g. `setenv boot_normal "run boot_safe"` will corrupt the saved command and halt auto-boot). Always use the strictly unquoted forms and verify byte-for-byte via `fw_printenv -n boot_normal` before rebooting:
+> - **Safe fallback (`boot_safe`):** `sunxi_flash read 43000000 bootB;bootm 43000000`
+> - **One-shot trial of `bootA` (auto-reverts to `boot_safe` in U-Boot before `bootm`):** `setenv boot_normal run boot_safe;saveenv;sunxi_flash read 43000000 bootA;bootm 43000000`
+> - **Persistent `bootA` (after live verification):** `sunxi_flash read 43000000 bootA;bootm 43000000`
+
 ### Peripherals & Drivers
 
-| Subsystem | Live Hardware | Stock Driver (`5.4.61`) | Mainline Linux (`6.12` / `6.18`) Status |
+| Subsystem | Live Hardware | Stock Driver (`5.4.61`) | Mainline Linux (`6.18.64-k2plus`) Status |
 | :--- | :--- | :--- | :--- |
-| **Display** | **GalaxyCore `gc9503cv_ue_480_800`** (480×800 24-bit parallel RGB, 9-bit SPI init; U-Boot `[LCD_COMP]` runtime-detected over the static DTB default `st7701_9bit_spi_tjc_480_800`) | `disp2_sunxi` (built-in; compiles 4 panels: `st7701_9bit_spi_tjc_480_800`, `tjc_lc6`, `dc`, `gc9503cv_ue_480x800`) | `sun4i-drm` (DE2 + `sun20i-d1-tcon-lcd`) + `spi-gpio` are mainlined; **`gc9503cv` has no upstream DRM panel driver** — needs a small custom panel init driver (~80–120 LoC) OR `simple-framebuffer` handoff (`disp_reserve=1536000,0x5c91f000`, 480×800×32bpp, already initialized by U-Boot!) |
-| **Touchscreen** | **Goodix GT9xx** on I2C3 (`2502c00.twi`, addr `0x14`, `PE14` wakeup/reset, `PE15` IRQ) | `gt9xxnew_ts.ko` (stock also loads `tlsc6x.ko` @ `0x2e` for alternate screen batches) | **Mainlined** (`CONFIG_TOUCHSCREEN_GOODIX=y`); zero out-of-tree driver needed on Goodix units (`tlsc6x` batches would need an out-of-tree I2C driver) |
-| **Wi-Fi** | **Broadcom BCM43456 / AP6256** SDIO (`02d0:a9bf` on `mmc1` / `4021000.sdmmc`, `PG15` `wlan_regon`, `PG10` `wlan_hostwake`, `PG16` `power_en`, `32k-fanout1`) | `bcmdhd.ko` + `/lib/firmware/fw_bcm43456c5_ag.bin` + `nvram_ap6256.txt` | **Mainlined** (`brcmfmac` + `mmc-pwrseq-simple`) using the exact stock firmware/NVRAM blobs (as `brcm/brcmfmac43456-sdio.{bin,txt}`) |
-| **Ethernet** | **Realtek RTL8201F** (`phy_id=0x001cc816`, RMII @ `4500000.eth`, `use_ephy25m=1`, `PE11` `phy-rst`) | `sunxi-gmac` | **Mainlined** (`dwmac-sun8i` + `realtek` PHY) |
-| **eMMC** | `4022000.sdmmc` (`sdc2`, 4-bit HS200/DDR 1.8V; enabled dynamically by U-Boot) | `sunxi-mmc` | **Mainlined** (`sunxi-mmc` / `allwinner,sun20i-d1-mmc`) |
-| **UARTs** | `ttyS0` (console), `ttyS2` (main MCU), `ttyS3` (nozzle MCU), `ttyS4`, `ttyS5` (RS485 motor/CFS bus) | `sunxi-uart` | **Mainlined** (`8250_dw`) |
-| **USB & Cameras** | Bus 3 (`ehci0`): Chamber cam `1d6c:0103` (`CREALITY CAM`, `/dev/video0` → `/dev/v4l/by-id/main-video0`, H.264 UVC). Bus 1 (`ehci1`): Genesys Logic Hub `05e3:0610` (`PF5` reset) → Nozzle cam `32e6:9221` (`XWF-1080p6`, power-gated via `PF2`). OTG (`usbc0`, `PG7` ID, `PF3` VBUS) for `k2relay` gadget. | `sunxi-ehci/ohci/udc`, `uvcvideo` | **Mainlined** (`ehci-platform`, `ohci-platform`, `sun8i-musb`, `uvcvideo`) |
-| **PWM** | `PWM5` (LCD backlight, 10 kHz, active-high), `PWM7` (`vdd-cpu` regulator) | `sunxi-pwm` | **Mainlined** (`pwm-sun20i` / `allwinner,sun20i-d1-pwm`) |
-| **Keybox** | `/usr/bin/keybox` → `/dev/sst_storage` (OP-TEE TA) | `sunxi-secstorage` + OP-TEE | Not needed under mainline (only read by `get_sn_mac.sh` for static board/SN/MAC) |
+| **Display** | **GalaxyCore `gc9503cv_ue_480_800`** (480×800 24-bit parallel RGB, 9-bit SPI init; U-Boot `[LCD_COMP]` runtime-detected over the static DTB default `st7701_9bit_spi_tjc_480_800`) | `disp2_sunxi` (built-in; compiles 4 panels: `st7701_9bit_spi_tjc_480_800`, `tjc_lc6`, `dc`, `gc9503cv_ue_480x800`) | **Live-verified** via `simple-framebuffer` handoff (`0x5c91f000`, `480×800×32`, `CONFIG_DRM` disabled so U-Boot's live scanout stays undisturbed) with HelixScreen (`--rotate=270`) |
+| **Touchscreen** | **Goodix GT9xx** on I2C3 (`2502c00.twi`, addr `0x14`, `PE14` wakeup/reset, `PE15` IRQ) | `gt9xxnew_ts.ko` (stock also loads `tlsc6x.ko` @ `0x2e` for alternate screen batches) | **Live-verified** (`CONFIG_TOUCHSCREEN_GOODIX=y`, `Goodix-TS 1-0014`, ID `911`); zero out-of-tree driver needed on Goodix units (`tlsc6x` batches would need an out-of-tree I2C driver) |
+| **Wi-Fi** | **Broadcom BCM43456 / AP6256** SDIO (`02d0:a9bf` on `mmc1` / `4021000.sdmmc`, `PG15` `wlan_regon`, `PG10` `wlan_hostwake`, `PG16` `power_en`, `32k-fanout1`) | `bcmdhd.ko` + `/lib/firmware/fw_bcm43456c5_ag.bin` + `nvram_ap6256.txt` | **Live-verified** (`brcmfmac` + `mmc-pwrseq-simple`, SDR25 `max-frequency = <50000000>`, stock firmware/NVRAM symlinked as `brcm/brcmfmac43456-sdio.{bin,txt}`, `4021000.mmc` overlay rebind + factory MAC restoration in `wifi-open.init`) |
+| **Ethernet** | **Realtek RTL8201F** (`phy_id=0x001cc816`, RMII @ `4500000.eth`, `use_ephy25m=1`, `PE11` `phy-rst`) | `sunxi-gmac` | **Live-verified** (`dwmac-sun8i` + `realtek` PHY): passing `CLK_EMAC_25M` as `pclk` and omitting RGMII delay properties (`EMAC_EPHY_CLK_REG0 = 0x2001`, `drive-strength = <20>`) achieves **11.1 MiB/s** raw TCP (93 Mbps, 0 errors) and **6.1–6.5 MiB/s** Moonraker HTTP transfer |
+| **eMMC** | `4022000.sdmmc` (`sdc2`, 4-bit HS200/DDR 1.8V; enabled dynamically by U-Boot) | `sunxi-mmc` | **Live-verified** (`sunxi-mmc` / `allwinner,sun20i-d1-mmc`, 4-bit 1.8V DDR52, **30.5 MiB/s** `fsync` write) |
+| **UARTs** | `ttyS0` (console), `ttyS2` (main MCU), `ttyS3` (nozzle MCU), `ttyS4`, `ttyS5` (RS485 motor/CFS bus) | `sunxi-uart` | **Live-verified** (`8250_dw` with APB1 locked to `100 MHz` via `assigned-clocks` for exact `230400`/`250000` baud; full 45-min print passed with `0` invalid MCU packets & `0` stalls) |
+| **USB & Cameras** | Bus 3 (`ehci0`): Chamber cam `1d6c:0103` (`CREALITY CAM`, `/dev/video0` → `/dev/v4l/by-id/main-video0`, H.264 UVC). Bus 1 (`ehci1`): Genesys Logic Hub `05e3:0610` (`PF5` reset) → Nozzle cam `32e6:9221` (`XWF-1080p6`, power-gated via `PF2`). OTG (`usbc0`, `PG7` ID, `PF3` VBUS) for `k2relay` gadget. | `sunxi-ehci/ohci/udc`, `uvcvideo` | **Live-verified** (`ehci-platform`, `ohci-platform`, `uvcvideo`): disabling `&usb_otg` and passing `CLK_BUS_OTG`/`RST_BUS_OTG` + `dr_mode = "host"` to `&ehci0`/`&ohci0` prevents USB0 PHY `SIDDQ` power-down; `tune-open.init` replays UVC `bind` uevents so `/dev/v4l/by-id/main-video0` + `k2cam` 720p H.264 WebRTC work automatically |
+| **Thermal** | On-die T113-i thermal sensor (`2009400.thermal-sensor` + SID `ths_calibration@14`) | `sunxi_ths` | **Live-verified** (`CONFIG_SUN8I_THERMAL=y`, `allwinner,sun20i-d1-ths` → `/sys/class/thermal/thermal_zone0/temp`, ~30 °C idle / ~37 °C post-print) |
+| **PWM** | `PWM5` (LCD backlight, 10 kHz, active-high), `PWM7` (`vdd-cpu` regulator) | `sunxi-pwm` | **Mainlined** (`pwm-sun20i` / `allwinner,sun20i-d1-pwm`; U-Boot pre-initializes backlight and `vdd-cpu`) |
+| **Keybox** | `/usr/bin/keybox` → `/dev/sst_storage` (OP-TEE TA) | `sunxi-secstorage` + OP-TEE | Not needed under mainline (`get_sn_mac.sh` falls back to `/sys/class/sunxi_info` / board data; `CONFIG_OPTEE` kept off so mainline never sends incompatible SMCs to stock OP-TEE) |
 
 ### Display Timings (`lcd0@5461000`, live DT)
 
@@ -129,19 +136,24 @@ Stock `rootfs` is **380.12 MiB** uncompressed (**132.50 MiB** gzip SquashFS). Ov
 
 ## 4. Phased Roadmap
 
-### Phase 1 — Deeply Stripped Stock A/B OTA Image (Low Risk, Ready Now)
+### Phase 1 — Deeply Stripped Stock A/B OTA Image *(Completed & Live-Verified on Slot B)*
 - Keep the stock `5.4.61` kernel, U-Boot (omitted from `sw-description` by default so bootloader flash is never touched!), and stock `/usr/share/{klippy-env,moonraker-env}` Python 3.9 runtimes.
-- Physically strip Creality binaries, cloud libs, OpenCV, YOLOv5 weights, 122 MiB of sample gcodes, Fluidd, stock docs, stock UI assets, and (by default) FFmpeg/x264 from SquashFS — shrinking the OTA `.img` from **138.9 MiB** down to **~50–65 MiB**.
+- Physically strip Creality binaries, cloud libs, OpenCV, YOLOv5 weights, 122 MiB of sample gcodes, Fluidd, stock docs, stock UI assets, and (by default) FFmpeg/x264 from SquashFS — shrinking the OTA `.img` from **138.9 MiB** down to **48.3 MiB** SquashFS.
 - Bake hardening & runtime tuning directly into the SquashFS (`wifi-open`, `tune-open`, async `/etc/config/fstab`, `99-k2-openklipper.conf` sysctl, `/etc/hosts` sinkhole, OpenWrt NTP, `60-v4l` fix, Dropbear SSH keys).
 - Flash strictly into the inactive A/B slot (`rootfsB`) after validating with `swupdate -c`, keeping Slot A (`1.1.8.0`) untouched as an instant fallback.
 
-### Phase 2 — Custom Mainline Linux Kernel (`6.12` LTS / `6.18`) on Slot B
-- Cross-compile a minimal `armv7l` T113-i `zImage` in `flake.nix` (`pkgsCross.armv7l-hf-multiplatform.linux_6_12`) with `CONFIG_CGROUPS=y`, `CONFIG_NAMESPACES=y`, `CONFIG_ZRAM=y`, `CONFIG_SQUASHFS_ZSTD=y`, `CONFIG_TOUCHSCREEN_GOODIX=y`, `brcmfmac`, `dwmac-sun8i`, `pwm-sun20i`, `8250_dw`, `sunxi-mmc`, `uvcvideo`, and `CONFIG_ARM_APPENDED_DTB=y` (if stock U-Boot overrides bootimg v2 DTB with TOC1's).
-- Author `sun8i-t113i-creality-k2plus.dts` using the exact GPIO, I2C, SDIO, RMII, PWM, and USB bindings documented above.
-- Display bring-up: start with `simple-framebuffer` on U-Boot's pre-initialized `0x5c91f000` (`480×800×32`) for instant HelixScreen/HarkScreen output, then add a proper `gc9503cv` DRM panel driver (`sun4i-drm` + `spi-gpio`) for backlight/sleep/rotation control.
-- Prerequisite before flashing `bootB`: wire UART0 (`ttyS0`) and set `fw_setenv bootdelay 2` (or keep FEL recovery ready).
+### Phase 2 — Custom Mainline Linux `6.18.64-k2plus` LTS Kernel *(Completed & Live-Verified on `bootA`)*
+- Cross-compiled monolithic `armv7l` T113-i `zImage` + Android `bootimg` v2 (`6.01 MiB / 16 MiB`) via [nix/kernel-k2plus.nix](../nix/kernel-k2plus.nix), [kernel/k2plus.config](../kernel/k2plus.config), [kernel/sun8i-t113i-creality-k2plus.dts](../kernel/sun8i-t113i-creality-k2plus.dts), and [kernel/mkbootimg.py](../kernel/mkbootimg.py) (`CONFIG_MODULES` disabled for zero `/lib/modules` drift on top of the Phase 1 SquashFS).
+- Enables modern Linux features absent from stock `5.4.61`: `CONFIG_CGROUPS=y` (v2), `CONFIG_NAMESPACES=y`, `CONFIG_ZRAM=y` (zstd), `CONFIG_SQUASHFS_ZSTD=y`, `CONFIG_SECCOMP=y`, `CONFIG_BPF_SYSCALL=y`, `CONFIG_PREEMPT=y`, `CONFIG_SUN8I_THERMAL=y`.
+- **Key hardware bring-up fixes codified in DTS/build:**
+  - **OP-TEE memory-map guard:** `mkbootimg.py` enforces `reloc_top < 0x41900000` (where stock OP-TEE resides in DRAM) and uses `CONFIG_ARM_APPENDED_DTB=y` so Creality's U-Boot hands off our custom DTB cleanly.
+  - **UART clock accuracy:** APB1 explicitly locked to `100 MHz` (`assigned-clocks`/`assigned-clock-rates` on `&ccu`) so `8250_dw` hits exact `230400`/`250000` baud for MCU/RS485 links.
+  - **Ethernet RMII wire speed:** `CLK_EMAC_25M` passed as `pclk`, `drive-strength = <20>`, and RGMII `allwinner,{tx,rx}-delay-ps` omitted (`EMAC_EPHY_CLK_REG0 = 0x2001`), achieving **11.1 MiB/s** raw TCP (93 Mbps, 0 errors) and **6.1–6.5 MiB/s** Moonraker HTTP transfer.
+  - **Wi-Fi (`brcmfmac`):** `mmc1` capped to SDR25 (`50 MHz`), `wifi-open.init` performs a single `4021000.mmc` rebind once `/overlay` mounts `/lib/firmware/brcm/`, restores the factory MAC, and tracks `udhcpc`/`wpa_supplicant` per-interface so Wi-Fi and Ethernet coexist cleanly.
+  - **USB0 chamber camera (`SIDDQ` fix):** `&usb_otg` disabled and `CLK_BUS_OTG`/`RST_BUS_OTG` + `dr_mode = "host"` supplied to `&ehci0`/`&ohci0` so the internal `CREALITY CAM` enumerates at `t = 1.2s`; `tune-open.init` replays UVC `bind` uevents so `/dev/v4l/by-id/main-video0` and `k2cam` work automatically at boot.
+  - **Live print & reboot validation:** Completed a full 45-minute, 95-layer print with `0` invalid MCU packets, `0` print stalls, CPU1 IRQ isolation (`ttyS2`/`ttyS3`), live `thermal_zone0`, clean software `reboot`, and persistent `bootA` activation with stock `5.4.61` preserved untouched on `bootB` (`boot_safe`).
 
-### Phase 3 — Nix-Built OS / NixOS
-Because live hardware probing confirmed **300 MiB `rootfsA`/`rootfsB` slots** and **~385 MiB available RAM**, both Nix OS paths are viable once Phase 2 boots:
-- **Option A — Lean Nix-built SquashFS (`BusyBox` + `s6`/`runit` or `liminix`-style):** Smallest image (~40–70 MiB zstd SquashFS), minimal RAM/CPU overhead on 2 Cortex-A7 cores, 100% built from `flake.nix`.
-- **Option B — Full NixOS (`nixosSystem` + `systemd`):** Evaluates cleanly on this repo's pinned `nixpkgs` (`systemd 262`), fits directly in the 300 MiB `rootfsB` slot with zstd SquashFS (or stores `/nix/store` on the 28 GiB `UDISK` partition for atomic `nixos-rebuild switch` rollbacks), at the cost of cross-compiling all `armv7l` packages locally (no Hydra cache for `armv7l-linux`) and ~40–60 MiB extra `systemd` RAM overhead (well within the 385 MiB headroom).
+### Phase 3 — Minimal Nix-Built SquashFS OS *(Next)*
+Because live hardware probing confirmed **300 MiB `rootfsA`/`rootfsB` slots** and **~385 MiB available RAM**, Phase 3 targets the leanest declarative OS design:
+- **Chosen path — Option A: Lean Nix-built SquashFS (`BusyBox` + `s6-rc` / `runit`):** Smallest image (~40–70 MiB `zstd` SquashFS booted directly by `6.18.64-k2plus`), minimal RAM/CPU overhead on 2 Cortex-A7 cores, zero OpenWrt/Creality leftovers, 100% reproducibly built from `flake.nix` and deployed into the inactive A/B `rootfs` slot.
+- *(Reference alternative — Option B: Full NixOS with `systemd`)* also fits in the 300 MiB slot with `zstd` SquashFS now that `6.18.64-k2plus` provides cgroups v2, namespaces, seccomp, and zstd SquashFS, at the cost of local `armv7l` cross-compilation and ~40–60 MiB extra `systemd` RAM overhead.
