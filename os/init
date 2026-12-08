@@ -53,6 +53,8 @@ mount -t cgroup2 -o nsdelegate,memory_recursiveprot cgroup2 /sys/fs/cgroup 2>/de
     || mount -t cgroup2 cgroup2 /sys/fs/cgroup 2>/dev/null || true
 
 mkdir -p /run/lock /run/log /run/log/nginx /run/nginx /run/service /run/resolv /tmp/okl-logs
+# /var symlinks to /run, so /run/run -> . ensures /var/run resolves cleanly to /run
+ln -sfn . /run/run
 chmod 1777 /tmp /tmp/okl-logs
 
 log "Booting K2-OpenKlipper OS (kernel $(uname -r))"

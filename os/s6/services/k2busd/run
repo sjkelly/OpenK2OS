@@ -13,6 +13,7 @@ if [ ! -x "$BIN" ] || [ ! -c "$SERIAL" ]; then
     exit 0
 fi
 
+mkdir -p "$(dirname "$SOCKET")"
 rm -f "$SOCKET"
 exec taskset 0x1 nice -n -5 "$BIN" \
     --serial "$SERIAL" \

@@ -31,7 +31,21 @@ apply_irqs() {
 }
 
 apply_irqs
-sleep 15
+if [ -c /dev/ttyS2 ] || [ -c /dev/ttyS3 ]; then
+    # Wait for Klipper to open MCU UARTs so ttyS2/ttyS3 IRQs appear in /proc/interrupts
+    n=0
+    while [ "$n" -lt 30 ]; do
+        if grep -qE '(uart2|ttyS2)' /proc/interrupts 2>/dev/null \
+                && grep -qE '(uart3|ttyS3)' /proc/interrupts 2>/dev/null; then
+            break
+        fi
+        sleep 2
+        n=$((n + 1))
+    done
+    sleep 2
+else
+    sleep 15
+fi
 apply_irqs
 
 # One-shot complete; park this service cleanly until next boot or manual trigger

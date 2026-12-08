@@ -369,10 +369,15 @@ def run_suite(args: argparse.Namespace) -> int:
                 assert_in("UDISK async noatime", " /mnt/UDISK ext4 rw,noatime,nodiratime", out)
                 assert_in("cgroup2 mounted", " /sys/fs/cgroup cgroup2", out)
                 # Phase 1 OpenWrt /overlay/upper must remain 100% untouched, while Dropbear key migrated!
-                rc2, p1 = vm.run_cmd("cat /overlay/upper/etc/phase1-sentinel && ls -la /etc/dropbear/authorized_keys")
+                rc2, p1 = vm.run_cmd(
+                    "cat /overlay/upper/etc/phase1-sentinel && "
+                    "ls -la /etc/dropbear/authorized_keys && "
+                    "test -d /var/run && [ \"$(readlink -f /var/run)\" = /run ] && echo VAR_RUN_OK"
+                )
                 assert_eq("phase1 sentinel rc", rc2, 0)
                 assert_in("phase1 untouched", "untouched-phase1-openwrt", p1)
                 assert_in("authorized_keys migrated", "/etc/dropbear/authorized_keys", p1)
+                assert_in("/var/run resolves to /run", "VAR_RUN_OK", p1)
 
             check("SquashFS + isolated /etc overlay + async UDISK + Phase 1 migration", t_mounts_and_isolation)
 
