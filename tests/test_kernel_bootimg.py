@@ -246,6 +246,10 @@ class TestSun20iPwmAndDvfsSimulation(unittest.TestCase):
         self.assertIn("opp-microvolt = <1100000>;", dts)
         self.assertIn("cooling-maps {", dts)
         self.assertIn("bt-rst-hog {", dts)
+        # Explicit RTL8201F PHY ID + 150 ms deassert ensures PE11 hardware reset
+        # runs BEFORE sun8i_dwmac_reset() across 6.18 -> 6.18 warm reboots.
+        self.assertIn('"ethernet-phy-id001c.c816"', dts)
+        self.assertIn("reset-deassert-us = <150000>;", dts)
         # Never reintroduce RGMII delay skew on RMII Ethernet
         self.assertNotIn("allwinner,tx-delay-ps", dts)
         self.assertNotIn("allwinner,rx-delay-ps", dts)
@@ -262,7 +266,17 @@ class TestSun20iPwmAndDvfsSimulation(unittest.TestCase):
             "CONFIG_SQUASHFS_FILE_DIRECT=y",
             "CONFIG_SQUASHFS_COMPILE_DECOMP_MULTI_PERCPU=y",
             "CONFIG_CRYPTO_DEV_SUN8I_CE=y",
+            "CONFIG_IP_MULTICAST=y",
+            "CONFIG_TUN=y",
+            "CONFIG_WIREGUARD=y",
+            "CONFIG_BLK_DEV_LOOP=y",
+            "CONFIG_USB_ACM=y",
+            "CONFIG_USB_SERIAL=y",
+            "CONFIG_USB_USBNET=y",
+            "CONFIG_USB_RTL8152=y",
             "CONFIG_TCP_CONG_BBR=y",
+            "CONFIG_NET_SCH_DEFAULT=y",
+            "CONFIG_DEFAULT_FQ=y",
             "CONFIG_RFKILL=y",
             "# CONFIG_MFD_AXP20X is not set",
             "# CONFIG_PINCTRL_SUN8I_H3 is not set",

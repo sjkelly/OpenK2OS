@@ -3,6 +3,7 @@
 , configFragment
 , mkbootimgScript
 , patchesDir ? null
+, rootDev ? "/dev/mmcblk0p7"
 , kernelPkg ? pkgs.linux
 , wirelessRegdb ? pkgs.wireless-regdb
 }:
@@ -59,6 +60,10 @@ pkgs.stdenv.mkDerivation {
 
     # Install K2 Plus board DTS into mainline Allwinner DTS directory
     cp ${dtsFile} arch/arm/boot/dts/allwinner/sun8i-t113i-creality-k2plus.dts
+    if [ "${rootDev}" != "/dev/mmcblk0p7" ]; then
+      sed -i "s|root=/dev/mmcblk0p7|root=${rootDev}|g" \
+        arch/arm/boot/dts/allwinner/sun8i-t113i-creality-k2plus.dts
+    fi
     if ! grep -q 'sun8i-t113i-creality-k2plus.dtb' arch/arm/boot/dts/allwinner/Makefile; then
       printf '\ndtb-$(CONFIG_MACH_SUN8I) += sun8i-t113i-creality-k2plus.dtb\n' \
         >> arch/arm/boot/dts/allwinner/Makefile
@@ -109,8 +114,24 @@ pkgs.stdenv.mkDerivation {
       'CONFIG_EXTRA_FIRMWARE="regulatory.db regulatory.db.p7s"'
       "CONFIG_DWMAC_SUN8I=y"
       "CONFIG_REALTEK_PHY=y"
+      "CONFIG_IP_MULTICAST=y"
+      "CONFIG_TUN=y"
+      "CONFIG_WIREGUARD=y"
+      "CONFIG_BLK_DEV_LOOP=y"
+      "CONFIG_USB_ACM=y"
+      "CONFIG_USB_SERIAL=y"
+      "CONFIG_USB_SERIAL_CH341=y"
+      "CONFIG_USB_SERIAL_CP210X=y"
+      "CONFIG_USB_SERIAL_FTDI_SIO=y"
+      "CONFIG_USB_USBNET=y"
+      "CONFIG_USB_NET_CDCETHER=y"
+      "CONFIG_USB_NET_RNDIS_HOST=y"
+      "CONFIG_USB_NET_AX88179_178A=y"
+      "CONFIG_USB_RTL8152=y"
       "CONFIG_TCP_CONG_BBR=y"
       "CONFIG_DEFAULT_BBR=y"
+      "CONFIG_NET_SCH_DEFAULT=y"
+      "CONFIG_DEFAULT_FQ=y"
       "CONFIG_NET_SCH_FQ_CODEL=y"
       "CONFIG_KERNEL_MODE_NEON=y"
       "CONFIG_CRYPTO_AES_ARM_BS=y"
@@ -184,9 +205,10 @@ pkgs.stdenv.mkDerivation {
     d_sz = os.path.getsize("arch/arm/boot/dts/allwinner/sun8i-t113i-creality-k2plus.dtb")
     reloc_top = 0x40008000 + vmlinux_mem + z_sz + d_sz + 0x100000
     optee_base = 0x41900000
-    print(f"Memory-map check: vmlinux_mem={vmlinux_mem/1024/1024:.2f} MiB, zImage+DTB={(z_sz+d_sz)/1024/1024:.2f} MiB, reloc_top=0x{reloc_top:08x} vs OP-TEE=0x{optee_base:08x}")
-    if reloc_top >= optee_base:
-        sys.exit(f"ERROR: decompressed kernel + zImage relocation (0x{reloc_top:08x}) approaches OP-TEE (0x{optee_base:08x})!")
+    margin_kib = (optee_base - reloc_top) / 1024
+    print(f"Memory-map check: vmlinux_mem={vmlinux_mem/1024/1024:.2f} MiB, zImage+DTB={(z_sz+d_sz)/1024/1024:.2f} MiB, reloc_top=0x{reloc_top:08x} vs OP-TEE=0x{optee_base:08x} (margin={margin_kib:.0f} KiB)")
+    if reloc_top + 0x100000 > optee_base:
+        sys.exit(f"ERROR: decompressed kernel + zImage relocation (0x{reloc_top:08x}) leaves < 1 MiB margin below OP-TEE (0x{optee_base:08x})!")
     PY
 
     # Package as stock-compatible Android bootimg v2 with appended DTB

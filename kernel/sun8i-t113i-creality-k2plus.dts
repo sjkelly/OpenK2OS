@@ -558,12 +558,19 @@
 };
 
 &mdio {
+	/*
+	 * Explicit PHY ID (0x001cc816 = RTL8201F) forces fwnode_mdiobus_register_phy
+	 * to register the PHY and pulse PE11 hardware reset BEFORE any MDIO probe
+	 * or sun8i_dwmac_reset(). Required across 6.18 -> 6.18 warm reboots where
+	 * genphy_suspend() leaves RTL8201F in BMCR_PDOWN (50 MHz RMII REF_CLK off);
+	 * 150 ms deassert satisfies RTL8201F's full post-reset PLL lock time.
+	 */
 	ext_rmii_phy: ethernet-phy@1 {
-		compatible = "ethernet-phy-ieee802.3-c22";
+		compatible = "ethernet-phy-id001c.c816", "ethernet-phy-ieee802.3-c22";
 		reg = <1>;
 		reset-gpios = <&pio 4 11 GPIO_ACTIVE_LOW>; /* PE11 */
-		reset-assert-us = <10000>;
-		reset-deassert-us = <50000>;
+		reset-assert-us = <15000>;
+		reset-deassert-us = <150000>;
 	};
 };
 
