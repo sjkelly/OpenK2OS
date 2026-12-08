@@ -15,7 +15,7 @@ This repository builds, cross-compiles, tests, and deploys K2-OpenKlipper declar
 - `k2busd/` — pure-Rust RS485 motor-bus daemon owning `/dev/ttyS5` (CRC8 framing, retries, `bus_errors`), serving `k2_motor_bus` over `/var/run/k2busd.sock`; `k2busd ctl stats|ping|xfer` for live inspection
 - `k2relay/` — pure-Rust External Host USB-gadget ↔ UART relay (`/dev/ttyGS{0,1,2}` ↔ `/dev/ttyS{2,3,5}`) with independent per-link forwarding; `host/k2/start.sh` falls back to `relay.py` without it
 - `system/wifi-open.init`, `system/tune-open.init`, `system/k2cam.init`, `system/k2busd.init` & `system/harden-open.sh` — reversible de-Creality hardening, eMMC/IRQ/CPU tuning, camera and motor-bus services (`apply`, `restore`, `audit`)
-- `kernel/` (`sun8i-t113i-creality-k2plus.dts`, `k2plus.config`, `mkbootimg.py`) & `nix/kernel-k2plus.nix` — Phase 2 cross-compiled monolithic mainline Linux `6.18.64-k2plus` LTS kernel + Android `bootimg` v2 packager (with OP-TEE `0x41900000` memory-map guard)
+- `kernel/` (`sun8i-t113i-creality-k2plus.dts`, `k2plus.config`, `mkbootimg.py`), `patches/kernel/` (`cpux` PLL bypass + `pwm-sun20i`), & `nix/kernel-k2plus.nix` — Phase 2 cross-compiled monolithic mainline Linux `6.18.64-k2plus` LTS kernel (LZ4, `1200 MHz` DVFS, PWM5 backlight, `sun8i-ce` crypto, BBR) + Android `bootimg` v2 packager (with OP-TEE `0x41900000` memory-map guard)
 - `config/k2plus-overrides.cfg` — commissioned K2 Plus (`F008`, `CR0CN240319C13`) overrides (stock extruder, no CFS, calibrated Z endstop, belt tensioned shaper, PID tunes)
 
 ## Common Commands

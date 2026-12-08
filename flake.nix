@@ -417,6 +417,7 @@
             dtsFile = ./kernel/sun8i-t113i-creality-k2plus.dts;
             configFragment = ./kernel/k2plus.config;
             mkbootimgScript = ./kernel/mkbootimg.py;
+            patchesDir = ./patches/kernel;
           };
         in
         {

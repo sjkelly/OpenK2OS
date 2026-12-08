@@ -1,0 +1,37 @@
+From: K2-OpenKlipper <k2openklipper@localhost>
+Subject: [PATCH 1/2] clk: sunxi-ng: d1: reparent ARM cpux during pll-cpux rate changes
+
+The Allwinner D1/R528/T113 CCU driver registers a pll-cpux rate-change
+bypass notifier for the RISC-V core (riscv_clk), but omits one for the
+ARM Cortex-A7 cluster (cpux_clk) used on T113-s3 / T113-i SoCs. Without
+temporarily reparenting cpux_clk to pll-periph0 (600 MHz, mux index 4)
+while pll-cpux relocks, cpufreq transitions can glitch the live ARM CPU
+clock and hang the SoC.
+
+Register a matching ccu_mux_nb for cpux_clk alongside riscv_clk.
+
+--- a/drivers/clk/sunxi-ng/ccu-sun20i-d1.c
++++ b/drivers/clk/sunxi-ng/ccu-sun20i-d1.c
+@@ -1338,6 +1338,13 @@ static struct ccu_mux_nb sun20i_d1_riscv_nb = {
+ 	.bypass_index   = 4, /* index of pll-periph0 */
+ };
+ 
++static struct ccu_mux_nb sun20i_d1_cpux_nb = {
++	.common		= &cpux_clk.common,
++	.cm		= &cpux_clk.mux,
++	.delay_us	= 1,
++	.bypass_index	= 4, /* index of pll-periph0 */
++};
++
+ static int sun20i_d1_ccu_probe(struct platform_device *pdev)
+ {
+ 	void __iomem *reg;
+@@ -1392,6 +1399,8 @@ static int sun20i_d1_ccu_probe(struct platform_device *pdev)
+ 	/* Reparent CPU during PLL CPUX rate changes */
+ 	ccu_mux_notifier_register(pll_cpux_clk.common.hw.clk,
+ 				  &sun20i_d1_riscv_nb);
++	ccu_mux_notifier_register(pll_cpux_clk.common.hw.clk,
++				  &sun20i_d1_cpux_nb);
+ 
+ 	return 0;
+ }

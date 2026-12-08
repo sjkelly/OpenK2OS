@@ -1,0 +1,396 @@
+From: K2-OpenKlipper <k2openklipper@localhost>
+Subject: [PATCH 2/2] pwm: sun20i: add Allwinner D1/T113 8-channel PWM driver
+
+Add support for the 8-channel PWM controller found on Allwinner D1 /
+T113-s3 / T113-i (sun20i-d1) SoCs at 0x02000c00. On the Creality K2 Plus,
+PWM5 (PF6) drives the LCD backlight (10 kHz, active-low) and PWM7 (PD22)
+drives the vdd-cpu buck regulator feedback (200 kHz, active-low,
+0.80-1.15 V for 480-1200 MHz DVFS).
+
+Probe deasserts reset without asserting it so U-Boot's active backlight
+stays glitch-free during boot, and .get_state() reads live hardware
+registers accurately for seamless handoff to pwm-backlight and
+pwm-regulator.
+
+--- a/drivers/pwm/Kconfig
++++ b/drivers/pwm/Kconfig
+@@ -725,6 +725,17 @@ config PWM_SUN4I
+ 	  To compile this driver as a module, choose M here: the module
+ 	  will be called pwm-sun4i.
+ 
++config PWM_SUN20I
++	tristate "Allwinner D1/T113 PWM support"
++	depends on ARCH_SUNXI || COMPILE_TEST
++	depends on HAS_IOMEM && COMMON_CLK
++	help
++	  Generic PWM framework driver for the 8-channel PWM controller found
++	  on Allwinner D1, R528, and T113 SoCs (allwinner,sun20i-d1-pwm).
++
++	  To compile this driver as a module, choose M here: the module
++	  will be called pwm-sun20i.
++
+ config PWM_SUNPLUS
+ 	tristate "Sunplus PWM support"
+ 	depends on ARCH_SUNPLUS || COMPILE_TEST
+--- a/drivers/pwm/Makefile
++++ b/drivers/pwm/Makefile
+@@ -66,6 +66,7 @@ obj-$(CONFIG_PWM_STM32)		+= pwm-stm32.o
+ obj-$(CONFIG_PWM_STM32_LP)	+= pwm-stm32-lp.o
+ obj-$(CONFIG_PWM_STMPE)		+= pwm-stmpe.o
+ obj-$(CONFIG_PWM_SUN4I)		+= pwm-sun4i.o
++obj-$(CONFIG_PWM_SUN20I)	+= pwm-sun20i.o
+ obj-$(CONFIG_PWM_SUNPLUS)	+= pwm-sunplus.o
+ obj-$(CONFIG_PWM_TEGRA)		+= pwm-tegra.o
+ obj-$(CONFIG_PWM_TIECAP)	+= pwm-tiecap.o
+--- /dev/null
++++ b/drivers/pwm/pwm-sun20i.c
+@@ -0,0 +1,349 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Allwinner D1 / R528 / T113 8-channel PWM controller driver.
++ *
++ * Register layout verified against Allwinner D1/T113 User Manual and live
++ * T113-i silicon (Creality K2 Plus):
++ *   0x0020 + 4 * (ch / 2) : PCCR (pair clock source + div_m = 1 << [3:0])
++ *   0x0040                : PCGR (BIT(ch) clock gate, BIT(16 + ch) bypass)
++ *   0x0080                : PER  (BIT(ch) channel output enable)
++ *   0x0100 + 0x20 * ch    : PCR  ([7:0] prescal_k, BIT(8) ACT_STA, BIT(11) RDY)
++ *   0x0104 + 0x20 * ch    : PPR  ([31:16] ENTIRE_CYCLE - 1, [15:0] ACT_CYCLE)
++ */
++
++#include <linux/bitfield.h>
++#include <linux/clk.h>
++#include <linux/err.h>
++#include <linux/io.h>
++#include <linux/iopoll.h>
++#include <linux/math64.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/pwm.h>
++#include <linux/reset.h>
++#include <linux/spinlock.h>
++
++#define SUN20I_PWM_NUM_CHANNELS		8
++#define SUN20I_PWM_MAX_DIV_M		8
++#define SUN20I_PWM_MAX_PRESCAL_K	255
++#define SUN20I_PWM_MAX_ENTIRE		65535U
++
++#define SUN20I_PWM_PCCR(pair)		(0x0020 + 4 * (pair))
++#define SUN20I_PWM_PCCR_SRC_MASK	GENMASK(8, 7)
++#define SUN20I_PWM_PCCR_SRC_HOSC	0
++#define SUN20I_PWM_PCCR_SRC_APB		1
++#define SUN20I_PWM_PCCR_DIV_M_MASK	GENMASK(3, 0)
++
++#define SUN20I_PWM_PCGR			0x0040
++#define SUN20I_PWM_PCGR_CLK_GATE(ch)	BIT(ch)
++#define SUN20I_PWM_PCGR_CLK_BYPASS(ch)	BIT((ch) + 16)
++
++#define SUN20I_PWM_PER			0x0080
++#define SUN20I_PWM_PER_EN(ch)		BIT(ch)
++
++#define SUN20I_PWM_PCR(ch)		(0x0100 + 0x20 * (ch))
++#define SUN20I_PWM_PCR_PRESCAL_K_MASK	GENMASK(7, 0)
++#define SUN20I_PWM_PCR_ACT_STA		BIT(8)
++#define SUN20I_PWM_PCR_MODE		BIT(9)
++#define SUN20I_PWM_PCR_PERIOD_RDY	BIT(11)
++
++#define SUN20I_PWM_PPR(ch)		(0x0104 + 0x20 * (ch))
++#define SUN20I_PWM_PPR_ENTIRE_MASK	GENMASK(31, 16)
++#define SUN20I_PWM_PPR_ACT_MASK		GENMASK(15, 0)
++
++struct sun20i_pwm_chip {
++	void __iomem *base;
++	struct clk *clk_bus;
++	struct clk *clk_hosc;
++	struct clk *clk_apb;
++	struct reset_control *rst;
++	spinlock_t lock;
++};
++
++static inline struct sun20i_pwm_chip *to_sun20i_pwm_chip(struct pwm_chip *chip)
++{
++	return pwmchip_get_drvdata(chip);
++}
++
++static u64 sun20i_pwm_get_src_rate(struct sun20i_pwm_chip *sun20i, u32 pccr)
++{
++	u32 src = FIELD_GET(SUN20I_PWM_PCCR_SRC_MASK, pccr);
++
++	if (src == SUN20I_PWM_PCCR_SRC_HOSC)
++		return clk_get_rate(sun20i->clk_hosc);
++
++	return sun20i->clk_apb ? clk_get_rate(sun20i->clk_apb)
++			       : clk_get_rate(sun20i->clk_bus);
++}
++
++static u64 sun20i_pwm_ns_to_ticks(u64 clk_rate, u64 ns, u64 denom)
++{
++	u64 div = denom * NSEC_PER_SEC;
++
++	if (ns <= 10ULL * NSEC_PER_SEC && clk_rate <= 200000000ULL)
++		return DIV64_U64_ROUND_CLOSEST(clk_rate * ns, div);
++
++	return mul_u64_u64_div_u64(clk_rate, ns, div);
++}
++
++static u64 sun20i_pwm_ticks_to_ns(u64 ticks, u64 denom, u64 clk_rate)
++{
++	u64 scaled = ticks * denom;
++
++	if (scaled <= U64_MAX / NSEC_PER_SEC)
++		return DIV64_U64_ROUND_CLOSEST(scaled * NSEC_PER_SEC, clk_rate);
++
++	return mul_u64_u64_div_u64(scaled, NSEC_PER_SEC, clk_rate);
++}
++
++static int sun20i_pwm_get_state(struct pwm_chip *chip, struct pwm_device *pwm,
++				struct pwm_state *state)
++{
++	struct sun20i_pwm_chip *sun20i = to_sun20i_pwm_chip(chip);
++	unsigned int ch = pwm->hwpwm;
++	unsigned int pair = ch / 2;
++	u32 pccr, pcgr, per, pcr, ppr;
++	u32 div_m, prescal_k, entire, act;
++	u64 clk_rate, denom;
++	unsigned long flags;
++
++	spin_lock_irqsave(&sun20i->lock, flags);
++	pccr = readl(sun20i->base + SUN20I_PWM_PCCR(pair));
++	pcgr = readl(sun20i->base + SUN20I_PWM_PCGR);
++	per = readl(sun20i->base + SUN20I_PWM_PER);
++	pcr = readl(sun20i->base + SUN20I_PWM_PCR(ch));
++	ppr = readl(sun20i->base + SUN20I_PWM_PPR(ch));
++	spin_unlock_irqrestore(&sun20i->lock, flags);
++
++	state->enabled = !!(per & SUN20I_PWM_PER_EN(ch)) &&
++			 !!(pcgr & SUN20I_PWM_PCGR_CLK_GATE(ch));
++	state->polarity = (pcr & SUN20I_PWM_PCR_ACT_STA)
++				? PWM_POLARITY_NORMAL
++				: PWM_POLARITY_INVERSED;
++
++	clk_rate = sun20i_pwm_get_src_rate(sun20i, pccr);
++	if (!clk_rate) {
++		state->period = 0;
++		state->duty_cycle = 0;
++		return 0;
++	}
++
++	div_m = FIELD_GET(SUN20I_PWM_PCCR_DIV_M_MASK, pccr);
++	if (div_m > SUN20I_PWM_MAX_DIV_M)
++		div_m = SUN20I_PWM_MAX_DIV_M;
++	prescal_k = FIELD_GET(SUN20I_PWM_PCR_PRESCAL_K_MASK, pcr);
++	entire = FIELD_GET(SUN20I_PWM_PPR_ENTIRE_MASK, ppr) + 1;
++	act = FIELD_GET(SUN20I_PWM_PPR_ACT_MASK, ppr);
++
++	denom = (u64)(1U << div_m) * (prescal_k + 1);
++	state->period = sun20i_pwm_ticks_to_ns(entire, denom, clk_rate);
++	state->duty_cycle = sun20i_pwm_ticks_to_ns(act, denom, clk_rate);
++	if (state->duty_cycle > state->period)
++		state->duty_cycle = state->period;
++
++	return 0;
++}
++
++static int sun20i_pwm_calc_params(u64 clk_rate, u64 period_ns, u64 duty_ns,
++				  u32 cur_div_m, bool partner_enabled,
++				  u32 *out_div_m, u32 *out_prescal_k,
++				  u32 *out_entire, u32 *out_act)
++{
++	u32 min_m = partner_enabled ? cur_div_m : 0;
++	u32 max_m = partner_enabled ? cur_div_m : SUN20I_PWM_MAX_DIV_M;
++	u32 m, k;
++	u64 total_ticks, entire, act, denom;
++
++	if (!clk_rate || !period_ns)
++		return -EINVAL;
++
++	total_ticks = mul_u64_u64_div_u64(clk_rate, period_ns, NSEC_PER_SEC);
++	if (!total_ticks)
++		return -EINVAL;
++
++	for (m = min_m; m <= max_m; m++) {
++		u64 after_m = total_ticks >> m;
++		u64 k_min;
++
++		if (!after_m)
++			continue;
++
++		/* Choose smallest prescal_k so entire <= SUN20I_PWM_MAX_ENTIRE */
++		k_min = DIV_ROUND_UP_ULL(after_m, SUN20I_PWM_MAX_ENTIRE);
++		if (k_min == 0)
++			k_min = 1;
++		if (k_min - 1 > SUN20I_PWM_MAX_PRESCAL_K)
++			continue;
++
++		k = (u32)(k_min - 1);
++		denom = (u64)(1U << m) * (k + 1);
++		entire = sun20i_pwm_ns_to_ticks(clk_rate, period_ns, denom);
++		if (entire == 0)
++			entire = 1;
++		if (entire > SUN20I_PWM_MAX_ENTIRE)
++			continue;
++
++		act = sun20i_pwm_ns_to_ticks(clk_rate, duty_ns, denom);
++		if (act > entire)
++			act = entire;
++
++		*out_div_m = m;
++		*out_prescal_k = k;
++		*out_entire = (u32)entire;
++		*out_act = (u32)act;
++		return 0;
++	}
++
++	return -EINVAL;
++}
++
++static int sun20i_pwm_apply(struct pwm_chip *chip, struct pwm_device *pwm,
++			    const struct pwm_state *state)
++{
++	struct sun20i_pwm_chip *sun20i = to_sun20i_pwm_chip(chip);
++	unsigned int ch = pwm->hwpwm;
++	unsigned int pair = ch / 2;
++	unsigned int partner = ch ^ 1;
++	u32 pccr, pcgr, per, pcr, ppr;
++	u32 cur_div_m, div_m, prescal_k, entire, act;
++	bool partner_enabled;
++	u64 clk_rate;
++	unsigned long flags;
++	int ret;
++
++	spin_lock_irqsave(&sun20i->lock, flags);
++
++	if (!state->enabled) {
++		per = readl(sun20i->base + SUN20I_PWM_PER);
++		per &= ~SUN20I_PWM_PER_EN(ch);
++		writel(per, sun20i->base + SUN20I_PWM_PER);
++
++		pcgr = readl(sun20i->base + SUN20I_PWM_PCGR);
++		pcgr &= ~SUN20I_PWM_PCGR_CLK_GATE(ch);
++		writel(pcgr, sun20i->base + SUN20I_PWM_PCGR);
++
++		spin_unlock_irqrestore(&sun20i->lock, flags);
++		return 0;
++	}
++
++	pccr = readl(sun20i->base + SUN20I_PWM_PCCR(pair));
++	per = readl(sun20i->base + SUN20I_PWM_PER);
++	partner_enabled = !!(per & SUN20I_PWM_PER_EN(partner));
++	cur_div_m = FIELD_GET(SUN20I_PWM_PCCR_DIV_M_MASK, pccr);
++	clk_rate = clk_get_rate(sun20i->clk_hosc);
++
++	ret = sun20i_pwm_calc_params(clk_rate, state->period, state->duty_cycle,
++				     cur_div_m, partner_enabled,
++				     &div_m, &prescal_k, &entire, &act);
++	if (ret) {
++		spin_unlock_irqrestore(&sun20i->lock, flags);
++		return ret;
++	}
++
++	if (!partner_enabled) {
++		pccr &= ~(SUN20I_PWM_PCCR_SRC_MASK | SUN20I_PWM_PCCR_DIV_M_MASK);
++		pccr |= FIELD_PREP(SUN20I_PWM_PCCR_SRC_MASK, SUN20I_PWM_PCCR_SRC_HOSC);
++		pccr |= FIELD_PREP(SUN20I_PWM_PCCR_DIV_M_MASK, div_m);
++		writel(pccr, sun20i->base + SUN20I_PWM_PCCR(pair));
++	}
++
++	pcgr = readl(sun20i->base + SUN20I_PWM_PCGR);
++	pcgr &= ~SUN20I_PWM_PCGR_CLK_BYPASS(ch);
++	pcgr |= SUN20I_PWM_PCGR_CLK_GATE(ch);
++	writel(pcgr, sun20i->base + SUN20I_PWM_PCGR);
++
++	/* Wait for any prior PPR shadow transfer to finish before updating */
++	readl_poll_timeout_atomic(sun20i->base + SUN20I_PWM_PCR(ch), pcr,
++				  !(pcr & SUN20I_PWM_PCR_PERIOD_RDY), 10, 1000);
++
++	pcr = readl(sun20i->base + SUN20I_PWM_PCR(ch));
++	pcr &= ~(SUN20I_PWM_PCR_PRESCAL_K_MASK | SUN20I_PWM_PCR_ACT_STA |
++		 SUN20I_PWM_PCR_MODE);
++	pcr |= FIELD_PREP(SUN20I_PWM_PCR_PRESCAL_K_MASK, prescal_k);
++	if (state->polarity == PWM_POLARITY_NORMAL)
++		pcr |= SUN20I_PWM_PCR_ACT_STA;
++	writel(pcr, sun20i->base + SUN20I_PWM_PCR(ch));
++
++	ppr = FIELD_PREP(SUN20I_PWM_PPR_ENTIRE_MASK, entire - 1) |
++	      FIELD_PREP(SUN20I_PWM_PPR_ACT_MASK, act);
++	writel(ppr, sun20i->base + SUN20I_PWM_PPR(ch));
++
++	per |= SUN20I_PWM_PER_EN(ch);
++	writel(per, sun20i->base + SUN20I_PWM_PER);
++
++	spin_unlock_irqrestore(&sun20i->lock, flags);
++	return 0;
++}
++
++static const struct pwm_ops sun20i_pwm_ops = {
++	.apply = sun20i_pwm_apply,
++	.get_state = sun20i_pwm_get_state,
++};
++
++static int sun20i_pwm_probe(struct platform_device *pdev)
++{
++	struct pwm_chip *chip;
++	struct sun20i_pwm_chip *sun20i;
++	int ret;
++
++	chip = devm_pwmchip_alloc(&pdev->dev, SUN20I_PWM_NUM_CHANNELS,
++				  sizeof(*sun20i));
++	if (IS_ERR(chip))
++		return PTR_ERR(chip);
++
++	sun20i = to_sun20i_pwm_chip(chip);
++	spin_lock_init(&sun20i->lock);
++
++	sun20i->base = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(sun20i->base))
++		return PTR_ERR(sun20i->base);
++
++	sun20i->clk_bus = devm_clk_get_enabled(&pdev->dev, "bus");
++	if (IS_ERR(sun20i->clk_bus))
++		return dev_err_probe(&pdev->dev, PTR_ERR(sun20i->clk_bus),
++				     "failed to get bus clock\n");
++
++	sun20i->clk_hosc = devm_clk_get_enabled(&pdev->dev, "hosc");
++	if (IS_ERR(sun20i->clk_hosc))
++		return dev_err_probe(&pdev->dev, PTR_ERR(sun20i->clk_hosc),
++				     "failed to get hosc clock\n");
++
++	sun20i->clk_apb = devm_clk_get_optional(&pdev->dev, "apb");
++	if (IS_ERR(sun20i->clk_apb))
++		return dev_err_probe(&pdev->dev, PTR_ERR(sun20i->clk_apb),
++				     "failed to get apb clock\n");
++
++	sun20i->rst = devm_reset_control_get_exclusive(&pdev->dev, NULL);
++	if (IS_ERR(sun20i->rst))
++		return dev_err_probe(&pdev->dev, PTR_ERR(sun20i->rst),
++				     "failed to get reset\n");
++
++	/* Deassert only (never assert) so U-Boot's active backlight stays lit */
++	ret = reset_control_deassert(sun20i->rst);
++	if (ret)
++		return dev_err_probe(&pdev->dev, ret,
++				     "failed to deassert reset\n");
++
++	chip->ops = &sun20i_pwm_ops;
++
++	return devm_pwmchip_add(&pdev->dev, chip);
++}
++
++static const struct of_device_id sun20i_pwm_dt_ids[] = {
++	{ .compatible = "allwinner,sun20i-d1-pwm" },
++	{ /* sentinel */ }
++};
++MODULE_DEVICE_TABLE(of, sun20i_pwm_dt_ids);
++
++static struct platform_driver sun20i_pwm_driver = {
++	.driver = {
++		.name = "sun20i-pwm",
++		.of_match_table = sun20i_pwm_dt_ids,
++	},
++	.probe = sun20i_pwm_probe,
++};
++module_platform_driver(sun20i_pwm_driver);
++
++MODULE_DESCRIPTION("Allwinner D1/T113 8-channel PWM driver");
++MODULE_LICENSE("GPL");

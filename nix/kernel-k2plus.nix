@@ -2,6 +2,7 @@
 , dtsFile
 , configFragment
 , mkbootimgScript
+, patchesDir ? null
 , kernelPkg ? pkgs.linux
 , wirelessRegdb ? pkgs.wireless-regdb
 }:
@@ -23,7 +24,9 @@ pkgs.stdenv.mkDerivation {
     pkgs.bison
     pkgs.flex
     pkgs.gnumake
+    pkgs.gnupatch
     pkgs.kmod
+    pkgs.lz4
     pkgs.openssl
     pkgs.perl
     pkgs.pkg-config
@@ -44,6 +47,15 @@ pkgs.stdenv.mkDerivation {
     export KBUILD_BUILD_USER=k2openklipper
     export KBUILD_BUILD_HOST=nix
     export KBUILD_BUILD_TIMESTAMP="1970-01-01"
+
+    # Apply minimal zero-fuzz kernel patches (T113 cpux PLL bypass + sun20i PWM)
+    ${pkgs.lib.optionalString (patchesDir != null) ''
+      for pf in ${patchesDir}/*.patch; do
+        [ -f "$pf" ] || continue
+        echo "Applying kernel patch: $(basename "$pf")"
+        patch -p1 --batch --forward --no-backup-if-mismatch -F 0 -i "$pf"
+      done
+    ''}
 
     # Install K2 Plus board DTS into mainline Allwinner DTS directory
     cp ${dtsFile} arch/arm/boot/dts/allwinner/sun8i-t113i-creality-k2plus.dts
@@ -67,9 +79,17 @@ pkgs.stdenv.mkDerivation {
       "CONFIG_ARM_PSCI_FW=y"
       "CONFIG_SMP=y"
       "CONFIG_PREEMPT=y"
+      "CONFIG_HZ_250=y"
+      "CONFIG_KERNEL_LZ4=y"
       "CONFIG_SUN20I_D1_CCU=y"
       "CONFIG_SUN20I_D1_R_CCU=y"
       "CONFIG_PINCTRL_SUN20I_D1=y"
+      "CONFIG_PWM_SUN20I=y"
+      "CONFIG_REGULATOR_PWM=y"
+      "CONFIG_CPUFREQ_DT=y"
+      "CONFIG_CPU_FREQ_DEFAULT_GOV_PERFORMANCE=y"
+      "CONFIG_CPU_FREQ_THERMAL=y"
+      "CONFIG_BACKLIGHT_PWM=y"
       "CONFIG_SERIAL_8250_DW=y"
       "CONFIG_SERIAL_8250_NR_UARTS=8"
       "CONFIG_SERIAL_8250_RUNTIME_UARTS=8"
@@ -78,6 +98,8 @@ pkgs.stdenv.mkDerivation {
       "CONFIG_SQUASHFS=y"
       "CONFIG_SQUASHFS_ZLIB=y"
       "CONFIG_SQUASHFS_ZSTD=y"
+      "CONFIG_SQUASHFS_FILE_DIRECT=y"
+      "CONFIG_SQUASHFS_DECOMP_MULTI_PERCPU=y"
       "CONFIG_OVERLAY_FS=y"
       "CONFIG_EXT4_FS=y"
       "CONFIG_BRCMFMAC=y"
@@ -87,6 +109,14 @@ pkgs.stdenv.mkDerivation {
       'CONFIG_EXTRA_FIRMWARE="regulatory.db regulatory.db.p7s"'
       "CONFIG_DWMAC_SUN8I=y"
       "CONFIG_REALTEK_PHY=y"
+      "CONFIG_TCP_CONG_BBR=y"
+      "CONFIG_DEFAULT_BBR=y"
+      "CONFIG_NET_SCH_FQ_CODEL=y"
+      "CONFIG_KERNEL_MODE_NEON=y"
+      "CONFIG_CRYPTO_AES_ARM_BS=y"
+      "CONFIG_CRYPTO_DEV_SUN8I_CE=y"
+      "CONFIG_CRYPTO_DEV_SUN8I_CE_HASH=y"
+      "CONFIG_CRYPTO_DEV_SUN8I_CE_TRNG=y"
       "CONFIG_FB_SIMPLE=y"
       "CONFIG_I2C_MV64XXX=y"
       "CONFIG_TOUCHSCREEN_GOODIX=y"
@@ -104,11 +134,26 @@ pkgs.stdenv.mkDerivation {
       "CONFIG_IKCONFIG=y"
       "CONFIG_IKCONFIG_PROC=y"
     )
+    FORBIDDEN_OPTS=(
+      "CONFIG_MFD_AXP20X=y"
+      "CONFIG_PINCTRL_SUN8I_H3=y"
+      "CONFIG_SUN8I_H3_CCU=y"
+      "CONFIG_PWM_SUN4I=y"
+      "CONFIG_SPI=y"
+      "CONFIG_RC_CORE=y"
+      "CONFIG_SQUASHFS_DECOMP_SINGLE=y"
+    )
     missing=0
     for opt in "''${REQUIRED_OPTS[@]}"; do
       if ! grep -Fxq "$opt" .config; then
         echo "ERROR: required kernel option missing from resolved .config: $opt" >&2
         grep -E "^#? ?''${opt%%=*}" .config >&2 || true
+        missing=1
+      fi
+    done
+    for opt in "''${FORBIDDEN_OPTS[@]}"; do
+      if grep -Fxq "$opt" .config; then
+        echo "ERROR: stripped kernel bloat re-enabled in resolved .config: $opt" >&2
         missing=1
       fi
     done

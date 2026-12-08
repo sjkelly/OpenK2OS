@@ -15,6 +15,8 @@
 #include <dt-bindings/gpio/gpio.h>
 #include <dt-bindings/interrupt-controller/irq.h>
 #include <dt-bindings/leds/common.h>
+#include <dt-bindings/pwm/pwm.h>
+#include <dt-bindings/thermal/thermal.h>
 
 / {
 	model = "Creality K2 Plus (Allwinner T113-i)";
@@ -145,16 +147,82 @@
 	};
 
 	/*
-	 * VDD-CPU is driven by PWM7 (kept at ~1.0V by U-Boot for 1.2 GHz).
-	 * Mainline 6.18 does not yet include pwm-sun20i, so keep it fixed.
+	 * VDD-CPU buck regulator feedback driven by PWM7 (PD22, 200 kHz,
+	 * active-low). Verified live against stock 5.4.61 hardware registers:
+	 * 0% active (HIGH) = 0.80 V, 100% active (LOW) = 1.15 V, 57% = 1.00 V.
+	 * With PWM_POLARITY_INVERSED, pwm_regulator_init_boot_on() safely
+	 * initializes to 100% (1.15 V) until cpufreq-dt selects the OPP voltage.
 	 */
 	reg_vdd_cpu: regulator-vdd-cpu {
-		compatible = "regulator-fixed";
+		compatible = "pwm-regulator";
+		pwms = <&pwm 7 5000 PWM_POLARITY_INVERTED>;
 		regulator-name = "vdd-cpu";
-		regulator-min-microvolt = <1000000>;
-		regulator-max-microvolt = <1000000>;
+		regulator-min-microvolt = <800000>;
+		regulator-max-microvolt = <1150000>;
+		regulator-settling-time-us = <4000>;
 		vin-supply = <&reg_vcc5v>;
 		regulator-always-on;
+		regulator-boot-on;
+	};
+
+	/*
+	 * Touchscreen LCD backlight (PWM5 on PF6 @ 10 kHz, active-low, plus
+	 * PF0 enable GPIO). Exposes /sys/class/backlight/backlight (0..255,
+	 * default 210 = ~82% matching stock) for HelixScreen dimming & sleep.
+	 */
+	backlight: backlight {
+		compatible = "pwm-backlight";
+		pwms = <&pwm 5 100000 PWM_POLARITY_INVERTED>;
+		enable-gpios = <&pio 5 0 GPIO_ACTIVE_HIGH>; /* PF0 = lcd_bl_en */
+		brightness-levels = <0 255>;
+		num-interpolated-steps = <255>;
+		default-brightness-level = <210>;
+	};
+
+	/*
+	 * T113-i CPU operating points (480..1200 MHz). Uses the conservative
+	 * worst-case stock a0 voltage envelope (900..1100 mV) so every T113-i
+	 * silicon bin runs stably at 1200 MHz without vendor nvmem bin tables.
+	 */
+	cpu_opp_table: opp-table-cpu {
+		compatible = "operating-points-v2";
+		opp-shared;
+
+		opp-480000000 {
+			opp-hz = /bits/ 64 <480000000>;
+			opp-microvolt = <900000>;
+			clock-latency-ns = <244144>;
+		};
+
+		opp-720000000 {
+			opp-hz = /bits/ 64 <720000000>;
+			opp-microvolt = <900000>;
+			clock-latency-ns = <244144>;
+		};
+
+		opp-912000000 {
+			opp-hz = /bits/ 64 <912000000>;
+			opp-microvolt = <950000>;
+			clock-latency-ns = <244144>;
+		};
+
+		opp-1008000000 {
+			opp-hz = /bits/ 64 <1008000000>;
+			opp-microvolt = <1000000>;
+			clock-latency-ns = <244144>;
+		};
+
+		opp-1104000000 {
+			opp-hz = /bits/ 64 <1104000000>;
+			opp-microvolt = <1050000>;
+			clock-latency-ns = <244144>;
+		};
+
+		opp-1200000000 {
+			opp-hz = /bits/ 64 <1200000000>;
+			opp-microvolt = <1100000>;
+			clock-latency-ns = <244144>;
+		};
 	};
 
 	/* USB0 VBUS (PF3, active-low) feeds the chamber UVC camera on EHCI0.
@@ -198,6 +266,22 @@
 
 	soc {
 		/*
+		 * Allwinner D1/T113 8-channel PWM controller (PWM5 = LCD
+		 * backlight on PF6, PWM7 = vdd-cpu regulator on PD22).
+		 */
+		pwm: pwm@2000c00 {
+			compatible = "allwinner,sun20i-d1-pwm";
+			reg = <0x02000c00 0x400>;
+			clocks = <&ccu CLK_BUS_PWM>, <&dcxo>, <&ccu CLK_APB0>;
+			clock-names = "bus", "hosc", "apb";
+			resets = <&ccu RST_BUS_PWM>;
+			pinctrl-0 = <&pwm5_pf6_pin>, <&pwm7_pd22_pin>;
+			pinctrl-names = "default";
+			#pwm-cells = <3>;
+			status = "okay";
+		};
+
+		/*
 		 * Allwinner D1/T113 SoC die thermal sensor (supported by
 		 * sun8i_thermal.c, not yet instantiated in upstream
 		 * sunxi-d1s-t113.dtsi).
@@ -222,8 +306,14 @@
 			thermal-sensors = <&ths>;
 
 			trips {
+				cpu_passive: cpu-passive {
+					temperature = <80000>;
+					hysteresis = <5000>;
+					type = "passive";
+				};
+
 				cpu_hot: cpu-hot {
-					temperature = <85000>;
+					temperature = <90000>;
 					hysteresis = <5000>;
 					type = "hot";
 				};
@@ -234,6 +324,14 @@
 					type = "critical";
 				};
 			};
+
+			cooling-maps {
+				map0 {
+					trip = <&cpu_passive>;
+					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+							 <&cpu1 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
 		};
 	};
 };
@@ -241,11 +339,15 @@
 &cpu0 {
 	enable-method = "psci";
 	cpu-supply = <&reg_vdd_cpu>;
+	operating-points-v2 = <&cpu_opp_table>;
+	#cooling-cells = <2>;
 };
 
 &cpu1 {
 	enable-method = "psci";
 	cpu-supply = <&reg_vdd_cpu>;
+	operating-points-v2 = <&cpu_opp_table>;
+	#cooling-cells = <2>;
 };
 
 &ccu {
@@ -316,6 +418,16 @@
 		       "PE5", "PE6", "PE7", "PE8", "PE9", "PE10";
 		function = "emac";
 		drive-strength = <20>;
+	};
+
+	pwm5_pf6_pin: pwm5-pf6-pin {
+		pins = "PF6";
+		function = "pwm5";
+	};
+
+	pwm7_pd22_pin: pwm7-pd22-pin {
+		pins = "PD22";
+		function = "pwm7";
 	};
 
 	/* Hold AP6256 Bluetooth core cleanly in reset (PG14, matching stock 5.4)
