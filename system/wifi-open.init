@@ -71,6 +71,9 @@ start_service() {
 
     mkdir -p "$WPA_SOCK"
     ip link set "$IFACE" up 2>/dev/null || ifconfig "$IFACE" up 2>/dev/null || true
+    if command -v iw >/dev/null 2>&1; then
+        iw dev "$IFACE" set power_save off 2>/dev/null || true
+    fi
 
     TASKSET=""
     [ -x /usr/bin/taskset ] && TASKSET="/usr/bin/taskset 0x1"

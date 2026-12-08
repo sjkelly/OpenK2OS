@@ -33,7 +33,7 @@
 
 	chosen {
 		stdout-path = "serial0:115200n8";
-		bootargs = "clk_ignore_unused console=tty0 console=ttyS0,115200 loglevel=4 panic=10 root=/dev/mmcblk0p7 rootfstype=squashfs rootwait init=/init partitions=boot-resource@mmcblk0p1:env@mmcblk0p2:env-redund@mmcblk0p3:bootA@mmcblk0p4:bootB@mmcblk0p5:rootfsA@mmcblk0p6:rootfsB@mmcblk0p7:dsp0@mmcblk0p8:private@mmcblk0p9:rootfs_data@mmcblk0p10:rvA@mmcblk0p11:rvB@mmcblk0p12:rv_data@mmcblk0p13:UDISK@mmcblk0p14 cma=16M boot_type=2 gpt=1";
+		bootargs = "clk_ignore_unused console=tty0 console=ttyS0,115200 loglevel=4 panic=10 brcmfmac.roamoff=1 root=/dev/mmcblk0p7 rootfstype=squashfs rootwait init=/init partitions=boot-resource@mmcblk0p1:env@mmcblk0p2:env-redund@mmcblk0p3:bootA@mmcblk0p4:bootB@mmcblk0p5:rootfsA@mmcblk0p6:rootfsB@mmcblk0p7:dsp0@mmcblk0p8:private@mmcblk0p9:rootfs_data@mmcblk0p10:rvA@mmcblk0p11:rvB@mmcblk0p12:rv_data@mmcblk0p13:UDISK@mmcblk0p14 cma=16M boot_type=2 gpt=1";
 		#address-cells = <1>;
 		#size-cells = <1>;
 		ranges;
@@ -316,6 +316,15 @@
 		       "PE5", "PE6", "PE7", "PE8", "PE9", "PE10";
 		function = "emac";
 		drive-strength = <20>;
+	};
+
+	/* Hold AP6256 Bluetooth core cleanly in reset (PG14, matching stock 5.4)
+	 * so BT never floats or contends for the shared Wi-Fi/BT RF switch. */
+	bt-rst-hog {
+		gpio-hog;
+		gpios = <6 14 GPIO_ACTIVE_HIGH>; /* PG14 */
+		output-low;
+		line-name = "bt-rst";
 	};
 };
 

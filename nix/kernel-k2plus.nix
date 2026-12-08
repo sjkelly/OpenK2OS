@@ -3,6 +3,7 @@
 , configFragment
 , mkbootimgScript
 , kernelPkg ? pkgs.linux
+, wirelessRegdb ? pkgs.wireless-regdb
 }:
 
 let
@@ -51,9 +52,12 @@ pkgs.stdenv.mkDerivation {
         >> arch/arm/boot/dts/allwinner/Makefile
     fi
 
-    # Base sunxi_defconfig + K2 Plus fragment
+    # Base sunxi_defconfig + K2 Plus fragment + built-in signed wireless-regdb
+    # (7.3 KiB, enables cfg80211 country=US / 5 GHz active scan before /overlay mounts)
     make sunxi_defconfig
     scripts/kconfig/merge_config.sh -m .config ${configFragment}
+    bash scripts/config --set-str EXTRA_FIRMWARE "regulatory.db regulatory.db.p7s"
+    bash scripts/config --set-str EXTRA_FIRMWARE_DIR "${wirelessRegdb}/lib/firmware"
     make olddefconfig
 
     # Guardrail: fail the build immediately if any critical driver/option dropped out
@@ -78,6 +82,9 @@ pkgs.stdenv.mkDerivation {
       "CONFIG_EXT4_FS=y"
       "CONFIG_BRCMFMAC=y"
       "CONFIG_BRCMFMAC_SDIO=y"
+      "CONFIG_RFKILL=y"
+      "# CONFIG_CFG80211_DEFAULT_PS is not set"
+      'CONFIG_EXTRA_FIRMWARE="regulatory.db regulatory.db.p7s"'
       "CONFIG_DWMAC_SUN8I=y"
       "CONFIG_REALTEK_PHY=y"
       "CONFIG_FB_SIMPLE=y"
