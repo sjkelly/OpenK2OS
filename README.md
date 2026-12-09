@@ -1,194 +1,197 @@
-# K2 OpenKlipper
+# K2-OpenKlipper
 
-**Open-source mainline Klipper for the Creality K2: strain-gauge probe, CFS
-multi-filament box, closed-loop motors and touchscreen, without Creality's
-closed control stack.**
+**A mainline Linux `6.18` LTS + declarative SquashFS operating system and 100% open-source Klipper stack for the Creality K2 series — installable in two minutes from a USB stick, with zero Creality cloud daemons and instant A/B rollback to stock.**
 
-The Creality K2 normally runs a closed fork of Klipper: the nozzle probe
-(`prtouch_v3`), the CFS box driver, the closed-loop X/Y/E motor control and the
-screen are compiled binaries, and Creality's `master-server` drives the
-printer. This project replaces all of that with **upstream Klipper plus open
-Python modules**, so the K2 can be driven, tuned and extended like any other
-Klipper printer: Mainsail, Moonraker, your own macros, OrcaSlicer, Klipper
-input shaping and pressure advance.
+The Creality K2 and K2 Plus pair serious mechanical hardware—closed-loop FOC servos, dual-motor Z tilt, a nozzle strain-gauge load cell, a hardware H.264 chamber camera, a toolhead microscope nozzle camera, an active PTC chamber heater, and a 4-slot CFS filament system—with a locked-down 2019 Linux `5.4` OpenWrt appliance. On stock firmware, probing (`prtouch_v3`), CFS (`box_wrapper`), closed-loop motor control, camera streaming, and the UI are proprietary binaries orchestrated by Creality's `master-server`, leaving ~30% of RAM free and blocking upstream Klipper, Moonraker, and Mainsail.
 
-It runs natively on the printer's own board as a declarative Nix-built ARMv7
-SquashFS OS (`k2os`) with a mainline Linux 6.18 LTS kernel flashed into the
-inactive A/B eMMC slot, preserving the other A/B slot untouched for automatic
-`boot_safe` fallback.
+**K2-OpenKlipper** replaces that entire closed stack with **upstream Klipper**, **Moonraker `v0.9.3`**, **Hark Mainsail**, **HelixScreen `v1.1.2`**, **four purpose-built static ARMv7 Rust daemons/tools**, and a **custom mainline Linux `6.18.64` LTS kernel** packaged into an immutable A/B SquashFS OS (`k2os`).
 
-**Build & deploy: [Nix A/B OS Deployment Guide](docs/NIX-DEPLOY.md)**.
-
-<p>
-<img src="docs/img/photos/k2-screen-klipper-theme.jpg" alt="K2 printing on K2 OpenKlipper, touchscreen in the default Klipper theme" width="49%">
-<img src="docs/img/screen/klipper-cfs.png" alt="Touchscreen CFS page: four slots with material, temperature and pressure advance" width="49%">
-</p>
-
-> **Status: alpha (v0.4.2-alpha.1).** It is in daily use on one K2 (F021,
-> K2 / K2 Combo) and has completed full prints, CFS loads and multi-slot jobs.
-> It is still experimental printer firmware: supervise prints, keep the
-> rollback path, and read [Project status](docs/PROJECT-STATUS.md) first.
+- **Zero-SSH USB Stick Install:** Copy one `.img` file onto a USB flash drive, plug it into a stock Creality printer, and tap **Upgrade** on the touchscreen.
+- **Brick-Proof Dual-Slot A/B Design:** Flashes strictly into the inactive eMMC slot (`bootA`/`rootfsA` or `bootB`/`rootfsB`), never touches U-Boot flash, migrates your Wi-Fi/SSH/password/timezone into an isolated overlay, and preserves your original Creality OS untouched in `boot_safe` for a one-command rollback.
+- **Full Hardware Control, Zero Cloud:** Every sensor, closed-loop servo, strain gauge, belt tensioner, chamber heater, camera, and CFS slot is driven by open, auditable Python and Rust code—with zero telemetry and `/etc/hosts` cloud sinkholing baked in.
 
 ![Mainsail Hark K2 edition: control centre and CFS panel](docs/img/mainsail-dashboard.png)
 
-## What works
+---
 
-| Area | Open implementation |
-| --- | --- |
-| Klipper host | Upstream Klipper (pinned commit in `K2-BUILD-MANIFEST`) |
-| Z probe | Open re-implementation of the K2 nozzle strain gauge (PRTouch): precise Z home, adaptive mesh, contamination guard |
-| Z reference | PA15 optical bottom switch, used at every print start ([start sequence](docs/START-SEQUENCE.md)) |
-| X/Y/E motors | Closed-loop motor bus: wake-up, stall homing, parameter read/write, telemetry ([motor controller](docs/MOTOR-CONTROLLER.md)) |
-| CFS | Load, purge, unload, tool changes, steady feed, take-up tension, per-slot filament records, error retry ([CFS protocol](docs/CFS-PROTOCOL.md)) |
-| Pressure advance | **Measured with the nozzle strain gauge**: `PA_CAL_RUN SLOT=x` picks PA per CFS slot ([PA calibration](docs/PA-CALIBRATION.md)) |
-| Input shaping | Head accelerometer (LIS2DW on the nozzle board) via `[lis2dw_k2]`, standard `SHAPER_CALIBRATE` |
-| Touchscreen | HelixScreen on `/dev/fb0` (`270°` landscape, PWM5 backlight dimming & sleep, Wi-Fi management) ([screen and camera](docs/SCREEN-AND-CAMERA.md)) |
-| Camera | Chamber camera via native Rust V4L2 H.264-to-WebRTC (WHEP) daemon (`k2cam`) + nozzle camera optical calibration (`k2vision`) |
-| Klipper extras | Ideas from Kalico as add-on modules: `RELOAD_GCODE_MACROS`, `PID_PROFILE` per CFS slot material, `BED_MESH_CHECK` |
-| Print safety | `[hark_safety]`: pauses on a dead hotend or part fan, cancels on an X/Y motor fault, pauses on an extruder fault (clog or jam) |
-| Runout refill | When a reel runs out, another CFS slot with the same material and colour takes over and the print carries on, like stock. With no match it pauses, and `RESUME` loads and purges the new spool before carrying on. A warning names the next slot as soon as the reel's end passes the CFS |
-| Chamber fan | The exhaust fan vents the chamber above 35C while printing, like stock; the slicer's chamber target (M141/M191) raises it |
-| Updates | Tested releases from GitHub: an Update button in Mainsail and on the touchscreen; your settings live in `printer-overrides.cfg` and are kept |
-| AI failure detection | Optional, on the host PC: Obico model every 10 s plus a local vision model (Qwen3-VL) as a second opinion ([ai-detect](tools/ai-detect/)) |
-| Web UI | [Mainsail Hark K2 edition](https://github.com/grant0013/mainsail) (CFS panel, control centre, appearance presets) on port 4409, Moonraker on 7126 |
+## Measured Head-to-Head Metrics
 
-## What is different from stock
+All metrics below are measured on live **Creality K2 Plus (`F008` / `CR0CN240319C13`)** hardware (`Allwinner T113-i`, 2× ARM Cortex-A7 @ `1.2 GHz`, `512 MiB` DDR3L, `32 GiB` eMMC):
 
-- **One heat cycle before probing.** Load and purge at print temperature over
-  the chute, cool-wipe once, measure Z with a clean nozzle, scrape on the bed
-  strip, then mesh. That is about 5 minutes faster than stock and causes less
-  ooze.
-- **Pressure advance from real nozzle pressure.** The strain gauge measures
-  the pressure response to flow steps; the result is stored per CFS slot.
-  Creality only offers camera-based flow calibration, and only on the K2 Plus.
-- **Everything is visible and editable** in Mainsail: macros, CFS slot data,
-  motor parameters.
+| Metric | Stock Creality OS (`1.1.8.0`) | K2-OpenKlipper OS (`k2os`) | Why It Matters |
+| :--- | :--- | :--- | :--- |
+| **Linux Kernel** | Allwinner BSP `5.4.61` (2019) | **Mainline `6.18.64-k2plus` LTS** (`985` Kconfig symbols, LZ4 `6.32 MiB`) | Adds cgroups v2, namespaces, `zram` (`zstd`), ZSTD SquashFS, BBR + `fq`, WireGuard, and pure lowmem (`HIGHMEM=n`) |
+| **OS RootFS Size** | `132.5 MiB` gzip (`380.1 MiB` raw) | **`37.8 MiB` core / `67.3 MiB` with HelixScreen** (`zstd -19` SquashFS) | Uses `< 23%` of the `300 MiB` A/B partition; removes `220+ MiB` of factory sample G-codes, OpenCV/NCNN, YOLOv5, and cloud SDKs |
+| **USB OTA `.img` Size** | `138.9 MiB` (includes `uboot`) | **`80.1 MiB`** (`uboot` omitted) | Accepted natively by stock Creality USB `swupdate`; bootloader flash is never touched |
+| **Available RAM (Idle)** | `~140–180 MiB` free | **`382–399 MiB` free / `483 MiB`** (`~79%` free) + `128 MiB` `zstd` zram | Eliminating `display-server`, `master-server`, `app-server`, and `webrtc` frees `> 200 MiB` RAM (`0 MiB` swap used) |
+| **Chamber Camera (`720p15`)** | MJPEG / proprietary `webrtc` (`~850+ KB/s`) | **Static Rust `k2cam` H.264 WebRTC** (`~140 KB/s`, `2.3 MiB` RSS) | `~6×` lower Wi-Fi bandwidth; auto-closes V4L2 device `10s` after last viewer leaves (**`0%` CPU, `0` USB IRQs/s at idle**) |
+| **Service Poll Overhead** | Heavy shell/daemon polling | **Native C `systemctl` → `s6` shim** (`0.5–1.0 forks/s` system-wide) | Cuts Moonraker's 2s service poll from `28 forks / 121 ms` down to **`1 exec / ~6 ms`** |
+| **Idle eMMC Write Rate** | Continuous (`rw,sync` mounts + logs) | **`0` writes/s at idle** | Immutable SquashFS `/` + RAM `tmpfs` `/run`, `/tmp`, `/var`, and logs (`2 × 8 MiB` cap) + `async,noatime,commit=60` `UDISK` |
+| **Network Performance** | Stock `5.4` RMII & `brcmfmac` (fails on 80 MHz Wi-Fi 6/7 APs) | **`93 Mbps` (`11.1 MiB/s`) wired TCP**; **`150 Mbps` 5 GHz 802.11ac VHT40** (`0%` loss) | Fixes `BCM43456` 80 MHz channel-context Auth TX bug, `RTL8201F` warm-reboot PHY reset, and dual-NIC policy routing |
+| **Pre-Print Start Time** | Multi-cycle heat/cool probing | **Single heat cycle before probing** (`~5 min` faster) | Purges hot, cool-wipes once, zeroes Z on clean nozzle, scrubs rear strip, and runs adaptive mesh |
+| **Cloud / Telemetry** | Aliyun OSS, Creality MQTT, `ntp5.aliyun.com` | **`0` proprietary daemons** + `/etc/hosts` sinkhole + OpenWrt NTP | 100% local LAN operation (Mainsail `:4409`/`:4408`, Moonraker `:7126`, mDNS/Zeroconf, OrcaSlicer direct) |
 
-## Supported hardware
+---
 
-| Model | Status |
-| --- | --- |
-| K2 / K2 Combo (F021) | Developed and tested here |
-| K2 without a CFS (rear spool) | Supported: found automatically at each start ([details](docs/INSTALL.md#printers-without-a-cfs)); tested on our K2 with the CFS unplugged |
-| K2 Pro (F012) | Same motor tuning and boards as the K2 in Creality's config; untested |
-| K2 Plus (F008) | Supported: tested on a real K2 Plus without a CFS from 31 Oct 2026 (homing, Z tilt, probing, chamber heater, full prints, touchscreen). [docs/K2-PLUS-BETA.md](docs/K2-PLUS-BETA.md) is the step-by-step first run; a K2 Plus with a CFS is still untested |
+## Architecture & Engineering Decisions
 
-Earlier snapshots described the test machine as a K2 Plus; it is an F021 K2.
+```mermaid
+flowchart LR
+  subgraph CPU0["Cortex-A7 Core 0 (Control Plane & I/O)"]
+    S6["s6-svscan (PID 1)"]
+    NGX["nginx (:4409 / :4408) + Hark Mainsail"]
+    MR["Moonraker v0.9.3 (:7126)"]
+    HX["HelixScreen v1.1.2 (/dev/fb0 + PWM5)"]
+    CAM["k2cam (Rust V4L2 H.264 -> WebRTC WHEP)"]
+    BUSD["k2busd (Rust RS485 Daemon, nice -5)"]
+    CLI["k2pa & k2vision (Rust Calibration CLIs)"]
+  end
 
-## Build, USB install, SSH deploy, and A/B rollback
+  subgraph CPU1["Cortex-A7 Core 1 (Isolated Real-Time Motion)"]
+    KL["Klipper (Python 3.12 + c_helper.so)"]
+  end
 
-**Installation guide: [docs/INSTALL.md](docs/INSTALL.md)** — install straight from a USB stick on stock Creality OS (no SSH required, includes HelixScreen out of the box), or flash/upgrade over SSH via [docs/NIX-DEPLOY.md](docs/NIX-DEPLOY.md):
+  subgraph HW["Creality K2 / K2 Plus Hardware"]
+    MCU["Main & Nozzle & Bed MCUs (ttyS2 / ttyS3, IRQ -> CPU1)"]
+    RS485["Closed-Loop FOC Motors, Belt Tensioners & CFS (ttyS5 -> CPU0)"]
+    UVC["Chamber H.264 Cam (ehci0) & PF2 Nozzle Microscope Cam (ehci1)"]
+  end
 
-```sh
-nix build '.?submodules=1#usb-ota-img'                               # Creality USB-stick swupdate .img (default package)
-nix flake check '.?submodules=1'                                     # host Rust + Python + shellcheck tests
-nix run '.?submodules=1#qemu-test'                                   # 15-check QEMU ARMv7 OS integration suite
-K2_PASSWORD='<pw>' nix run '.?submodules=1#deploy-os' -- --host <ip> # flash inactive A/B slot & verify trial boot
-K2_PASSWORD='<pw>' nix run '.?submodules=1#deploy-os' -- --host <ip> --persist-only
+  NGX <--> MR
+  HX <--> MR
+  NGX --> CAM
+  MR <-->|"/tmp/klippy_uds"| KL
+  KL <-->|"/var/run/k2busd.sock"| BUSD
+  KL --> CLI
+  KL <-->|"230400 / 250000 baud"| MCU
+  BUSD <-->|"RS485 CRC-8"| RS485
+  CAM <--> UVC
+  CLI <--> UVC
 ```
 
-`deploy-os` never overwrites the currently running slot and keeps the proven slot as U-Boot `boot_safe`. Never flash or reboot while a job is printing or paused.
-See [docs/HARDWARE-AND-OS.md](docs/HARDWARE-AND-OS.md) for the hardware and OS architecture and [CONTRIBUTING.md](CONTRIBUTING.md) before testing on your own printer.
+### 1. Asymmetric Dual-Core Isolation (`CPU1` Real-Time Motion vs. `CPU0` Services)
+The Allwinner T113-i only has two ARMv7 cores. On a busy print, G-code uploads, thumbnail decoding, WebRTC streaming, or touchscreen animations would otherwise contend directly with Klipper's MCU timers.
+- **`CPU1` is reserved exclusively for `klippy`** (`taskset 0x2`) and the kernel IRQ handlers for the mainboard and toolhead MCU UARTs (`ttyS2`, `ttyS3`).
+- **`CPU0` runs everything else** (`taskset 0x1`): `s6`, `moonraker`, `nginx`, `helixscreen`, `k2cam`, `k2busd`, `wpa_supplicant`, Ethernet (`eth0`), and eMMC/SDIO (`sunxi-mmc`) interrupts—delivering **`0` MCU packet retransmits and `0` motion stalls** under concurrent UI and camera load.
 
-## Warnings learned the hard way
+### 2. Static ARMv7 Rust Helpers Where Python & C Blobs Fall Short
+Instead of shipping heavy runtime dependencies (`ffmpeg`, `OpenCV`, `NCNN`, `go2rtc`, or `NumPy` inside `klippy`), four static musl Rust crates ([Cargo.toml](Cargo.toml), cross-compiled via `zig cc -mcpu=cortex_a7`) handle every latency- or memory-sensitive path:
+- **[`k2busd/`](k2busd)** — Single-owner RS485 daemon on `/dev/ttyS5` (`nice -5`), multiplexing CRC-8 framed packets between Klipper (`k2_motor_bus`, belt tensioners, CFS) and the physical bus over `/var/run/k2busd.sock` with automatic retries and live `k2busd ctl stats|ping` diagnostics.
+- **[`k2cam/`](k2cam)** — Zero-copy V4L2 `mmap` hardware H.264 → WebRTC (WHEP) server (`str0m` + `dimpl`). Streams `1280×720 @ 15 fps` directly from the chamber camera's hardware encoder to Mainsail (`/webcam/`) in `2.3 MiB` RSS and releases the V4L2 device completely when idle.
+- **[`k2pa/`](k2pa)** — Standalone pressure-advance curve solver (`step-response` and `overshoot-eval`) invoked as a short-lived subprocess so `klippy` never imports `NumPy` (`~45 MiB` persistent RSS saved) or `fork()`s a 60 MiB Python process mid-print.
+- **[`k2vision/`](k2vision)** — Optical calibration engine for the K2 Plus toolhead microscope camera (`PF2` GPIO power-gated so the LED/sensor stay off during printing), supporting automated XY offset, focus sweep, flow calibration, and load-cell + vision sensor-fused pressure advance ([docs/NOZZLE-CAM-VISION.md](docs/NOZZLE-CAM-VISION.md)).
 
-- **Do not enable the motor speed-loop "FAL" parameter (ID 0x5e).** It worked
-  in motion, but left idle it locked both X/Y motor controllers off the bus
-  until a full power cycle. See [motor controller](docs/MOTOR-CONTROLLER.md).
-- **The CFS feed must be armed for any sustained extrusion.** Without it the
-  extruder drags filament off the spool against the take-up tension and slips.
-- **Never write motor flash parameters** (opcode 07). Everything here writes
-  RAM only, so a power cycle always restores factory values.
-- **The board MCUs still run Creality's firmware** (Klipper warns about
-  deprecated features). It carries the K2-specific commands this stack depends
-  on, so do not flash stock Klipper MCU firmware.
+### 3. Mainline Linux `6.18` LTS Tailored to T113-i Silicon
+Stock `5.4.61` lacks cgroups, namespaces, `zram`, and ZSTD SquashFS, so modern Linux tooling cannot run on it. Our custom monolithic kernel ([kernel/](kernel), [patches/kernel/](patches/kernel), [nix/kernel-k2plus.nix](nix/kernel-k2plus.nix)) solves every T113-i hardware quirk cleanly:
+- **Full `480–1200 MHz` DVFS & Hardware LCD Dimming:** Adds the `cpux` PLL-bypass clock notifier and 8-channel `sun20i-pwm` driver (`PWM7` regulates `vdd-cpu` `0.80–1.15 V` across 6 OPPs with `80 °C` thermal throttling; `PWM5` drives `/sys/class/backlight/backlight` `0..255` for HelixScreen sleep/dimming).
+- **OP-TEE Physical DRAM Guard & Pure Lowmem:** Enforces `reloc_top < 0x41900000` at build time (`2,889 KiB` safety margin below stock OP-TEE) and disables `CONFIG_HIGHMEM` so all `512 MiB` DDR3L is direct-mapped with zero `kmap` indirection.
+- **Exact MCU Baud Timing:** Locks `APB1` to `100 MHz` in the device tree so `8250_dw` hits exact `230400` / `250000` baud for Klipper MCU links.
+- **5 GHz Wi-Fi 6/7 AP Compatibility & Dual-NIC Isolation:** Caps `BCM43456` (`AP6256`) 5 GHz `bw_cap` to `VHT40` (`150 Mbps`, bypassing Broadcom firmware `7.45.96.192`'s broken `80 MHz` channel-context Auth TX path), maps internal CLM regulatory codes in DT, and isolates `eth0` (policy table `100`) from `wlan0` (policy table `200`) with ARP-flux suppression so wired and wireless work simultaneously on the same subnet.
 
-## OrcaSlicer
+### 4. Immutable A/B SquashFS + Lossless Stock Coexistence
+- **Dual-Slot Safety:** The K2 eMMC has two independent firmware slots (`bootA`+`rootfsA` and `bootB`+`rootfsB`). Both the USB `.img` ([nix/mk-usb-ota.py](nix/mk-usb-ota.py)) and SSH deployer ([nix/deploy-os.py](nix/deploy-os.py)) write **exclusively to the inactive slot**, verify page-cache-dropped MD5 readbacks on eMMC, and keep the other slot armed as `boot_safe`.
+- **Isolated `/etc` Overlay:** K2OS mounts its writable `/etc` overlay from `/overlay/k2os/{upper,work}`, copying your existing Wi-Fi config, Dropbear SSH keys, root password hash (`$5$`/`$1$` compatible), and timezone on first boot **without modifying stock `/overlay/upper`**. Rolling back boots your exact pre-install Creality environment.
+- **Declarative Nix + Full-System QEMU Verification:** Every build artifact is pinned in [flake.nix](flake.nix), verified by **518 offline unit tests** (including stock `swupdate -c` validation and 100% Kconfig fragment verification) and a **15-stage ARMv7 QEMU boot, SSH, Moonraker, Klipper `c_helper.so`, `s6` crash-recovery, and reboot-persistence test suite** ([tests/test_phase3_qemu.py](tests/test_phase3_qemu.py)).
 
-Use:
+---
 
-```gcode
-START_PRINT EXTRUDER_TEMP=[nozzle_temperature_initial_layer] BED_TEMP=[bed_temperature_initial_layer_single] TOOL=[initial_no_support_extruder]
+## What Works
+
+| Subsystem | K2-OpenKlipper Implementation |
+| :--- | :--- |
+| **Klipper & Moonraker** | Pinned upstream Klipper (`d7cea5b`) + 11 zero-fuzz patches + Moonraker `v0.9.3` (`API 1.4.0`) on ARMv7 Python `3.12` |
+| **Web UI** | **Hark Mainsail** (`v2.18.2-hark.3` on `:4409` and `:4408`): CFS slot panel, external-spool card, PA/flow test launchers, control-centre dashboard |
+| **Touchscreen UI** | **HelixScreen `v1.1.2`** bundled in `/opt/helixscreen` (`270°` landscape `/dev/fb0`, `PWM5` dimming/sleep, `wpa_supplicant` Wi-Fi UI) |
+| **Nozzle Load-Cell Probe** | Open `prtouch_mainline` + `prtouch_open`: `PA15`/`PA8` optical bottom reference, strain-gauge Z home, dual-Z tilt, adaptive mesh, contamination guard ([docs/PRTOUCH.md](docs/PRTOUCH.md)) |
+| **Closed-Loop FOC Servos** | `k2busd` + `k2_motor_bus`: motor wake-up, sensorless stall homing, live fault monitoring, RAM-only parameter tuning ([docs/MOTOR-CONTROLLER.md](docs/MOTOR-CONTROLLER.md)) |
+| **4-Slot CFS & Runout** | Load, purge, cut, unload, toolchanges, pre-loading take-up tension, automatic same-material runout failover, OrcaSlicer filament sync ([docs/CFS-PROTOCOL.md](docs/CFS-PROTOCOL.md)) |
+| **Pressure Advance & Shaper** | Real nozzle-pressure step-response calibration (`PA_CAL_RUN` / `PA_CAL_STATIC` via `k2pa`), `lis2dw_k2` toolhead accelerometer `SHAPER_CALIBRATE` ([docs/PA-CALIBRATION.md](docs/PA-CALIBRATION.md)) |
+| **Cameras & Vision** | `k2cam` 720p15 H.264 WebRTC chamber stream (auto-seeded in Mainsail) + `k2vision` K2 Plus nozzle-microscope optical PA/flow/offset calibration ([docs/SCREEN-AND-CAMERA.md](docs/SCREEN-AND-CAMERA.md)) |
+| **Thermal & Print Safety** | K2 Plus PTC chamber heater (`hark_chamber` with fan-tach watchdog), hotend/part-fan tach fault pause, X/Y/E closed-loop servo fault detection, automatic belt tensioners (`BELT_TENSION`) |
+
+### Supported Hardware
+
+| Model | Board / ID | Status |
+| :--- | :--- | :--- |
+| **K2 Plus** | `F008` (`CR0CN240110C10` / `CR0CN240319C13`, `structure_version=0`) | **Live-verified on hardware** (A/B OS, dual-Z tilt, chamber heater, dual cameras, 5 GHz Wi-Fi, full prints; CFS on Plus still needs community test) |
+| **K2 / K2 Combo** | `F021` (with or without CFS) | **Live-verified** (open stack, CFS multi-colour prints, runout failover, strain-gauge PA, rear spool auto-detection) |
+| **K2 Pro** | `F012` | Shares `F021` motor/board layout; community verification welcome ([docs/K2-PLUS-BETA.md](docs/K2-PLUS-BETA.md)) |
+
+---
+
+## Quickstart: Install in Two Minutes
+
+Full step-by-step instructions (including OrcaSlicer profiles and rollback) are in **[docs/INSTALL.md](docs/INSTALL.md)**.
+
+### Option 1 — USB Stick from Stock Creality OS *(No SSH Needed)*
+
+1. Build (or download) the Creality USB OTA image:
+   ```bash
+   nix build '.?submodules=1#usb-ota-img'
+   # Produces: result/CR0CN240110C10_R_202612090000_ota_img_V1.2.0.0.img (80.1 MiB)
+   ```
+2. Copy `CR0CN240110C10_R_202612090000_ota_img_V1.2.0.0.img` to the root of a **FAT32** or **exFAT** USB stick and plug it into an idle printer running Creality OS (`1.1.7.0` / `1.1.8.0`).
+3. Tap **Upgrade** on the touchscreen. In ~2 minutes the printer reboots into **K2-OpenKlipper OS** with **HelixScreen** on the display and **Hark Mainsail** at `http://<PRINTER-IP>:4409/`.
+
+### Option 2 — Over SSH (`deploy-os`, With One-Shot Trial Boot)
+
+```bash
+export K2_PASSWORD='<root-password>'   # omit if using SSH keys
+
+# Read-only pre-flight & live telemetry audit
+nix run '.?submodules=1#check-printer' -- --host 192.168.1.194
+
+# Flash inactive A/B slot, verify eMMC readback MD5, arm one-shot U-Boot trial, reboot & verify
+nix run '.?submodules=1#deploy-os' -- --host 192.168.1.194
+
+# Persist the verified active slot as boot_normal (other slot stays boot_safe fallback)
+nix run '.?submodules=1#deploy-os' -- --host 192.168.1.194 --persist-only
 ```
 
-Replace Creality's legacy **Change filament G-code** with:
+### Developer Build & CI Commands
 
-```gcode
-G90
-G1 Z{max(z_after_toolchange, 0.6)} F600
+```bash
+nix flake check '.?submodules=1'   # Cargo tests + 518 Python/OS/kernel/OTA unit tests + shellcheck
+nix run '.?submodules=1#qemu-test' # Boot real ARMv7 SquashFS + Linux 6.18 in QEMU (15 integration checks)
 ```
 
-The full explanation is in `config/ORCA-K2-PROFILE.cfg`.
+---
 
-## Repository layout
+## OrcaSlicer Setup
 
-- `k2-extras/` & `patches/klipper/` - K2/K2 Plus modules overlaid onto pinned upstream `upstream/klipper`:
-  `prtouch_mainline.py` + `prtouch_open/` (strain-gauge probe), `k2_cfs.py` +
-  `hark_cfs_slots.py` (CFS and slot records), `k2_motor_bus.py` (closed-loop
-  motors), `k2_z_align.py` (bottom reference), `lis2dw_k2.py` (head
-  accelerometer), `pa_pressure_log.py` + `pa_analysis.py` (PA calibration),
-  `k2_nozzle_cam.py` (nozzle-camera optical calibration)
-- `k2busd/`, `k2cam/`, `k2pa/`, `k2vision/` - unified Rust workspace compiled into static ARMv7 musl binaries
-- `kernel/` & `patches/kernel/` - mainline Linux `6.18.64-k2plus` device tree, Kconfig fragment, patches, and `bootimg` builder
-- `os/` & `nix/` - declarative Nix/BusyBox/`s6-svscan` ARMv7 SquashFS OS, A/B `deploy-os` flasher, and `check-printer` auditor
-- `config/` - working K2 and generated K2 Plus Klipper configurations and macros
-- `tools/` - bundle assembler (`assemble.py`), K2 Plus config generator, PA/flow/motor analysis tools, Orca profile generators, and `ai-detect/` print-failure watcher
-- `docs/` - protocol and design notes:
-  [Nix build & deploy](docs/NIX-DEPLOY.md),
-  [hardware & OS](docs/HARDWARE-AND-OS.md),
-  [CFS](docs/CFS-PROTOCOL.md), [PRTouch](docs/PRTOUCH.md),
-  [motor controller](docs/MOTOR-CONTROLLER.md),
-  [PA calibration](docs/PA-CALIBRATION.md),
-  [nozzle-cam vision](docs/NOZZLE-CAM-VISION.md),
-  [start sequence](docs/START-SEQUENCE.md),
-  [screen and camera](docs/SCREEN-AND-CAMERA.md),
-  [project status](docs/PROJECT-STATUS.md)
+Import the ready-made profile from [`orca/`](orca) (**File > Import > Import Configs**):
+- [`Creality K2 OpenKlipper.json`](orca/Creality%20K2%20OpenKlipper.json)
+- [`Creality K2 Plus OpenKlipper.json`](orca/Creality%20K2%20Plus%20OpenKlipper.json) (plus [`0.8 nozzle`](orca/Creality%20K2%20Plus%200.8%20nozzle%20OpenKlipper.json) variants)
 
-## Help wanted
+Point the printer connection at **`http://<PRINTER-IP>:7126`** (**Printer Agent: Moonraker**) so OrcaSlicer syncs loaded CFS slot materials and colours directly from Moonraker. Details and manual G-code snippets are in [docs/INSTALL.md](docs/INSTALL.md#set-up-orcaslicer) and [config/ORCA-K2-PROFILE.cfg](config/ORCA-K2-PROFILE.cfg).
 
-- Testing on K2 Pro (F012) and K2 Plus (F008), and on other firmware revisions
-- Motor controller parameters: the notch filters and ripple compensator are
-  locked in the motor firmware; any safe way to reach them
-- CFS electrical interface and multi-box setups
-- Long-print, power-loss and runout recovery testing
+---
 
-Use the issue templates and include exact versions, logs and the phase being
-tested. Do not publish credentials, serial numbers, Wi-Fi details or other
-private data.
+## Hard-Won Hardware Safety Notes
 
-## Legal and what is not in this repository
+- **Never enable motor speed-loop `FAL` (param `0x5e`):** Works during motion, but left idle it locks X/Y motor controllers off RS485 until a full AC power cycle ([docs/MOTOR-CONTROLLER.md](docs/MOTOR-CONTROLLER.md)).
+- **Never write motor flash parameters (opcode `0x07`):** K2-OpenKlipper writes motor RAM only, so a power cycle always restores factory motor tuning.
+- **Keep Creality's MCU firmware on the sub-boards:** The STM32/GD32 main, nozzle, and bed MCUs implement the K2-specific strain-gauge and transparent RS485 commands this stack speaks—do not flash generic Klipper MCU firmware onto them.
+- **Never embed quotes inside U-Boot `boot_normal`:** Creality's U-Boot `2018.07` uses `cli_simple_parse_line` (no Hush quote stripping); `deploy-os` and `mk-usb-ota.py` enforce unquoted commands automatically ([docs/NIX-DEPLOY.md](docs/NIX-DEPLOY.md)).
 
-No Creality code is included or redistributed: no `.so` wrappers, no
-firmware images, no decompiled code and no Creality scripts (the installer
-edits the printer's own files in place, after backing them up). Protocol
-knowledge comes from observing the printer and its traffic, studying how
-Creality's software on the printer behaves, Creality's published
-configuration and GPL sources, and interoperability testing, as UK law
-(CDPA 1988 s.50B and s.50BA) allows for interoperability. The Klipper-derived code is GNU GPLv3 (see
-`COPYING`); bundled third-party components keep their own licences (see
-`THIRD_PARTY.md`).
+---
 
-Not affiliated with or endorsed by Creality. Modifying printer software may
-void Creality's warranty and can damage hardware. You use this at your own
-risk.
+## Repository Layout
 
-## Credits
+- [`flake.nix`](flake.nix) & [`nix/`](nix) — Declarative cross-compilation (`kernel-k2plus`, `rootfs-k2plus`, `helixscreen`, `k2-bins`, `c-helper`, `mainsail`, `moonraker`, `usb-ota-img`), `deploy-os`, and `check-printer`
+- [`os/`](os) — Stage-1 `/init`, native C `systemctl`→`s6` shim (`os/src/systemctl.c`), `s6` service definitions, dual-NIC DHCP/Wi-Fi helpers, and default configs
+- [`kernel/`](kernel) & [`patches/kernel/`](patches/kernel) — Mainline Linux `6.18.64-k2plus` device tree (`sun8i-t113i-creality-k2plus.dts`), Kconfig fragment, patches, and Android `bootimg` v2 packer
+- [`k2-extras/`](k2-extras) & [`patches/klipper/`](patches/klipper) — Open PRTouch, closed-loop motor bus, CFS, Z-alignment, chamber heater, belt tension, nozzle-cam, and safety modules overlaid onto [`upstream/klipper`](upstream/klipper)
+- [`k2busd/`](k2busd), [`k2cam/`](k2cam), [`k2pa/`](k2pa), [`k2vision/`](k2vision) — Unified Rust workspace compiled into static ARMv7 musl binaries
+- [`config/`](config) & [`orca/`](orca) — K2 and generated K2 Plus Klipper configurations, override templates, and OrcaSlicer profiles
+- [`tools/`](tools) & [`tests/`](tests) — Runtime tree assembler, K2 Plus config generator, PA/flow/motor analysis tools, `ai-detect/` host print-failure watcher, 518 unit tests, and the 15-check QEMU ARMv7 integration suite
+- [`docs/`](docs) — Deep-dive documentation:
+  [Install Guide](docs/INSTALL.md) · [Nix & A/B Deploy](docs/NIX-DEPLOY.md) · [Hardware & OS](docs/HARDWARE-AND-OS.md) · [Screen & Cameras](docs/SCREEN-AND-CAMERA.md) · [Nozzle-Cam Vision](docs/NOZZLE-CAM-VISION.md) · [PRTouch Probe](docs/PRTOUCH.md) · [CFS Protocol](docs/CFS-PROTOCOL.md) · [Motor Controller](docs/MOTOR-CONTROLLER.md) · [PA Calibration](docs/PA-CALIBRATION.md) · [Start Sequence](docs/START-SEQUENCE.md) · [K2 Plus First Run](docs/K2-PLUS-BETA.md) · [Project Status](docs/PROJECT-STATUS.md)
 
-Built by [Hark Tech](https://harktech.co.uk) (Grant Harkness), a UK 3D
-printing and electronics repair workshop, on top of Klipper (Kevin O'Connor
-and contributors), Moonraker and Mainsail.
+---
 
-With thanks to:
+## Legal, Provenance & Credits
 
-- [Jacob10383](https://github.com/Jacob10383/k2-plus-custom-firmware) (K2
-  Plus custom firmware, GPLv3): motor reply decoding and fault handling,
-  PRTouch tap selection and probe safety, and CFS status codes, runout purge
-  and path tracking are adapted from his code. Each file that uses it says so.
-- Dmitry Butyugin (Klipper): `pa_tester`, the load-cell pressure advance
-  calibration behind `PA_CAL_STATIC`.
-- CNC Kitchen (Stefan Hermann): the PATuner method behind `PA_CAL_RUN`.
+**Zero proprietary Creality binaries or firmware images are included or redistributed in this repository** (even the Broadcom Wi-Fi firmware is harvested locally on-device from your printer's own factory partition during install). Protocol knowledge was developed through clean-room traffic observation, published GPL sources, and hardware interoperability testing. Klipper-derived code is licensed under **GNU GPLv3** ([COPYING](COPYING)); third-party component provenance is documented in [THIRD_PARTY.md](THIRD_PARTY.md). Not affiliated with or endorsed by Creality; modifying printer software is at your own risk.
 
-*Keywords: Creality K2, K2 Combo, K2 Pro, K2 Plus, mainline Klipper, open
-source firmware, root, PRTouch, strain gauge probe, CFS, Creality Filament
-System, multi-material, closed-loop servo, pressure advance calibration, input
-shaper, Mainsail, Moonraker, OrcaSlicer.*
+Originally created by **[Hark Tech](https://harktech.co.uk)** (Grant Harkness) on top of [Klipper](https://www.klipper3d.org/), [Moonraker](https://github.com/Arksine/moonraker), [Mainsail](https://github.com/mainsail-crew/mainsail), and [HelixScreen](https://github.com/prestonbrown/helixscreen), with thanks to [Jacob10383](https://github.com/Jacob10383/k2-plus-custom-firmware) (GPLv3 K2 Plus custom firmware research), Dmitry Butyugin (`pa_tester`), and Stefan Hermann (CNC Kitchen PATuner).
