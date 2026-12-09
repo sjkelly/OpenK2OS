@@ -1,9 +1,8 @@
 { pkgs
-, dtsFile
-, configFragment
-, mkbootimgScript
-, patchesDir ? null
-, rootDev ? "/dev/mmcblk0p7"
+, dtsFile ? ../kernel/sun8i-t113i-creality-k2plus.dts
+, configFragment ? ../kernel/k2plus.config
+, mkbootimgScript ? ../kernel/mkbootimg.py
+, patchesDir ? ../patches/kernel
 , kernelPkg ? pkgs.linux
 , wirelessRegdb ? pkgs.wireless-regdb
 }:
@@ -58,15 +57,16 @@ pkgs.stdenv.mkDerivation {
       done
     ''}
 
-    # Install K2 Plus board DTS into mainline Allwinner DTS directory
-    cp ${dtsFile} arch/arm/boot/dts/allwinner/sun8i-t113i-creality-k2plus.dts
-    if [ "${rootDev}" != "/dev/mmcblk0p7" ]; then
-      sed -i "s|root=/dev/mmcblk0p7|root=${rootDev}|g" \
-        arch/arm/boot/dts/allwinner/sun8i-t113i-creality-k2plus.dts
-    fi
-    if ! grep -q 'sun8i-t113i-creality-k2plus.dtb' arch/arm/boot/dts/allwinner/Makefile; then
-      printf '\ndtb-$(CONFIG_MACH_SUN8I) += sun8i-t113i-creality-k2plus.dtb\n' \
-        >> arch/arm/boot/dts/allwinner/Makefile
+    # Install Slot A (rootfsA = /dev/mmcblk0p6) and Slot B (rootfsB = /dev/mmcblk0p7)
+    # board DTS variants so one kernel build produces both A/B boot images.
+    DTS_DIR=arch/arm/boot/dts/allwinner
+    cp ${dtsFile} "$DTS_DIR/sun8i-t113i-creality-k2plus-slotB.dts"
+    sed 's|root=/dev/mmcblk0p7|root=/dev/mmcblk0p6|g' \
+      "$DTS_DIR/sun8i-t113i-creality-k2plus-slotB.dts" \
+      > "$DTS_DIR/sun8i-t113i-creality-k2plus-slotA.dts"
+    if ! grep -q 'sun8i-t113i-creality-k2plus-slotA.dtb' "$DTS_DIR/Makefile"; then
+      printf '\ndtb-$(CONFIG_MACH_SUN8I) += sun8i-t113i-creality-k2plus-slotA.dtb sun8i-t113i-creality-k2plus-slotB.dtb\n' \
+        >> "$DTS_DIR/Makefile"
     fi
 
     # Base sunxi_defconfig + K2 Plus fragment + built-in signed wireless-regdb
@@ -109,12 +109,16 @@ pkgs.stdenv.mkDerivation {
       "CONFIG_EXT4_FS=y"
       "CONFIG_BRCMFMAC=y"
       "CONFIG_BRCMFMAC_SDIO=y"
+      "CONFIG_BRCMDBG=y"
+      "CONFIG_CFG80211_DEBUGFS=y"
       "CONFIG_RFKILL=y"
       "# CONFIG_CFG80211_DEFAULT_PS is not set"
       'CONFIG_EXTRA_FIRMWARE="regulatory.db regulatory.db.p7s"'
       "CONFIG_DWMAC_SUN8I=y"
       "CONFIG_REALTEK_PHY=y"
       "CONFIG_IP_MULTICAST=y"
+      "CONFIG_IP_ADVANCED_ROUTER=y"
+      "CONFIG_IP_MULTIPLE_TABLES=y"
       "CONFIG_TUN=y"
       "CONFIG_WIREGUARD=y"
       "CONFIG_BLK_DEV_LOOP=y"
@@ -182,8 +186,11 @@ pkgs.stdenv.mkDerivation {
       exit 1
     fi
 
-    # Compile zImage and K2 Plus DTB
-    make -j"$NIX_BUILD_CORES" zImage allwinner/sun8i-t113i-creality-k2plus.dtb
+    # Compile zImage once alongside both Slot A and Slot B K2 Plus DTBs
+    make -j"$NIX_BUILD_CORES" \
+      zImage \
+      allwinner/sun8i-t113i-creality-k2plus-slotA.dtb \
+      allwinner/sun8i-t113i-creality-k2plus-slotB.dtb
 
     # Memory-map guardrail: ensure decompressed vmlinux (_end - _text) + relocated
     # zImage + appended DTB stay safely below OP-TEE Secure RAM (0x41900000).
@@ -202,7 +209,10 @@ pkgs.stdenv.mkDerivation {
         sys.exit("ERROR: could not find _text/_end in System.map")
     vmlinux_mem = en - st
     z_sz = os.path.getsize("arch/arm/boot/zImage")
-    d_sz = os.path.getsize("arch/arm/boot/dts/allwinner/sun8i-t113i-creality-k2plus.dtb")
+    d_sz = max(
+        os.path.getsize("arch/arm/boot/dts/allwinner/sun8i-t113i-creality-k2plus-slotA.dtb"),
+        os.path.getsize("arch/arm/boot/dts/allwinner/sun8i-t113i-creality-k2plus-slotB.dtb"),
+    )
     reloc_top = 0x40008000 + vmlinux_mem + z_sz + d_sz + 0x100000
     optee_base = 0x41900000
     margin_kib = (optee_base - reloc_top) / 1024
@@ -211,12 +221,14 @@ pkgs.stdenv.mkDerivation {
         sys.exit(f"ERROR: decompressed kernel + zImage relocation (0x{reloc_top:08x}) leaves < 1 MiB margin below OP-TEE (0x{optee_base:08x})!")
     PY
 
-    # Package as stock-compatible Android bootimg v2 with appended DTB
-    python3 ${mkbootimgScript} \
-      --kernel arch/arm/boot/zImage \
-      --dtb arch/arm/boot/dts/allwinner/sun8i-t113i-creality-k2plus.dtb \
-      --append-dtb \
-      --output "$TMPDIR/boot.img"
+    # Package Slot A and Slot B Android bootimg v2 images with appended DTBs
+    for slot in slotA slotB; do
+      python3 ${mkbootimgScript} \
+        --kernel arch/arm/boot/zImage \
+        --dtb "$DTS_DIR/sun8i-t113i-creality-k2plus-''${slot}.dtb" \
+        --append-dtb \
+        --output "$TMPDIR/boot-''${slot}.img"
+    done
 
     runHook postBuild
   '';
@@ -224,9 +236,13 @@ pkgs.stdenv.mkDerivation {
   installPhase = ''
     runHook preInstall
     mkdir -p "$out"
-    install -Dm644 "$TMPDIR/boot.img" "$out/boot.img"
+    install -Dm644 "$TMPDIR/boot-slotA.img" "$out/boot-slotA.img"
+    install -Dm644 "$TMPDIR/boot-slotB.img" "$out/boot-slotB.img"
+    ln -s boot-slotB.img "$out/boot.img"
     install -Dm644 arch/arm/boot/zImage "$out/zImage"
-    install -Dm644 arch/arm/boot/dts/allwinner/sun8i-t113i-creality-k2plus.dtb "$out/sun8i-t113i-creality-k2plus.dtb"
+    install -Dm644 arch/arm/boot/dts/allwinner/sun8i-t113i-creality-k2plus-slotA.dtb "$out/sun8i-t113i-creality-k2plus-slotA.dtb"
+    install -Dm644 arch/arm/boot/dts/allwinner/sun8i-t113i-creality-k2plus-slotB.dtb "$out/sun8i-t113i-creality-k2plus-slotB.dtb"
+    ln -s sun8i-t113i-creality-k2plus-slotB.dtb "$out/sun8i-t113i-creality-k2plus.dtb"
     install -Dm644 .config "$out/config"
     runHook postInstall
   '';

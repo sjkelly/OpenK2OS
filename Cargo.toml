@@ -1,0 +1,21 @@
+[workspace]
+resolver = "2"
+members = [
+  "k2busd",
+  "k2cam",
+  "k2pa",
+  "k2relay",
+  "k2vision",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+
+[profile.release]
+opt-level = 2
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

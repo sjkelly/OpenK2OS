@@ -1,7 +1,8 @@
 #!/bin/sh
 # Minimal BusyBox udhcpc hook for K2-OpenKlipper OS.
-# Assigns per-interface route metrics (eth0=100, wlan0=200) so wired Ethernet
-# is preferred whenever both interfaces are active simultaneously.
+# Assigns per-interface route metrics (eth0=100, wlan0=200) on both connected
+# subnet routes and default routes, plus source-based policy routing tables
+# (100/200) so wired Ethernet and Wi-Fi coexist cleanly on the same /24 LAN.
 set -u
 
 EVENT=${1:-}
@@ -12,7 +13,8 @@ RESOLV_DIR=/run/resolv
 mkdir -p "$RESOLV_DIR"
 
 rebuild_resolv() {
-    tmp="$RESOLV_DIR/resolv.conf.tmp"
+    tmp="$RESOLV_DIR/resolv.conf.tmp.$$"
+    out="$RESOLV_DIR/resolv.conf.new.$$"
     : > "$tmp"
     # Prefer eth0 DNS entries first, then wlan0, then any other interface
     for f in "$RESOLV_DIR/eth0.dns" "$RESOLV_DIR/wlan0.dns" "$RESOLV_DIR"/*.dns; do
@@ -20,9 +22,13 @@ rebuild_resolv() {
         cat "$f" >> "$tmp"
     done
     if [ -s "$tmp" ]; then
-        awk '!seen[$0]++' "$tmp" > "$RESOLV_DIR/resolv.conf"
+        awk '!seen[$0]++' "$tmp" > "$out"
+        mv -f "$out" "$RESOLV_DIR/resolv.conf"
+    else
+        : > "$out"
+        mv -f "$out" "$RESOLV_DIR/resolv.conf"
     fi
-    rm -f "$tmp"
+    rm -f "$tmp" "$out"
 }
 
 metric_for_iface() {
@@ -33,9 +39,50 @@ metric_for_iface() {
     esac
 }
 
+calc_cidr() {
+    IFS=. read -r i1 i2 i3 i4 <<EOF
+$1
+EOF
+    IFS=. read -r m1 m2 m3 m4 <<EOF
+$2
+EOF
+    n1=$((i1 & m1))
+    n2=$((i2 & m2))
+    n3=$((i3 & m3))
+    n4=$((i4 & m4))
+    bits=0
+    for oct in "$m1" "$m2" "$m3" "$m4"; do
+        v=$oct
+        while [ "$v" -gt 0 ]; do
+            bits=$((bits + (v & 1)))
+            v=$((v >> 1))
+        done
+    done
+    printf '%d.%d.%d.%d/%d %d\n' "$n1" "$n2" "$n3" "$n4" "$bits" "$bits"
+}
+
+metric=$(metric_for_iface "$IFACE")
+has_policy_routing=0
+if ip rule show >/dev/null 2>&1; then
+    has_policy_routing=1
+fi
+
+clear_policy_rules() {
+    [ "$has_policy_routing" -eq 1 ] || return 0
+    for _ in 1 2 3 4; do
+        ip rule del pref "$metric" 2>/dev/null || break
+    done
+}
+
 case "$EVENT" in
     deconfig)
-        ip addr flush dev "$IFACE" 2>/dev/null || ifconfig "$IFACE" 0.0.0.0 2>/dev/null || true
+        if [ "$has_policy_routing" -eq 1 ]; then
+            clear_policy_rules
+            ip route flush table "$metric" 2>/dev/null || true
+        fi
+        ip addr flush dev "$IFACE" scope global 2>/dev/null \
+            || ip addr flush dev "$IFACE" 2>/dev/null \
+            || ifconfig "$IFACE" 0.0.0.0 2>/dev/null || true
         ip link set dev "$IFACE" up 2>/dev/null || ifconfig "$IFACE" up 2>/dev/null || true
         rm -f "$RESOLV_DIR/${IFACE}.dns"
         rebuild_resolv
@@ -44,31 +91,63 @@ case "$EVENT" in
         IP=${ip:-}
         [ -n "$IP" ] || exit 0
         mask=${subnet:-255.255.255.0}
-        bcast_arg=""
-        [ -n "${broadcast:-}" ] && bcast_arg="broadcast $broadcast"
-        # shellcheck disable=SC2086
-        ifconfig "$IFACE" "$IP" netmask "$mask" $bcast_arg up 2>/dev/null \
-            || ip addr replace "$IP/${mask}" dev "$IFACE" 2>/dev/null || true
+        read -r net_cidr prefix <<EOF
+$(calc_cidr "$IP" "$mask")
+EOF
 
+        # Populate /run/resolv/resolv.conf atomically before exposing the IPv4
+        # address so services polling for an IP immediately have working DNS.
+        if [ -n "${dns:-}" ]; then
+            dns_tmp="$RESOLV_DIR/${IFACE}.dns.tmp.$$"
+            : > "$dns_tmp"
+            if [ -n "${domain:-}" ]; then
+                echo "search $domain" >> "$dns_tmp"
+            fi
+            for ns in $dns; do
+                echo "nameserver $ns" >> "$dns_tmp"
+            done
+            mv -f "$dns_tmp" "$RESOLV_DIR/${IFACE}.dns"
+            rebuild_resolv
+        fi
+
+        for old_cidr in $(ip -4 -o addr show dev "$IFACE" 2>/dev/null | awk '{print $4}'); do
+            if [ "$old_cidr" != "$IP/$prefix" ]; then
+                ip addr del "$old_cidr" dev "$IFACE" 2>/dev/null || true
+            fi
+        done
+
+        if [ -n "${broadcast:-}" ]; then
+            ip addr replace "$IP/$prefix" broadcast "$broadcast" dev "$IFACE" 2>/dev/null \
+                || ifconfig "$IFACE" "$IP" netmask "$mask" broadcast "$broadcast" up 2>/dev/null || true
+        else
+            ip addr replace "$IP/$prefix" dev "$IFACE" 2>/dev/null \
+                || ifconfig "$IFACE" "$IP" netmask "$mask" up 2>/dev/null || true
+        fi
+        ip link set dev "$IFACE" up 2>/dev/null || true
+
+        if ip route replace "$net_cidr" dev "$IFACE" proto kernel scope link src "$IP" metric "$metric" 2>/dev/null; then
+            ip route del "$net_cidr" dev "$IFACE" metric 0 2>/dev/null || true
+        fi
+
+        first_gw=""
         if [ -n "${router:-}" ]; then
-            metric=$(metric_for_iface "$IFACE")
             ip route del default dev "$IFACE" 2>/dev/null || true
             for gw in $router; do
-                ip route replace default via "$gw" dev "$IFACE" metric "$metric" 2>/dev/null \
+                first_gw=$gw
+                ip route replace default via "$gw" dev "$IFACE" src "$IP" metric "$metric" 2>/dev/null \
+                    || ip route replace default via "$gw" dev "$IFACE" metric "$metric" 2>/dev/null \
                     || route add default gw "$gw" dev "$IFACE" metric "$metric" 2>/dev/null || true
                 break
             done
         fi
 
-        if [ -n "${dns:-}" ]; then
-            : > "$RESOLV_DIR/${IFACE}.dns"
-            if [ -n "${domain:-}" ]; then
-                echo "search $domain" >> "$RESOLV_DIR/${IFACE}.dns"
+        if [ "$has_policy_routing" -eq 1 ] \
+                && ip route replace "$net_cidr" dev "$IFACE" scope link src "$IP" table "$metric" 2>/dev/null; then
+            if [ -n "$first_gw" ]; then
+                ip route replace default via "$first_gw" dev "$IFACE" src "$IP" table "$metric" 2>/dev/null || true
             fi
-            for ns in $dns; do
-                echo "nameserver $ns" >> "$RESOLV_DIR/${IFACE}.dns"
-            done
-            rebuild_resolv
+            clear_policy_rules
+            ip rule add from "$IP/32" lookup "$metric" pref "$metric" 2>/dev/null || true
         fi
         ;;
 esac

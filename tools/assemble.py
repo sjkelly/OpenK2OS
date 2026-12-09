@@ -269,6 +269,11 @@ def main() -> int:
         help="Prebuilt ARMv7 c_helper.so to install into klippy/chelper/",
     )
     ap.add_argument(
+        "--bins-dir",
+        default=None,
+        help="Directory containing prebuilt ARMv7 static binaries (k2cam, k2pa, k2busd, k2relay, k2vision)",
+    )
+    ap.add_argument(
         "--k2cam",
         default=None,
         help="Prebuilt ARMv7 static k2cam binary to install into k2cam/k2cam",
@@ -351,18 +356,27 @@ def main() -> int:
         if not (moonraker_src / "moonraker" / "moonraker.py").is_file():
             raise RuntimeError(f"moonraker entrypoint missing under {moonraker_src}")
         copy_tree_clean(moonraker_src, out_dir / "moonraker")
-    k2cam_bin = Path(args.k2cam).resolve() if args.k2cam else None
+    bins_dir = Path(args.bins_dir).resolve() if args.bins_dir else None
+
+    def resolve_bin(explicit: str | None, name: str) -> Path | None:
+        if explicit:
+            return Path(explicit).resolve()
+        if bins_dir is not None and (bins_dir / name).is_file():
+            return (bins_dir / name).resolve()
+        return None
+
+    k2cam_bin = resolve_bin(args.k2cam, "k2cam")
     assemble_k2cam(src_root, out_dir, k2cam_bin)
 
     # Native static ARMv7 helpers: PA math (k2pa), RS485 bus daemon (k2busd),
     # nozzle-camera optical calibration (k2vision), and External Host relay (k2relay).
-    install_binary(Path(args.k2pa).resolve() if args.k2pa else None,
+    install_binary(resolve_bin(args.k2pa, "k2pa"),
                    out_dir / "k2pa" / "k2pa")
-    install_binary(Path(args.k2busd).resolve() if args.k2busd else None,
+    install_binary(resolve_bin(args.k2busd, "k2busd"),
                    out_dir / "k2busd" / "k2busd")
-    install_binary(Path(args.k2vision).resolve() if args.k2vision else None,
+    install_binary(resolve_bin(args.k2vision, "k2vision"),
                    out_dir / "k2vision" / "k2vision")
-    install_binary(Path(args.k2relay).resolve() if args.k2relay else None,
+    install_binary(resolve_bin(args.k2relay, "k2relay"),
                    out_dir / "host" / "k2" / "k2relay")
 
     # Assemble klippy/ (upstream + patches + k2-extras + c_helper.so)

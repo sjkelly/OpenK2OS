@@ -26,6 +26,7 @@ class TestPhase3OsScripts(unittest.TestCase):
             "init",
             "bin/k2-power",
             "bin/udhcpc-script",
+            "bin/wpa-udhcpc-action",
             "bin/k2-v4l-hotplug",
             "bin/k2-usb-mount",
             "bin/get_sn_mac.sh",
@@ -65,6 +66,43 @@ class TestPhase3OsScripts(unittest.TestCase):
         # Never mount /mnt/UDISK synchronously
         self.assertIn("noatime,nodiratime,commit=60", text)
         self.assertNotIn(",sync", text)
+        # wpa_cli & HelixScreen UNIX client socket directory + debugfs
+        self.assertIn("/run/wpa_supplicant/client", text)
+        self.assertIn("mount -t debugfs", text)
+
+    def test_wifi_supervisor_and_dhcp_dual_nic_isolation(self):
+        wlan_run = (OS_DIR / "s6" / "services" / "net-wlan0" / "run").read_text(encoding="utf-8")
+        self.assertIn("/run/wpa_supplicant/client", wlan_run)
+        self.assertIn("p2p_disabled=1", wlan_run)
+        self.assertIn("wpa-udhcpc-action", wlan_run)
+        # Must supervise children via wait + trap rather than exec'ing over the trap
+        self.assertNotIn("exec taskset 0x1 /usr/sbin/wpa_supplicant", wlan_run)
+        self.assertIn('wait "$WPA_PID"', wlan_run)
+
+        udhcpc = (OS_DIR / "bin" / "udhcpc-script").read_text(encoding="utf-8")
+        self.assertIn("calc_cidr()", udhcpc)
+        self.assertIn('table "$metric"', udhcpc)
+        self.assertIn('ip rule add from "$IP/32" lookup "$metric" pref "$metric"', udhcpc)
+
+        # Verify calc_cidr math and wpa-udhcpc-action USR1 signaling in POSIX sh
+        r = subprocess.run(
+            [
+                "sh",
+                "-c",
+                f'eval "$(sed -n "/^calc_cidr()/,/^}}/p" {OS_DIR / "bin" / "udhcpc-script"})"; '
+                'calc_cidr 192.168.1.146 255.255.255.0; calc_cidr 10.20.30.45 255.255.240.0',
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertEqual(r.stdout.strip().splitlines(), ["192.168.1.0/24 24", "10.20.16.0/20 20"])
+
+        rootfs_nix = (REPO_ROOT / "nix" / "rootfs-k2plus.nix").read_text(encoding="utf-8")
+        if rootfs_nix:
+            self.assertIn("net.ipv4.conf.all.arp_ignore=1", rootfs_nix)
+            self.assertIn("net.ipv4.conf.all.arp_announce=2", rootfs_nix)
+            self.assertIn("net.ipv4.conf.all.ignore_routes_with_linkdown=1", rootfs_nix)
 
     def test_ntp_has_zero_aliyun_servers(self):
         lines = [

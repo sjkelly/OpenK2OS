@@ -96,6 +96,8 @@ def _find_host_k2pa():
     if env_bin is not None:
         return env_bin if _is_runnable_host_k2pa(env_bin) else None
     for cand in (
+        ROOT / "target" / "release" / "k2pa",
+        ROOT / "target" / "debug" / "k2pa",
         ROOT / "k2pa" / "target" / "release" / "k2pa",
         ROOT / "k2pa" / "target" / "debug" / "k2pa",
     ):

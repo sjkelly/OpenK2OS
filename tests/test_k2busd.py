@@ -542,6 +542,8 @@ class QuietGuardTest(SocketTestCase):
 def _find_k2busd():
     candidates = [os.environ.get('K2BUSD_BIN')]
     root = pathlib.Path(__file__).resolve().parents[1]
+    candidates += [str(root / 'target' / kind / 'k2busd')
+                   for kind in ('release', 'debug')]
     candidates += [str(root / 'k2busd' / 'target' / kind / 'k2busd')
                    for kind in ('release', 'debug')]
     for path in candidates:

@@ -246,6 +246,7 @@ class TestSun20iPwmAndDvfsSimulation(unittest.TestCase):
         self.assertIn("opp-microvolt = <1100000>;", dts)
         self.assertIn("cooling-maps {", dts)
         self.assertIn("bt-rst-hog {", dts)
+        self.assertIn('brcm,ccode-map = "US-US-1", "DE-DE-3", "GB-GB-1", "ID-ID-1";', dts)
         # Explicit RTL8201F PHY ID + 150 ms deassert ensures PE11 hardware reset
         # runs BEFORE sun8i_dwmac_reset() across 6.18 -> 6.18 warm reboots.
         self.assertIn('"ethernet-phy-id001c.c816"', dts)
@@ -267,6 +268,10 @@ class TestSun20iPwmAndDvfsSimulation(unittest.TestCase):
             "CONFIG_SQUASHFS_COMPILE_DECOMP_MULTI_PERCPU=y",
             "CONFIG_CRYPTO_DEV_SUN8I_CE=y",
             "CONFIG_IP_MULTICAST=y",
+            "CONFIG_IP_ADVANCED_ROUTER=y",
+            "CONFIG_IP_MULTIPLE_TABLES=y",
+            "CONFIG_CFG80211_DEBUGFS=y",
+            "CONFIG_BRCMDBG=y",
             "CONFIG_TUN=y",
             "CONFIG_WIREGUARD=y",
             "CONFIG_BLK_DEV_LOOP=y",

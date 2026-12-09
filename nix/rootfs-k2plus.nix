@@ -406,6 +406,7 @@ pkgs.stdenvNoCC.mkDerivation {
     ln -sfn /usr/libexec/k2-power "$ROOT/bin/poweroff"
     ln -sfn /usr/libexec/k2-power "$ROOT/bin/halt"
     install -Dm755 "${osDir}/bin/udhcpc-script" "$ROOT/usr/libexec/udhcpc-script"
+    install -Dm755 "${osDir}/bin/wpa-udhcpc-action" "$ROOT/usr/libexec/wpa-udhcpc-action"
     install -Dm755 "${osDir}/bin/k2-v4l-hotplug" "$ROOT/usr/libexec/k2-v4l-hotplug"
     install -Dm755 "${osDir}/bin/k2-usb-mount" "$ROOT/usr/libexec/k2-usb-mount"
     install -Dm755 "${osDir}/bin/get_sn_mac.sh" "$ROOT/usr/bin/get_sn_mac.sh"
@@ -523,6 +524,14 @@ EOF
 vm.dirty_writeback_centisecs=3000
 vm.dirty_expire_centisecs=6000
 vm.swappiness=60
+
+# Dual-NIC (eth0 + wlan0) same-subnet ARP isolation & automatic linkdown failover
+net.ipv4.conf.all.arp_ignore=1
+net.ipv4.conf.default.arp_ignore=1
+net.ipv4.conf.all.arp_announce=2
+net.ipv4.conf.default.arp_announce=2
+net.ipv4.conf.all.ignore_routes_with_linkdown=1
+net.ipv4.conf.default.ignore_routes_with_linkdown=1
 EOF
 
     # K2 Plus redundant U-Boot environment layout (mmcblk0p2 + mmcblk0p3)

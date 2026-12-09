@@ -1,0 +1,23 @@
+#!/bin/sh
+# wpa_cli -a action hook for K2-OpenKlipper OS.
+# Signals udhcpc (SIGUSR1) immediately on Wi-Fi L2 association/roaming so wlan0
+# acquires or renews its IPv4 lease without waiting for a poll timer.
+set -u
+
+IFACE=${1:-}
+EVENT=${2:-}
+[ -n "$IFACE" ] || exit 0
+
+PIDFILE="/run/udhcpc-${IFACE}.pid"
+case "$EVENT" in
+    CONNECTED)
+        if [ -r "$PIDFILE" ]; then
+            pid=$(cat "$PIDFILE" 2>/dev/null || true)
+            case "$pid" in
+                ''|*[!0-9]*) ;;
+                *) kill -USR1 "$pid" 2>/dev/null || true ;;
+            esac
+        fi
+        ;;
+esac
+exit 0

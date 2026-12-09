@@ -20,7 +20,12 @@ def find_host_k2relay_bin() -> str | None:
     env_bin = os.environ.get("K2RELAY_BIN")
     if env_bin and os.access(env_bin, os.X_OK):
         return env_bin
-    for rel in ("k2relay/target/release/k2relay", "k2relay/target/debug/k2relay"):
+    for rel in (
+        "target/release/k2relay",
+        "target/debug/k2relay",
+        "k2relay/target/release/k2relay",
+        "k2relay/target/debug/k2relay",
+    ):
         cand = REPO_ROOT / rel
         if cand.is_file() and os.access(cand, os.X_OK):
             return str(cand)

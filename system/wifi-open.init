@@ -95,10 +95,36 @@ start_service() {
         esac
     fi
 
-    mkdir -p "$WPA_SOCK"
+    mkdir -p "$WPA_SOCK" /run/wpa_supplicant/client
     ip link set "$IFACE" up 2>/dev/null || ifconfig "$IFACE" up 2>/dev/null || true
     if command -v iw >/dev/null 2>&1; then
         iw dev "$IFACE" set power_save off 2>/dev/null || true
+    fi
+
+    # Strip unsupported Allwinner vendor keys and disable competing p2p-dev-wlan0 VIF
+    if [ -f "$WPA_CONF" ]; then
+        if grep -qE '^[[:space:]]*(dik|dik_cipher|wowlan_triggers)=' "$WPA_CONF" 2>/dev/null \
+                || ! grep -qE '^[[:space:]]*p2p_disabled=' "$WPA_CONF" 2>/dev/null; then
+            tmp="${WPA_CONF}.tmp.$$"
+            if awk '
+                /^[[:space:]]*(dik|dik_cipher|wowlan_triggers)=/ { next }
+                /^[[:space:]]*p2p_disabled=/ { has_p2p = 1 }
+                /^[[:space:]]*network=[[:space:]]*\{/ && !inserted && !has_p2p {
+                    print "p2p_disabled=1"
+                    inserted = 1
+                }
+                { print }
+                END {
+                    if (!inserted && !has_p2p) {
+                        print "p2p_disabled=1"
+                    }
+                }
+            ' "$WPA_CONF" > "$tmp"; then
+                mv "$tmp" "$WPA_CONF"
+                chmod 600 "$WPA_CONF" 2>/dev/null || true
+            fi
+            rm -f "$tmp" 2>/dev/null || true
+        fi
     fi
 
     TASKSET=""

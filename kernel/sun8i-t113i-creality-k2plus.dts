@@ -539,6 +539,9 @@
 		interrupt-parent = <&pio>;
 		interrupts = <6 10 IRQ_TYPE_LEVEL_HIGH>; /* PG10 = WL_WAKE_AP (idles low) */
 		interrupt-names = "host-wake";
+		/* Map ISO3166 alpha2 country codes to the exact (ccode, regrev) tuples
+		 * embedded in BCM43456 7.45.96.192 CLM data (clm_4335_ss 9.14.7). */
+		brcm,ccode-map = "US-US-1", "DE-DE-3", "GB-GB-1", "ID-ID-1";
 	};
 };
 

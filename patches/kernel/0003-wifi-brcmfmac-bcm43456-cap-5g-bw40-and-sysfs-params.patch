@@ -1,0 +1,79 @@
+From: K2-OpenKlipper <k2openklipper@localhost>
+Subject: [PATCH 3/3] wifi: brcmfmac: cap BCM43456 5 GHz bw_cap to 40 MHz and expose sysfs params
+
+On Creality K2 Plus (Allwinner T113-i + Ampak AP6256 / BCM43456 C5, chip
+0x4345 rev 9, firmware 7.45.96.192), joining an 80 MHz 5 GHz VHT/HE/EHT AP
+with default 5 GHz bw_cap=7 (20/40/80 MHz) puts the firmware into an 80 MHz
+channel context (chanspec 0xe0xx) where 802.11 Authentication TX receives zero
+ACKs ("wl0: JOIN: authentication failure, no ack" -> local status_code=16).
+
+Cap 5 GHz bw_cap to WLC_BW_CAP_40MHZ (20/40 MHz VHT40, ~150-200 Mbps, matching
+the 200 Mbps 4-bit SDR25 SDIO bus) and apply Ampak's assoc_retry_max/
+bcn_timeout resilience defaults in brcmf_c_preinit_dcmds() before wiphy bands
+are registered. Also expose feature_disable, fcmode, and roamoff in sysfs
+(mode 0600) for live field diagnostics.
+
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/common.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/common.c
+@@ -10,6 +10,7 @@
+ #include <linux/firmware.h>
+ #include <brcmu_wifi.h>
+ #include <brcmu_utils.h>
++#include <brcm_hw_ids.h>
+ #include "core.h"
+ #include "bus.h"
+ #include "debug.h"
+@@ -47,7 +48,7 @@
+ MODULE_PARM_DESC(p2pon, "Enable legacy p2p management functionality");
+ 
+ static int brcmf_feature_disable;
+-module_param_named(feature_disable, brcmf_feature_disable, int, 0);
++module_param_named(feature_disable, brcmf_feature_disable, int, 0600);
+ MODULE_PARM_DESC(feature_disable, "Disable features");
+ 
+ static char brcmf_firmware_path[BRCMF_FW_ALTPATH_LEN];
+@@ -56,11 +57,11 @@
+ MODULE_PARM_DESC(alternative_fw_path, "Alternative firmware path");
+ 
+ static int brcmf_fcmode;
+-module_param_named(fcmode, brcmf_fcmode, int, 0);
++module_param_named(fcmode, brcmf_fcmode, int, 0600);
+ MODULE_PARM_DESC(fcmode, "Mode of firmware signalled flow control");
+ 
+ static int brcmf_roamoff;
+-module_param_named(roamoff, brcmf_roamoff, int, 0400);
++module_param_named(roamoff, brcmf_roamoff, int, 0600);
+ MODULE_PARM_DESC(roamoff, "Do not use internal roaming engine");
+ 
+ static int brcmf_iapp_enable;
+@@ -453,6 +454,30 @@
+ 
+ 	/* Enable tx beamforming, errors can be ignored (not supported) */
+ 	(void)brcmf_fil_iovar_int_set(ifp, "txbf", 1);
++
++	/*
++	 * BCM43456 (chip 0x4345 rev 9, Ampak AP6256 on Creality K2 Plus):
++	 * 80 MHz 5 GHz channel contexts (chanspec 0xe0xx) fail 802.11 Auth TX
++	 * ("JOIN: authentication failure, no ack") against 80 MHz VHT/HE/EHT APs.
++	 * Cap 5 GHz bandwidth to 40 MHz (VHT40, matching the 200 Mbps 4-bit SDR25
++	 * SDIO bus) and raise assoc_retry_max/bcn_timeout before wiphy band setup.
++	 */
++	if (bus->chip == BRCM_CC_4345_CHIP_ID && bus->chiprev == 9) {
++		struct brcmf_fil_bwcap_le band_bwcap = {
++			.band = cpu_to_le32(WLC_BAND_5G),
++			.bw_cap = cpu_to_le32(WLC_BW_CAP_40MHZ),
++		};
++		s32 bw_err;
++
++		(void)brcmf_fil_cmd_int_set(ifp, BRCMF_C_DOWN, 0);
++		bw_err = brcmf_fil_iovar_data_set(ifp, "bw_cap", &band_bwcap,
++						  sizeof(band_bwcap));
++		if (bw_err)
++			bphy_err(drvr, "BCM43456 5G bw_cap=40MHz failed (%d)\n",
++				 bw_err);
++		(void)brcmf_fil_iovar_int_set(ifp, "assoc_retry_max", 15);
++		(void)brcmf_fil_iovar_int_set(ifp, "bcn_timeout", 16);
++	}
+ done:
+ 	return err;
+ }

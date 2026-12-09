@@ -31,7 +31,7 @@ Every change in this plan must satisfy all of the following before commit:
    and deploy flags are wired into [`flake.nix`](../flake.nix),
    [`tools/assemble.py`](../tools/assemble.py), [`install.sh`](../install.sh),
    [`uninstall.sh`](../uninstall.sh), [`nix/deploy.py`](../nix/deploy.py),
-   [`nix/build-stripped-img.py`](../nix/build-stripped-img.py), and
+   [`nix/deploy-os.py`](../nix/deploy-os.py), and
    [`nix/check-printer.py`](../nix/check-printer.py).
 2. **Generated config sync:** Never hand-edit
    [`config/mainline_stage2_k2plus.cfg`](../config/mainline_stage2_k2plus.cfg);

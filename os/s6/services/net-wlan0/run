@@ -6,6 +6,45 @@ exec >>/tmp/okl-logs/net-wlan0.log 2>&1
 IFACE=wlan0
 WPA_CONF=/etc/wifi/wpa_supplicant/wpa_supplicant.conf
 WPA_SOCK=/etc/wifi/wpa_supplicant/sockets
+PIDFILE="/run/udhcpc-${IFACE}.pid"
+
+sanitize_wpa_conf() {
+    conf=$1
+    if [ ! -f "$conf" ]; then
+        mkdir -p "$(dirname "$conf")"
+        printf 'ctrl_interface=%s\nupdate_config=1\ncountry=US\np2p_disabled=1\n' "$WPA_SOCK" > "$conf"
+        chmod 600 "$conf" 2>/dev/null || true
+        return 0
+    fi
+    needs_fix=0
+    if grep -qE '^[[:space:]]*(dik|dik_cipher|wowlan_triggers)=' "$conf" 2>/dev/null; then
+        needs_fix=1
+    fi
+    if ! grep -qE '^[[:space:]]*p2p_disabled=' "$conf" 2>/dev/null; then
+        needs_fix=1
+    fi
+    if [ "$needs_fix" -eq 1 ]; then
+        tmp="${conf}.tmp.$$"
+        if awk '
+            /^[[:space:]]*(dik|dik_cipher|wowlan_triggers)=/ { next }
+            /^[[:space:]]*p2p_disabled=/ { has_p2p = 1 }
+            /^[[:space:]]*network=[[:space:]]*\{/ && !inserted && !has_p2p {
+                print "p2p_disabled=1"
+                inserted = 1
+            }
+            { print }
+            END {
+                if (!inserted && !has_p2p) {
+                    print "p2p_disabled=1"
+                }
+            }
+        ' "$conf" > "$tmp"; then
+            mv "$tmp" "$conf"
+            chmod 600 "$conf" 2>/dev/null || true
+        fi
+        rm -f "$tmp" 2>/dev/null || true
+    fi
+}
 
 # Wait for brcmfmac on mmc1; rebind 4021000.mmc once if firmware became visible after /mnt/UDISK mounted.
 n=0
@@ -46,20 +85,48 @@ if [ -x /usr/bin/get_sn_mac.sh ] && [ -r "/sys/class/net/$IFACE/address" ]; then
     esac
 fi
 
-mkdir -p "$WPA_SOCK"
+# /run/wpa_supplicant/client is required by nixpkgs wpa_cli & HelixScreen client sockets
+mkdir -p "$WPA_SOCK" /run/wpa_supplicant/client
 ip link set dev "$IFACE" up 2>/dev/null || ifconfig "$IFACE" up 2>/dev/null || true
 if command -v iw >/dev/null 2>&1; then
     iw dev "$IFACE" set power_save off 2>/dev/null || true
 fi
 
-if [ ! -f "$WPA_CONF" ]; then
-    mkdir -p "$(dirname "$WPA_CONF")"
-    printf 'ctrl_interface=%s\nupdate_config=1\ncountry=US\n' "$WPA_SOCK" > "$WPA_CONF"
+sanitize_wpa_conf "$WPA_CONF"
+
+if [ -r "$PIDFILE" ]; then
+    old_pid=$(cat "$PIDFILE" 2>/dev/null || true)
+    case "$old_pid" in
+        ''|*[!0-9]*) ;;
+        *) kill "$old_pid" 2>/dev/null || true ;;
+    esac
+    rm -f "$PIDFILE"
 fi
 
-# Launch udhcpc in background tied to this supervisor's lifetime via trap
-taskset 0x1 /sbin/udhcpc -i "$IFACE" -f -S -t 5 -T 7 -s /usr/libexec/udhcpc-script >/dev/null 2>&1 &
-DHCP_PID=$!
-trap 'kill "$DHCP_PID" 2>/dev/null || true' EXIT INT TERM
+WPA_PID=""
+DHCP_PID=""
+CLI_PID=""
 
-exec taskset 0x1 /usr/sbin/wpa_supplicant -i "$IFACE" -D nl80211 -c "$WPA_CONF" -O "$WPA_SOCK"
+cleanup() {
+    trap - EXIT INT TERM
+    [ -n "$CLI_PID" ] && kill "$CLI_PID" 2>/dev/null || true
+    [ -n "$DHCP_PID" ] && kill "$DHCP_PID" 2>/dev/null || true
+    [ -n "$WPA_PID" ] && kill "$WPA_PID" 2>/dev/null || true
+    rm -f "$PIDFILE"
+    wait 2>/dev/null || true
+}
+trap 'cleanup; exit 0' INT TERM
+trap 'cleanup' EXIT
+
+taskset 0x1 /usr/sbin/wpa_supplicant -i "$IFACE" -D nl80211 -c "$WPA_CONF" -O "$WPA_SOCK" &
+WPA_PID=$!
+
+taskset 0x1 /sbin/udhcpc -i "$IFACE" -p "$PIDFILE" -f -S -A 10 -t 5 -T 5 -s /usr/libexec/udhcpc-script >/dev/null 2>&1 &
+DHCP_PID=$!
+
+if [ -x /usr/sbin/wpa_cli ] && [ -x /usr/libexec/wpa-udhcpc-action ]; then
+    taskset 0x1 /usr/sbin/wpa_cli -p "$WPA_SOCK" -i "$IFACE" -a /usr/libexec/wpa-udhcpc-action >/dev/null 2>&1 &
+    CLI_PID=$!
+fi
+
+wait "$WPA_PID"
