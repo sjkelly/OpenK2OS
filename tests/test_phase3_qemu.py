@@ -607,7 +607,7 @@ def run_suite(args: argparse.Namespace) -> int:
                         "-o", "UserKnownHostsFile=/dev/null",
                         "-o", "ConnectTimeout=5",
                         "root@127.0.0.1",
-                        ". /etc/profile >/dev/null 2>&1; echo PW_AUTH_OK && cat /etc/TZ && date +%z",
+                        ". /etc/profile >/dev/null 2>&1; echo PW_AUTH_OK && cat /etc/TZ && date +%z && test -f /usr/share/zoneinfo/America/New_York && echo ZONEINFO_OK",
                     ],
                     capture_output=True,
                     text=True,
@@ -615,6 +615,7 @@ def run_suite(args: argparse.Namespace) -> int:
                 assert_eq(f"Dropbear $5$ password login rc (stderr={pw_res.stderr})", pw_res.returncode, 0)
                 assert_in("Password auth succeeded", "PW_AUTH_OK", pw_res.stdout)
                 assert_in("Migrated /etc/TZ", "EST5EDT,M3.2.0,M11.1.0", pw_res.stdout)
+                assert_in("IANA zoneinfo symlink present", "ZONEINFO_OK", pw_res.stdout)
                 if "-0500" not in pw_res.stdout and "-0400" not in pw_res.stdout:
                     raise AssertionError(f"Expected EST/EDT UTC offset (-0500/-0400), got:\n{pw_res.stdout}")
 

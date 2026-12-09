@@ -15,28 +15,45 @@ This repository builds, cross-compiles, tests, and deploys K2-OpenKlipper declar
 - `k2busd/` — pure-Rust RS485 motor-bus daemon owning `/dev/ttyS5` (CRC8 framing, retries, `bus_errors`), serving `k2_motor_bus` over `/var/run/k2busd.sock`; `k2busd ctl stats|ping|xfer` for live inspection
 - `k2relay/` — pure-Rust External Host USB-gadget ↔ UART relay (`/dev/ttyGS{0,1,2}` ↔ `/dev/ttyS{2,3,5}`) with independent per-link forwarding; `host/k2/start.sh` falls back to `relay.py` without it
 - `system/wifi-open.init`, `system/tune-open.init`, `system/k2cam.init`, `system/k2busd.init` & `system/harden-open.sh` — reversible de-Creality hardening, eMMC/IRQ/CPU tuning, camera and motor-bus services (`apply`, `restore`, `audit`)
-- `kernel/` (`sun8i-t113i-creality-k2plus.dts`, `k2plus.config`, `mkbootimg.py`), `patches/kernel/` (`cpux` PLL bypass + `pwm-sun20i`), & `nix/kernel-k2plus.nix` — Phase 2 cross-compiled monolithic mainline Linux `6.18.64-k2plus` LTS kernel (LZ4, `1200 MHz` DVFS, PWM5 backlight, `sun8i-ce` crypto, BBR) + Android `bootimg` v2 packager (with OP-TEE `0x41900000` memory-map guard)
+- `kernel/` (`sun8i-t113i-creality-k2plus.dts`, `k2plus.config`, `mkbootimg.py`), `patches/kernel/` (`cpux` PLL bypass + `pwm-sun20i`), & `nix/kernel-k2plus.nix` — cross-compiled monolithic mainline Linux `6.18.64-k2plus` LTS kernel (LZ4, `1200 MHz` DVFS, PWM5 backlight, `RTL8201F` warm-reboot reset timing, `sun8i-ce` crypto, BBR + `fq`, WireGuard) + Android `bootimg` v2 packager (`kernel-k2plus-slotA` / `kernel-k2plus-slotB`)
+- `os/` (`init`, `src/systemctl.c`, `bin/`, `etc/nginx.conf`, `s6/services/`) & `nix/rootfs-k2plus.nix` — Phase 3 minimal declarative ARMv7 `zstd` SquashFS OS (~`42 MiB`: BusyBox + `s6-svscan` PID 1 + native C `systemctl` + Dropbear + nginx + Hark Mainsail + Python 3.12 + Klipper + Moonraker v0.9.3 + all 5 static Rust helpers + isolated `/overlay/k2os/upper`)
+- `nix/deploy-os.py`, `nix/check-printer.py`, & `tests/test_phase3_qemu.py` — true A/B Phase 3 OS deployer (`deploy-os`), Phase 3-aware read-only auditor (`check-printer`), and automated 15-check ARMv7 QEMU integration suite (`qemu-test`)
 - `config/k2plus-overrides.cfg` — commissioned K2 Plus (`F008`, `CR0CN240319C13`) overrides (stock extruder, no CFS, calibrated Z endstop, belt tensioned shaper, PID tunes)
 
 ## Common Commands
 
 ```bash
-# Run full test suite (Python + Rust unit tests, ARMv7 ABI checks, shellcheck, K2 Plus config sync)
+# Run full test suite (Python + Rust unit tests, ARMv7 ABI checks, shellcheck, Phase 3 OS tests, K2 Plus config sync)
 nix flake check '.?submodules=1'
 
-# Build artifacts locally
-nix build '.?submodules=1#c-helper'   # ARMv7-A Cortex-A7 hard-float glibc 2.28 via Zig cc
-nix build '.?submodules=1#k2cam'      # Static ARMv7 musl Rust V4L2 H.264 -> WebRTC WHEP binary
-nix build '.?submodules=1#k2pa'       # Static ARMv7 musl Rust PA calibration math
-nix build '.?submodules=1#k2busd'     # Static ARMv7 musl Rust RS485 motor-bus daemon
-nix build '.?submodules=1#k2relay'    # Static ARMv7 musl Rust External Host serial relay
-nix build '.?submodules=1#mainsail'      # Hark Mainsail built from source
-nix build '.?submodules=1#kernel-k2plus' # Phase 2 mainline Linux 6.18.64-k2plus Android boot.img + DTB
-nix build '.?submodules=1#bundle'        # Complete offline deploy bundle
+# Run full 15-check QEMU ARMv7 Phase 3 OS integration suite (boots Linux 6.18 + zstd SquashFS + s6 + Klipper + Moonraker + Dropbear + nginx)
+nix run '.?submodules=1#qemu-test'
 
-# Read-only pre-flight audit of a live K2 / K2 Plus
+# Build artifacts locally
+nix build '.?submodules=1#rootfs-k2plus'       # Phase 3 minimal ARMv7 zstd SquashFS OS (~42 MiB)
+nix build '.?submodules=1#kernel-k2plus-slotA' # Mainline 6.18.64-k2plus Android boot.img (root=/dev/mmcblk0p6)
+nix build '.?submodules=1#kernel-k2plus-slotB' # Mainline 6.18.64-k2plus Android boot.img (root=/dev/mmcblk0p7)
+nix build '.?submodules=1#c-helper'            # ARMv7-A Cortex-A7 hard-float glibc 2.28 via Zig cc
+nix build '.?submodules=1#k2cam'               # Static ARMv7 musl Rust V4L2 H.264 -> WebRTC WHEP binary
+nix build '.?submodules=1#k2pa'                # Static ARMv7 musl Rust PA calibration math
+nix build '.?submodules=1#k2busd'              # Static ARMv7 musl Rust RS485 motor-bus daemon
+nix build '.?submodules=1#k2vision'            # Static ARMv7 musl Rust nozzle camera vision helper
+nix build '.?submodules=1#k2relay'             # Static ARMv7 musl Rust External Host serial relay
+nix build '.?submodules=1#mainsail'            # Hark Mainsail built from source
+nix build '.?submodules=1#bundle'              # Complete offline deploy bundle
+
+# Read-only health & pre-flight audit of a live K2 / K2 Plus (supports both Phase 3 K2OS and Phase 1 OpenWrt)
 export K2_PASSWORD='<root-password>'  # or configure SSH key auth
-nix run '.?submodules=1#check-printer' -- --host 192.168.1.146
+nix run '.?submodules=1#check-printer' -- --host 192.168.1.194
+
+# Phase 3 A/B OS upgrade: dry-run preview (always targets the INACTIVE slot)
+nix run '.?submodules=1#deploy-os' -- --host 192.168.1.194 --dry-run
+
+# Phase 3 A/B OS upgrade: flash inactive slot, verify eMMC readback MD5, arm unquoted one-shot trial, reboot & verify
+nix run '.?submodules=1#deploy-os' -- --host 192.168.1.194
+
+# Persist boot_normal to the currently verified active Phase 3 slot (other slot stays boot_safe fallback)
+nix run '.?submodules=1#deploy-os' -- --host 192.168.1.194 --persist-only
 
 # Dry-run deployment preview (read-only)
 nix run '.?submodules=1#deploy' -- --host 192.168.1.146 --dry-run

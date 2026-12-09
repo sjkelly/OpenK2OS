@@ -539,6 +539,15 @@ EOF
     ln -sfn "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt" "$ROOT/etc/ssl/certs/ca-bundle.crt"
     ln -sfn "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt" "$ROOT/etc/ssl/certs/ca-certificates.crt"
 
+    # Symlink /usr/share/zoneinfo to tzdata already in Python's closure (0 extra bytes)
+    for zd in "$ROOT"/nix/store/*-tzdata-*/share/zoneinfo; do
+      if [ -d "$zd" ]; then
+        mkdir -p "$ROOT/usr/share"
+        ln -sfn "''${zd#"$ROOT"}" "$ROOT/usr/share/zoneinfo"
+        break
+      fi
+    done
+
     ${pkgs.lib.optionalString (authorizedKeys != "") ''
       printf '%s\n' ${pkgs.lib.escapeShellArg authorizedKeys} > "$ROOT/etc/dropbear/authorized_keys"
       chmod 600 "$ROOT/etc/dropbear/authorized_keys"

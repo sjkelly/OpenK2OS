@@ -6,9 +6,11 @@ os/bin/k2-v4l-hotplug, os/etc/nginx.conf, and s6 service definitions without
 requiring QEMU or live hardware.
 """
 
+import importlib.util
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -233,6 +235,49 @@ class TestPhase3OsScripts(unittest.TestCase):
             ):
                 r = subprocess.run([helper, k], env=env, capture_output=True, text=True, check=True)
                 self.assertEqual(r.stdout.strip(), exp)
+
+    def test_deploy_os_ab_slot_safety(self):
+        deploy_os_path = REPO_ROOT / "nix" / "deploy-os.py"
+        if not deploy_os_path.is_file():
+            self.skipTest("nix/deploy-os.py not present")
+        spec = importlib.util.spec_from_file_location("deploy_os", deploy_os_path)
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["deploy_os"] = mod
+        spec.loader.exec_module(mod)
+
+        # Active Slot A -> must target Slot B (mmcblk0p5 + mmcblk0p7)
+        self.assertEqual(mod.detect_active_slot("console=ttyS0 root=/dev/mmcblk0p6 rootwait"), "A")
+        t_b = mod.select_target_slot("A")
+        self.assertEqual((t_b.name, t_b.boot_part, t_b.boot_dev, t_b.rootfs_part, t_b.rootfs_dev),
+                         ("B", "bootB", "/dev/mmcblk0p5", "rootfsB", "/dev/mmcblk0p7"))
+
+        # Active Slot B -> must target Slot A (mmcblk0p4 + mmcblk0p6)
+        self.assertEqual(mod.detect_active_slot("console=ttyS0 root=/dev/mmcblk0p7 rootwait"), "B")
+        t_a = mod.select_target_slot("B")
+        self.assertEqual((t_a.name, t_a.boot_part, t_a.boot_dev, t_a.rootfs_part, t_a.rootfs_dev),
+                         ("A", "bootA", "/dev/mmcblk0p4", "rootfsA", "/dev/mmcblk0p6"))
+
+        # One-shot trial U-Boot command must NEVER contain quotes
+        trial_b = mod.format_oneshot_trial(t_b)
+        self.assertEqual(trial_b, "setenv boot_normal run boot_safe;saveenv;sunxi_flash read 43000000 bootB;bootm 43000000")
+        self.assertNotIn('"', trial_b)
+        self.assertNotIn("'", trial_b)
+
+        # Boot image verification catches mismatched slot or missing RTL8201F PHY ID
+        with tempfile.TemporaryDirectory() as td:
+            good_b = Path(td) / "good_b.img"
+            good_b.write_bytes(b"hdr root=/dev/mmcblk0p7 ethernet-phy-id001c.c816 tail")
+            mod.verify_bootimg_targets_slot(good_b, t_b)
+
+            wrong_slot = Path(td) / "wrong.img"
+            wrong_slot.write_bytes(b"hdr root=/dev/mmcblk0p6 ethernet-phy-id001c.c816 tail")
+            with self.assertRaises(ValueError):
+                mod.verify_bootimg_targets_slot(wrong_slot, t_b)
+
+            no_phy = Path(td) / "nophy.img"
+            no_phy.write_bytes(b"hdr root=/dev/mmcblk0p7 tail")
+            with self.assertRaises(ValueError):
+                mod.verify_bootimg_targets_slot(no_phy, t_b)
 
 
 if __name__ == "__main__":

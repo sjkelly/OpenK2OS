@@ -438,6 +438,9 @@
             systemBinDir = ./system/bin;
           };
 
+          kernel-k2plus-slotA = kernel-k2plus-phase3;
+          kernel-k2plus-slotB = kernel-k2plus;
+
           # QEMU ARMv7 Cortex-A7 `virt` 6.18 test kernel sharing K2 Plus OS features.
           kernel-qemu-arm = import ./nix/kernel-qemu-arm.nix {
             inherit pkgs;
@@ -453,6 +456,8 @@
             test-tree
             kernel-k2plus
             kernel-k2plus-phase3
+            kernel-k2plus-slotA
+            kernel-k2plus-slotB
             rootfs-k2plus
             kernel-qemu-arm
             ;
@@ -664,8 +669,10 @@
           phase3-os-tests = pkgs.runCommand "k2-phase3-os-tests" {
             nativeBuildInputs = [ pkgs.python3 pkgs.stdenv.cc ];
           } ''
-            mkdir -p "$TMPDIR/repo/tests"
+            mkdir -p "$TMPDIR/repo/tests" "$TMPDIR/repo/nix"
             cp -r ${./os} "$TMPDIR/repo/os"
+            cp ${./nix/deploy-os.py} "$TMPDIR/repo/nix/deploy-os.py"
+            cp ${./nix/check-printer.py} "$TMPDIR/repo/nix/check-printer.py"
             cp ${./tests/test_phase3_os.py} "$TMPDIR/repo/tests/test_phase3_os.py"
             chmod -R u+w "$TMPDIR/repo"
             cc -O2 -Wall -Wextra -Werror \
@@ -715,6 +722,15 @@
             pkgs.rsync
           ] ''
             export OKL_BUNDLE_DIR="${packages.bundle}"
+          '';
+
+          deploy-os = mkPyApp "deploy-os" "deploy-os.py" [
+            pkgs.openssh
+            pkgs.sshpass
+          ] ''
+            export OKL_ROOTFS_SQFS="${packages.rootfs-k2plus}/rootfs-k2plus.sqfs"
+            export OKL_BOOT_SLOTA="${packages.kernel-k2plus-slotA}/boot.img"
+            export OKL_BOOT_SLOTB="${packages.kernel-k2plus-slotB}/boot.img"
           '';
 
           rollback = mkPyApp "rollback" "rollback.py" [
@@ -781,11 +797,11 @@
               pkgs.nodejs_22
             ];
             shellHook = ''
-              echo "K2-OpenKlipper Nix devShell ready."
+              echo "K2-OpenKlipper Nix devShell ready (Phase 3 mainline 6.18.64-k2plus + Nix/s6 OS)."
               echo "  nix flake check '.?submodules=1'"
-              echo "  nix build '.?submodules=1#bundle'"
-              echo "  nix run '.?submodules=1#check-printer' -- --host 192.168.1.146"
-              echo "  nix run '.?submodules=1#deploy' -- --host 192.168.1.146 --dry-run"
+              echo "  nix run '.?submodules=1#qemu-test'"
+              echo "  nix run '.?submodules=1#check-printer' -- --host 192.168.1.194"
+              echo "  nix run '.?submodules=1#deploy-os' -- --host 192.168.1.194 --dry-run"
             '';
           };
         }

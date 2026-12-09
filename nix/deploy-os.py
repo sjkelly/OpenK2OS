@@ -1,0 +1,464 @@
+#!/usr/bin/env python3
+"""Declarative A/B Phase 3 OS deployer for K2-OpenKlipper (Creality K2 Plus).
+
+Flashes the Nix-built ARMv7 zstd SquashFS rootfs + matching 6.18.64-k2plus kernel
+exclusively into the INACTIVE A/B eMMC slot (never overwrites the running slot),
+verifies page-cache-dropped eMMC readback MD5 checksums, preserves the active
+proven slot as `boot_safe`, and arms a strictly unquoted one-shot trial
+`boot_normal` that automatically reverts to `boot_safe` on any boot failure.
+
+Usage:
+  nix run '.?submodules=1#deploy-os' -- --host 192.168.1.194 --dry-run
+  nix run '.?submodules=1#deploy-os' -- --host 192.168.1.194
+  nix run '.?submodules=1#deploy-os' -- --host 192.168.1.194 --persist-only
+
+Set K2_PASSWORD in the environment to authenticate via sshpass -e, or configure
+SSH key auth.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+
+@dataclass(frozen=True)
+class SlotSpec:
+    name: str          # "A" or "B"
+    boot_part: str     # "bootA" or "bootB"
+    boot_dev: str      # "/dev/mmcblk0p4" or "/dev/mmcblk0p5"
+    rootfs_part: str   # "rootfsA" or "rootfsB"
+    rootfs_dev: str    # "/dev/mmcblk0p6" or "/dev/mmcblk0p7"
+
+
+SLOTS: dict[str, SlotSpec] = {
+    "A": SlotSpec("A", "bootA", "/dev/mmcblk0p4", "rootfsA", "/dev/mmcblk0p6"),
+    "B": SlotSpec("B", "bootB", "/dev/mmcblk0p5", "rootfsB", "/dev/mmcblk0p7"),
+}
+
+
+def detect_active_slot(cmdline: str) -> str:
+    """Return 'A' or 'B' from kernel /proc/cmdline root=/dev/mmcblk0p{6,7}."""
+    m = re.search(r"\broot=(/dev/mmcblk0p[67])\b", cmdline)
+    if not m:
+        raise ValueError(f"Cannot determine active A/B root slot from /proc/cmdline: {cmdline!r}")
+    return "A" if m.group(1) == "/dev/mmcblk0p6" else "B"
+
+
+def select_target_slot(active_slot: str) -> SlotSpec:
+    """Always target the inactive A/B slot; never overwrite the running rootfs."""
+    if active_slot == "A":
+        return SLOTS["B"]
+    if active_slot == "B":
+        return SLOTS["A"]
+    raise ValueError(f"Invalid active slot: {active_slot!r}")
+
+
+def format_boot_cmd(slot: SlotSpec) -> str:
+    return f"sunxi_flash read 43000000 {slot.boot_part};bootm 43000000"
+
+
+def format_oneshot_trial(target: SlotSpec) -> str:
+    """Build strictly UNQUOTED U-Boot one-shot trial boot_normal command.
+
+    U-Boot hush splits on `;` before stripping quotes, so double quotes around
+    `run boot_safe` would corrupt the saved variable. Unquoted `setenv` joins
+    remaining tokens up to `;` cleanly.
+    """
+    cmd = f"setenv boot_normal run boot_safe;saveenv;{format_boot_cmd(target)}"
+    assert '"' not in cmd and "'" not in cmd, "U-Boot boot_normal must never contain quotes"
+    return cmd
+
+
+def md5_file(path: Path) -> str:
+    h = hashlib.md5()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def verify_bootimg_targets_slot(boot_img: Path, target: SlotSpec) -> None:
+    """Confirm the compiled DTB inside boot.img encodes the exact target root= device."""
+    needle = f"root={target.rootfs_dev}".encode("ascii")
+    data = boot_img.read_bytes()
+    if needle not in data:
+        raise ValueError(
+            f"Safety abort: {boot_img} does not contain expected kernel cmdline "
+            f"{needle.decode()} for target Slot {target.name}!"
+        )
+    if b"ethernet-phy-id001c.c816" not in data:
+        raise ValueError(
+            f"Safety abort: {boot_img} is missing RTL8201F warm-reboot PHY ID (ethernet-phy-id001c.c816)!"
+        )
+
+
+def ssh_base_cmd(host: str, user: str, port: int) -> list[str]:
+    cmd: list[str] = []
+    if os.environ.get("K2_PASSWORD"):
+        if not shutil.which("sshpass"):
+            sys.exit("ERROR: K2_PASSWORD is set but sshpass is not installed")
+        cmd.extend(["sshpass", "-e"])
+    cmd.extend([
+        "ssh",
+        "-p", str(port),
+        "-o", "ControlMaster=no",
+        "-o", "ControlPath=none",
+        "-o", "ConnectTimeout=8",
+        "-o", "StrictHostKeyChecking=accept-new",
+        f"{user}@{host}",
+    ])
+    return cmd
+
+
+def ssh_env() -> dict[str, str]:
+    env = dict(os.environ)
+    if env.get("K2_PASSWORD"):
+        env["SSHPASS"] = env["K2_PASSWORD"]
+    return env
+
+
+def run_ssh(host: str, user: str, port: int, script: str, stdin_path: Path | None = None) -> subprocess.CompletedProcess:
+    cmd = ssh_base_cmd(host, user, port) + [script]
+    if stdin_path is not None:
+        with stdin_path.open("rb") as fh:
+            return subprocess.run(cmd, env=ssh_env(), stdin=fh, capture_output=True, text=True)
+    return subprocess.run(cmd, env=ssh_env(), capture_output=True, text=True)
+
+
+PROBE_SCRIPT = r"""
+python3 - <<'PY'
+import json, os, subprocess, urllib.request
+
+def sh(c):
+    try:
+        return subprocess.check_output(c, shell=True, stderr=subprocess.DEVNULL, text=True).strip()
+    except Exception:
+        return ""
+
+os_id = ""
+try:
+    for ln in open("/etc/os-release"):
+        if ln.startswith("ID="):
+            os_id = ln.split("=", 1)[1].strip().strip('"')
+except Exception:
+    pass
+
+print_state = "unknown"
+klippy_state = "unknown"
+mr_warnings = None
+mr_failed = None
+for port in (7126, 7125):
+    try:
+        ps = json.load(urllib.request.urlopen(f"http://127.0.0.1:{port}/printer/objects/query?print_stats", timeout=2))
+        print_state = ps["result"]["status"]["print_stats"]["state"]
+        si = json.load(urllib.request.urlopen(f"http://127.0.0.1:{port}/server/info", timeout=2))["result"]
+        klippy_state = si.get("klippy_state", "unknown")
+        mr_warnings = si.get("warnings", [])
+        mr_failed = si.get("failed_components", [])
+        break
+    except Exception:
+        pass
+
+s6_down = []
+if os.path.isdir("/run/service"):
+    for name in ("klipper", "moonraker", "k2cam", "k2busd", "helixscreen", "nginx", "dropbear", "net-eth0", "net-wlan0", "ntpd"):
+        p = f"/run/service/{name}"
+        if os.path.isdir(p):
+            st = sh(f"s6-svstat {p}")
+            if not st.startswith("up "):
+                s6_down.append(f"{name}:{st}")
+
+out = {
+    "os_id": os_id,
+    "uname_r": sh("uname -r"),
+    "pid1": open("/proc/1/comm").read().strip() if os.path.isfile("/proc/1/comm") else "",
+    "cmdline": open("/proc/cmdline").read().strip(),
+    "mounts": open("/proc/mounts").read(),
+    "print_state": print_state,
+    "klippy_state": klippy_state,
+    "mr_warnings": mr_warnings,
+    "mr_failed": mr_failed,
+    "s6_down": s6_down,
+    "boot_normal": sh("fw_printenv -n boot_normal"),
+    "boot_safe": sh("fw_printenv -n boot_safe"),
+    "by_name": {
+        n: os.path.realpath(f"/dev/by-name/{n}") if os.path.exists(f"/dev/by-name/{n}") else ""
+        for n in ("bootA", "bootB", "rootfsA", "rootfsB")
+    },
+    "has_brcm_fw": os.path.isfile("/mnt/UDISK/firmware/brcm/brcmfmac43456-sdio.bin"),
+    "has_board_id": os.path.isfile("/mnt/UDISK/.system/board-identity"),
+    "has_k2os_shadow": os.path.isfile("/overlay/k2os/upper/shadow"),
+    "has_k2os_tz": os.path.isfile("/overlay/k2os/upper/TZ"),
+}
+print(json.dumps(out))
+PY
+"""
+
+
+def probe_printer(host: str, user: str, port: int) -> dict:
+    res = run_ssh(host, user, port, PROBE_SCRIPT)
+    if res.returncode != 0:
+        raise RuntimeError(f"SSH probe failed (rc={res.returncode}): {res.stderr.strip()}")
+    return json.loads(res.stdout)
+
+
+def stage_missing_prereqs(host: str, user: str, port: int, info: dict) -> None:
+    if info["has_brcm_fw"] and info["has_board_id"] and info["has_k2os_shadow"] and info["has_k2os_tz"]:
+        print("==> Live prerequisites already staged (/mnt/UDISK/firmware/brcm, board-identity, /overlay/k2os/upper).")
+        return
+
+    print("==> Staging missing Phase 3 prerequisites (non-destructive; /overlay/upper untouched)...")
+    script = r"""
+set -e
+if [ ! -f /mnt/UDISK/firmware/brcm/brcmfmac43456-sdio.bin ] && [ -r /lib/firmware/brcm/brcmfmac43456-sdio.bin ]; then
+  mkdir -p /mnt/UDISK/firmware/brcm
+  cp -L /lib/firmware/brcm/brcmfmac43456-sdio.bin /mnt/UDISK/firmware/brcm/brcmfmac43456-sdio.bin
+  [ -r /lib/firmware/brcm/brcmfmac43456-sdio.txt ] && cp -L /lib/firmware/brcm/brcmfmac43456-sdio.txt /mnt/UDISK/firmware/brcm/brcmfmac43456-sdio.txt
+  chmod 644 /mnt/UDISK/firmware/brcm/brcmfmac43456-sdio.*
+fi
+if [ ! -f /mnt/UDISK/.system/board-identity ] && [ -x /usr/bin/get_sn_mac.sh ]; then
+  mkdir -p /mnt/UDISK/.system
+  {
+    printf 'mac=%s\n' "$(/usr/bin/get_sn_mac.sh mac | tr -d '\r\n')"
+    printf 'sn=%s\n' "$(/usr/bin/get_sn_mac.sh sn | tr -d '\r\n')"
+    printf 'model=%s\n' "$(/usr/bin/get_sn_mac.sh model | tr -d '\r\n')"
+    printf 'board=%s\n' "$(/usr/bin/get_sn_mac.sh board | tr -d '\r\n')"
+    printf 'structure_version=%s\n' "$(/usr/bin/get_sn_mac.sh structure_version | tr -d '\r\n')"
+  } > /mnt/UDISK/.system/board-identity
+  chmod 600 /mnt/UDISK/.system/board-identity
+fi
+mkdir -p /overlay/k2os/upper /overlay/k2os/work
+if [ ! -f /overlay/k2os/upper/shadow ] && [ -r /etc/shadow ]; then
+  cp /etc/shadow /overlay/k2os/upper/shadow
+  chown 0:0 /overlay/k2os/upper/shadow
+  chmod 600 /overlay/k2os/upper/shadow
+fi
+if [ ! -f /overlay/k2os/upper/TZ ]; then
+  printf 'EST5EDT,M3.2.0,M11.1.0\n' > /overlay/k2os/upper/TZ
+  chmod 644 /overlay/k2os/upper/TZ
+fi
+sync
+"""
+    res = run_ssh(host, user, port, script)
+    if res.returncode != 0:
+        sys.exit(f"ERROR: staging prerequisites failed:\n{res.stderr}")
+
+
+def persist_active_slot(host: str, user: str, port: int, info: dict) -> int:
+    if info["os_id"] != "k2os" or info["pid1"] != "s6-svscan":
+        sys.exit(
+            f"ABORT: --persist-only refuses to persist non-Phase-3 OS "
+            f"(os_id={info['os_id']!r}, pid1={info['pid1']!r})"
+        )
+    if info["klippy_state"] != "ready":
+        sys.exit(f"ABORT: Klipper is not ready (klippy_state={info['klippy_state']!r}); refusing to persist")
+    if info["s6_down"]:
+        sys.exit(f"ABORT: s6 services not up ({info['s6_down']}); refusing to persist")
+
+    active = SLOTS[detect_active_slot(info["cmdline"])]
+    other = select_target_slot(active.name)
+    persist_cmd = format_boot_cmd(active)
+    expected_safe = format_boot_cmd(other)
+
+    print(f"=== Persisting Phase 3 Slot {active.name} ({active.boot_part} + {active.rootfs_part}) ===")
+    print(f"  boot_normal -> {persist_cmd}")
+    print(f"  boot_safe   == {info['boot_safe']} (expected fallback: {expected_safe})")
+    if info["boot_safe"] != expected_safe:
+        print(f"  NOTE: boot_safe currently points to {info['boot_safe']!r} (leaving untouched)")
+
+    script = (
+        f"set -e\n"
+        f"fw_setenv boot_normal {shlex.quote(persist_cmd)}\n"
+        f"ACTUAL=$(fw_printenv -n boot_normal)\n"
+        f"[ \"$ACTUAL\" = {shlex.quote(persist_cmd)} ] || {{ echo \"MISMATCH: $ACTUAL\"; exit 1; }}\n"
+        f"sync\n"
+        f"echo \"PERSISTED boot_normal=$ACTUAL\"\n"
+    )
+    res = run_ssh(host, user, port, script)
+    if res.returncode != 0:
+        sys.exit(f"ERROR: failed to persist boot_normal:\n{res.stdout}\n{res.stderr}")
+    print(res.stdout.strip())
+    return 0
+
+
+def wait_for_post_reboot(host: str, user: str, port: int, target: SlotSpec, timeout_s: int = 90) -> dict:
+    print(f"==> Waiting up to {timeout_s}s for Slot {target.name} ({target.rootfs_dev}) to come online...")
+    time.sleep(12)  # let reboot drop network cleanly first
+    deadline = time.monotonic() + timeout_s
+    last_err = ""
+    while time.monotonic() < deadline:
+        try:
+            info = probe_printer(host, user, port)
+            active = detect_active_slot(info["cmdline"])
+            if (
+                info["os_id"] == "k2os"
+                and info["pid1"] == "s6-svscan"
+                and active == target.name
+                and info["klippy_state"] == "ready"
+                and not info["s6_down"]
+                and not info["mr_failed"]
+                and not info["mr_warnings"]
+            ):
+                return info
+            last_err = (
+                f"os={info['os_id']} slot={active} pid1={info['pid1']} "
+                f"klippy={info['klippy_state']} s6_down={info['s6_down']}"
+            )
+        except Exception as exc:
+            last_err = str(exc)
+        time.sleep(4)
+    raise RuntimeError(f"Timed out waiting for healthy Slot {target.name} boot (last state: {last_err})")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--host", default="192.168.1.194", help="Printer IP or hostname (default: 192.168.1.194)")
+    ap.add_argument("--user", default="root", help="SSH user (default: root)")
+    ap.add_argument("--port", type=int, default=22, help="SSH port (default: 22)")
+    ap.add_argument("--rootfs", default=os.environ.get("OKL_ROOTFS_SQFS", ""), help="Path to rootfs-k2plus.sqfs")
+    ap.add_argument("--boot-slot-a", default=os.environ.get("OKL_BOOT_SLOTA", ""), help="Path to Slot A boot.img (mmcblk0p6)")
+    ap.add_argument("--boot-slot-b", default=os.environ.get("OKL_BOOT_SLOTB", ""), help="Path to Slot B boot.img (mmcblk0p7)")
+    ap.add_argument("--dry-run", action="store_true", help="Audit printer and print exact A/B flash plan without writing")
+    ap.add_argument("--no-reboot", action="store_true", help="Flash, verify MD5, and arm one-shot trial without rebooting")
+    ap.add_argument("--persist", action="store_true", help="After verified trial boot, persist boot_normal to the new slot")
+    ap.add_argument("--persist-only", action="store_true", help="Persist boot_normal to the currently running verified Phase 3 slot")
+    ap.add_argument("--wait-timeout", type=int, default=90, help="Post-reboot verification timeout in seconds (default: 90)")
+    args = ap.parse_args()
+
+    print(f"==> Probing {args.user}@{args.host}:{args.port} (read-only)...")
+    info = probe_printer(args.host, args.user, args.port)
+
+    if args.persist_only:
+        return persist_active_slot(args.host, args.user, args.port, info)
+
+    if info["print_state"] in ("printing", "paused"):
+        sys.exit(f"ABORT: printer is currently {info['print_state']}! Never flash during a print.")
+
+    active_name = detect_active_slot(info["cmdline"])
+    active = SLOTS[active_name]
+    target = select_target_slot(active_name)
+
+    # Verify target slot is NOT mounted and /dev/by-name matches expected mmcblk0 partitions
+    if target.rootfs_dev in info["mounts"]:
+        sys.exit(f"ABORT: target rootfs {target.rootfs_dev} appears in /proc/mounts!")
+    if info["by_name"].get(target.rootfs_part) != target.rootfs_dev:
+        sys.exit(f"ABORT: /dev/by-name/{target.rootfs_part} -> {info['by_name'].get(target.rootfs_part)!r} != {target.rootfs_dev}")
+    if info["by_name"].get(target.boot_part) != target.boot_dev:
+        sys.exit(f"ABORT: /dev/by-name/{target.boot_part} -> {info['by_name'].get(target.boot_part)!r} != {target.boot_dev}")
+
+    rootfs_path = Path(args.rootfs)
+    boot_path = Path(args.boot_slot_a if target.name == "A" else args.boot_slot_b)
+    if not rootfs_path.is_file():
+        sys.exit(f"ERROR: rootfs image not found: {rootfs_path}")
+    if not boot_path.is_file():
+        sys.exit(f"ERROR: Slot {target.name} boot.img not found: {boot_path}")
+
+    verify_bootimg_targets_slot(boot_path, target)
+
+    rootfs_bytes = rootfs_path.stat().st_size
+    boot_bytes = boot_path.stat().st_size
+    rootfs_md5 = md5_file(rootfs_path)
+    boot_md5 = md5_file(boot_path)
+
+    # When already running Phase 3 on active slot, update boot_safe to active proven slot!
+    # When migrating from Phase 1 (5.4.61 on Slot B), keep existing boot_safe intact.
+    new_boot_safe = format_boot_cmd(active) if info["os_id"] == "k2os" else info["boot_safe"]
+    trial_cmd = format_oneshot_trial(target)
+
+    print(f"=== K2-OpenKlipper Phase 3 A/B OS Deployment Plan ===")
+    print(f"  Active slot:   Slot {active.name} ({active.boot_part}/{active.rootfs_part}, os={info['os_id'] or 'openwrt'}, kernel={info['uname_r']})")
+    print(f"  Target slot:   Slot {target.name} ({target.boot_part} -> {target.boot_dev}, {target.rootfs_part} -> {target.rootfs_dev})")
+    print(f"  Print state:   {info['print_state']} (idle)")
+    print(f"  RootFS image:  {rootfs_path} ({rootfs_bytes / (1024*1024):.2f} MiB, MD5={rootfs_md5})")
+    print(f"  Kernel image:  {boot_path} ({boot_bytes / (1024*1024):.2f} MiB, MD5={boot_md5})")
+    print(f"  boot_safe:     {new_boot_safe}")
+    print(f"  boot_normal:   {trial_cmd}  [one-shot trial]")
+    if args.persist:
+        print(f"  Post-verify:   will persist boot_normal -> {format_boot_cmd(target)} after healthy boot")
+
+    if args.dry_run:
+        print("\n[DRY-RUN] No writes performed.")
+        return 0
+
+    stage_missing_prereqs(args.host, args.user, args.port, info)
+
+    print(f"==> Streaming RootFS ({rootfs_bytes / (1024*1024):.2f} MiB) to /dev/by-name/{target.rootfs_part}...")
+    r1 = run_ssh(args.host, args.user, args.port, f"dd of=/dev/by-name/{target.rootfs_part} bs=1M conv=fsync", stdin_path=rootfs_path)
+    if r1.returncode != 0:
+        sys.exit(f"ERROR: rootfs flash failed:\n{r1.stderr}")
+
+    print(f"==> Streaming Kernel ({boot_bytes / (1024*1024):.2f} MiB) to /dev/by-name/{target.boot_part}...")
+    r2 = run_ssh(args.host, args.user, args.port, f"dd of=/dev/by-name/{target.boot_part} bs=1M conv=fsync", stdin_path=boot_path)
+    if r2.returncode != 0:
+        sys.exit(f"ERROR: kernel flash failed:\n{r2.stderr}")
+
+    print("==> Verifying page-cache-dropped eMMC readback MD5 checksums...")
+    verify_script = f"""
+set -e
+sync
+echo 3 > /proc/sys/vm/drop_caches
+RB_SQFS=$(head -c {rootfs_bytes} /dev/by-name/{target.rootfs_part} | md5sum | awk '{{print $1}}')
+RB_BOOT=$(head -c {boot_bytes} /dev/by-name/{target.boot_part} | md5sum | awk '{{print $1}}')
+echo "Readback {target.rootfs_part} MD5: $RB_SQFS (expected {rootfs_md5})"
+echo "Readback {target.boot_part}   MD5: $RB_BOOT (expected {boot_md5})"
+[ "$RB_SQFS" = "{rootfs_md5}" ] || {{ echo "ABORT: {target.rootfs_part} MD5 mismatch!"; exit 1; }}
+[ "$RB_BOOT" = "{boot_md5}" ] || {{ echo "ABORT: {target.boot_part} MD5 mismatch!"; exit 1; }}
+"""
+    r3 = run_ssh(args.host, args.user, args.port, verify_script)
+    if r3.returncode != 0:
+        sys.exit(f"ERROR: eMMC readback MD5 verification failed!\n{r3.stdout}\n{r3.stderr}")
+    print(r3.stdout.strip())
+
+    print(f"==> Arming boot_safe (Slot {active.name}) and one-shot trial boot_normal (Slot {target.name})...")
+    arm_script = f"""
+set -e
+fw_setenv boot_safe {shlex.quote(new_boot_safe)}
+fw_setenv boot_normal {shlex.quote(trial_cmd)}
+ACT_SAFE=$(fw_printenv -n boot_safe)
+ACT_NORM=$(fw_printenv -n boot_normal)
+echo "boot_safe=$ACT_SAFE"
+echo "boot_normal=$ACT_NORM"
+[ "$ACT_SAFE" = {shlex.quote(new_boot_safe)} ] || {{ echo "ABORT: boot_safe mismatch!"; exit 1; }}
+[ "$ACT_NORM" = {shlex.quote(trial_cmd)} ] || {{ echo "ABORT: boot_normal mismatch!"; exit 1; }}
+sync
+"""
+    r4 = run_ssh(args.host, args.user, args.port, arm_script)
+    if r4.returncode != 0:
+        sys.exit(f"ERROR: arming U-Boot env failed:\n{r4.stdout}\n{r4.stderr}")
+    print(r4.stdout.strip())
+
+    if args.no_reboot:
+        print("\nFlashed, verified, and armed (--no-reboot specified). Reboot printer when ready.")
+        return 0
+
+    print(f"==> Rebooting {args.host} into one-shot trial Slot {target.name}...")
+    r5 = run_ssh(args.host, args.user, args.port, "sync; (sleep 1 && reboot) </dev/null >/dev/null 2>&1 &")
+    if r5.returncode != 0:
+        sys.exit(f"ERROR: failed to trigger reboot:\n{r5.stderr}")
+
+    post = wait_for_post_reboot(args.host, args.user, args.port, target, timeout_s=args.wait_timeout)
+    print(f"\n=== Slot {target.name} Trial Boot VERIFIED HEALTHY! ===")
+    print(f"  OS / Kernel:  {post['os_id']} / {post['uname_r']} (PID 1: {post['pid1']})")
+    print(f"  Klipper:      {post['klippy_state']} | Moonraker warnings={post['mr_warnings']} failed={post['mr_failed']}")
+    print(f"  U-Boot env:   boot_normal={post['boot_normal']} | boot_safe={post['boot_safe']}")
+
+    if args.persist:
+        return persist_active_slot(args.host, args.user, args.port, post)
+
+    print(f"\nRun with --persist-only once satisfied to make Slot {target.name} the default boot slot.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

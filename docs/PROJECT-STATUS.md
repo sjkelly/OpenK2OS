@@ -1,7 +1,10 @@
 # Project status
 
-Status at `v0.4.25-alpha.1` (originally developed on K2 `F021`, now also deployed
-and live-verified on K2 Plus `F008` / `CR0CN240319C13` running stock FW `1.1.8.0`).
+Status at `v0.4.25-alpha.1` (originally developed on K2 `F021`, now also running
+and live-verified on K2 Plus `F008` / `CR0CN240319C13` on **Phase 3 K2-OpenKlipper OS**:
+mainline Linux `6.18.64-k2plus` + minimal ~42 MiB Nix/BusyBox/`s6-svscan` `zstd` SquashFS
+with HelixScreen, `k2busd`, `k2cam` WebRTC, Klipper on isolated CPU1, and Moonraker v0.9.3;
+live-verified through full printing with 0 stalls / 0 MCU retransmits and consecutive warm reboots).
 Active feature parity, newly identified gaps, and verification logs are tracked
 in [PARITY-MASTER-PLAN.md](PARITY-MASTER-PLAN.md).
 
