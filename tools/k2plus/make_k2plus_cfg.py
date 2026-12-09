@@ -860,11 +860,14 @@ cal_origin_y: 50.0
 """
 
 
-def main():
-    with open(SRC, encoding='utf-8', newline='') as f:
+def main(root=None):
+    base = os.path.abspath(root) if root else ROOT
+    src = os.path.join(base, 'config', 'mainline_stage2.cfg')
+    dst = os.path.join(base, 'config', 'mainline_stage2_k2plus.cfg')
+    with open(src, encoding='utf-8', newline='') as f:
         text = f.read()
     if '\r' in text:
-        sys.exit("make_k2plus_cfg: %s has CR line endings" % SRC)
+        sys.exit("make_k2plus_cfg: %s has CR line endings" % src)
     out = apply(text)
     check = ('position_max: 262', 'gear_ratio', 'tmc2208 stepper_z',
              'Y261', 'X205', 'Y265.5', 'X130 Y125',
@@ -876,11 +879,11 @@ def main():
     left = [c for c in check if c in checked]
     if left:
         sys.exit("make_k2plus_cfg: K2 values left in the output: %s" % left)
-    with open(DST, 'w', encoding='utf-8', newline='\n') as f:
+    with open(dst, 'w', encoding='utf-8', newline='\n') as f:
         f.write(out)
-    print("wrote %s (%d changes)" % (os.path.relpath(DST, ROOT),
+    print("wrote %s (%d changes)" % (os.path.relpath(dst, base),
                                      len(CHANGES) + len(CHANGES_ALL)))
 
 
 if __name__ == '__main__':
-    main()
+    main(sys.argv[1] if len(sys.argv) > 1 else None)

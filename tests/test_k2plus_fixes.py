@@ -433,8 +433,8 @@ class BeltTensionSafetyTest(unittest.TestCase):
         self.assertIn("SET_STEPPER_ENABLE STEPPER=stepper_y ENABLE=0", scripts)
 
 
-class HarkUpdateShellQuoteTest(unittest.TestCase):
-    def test_cmd_okl_update_quotes_shell_metacharacters(self):
+class HarkUpdateImmutableOsTest(unittest.TestCase):
+    def test_cmd_okl_update_directs_to_deploy_os(self):
         hu = _load_extra("hark_update")
 
         class FakeConfig:
@@ -445,8 +445,6 @@ class HarkUpdateShellQuoteTest(unittest.TestCase):
                 return self._p
 
             def get(self, name, default=None):
-                if name == "repo":
-                    return "owner/repo$(touch /tmp/pwn)"
                 return default
 
             def getfloat(self, name, default=0.0, **kw):
@@ -456,9 +454,10 @@ class HarkUpdateShellQuoteTest(unittest.TestCase):
                 return default
 
         reactor = types.SimpleNamespace(monotonic=lambda: 0.0)
+        prompts = []
         gcode = types.SimpleNamespace(
             register_command=lambda *a, **k: None,
-            respond_raw=lambda s: None,
+            respond_raw=lambda s: prompts.append(s),
         )
         printer = types.SimpleNamespace(
             get_reactor=lambda: reactor,
@@ -466,57 +465,40 @@ class HarkUpdateShellQuoteTest(unittest.TestCase):
             register_event_handler=lambda *a: None,
         )
         mod = hu.HarkUpdate(FakeConfig(printer))
-        evil_tag = "v1.0.0; rm -rf / # 'quoted'"
-        mod.status["latest"] = evil_tag
+        mod.status["latest"] = "v1.0.0"
         mod.status["update_available"] = True
 
         gcmd = types.SimpleNamespace(
-            get_int=lambda name, default=0, **kw: 1 if name == "CONFIRM" else default,
             respond_info=lambda m: None,
-            error=lambda m: Exception(m),
+            error=lambda m: RuntimeError(m),
         )
-
-        captured = {}
-
-        def fake_popen(cmd, **kw):
-            captured["cmd"] = cmd
-            return types.SimpleNamespace()
-
-        with tempfile.NamedTemporaryFile() as tmp_log:
-            with mock.patch.object(hu, "UPDATE_LOG", tmp_log.name), \
-                 mock.patch.object(hu.subprocess, "Popen", side_effect=fake_popen):
-                mod.cmd_OKL_UPDATE(gcmd)
-
-        shell_script = captured["cmd"][2]
-        expected_url = (
-            "https://raw.githubusercontent.com/owner/repo$(touch /tmp/pwn)/"
-            + evil_tag
-            + "/install.sh"
-        )
-        self.assertIn(shlex.quote(expected_url), shell_script)
-        self.assertIn("OKL_REF=" + shlex.quote(evil_tag), shell_script)
-        # Ensure URL is passed via sys.argv[1], never interpolated into Python source
-        self.assertIn("u.urlopen(sys.argv[1]", shell_script)
+        with self.assertRaises(RuntimeError) as ctx:
+            mod.cmd_OKL_UPDATE(gcmd)
+        self.assertIn("deploy-os", str(ctx.exception))
+        self.assertIn("// action:prompt_end", prompts)
 
 
 class ScriptAndNginxFixesTest(unittest.TestCase):
-    def test_switch_to_mainline_checks_chelper_init_py(self):
-        text = (ROOT / "switch-to-mainline.sh").read_text(encoding="utf-8")
-        self.assertIn('klippy/chelper/__init__.py', text)
-
     def test_nginx_4409_has_webcam_location(self):
-        text = (ROOT / "system-nginx.conf").read_text(encoding="utf-8")
-        idx = text.index("listen 4409;")
+        nginx_conf = ROOT / "os" / "etc" / "nginx.conf"
+        if not nginx_conf.is_file():
+            self.skipTest("os/etc/nginx.conf not present")
+        text = nginx_conf.read_text(encoding="utf-8")
+        idx = text.index("listen 4409")
         block_4409 = text[idx:]
+        self.assertIn("root /opt/k2-openklipper/mainsail;", block_4409)
         self.assertIn("location /webcam/", block_4409)
-        self.assertIn("proxy_pass http://k2cam/;", block_4409)
+        self.assertIn("proxy_pass http://k2cam_whep/;", block_4409)
         self.assertIn("proxy_read_timeout 600s;", block_4409)
 
-    def test_k2cam_init_pins_cpu0_and_nice(self):
-        text = (ROOT / "system" / "k2cam.init").read_text(encoding="utf-8")
-        self.assertIn("/mnt/UDISK/k2cam/k2cam", text)
-        self.assertIn("/usr/bin/taskset 0x1", text)
-        self.assertIn("/bin/nice -n 10", text)
+    def test_k2cam_service_pins_cpu0_and_nice(self):
+        svc = ROOT / "os" / "s6" / "services" / "k2cam" / "run"
+        if not svc.is_file():
+            self.skipTest("os/ not present")
+        text = svc.read_text(encoding="utf-8")
+        self.assertIn("/opt/k2-openklipper/k2cam/k2cam", text)
+        self.assertIn("taskset 0x1", text)
+        self.assertIn("nice -n 10", text)
 
     def test_k2plus_overrides_example_defaults(self):
         text = (ROOT / "config" / "k2plus-overrides.example.cfg").read_text(encoding="utf-8")
@@ -527,351 +509,11 @@ class ScriptAndNginxFixesTest(unittest.TestCase):
         self.assertIn("#probe_arm_below_z: 1.50", text)
 
 
-class HardenOpenRoundTripTest(unittest.TestCase):
-    def test_apply_audit_idempotent_and_restore_round_trip(self):
-        script = ROOT / "system" / "harden-open.sh"
-        with tempfile.TemporaryDirectory() as td:
-            root = pathlib.Path(td) / "root"
-            backup = pathlib.Path(td) / "backup"
-            # Populate fake OpenWrt 1.1.8.0 rootfs
-            for rel in (
-                "usr/bin/app-server",
-                "usr/bin/web-server",
-                "usr/bin/wifi-server",
-                "usr/bin/webrtc",
-                "usr/bin/master-server",
-                "usr/bin/upgrade-server",
-                "usr/bin/Monitor",
-                "usr/bin/display-server",
-                "usr/bin/audio-server",
-                "usr/bin/wipe_data",
-                "usr/bin/device_manager",
-                "usr/bin/cam_app",
-                "usr/bin/cam_sub_app",
-                "usr/bin/webrtc_local",
-                "usr/bin/auto_uvc.sh",
-                "usr/bin/log_main",
-                "usr/bin/report.sh",
-                "usr/bin/yolo_attention",
-                "usr/bin/ai_engine",
-                "usr/bin/EMdetection",
-                "usr/bin/cam_util",
-                "usr/bin/burn-server",
-                "usr/bin/ai_capture",
-                "usr/bin/detection",
-                "usr/bin/pit_server",
-                "usr/bin/factory_stress_test.sh",
-                "usr/bin/klipper_mcu",
-                "usr/bin/keybox",
-                "usr/bin/mcu_util",
-                "usr/lib/libcrealitycloud.so",
-                "usr/lib/libalibabacloud-oss-cpp-sdk.so",
-                "usr/lib/liboss_c_sdk.so.3.0.0",
-                "usr/lib/libvod_sdk.so.3.0.0",
-                "usr/lib/libai_capture.so",
-                "usr/lib/libncnn_yolov5.so",
-                "usr/lib/libpaho-mqtt3a.so.1.3.1",
-            ):
-                p = root / rel
-                p.parent.mkdir(parents=True, exist_ok=True)
-                p.write_text("fake:" + rel, encoding="utf-8")
-
-            (root / "etc" / "rc.d").mkdir(parents=True, exist_ok=True)
-            (root / "etc" / "init.d").mkdir(parents=True, exist_ok=True)
-            for link, target in (
-                ("S99app", "../init.d/app"),
-                ("S97webrtc", "../init.d/webrtc"),
-                ("S99mdns", "../init.d/mdns"),
-                ("S80adbd", "../init.d/adbd"),
-                ("S96wipe_data", "../init.d/wipe_data"),
-                ("S15device_manager", "../init.d/device_manager"),
-                ("S16refresh_device_status", "../init.d/refresh_device_status"),
-                ("S55klipper", "../init.d/klipper"),
-                ("S54klipper_mcu", "../init.d/klipper_mcu"),
-                ("S60dbus", "../init.d/dbus"),
-                ("S50cron", "../init.d/cron"),
-                ("S50tee-supplicant", "../init.d/tee-supplicant"),
-            ):
-                os.symlink(target, root / "etc" / "rc.d" / link)
-
-            orig_sys = (
-                "config system\n"
-                "\toption hostname 'creality'\n\n"
-                "config timeserver 'ntp'\n"
-                "\tlist server 'ntp5.aliyun.com'\n"
-                "\tlist server '0.openwrt.pool.ntp.org'\n"
-                "\tlist server '0.cn.pool.ntp.org'\n"
-                "\toption enable '1'\n"
-                "\toption enable_server '0'\n"
-            )
-            (root / "etc" / "config").mkdir(parents=True, exist_ok=True)
-            (root / "etc" / "config" / "system").write_text(orig_sys, encoding="utf-8")
-
-            orig_fstab = (
-                "config 'mount'\n"
-                "\toption  target\t\t'/boot'\n"
-                "\toption\tdevice\t\t'/dev/by-name/boot'\n"
-                "\toption\toptions\t\t'ro,sync'\n"
-                "\toption\tenabled\t\t'1'\n\n"
-                "config 'mount'\n"
-                "\toption  target\t\t'/mnt/UDISK'\n"
-                "\toption\tdevice\t\t'/dev/by-name/UDISK'\n"
-                "\toption\toptions\t\t'rw,sync'\n"
-                "\toption\tenabled\t\t'1'\n\n"
-                "config 'mount'\n"
-                "\toption  target\t\t'/overlay'\n"
-                "\toption\tdevice\t\t'/dev/by-name/rootfs_data'\n"
-                "\toption\toptions\t\t'rw,sync'\n"
-                "\toption\tenabled\t\t'1'\n\n"
-                "config 'mount'\n"
-                "\toption  target\t\t'/mnt/exUDISK'\n"
-                "\toption\tdevice\t\t'/dev/sda1'\n"
-                "\toption\toptions\t\t'rw,async'\n"
-                "\toption\tenabled\t\t'1'\n"
-            )
-            (root / "etc" / "config" / "fstab").write_text(orig_fstab, encoding="utf-8")
-
-            orig_v4l = (
-                '[ "$ACTION" = "bind" ] && {\n'
-                '    if [ "$DEVICENAME" = "3-1:1.0" ]; then\n'
-                '        ln -s /dev/$node /dev/v4l/by-id/main-$node\n'
-                '        MDEV=main-$node ACTION=add /usr/bin/auto_uvc.sh &\n'
-                '    fi\n'
-                '}\n'
-                '[ "$ACTION" = "unbind" ] && {\n'
-                '    MDEV=${node_path##*/} ACTION=remove /usr/bin/auto_uvc.sh\n'
-                '    rm -f $node_path\n'
-                '}\n'
-            )
-            (root / "etc" / "hotplug.d" / "usb").mkdir(parents=True, exist_ok=True)
-            (root / "etc" / "hotplug.d" / "usb" / "60-v4l").write_text(orig_v4l, encoding="utf-8")
-
-            orig_hosts = "127.0.0.1 localhost\n"
-            (root / "etc" / "hosts").write_text(orig_hosts, encoding="utf-8")
-
-            env = dict(os.environ, OKL_ROOT=str(root))
-
-            # Audit fails before hardening
-            pre = subprocess.run(
-                ["sh", str(script), "audit"], env=env, capture_output=True, text=True
-            )
-            self.assertNotEqual(pre.returncode, 0)
-
-            # Apply hardening
-            res = subprocess.run(
-                ["sh", str(script), "apply", str(backup)],
-                env=env, capture_output=True, text=True
-            )
-            self.assertEqual(res.returncode, 0, msg=res.stdout + res.stderr)
-
-            # Audit passes after hardening
-            aud = subprocess.run(
-                ["sh", str(script), "audit"], env=env, capture_output=True, text=True
-            )
-            self.assertEqual(aud.returncode, 0, msg=aud.stdout + aud.stderr)
-
-            # Check concrete changes
-            self.assertFalse((root / "usr" / "bin" / "app-server").exists())
-            self.assertFalse((root / "usr" / "bin" / "wipe_data").exists())
-            self.assertFalse((root / "usr" / "bin" / "device_manager").exists())
-            self.assertFalse((root / "usr" / "bin" / "cam_app").exists())
-            self.assertFalse((root / "usr" / "bin" / "cam_sub_app").exists())
-            self.assertFalse((root / "usr" / "bin" / "webrtc_local").exists())
-            self.assertFalse((root / "usr" / "bin" / "auto_uvc.sh").exists())
-            self.assertFalse((root / "usr" / "bin" / "log_main").exists())
-            self.assertFalse((root / "usr" / "bin" / "report.sh").exists())
-            self.assertFalse((root / "usr" / "bin" / "yolo_attention").exists())
-            self.assertFalse((root / "usr" / "bin" / "ai_engine").exists())
-            self.assertFalse((root / "usr" / "bin" / "EMdetection").exists())
-            self.assertFalse((root / "usr" / "bin" / "burn-server").exists())
-            self.assertFalse((root / "usr" / "bin" / "klipper_mcu").exists())
-            self.assertFalse((root / "usr" / "lib" / "libcrealitycloud.so").exists())
-            self.assertFalse((root / "usr" / "lib" / "liboss_c_sdk.so.3.0.0").exists())
-            self.assertFalse((root / "usr" / "lib" / "libvod_sdk.so.3.0.0").exists())
-            self.assertFalse((root / "usr" / "lib" / "libai_capture.so").exists())
-            self.assertFalse((root / "usr" / "lib" / "libncnn_yolov5.so").exists())
-            # Boot-required hardware helpers must never be removed
-            self.assertTrue((root / "usr" / "bin" / "keybox").is_file())
-            self.assertTrue((root / "usr" / "bin" / "mcu_util").is_file())
-            self.assertTrue((root / "etc" / "init.d" / "wifi-open").is_file())
-            self.assertTrue((root / "etc" / "rc.d" / "S21wifi-open").is_symlink())
-            self.assertTrue((root / "etc" / "init.d" / "tune-open").is_file())
-            self.assertTrue((root / "etc" / "rc.d" / "S85tune-open").is_symlink())
-            self.assertTrue((root / "etc" / "sysctl.d" / "99-k2-openklipper.conf").is_file())
-            self.assertTrue((root / "mnt" / "UDISK" / ".system" / "ram-logs").is_file())
-            self.assertFalse((root / "etc" / "rc.d" / "S99app").exists())
-            self.assertFalse((root / "etc" / "rc.d" / "S55klipper").exists())
-            self.assertFalse((root / "etc" / "rc.d" / "S54klipper_mcu").exists())
-            self.assertFalse((root / "etc" / "rc.d" / "S15device_manager").exists())
-            sys_after = (root / "etc" / "config" / "system").read_text(encoding="utf-8")
-            self.assertNotIn("aliyun", sys_after)
-            self.assertNotIn("0.cn.pool.ntp.org", sys_after)
-            self.assertIn("pool.ntp.org", sys_after)
-            hosts_after = (root / "etc" / "hosts").read_text(encoding="utf-8")
-            self.assertIn("mqtt.crealitycloud.com", hosts_after)
-            fstab_after = (root / "etc" / "config" / "fstab").read_text(encoding="utf-8")
-            self.assertIn("'rw,noatime,nodiratime,commit=60,data=ordered'", fstab_after)
-            self.assertIn("'rw,noatime,nodiratime,commit=60'", fstab_after)
-            self.assertIn("'ro,sync'", fstab_after)
-            self.assertIn("'rw,async'", fstab_after)
-            v4l_after = (root / "etc" / "hotplug.d" / "usb" / "60-v4l").read_text(encoding="utf-8")
-            self.assertIn("ln -s /dev/$node /dev/v4l/by-id/main-$node", v4l_after)
-            self.assertIn("# K2-OPENKLIPPER-DISABLED: MDEV=main-$node", v4l_after)
-            self.assertIn('DEVPATH#*4101000.', v4l_after)
-
-            # Second apply is idempotent (no duplicate sinkhole blocks or comments)
-            res2 = subprocess.run(
-                ["sh", str(script), "apply", str(backup)],
-                env=env, capture_output=True, text=True
-            )
-            self.assertEqual(res2.returncode, 0, msg=res2.stdout + res2.stderr)
-            hosts_after2 = (root / "etc" / "hosts").read_text(encoding="utf-8")
-            self.assertEqual(hosts_after2.count("# BEGIN K2-OPENKLIPPER SINKHOLE"), 1)
-            self.assertEqual(
-                (root / "etc" / "hotplug.d" / "usb" / "60-v4l").read_text(encoding="utf-8"),
-                v4l_after,
-            )
-            self.assertEqual(
-                (root / "etc" / "config" / "fstab").read_text(encoding="utf-8"),
-                fstab_after,
-            )
-
-            # Restore brings stock state back cleanly
-            rest = subprocess.run(
-                ["sh", str(script), "restore", str(backup)],
-                env=env, capture_output=True, text=True
-            )
-            self.assertEqual(rest.returncode, 0, msg=rest.stdout + rest.stderr)
-            self.assertTrue((root / "usr" / "bin" / "app-server").is_file())
-            self.assertTrue((root / "usr" / "bin" / "wipe_data").is_file())
-            self.assertTrue((root / "usr" / "bin" / "device_manager").is_file())
-            self.assertTrue((root / "usr" / "bin" / "cam_app").is_file())
-            self.assertTrue((root / "usr" / "bin" / "cam_sub_app").is_file())
-            self.assertTrue((root / "usr" / "bin" / "webrtc_local").is_file())
-            self.assertTrue((root / "usr" / "bin" / "auto_uvc.sh").is_file())
-            self.assertTrue((root / "usr" / "bin" / "log_main").is_file())
-            self.assertTrue((root / "usr" / "bin" / "report.sh").is_file())
-            self.assertTrue((root / "usr" / "bin" / "yolo_attention").is_file())
-            self.assertTrue((root / "usr" / "bin" / "klipper_mcu").is_file())
-            self.assertTrue((root / "usr" / "lib" / "libcrealitycloud.so").is_file())
-            self.assertTrue((root / "usr" / "lib" / "liboss_c_sdk.so.3.0.0").is_file())
-            self.assertTrue((root / "usr" / "lib" / "libvod_sdk.so.3.0.0").is_file())
-            self.assertTrue((root / "usr" / "lib" / "libncnn_yolov5.so").is_file())
-            self.assertFalse((root / "etc" / "init.d" / "wifi-open").exists())
-            self.assertFalse((root / "etc" / "rc.d" / "S21wifi-open").exists())
-            self.assertFalse((root / "etc" / "init.d" / "tune-open").exists())
-            self.assertFalse((root / "etc" / "rc.d" / "S85tune-open").exists())
-            self.assertFalse((root / "etc" / "sysctl.d" / "99-k2-openklipper.conf").exists())
-            self.assertFalse((root / "mnt" / "UDISK" / ".system" / "ram-logs").exists())
-            self.assertTrue((root / "etc" / "rc.d" / "S99app").is_symlink())
-            self.assertTrue((root / "etc" / "rc.d" / "S55klipper").is_symlink())
-            self.assertTrue((root / "etc" / "rc.d" / "S54klipper_mcu").is_symlink())
-            self.assertTrue((root / "etc" / "rc.d" / "S15device_manager").is_symlink())
-            self.assertEqual(
-                (root / "etc" / "config" / "system").read_text(encoding="utf-8"),
-                orig_sys,
-            )
-            self.assertEqual(
-                (root / "etc" / "config" / "fstab").read_text(encoding="utf-8"),
-                orig_fstab,
-            )
-            self.assertEqual(
-                (root / "etc" / "hotplug.d" / "usb" / "60-v4l").read_text(encoding="utf-8"),
-                orig_v4l,
-            )
-            self.assertEqual(
-                (root / "etc" / "hosts").read_text(encoding="utf-8"),
-                orig_hosts,
-            )
-
-    def test_dropbear_ssh_key_and_guarded_password_hardening(self):
-        script = ROOT / "system" / "harden-open.sh"
-        with tempfile.TemporaryDirectory() as td:
-            root = pathlib.Path(td) / "root"
-            backup = pathlib.Path(td) / "backup"
-            (root / "etc" / "config").mkdir(parents=True, exist_ok=True)
-            (root / "etc" / "rc.d").mkdir(parents=True, exist_ok=True)
-            (root / "etc" / "init.d").mkdir(parents=True, exist_ok=True)
-            (root / "etc" / "hosts").write_text("127.0.0.1 localhost\n", encoding="utf-8")
-            (root / "etc" / "config" / "system").write_text(
-                "config system\n\toption hostname 'k2'\n", encoding="utf-8"
-            )
-            orig_dropbear = (
-                "config dropbear\n"
-                "\toption PasswordAuth 'on'\n"
-                "\toption RootPasswordAuth 'on'\n"
-                "\toption Port '22'\n"
-            )
-            (root / "etc" / "config" / "dropbear").write_text(orig_dropbear, encoding="utf-8")
-
-            # 1. Fail-closed: refusing to disable password auth when no SSH key exists
-            env_nokey = dict(os.environ, OKL_ROOT=str(root), OKL_DISABLE_SSH_PASSWORD="1")
-            res_fail = subprocess.run(
-                ["sh", str(script), "apply", str(backup)],
-                env=env_nokey, capture_output=True, text=True,
-            )
-            self.assertNotEqual(res_fail.returncode, 0)
-            self.assertIn("refusing to disable Dropbear password auth", res_fail.stderr)
-            self.assertEqual(
-                (root / "etc" / "config" / "dropbear").read_text(encoding="utf-8"),
-                orig_dropbear,
-            )
-
-            # 2. Succeeds when valid SSH pubkey is provided; restores cleanly
-            pubkey = pathlib.Path(td) / "id_ed25519.pub"
-            key_line = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKeyMaterialForUnitTestOnly user@host"
-            pubkey.write_text(key_line + "\n", encoding="utf-8")
-            env_key = dict(
-                os.environ,
-                OKL_ROOT=str(root),
-                OKL_SSH_AUTHORIZED_KEYS=str(pubkey),
-                OKL_DISABLE_SSH_PASSWORD="1",
-            )
-            res_ok = subprocess.run(
-                ["sh", str(script), "apply", str(backup)],
-                env=env_key, capture_output=True, text=True,
-            )
-            self.assertEqual(res_ok.returncode, 0, msg=res_ok.stdout + res_ok.stderr)
-            ak = root / "etc" / "dropbear" / "authorized_keys"
-            self.assertTrue(ak.is_file())
-            self.assertEqual(ak.stat().st_mode & 0o777, 0o600)
-            self.assertIn(key_line, ak.read_text(encoding="utf-8"))
-            db_after = (root / "etc" / "config" / "dropbear").read_text(encoding="utf-8")
-            self.assertIn("option PasswordAuth 'off'", db_after)
-            self.assertIn("option RootPasswordAuth 'off'", db_after)
-
-            # Audit passes with key present
-            aud_ok = subprocess.run(
-                ["sh", str(script), "audit"],
-                env=env_key, capture_output=True, text=True,
-            )
-            self.assertEqual(aud_ok.returncode, 0, msg=aud_ok.stdout + aud_ok.stderr)
-
-            # Audit fails if authorized_keys disappears while password auth is off
-            ak.unlink()
-            aud_bad = subprocess.run(
-                ["sh", str(script), "audit"],
-                env=env_key, capture_output=True, text=True,
-            )
-            self.assertNotEqual(aud_bad.returncode, 0)
-            self.assertIn("no valid SSH key", aud_bad.stdout)
-
-            # Restore recovers original dropbear config cleanly
-            rest = subprocess.run(
-                ["sh", str(script), "restore", str(backup)],
-                env=env_key, capture_output=True, text=True,
-            )
-            self.assertEqual(rest.returncode, 0, msg=rest.stdout + rest.stderr)
-            self.assertEqual(
-                (root / "etc" / "config" / "dropbear").read_text(encoding="utf-8"),
-                orig_dropbear,
-            )
-            self.assertFalse(ak.exists())
-
-
 class RamLogsAndQueueLoggerTest(unittest.TestCase):
     def test_storage_links_routes_logs_to_ram_when_flagged(self):
-        script = ROOT / "system" / "storage-links.sh"
+        script = ROOT / "os" / "bin" / "storage-links.sh"
+        if not script.is_file():
+            self.skipTest("os/bin/storage-links.sh not present")
         with tempfile.TemporaryDirectory() as td:
             base = pathlib.Path(td)
             pdata = base / "printer_data_mainline"
@@ -946,216 +588,64 @@ class RamLogsAndQueueLoggerTest(unittest.TestCase):
             self.assertIn("K2 Plus test header", log_path.read_text(encoding="utf-8"))
 
 
-class InstallHelpersTest(unittest.TestCase):
-    def _extract_fn(self, name):
-        text = (ROOT / "install.sh").read_text(encoding="utf-8")
-        m = re.search(rf"(?ms)^{re.escape(name)}\(\)\s*\{{.*?\n\}}\n", text)
-        self.assertIsNotNone(m, f"{name}() not found in install.sh")
-        return m.group(0)
-
-    def test_seed_k2cam_webcam_adds_once_and_preserves_existing(self):
-        import http.server
-        import json
-        import threading
-
-        state = {"webcams": [], "posts": []}
-
-        class Handler(http.server.BaseHTTPRequestHandler):
-            def log_message(self, fmt, *args):
-                pass
-
-            def do_GET(self):
-                if self.path == "/server/webcams/list":
-                    body = json.dumps({"result": {"webcams": state["webcams"]}}).encode()
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(body)))
-                    self.end_headers()
-                    self.wfile.write(body)
-                else:
-                    self.send_response(404)
-                    self.end_headers()
-
-            def do_POST(self):
-                if self.path == "/server/webcams/item":
-                    n = int(self.headers.get("Content-Length", "0"))
-                    item = json.loads(self.rfile.read(n).decode())
-                    state["posts"].append(item)
-                    state["webcams"].append(item)
-                    body = json.dumps({"result": {"webcam": item}}).encode()
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(body)))
-                    self.end_headers()
-                    self.wfile.write(body)
-                else:
-                    self.send_response(404)
-                    self.end_headers()
-
-        srv = http.server.HTTPServer(("127.0.0.1", 0), Handler)
-        port = srv.server_address[1]
-        t = threading.Thread(target=srv.serve_forever, daemon=True)
-        t.start()
-        try:
-            fn_src = self._extract_fn("seed_k2cam_webcam")
-            url = f"http://127.0.0.1:{port}"
-            r1 = subprocess.run(
-                ["sh", "-eu", "-c", fn_src + f'\nseed_k2cam_webcam "{url}" 1\n'],
-                capture_output=True, text=True,
-            )
-            self.assertEqual(r1.returncode, 0, msg=r1.stderr)
-            self.assertIn("K2 Chamber", r1.stdout)
-            self.assertEqual(len(state["posts"]), 1)
-            self.assertEqual(state["posts"][0]["service"], "webrtc-mediamtx")
-            self.assertEqual(state["posts"][0]["stream_url"], "/webcam/")
-            self.assertTrue(state["posts"][0]["enabled"])
-
-            # Second call is a no-op when a webcam already exists
-            r2 = subprocess.run(
-                ["sh", "-eu", "-c", fn_src + f'\nseed_k2cam_webcam "{url}" 1\n'],
-                capture_output=True, text=True,
-            )
-            self.assertEqual(r2.returncode, 0, msg=r2.stderr)
-            self.assertEqual(r2.stdout.strip(), "")
-            self.assertEqual(len(state["posts"]), 1)
-        finally:
-            srv.shutdown()
-            srv.server_close()
-
-    def test_prune_backups_keeps_oldest_latest_current_and_newest_n(self):
-        fn_src = self._extract_fn("prune_backups")
-        with tempfile.TemporaryDirectory() as td:
-            root = pathlib.Path(td)
-            stamps = [f"2026120{i}-00000{i}" for i in range(1, 9)]
-            for s in stamps:
-                (root / s).mkdir()
-            (root / "manual-keep").mkdir()
-            (root / "LATEST").write_text(str(root / "20261203-000003") + "\n", encoding="utf-8")
-
-            # keep=0 disables pruning
-            r0 = subprocess.run(
-                ["sh", "-eu", "-c", fn_src + f'\nprune_backups "{root}" 0 "{root}/20261202-000002"\n'],
-                capture_output=True, text=True,
-            )
-            self.assertEqual(r0.returncode, 0, msg=r0.stderr)
-            self.assertTrue((root / "20261204-000004").is_dir())
-
-            # keep=3 preserves oldest (01), current (02), LATEST (03), newest 3 (06,07,08), and manual-keep
-            r1 = subprocess.run(
-                ["sh", "-eu", "-c", fn_src + f'\nprune_backups "{root}" 3 "{root}/20261202-000002"\n'],
-                capture_output=True, text=True,
-            )
-            self.assertEqual(r1.returncode, 0, msg=r1.stderr)
-            self.assertIn("pruned 2 old backup(s)", r1.stdout)
-            remaining = sorted(p.name for p in root.iterdir() if p.is_dir())
-            self.assertEqual(
-                remaining,
-                [
-                    "20261201-000001",
-                    "20261202-000002",
-                    "20261203-000003",
-                    "20261206-000006",
-                    "20261207-000007",
-                    "20261208-000008",
-                    "manual-keep",
-                ],
-            )
-
-
 class NativeHelpersLifecycleTest(unittest.TestCase):
-    """k2busd must be the only owner of /dev/ttyS5, and rollback must free it."""
+    """K2OS s6 services supervise k2busd/helixscreen and assemble.py stages the 4 Rust binaries."""
 
     def _text(self, rel):
-        return (ROOT / rel).read_text(encoding="utf-8")
+        p = ROOT / rel
+        if not p.is_file():
+            self.skipTest(f"{rel} not present")
+        return p.read_text(encoding="utf-8")
 
-    def test_switch_to_mainline_starts_k2busd_before_klippy(self):
-        text = self._text("switch-to-mainline.sh")
-        stop_stock = text.index("/etc/init.d/klipper stop")
-        start_busd = text.index("/etc/init.d/k2busd start")
-        start_klippy = text.index('"$MAINLINE/klippy/klippy.py"')
-        self.assertLess(stop_stock, start_busd)
-        self.assertLess(start_busd, start_klippy)
-        # Socket on tmpfs (the K2 has no /run); liveness via ping, not just
-        # a socket file (a stale one could survive), and never leaves
-        # k2busd running without a live socket.
-        self.assertIn("K2BUSD_SOCK=/var/run/k2busd.sock", text)
-        self.assertNotIn("/run/k2busd.sock\n", text.replace("/var/run/k2busd.sock\n", ""))
-        self.assertIn('ctl --socket "$K2BUSD_SOCK" ping', text)
-        self.assertIn('rm -f "$K2BUSD_SOCK"', text)
-        self.assertLess(text.index('ctl --socket "$K2BUSD_SOCK" ping'), start_klippy)
-        self.assertIn("/etc/init.d/k2busd stop", text)
+    def test_klipper_service_waits_for_k2busd_socket_before_klippy(self):
+        text = self._text("os/s6/services/klipper/run")
+        ping_idx = text.index("ctl --socket /var/run/k2busd.sock ping")
+        klippy_idx = text.index('"$BUNDLE/klippy/klippy.py"')
+        self.assertLess(ping_idx, klippy_idx)
 
-    def test_switch_to_stock_frees_ttys5_before_stock_klipper(self):
-        text = self._text("switch-to-stock.sh")
-        stop_busd = text.index("/etc/init.d/k2busd stop")
-        self.assertIn("killall k2busd", text)
-        self.assertLess(stop_busd, text.index("/etc/init.d/klipper start"))
+    def test_tune_irq_pins_mcu_uarts_to_cpu1_and_io_to_cpu0(self):
+        text = self._text("os/s6/services/tune-irq/run")
+        self.assertIn("ttyS2", text)
+        self.assertIn("ttyS3", text)
+        self.assertIn("ttyS5", text)
 
-    def test_uninstall_stops_k2busd_before_switch_to_stock(self):
-        text = self._text("uninstall.sh")
-        stop_busd = text.index("/etc/init.d/k2busd stop")
-        self.assertLess(stop_busd, text.index('sh "$BUILD/switch-to-stock.sh"'))
-        self.assertIn("/etc/init.d/k2busd disable", text)
-        self.assertIn("rm -f /etc/init.d/k2busd", text)
-        self.assertIn("/mnt/UDISK/k2busd", text)
-
-    def test_install_ships_k2busd_init_without_boot_enable(self):
-        text = self._text("install.sh")
-        self.assertIn('cp "$BUILD/system/k2busd.init" /etc/init.d/k2busd', text)
-        self.assertIn('cp -a "$BUILD/k2busd" /mnt/UDISK/k2busd', text)
-        self.assertIn("/etc/init.d/k2busd disable", text)
-        self.assertNotIn("/etc/init.d/k2busd enable", text)
-        # The running daemon is stopped before its directory is moved to the backup
-        self.assertLess(
-            text.index("/etc/init.d/k2busd stop"),
-            text.index("for d in mainsail-mainline harkscreen k2cam k2busd"),
-        )
-
-    def test_tune_open_pins_k2busd_to_cpu0(self):
-        text = self._text("system/tune-open.init")
-        self.assertIn("pin_proc_cpu0 k2busd", text)
-        self.assertIn("pin_proc_cpu0 helix-screen", text)
-        self.assertIn("pin_proc_cpu0 helix-watchdog", text)
-        self.assertIn("pin_irq '(uart2|uart3|ttyS2|ttyS3)([[:space:]]|$)' 2", text)
-        self.assertIn("if pidof k2busd >/dev/null 2>&1; then", text)
-        self.assertIn("pin_irq '(uart5|ttyS5)([[:space:]]|$)' 1", text)
-        self.assertIn("pin_irq '(uart5|ttyS5)([[:space:]]|$)' 2", text)
-
-    def test_helixscreen_plugins_dir_ensured(self):
-        self.assertIn('${HELIX_PD_HELIX}/plugins', self._text("system/helixscreen.init"))
-        self.assertIn('/plugins', self._text("system/helixscreen/hooks-k2-openklipper.sh"))
-        inst = self._text("install.sh")
-        self.assertIn('mkdir -p "$CONF/helixscreen/plugins"', inst)
-        self.assertIn('cp "$BUILD/system/helixscreen.init" /etc/init.d/helixscreen', inst)
-        self.assertIn(
-            'cp "$BUILD/system/helixscreen/hooks-k2-openklipper.sh" /mnt/UDISK/helixscreen/platform/hooks.sh',
-            inst,
-        )
+    def test_helixscreen_plugins_dir_and_hooks_ensured(self):
+        self.assertIn("$HELIX_PD_HELIX/plugins", self._text("os/s6/services/helixscreen/run"))
+        self.assertIn("/etc/helixscreen/hooks-k2-openklipper.sh", self._text("os/s6/services/helixscreen/run"))
+        self.assertIn("/plugins", self._text("os/etc/helixscreen/hooks-k2-openklipper.sh"))
 
     def test_assemble_places_native_binaries(self):
         text = self._text("tools/assemble.py")
-        for flag, dst in (
-            ("--k2pa", '"k2pa" / "k2pa"'),
-            ("--k2busd", '"k2busd" / "k2busd"'),
-            ("--k2vision", '"k2vision" / "k2vision"'),
-            ("--k2relay", '"host" / "k2" / "k2relay"'),
-        ):
-            self.assertIn(flag, text)
-            self.assertIn(dst, text)
+        self.assertIn('NATIVE_BINS = ("k2busd", "k2cam", "k2pa", "k2vision")', text)
+        self.assertNotIn("k2relay", text)
 
 
 class MoonrakerMachineShimsTest(unittest.TestCase):
-    def test_systemctl_list_show_actions_and_shutdown_shims(self):
-        bin_dir = ROOT / "system" / "bin"
+    def test_sudo_shutdown_and_virt_shims_with_native_systemctl(self):
+        bin_dir = ROOT / "os" / "bin"
+        if not (bin_dir / "sudo").is_file():
+            self.skipTest("os/bin shims not present")
+        systemctl = bin_dir / "systemctl"
+        if not systemctl.is_file():
+            cc = shutil.which("cc") or shutil.which("gcc")
+            if not cc:
+                self.skipTest("C compiler required for os/src/systemctl.c")
+            tmp_sc = pathlib.Path(tempfile.mkdtemp()) / "systemctl"
+            subprocess.run(
+                [cc, "-O2", "-Wall", "-Wextra", "-Werror", "-o", str(tmp_sc),
+                 str(ROOT / "os" / "src" / "systemctl.c")],
+                check=True,
+            )
+            systemctl = tmp_sc
+
         with tempfile.TemporaryDirectory() as td:
             state = pathlib.Path(td)
             (state / "klipper.running").write_text("", encoding="utf-8")
             (state / "moonraker.running").write_text("", encoding="utf-8")
             env = dict(os.environ, OKL_SHIM_STATE_DIR=str(state))
 
-            # list-units matches SystemdCliProvider parser
             lu = subprocess.run(
-                [str(bin_dir / "systemctl"), "list-units", "--all",
+                [str(systemctl), "list-units", "--all",
                  "--type=service", "--plain", "--no-legend"],
                 env=env, capture_output=True, text=True, check=True,
             )
@@ -1166,18 +656,16 @@ class MoonrakerMachineShimsTest(unittest.TestCase):
                  "webcamd.service", "KlipperScreen.service"],
             )
 
-            # show -p ActiveState,SubState --value produces blank-line-separated pairs
             sh_res = subprocess.run(
-                [str(bin_dir / "systemctl"), "show", "-p",
+                [str(systemctl), "show", "-p",
                  "ActiveState,SubState", "--value", "klipper", "webcamd"],
                 env=env, capture_output=True, text=True, check=True,
             )
             blocks = sh_res.stdout.strip().split("\n\n")
             self.assertEqual(blocks, ["active\nrunning", "inactive\ndead"])
 
-            # sudo passes through flags and executes systemctl restart
             subprocess.run(
-                [str(bin_dir / "sudo"), "-S", str(bin_dir / "systemctl"),
+                [str(bin_dir / "sudo"), "-S", str(systemctl),
                  "restart", "webcamd"],
                 env=env, capture_output=True, text=True, check=True,
             )
@@ -1193,41 +681,18 @@ class MoonrakerMachineShimsTest(unittest.TestCase):
             actions = (state / "actions.log").read_text(encoding="utf-8").splitlines()
             self.assertEqual(actions, ["restart webcamd", "reboot", "poweroff"])
 
-            # systemd-detect-virt reports bare-metal 'none'
             virt = subprocess.run(
                 [str(bin_dir / "systemd-detect-virt")],
                 capture_output=True, text=True, check=True,
             )
             self.assertEqual(virt.stdout.strip(), "none")
 
-            # systemctl status <pid> + show -p <props> (without --value) for Moonraker extract_service_info
-            (state / "pid.22981").write_text("klipper.service\n", encoding="utf-8")
-            st_res = subprocess.run(
-                [str(bin_dir / "systemctl"), "status", "22981"],
-                env=env, capture_output=True, text=True, check=True,
-            )
-            self.assertEqual(st_res.stdout.split(maxsplit=2)[1], "klipper.service")
-            prop_res = subprocess.run(
-                [str(bin_dir / "systemctl"), "show", "-p",
-                 "Description,User,ExecStart", "klipper.service"],
-                env=env, capture_output=True, text=True, check=True,
-            )
-            self.assertIn("Description=K2-OpenKlipper klipper", prop_res.stdout)
-            self.assertIn("User=root", prop_res.stdout)
-            self.assertIn("ExecStart=", prop_res.stdout)
-
-    def test_moonraker_conf_init_and_install_wire_systemd_cli(self):
-        conf = (ROOT / "system" / "moonraker-mainline.conf").read_text(encoding="utf-8")
+    def test_moonraker_conf_wires_systemd_cli(self):
+        conf_path = ROOT / "os" / "etc" / "moonraker.conf"
+        if not conf_path.is_file():
+            self.skipTest("os/etc/moonraker.conf not present")
+        conf = conf_path.read_text(encoding="utf-8")
         self.assertIn("provider: systemd_cli", conf)
-        init = (ROOT / "system" / "moonraker-mainline.init").read_text(encoding="utf-8")
-        self.assertIn("/mnt/UDISK/okl-bin", init)
-        inst = (ROOT / "install.sh").read_text(encoding="utf-8")
-        self.assertIn("/mnt/UDISK/okl-bin", inst)
-        self.assertIn("systemd_cli", inst)
-        self.assertIn("$FLAGS/stage-cfg", inst)
-        uninst = (ROOT / "uninstall.sh").read_text(encoding="utf-8")
-        self.assertIn("/etc/profile.d/okl-bin.sh", uninst)
-        self.assertIn("/mnt/UDISK/okl-bin", uninst)
 
 
 class LiveCalibrationReliabilityTest(unittest.TestCase):

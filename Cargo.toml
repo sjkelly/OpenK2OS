@@ -4,7 +4,6 @@ members = [
   "k2busd",
   "k2cam",
   "k2pa",
-  "k2relay",
   "k2vision",
 ]
 

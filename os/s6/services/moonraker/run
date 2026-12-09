@@ -18,11 +18,8 @@ mkdir -p "$PDATA/config" "$PDATA/database" "$PDATA/comms" "$RAM_LOGS"
 [ -e "$PDATA/logs" ] || ln -sfn "$RAM_LOGS" "$PDATA/logs"
 mkdir -p "$PDATA/logs" 2>/dev/null || true
 
-if [ ! -f "$CONF" ] && [ -f "$BUNDLE/system/moonraker-mainline.conf" ]; then
-    # Phase 3 updates Mainsail declaratively inside SquashFS (no /mnt/UDISK/mainsail-mainline)
-    sed -e 's/^enable_auto_refresh: True/enable_auto_refresh: False/' \
-        -e '/^\[update_manager mainsail\]/,$d' \
-        "$BUNDLE/system/moonraker-mainline.conf" > "$CONF"
+if [ ! -f "$CONF" ] && [ -f /etc/moonraker.conf ]; then
+    cp /etc/moonraker.conf "$CONF"
 fi
 
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"

@@ -1,34 +1,36 @@
 # Third-party software and provenance
 
-This repository combines upstream software with open K2 integration work.
+This repository combines upstream software with open K2 / K2 Plus integration work.
 
 ## Klipper
 
-The `klippy/` host tree is based on Klipper commit
+The assembled `klippy/` host tree is based on Klipper commit
 `d7cea5bb1aca70849f28d0bb98ab1b96b9f6db65`.
 
 Klipper is licensed under GNU GPLv3. See `COPYING` and
 <https://www.klipper3d.org/>.
 
-`harkscreen/klipper-logo.png` is the Klipper logo from the Klipper
-repository (`docs/img/klipper-logo.png`), with its grey recoloured light grey
-so it shows on a dark screen. It identifies the Klipper software the screen
-runs on; this project is not affiliated with the Klipper project.
+`klippy/chelper/c_helper.so` is cross-compiled declaratively from the included
+Klipper C sources for the Allwinner T113-i ARMv7 Cortex-A7 platform.
 
-`klippy/chelper/c_helper.so` was cross-built from the included Klipper C
-sources for the K2 platform. It is not intended to be a proprietary binary.
+## Moonraker
 
-## Mainsail
+Moonraker v0.9.3 is fetched declaratively from upstream
+<https://github.com/Arksine/moonraker> (GNU GPLv3).
 
-The bundled web client is Mainsail 2.18.2 from
-<https://github.com/mainsail-crew/mainsail>. Its version information is
-retained in `system/mainsail/release_info.json`.
+## Mainsail (Hark K2 edition)
 
-## Moonraker compatibility
+Hark Mainsail (revision 3, based on Mainsail v2.18.2, GPLv3) is built from
+source via `buildNpmPackage` from the `upstream/mainsail` submodule
+(<https://github.com/grant0013/mainsail>, branch `hark-cfs-panel`; upstream
+<https://github.com/mainsail-crew/mainsail>). Version metadata is kept in
+`os/etc/mainsail-meta/release_info.json`.
 
-`system/moonraker-compat/update_manager.py` is a compatibility modification of
-the Moonraker update manager distributed in the Creality appliance. Moonraker
-is licensed under GNU GPLv3: <https://github.com/Arksine/moonraker>.
+## Linux Kernel
+
+`nix/kernel-k2plus.nix` cross-compiles mainline Linux `6.18` LTS (GPLv2) from
+<https://cdn.kernel.org> with the device tree in `kernel/` and patches in
+`patches/kernel/`.
 
 ## Creality K2 integration
 
@@ -36,17 +38,5 @@ The PRTouch and K2 integration work was derived through study of GPL-covered
 Creality K2 Klipper source, upstream Klipper behaviour, captured logs, and
 supervised testing on owned hardware.
 
-No proprietary Creality firmware image is intended to be distributed here.
-If an included file has unclear provenance, open an issue before reusing or
-redistributing it. Exact build identity is in `K2-BUILD-MANIFEST`.
-
-## Mainsail (Hark K2 edition)
-
-`system/mainsail/` is the build of the Hark K2 edition of Mainsail, revision 3
-(based on Mainsail v2.18.2, GPLv3). It adds the CFS panel (an External spool
-card on printers without a CFS; load, unload and pressure-advance calibration
-from the slot dialog; printed flow and retraction tests with a picker for
-the result), the control-centre dashboard, appearance settings and
-movable cards. Source: https://github.com/grant0013/mainsail (branch
-`hark-cfs-panel`, commit `42f0333`; revision 1 is tag `v2.18.2-hark.1`). Upstream:
-https://github.com/mainsail-crew/mainsail.
+No proprietary Creality firmware image is distributed here. Exact build
+identity is recorded in `K2-BUILD-MANIFEST`.

@@ -1,13 +1,12 @@
-# K2 OpenKlipper updates from GitHub releases
+# K2 OpenKlipper release check from GitHub releases
 #
 # Compares the installed VERSION with the newest release of the project on
-# GitHub (a tested, tagged version; never a branch) and installs it on request
-# with install.sh --update, which keeps the printer's own settings. While
-# idle, a new release is offered in Mainsail as a dialog with an Update button;
-# the touchscreen's Machine page shows it too.
+# GitHub (a tested, tagged version; never a branch). On K2-OpenKlipper OS,
+# the root filesystem is an immutable SquashFS flashed atomically into the
+# inactive A/B eMMC slot via `nix run '.?submodules=1#deploy-os'`.
 #
 #   OKL_UPDATE_CHECK        check now and report
-#   OKL_UPDATE CONFIRM=1    install the newest release (refused while printing)
+#   OKL_UPDATE              report the A/B deploy-os command for the newest release
 #
 # [hark_update]
 # repo: grant0013/K2-OpenKlipper
@@ -136,7 +135,7 @@ class HarkUpdate:
             elif self.status['update_available']:
                 self.gcode.respond_info(
                     "K2 OpenKlipper %s is available (installed %s). "
-                    "OKL_UPDATE CONFIRM=1 installs it.\n%s"
+                    "Flash to inactive A/B slot via deploy-os.\n%s"
                     % (self.status['latest'], self.status['installed'],
                        self.status['url']))
             else:
@@ -166,14 +165,13 @@ class HarkUpdate:
             "action:prompt_begin K2 OpenKlipper update",
             "action:prompt_text Version %s is available (this printer has %s)."
             % (self.status['latest'], self.status['installed']),
-            "action:prompt_text Your settings in printer-overrides.cfg are kept. "
-            "The printer restarts during the update (about 2 minutes).",
+            "action:prompt_text Flash atomically to the inactive A/B slot with "
+            "nix run '.?submodules=1#deploy-os' -- --host <printer-ip>.",
         ]
         if first:
             lines.append("action:prompt_text %s" % first)
         lines += [
-            "action:prompt_footer_button Later|RESPOND TYPE=command MSG=action:prompt_end",
-            "action:prompt_footer_button Update now|OKL_UPDATE CONFIRM=1|primary",
+            "action:prompt_footer_button Dismiss|RESPOND TYPE=command MSG=action:prompt_end|primary",
             "action:prompt_show",
         ]
         for line in lines:
@@ -187,8 +185,6 @@ class HarkUpdate:
         self._start_check(gcmd)
 
     def cmd_OKL_UPDATE(self, gcmd):
-        if gcmd.get_int('CONFIRM', 0, minval=0, maxval=1) != 1:
-            raise gcmd.error("OKL_UPDATE requires CONFIRM=1")
         if self._busy():
             raise gcmd.error("Not while printing or paused")
         tag = self.status.get('latest')
@@ -197,24 +193,10 @@ class HarkUpdate:
         if not self.status.get('update_available'):
             raise gcmd.error("Already on %s" % self.status['installed'])
         self.gcode.respond_raw("// action:prompt_end")
-        # The installer stops this Klipper, so it runs in its own session.
-        # It is the release's own install.sh, fetched for that tag.
-        url = "https://raw.githubusercontent.com/%s/%s/install.sh" % (self.repo, tag)
-        script = (
-            "python3 -c \"import sys, urllib.request as u; "
-            "open('/tmp/okl-install.sh','wb').write(u.urlopen(sys.argv[1], timeout=60).read())\" "
-            "%s && OKL_REF=%s sh /tmp/okl-install.sh --update"
-            % (shlex.quote(url), shlex.quote(tag)))
-        with open(UPDATE_LOG, 'w') as log:
-            subprocess.Popen(['/bin/sh', '-c', script], stdin=subprocess.DEVNULL,
-                             stdout=log, stderr=subprocess.STDOUT,
-                             start_new_session=True, close_fds=True)
-        self.status['updating'] = True
-        gcmd.respond_info(
-            "Updating to K2 OpenKlipper %s. Klipper restarts in about a "
-            "minute; this page reconnects by itself. Log: %s"
-            % (tag, UPDATE_LOG))
-        logging.info("hark_update: started update to %s", tag)
+        raise gcmd.error(
+            "K2-OpenKlipper OS uses immutable A/B SquashFS slots; update from "
+            "your workstation with: nix run '.?submodules=1#deploy-os' -- --host <printer-ip>"
+        )
 
 
 def load_config(config):

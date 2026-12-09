@@ -16,11 +16,11 @@ RAM_LOGS=/tmp/okl-logs
 
 mkdir -p "$CONF" "$RAM_LOGS" /mnt/UDISK/printer_data/gcodes
 
-# Maintain RAM-backed logs & shared G-code symlinks (matches Phase 1 storage-links.sh)
-if [ -x "$BUNDLE/system/storage-links.sh" ]; then
+# Maintain RAM-backed logs & shared G-code symlinks
+if [ -x /usr/libexec/storage-links.sh ]; then
     OKL_RAM_LOGS_FLAG="$FLAGS/ram-logs"
     [ -f "$OKL_RAM_LOGS_FLAG" ] || : > "$OKL_RAM_LOGS_FLAG"
-    sh "$BUNDLE/system/storage-links.sh" >/dev/null 2>&1 || true
+    sh /usr/libexec/storage-links.sh >/dev/null 2>&1 || true
 fi
 [ -e "$PDATA/gcodes" ] || ln -sfn /mnt/UDISK/printer_data/gcodes "$PDATA/gcodes"
 [ -e "$PDATA/logs" ] || ln -sfn "$RAM_LOGS" "$PDATA/logs"

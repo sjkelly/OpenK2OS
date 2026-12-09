@@ -44,6 +44,14 @@ fi
 
 mkdir -p /var/lib/helixscreen "$HELIX_CACHE_DIR" "$HELIX_PD_HELIX/plugins" 2>/dev/null || true
 
+# Ensure K2-OpenKlipper platform hooks (Moonraker :7126 wait & RAM log defaults) are installed
+if [ -d "$HELIX_DIR/platform" ] && [ -r /etc/helixscreen/hooks-k2-openklipper.sh ]; then
+    if ! cmp -s /etc/helixscreen/hooks-k2-openklipper.sh "$HELIX_DIR/platform/hooks.sh" 2>/dev/null; then
+        cp /etc/helixscreen/hooks-k2-openklipper.sh "$HELIX_DIR/platform/hooks.sh" 2>/dev/null || true
+        chmod 755 "$HELIX_DIR/platform/hooks.sh" 2>/dev/null || true
+    fi
+fi
+
 if [ -f "$HELIX_DIR/config/restore-user-config.sh" ]; then
     sh "$HELIX_DIR/config/restore-user-config.sh" >/dev/null 2>&1 || true
 fi

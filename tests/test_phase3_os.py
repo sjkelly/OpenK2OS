@@ -29,7 +29,12 @@ class TestPhase3OsScripts(unittest.TestCase):
             "bin/wpa-udhcpc-action",
             "bin/k2-v4l-hotplug",
             "bin/k2-usb-mount",
+            "bin/storage-links.sh",
             "bin/get_sn_mac.sh",
+            "bin/sudo",
+            "bin/shutdown",
+            "bin/systemd-detect-virt",
+            "etc/helixscreen/hooks-k2-openklipper.sh",
             "s6/services/getty/run",
             "s6/services/net-eth0/run",
             "s6/services/net-wlan0/run",
@@ -118,6 +123,7 @@ class TestPhase3OsScripts(unittest.TestCase):
         text = (OS_DIR / "etc" / "nginx.conf").read_text(encoding="utf-8")
         self.assertIn("listen 4409", text)
         self.assertIn("listen 4408", text)
+        self.assertIn("root /opt/k2-openklipper/mainsail;", text)
         self.assertIn("server 127.0.0.1:7126;", text)
         self.assertIn("server 127.0.0.1:8080;", text)
         self.assertIn("location /webcam/", text)

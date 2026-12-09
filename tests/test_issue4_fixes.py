@@ -1,26 +1,10 @@
-"""Fixes from issue #4: a mesh retry at probing temperature, go2rtc's web UI
-behind nginx, the touchscreen's light icon and the Moonraker webcam patch."""
-import importlib.util
+"""Regression tests for mesh retry at probing temperature, nozzle cool-wipe,
+and K2OS nginx /webcam/ reverse-proxy routing to k2cam."""
 import pathlib
 import re
-import subprocess
-import sys
-import tempfile
 import unittest
 
 ROOT = pathlib.Path(__file__).parents[1]
-spec = importlib.util.spec_from_file_location(
-    "harkscreen", ROOT / "harkscreen" / "harkscreen.py")
-hs = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(hs)
-
-WEBCAM = '''class WebCam:
-    def as_dict(self):
-        return {k: v for k, v in self.__dict__.items() if k[0] != "_"}
-
-    async def get_stream_url(self):
-        return ""
-'''
 
 
 def macro(cfg, name):
@@ -64,50 +48,15 @@ class NozzleScrub(unittest.TestCase):
 
 class CamRoute(unittest.TestCase):
     def test_nginx_proxies_webcam_to_k2cam_and_drops_go2rtc(self):
-        text = (ROOT / "system-nginx.conf").read_text()
+        nginx_conf = ROOT / "os" / "etc" / "nginx.conf"
+        if not nginx_conf.is_file():
+            self.skipTest("os/etc/nginx.conf not present")
+        text = nginx_conf.read_text()
         self.assertNotIn("location /cam/", text)
         self.assertNotIn("127.0.0.1:1984", text)
-        self.assertIn("proxy_pass http://k2cam/;", text)
+        self.assertIn("root /opt/k2-openklipper/mainsail;", text)
+        self.assertIn("proxy_pass http://k2cam_whep/;", text)
         self.assertIn("server 127.0.0.1:8080;", text)
-
-
-class LightIcon(unittest.TestCase):
-    def test_on_and_off_differ(self):
-        screen = hs.Screen.__new__(hs.Screen)
-        shots = []
-        for name in ("light", "light_on"):
-            im = hs.Image.new("RGB", (80, 80))
-            screen.icon(hs.ImageDraw.Draw(im), name, 40, 40, 34,
-                        (255, 255, 255))
-            shots.append(im.tobytes())
-        self.assertNotEqual(shots[0], shots[1])
-
-
-class WebcamPatch(unittest.TestCase):
-    def run_patch(self, source):
-        text = (ROOT / "install.sh").read_text()
-        code = text.split('python3 - "$WC" <<\'PY\'\n')[1].split("\nPY\n")[0]
-        with tempfile.TemporaryDirectory() as tmp:
-            path = pathlib.Path(tmp, "webcam.py")
-            path.write_text(source)
-            subprocess.run([sys.executable, "-c", code, str(path)],
-                           check=True, capture_output=True)
-            return path.read_text()
-
-    def test_adds_the_defaults(self):
-        out = self.run_patch(WEBCAM)
-        scope = {}
-        exec(out, scope)
-        cam = scope["WebCam"]()
-        cam.name = "chamber"
-        cam._hidden = 1
-        self.assertEqual(cam.as_dict(), {
-            "name": "chamber", "enabled": True, "icon": "mdiWebcam",
-            "aspect_ratio": "16:9", "target_fps_idle": 5, "extra_data": {}})
-
-    def test_runs_twice_safely(self):
-        once = self.run_patch(WEBCAM)
-        self.assertEqual(self.run_patch(once), once)
 
 
 if __name__ == "__main__":

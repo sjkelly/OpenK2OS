@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """End-to-end QEMU ARMv7 (Cortex-A7, 2 CPU, 512 MiB) boot & integration test
 for K2-OpenKlipper Phase 3 OS (Nix-built zstd SquashFS + s6-svscan + Klipper +
-Moonraker v0.9.3 + Hark Mainsail/nginx + Dropbear SSH + k2cam/k2busd/k2pa/k2relay/k2vision).
+Moonraker v0.9.3 + Hark Mainsail/nginx + Dropbear SSH + k2cam/k2busd/k2pa/k2vision).
 
 Boots the EXACT rootfs-k2plus.sqfs image under Linux 6.18.64 with virtual
 rootfs_data (/overlay) and UDISK (/mnt/UDISK) ext4 disks, verifies 15+ live
@@ -513,17 +513,17 @@ def run_suite(args: argparse.Namespace) -> int:
             def t_rust_helpers_and_k2cam():
                 rc, out = vm.run_cmd(
                     "(/usr/bin/k2cam --help 2>&1 || true) | grep -q 'usage: k2cam' && echo BIN_OK:k2cam && "
-                    "for b in k2busd k2pa k2relay k2vision; do "
+                    "for b in k2busd k2pa k2vision; do "
                     "/usr/bin/$b --version >/dev/null 2>&1 || exit 1; "
                     "echo \"BIN_OK:$b\"; done && "
                     "s6-svstat /run/service/k2cam"
                 )
                 assert_eq("Rust bins rc", rc, 0)
-                for b in ("k2cam", "k2busd", "k2pa", "k2relay", "k2vision"):
+                for b in ("k2cam", "k2busd", "k2pa", "k2vision"):
                     assert_in(f"{b} runs on ARMv7", f"BIN_OK:{b}", out)
                 assert_in("k2cam supervised up", "up (pid", out)
 
-            check("All 5 static ARMv7 Rust binaries execute + k2cam supervised", t_rust_helpers_and_k2cam)
+            check("All 4 static ARMv7 Rust binaries execute + k2cam supervised", t_rust_helpers_and_k2cam)
 
             def t_fw_env_tools():
                 rc, out = vm.run_cmd(

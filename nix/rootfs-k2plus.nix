@@ -1,7 +1,6 @@
 { pkgs
 , bundle
 , osDir ? ../os
-, systemBinDir ? ../system/bin
 , rootPasswordHash ? "!"
 , authorizedKeys ? ""
 }:
@@ -11,79 +10,69 @@ let
   crossCC = arm.buildPackages.gcc;
   crossPrefix = arm.stdenv.cc.targetPrefix;
 
-  # Lean ARMv7 Python 3.12 runtime with all Klipper + Moonraker v0.9.3 dependencies
-  # (omits Tk/X11/IDLE/tests/gdbm/readline; pairs with PNG/JPEG-only pillowLean below).
-  python312Lean = arm.python312.override {
-    stripIdlelib = true;
-    stripTests = true;
-    stripTkinter = true;
-    withGdbm = false;
-    withReadline = false;
-    withMpdecimal = false;
-    bluezSupport = false;
-    withZstd = false;
-    withSqlite = true;
-    withOpenssl = true;
-    withExpat = true;
-  };
-
-  # Ultra-lean ARMv7 Pillow (PNG/zlib + JPEG only; reuses arm.zlib already in closure;
-  # zero X11/Tk/freetype/webp/tiff/avif) for Moonraker's G-code thumbnail extractor.
-  pillowLean = arm.python312Packages.pillow.overrideAttrs (old:
+  # Use standard `arm.python312` so all host `buildPackages.python312Packages` build tools
+  # hit `cache.nixos.org` (avoiding a 100-derivation host Python/Boost/SciPy source rebuild
+  # and avoiding compiling a second ARMv7 Python interpreter). Unused stdlib dirs and
+  # duplicate .opt-{1,2}.pyc bytecode are stripped directly when staging SquashFS below.
+  pythonEnv = arm.python312.withPackages (ps:
     let
-      getLibAndInclude = pkg: ''"${pkgs.lib.getLib pkg}/lib", "${pkgs.lib.getDev pkg}/include"'';
+      # Ultra-lean ARMv7 Pillow (PNG/zlib + JPEG only; zero X11/Tk/freetype/webp/tiff/avif)
+      # for Moonraker's G-code thumbnail extractor.
+      pillowLean = ps.pillow.overrideAttrs (_:
+        let
+          getLibAndInclude = pkg: ''"${pkgs.lib.getLib pkg}/lib", "${pkgs.lib.getDev pkg}/include"'';
+        in
+        {
+          buildInputs = [ arm.libjpeg arm.zlib ];
+          preConfigure = ''
+            substituteInPlace setup.py \
+              --replace-fail 'JPEG_ROOT = None' 'JPEG_ROOT = ${getLibAndInclude arm.libjpeg}' \
+              --replace-fail 'ZLIB_ROOT = None' 'ZLIB_ROOT = ${getLibAndInclude arm.zlib}'
+          '';
+          pypaBuildFlags = [
+            "--config-setting=--disable-platform-guessing"
+            "--config-setting=zlib=enable"
+            "--config-setting=jpeg=enable"
+            "--config-setting=freetype=disable"
+            "--config-setting=lcms=disable"
+            "--config-setting=webp=disable"
+            "--config-setting=tiff=disable"
+            "--config-setting=jpeg2000=disable"
+            "--config-setting=xcb=disable"
+            "--config-setting=raqm=disable"
+            "--config-setting=imagequant=disable"
+            "--config-setting=avif=disable"
+          ];
+          doCheck = false;
+        });
+
+      # Pure-Python dbus-next without check-time dbus/systemd/X11 dependencies
+      dbusNextLean = ps.dbus-next.overrideAttrs (_: {
+        nativeCheckInputs = [ ];
+        checkInputs = [ ];
+        doCheck = false;
+      });
     in
-    {
-      buildInputs = [ arm.libjpeg arm.zlib ];
-      preConfigure = ''
-        substituteInPlace setup.py \
-          --replace-fail 'JPEG_ROOT = None' 'JPEG_ROOT = ${getLibAndInclude arm.libjpeg}' \
-          --replace-fail 'ZLIB_ROOT = None' 'ZLIB_ROOT = ${getLibAndInclude arm.zlib}'
-      '';
-      pypaBuildFlags = [
-        "--config-setting=--disable-platform-guessing"
-        "--config-setting=zlib=enable"
-        "--config-setting=jpeg=enable"
-        "--config-setting=freetype=disable"
-        "--config-setting=lcms=disable"
-        "--config-setting=webp=disable"
-        "--config-setting=tiff=disable"
-        "--config-setting=jpeg2000=disable"
-        "--config-setting=xcb=disable"
-        "--config-setting=raqm=disable"
-        "--config-setting=imagequant=disable"
-        "--config-setting=avif=disable"
-      ];
-      doCheck = false;
-    });
-
-  # Pure-Python dbus-next without check-time dbus/systemd/X11 dependencies
-  dbusNextLean = arm.python312Packages.dbus-next.overrideAttrs (_: {
-    nativeCheckInputs = [ ];
-    checkInputs = [ ];
-    doCheck = false;
-  });
-
-  pythonEnv = python312Lean.withPackages (ps: [
-    ps.cffi
-    ps.greenlet
-    ps.jinja2
-    ps.markupsafe
-    ps.pyserial
-    ps.pyserial-asyncio
-    ps.tornado
-    ps.lmdb
-    ps.streaming-form-data
-    ps.distro
-    ps.inotify-simple
-    ps.zeroconf
-    ps.preprocess-cancellation
-    ps.pyyaml
-    ps.importlib-metadata
-    dbusNextLean
-    ps.libnacl
-    pillowLean
-  ]);
+    [
+      ps.cffi
+      ps.greenlet
+      ps.jinja2
+      ps.markupsafe
+      ps.pyserial
+      ps.pyserial-asyncio
+      ps.tornado
+      ps.lmdb
+      ps.streaming-form-data
+      ps.distro
+      ps.inotify-simple
+      ps.zeroconf
+      ps.preprocess-cancellation
+      ps.pyyaml
+      ps.importlib-metadata
+      dbusNextLean
+      ps.libnacl
+      pillowLean
+    ]);
 
   wpaLean = arm.wpa_supplicant.override {
     dbusSupport = false;
@@ -92,28 +81,35 @@ let
     wpa_supplicant_gui = null;
   };
 
-  nginxLean = arm.nginxStable.override {
+  # Strip XSLT/HTTP3/FLV/MP4/WebDAV modules so nginx does not pull libxml2/libxslt.
+  nginxLean = (arm.nginxStable.override {
     openssl = arm.openssl;
     modules = [ ];
     withStream = false;
     withMail = false;
     withPerl = false;
     withKTLS = false;
-  };
+  }).overrideAttrs (old: {
+    configureFlags = pkgs.lib.subtractLists [
+      "--with-http_xslt_module"
+      "--with-http_v3_module"
+      "--with-http_flv_module"
+      "--with-http_mp4_module"
+      "--with-http_dav_module"
+    ] old.configureFlags;
+    buildInputs = builtins.filter (p:
+      !(builtins.elem (p.pname or "") [ "libxml2" "libxslt" ])
+    ) old.buildInputs;
+  });
 
-  rsyncLean = arm.rsync.override {
-    enableACLs = false;
-    enableLZ4 = false;
-    enableXXHash = false;
-    enableZstd = false;
-    enableOpenSSL = false;
-  };
-
+  # Omit FUSE and libarchive (mke2fs tarball seeding) so e2fsprogs does not pull
+  # libarchive/libxml2/zstd/acl into the rootfs closure.
   e2fsLean = arm.e2fsprogs.override {
     withFuse = false;
+    libarchive = null;
   };
 
-  # Full iproute2 `ip` (for Moonraker's `ip -json -det address` network discovery)
+  # Full iproute2 `ip` (for Moonraker's `ip -json -det address` network discovery & policy routing)
   iproute2Lean = arm.iproute2.override {
     db = null;
     elfutils = null;
@@ -173,13 +169,11 @@ let
     '';
   };
 
-  # Dropbear linked against libxcrypt-legacy (--enable-hashes=all) so stock Creality /
-  # OpenWrt $5$ (SHA-256) and $1$ (MD5) root shadow hashes authenticate cleanly (default
-  # nixpkgs libxcrypt uses --enable-hashes=strong and rejects $5$ with EINVAL).
+  # Dropbear linked against libxcrypt-legacy (--enable-hashes=all) so migrated
+  # stock Creality / OpenWrt $5$ (SHA-256) and $1$ (MD5) root shadow hashes authenticate.
   dropbearPkg = arm.dropbear.override { libxcrypt = arm.libxcrypt-legacy; };
 
-  # Native ARMv7 C s6 supervision shim for Moonraker's SystemdCliProvider (replaces
-  # the subshell-heavy shell wrapper: 28 forks -> 1 exec per 2s poll, 121ms -> ~6ms).
+  # Native ARMv7 C s6 supervision shim for Moonraker's SystemdCliProvider.
   systemctlBin = arm.stdenv.mkDerivation {
     pname = "k2-systemctl";
     version = "0.1.0";
@@ -210,7 +204,6 @@ let
     arm.iw
     wpaLean
     nginxLean
-    rsyncLean
     e2fsLean
     iproute2Lean
     fwEnvTools
@@ -241,7 +234,7 @@ pkgs.stdenvNoCC.mkDerivation {
     ROOT="$TMPDIR/rootfs"
     mkdir -p "$ROOT"/{bin,sbin,usr/bin,usr/sbin,usr/libexec,lib,usr/lib,etc,dev,proc,sys,run,tmp,overlay,mnt/UDISK,mnt/exUDISK,root,opt,nix/store}
     mkdir -p "$ROOT"/lib/firmware/brcm
-    mkdir -p "$ROOT"/etc/{dropbear,nginx,sysctl.d,wifi/wpa_supplicant/sockets,s6/services,ssl/certs,profile.d}
+    mkdir -p "$ROOT"/etc/{dropbear,helixscreen,nginx,sysctl.d,wifi/wpa_supplicant/sockets,s6/services,ssl/certs,profile.d}
     chmod 1777 "$ROOT/tmp"
     chmod 700 "$ROOT/root" "$ROOT/etc/dropbear"
     # Upstream Dropbear reads /root/.ssh/authorized_keys while OpenWrt tooling uses
@@ -260,7 +253,8 @@ pkgs.stdenvNoCC.mkDerivation {
     chmod -R u+w "$ROOT/nix/store"
 
     # Strip documentation, headers, static archives, tests, unused Python stdlib,
-    # and unneeded locales/gconv/terminfo bloat
+    # duplicate Python opt-1/opt-2 bytecode (Klipper/Moonraker use standard .pyc),
+    # and unneeded locales/gconv/terminfo bloat.
     find "$ROOT/nix/store" -type d \( \
       -name "man" -o -name "doc" -o -name "info" -o -name "gtk-doc" \
       -o -name "include" -o -name "pkgconfig" -o -name "aclocal" \
@@ -269,13 +263,15 @@ pkgs.stdenvNoCC.mkDerivation {
       -o -name "ensurepip" -o -name "pydoc_data" -o -name "lib2to3" \
       -o -name "turtledemo" -o -name "config-3.12-*" \
     \) -prune -exec rm -rf {} + 2>/dev/null || true
-    find "$ROOT/nix/store" -type f \( -name "*.a" -o -name "*.la" \) -delete 2>/dev/null || true
+    find "$ROOT/nix/store" -type f \( \
+      -name "*.a" -o -name "*.la" -o -name "*.opt-1.pyc" -o -name "*.opt-2.pyc" \
+    \) -delete 2>/dev/null || true
     # Keep only common terminal definitions in ncurses terminfo (~9.5 MiB -> ~20 KiB)
     for ti in "$ROOT"/nix/store/*/share/terminfo; do
       [ -d "$ti" ] || continue
       find "$ti" \( -type f -o -type l \) ! \( \
         -name "xterm" -o -name "xterm-256color" -o -name "vt100" -o -name "vt102" \
-        -o -name "linux" -o -name "dumb" -o -name "ansi" \
+        -name "linux" -o -name "dumb" -o -name "ansi" \
         -o -name "screen" -o -name "screen-256color" -o -name "tmux-256color" \
       \) -delete 2>/dev/null || true
       find "$ti" -type d -empty -delete 2>/dev/null || true
@@ -310,7 +306,6 @@ pkgs.stdenvNoCC.mkDerivation {
     link_bins "${wpaLean}/sbin" "usr/sbin"
     link_bins "${nginxLean}/bin" "usr/sbin"
     link_bins "${nginxLean}/sbin" "usr/sbin"
-    link_bins "${rsyncLean}/bin" "usr/bin"
     link_bins "${e2fsLean}/bin" "sbin"
     link_bins "${e2fsLean}/sbin" "sbin"
     link_bins "${iproute2Lean}/bin" "sbin"
@@ -363,22 +358,9 @@ pkgs.stdenvNoCC.mkDerivation {
       exit 1
     fi
 
-    # 4. Install K2-OpenKlipper application bundle into immutable /opt/k2-openklipper
+    # 4. Install K2-OpenKlipper runtime bundle into immutable /opt/k2-openklipper
     cp -a "${bundle}" "$ROOT/opt/k2-openklipper"
     chmod -R u+w "$ROOT/opt/k2-openklipper"
-    # Trim Phase 1 / legacy / documentation files unused by Phase 3 OS
-    rm -rf \
-      "$ROOT/opt/k2-openklipper/harkscreen" \
-      "$ROOT/opt/k2-openklipper/docs" \
-      "$ROOT/opt/k2-openklipper/orca" \
-      "$ROOT/opt/k2-openklipper/install.sh" \
-      "$ROOT/opt/k2-openklipper/uninstall.sh" \
-      "$ROOT/opt/k2-openklipper/switch-to-mainline.sh" \
-      "$ROOT/opt/k2-openklipper/switch-to-stock.sh" \
-      "$ROOT/opt/k2-openklipper/creality-update.sh" \
-      "$ROOT/opt/k2-openklipper/system-nginx.conf" \
-      "$ROOT/opt/k2-openklipper/system/harden-open.sh" \
-      "$ROOT/opt/k2-openklipper/system"/*.init
     # Keep empty docs/ dir so Moonraker file_manager registers it with zero warnings (0 bytes)
     mkdir -p "$ROOT/opt/k2-openklipper/docs"
     # Ensure cross-compiled c_helper.so is never older than chelper C sources
@@ -388,14 +370,14 @@ pkgs.stdenvNoCC.mkDerivation {
       touch -d "2026-01-02 00:00:00 UTC" "$ROOT/opt/k2-openklipper/klippy/chelper/c_helper.so"
     fi
     # Convenience symlinks for static Rust helpers
-    for bin_rel in k2cam/k2cam k2busd/k2busd k2pa/k2pa k2vision/k2vision host/k2/k2relay; do
+    for bin_rel in k2cam/k2cam k2busd/k2busd k2pa/k2pa k2vision/k2vision; do
       if [ -x "$ROOT/opt/k2-openklipper/$bin_rel" ]; then
         bname=$(basename "$bin_rel")
         ln -sfn "/opt/k2-openklipper/$bin_rel" "$ROOT/usr/bin/$bname"
       fi
     done
 
-    # 5. Install Phase 3 OS init, s6 service definitions, shims, and configuration
+    # 5. Install K2OS init, s6 service definitions, shims, and configuration
     install -Dm755 "${osDir}/init" "$ROOT/init"
     ln -sfn "${systemctlBin}/bin/systemctl" "$ROOT/usr/bin/systemctl"
     install -Dm755 "${osDir}/bin/k2-power" "$ROOT/usr/libexec/k2-power"
@@ -409,12 +391,19 @@ pkgs.stdenvNoCC.mkDerivation {
     install -Dm755 "${osDir}/bin/wpa-udhcpc-action" "$ROOT/usr/libexec/wpa-udhcpc-action"
     install -Dm755 "${osDir}/bin/k2-v4l-hotplug" "$ROOT/usr/libexec/k2-v4l-hotplug"
     install -Dm755 "${osDir}/bin/k2-usb-mount" "$ROOT/usr/libexec/k2-usb-mount"
+    install -Dm755 "${osDir}/bin/storage-links.sh" "$ROOT/usr/libexec/storage-links.sh"
     install -Dm755 "${osDir}/bin/get_sn_mac.sh" "$ROOT/usr/bin/get_sn_mac.sh"
 
     # Moonraker sudo / shutdown / systemd-detect-virt shims
-    install -Dm755 "${systemBinDir}/sudo" "$ROOT/usr/bin/sudo"
-    install -Dm755 "${systemBinDir}/shutdown" "$ROOT/usr/bin/shutdown"
-    install -Dm755 "${systemBinDir}/systemd-detect-virt" "$ROOT/usr/bin/systemd-detect-virt"
+    install -Dm755 "${osDir}/bin/sudo" "$ROOT/usr/bin/sudo"
+    install -Dm755 "${osDir}/bin/shutdown" "$ROOT/usr/bin/shutdown"
+    install -Dm755 "${osDir}/bin/systemd-detect-virt" "$ROOT/usr/bin/systemd-detect-virt"
+
+    # Default Moonraker config & HelixScreen platform hooks/templates
+    install -Dm644 "${osDir}/etc/moonraker.conf" "$ROOT/etc/moonraker.conf"
+    cp -a "${osDir}/etc/helixscreen/." "$ROOT/etc/helixscreen/"
+    chmod -R u+w "$ROOT/etc/helixscreen"
+    chmod 755 "$ROOT/etc/helixscreen/hooks-k2-openklipper.sh"
 
     # s6 service definitions
     cp -a "${osDir}/s6/services/." "$ROOT/etc/s6/services/"
@@ -580,14 +569,12 @@ check_bins = [
     "usr/sbin/iw",
     "sbin/e2fsck",
     "sbin/fw_printenv",
-    "usr/bin/rsync",
     "usr/bin/python3",
     "opt/k2-openklipper/klippy/chelper/c_helper.so",
     "opt/k2-openklipper/k2cam/k2cam",
     "opt/k2-openklipper/k2busd/k2busd",
     "opt/k2-openklipper/k2pa/k2pa",
     "opt/k2-openklipper/k2vision/k2vision",
-    "opt/k2-openklipper/host/k2/k2relay",
 ]
 def resolve_in_root(p):
     cur = p
@@ -656,7 +643,7 @@ EOF
 
     # Write size & store-path manifest
     {
-      echo "K2-OpenKlipper OS Phase 3 SquashFS Manifest"
+      echo "K2-OpenKlipper OS SquashFS Manifest"
       echo "Version: ${version}"
       echo "Compressed bytes: ''${SQFS_BYTES} (''${SQFS_MIB} MiB)"
       echo "Uncompressed MiB: ''${UNCOMP_MB}"

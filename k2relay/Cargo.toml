@@ -1,9 +1,0 @@
-[package]
-name = "k2relay"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-description = "Minimal static pure-Rust USB-gadget-to-UART serial relay for Creality K2"
-
-[dependencies]
-libc = "0.2"

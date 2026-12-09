@@ -5,7 +5,7 @@ set -u
 
 MNT=${OKL_EXUDISK:-/mnt/exUDISK}
 STATE_FILE=${OKL_EXUDISK_STATE:-/run/exudisk.dev}
-STORAGE_LINKS=/opt/k2-openklipper/system/storage-links.sh
+STORAGE_LINKS=/usr/libexec/storage-links.sh
 
 mount_dev() {
     dev=$1

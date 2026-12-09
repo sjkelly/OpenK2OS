@@ -715,13 +715,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "k2relay"
-version = "0.1.0"
-dependencies = [
- "libc",
-]
-
-[[package]]
 name = "k2vision"
 version = "0.1.0"
 dependencies = [

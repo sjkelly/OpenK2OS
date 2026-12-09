@@ -12,12 +12,12 @@ Python modules**, so the K2 can be driven, tuned and extended like any other
 Klipper printer: Mainsail, Moonraker, your own macros, OrcaSlicer, Klipper
 input shaping and pressure advance.
 
-It runs on the printer's own board. No external host or hardware changes are
-needed, and the stock firmware stays installed for a one-command rollback.
-Optionally, Klipper can run on a separate PC over one USB cable
-([external host](docs/EXTERNAL-HOST.md)).
+It runs natively on the printer's own board as a declarative Nix-built ARMv7
+SquashFS OS (`k2os`) with a mainline Linux 6.18 LTS kernel flashed into the
+inactive A/B eMMC slot, preserving the other A/B slot untouched for automatic
+`boot_safe` fallback.
 
-**Install: [step-by-step guide](docs/INSTALL.md)**, about 15 minutes.
+**Build & deploy: [Nix A/B OS Deployment Guide](docs/NIX-DEPLOY.md)**.
 
 <p>
 <img src="docs/img/photos/k2-screen-klipper-theme.jpg" alt="K2 printing on K2 OpenKlipper, touchscreen in the default Klipper theme" width="49%">
@@ -42,10 +42,9 @@ Optionally, Klipper can run on a separate PC over one USB cable
 | CFS | Load, purge, unload, tool changes, steady feed, take-up tension, per-slot filament records, error retry ([CFS protocol](docs/CFS-PROTOCOL.md)) |
 | Pressure advance | **Measured with the nozzle strain gauge**: `PA_CAL_RUN SLOT=x` picks PA per CFS slot ([PA calibration](docs/PA-CALIBRATION.md)) |
 | Input shaping | Head accelerometer (LIS2DW on the nozzle board) via `[lis2dw_k2]`, standard `SHAPER_CALIBRATE` |
-| Touchscreen | Hark Screen: themeable landscape UI, CFS slots, load/purge, PA calibration, Wi-Fi ([screen and camera](docs/SCREEN-AND-CAMERA.md)) |
-| Camera | Chamber camera as a plain MJPEG stream in Mainsail (and usable by AI failure detection) |
+| Touchscreen | HelixScreen on `/dev/fb0` (`270°` landscape, PWM5 backlight dimming & sleep, Wi-Fi management) ([screen and camera](docs/SCREEN-AND-CAMERA.md)) |
+| Camera | Chamber camera via native Rust V4L2 H.264-to-WebRTC (WHEP) daemon (`k2cam`) + nozzle camera optical calibration (`k2vision`) |
 | Klipper extras | Ideas from Kalico as add-on modules: `RELOAD_GCODE_MACROS`, `PID_PROFILE` per CFS slot material, `BED_MESH_CHECK` |
-| Klipper on a separate PC | Optional: Klipper and Moonraker on any Linux PC over one USB cable; the K2 board only relays its serial ports ([external host](docs/EXTERNAL-HOST.md)) |
 | Print safety | `[hark_safety]`: pauses on a dead hotend or part fan, cancels on an X/Y motor fault, pauses on an extruder fault (clog or jam) |
 | Runout refill | When a reel runs out, another CFS slot with the same material and colour takes over and the print carries on, like stock. With no match it pauses, and `RESUME` loads and purges the new spool before carrying on. A warning names the next slot as soon as the reel's end passes the CFS |
 | Chamber fan | The exhaust fan vents the chamber above 35C while printing, like stock; the slicer's chamber target (M141/M191) raises it |
@@ -76,22 +75,19 @@ Optionally, Klipper can run on a separate PC over one USB cable
 
 Earlier snapshots described the test machine as a K2 Plus; it is an F021 K2.
 
-## Install and rollback
+## Build, deploy, and A/B rollback
 
-**Step-by-step guide: [docs/INSTALL.md](docs/INSTALL.md)** (root access on the
-touchscreen, one SSH session, about 15 minutes). In short, on the K2 as root:
+**Deployment guide: [docs/NIX-DEPLOY.md](docs/NIX-DEPLOY.md)** (atomic A/B slot flashing over SSH with page-cache-dropped MD5 readback verification and one-shot U-Boot trial arming):
 
 ```sh
-python3 -c "import urllib.request as u; open('/tmp/install.sh','wb').write(u.urlopen('https://raw.githubusercontent.com/grant0013/K2-OpenKlipper/main/install.sh').read())" && sh /tmp/install.sh --check
-sh /tmp/install.sh                                        # install (backs up first)
-sh /mnt/UDISK/k2-mainline-20260729-v62/uninstall.sh      # back to stock
+nix flake check '.?submodules=1'                                     # host Rust + Python + shellcheck tests
+nix run '.?submodules=1#qemu-test'                                   # 15-check QEMU ARMv7 OS integration suite
+K2_PASSWORD='<pw>' nix run '.?submodules=1#deploy-os' -- --host <ip> # flash inactive A/B slot & verify trial boot
+K2_PASSWORD='<pw>' nix run '.?submodules=1#deploy-os' -- --host <ip> --persist-only
 ```
 
-It installs next to the stock firmware and backs up every system file it
-changes. Never install, switch or uninstall while a job is printing or paused.
-See [docs/NIX-DEPLOY.md](docs/NIX-DEPLOY.md) for the build and deployment
-architecture and [CONTRIBUTING.md](CONTRIBUTING.md) before testing on your own
-printer.
+`deploy-os` never overwrites the currently running slot and keeps the proven slot as U-Boot `boot_safe`. Never flash or reboot while a job is printing or paused.
+See [docs/HARDWARE-AND-OS.md](docs/HARDWARE-AND-OS.md) for the hardware and OS architecture and [CONTRIBUTING.md](CONTRIBUTING.md) before testing on your own printer.
 
 ## Warnings learned the hard way
 
@@ -125,29 +121,26 @@ The full explanation is in `config/ORCA-K2-PROFILE.cfg`.
 
 ## Repository layout
 
-- `klippy/` - pinned upstream Klipper plus the K2 modules in `klippy/extras/`:
+- `k2-extras/` & `patches/klipper/` - K2/K2 Plus modules overlaid onto pinned upstream `upstream/klipper`:
   `prtouch_mainline.py` + `prtouch_open/` (strain-gauge probe), `k2_cfs.py` +
   `hark_cfs_slots.py` (CFS and slot records), `k2_motor_bus.py` (closed-loop
   motors), `k2_z_align.py` (bottom reference), `lis2dw_k2.py` (head
-  accelerometer), `pa_pressure_log.py` + `pa_analysis.py` (PA calibration)
-- `config/mainline_stage2.cfg` - the full working printer configuration and
-  macros (start sequence, CFS, nozzle cleaning, purge line, PA calibration)
-- `harkscreen/` - touchscreen app; `k2cam/` - Rust V4L2 H.264-to-WebRTC (WHEP) camera daemon
-- `host/` - running Klipper on a separate Linux PC: the K2-side USB relay
-  and boot script, host udev rule, systemd units, nginx site and config overrides
-- `tools/` - deployment helper, PA plotting and simulation, motor parameter
-  scan and A/B test tools, boot-animation generator, `ai-detect/` print-failure
-  watcher
-- `system/` - Mainsail (Hark K2 edition build, source in
-  [grant0013/mainsail](https://github.com/grant0013/mainsail)), Moonraker
-  service and compatibility patches
+  accelerometer), `pa_pressure_log.py` + `pa_analysis.py` (PA calibration),
+  `k2_nozzle_cam.py` (nozzle-camera optical calibration)
+- `k2busd/`, `k2cam/`, `k2pa/`, `k2vision/` - unified Rust workspace compiled into static ARMv7 musl binaries
+- `kernel/` & `patches/kernel/` - mainline Linux `6.18.64-k2plus` device tree, Kconfig fragment, patches, and `bootimg` builder
+- `os/` & `nix/` - declarative Nix/BusyBox/`s6-svscan` ARMv7 SquashFS OS, A/B `deploy-os` flasher, and `check-printer` auditor
+- `config/` - working K2 and generated K2 Plus Klipper configurations and macros
+- `tools/` - bundle assembler (`assemble.py`), K2 Plus config generator, PA/flow/motor analysis tools, Orca profile generators, and `ai-detect/` print-failure watcher
 - `docs/` - protocol and design notes:
+  [Nix build & deploy](docs/NIX-DEPLOY.md),
+  [hardware & OS](docs/HARDWARE-AND-OS.md),
   [CFS](docs/CFS-PROTOCOL.md), [PRTouch](docs/PRTOUCH.md),
   [motor controller](docs/MOTOR-CONTROLLER.md),
   [PA calibration](docs/PA-CALIBRATION.md),
+  [nozzle-cam vision](docs/NOZZLE-CAM-VISION.md),
   [start sequence](docs/START-SEQUENCE.md),
   [screen and camera](docs/SCREEN-AND-CAMERA.md),
-  [external host](docs/EXTERNAL-HOST.md),
   [project status](docs/PROJECT-STATUS.md)
 
 ## Help wanted

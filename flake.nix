@@ -23,19 +23,36 @@
       #   k2busd   -> RS485 motor-bus daemon (/dev/ttyS5)
       #   k2cam    -> V4L2 H.264 -> WebRTC WHEP camera daemon
       #   k2pa     -> PA calibration math CLI (no NumPy in klippy)
-      #   k2relay  -> External Host USB-gadget <-> UART relay
       #   k2vision -> Nozzle-camera capture & optical calibration CLI
-      k2RustCrates = [ "k2busd" "k2cam" "k2pa" "k2relay" "k2vision" ];
+      k2RustCrates = [ "k2busd" "k2cam" "k2pa" "k2vision" ];
       workspaceVersion = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).workspace.package.version;
 
       mkHelpers = pkgs:
         let
           fs = pkgs.lib.fileset;
+          noBytecode = dir:
+            fs.difference dir (fs.fileFilter (f: f.hasExt "pyc" || f.hasExt "pyo") dir);
           cleanTree = dir:
             fs.toSource {
               root = dir;
-              fileset = fs.difference dir (fs.fileFilter (f: f.hasExt "pyc" || f.hasExt "pyo") dir);
+              fileset = noBytecode dir;
             };
+
+          appSource = fs.toSource {
+            root = ./.;
+            fileset = fs.unions [
+              ./VERSION
+              ./K2-BUILD-MANIFEST
+              ./COPYING
+              ./k2cam/k2cam.cfg.example
+              ./patches/klipper
+              ./tools/assemble.py
+              ./tools/k2plus/make_k2plus_cfg.py
+              (noBytecode ./config)
+              (noBytecode ./k2-extras)
+              (fs.maybeMissing ./upstream/klipper/klippy)
+            ];
+          };
 
           pythonTestEnv = pkgs.python3.withPackages (ps: [
             ps.cffi
@@ -98,6 +115,7 @@
         in
         {
           inherit
+            appSource
             cleanTree
             pythonTestEnv
             rustToolchain
@@ -114,10 +132,8 @@
         let
           fs = pkgs.lib.fileset;
           helpers = mkHelpers pkgs;
-          noBytecode = dir:
-            fs.difference dir (fs.fileFilter (f: f.hasExt "pyc" || f.hasExt "pyo") dir);
 
-          # Build and ABI-verify all 5 static ARMv7 Cortex-A7 musl binaries in one derivation.
+          # Build and ABI-verify all 4 static ARMv7 Cortex-A7 musl binaries in one derivation.
           k2-bins = helpers.rustPlatform.buildRustPackage {
             pname = "k2-openklipper-bins";
             version = workspaceVersion;
@@ -163,8 +179,7 @@
             '';
           };
 
-          # Cross-compile Klipper's chelper/c_helper.so for Allwinner T113
-          # (ARMv7-A Cortex-A7 hard-float) pinned to glibc 2.28 (<= K2's glibc 2.29).
+          # Cross-compile Klipper's chelper/c_helper.so for Allwinner T113-i (ARMv7 Cortex-A7).
           c-helper = pkgs.stdenvNoCC.mkDerivation {
             pname = "k2-klipper-c-helper";
             version = "d7cea5b";
@@ -268,13 +283,13 @@
               runHook preInstall
               mkdir -p "$out"
               cp -r dist/. "$out/"
-              cp ${./system/mainsail-meta/.version} "$out/.version"
-              cp ${./system/mainsail-meta/release_info.json} "$out/release_info.json"
+              cp ${./os/etc/mainsail-meta/.version} "$out/.version"
+              cp ${./os/etc/mainsail-meta/release_info.json} "$out/release_info.json"
               runHook postInstall
             '';
           };
 
-          # Pinned upstream Moonraker v0.9.3 (API 1.4.0, pure Python).
+          # Pinned upstream Moonraker v0.9.3 (API 1.4.0, pure Python on K2OS Python 3.12).
           moonraker = pkgs.stdenvNoCC.mkDerivation {
             pname = "moonraker-upstream";
             version = "0.9.3";
@@ -285,10 +300,7 @@
               hash = "sha256-g6YnDrQqA1ZvSbIjcjCMQqpko3pwe8yfFqSopDGB3Wg=";
             };
 
-            nativeBuildInputs = [
-              pkgs.gnupatch
-              pkgs.python3
-            ];
+            nativeBuildInputs = [ pkgs.python3 ];
 
             dontConfigure = true;
             dontBuild = true;
@@ -299,10 +311,6 @@
               mkdir -p "$out"
               cp -r moonraker "$out/moonraker"
               chmod -R u+w "$out/moonraker"
-              for pf in ${./patches/moonraker}/*.patch; do
-                [ -f "$pf" ] || continue
-                patch -d "$out" -p1 --batch --forward --no-backup-if-mismatch -F 0 -i "$pf"
-              done
               printf 'v0.9.3-k2-open\n' > "$out/moonraker/.version"
               python3 -m compileall -q "$out/moonraker"
               find "$out/moonraker" -name '__pycache__' -type d -exec rm -rf {} +
@@ -310,35 +318,11 @@
             '';
           };
 
-          # Complete K2-OpenKlipper application bundle (shared by OpenWrt deploy and Phase 3 OS).
+          # Assembled K2-OpenKlipper runtime application tree (/opt/k2-openklipper).
           bundle = pkgs.stdenvNoCC.mkDerivation {
             pname = "k2-openklipper-bundle";
             version = pkgs.lib.strings.trim (builtins.readFile ./VERSION);
-            src = fs.toSource {
-              root = ./.;
-              fileset = fs.unions [
-                ./VERSION
-                ./K2-BUILD-MANIFEST
-                ./COPYING
-                ./install.sh
-                ./uninstall.sh
-                ./switch-to-mainline.sh
-                ./switch-to-stock.sh
-                ./creality-update.sh
-                ./system-nginx.conf
-                ./k2cam/k2cam.cfg.example
-                ./patches/klipper
-                (noBytecode ./config)
-                (noBytecode ./harkscreen)
-                (noBytecode ./host)
-                (noBytecode ./orca)
-                (noBytecode ./tools)
-                (noBytecode ./docs)
-                (noBytecode ./system)
-                (noBytecode ./k2-extras)
-                (fs.maybeMissing ./upstream/klipper/klippy)
-              ];
-            };
+            src = helpers.appSource;
 
             nativeBuildInputs = [
               pkgs.python3
@@ -361,63 +345,24 @@
                 --c-helper "${c-helper}/lib/c_helper.so" \
                 --bins-dir "${k2-bins}/bin" \
                 --mainsail "${mainsail}" \
-                --moonraker "${moonraker}" \
-                --no-tests
+                --moonraker "${moonraker}"
 
-              # Enforce bundle layout, executable permissions, and zero /nix/store/ leaks.
               for f in \
+                k2busd/k2busd \
                 k2cam/k2cam \
                 k2pa/k2pa \
-                k2busd/k2busd \
                 k2vision/k2vision \
-                host/k2/k2relay \
-                system/k2cam.init \
-                system/k2busd.init \
-                system/bin/sudo \
-                system/bin/systemctl \
-                system/bin/shutdown \
-                system/bin/systemd-detect-virt \
-                moonraker/moonraker/moonraker.py \
-                host/k2/start.sh \
-                host/k2/relay.py; do
-                if [ ! -f "$out/$f" ]; then
-                  echo "FAIL: bundle/$f missing" >&2
-                  exit 1
-                fi
-                if [ ! -x "$out/$f" ] && [ "$f" != host/k2/relay.py ]; then
-                  echo "FAIL: bundle/$f is not executable" >&2
+                klippy/chelper/c_helper.so \
+                moonraker/moonraker/moonraker.py; do
+                if [ ! -x "$out/$f" ]; then
+                  echo "FAIL: bundle/$f missing or not executable" >&2
                   exit 1
                 fi
               done
-
-              for s in \
-                install.sh \
-                uninstall.sh \
-                switch-to-mainline.sh \
-                switch-to-stock.sh \
-                system/harden-open.sh \
-                system/wifi-open.init \
-                system/tune-open.init \
-                system/k2cam.init \
-                system/k2busd.init \
-                system/moonraker-mainline.init \
-                system/helixscreen.init \
-                system/helixscreen/hooks-k2-openklipper.sh \
-                system/bin/sudo \
-                system/bin/systemctl \
-                system/bin/shutdown \
-                system/bin/systemd-detect-virt \
-                host/k2/start.sh \
-                harkscreen/start.sh; do
-                if [ ! -f "$out/$s" ]; then
-                  echo "FAIL: bundle/$s missing" >&2
-                  exit 1
-                fi
-                if grep -q '/nix/store/' "$out/$s"; then
-                  echo "FAIL: /nix/store/ path leaked into bundle/$s" >&2
-                  exit 1
-                fi
-              done
+              if [ ! -f "$out/mainsail/index.html" ]; then
+                echo "FAIL: bundle/mainsail/index.html missing" >&2
+                exit 1
+              fi
               runHook postInstall
             '';
           };
@@ -450,7 +395,7 @@
             rootfs-k2plus
             kernel-qemu-arm
             ;
-          default = bundle;
+          default = rootfs-k2plus;
         }
       );
 
@@ -459,7 +404,7 @@
           packages = self.packages.${pkgs.stdenv.hostPlatform.system};
           helpers = mkHelpers pkgs;
 
-          # Run host unit & integration tests across the entire Cargo workspace and
+          # Run host unit & integration tests across the Cargo workspace and
           # install host-runnable binaries for the Python test suite.
           rust-tests = helpers.rustPlatform.buildRustPackage {
             pname = "k2-openklipper-rust-tests";
@@ -501,36 +446,34 @@
         {
           inherit rust-tests;
 
+          # Host Python test suite assembled directly without forcing ARMv7
+          # cross-compilation (k2-bins/c-helper) or Node.js Mainsail builds.
           unit-tests = pkgs.runCommand "k2-openklipper-unit-tests" ({
             nativeBuildInputs = [
               helpers.pythonTestEnv
               pkgs.bash
+              pkgs.gnupatch
               pkgs.stdenv.cc
             ];
           } // hostBinEnv) ''
-            cp -r ${packages.bundle} "$TMPDIR/tree"
-            chmod -R u+w "$TMPDIR/tree"
+            if [ ! -f "${helpers.appSource}/upstream/klipper/klippy/klippy.py" ]; then
+              echo "ERROR: submodules missing from flake source. Use '.?submodules=1'." >&2
+              exit 1
+            fi
+            python3 "${helpers.appSource}/tools/assemble.py" \
+              --source-root "${helpers.appSource}" \
+              --out "$TMPDIR/tree" \
+              --moonraker "${packages.moonraker}" \
+              --skip-k2plus-regen
 
-            # Remove ARMv7 target ELFs so host Python tests use host K2*_BIN / host cc.
-            rm -f \
-              "$TMPDIR/tree/klippy/chelper/c_helper.so" \
-              "$TMPDIR/tree/k2cam/k2cam" \
-              "$TMPDIR/tree/k2pa/k2pa" \
-              "$TMPDIR/tree/k2busd/k2busd" \
-              "$TMPDIR/tree/k2vision/k2vision" \
-              "$TMPDIR/tree/host/k2/k2relay"
-
-            # Restore raw committed K2 Plus config so test_generated_k2plus_cfg_matches_script
-            # catches any drift between mainline_stage2.cfg and mainline_stage2_k2plus.cfg.
-            cp ${./config/mainline_stage2_k2plus.cfg} "$TMPDIR/tree/config/mainline_stage2_k2plus.cfg"
-
-            # Include tests/, os/, kernel/, and nix/ so Phase 3 OS and kernel tests run
-            # in the same unittest discovery pass with zero skipped suites.
             cp -r ${helpers.cleanTree ./tests} "$TMPDIR/tree/tests"
             cp -r ${helpers.cleanTree ./os} "$TMPDIR/tree/os"
             cp -r ${helpers.cleanTree ./kernel} "$TMPDIR/tree/kernel"
             cp -r ${helpers.cleanTree ./nix} "$TMPDIR/tree/nix"
-            chmod -R u+w "$TMPDIR/tree"/{tests,os,kernel,nix}
+            cp -r ${helpers.cleanTree ./tools} "$TMPDIR/tree/tools"
+            cp -r ${helpers.cleanTree ./orca} "$TMPDIR/tree/orca"
+            cp -r ${helpers.cleanTree ./docs} "$TMPDIR/tree/docs"
+            chmod -R u+w "$TMPDIR/tree"
 
             cc -O2 -Wall -Wextra -Werror \
               -o "$TMPDIR/tree/os/bin/systemctl" \
@@ -545,42 +488,30 @@
             nativeBuildInputs = [ pkgs.shellcheck ];
           } ''
             shellcheck -S warning \
-              ${./system/harden-open.sh} \
-              ${./system/wifi-open.init} \
-              ${./system/tune-open.init} \
-              ${./system/k2cam.init} \
-              ${./system/k2busd.init} \
-              ${./system/bin/sudo} \
-              ${./system/bin/systemctl} \
-              ${./system/bin/shutdown} \
-              ${./system/bin/systemd-detect-virt} \
-              ${./host/k2/start.sh} \
               ${./os/init} \
+              ${./os/bin/get_sn_mac.sh} \
               ${./os/bin/k2-power} \
+              ${./os/bin/k2-usb-mount} \
+              ${./os/bin/k2-v4l-hotplug} \
+              ${./os/bin/shutdown} \
+              ${./os/bin/storage-links.sh} \
+              ${./os/bin/sudo} \
+              ${./os/bin/systemd-detect-virt} \
               ${./os/bin/udhcpc-script} \
               ${./os/bin/wpa-udhcpc-action} \
-              ${./os/bin/k2-v4l-hotplug} \
-              ${./os/bin/k2-usb-mount} \
-              ${./os/bin/get_sn_mac.sh} \
-              ${./os/s6/services/getty/run} \
-              ${./os/s6/services/net-eth0/run} \
-              ${./os/s6/services/net-wlan0/run} \
+              ${./os/etc/helixscreen/hooks-k2-openklipper.sh} \
               ${./os/s6/services/dropbear/run} \
-              ${./os/s6/services/ntpd/run} \
-              ${./os/s6/services/nginx/run} \
+              ${./os/s6/services/getty/run} \
+              ${./os/s6/services/helixscreen/run} \
               ${./os/s6/services/k2busd/run} \
+              ${./os/s6/services/k2cam/run} \
               ${./os/s6/services/klipper/run} \
               ${./os/s6/services/moonraker/run} \
-              ${./os/s6/services/k2cam/run} \
-              ${./os/s6/services/helixscreen/run} \
+              ${./os/s6/services/net-eth0/run} \
+              ${./os/s6/services/net-wlan0/run} \
+              ${./os/s6/services/nginx/run} \
+              ${./os/s6/services/ntpd/run} \
               ${./os/s6/services/tune-irq/run}
-            shellcheck -S error \
-              ${./install.sh} \
-              ${./uninstall.sh} \
-              ${./switch-to-mainline.sh} \
-              ${./switch-to-stock.sh} \
-              ${./harkscreen/start.sh} \
-              ${./system/storage-links.sh}
             touch "$out"
           '';
         }
@@ -612,14 +543,6 @@
             pkgs.sshpass
           ] "";
 
-          deploy = mkPyApp "deploy" "deploy.py" [
-            pkgs.openssh
-            pkgs.sshpass
-            pkgs.rsync
-          ] ''
-            export OKL_BUNDLE_DIR="${packages.bundle}"
-          '';
-
           deploy-os = mkPyApp "deploy-os" "deploy-os.py" [
             pkgs.openssh
             pkgs.sshpass
@@ -628,11 +551,6 @@
             export OKL_BOOT_SLOTA="${packages.kernel-k2plus}/boot-slotA.img"
             export OKL_BOOT_SLOTB="${packages.kernel-k2plus}/boot-slotB.img"
           '';
-
-          rollback = mkPyApp "rollback" "rollback.py" [
-            pkgs.openssh
-            pkgs.sshpass
-          ] "";
 
           qemu-test =
             let
@@ -677,14 +595,13 @@
               pkgs.squashfsTools
               pkgs.openssh
               pkgs.sshpass
-              pkgs.rsync
               pkgs.shellcheck
               pkgs.git
               pkgs.jq
               pkgs.nodejs_22
             ];
             shellHook = ''
-              echo "K2-OpenKlipper Nix devShell ready (Phase 3 mainline 6.18.64-k2plus + Nix/s6 OS)."
+              echo "K2-OpenKlipper Nix devShell ready (mainline 6.18.64-k2plus + Nix/s6 K2OS)."
               echo "  Tests:    nix flake check '.?submodules=1'  |  nix run '.?submodules=1#qemu-test'"
               echo "  OS build: nix build '.?submodules=1#rootfs-k2plus' '.?submodules=1#kernel-k2plus'"
               echo "  Deploy:   nix run '.?submodules=1#deploy-os' -- --host 192.168.1.194 --dry-run"
