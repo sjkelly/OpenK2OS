@@ -160,6 +160,8 @@ out["cameras"] = sorted(os.listdir("/dev/v4l/by-id")) if os.path.isdir("/dev/v4l
 s6_services = {}
 if os.path.isdir("/run/service"):
     for name in sorted(os.listdir("/run/service")):
+        if name.startswith("."):
+            continue
         p = os.path.join("/run/service", name)
         if os.path.isdir(p):
             st = sh(f"s6-svstat {p}")
