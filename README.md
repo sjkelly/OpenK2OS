@@ -75,11 +75,12 @@ inactive A/B eMMC slot, preserving the other A/B slot untouched for automatic
 
 Earlier snapshots described the test machine as a K2 Plus; it is an F021 K2.
 
-## Build, deploy, and A/B rollback
+## Build, USB install, SSH deploy, and A/B rollback
 
-**Deployment guide: [docs/NIX-DEPLOY.md](docs/NIX-DEPLOY.md)** (atomic A/B slot flashing over SSH with page-cache-dropped MD5 readback verification and one-shot U-Boot trial arming):
+**Installation guide: [docs/INSTALL.md](docs/INSTALL.md)** — install straight from a USB stick on stock Creality OS (no SSH required, includes HelixScreen out of the box), or flash/upgrade over SSH via [docs/NIX-DEPLOY.md](docs/NIX-DEPLOY.md):
 
 ```sh
+nix build '.?submodules=1#usb-ota-img'                               # Creality USB-stick swupdate .img (default package)
 nix flake check '.?submodules=1'                                     # host Rust + Python + shellcheck tests
 nix run '.?submodules=1#qemu-test'                                   # 15-check QEMU ARMv7 OS integration suite
 K2_PASSWORD='<pw>' nix run '.?submodules=1#deploy-os' -- --host <ip> # flash inactive A/B slot & verify trial boot

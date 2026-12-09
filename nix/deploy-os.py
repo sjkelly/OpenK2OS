@@ -137,7 +137,8 @@ def run_ssh(host: str, user: str, port: int, script: str, stdin_path: Path | Non
 
 
 PROBE_SCRIPT = r"""
-python3 - <<'PY'
+PY=$(command -v python3 2>/dev/null || echo /usr/share/klippy-env/bin/python3)
+"$PY" - <<'PY'
 import json, os, subprocess, urllib.request
 
 def sh(c):
@@ -213,19 +214,54 @@ def probe_printer(host: str, user: str, port: int) -> dict:
     return json.loads(res.stdout)
 
 
-def stage_missing_prereqs(host: str, user: str, port: int, info: dict) -> None:
-    if info["has_brcm_fw"] and info["has_board_id"] and info["has_k2os_shadow"] and info["has_k2os_tz"]:
+SSH_KEY_RE = re.compile(
+    r"^\s*(?:ssh-(?:ed25519|rsa|dss)|ecdsa-sha2-nistp(?:256|384|521)|"
+    r"sk-(?:ssh-ed25519|ecdsa-sha2-nistp256)@openssh\.com)\s+[A-Za-z0-9+/=]+"
+)
+
+
+def validate_ssh_pubkey_file(path: Path) -> str:
+    if not path.is_file():
+        sys.exit(f"ERROR: --ssh-pubkey file not found: {path}")
+    text = path.read_text(encoding="utf-8", errors="replace")
+    for line in text.splitlines():
+        s = line.strip()
+        if s and not s.startswith("#") and SSH_KEY_RE.match(s):
+            return text
+    sys.exit(f"ERROR: --ssh-pubkey file contains no valid SSH public key: {path}")
+
+
+def stage_missing_prereqs(
+    host: str,
+    user: str,
+    port: int,
+    info: dict,
+    ssh_pubkey_path: Path | None = None,
+    overrides_path: Path | None = None,
+) -> None:
+    need_base = not (
+        info["has_brcm_fw"] and info["has_board_id"] and info["has_k2os_shadow"] and info["has_k2os_tz"]
+    )
+    if not need_base and ssh_pubkey_path is None and overrides_path is None:
         print("==> Live prerequisites already staged (/mnt/UDISK/firmware/brcm, board-identity, /overlay/k2os/upper).")
         return
 
-    print("==> Staging missing Phase 3 prerequisites (non-destructive; /overlay/upper untouched)...")
-    script = r"""
+    if need_base:
+        print("==> Staging missing K2OS prerequisites (non-destructive; /overlay/upper untouched)...")
+        script = r"""
 set -e
-if [ ! -f /mnt/UDISK/firmware/brcm/brcmfmac43456-sdio.bin ] && [ -r /lib/firmware/brcm/brcmfmac43456-sdio.bin ]; then
-  mkdir -p /mnt/UDISK/firmware/brcm
-  cp -L /lib/firmware/brcm/brcmfmac43456-sdio.bin /mnt/UDISK/firmware/brcm/brcmfmac43456-sdio.bin
-  [ -r /lib/firmware/brcm/brcmfmac43456-sdio.txt ] && cp -L /lib/firmware/brcm/brcmfmac43456-sdio.txt /mnt/UDISK/firmware/brcm/brcmfmac43456-sdio.txt
-  chmod 644 /mnt/UDISK/firmware/brcm/brcmfmac43456-sdio.*
+if [ ! -f /mnt/UDISK/firmware/brcm/brcmfmac43456-sdio.bin ]; then
+  if [ -r /lib/firmware/fw_bcm43456c5_ag.bin ]; then
+    mkdir -p /mnt/UDISK/firmware/brcm
+    cp -L /lib/firmware/fw_bcm43456c5_ag.bin /mnt/UDISK/firmware/brcm/brcmfmac43456-sdio.bin
+    [ -r /lib/firmware/nvram_ap6256.txt ] && cp -L /lib/firmware/nvram_ap6256.txt /mnt/UDISK/firmware/brcm/brcmfmac43456-sdio.txt
+    chmod 644 /mnt/UDISK/firmware/brcm/brcmfmac43456-sdio.*
+  elif [ -r /lib/firmware/brcm/brcmfmac43456-sdio.bin ]; then
+    mkdir -p /mnt/UDISK/firmware/brcm
+    cp -L /lib/firmware/brcm/brcmfmac43456-sdio.bin /mnt/UDISK/firmware/brcm/brcmfmac43456-sdio.bin
+    [ -r /lib/firmware/brcm/brcmfmac43456-sdio.txt ] && cp -L /lib/firmware/brcm/brcmfmac43456-sdio.txt /mnt/UDISK/firmware/brcm/brcmfmac43456-sdio.txt
+    chmod 644 /mnt/UDISK/firmware/brcm/brcmfmac43456-sdio.*
+  fi
 fi
 if [ ! -f /mnt/UDISK/.system/board-identity ] && [ -x /usr/bin/get_sn_mac.sh ]; then
   mkdir -p /mnt/UDISK/.system
@@ -245,14 +281,48 @@ if [ ! -f /overlay/k2os/upper/shadow ] && [ -r /etc/shadow ]; then
   chmod 600 /overlay/k2os/upper/shadow
 fi
 if [ ! -f /overlay/k2os/upper/TZ ]; then
-  printf 'EST5EDT,M3.2.0,M11.1.0\n' > /overlay/k2os/upper/TZ
+  if [ -r /etc/TZ ]; then
+    cp /etc/TZ /overlay/k2os/upper/TZ
+  elif [ -r /overlay/upper/etc/TZ ]; then
+    cp /overlay/upper/etc/TZ /overlay/k2os/upper/TZ
+  else
+    printf 'UTC0\n' > /overlay/k2os/upper/TZ
+  fi
   chmod 644 /overlay/k2os/upper/TZ
 fi
 sync
 """
-    res = run_ssh(host, user, port, script)
-    if res.returncode != 0:
-        sys.exit(f"ERROR: staging prerequisites failed:\n{res.stderr}")
+        res = run_ssh(host, user, port, script)
+        if res.returncode != 0:
+            sys.exit(f"ERROR: staging prerequisites failed:\n{res.stderr}")
+
+    if ssh_pubkey_path is not None:
+        print(f"==> Installing SSH public key ({ssh_pubkey_path}) into /overlay/k2os/upper/dropbear/authorized_keys...")
+        r_pk = run_ssh(
+            host,
+            user,
+            port,
+            "set -e; mkdir -p /overlay/k2os/upper/dropbear; chmod 700 /overlay/k2os/upper/dropbear; "
+            "cat > /overlay/k2os/upper/dropbear/authorized_keys; chmod 600 /overlay/k2os/upper/dropbear/authorized_keys; "
+            "chown -R 0:0 /overlay/k2os/upper/dropbear; sync",
+            stdin_path=ssh_pubkey_path,
+        )
+        if r_pk.returncode != 0:
+            sys.exit(f"ERROR: installing --ssh-pubkey failed:\n{r_pk.stderr}")
+
+    if overrides_path is not None:
+        print(f"==> Installing custom printer-overrides.cfg ({overrides_path})...")
+        r_ov = run_ssh(
+            host,
+            user,
+            port,
+            "set -e; mkdir -p /mnt/UDISK/printer_data_mainline/config; "
+            "cat > /mnt/UDISK/printer_data_mainline/config/printer-overrides.cfg; "
+            "chmod 644 /mnt/UDISK/printer_data_mainline/config/printer-overrides.cfg; sync",
+            stdin_path=overrides_path,
+        )
+        if r_ov.returncode != 0:
+            sys.exit(f"ERROR: installing --overrides failed:\n{r_ov.stderr}")
 
 
 def persist_active_slot(host: str, user: str, port: int, info: dict) -> int:
@@ -279,6 +349,10 @@ def persist_active_slot(host: str, user: str, port: int, info: dict) -> int:
 
     script = (
         f"set -e\n"
+        f"fw_setenv bootdelay 2\n"
+        f"fw_setenv boot_partition {shlex.quote(active.boot_part)}\n"
+        f"fw_setenv root_partition {shlex.quote(active.rootfs_part)}\n"
+        f"fw_setenv mmc_root {shlex.quote(active.rootfs_dev)}\n"
         f"fw_setenv boot_normal {shlex.quote(persist_cmd)}\n"
         f"ACTUAL=$(fw_printenv -n boot_normal)\n"
         f"[ \"$ACTUAL\" = {shlex.quote(persist_cmd)} ] || {{ echo \"MISMATCH: $ACTUAL\"; exit 1; }}\n"
@@ -330,12 +404,25 @@ def main() -> int:
     ap.add_argument("--rootfs", default=os.environ.get("OKL_ROOTFS_SQFS", ""), help="Path to rootfs-k2plus.sqfs")
     ap.add_argument("--boot-slot-a", default=os.environ.get("OKL_BOOT_SLOTA", ""), help="Path to Slot A boot.img (mmcblk0p6)")
     ap.add_argument("--boot-slot-b", default=os.environ.get("OKL_BOOT_SLOTB", ""), help="Path to Slot B boot.img (mmcblk0p7)")
+    ap.add_argument("--ssh-pubkey", default="", help="Optional SSH public key file to install into /etc/dropbear/authorized_keys")
+    ap.add_argument("--overrides", default="", help="Optional printer-overrides.cfg file to stage onto /mnt/UDISK")
     ap.add_argument("--dry-run", action="store_true", help="Audit printer and print exact A/B flash plan without writing")
     ap.add_argument("--no-reboot", action="store_true", help="Flash, verify MD5, and arm one-shot trial without rebooting")
     ap.add_argument("--persist", action="store_true", help="After verified trial boot, persist boot_normal to the new slot")
     ap.add_argument("--persist-only", action="store_true", help="Persist boot_normal to the currently running verified Phase 3 slot")
     ap.add_argument("--wait-timeout", type=int, default=90, help="Post-reboot verification timeout in seconds (default: 90)")
     args = ap.parse_args()
+
+    ssh_pubkey_path = None
+    if args.ssh_pubkey:
+        ssh_pubkey_path = Path(args.ssh_pubkey).resolve()
+        validate_ssh_pubkey_file(ssh_pubkey_path)
+
+    overrides_path = None
+    if args.overrides:
+        overrides_path = Path(args.overrides).resolve()
+        if not overrides_path.is_file():
+            sys.exit(f"ERROR: --overrides file not found: {overrides_path}")
 
     print(f"==> Probing {args.user}@{args.host}:{args.port} (read-only)...")
     info = probe_printer(args.host, args.user, args.port)
@@ -392,7 +479,14 @@ def main() -> int:
         print("\n[DRY-RUN] No writes performed.")
         return 0
 
-    stage_missing_prereqs(args.host, args.user, args.port, info)
+    stage_missing_prereqs(
+        args.host,
+        args.user,
+        args.port,
+        info,
+        ssh_pubkey_path=ssh_pubkey_path,
+        overrides_path=overrides_path,
+    )
 
     print(f"==> Streaming RootFS ({rootfs_bytes / (1024*1024):.2f} MiB) to /dev/by-name/{target.rootfs_part}...")
     r1 = run_ssh(args.host, args.user, args.port, f"dd of=/dev/by-name/{target.rootfs_part} bs=1M conv=fsync", stdin_path=rootfs_path)
@@ -424,6 +518,7 @@ echo "Readback {target.boot_part}   MD5: $RB_BOOT (expected {boot_md5})"
     print(f"==> Arming boot_safe (Slot {active.name}) and one-shot trial boot_normal (Slot {target.name})...")
     arm_script = f"""
 set -e
+fw_setenv bootdelay 2
 fw_setenv boot_safe {shlex.quote(new_boot_safe)}
 fw_setenv boot_normal {shlex.quote(trial_cmd)}
 ACT_SAFE=$(fw_printenv -n boot_safe)

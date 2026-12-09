@@ -373,10 +373,21 @@
             inherit pkgs;
           };
 
+          # Pinned static ARMv7 HelixScreen touchscreen UI bundled into /opt/helixscreen.
+          helixscreen = import ./nix/helixscreen.nix {
+            inherit pkgs;
+          };
+
           # Declarative Nix-built ARMv7 zstd SquashFS OS
-          # (BusyBox + s6-svscan + Dropbear + nginx + Python 3.12 + K2-OpenKlipper bundle).
+          # (BusyBox + s6-svscan + Dropbear + nginx + Python 3.12 + HelixScreen + K2-OpenKlipper).
           rootfs-k2plus = import ./nix/rootfs-k2plus.nix {
-            inherit pkgs bundle;
+            inherit pkgs bundle helixscreen;
+          };
+
+          # Ready-to-flash Creality USB stick swupdate OTA .img (`CR0CN240110C10_R_*_ota_img_V1.2.0.0.img`)
+          # for zero-SSH installation directly from the stock Creality touchscreen.
+          usb-ota-img = import ./nix/usb-ota-img.nix {
+            inherit pkgs kernel-k2plus rootfs-k2plus;
           };
 
           # QEMU ARMv7 Cortex-A7 `virt` 6.18 test kernel matching K2 Plus OS features.
@@ -390,12 +401,14 @@
             k2-bins
             mainsail
             moonraker
+            helixscreen
             bundle
             kernel-k2plus
             rootfs-k2plus
+            usb-ota-img
             kernel-qemu-arm
             ;
-          default = rootfs-k2plus;
+          default = usb-ota-img;
         }
       );
 
@@ -452,6 +465,7 @@
             nativeBuildInputs = [
               helpers.pythonTestEnv
               pkgs.bash
+              pkgs.cpio
               pkgs.gnupatch
               pkgs.stdenv.cc
             ];
@@ -493,6 +507,7 @@
               ${./os/bin/k2-power} \
               ${./os/bin/k2-usb-mount} \
               ${./os/bin/k2-v4l-hotplug} \
+              ${./os/bin/seed-k2cam-webcam} \
               ${./os/bin/shutdown} \
               ${./os/bin/storage-links.sh} \
               ${./os/bin/sudo} \
@@ -603,7 +618,7 @@
             shellHook = ''
               echo "K2-OpenKlipper Nix devShell ready (mainline 6.18.64-k2plus + Nix/s6 K2OS)."
               echo "  Tests:    nix flake check '.?submodules=1'  |  nix run '.?submodules=1#qemu-test'"
-              echo "  OS build: nix build '.?submodules=1#rootfs-k2plus' '.?submodules=1#kernel-k2plus'"
+              echo "  USB .img: nix build '.?submodules=1#usb-ota-img'"
               echo "  Deploy:   nix run '.?submodules=1#deploy-os' -- --host 192.168.1.194 --dry-run"
             '';
           };

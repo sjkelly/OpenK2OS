@@ -27,10 +27,11 @@ Verification printer: K2 Plus (`F008` / `CR0CN240319C13`, stock FW `1.1.8.0`).
 
 Every change in this plan must satisfy all of the following before commit:
 
-1. **Declarative Nix capture:** All new patches, extras, scripts, shims, init files,
+1. **Declarative Nix capture:** All new patches, extras, scripts, shims, s6 services,
    and deploy flags are wired into [`flake.nix`](../flake.nix),
-   [`tools/assemble.py`](../tools/assemble.py), [`install.sh`](../install.sh),
-   [`uninstall.sh`](../uninstall.sh), [`nix/deploy.py`](../nix/deploy.py),
+   [`tools/assemble.py`](../tools/assemble.py),
+   [`nix/rootfs-k2plus.nix`](../nix/rootfs-k2plus.nix),
+   [`nix/usb-ota-img.nix`](../nix/usb-ota-img.nix),
    [`nix/deploy-os.py`](../nix/deploy-os.py), and
    [`nix/check-printer.py`](../nix/check-printer.py).
 2. **Generated config sync:** Never hand-edit

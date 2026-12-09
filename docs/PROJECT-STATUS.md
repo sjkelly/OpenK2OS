@@ -21,8 +21,8 @@ in [PARITY-MASTER-PLAN.md](PARITY-MASTER-PLAN.md).
 | Full prints | Multiple completed jobs, including PETG functional parts and test towers |
 | Pressure advance | Strain-gauge measurement validated by printed comparison (PETG 0.085) |
 | Input shaping | Head accelerometer via `lis2dw_k2` (X mzv 54.8 Hz, Y mzv 45.4 Hz on F021) |
-| Touchscreen | Hark Screen in daily use |
-| Camera | MJPEG in Mainsail; AI failure detection works from it |
+| Touchscreen | Bundled HelixScreen `v1.1.2` (`/opt/helixscreen`) on `/dev/fb0` |
+| Camera | Native Rust V4L2 H.264 WebRTC (`k2cam`) in Mainsail + nozzle-cam optical calibration (`k2vision`) |
 
 ## Known limitations
 

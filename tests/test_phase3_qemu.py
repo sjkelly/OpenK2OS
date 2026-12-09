@@ -482,6 +482,19 @@ def run_suite(args: argparse.Namespace) -> int:
                 p_status, p_body = wait_http(f"http://127.0.0.1:{mainsail_port}/server/info", timeout=10.0)
                 assert_eq("Moonraker via nginx HTTP 200", p_status, 200)
                 assert_eq("Proxied API matches", json.loads(p_body)["result"]["api_version"], data["api_version"])
+                # Verify first-boot seed-k2cam-webcam registered "K2 Chamber" (/webcam/)
+                deadline = time.monotonic() + 15.0
+                cams = []
+                while time.monotonic() < deadline:
+                    wc_st, wc_body = wait_http(f"http://127.0.0.1:{moonraker_port}/server/webcams/list", timeout=5.0)
+                    if wc_st == 200:
+                        cams = json.loads(wc_body)["result"].get("webcams", [])
+                        if cams:
+                            break
+                    time.sleep(0.5)
+                assert_eq("Auto-seeded webcam count", len(cams), 1)
+                assert_eq("Auto-seeded webcam name", cams[0]["name"], "K2 Chamber")
+                assert_eq("Auto-seeded webcam URL", cams[0]["stream_url"], "/webcam/")
 
             check("Moonraker v0.9.3 (:7126 + nginx :4409 proxy) API 1.4.0", t_moonraker_api)
 
@@ -586,14 +599,16 @@ def run_suite(args: argparse.Namespace) -> int:
                     "for f in /lib/ld-linux-armhf.so.3 /lib/libc.so.6 /lib/libm.so.6 "
                     "/lib/libpthread.so.0 /lib/libstdc++.so.6 /lib/libgcc_s.so.1; do "
                     "test -r \"$f\" || exit 1; done && echo HELIX_ABI_OK && "
+                    "/opt/helixscreen/bin/helix-screen --version 2>&1 | head -n 1 && "
                     "/usr/bin/get_sn_mac.sh model && /usr/bin/get_sn_mac.sh mac"
                 )
                 assert_eq("Helix ABI check rc", rc, 0)
                 assert_in("Helix libs present", "HELIX_ABI_OK", out)
+                assert_in("Bundled /opt/helixscreen executes on ARMv7", "helix-screen 1.1.2", out)
                 assert_in("get_sn_mac model", "F008", out)
                 assert_in("get_sn_mac mac", "AABBCC112233", out)
 
-            check("HelixScreen /lib glibc+libstdc++ ABI + open get_sn_mac.sh", t_helixscreen_abi_libs)
+            check("Bundled HelixScreen v1.1.2 (/opt/helixscreen) + /lib ABI + open get_sn_mac.sh", t_helixscreen_abi_libs)
 
             def t_password_tz_and_usb_automount():
                 # 1. Verify Dropbear accepts migrated $5$ SHA-256 root password (stock K2 hash format)

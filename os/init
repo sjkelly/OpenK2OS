@@ -193,7 +193,37 @@ mkdir -p \
     /mnt/UDISK/printer_data_mainline/logs.internal
 
 # Bind proprietary Broadcom Wi-Fi firmware from /mnt/UDISK/firmware/brcm if present
-# (proprietary blobs are never shipped in git or the SquashFS image).
+# (proprietary blobs are never shipped in git or the SquashFS image). If missing on
+# first boot, harvest read-only from the untouched stock Creality SquashFS slot.
+if [ ! -f /mnt/UDISK/firmware/brcm/brcmfmac43456-sdio.bin ]; then
+    ACTIVE_ROOT=$(cmdline_param root 2>/dev/null || true)
+    for cand in /dev/by-name/rootfsA /dev/by-name/rootfsB; do
+        [ -b "$cand" ] || continue
+        cand_real=$(readlink -f "$cand" 2>/dev/null || echo "$cand")
+        [ "$cand_real" = "$ACTIVE_ROOT" ] && continue
+        mkdir -p /run/stock-ro
+        if mount -t squashfs -o ro "$cand_real" /run/stock-ro 2>/dev/null; then
+            if [ -r /run/stock-ro/lib/firmware/fw_bcm43456c5_ag.bin ]; then
+                mkdir -p /mnt/UDISK/firmware/brcm
+                cp -L /run/stock-ro/lib/firmware/fw_bcm43456c5_ag.bin /mnt/UDISK/firmware/brcm/brcmfmac43456-sdio.bin
+                [ -r /run/stock-ro/lib/firmware/nvram_ap6256.txt ] && \
+                    cp -L /run/stock-ro/lib/firmware/nvram_ap6256.txt /mnt/UDISK/firmware/brcm/brcmfmac43456-sdio.txt
+                chmod 644 /mnt/UDISK/firmware/brcm/brcmfmac43456-sdio.* 2>/dev/null || true
+                log "Harvested Broadcom Wi-Fi firmware from inactive slot $cand_real"
+            elif [ -r /run/stock-ro/lib/firmware/brcm/brcmfmac43456-sdio.bin ]; then
+                mkdir -p /mnt/UDISK/firmware/brcm
+                cp -L /run/stock-ro/lib/firmware/brcm/brcmfmac43456-sdio.bin /mnt/UDISK/firmware/brcm/brcmfmac43456-sdio.bin
+                [ -r /run/stock-ro/lib/firmware/brcm/brcmfmac43456-sdio.txt ] && \
+                    cp -L /run/stock-ro/lib/firmware/brcm/brcmfmac43456-sdio.txt /mnt/UDISK/firmware/brcm/brcmfmac43456-sdio.txt
+                chmod 644 /mnt/UDISK/firmware/brcm/brcmfmac43456-sdio.* 2>/dev/null || true
+                log "Harvested Broadcom Wi-Fi firmware from inactive slot $cand_real"
+            fi
+            umount /run/stock-ro 2>/dev/null || true
+        fi
+        rmdir /run/stock-ro 2>/dev/null || true
+        [ -f /mnt/UDISK/firmware/brcm/brcmfmac43456-sdio.bin ] && break
+    done
+fi
 if [ -d /mnt/UDISK/firmware/brcm ] && [ -d /lib/firmware/brcm ]; then
     mount --bind /mnt/UDISK/firmware/brcm /lib/firmware/brcm 2>/dev/null || true
 fi

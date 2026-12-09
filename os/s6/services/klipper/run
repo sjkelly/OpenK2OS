@@ -26,12 +26,29 @@ fi
 [ -e "$PDATA/logs" ] || ln -sfn "$RAM_LOGS" "$PDATA/logs"
 mkdir -p "$PDATA/logs" 2>/dev/null || true
 
-# Refresh managed K2-OpenKlipper config when printer-overrides.cfg is present,
-# or seed a standalone printer.cfg if none exists yet.
-STAGE_CFG="mainline_stage2_k2plus.cfg"
+# Select model-appropriate managed Klipper config (F021/F012 K2 vs F008 K2 Plus)
+# and seed printer-overrides.cfg on first boot when no config exists yet.
+MODEL=""
+if [ -x /usr/bin/get_sn_mac.sh ]; then
+    MODEL=$(/usr/bin/get_sn_mac.sh model 2>/dev/null | tr -d ' \t\r\n' || true)
+fi
+case "$MODEL" in
+    F021|F012)
+        STAGE_CFG="mainline_stage2.cfg"
+        OVERRIDES_TMPL="$BUNDLE/config/printer-overrides.cfg.example"
+        ;;
+    *)
+        STAGE_CFG="mainline_stage2_k2plus.cfg"
+        OVERRIDES_TMPL="$BUNDLE/config/k2plus-overrides.example.cfg"
+        ;;
+esac
 if [ -r "$FLAGS/stage-cfg" ]; then
     _cfg=$(tr -d '\r\n' < "$FLAGS/stage-cfg")
     [ -n "$_cfg" ] && [ -f "$BUNDLE/config/$_cfg" ] && STAGE_CFG=$_cfg
+fi
+
+if [ ! -f "$CONF/printer-overrides.cfg" ] && [ ! -f "$CONF/printer.cfg" ] && [ -f "$OVERRIDES_TMPL" ]; then
+    cp "$OVERRIDES_TMPL" "$CONF/printer-overrides.cfg"
 fi
 
 if [ -f "$CONF/printer-overrides.cfg" ] && [ -f "$BUNDLE/config/$STAGE_CFG" ]; then

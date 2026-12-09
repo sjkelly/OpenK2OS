@@ -26,6 +26,11 @@ source via `buildNpmPackage` from the `upstream/mainsail` submodule
 <https://github.com/mainsail-crew/mainsail>). Version metadata is kept in
 `os/etc/mainsail-meta/release_info.json`.
 
+## HelixScreen
+
+HelixScreen `v1.1.2` is fetched declaratively via `nix/helixscreen.nix` from
+<https://github.com/prestonbrown/helixscreen> (GNU GPLv3).
+
 ## Linux Kernel
 
 `nix/kernel-k2plus.nix` cross-compiles mainline Linux `6.18` LTS (GPLv2) from

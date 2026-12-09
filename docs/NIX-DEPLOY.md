@@ -16,7 +16,8 @@ This repository builds, cross-compiles, tests, and deploys K2-OpenKlipper OS (`k
   - `k2busd/` — RS485 motor-bus daemon owning `/dev/ttyS5` (CRC8 framing, retries, `bus_errors`), serving `k2_motor_bus` over `/var/run/k2busd.sock`; `k2busd ctl stats|ping|xfer` for live inspection
   - `k2vision/` — nozzle-camera capture & optical calibration CLI (PA, flow ratio, focus, offset)
 - `kernel/` (`sun8i-t113i-creality-k2plus.dts`, `k2plus.config`, `mkbootimg.py`), `patches/kernel/` (`cpux` PLL bypass, `pwm-sun20i`, and `brcmfmac` BCM43456 VHT40 cap), & `nix/kernel-k2plus.nix` — cross-compiled monolithic mainline Linux `6.18.64-k2plus` LTS kernel (LZ4, `1200 MHz` DVFS, PWM5 backlight, `RTL8201F` warm-reboot reset timing, `sun8i-ce` crypto, dual-NIC policy routing, BBR + `fq`, WireGuard) compiled once and packaged into both `boot-slotA.img` (`root=/dev/mmcblk0p6`) and `boot-slotB.img` (`root=/dev/mmcblk0p7`)
-- `os/` (`init`, `src/systemctl.c`, `bin/`, `etc/`, `s6/services/`) & `nix/rootfs-k2plus.nix` — minimal declarative ARMv7 `zstd` SquashFS OS (BusyBox + `s6-svscan` PID 1 + native C `systemctl` + Dropbear + nginx + Hark Mainsail + Python 3.12 + Klipper + Moonraker v0.9.3 + all 4 static Rust helpers + isolated `/overlay/k2os/upper`)
+- `os/` (`init`, `src/systemctl.c`, `bin/`, `etc/`, `s6/services/`), `nix/helixscreen.nix`, & `nix/rootfs-k2plus.nix` — minimal declarative ARMv7 `zstd` SquashFS OS (BusyBox + `s6-svscan` PID 1 + native C `systemctl` + Dropbear + nginx + Hark Mainsail + HelixScreen `v1.1.2` + Python 3.12 + Klipper + Moonraker v0.9.3 + all 4 static Rust helpers + isolated `/overlay/k2os/upper`)
+- `nix/usb-ota-img.nix` & `nix/mk-usb-ota.py` — Creality USB-stick `swupdate` `.img` builder (`CR0CN240110C10_R_*_ota_img_V1.2.0.0.img`, default flake package) for zero-SSH installation directly from the stock Creality touchscreen
 - `nix/deploy-os.py`, `nix/check-printer.py`, & `tests/test_phase3_qemu.py` — atomic inactive-slot A/B OS deployer (`deploy-os`), read-only printer auditor (`check-printer`), and automated 15-check ARMv7 QEMU integration suite (`qemu-test`)
 - `config/k2plus-overrides.cfg` — commissioned K2 Plus (`F008`, `CR0CN240319C13`) overrides (stock extruder, no CFS, calibrated Z endstop, belt tensioned shaper, PID tunes)
 
@@ -30,7 +31,9 @@ nix flake check '.?submodules=1'
 nix run '.?submodules=1#qemu-test'
 
 # Build artifacts locally
-nix build '.?submodules=1#rootfs-k2plus'   # Minimal ARMv7 zstd SquashFS OS (default package)
+nix build '.?submodules=1#usb-ota-img'     # Creality USB-stick swupdate .img (default package, includes HelixScreen)
+nix build '.?submodules=1#rootfs-k2plus'   # Minimal ARMv7 zstd SquashFS OS (with bundled HelixScreen v1.1.2)
+nix build '.?submodules=1#helixscreen'     # Pinned static ARMv7 HelixScreen v1.1.2 package
 nix build '.?submodules=1#kernel-k2plus'   # Mainline 6.18.64-k2plus kernel (boot-slotA.img + boot-slotB.img + zImage + DTBs)
 nix build '.?submodules=1#k2-bins'         # All 4 static ARMv7 musl Rust binaries (k2busd, k2cam, k2pa, k2vision)
 nix build '.?submodules=1#c-helper'        # ARMv7-A Cortex-A7 hard-float c_helper.so via Zig cc

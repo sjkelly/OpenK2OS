@@ -1,5 +1,6 @@
 { pkgs
 , bundle
+, helixscreen
 , osDir ? ../os
 , rootPasswordHash ? "!"
 , authorizedKeys ? ""
@@ -358,9 +359,11 @@ pkgs.stdenvNoCC.mkDerivation {
       exit 1
     fi
 
-    # 4. Install K2-OpenKlipper runtime bundle into immutable /opt/k2-openklipper
+    # 4. Install K2-OpenKlipper runtime bundle & HelixScreen into immutable /opt
     cp -a "${bundle}" "$ROOT/opt/k2-openklipper"
     chmod -R u+w "$ROOT/opt/k2-openklipper"
+    cp -a "${helixscreen}" "$ROOT/opt/helixscreen"
+    chmod -R u+w "$ROOT/opt/helixscreen"
     # Keep empty docs/ dir so Moonraker file_manager registers it with zero warnings (0 bytes)
     mkdir -p "$ROOT/opt/k2-openklipper/docs"
     # Ensure cross-compiled c_helper.so is never older than chelper C sources
@@ -392,6 +395,7 @@ pkgs.stdenvNoCC.mkDerivation {
     install -Dm755 "${osDir}/bin/k2-v4l-hotplug" "$ROOT/usr/libexec/k2-v4l-hotplug"
     install -Dm755 "${osDir}/bin/k2-usb-mount" "$ROOT/usr/libexec/k2-usb-mount"
     install -Dm755 "${osDir}/bin/storage-links.sh" "$ROOT/usr/libexec/storage-links.sh"
+    install -Dm755 "${osDir}/bin/seed-k2cam-webcam" "$ROOT/usr/libexec/seed-k2cam-webcam"
     install -Dm755 "${osDir}/bin/get_sn_mac.sh" "$ROOT/usr/bin/get_sn_mac.sh"
 
     # Moonraker sudo / shutdown / systemd-detect-virt shims
@@ -575,6 +579,9 @@ check_bins = [
     "opt/k2-openklipper/k2busd/k2busd",
     "opt/k2-openklipper/k2pa/k2pa",
     "opt/k2-openklipper/k2vision/k2vision",
+    "opt/helixscreen/bin/helix-screen",
+    "opt/helixscreen/bin/helix-splash",
+    "opt/helixscreen/bin/helix-watchdog",
 ]
 def resolve_in_root(p):
     cur = p

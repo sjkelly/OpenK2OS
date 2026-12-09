@@ -1,10 +1,9 @@
 # AI print-failure watcher (Obico + local vision model)
 
-Watches the K2 chamber camera while a print runs and raises an alert when a
-print looks like it is failing. It runs entirely on your own machine, with no
-cloud service, and is meant for the external host PC
-([../../docs/EXTERNAL-HOST.md](../../docs/EXTERNAL-HOST.md)), not the K2's own
-board, which has no CPU to spare.
+Watches the K2 chamber camera over the network while a print runs and raises an
+alert when a print looks like it is failing. It runs entirely on your own Linux
+PC or home server (with no cloud service), leaving the printer's Allwinner T113
+board dedicated to Klipper, Moonraker, and `k2cam`.
 
 Two checks, in layers:
 

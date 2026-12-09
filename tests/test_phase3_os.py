@@ -30,6 +30,7 @@ class TestPhase3OsScripts(unittest.TestCase):
             "bin/k2-v4l-hotplug",
             "bin/k2-usb-mount",
             "bin/storage-links.sh",
+            "bin/seed-k2cam-webcam",
             "bin/get_sn_mac.sh",
             "bin/sudo",
             "bin/shutdown",
@@ -137,9 +138,19 @@ class TestPhase3OsScripts(unittest.TestCase):
             txt = (OS_DIR / "s6" / "services" / svc / "run").read_text(encoding="utf-8")
             self.assertIn("taskset 0x1", txt, f"{svc} must be pinned to CPU0 (taskset 0x1)")
         helix = (OS_DIR / "s6" / "services" / "helixscreen" / "run").read_text(encoding="utf-8")
+        self.assertIn("HELIX_DIR=/opt/helixscreen", helix)
+        self.assertIn("HELIX_RUN_CFG=/run/helixscreen/config", helix)
         self.assertIn("HELIX_PD_HELIX_DIR", helix)
         self.assertIn("helix-launcher.sh", helix)
         self.assertIn("270", helix)
+
+        klip = (OS_DIR / "s6" / "services" / "klipper" / "run").read_text(encoding="utf-8")
+        self.assertIn("F021|F012)", klip)
+        self.assertIn("k2plus-overrides.example.cfg", klip)
+        self.assertIn('cp "$OVERRIDES_TMPL" "$CONF/printer-overrides.cfg"', klip)
+
+        mr = (OS_DIR / "s6" / "services" / "moonraker" / "run").read_text(encoding="utf-8")
+        self.assertIn("seed-k2cam-webcam", mr)
 
     def _ensure_systemctl_bin(self, tmpdir: Path) -> str:
         prebuilt = OS_DIR / "bin" / "systemctl"

@@ -10,9 +10,7 @@ of the printer on its own before anything prints, so a difference between
 your machine and the tested one shows up early. Go step by step, stay next
 to the printer, and keep the power switch in reach.
 
-Uninstalling puts the printer back to stock at any point:
-
-    sh /mnt/UDISK/k2-mainline-20260729-v62/uninstall.sh
+Rolling back to the untouched stock Creality OS slot is available at any time (see [INSTALL.md](INSTALL.md#rolling-back-to-stock-creality-os)).
 
 ## What is different from the K2
 
@@ -57,18 +55,20 @@ or CR0CN240319C14 with structure_version 0 (Creality's config folder
 2. Root on (Settings > Root account information), SSH in as root.
 3. Empty bed, nothing in the chute area, filament unloaded.
 
-## Step 1: check (changes nothing)
+## Step 1: audit or USB-install
 
-    python3 -c "import urllib.request as u; open('/tmp/install.sh','wb').write(u.urlopen('https://raw.githubusercontent.com/grant0013/K2-OpenKlipper/k2plus-beta/install.sh').read())" && OKL_REF=k2plus-beta sh /tmp/install.sh --check
+Install K2-OpenKlipper OS either via USB stick (`CR0CN240110C10_R_*_ota_img_V1.2.0.0.img` built with `nix build '.?submodules=1#usb-ota-img'`) or over SSH (see [INSTALL.md](INSTALL.md)):
+
+    K2_PASSWORD='<root-password>' nix run '.?submodules=1#check-printer' -- --host PRINTER-IP
 
 Send the output.
 
-## Step 2: install
+## Step 2: deploy over SSH (if not installed via USB stick)
 
-    OKL_REF=k2plus-beta sh /tmp/install.sh
+    K2_PASSWORD='<root-password>' nix run '.?submodules=1#deploy-os' -- --host PRINTER-IP
 
-It installs, starts Klipper and waits for the motors. Then open Mainsail at
-`http://PRINTER-IP:4409/`. Send the installer output whether it worked or not.
+It flashes the inactive A/B slot, reboots into K2-OpenKlipper OS, starts `k2busd`, Klipper, Moonraker, and HelixScreen, and verifies health. Open Mainsail at
+`http://PRINTER-IP:4409/`.
 
 In the Mainsail console run, and send the replies:
 
@@ -258,10 +258,7 @@ not run on a real K2 Plus yet: stay by the printer and send the output.
 
 ## Updates
 
-After the first install, updates come from the project's GitHub releases
-like any Klipper update: Mainsail offers a new version in a dialog with an
-Update button (also on the touchscreen's Machine page, or `OKL_UPDATE
-CONFIRM=1` in the console). Your printer-overrides.cfg is kept.
+After the first install, upgrades flash atomically into the inactive A/B slot via `nix run '.?submodules=1#deploy-os' -- --host PRINTER-IP` (or via a new USB `.img`). Your `printer-overrides.cfg` on `/mnt/UDISK` is preserved across every upgrade.
 
 ## What to send back after each step
 

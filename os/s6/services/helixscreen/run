@@ -3,12 +3,17 @@ set -u
 mkdir -p /tmp/okl-logs
 exec >>/tmp/okl-logs/helixscreen-svc.log 2>&1
 
-HELIX_DIR=/mnt/UDISK/helixscreen
+# Prefer bundled /opt/helixscreen inside SquashFS; fall back to /mnt/UDISK/helixscreen if overridden.
+HELIX_DIR=/opt/helixscreen
+if [ ! -x "$HELIX_DIR/bin/helix-screen" ] && [ -x /mnt/UDISK/helixscreen/bin/helix-screen ]; then
+    HELIX_DIR=/mnt/UDISK/helixscreen
+fi
 HELIX_BIN="$HELIX_DIR/bin/helix-screen"
 HELIX_WD="$HELIX_DIR/bin/helix-watchdog"
 HELIX_LAUNCHER="$HELIX_DIR/bin/helix-launcher.sh"
 HELIX_SPLASH="$HELIX_DIR/bin/helix-splash"
 HELIX_PD_HELIX=/mnt/UDISK/printer_data_mainline/config/helixscreen
+HELIX_RUN_CFG=/run/helixscreen/config
 ENV_FILE="$HELIX_PD_HELIX/helixscreen.env"
 
 if [ ! -x "$HELIX_BIN" ] || [ ! -c /dev/fb0 ]; then
@@ -37,23 +42,61 @@ if [ -r /etc/TZ ]; then
     [ -n "$TZ" ] && export TZ
 fi
 
-if [ -r "$ENV_FILE" ]; then
-    # shellcheck disable=SC1090
-    . "$ENV_FILE"
+# Seed persistent HelixScreen user config directory on /mnt/UDISK on first boot
+mkdir -p \
+    /var/lib/helixscreen \
+    "$HELIX_CACHE_DIR" \
+    "$HELIX_PD_HELIX/plugins" \
+    "$HELIX_PD_HELIX/themes" \
+    "$HELIX_PD_HELIX/custom_images" \
+    "$HELIX_PD_HELIX/printer_database.d" \
+    "$HELIX_RUN_CFG" 2>/dev/null || true
+
+if [ ! -f "$HELIX_PD_HELIX/printer_database.d/k2_openklipper.json" ] && [ -r /etc/helixscreen/k2_openklipper.json ]; then
+    cp /etc/helixscreen/k2_openklipper.json "$HELIX_PD_HELIX/printer_database.d/k2_openklipper.json" 2>/dev/null || true
+fi
+if [ ! -f "$ENV_FILE" ] && [ -r /etc/helixscreen/helixscreen.env ]; then
+    cp /etc/helixscreen/helixscreen.env "$ENV_FILE" 2>/dev/null || true
+fi
+if [ -f "$ENV_FILE" ]; then
+    chown 0:0 "$ENV_FILE" 2>/dev/null || true
+    chmod 644 "$ENV_FILE" 2>/dev/null || true
+fi
+if [ ! -f "$HELIX_PD_HELIX/settings.json" ] && [ -r /etc/helixscreen/settings.json.example ]; then
+    cp /etc/helixscreen/settings.json.example "$HELIX_PD_HELIX/settings.json" 2>/dev/null || true
 fi
 
-mkdir -p /var/lib/helixscreen "$HELIX_CACHE_DIR" "$HELIX_PD_HELIX/plugins" 2>/dev/null || true
+# Populate RAM-backed /run/helixscreen/config (symlinked from /opt/helixscreen/config):
+# read-only templates come from config.ro/, persistent settings symlink to UDISK, and
+# transient runtime files (.helix-screen.lock, event_journal.json, .crash_restart_count)
+# stay in tmpfs with zero eMMC wear.
+if [ -d "$HELIX_DIR/config.ro" ]; then
+    for ro_item in "$HELIX_DIR/config.ro"/*; do
+        [ -e "$ro_item" ] || continue
+        bname=$(basename "$ro_item")
+        [ "$bname" = "printer_database.d" ] && continue
+        ln -sfn "$ro_item" "$HELIX_RUN_CFG/$bname"
+    done
+fi
+for udir in custom_images themes printer_database.d plugins; do
+    ln -sfn "$HELIX_PD_HELIX/$udir" "$HELIX_RUN_CFG/$udir"
+done
+for ufile in settings.json helixscreen.env pending_remap.json tool_spools.json user_filaments.json .disabled_services .seeded_settings; do
+    if [ -e "$HELIX_PD_HELIX/$ufile" ] || [ "$ufile" = "settings.json" ] || [ "$ufile" = "helixscreen.env" ]; then
+        ln -sfn "$HELIX_PD_HELIX/$ufile" "$HELIX_RUN_CFG/$ufile"
+    fi
+done
 
-# Ensure K2-OpenKlipper platform hooks (Moonraker :7126 wait & RAM log defaults) are installed
-if [ -d "$HELIX_DIR/platform" ] && [ -r /etc/helixscreen/hooks-k2-openklipper.sh ]; then
+if [ -d "$HELIX_DIR/platform" ] && [ -w "$HELIX_DIR/platform" ] && [ -r /etc/helixscreen/hooks-k2-openklipper.sh ]; then
     if ! cmp -s /etc/helixscreen/hooks-k2-openklipper.sh "$HELIX_DIR/platform/hooks.sh" 2>/dev/null; then
         cp /etc/helixscreen/hooks-k2-openklipper.sh "$HELIX_DIR/platform/hooks.sh" 2>/dev/null || true
         chmod 755 "$HELIX_DIR/platform/hooks.sh" 2>/dev/null || true
     fi
 fi
 
-if [ -f "$HELIX_DIR/config/restore-user-config.sh" ]; then
-    sh "$HELIX_DIR/config/restore-user-config.sh" >/dev/null 2>&1 || true
+if [ -r "$ENV_FILE" ]; then
+    # shellcheck disable=SC1090
+    . "$ENV_FILE"
 fi
 
 # Start early splash while waiting for Moonraker so boot transition is flicker-free
@@ -67,13 +110,10 @@ fi
 echo "${HELIX_OOM_SCORE_ADJ:-500}" > /proc/self/oom_score_adj 2>/dev/null || true
 cd "$HELIX_DIR" || exit 1
 
-# Prefer HelixScreen's official launcher: platform/hooks.sh waits for Moonraker while
-# updating /tmp/helix-splash-status, then hands off to watchdog + helix-screen --rotate=270.
 if [ -x "$HELIX_LAUNCHER" ]; then
     exec taskset 0x1 "$HELIX_LAUNCHER"
 fi
 
-# Fallback when helix-launcher.sh is absent: wait for Moonraker here, then launch directly.
 n=0
 while [ "$n" -lt 60 ]; do
     if python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:7126/server/info', timeout=2).read()" >/dev/null 2>&1; then

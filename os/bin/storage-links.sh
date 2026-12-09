@@ -1,11 +1,8 @@
 #!/bin/sh
-# Point the G-code, time-lapse and log folders at the storage chosen on the
-# touchscreen's Settings page ("gcode_storage": "usb" in
-# harkscreen-settings.json): a USB drive in the K2's USB port (the K2 mounts
-# it at /mnt/exUDISK), or the printer's own eMMC when there is none. Keeps
-# frequent writes (uploads, prints, time-lapse videos, Klipper's log) off
-# the eMMC. Run by switch-to-mainline.sh before Klipper starts; prints the
-# names it re-pointed, so the caller restarts Moonraker if it printed any.
+# Point the G-code and log folders at either a USB flash drive (/mnt/exUDISK)
+# when `gcode_storage: "usb"` is set, or internal storage + RAM tmpfs logs
+# (/tmp/okl-logs) to keep frequent writes off the eMMC. Invoked by
+# os/s6/services/klipper/run and os/bin/k2-usb-mount.
 # (OKL_* overrides are for tests)
 PDATA=${OKL_PDATA:-/mnt/UDISK/printer_data_mainline}
 DATA=${OKL_DATA:-/mnt/UDISK/printer_data}
