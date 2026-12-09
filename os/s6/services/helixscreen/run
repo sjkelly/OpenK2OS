@@ -56,7 +56,16 @@ if [ -x "$HELIX_SPLASH" ] && [ "${HELIX_NO_SPLASH:-0}" != "1" ]; then
     export HELIX_SPLASH_PID="$EARLY_SPLASH_PID"
 fi
 
-# Wait up to 60s for Moonraker HTTP readiness so HelixScreen connects immediately
+echo "${HELIX_OOM_SCORE_ADJ:-500}" > /proc/self/oom_score_adj 2>/dev/null || true
+cd "$HELIX_DIR" || exit 1
+
+# Prefer HelixScreen's official launcher: platform/hooks.sh waits for Moonraker while
+# updating /tmp/helix-splash-status, then hands off to watchdog + helix-screen --rotate=270.
+if [ -x "$HELIX_LAUNCHER" ]; then
+    exec taskset 0x1 "$HELIX_LAUNCHER"
+fi
+
+# Fallback when helix-launcher.sh is absent: wait for Moonraker here, then launch directly.
 n=0
 while [ "$n" -lt 60 ]; do
     if python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:7126/server/info', timeout=2).read()" >/dev/null 2>&1; then
@@ -65,15 +74,6 @@ while [ "$n" -lt 60 ]; do
     sleep 1
     n=$((n + 1))
 done
-
-echo "${HELIX_OOM_SCORE_ADJ:-500}" > /proc/self/oom_score_adj 2>/dev/null || true
-cd "$HELIX_DIR" || exit 1
-
-# Prefer HelixScreen's official launcher (handles --rotate=270, splash handoff,
-# watchdog crash recovery, hooks.sh, and HELIX_PD_HELIX_DIR config discovery).
-if [ -x "$HELIX_LAUNCHER" ]; then
-    exec taskset 0x1 "$HELIX_LAUNCHER"
-fi
 
 ROT_ARG="--rotate=${HELIX_DISPLAY_ROTATION:-270}"
 if [ -x "$HELIX_WD" ]; then

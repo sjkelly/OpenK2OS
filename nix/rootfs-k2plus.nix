@@ -12,8 +12,7 @@ let
   crossPrefix = arm.stdenv.cc.targetPrefix;
 
   # Lean ARMv7 Python 3.12 runtime with all Klipper + Moonraker v0.9.3 dependencies
-  # (omits heavy GUI/imaging deps like Pillow/Tk/X11; Orca/Prusa/Creality slicers
-  # embed PNG thumbnails natively).
+  # (omits Tk/X11/IDLE/tests/gdbm/readline; pairs with PNG/JPEG-only pillowLean below).
   python312Lean = arm.python312.override {
     stripIdlelib = true;
     stripTests = true;
@@ -94,6 +93,7 @@ let
   };
 
   nginxLean = arm.nginxStable.override {
+    openssl = arm.openssl;
     modules = [ ];
     withStream = false;
     withMail = false;
@@ -178,6 +178,25 @@ let
   # nixpkgs libxcrypt uses --enable-hashes=strong and rejects $5$ with EINVAL).
   dropbearPkg = arm.dropbear.override { libxcrypt = arm.libxcrypt-legacy; };
 
+  # Native ARMv7 C s6 supervision shim for Moonraker's SystemdCliProvider (replaces
+  # the subshell-heavy shell wrapper: 28 forks -> 1 exec per 2s poll, 121ms -> ~6ms).
+  systemctlBin = arm.stdenv.mkDerivation {
+    pname = "k2-systemctl";
+    version = "0.1.0";
+    src = "${osDir}/src";
+    dontConfigure = true;
+    buildPhase = ''
+      runHook preBuild
+      "$CC" -O2 -Wall -Wextra -Werror -o systemctl systemctl.c
+      runHook postBuild
+    '';
+    installPhase = ''
+      runHook preInstall
+      install -Dm755 systemctl "$out/bin/systemctl"
+      runHook postInstall
+    '';
+  };
+
   # Core runtime packages whose transitive Nix store closure is packed into SquashFS.
   # Includes glibc + libstdc++/libgcc_s so prebuilt ARMv7 HelixScreen runs natively.
   runtimePackages = [
@@ -187,6 +206,7 @@ let
     arm.busybox
     dropbearPkg
     s6Pkg
+    systemctlBin
     arm.iw
     wpaLean
     nginxLean
@@ -239,14 +259,27 @@ pkgs.stdenvNoCC.mkDerivation {
     done < ${closure}/store-paths
     chmod -R u+w "$ROOT/nix/store"
 
-    # Strip documentation, headers, static archives, tests, and unneeded locales/gconv
+    # Strip documentation, headers, static archives, tests, unused Python stdlib,
+    # and unneeded locales/gconv/terminfo bloat
     find "$ROOT/nix/store" -type d \( \
       -name "man" -o -name "doc" -o -name "info" -o -name "gtk-doc" \
       -o -name "include" -o -name "pkgconfig" -o -name "aclocal" \
       -o -name "locale" -o -name "i18n" -o -name "gconv" \
       -o -name "test" -o -name "tests" -o -name "idlelib" -o -name "tkinter" \
+      -o -name "ensurepip" -o -name "pydoc_data" -o -name "lib2to3" \
+      -o -name "turtledemo" -o -name "config-3.12-*" \
     \) -prune -exec rm -rf {} + 2>/dev/null || true
     find "$ROOT/nix/store" -type f \( -name "*.a" -o -name "*.la" \) -delete 2>/dev/null || true
+    # Keep only common terminal definitions in ncurses terminfo (~9.5 MiB -> ~20 KiB)
+    for ti in "$ROOT"/nix/store/*/share/terminfo; do
+      [ -d "$ti" ] || continue
+      find "$ti" \( -type f -o -type l \) ! \( \
+        -name "xterm" -o -name "xterm-256color" -o -name "vt100" -o -name "vt102" \
+        -o -name "linux" -o -name "dumb" -o -name "ansi" \
+        -o -name "screen" -o -name "screen-256color" -o -name "tmux-256color" \
+      \) -delete 2>/dev/null || true
+      find "$ti" -type d -empty -delete 2>/dev/null || true
+    done
 
     # 2. Populate standard FHS /bin, /sbin, /usr/bin, /usr/sbin symlinks
     link_bins() {
@@ -333,6 +366,19 @@ pkgs.stdenvNoCC.mkDerivation {
     # 4. Install K2-OpenKlipper application bundle into immutable /opt/k2-openklipper
     cp -a "${bundle}" "$ROOT/opt/k2-openklipper"
     chmod -R u+w "$ROOT/opt/k2-openklipper"
+    # Trim Phase 1 / legacy / documentation files unused by Phase 3 OS
+    rm -rf \
+      "$ROOT/opt/k2-openklipper/harkscreen" \
+      "$ROOT/opt/k2-openklipper/docs" \
+      "$ROOT/opt/k2-openklipper/orca" \
+      "$ROOT/opt/k2-openklipper/install.sh" \
+      "$ROOT/opt/k2-openklipper/uninstall.sh" \
+      "$ROOT/opt/k2-openklipper/switch-to-mainline.sh" \
+      "$ROOT/opt/k2-openklipper/switch-to-stock.sh" \
+      "$ROOT/opt/k2-openklipper/creality-update.sh" \
+      "$ROOT/opt/k2-openklipper/system-nginx.conf" \
+      "$ROOT/opt/k2-openklipper/system/harden-open.sh" \
+      "$ROOT/opt/k2-openklipper/system"/*.init
     # Ensure cross-compiled c_helper.so is never older than chelper C sources
     # (prevents Klipper from attempting an on-printer gcc rebuild when RTC reads 1970)
     if [ -f "$ROOT/opt/k2-openklipper/klippy/chelper/c_helper.so" ]; then
@@ -349,7 +395,7 @@ pkgs.stdenvNoCC.mkDerivation {
 
     # 5. Install Phase 3 OS init, s6 service definitions, shims, and configuration
     install -Dm755 "${osDir}/init" "$ROOT/init"
-    install -Dm755 "${osDir}/bin/systemctl" "$ROOT/usr/bin/systemctl"
+    ln -sfn "${systemctlBin}/bin/systemctl" "$ROOT/usr/bin/systemctl"
     install -Dm755 "${osDir}/bin/k2-power" "$ROOT/usr/libexec/k2-power"
     ln -sfn /usr/libexec/k2-power "$ROOT/sbin/reboot"
     ln -sfn /usr/libexec/k2-power "$ROOT/sbin/poweroff"
@@ -369,6 +415,7 @@ pkgs.stdenvNoCC.mkDerivation {
 
     # s6 service definitions
     cp -a "${osDir}/s6/services/." "$ROOT/etc/s6/services/"
+    chmod -R u+w "$ROOT/etc/s6"
     chmod 755 "$ROOT"/etc/s6/services/*/run
 
     # nginx config + mime.types
@@ -506,6 +553,7 @@ check_bins = [
     "bin/busybox",
     "bin/s6-svscan",
     "bin/s6-supervise",
+    "usr/bin/systemctl",
     "usr/sbin/dropbear",
     "usr/sbin/nginx",
     "usr/sbin/wpa_supplicant",

@@ -541,6 +541,27 @@ def run_suite(args: argparse.Namespace) -> int:
             check("U-Boot redundant fw_setenv / fw_printenv roundtrip (0x20000)", t_fw_env_tools)
 
             def t_s6_respawn_and_systemctl():
+                # Verify native C systemctl --version, show output, and zero-subshell fork count
+                rc0, show_out = vm.run_cmd(
+                    "systemctl --version && "
+                    "p1=$(awk '/^processes / {print $2}' /proc/stat) && "
+                    "for i in 1 2 3 4 5 6 7 8 9 10; do "
+                    "  systemctl show -p ActiveState,SubState --value klipper moonraker klipper-k2busd webcamd >/dev/null || exit 1; "
+                    "done && "
+                    "p2=$(awk '/^processes / {print $2}' /proc/stat) && "
+                    "echo \"FORKS=$((p2 - p1))\" && "
+                    "systemctl show -p ActiveState,SubState --value klipper moonraker"
+                )
+                assert_eq("native systemctl show rc", rc0, 0)
+                assert_in("systemctl --version", "K2-OpenKlipper s6", show_out)
+                assert_in("klipper+moonraker active/running", "active\nrunning\n\nactive\nrunning", show_out)
+                fork_line = [ln for ln in show_out.splitlines() if ln.startswith("FORKS=")]
+                assert fork_line, f"missing FORKS= line in:\n{show_out}"
+                forks = int(fork_line[0].split("=", 1)[1].strip())
+                # 10 calls of native C systemctl should spawn ~10-15 procs total (was ~288 in shell!)
+                if forks > 25:
+                    raise AssertionError(f"Expected native C systemctl to spawn <=25 procs for 10 calls, got {forks}")
+
                 rc, out = vm.run_cmd(
                     "systemctl is-active moonraker && "
                     "OLD_PID=$(s6-svstat -o pid /run/service/moonraker) && "
@@ -556,7 +577,7 @@ def run_suite(args: argparse.Namespace) -> int:
                 status, _ = wait_http(f"http://127.0.0.1:{moonraker_port}/server/info", timeout=30.0)
                 assert_eq("Moonraker recovered after SIGKILL", status, 200)
 
-            check("systemctl shim + s6 auto-respawn on SIGKILL + HTTP recovery", t_s6_respawn_and_systemctl)
+            check("Native C systemctl (zero-subshell) + s6 auto-respawn + HTTP recovery", t_s6_respawn_and_systemctl)
 
             def t_helixscreen_abi_libs():
                 rc, out = vm.run_cmd(

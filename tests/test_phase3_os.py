@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Offline unit tests for K2-OpenKlipper Phase 3 OS scripts & configuration.
 
-Validates os/init, os/bin/systemctl, os/bin/get_sn_mac.sh, os/bin/udhcpc-script,
+Validates os/init, os/src/systemctl.c, os/bin/get_sn_mac.sh, os/bin/udhcpc-script,
 os/bin/k2-v4l-hotplug, os/etc/nginx.conf, and s6 service definitions without
 requiring QEMU or live hardware.
 """
 
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -21,7 +22,6 @@ class TestPhase3OsScripts(unittest.TestCase):
     def test_required_os_files_exist_and_executable(self):
         exec_files = [
             "init",
-            "bin/systemctl",
             "bin/k2-power",
             "bin/udhcpc-script",
             "bin/k2-v4l-hotplug",
@@ -46,6 +46,9 @@ class TestPhase3OsScripts(unittest.TestCase):
             self.assertTrue(os.access(p, os.X_OK), f"os/{rel} must be executable")
             text = p.read_text(encoding="utf-8")
             self.assertNotIn("/nix/store/", text, f"os/{rel} must not hardcode /nix/store")
+        src_c = OS_DIR / "src" / "systemctl.c"
+        self.assertTrue(src_c.is_file(), "missing os/src/systemctl.c")
+        self.assertNotIn("/nix/store/", src_c.read_text(encoding="utf-8"))
 
     def test_init_preserves_phase1_overlay_isolation(self):
         text = (OS_DIR / "init").read_text(encoding="utf-8")
@@ -92,11 +95,29 @@ class TestPhase3OsScripts(unittest.TestCase):
         self.assertIn("helix-launcher.sh", helix)
         self.assertIn("270", helix)
 
+    def _ensure_systemctl_bin(self, tmpdir: Path) -> str:
+        prebuilt = OS_DIR / "bin" / "systemctl"
+        if prebuilt.is_file() and os.access(prebuilt, os.X_OK):
+            return str(prebuilt)
+        cc = shutil.which("cc") or shutil.which("gcc")
+        self.assertIsNotNone(cc, "C compiler required to compile os/src/systemctl.c")
+        out = tmpdir / "systemctl"
+        subprocess.run(
+            [cc, "-O2", "-Wall", "-Wextra", "-Werror", "-o", str(out), str(OS_DIR / "src" / "systemctl.c")],
+            check=True,
+        )
+        return str(out)
+
     def test_systemctl_shim_state_dir_contract(self):
         with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
             env = os.environ.copy()
             env["OKL_SHIM_STATE_DIR"] = td
-            sc = str(OS_DIR / "bin" / "systemctl")
+            sc = self._ensure_systemctl_bin(td_path)
+
+            # --version succeeds for Moonraker check_sudo_access
+            r = subprocess.run([sc, "--version"], env=env, capture_output=True, text=True, check=True)
+            self.assertIn("K2-OpenKlipper s6", r.stdout)
 
             # Initially inactive
             r = subprocess.run([sc, "is-active", "klipper.service"], env=env, capture_output=True, text=True)
@@ -121,6 +142,16 @@ class TestPhase3OsScripts(unittest.TestCase):
             self.assertIn("ActiveState=active\nSubState=running", r.stdout)
             self.assertIn("ActiveState=inactive\nSubState=dead", r.stdout)
 
+            # --value format matches Moonraker SystemdCliProvider parser
+            r = subprocess.run(
+                [sc, "show", "-p", "ActiveState,SubState", "--value", "klipper", "webcamd"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertEqual(r.stdout, "active\nrunning\n\ninactive\ndead\n")
+
             # list-units lists expected Moonraker ALLOWED_SERVICES units
             r = subprocess.run([sc, "list-units"], env=env, capture_output=True, text=True, check=True)
             self.assertIn("klipper.service loaded active running", r.stdout)
@@ -131,6 +162,57 @@ class TestPhase3OsScripts(unittest.TestCase):
             subprocess.run([sc, "stop", "klipper"], env=env, check=True)
             r = subprocess.run([sc, "is-active", "klipper"], env=env, capture_output=True, text=True)
             self.assertEqual(r.returncode, 3)
+
+    def test_systemctl_reads_s6_binary_status(self):
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            sc = self._ensure_systemctl_bin(td_path)
+            svc_root = td_path / "service"
+            env = os.environ.copy()
+            env.pop("OKL_SHIM_STATE_DIR", None)
+            env["OKL_S6_SERVICE_DIR"] = str(svc_root)
+
+            def make_s6_svc(name: str, pid: int, flags: int) -> int:
+                sup = svc_root / name / "supervise"
+                sup.mkdir(parents=True)
+                ctl = sup / "control"
+                os.mkfifo(ctl, 0o600)
+                # Hold the read end open like s6-supervise does
+                rfd = os.open(ctl, os.O_RDONLY | os.O_NONBLOCK)
+                pack = bytearray(35)
+                pack[24:32] = pid.to_bytes(8, "big")
+                pack[34] = flags
+                (sup / "status").write_bytes(bytes(pack))
+                return rfd
+
+            fds = []
+            try:
+                fds.append(make_s6_svc("klipper", pid=4242, flags=0x04))   # UP
+                fds.append(make_s6_svc("moonraker", pid=0, flags=0x00))    # DOWN (pid=0)
+                fds.append(make_s6_svc("k2busd", pid=99, flags=0x02))      # DOWN (flagfinishing)
+                # k2cam: pid!=0 but supervisor FIFO has no reader -> DOWN (ENXIO)
+                sup_dead = svc_root / "k2cam" / "supervise"
+                sup_dead.mkdir(parents=True)
+                os.mkfifo(sup_dead / "control", 0o600)
+                pack_dead = bytearray(35)
+                pack_dead[24:32] = (777).to_bytes(8, "big")
+                (sup_dead / "status").write_bytes(bytes(pack_dead))
+
+                r = subprocess.run(
+                    [sc, "show", "-p", "ActiveState,SubState", "--value",
+                     "klipper", "moonraker", "klipper-k2busd", "webcamd"],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                self.assertEqual(
+                    r.stdout,
+                    "active\nrunning\n\ninactive\ndead\n\ninactive\ndead\n\ninactive\ndead\n",
+                )
+            finally:
+                for fd in fds:
+                    os.close(fd)
 
     def test_get_sn_mac_reads_board_identity(self):
         with tempfile.TemporaryDirectory() as td:

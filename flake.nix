@@ -614,7 +614,6 @@
               ${./system/bin/systemd-detect-virt} \
               ${./host/k2/start.sh} \
               ${./os/init} \
-              ${./os/bin/systemctl} \
               ${./os/bin/k2-power} \
               ${./os/bin/udhcpc-script} \
               ${./os/bin/k2-v4l-hotplug} \
@@ -663,12 +662,15 @@
           '';
 
           phase3-os-tests = pkgs.runCommand "k2-phase3-os-tests" {
-            nativeBuildInputs = [ pkgs.python3 ];
+            nativeBuildInputs = [ pkgs.python3 pkgs.stdenv.cc ];
           } ''
             mkdir -p "$TMPDIR/repo/tests"
             cp -r ${./os} "$TMPDIR/repo/os"
             cp ${./tests/test_phase3_os.py} "$TMPDIR/repo/tests/test_phase3_os.py"
             chmod -R u+w "$TMPDIR/repo"
+            cc -O2 -Wall -Wextra -Werror \
+              -o "$TMPDIR/repo/os/bin/systemctl" \
+              "$TMPDIR/repo/os/src/systemctl.c"
             cd "$TMPDIR/repo"
             python3 -m unittest tests/test_phase3_os.py -v
             touch "$out"
