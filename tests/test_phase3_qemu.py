@@ -476,6 +476,8 @@ def run_suite(args: argparse.Namespace) -> int:
                 assert_eq("Moonraker direct HTTP 200", status, 200)
                 data = json.loads(body)["result"]
                 assert_eq("Moonraker API version 1.4.0", data["api_version"][:2], [1, 4])
+                assert_eq("Moonraker zero failed_components", data.get("failed_components", []), [])
+                assert_eq("Moonraker zero warnings", data.get("warnings", []), [])
                 # Also verify reverse proxy through nginx :4409/server/info!
                 p_status, p_body = wait_http(f"http://127.0.0.1:{mainsail_port}/server/info", timeout=10.0)
                 assert_eq("Moonraker via nginx HTTP 200", p_status, 200)

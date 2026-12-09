@@ -313,7 +313,8 @@ def wait_for_post_reboot(host: str, user: str, port: int, target: SlotSpec, time
                 return info
             last_err = (
                 f"os={info['os_id']} slot={active} pid1={info['pid1']} "
-                f"klippy={info['klippy_state']} s6_down={info['s6_down']}"
+                f"klippy={info['klippy_state']} s6_down={info['s6_down']} "
+                f"mr_warnings={info['mr_warnings']} mr_failed={info['mr_failed']}"
             )
         except Exception as exc:
             last_err = str(exc)

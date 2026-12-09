@@ -379,6 +379,8 @@ pkgs.stdenvNoCC.mkDerivation {
       "$ROOT/opt/k2-openklipper/system-nginx.conf" \
       "$ROOT/opt/k2-openklipper/system/harden-open.sh" \
       "$ROOT/opt/k2-openklipper/system"/*.init
+    # Keep empty docs/ dir so Moonraker file_manager registers it with zero warnings (0 bytes)
+    mkdir -p "$ROOT/opt/k2-openklipper/docs"
     # Ensure cross-compiled c_helper.so is never older than chelper C sources
     # (prevents Klipper from attempting an on-printer gcc rebuild when RTC reads 1970)
     if [ -f "$ROOT/opt/k2-openklipper/klippy/chelper/c_helper.so" ]; then
