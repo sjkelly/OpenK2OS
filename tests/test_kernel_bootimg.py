@@ -247,6 +247,8 @@ class TestSun20iPwmAndDvfsSimulation(unittest.TestCase):
         self.assertIn("cooling-maps {", dts)
         self.assertIn("bt-rst-hog {", dts)
         self.assertIn('brcm,ccode-map = "US-US-1", "DE-DE-3", "GB-GB-1", "ID-ID-1";', dts)
+        self.assertIn("AVDD28-supply = <&reg_3v3>;", dts)
+        self.assertIn("VDDIO-supply = <&reg_3v3>;", dts)
         # Explicit RTL8201F PHY ID + 150 ms deassert ensures PE11 hardware reset
         # runs BEFORE sun8i_dwmac_reset() across 6.18 -> 6.18 warm reboots.
         self.assertIn('"ethernet-phy-id001c.c816"', dts)
@@ -258,6 +260,12 @@ class TestSun20iPwmAndDvfsSimulation(unittest.TestCase):
         # Critical Kconfig performance & stripping invariants
         for opt in (
             "CONFIG_KERNEL_LZ4=y",
+            "CONFIG_NR_CPUS=2",
+            "# CONFIG_HIGHMEM is not set",
+            "# CONFIG_BLK_DEV_INITRD is not set",
+            "CONFIG_SYSVIPC=y",
+            "CONFIG_POSIX_MQUEUE=y",
+            "CONFIG_IPC_NS=y",
             "CONFIG_HZ_250=y",
             "CONFIG_PWM_SUN20I=y",
             "CONFIG_REGULATOR_PWM=y",
@@ -283,6 +291,10 @@ class TestSun20iPwmAndDvfsSimulation(unittest.TestCase):
             "CONFIG_NET_SCH_DEFAULT=y",
             "CONFIG_DEFAULT_FQ=y",
             "CONFIG_RFKILL=y",
+            "# CONFIG_USB_GADGET is not set",
+            "# CONFIG_USB_MUSB_HDRC is not set",
+            "# CONFIG_IP_PNP is not set",
+            "# CONFIG_IOSCHED_BFQ is not set",
             "# CONFIG_MFD_AXP20X is not set",
             "# CONFIG_PINCTRL_SUN8I_H3 is not set",
             "# CONFIG_SPI is not set",

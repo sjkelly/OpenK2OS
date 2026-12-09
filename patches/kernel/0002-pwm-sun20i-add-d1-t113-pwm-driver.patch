@@ -1,5 +1,5 @@
 From: K2-OpenKlipper <k2openklipper@localhost>
-Subject: [PATCH 2/2] pwm: sun20i: add Allwinner D1/T113 8-channel PWM driver
+Subject: [PATCH 2/3] pwm: sun20i: add Allwinner D1/T113 8-channel PWM driver
 
 Add support for the 8-channel PWM controller found on Allwinner D1 /
 T113-s3 / T113-i (sun20i-d1) SoCs at 0x02000c00. On the Creality K2 Plus,
@@ -8,13 +8,13 @@ drives the vdd-cpu buck regulator feedback (200 kHz, active-low,
 0.80-1.15 V for 480-1200 MHz DVFS).
 
 Probe deasserts reset without asserting it so U-Boot's active backlight
-stays glitch-free during boot, and .get_state() reads live hardware
-registers accurately for seamless handoff to pwm-backlight and
-pwm-regulator.
+stays glitch-free during boot, .get_state() reads live hardware registers
+accurately for seamless handoff to pwm-backlight and pwm-regulator, and
+.apply() queries clock rates prior to taking spin_lock_irqsave.
 
 --- a/drivers/pwm/Kconfig
 +++ b/drivers/pwm/Kconfig
-@@ -725,6 +725,17 @@ config PWM_SUN4I
+@@ -726,6 +726,17 @@
  	  To compile this driver as a module, choose M here: the module
  	  will be called pwm-sun4i.
  
@@ -34,7 +34,7 @@ pwm-regulator.
  	depends on ARCH_SUNPLUS || COMPILE_TEST
 --- a/drivers/pwm/Makefile
 +++ b/drivers/pwm/Makefile
-@@ -66,6 +66,7 @@ obj-$(CONFIG_PWM_STM32)		+= pwm-stm32.o
+@@ -66,6 +66,7 @@
  obj-$(CONFIG_PWM_STM32_LP)	+= pwm-stm32-lp.o
  obj-$(CONFIG_PWM_STMPE)		+= pwm-stmpe.o
  obj-$(CONFIG_PWM_SUN4I)		+= pwm-sun4i.o
@@ -44,7 +44,7 @@ pwm-regulator.
  obj-$(CONFIG_PWM_TIECAP)	+= pwm-tiecap.o
 --- /dev/null
 +++ b/drivers/pwm/pwm-sun20i.c
-@@ -0,0 +1,349 @@
+@@ -0,0 +1,358 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Allwinner D1 / R528 / T113 8-channel PWM controller driver.
@@ -255,9 +255,14 @@ pwm-regulator.
 +	u32 pccr, pcgr, per, pcr, ppr;
 +	u32 cur_div_m, div_m, prescal_k, entire, act;
 +	bool partner_enabled;
-+	u64 clk_rate;
++	u64 hosc_rate, apb_rate, clk_rate;
 +	unsigned long flags;
 +	int ret;
++
++	/* Query clock rates before taking spin_lock_irqsave (clk_get_rate sleeps) */
++	hosc_rate = clk_get_rate(sun20i->clk_hosc);
++	apb_rate = sun20i->clk_apb ? clk_get_rate(sun20i->clk_apb)
++				   : clk_get_rate(sun20i->clk_bus);
 +
 +	spin_lock_irqsave(&sun20i->lock, flags);
 +
@@ -278,7 +283,11 @@ pwm-regulator.
 +	per = readl(sun20i->base + SUN20I_PWM_PER);
 +	partner_enabled = !!(per & SUN20I_PWM_PER_EN(partner));
 +	cur_div_m = FIELD_GET(SUN20I_PWM_PCCR_DIV_M_MASK, pccr);
-+	clk_rate = clk_get_rate(sun20i->clk_hosc);
++	if (partner_enabled &&
++	    FIELD_GET(SUN20I_PWM_PCCR_SRC_MASK, pccr) != SUN20I_PWM_PCCR_SRC_HOSC)
++		clk_rate = apb_rate;
++	else
++		clk_rate = hosc_rate;
 +
 +	ret = sun20i_pwm_calc_params(clk_rate, state->period, state->duty_cycle,
 +				     cur_div_m, partner_enabled,
@@ -302,7 +311,7 @@ pwm-regulator.
 +
 +	/* Wait for any prior PPR shadow transfer to finish before updating */
 +	readl_poll_timeout_atomic(sun20i->base + SUN20I_PWM_PCR(ch), pcr,
-+				  !(pcr & SUN20I_PWM_PCR_PERIOD_RDY), 10, 1000);
++				  !(pcr & SUN20I_PWM_PCR_PERIOD_RDY), 1, 1000);
 +
 +	pcr = readl(sun20i->base + SUN20I_PWM_PCR(ch));
 +	pcr &= ~(SUN20I_PWM_PCR_PRESCAL_K_MASK | SUN20I_PWM_PCR_ACT_STA |

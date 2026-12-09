@@ -51,7 +51,7 @@ let
     CONFIG_SECCOMP=y
     CONFIG_BINFMT_ELF=y
     CONFIG_BINFMT_SCRIPT=y
-    CONFIG_MODULES=n
+    # CONFIG_MODULES is not set
 
     # ARMv7 Cortex-A7 + QEMU virt machine
     CONFIG_MMU=y
@@ -60,7 +60,7 @@ let
     CONFIG_ARCH_VIRT=y
     CONFIG_SMP=y
     CONFIG_SMP_ON_UP=y
-    CONFIG_NR_CPUS=4
+    CONFIG_NR_CPUS=2
     CONFIG_ARM_PSCI=y
     CONFIG_ARM_PSCI_FW=y
     CONFIG_AEABI=y
@@ -68,7 +68,7 @@ let
     CONFIG_VFPv3=y
     CONFIG_NEON=y
     CONFIG_KERNEL_MODE_NEON=y
-    CONFIG_HIGHMEM=y
+    # CONFIG_HIGHMEM is not set
     CONFIG_ARM_AMBA=y
     CONFIG_ARM_GIC=y
     CONFIG_ARM_ARCH_TIMER=y
@@ -171,6 +171,7 @@ pkgs.stdenv.mkDerivation {
     pkgs.lz4
     pkgs.perl
     pkgs.pkg-config
+    pkgs.python3
   ];
 
   dontConfigure = true;
@@ -190,47 +191,35 @@ pkgs.stdenv.mkDerivation {
     scripts/kconfig/merge_config.sh -m .config ${qemuConfig}
     make olddefconfig
 
-    REQUIRED_OPTS=(
-      "CONFIG_ARCH_VIRT=y"
-      "CONFIG_SMP=y"
-      "CONFIG_ARM_PSCI=y"
-      "CONFIG_COMPAT_32BIT_TIME=y"
-      "CONFIG_PREEMPT=y"
-      "CONFIG_HZ_250=y"
-      "CONFIG_VIRTIO_MMIO=y"
-      "CONFIG_VIRTIO_BLK=y"
-      "CONFIG_VIRTIO_NET=y"
-      "CONFIG_SERIAL_AMBA_PL011_CONSOLE=y"
-      "CONFIG_SQUASHFS=y"
-      "CONFIG_SQUASHFS_ZSTD=y"
-      "CONFIG_SQUASHFS_FILE_DIRECT=y"
-      "CONFIG_SQUASHFS_DECOMP_MULTI_PERCPU=y"
-      "CONFIG_OVERLAY_FS=y"
-      "CONFIG_EXT4_FS=y"
-      "CONFIG_ZRAM=y"
-      "CONFIG_ZRAM_DEF_COMP_ZSTD=y"
-      "CONFIG_CGROUPS=y"
-      "CONFIG_NAMESPACES=y"
-      "CONFIG_SECCOMP=y"
-      "CONFIG_IP_MULTICAST=y"
-      "CONFIG_IP_ADVANCED_ROUTER=y"
-      "CONFIG_IP_MULTIPLE_TABLES=y"
-      "CONFIG_TUN=y"
-      "CONFIG_WIREGUARD=y"
-      "CONFIG_TCP_CONG_BBR=y"
-      "CONFIG_DEFAULT_BBR=y"
-      "CONFIG_DEFAULT_FQ=y"
-      "CONFIG_BLK_DEV_LOOP=y"
-    )
-    missing=0
-    for opt in "''${REQUIRED_OPTS[@]}"; do
-      if ! grep -Fxq "$opt" .config; then
-        echo "ERROR: required QEMU kernel option missing: $opt" >&2
-        grep -E "^#? ?''${opt%%=*}" .config >&2 || true
-        missing=1
-      fi
-    done
-    [ "$missing" -eq 0 ] || exit 1
+    python3 - "${qemuConfig}" <<'PY'
+    import re, sys
+    from pathlib import Path
+
+    frag_lines = Path(sys.argv[1]).read_text().splitlines()
+    resolved = Path(".config").read_text().splitlines()
+    resolved_set = set(resolved)
+    resolved_map = {
+        ln.split("=", 1)[0]: ln
+        for ln in resolved
+        if ln.startswith("CONFIG_") and "=" in ln
+    }
+    errors = []
+    for lineno, raw in enumerate(frag_lines, 1):
+        s = raw.strip()
+        if not s:
+            continue
+        m_not = re.match(r"^# (CONFIG_[A-Z0-9_]+) is not set$", s)
+        m_set = re.match(r"^(CONFIG_[A-Z0-9_]+)=(.+)$", s)
+        if m_not and m_not.group(1) in resolved_map:
+            errors.append(f"line {lineno}: requested `{s}` but resolved `{resolved_map[m_not.group(1)]}`")
+        elif m_set and s not in resolved_set:
+            errors.append(f"line {lineno}: requested `{s}` but resolved `{resolved_map.get(m_set.group(1), '<not enabled>')}`")
+    if errors:
+        for e in errors:
+            print(f"ERROR: QEMU Kconfig drift: {e}", file=sys.stderr)
+        sys.exit(1)
+    print("Verified all QEMU Kconfig directives against resolved .config.")
+    PY
 
     make -j"$NIX_BUILD_CORES" zImage
     runHook postBuild

@@ -77,114 +77,48 @@ pkgs.stdenv.mkDerivation {
     bash scripts/config --set-str EXTRA_FIRMWARE_DIR "${wirelessRegdb}/lib/firmware"
     make olddefconfig
 
-    # Guardrail: fail the build immediately if any critical driver/option dropped out
-    REQUIRED_OPTS=(
-      "CONFIG_ARM_APPENDED_DTB=y"
-      "CONFIG_ARM_PSCI=y"
-      "CONFIG_ARM_PSCI_FW=y"
-      "CONFIG_SMP=y"
-      "CONFIG_PREEMPT=y"
-      "CONFIG_HZ_250=y"
-      "CONFIG_KERNEL_LZ4=y"
-      "CONFIG_SUN20I_D1_CCU=y"
-      "CONFIG_SUN20I_D1_R_CCU=y"
-      "CONFIG_PINCTRL_SUN20I_D1=y"
-      "CONFIG_PWM_SUN20I=y"
-      "CONFIG_REGULATOR_PWM=y"
-      "CONFIG_CPUFREQ_DT=y"
-      "CONFIG_CPU_FREQ_DEFAULT_GOV_PERFORMANCE=y"
-      "CONFIG_CPU_FREQ_THERMAL=y"
-      "CONFIG_BACKLIGHT_PWM=y"
-      "CONFIG_SERIAL_8250_DW=y"
-      "CONFIG_SERIAL_8250_NR_UARTS=8"
-      "CONFIG_SERIAL_8250_RUNTIME_UARTS=8"
-      "CONFIG_MMC_SUNXI=y"
-      "CONFIG_PWRSEQ_SIMPLE=y"
-      "CONFIG_SQUASHFS=y"
-      "CONFIG_SQUASHFS_ZLIB=y"
-      "CONFIG_SQUASHFS_ZSTD=y"
-      "CONFIG_SQUASHFS_FILE_DIRECT=y"
-      "CONFIG_SQUASHFS_DECOMP_MULTI_PERCPU=y"
-      "CONFIG_OVERLAY_FS=y"
-      "CONFIG_EXT4_FS=y"
-      "CONFIG_BRCMFMAC=y"
-      "CONFIG_BRCMFMAC_SDIO=y"
-      "CONFIG_BRCMDBG=y"
-      "CONFIG_CFG80211_DEBUGFS=y"
-      "CONFIG_RFKILL=y"
-      "# CONFIG_CFG80211_DEFAULT_PS is not set"
-      'CONFIG_EXTRA_FIRMWARE="regulatory.db regulatory.db.p7s"'
-      "CONFIG_DWMAC_SUN8I=y"
-      "CONFIG_REALTEK_PHY=y"
-      "CONFIG_IP_MULTICAST=y"
-      "CONFIG_IP_ADVANCED_ROUTER=y"
-      "CONFIG_IP_MULTIPLE_TABLES=y"
-      "CONFIG_TUN=y"
-      "CONFIG_WIREGUARD=y"
-      "CONFIG_BLK_DEV_LOOP=y"
-      "CONFIG_USB_ACM=y"
-      "CONFIG_USB_SERIAL=y"
-      "CONFIG_USB_SERIAL_CH341=y"
-      "CONFIG_USB_SERIAL_CP210X=y"
-      "CONFIG_USB_SERIAL_FTDI_SIO=y"
-      "CONFIG_USB_USBNET=y"
-      "CONFIG_USB_NET_CDCETHER=y"
-      "CONFIG_USB_NET_RNDIS_HOST=y"
-      "CONFIG_USB_NET_AX88179_178A=y"
-      "CONFIG_USB_RTL8152=y"
-      "CONFIG_TCP_CONG_BBR=y"
-      "CONFIG_DEFAULT_BBR=y"
-      "CONFIG_NET_SCH_DEFAULT=y"
-      "CONFIG_DEFAULT_FQ=y"
-      "CONFIG_NET_SCH_FQ_CODEL=y"
-      "CONFIG_KERNEL_MODE_NEON=y"
-      "CONFIG_CRYPTO_AES_ARM_BS=y"
-      "CONFIG_CRYPTO_DEV_SUN8I_CE=y"
-      "CONFIG_CRYPTO_DEV_SUN8I_CE_HASH=y"
-      "CONFIG_CRYPTO_DEV_SUN8I_CE_TRNG=y"
-      "CONFIG_FB_SIMPLE=y"
-      "CONFIG_I2C_MV64XXX=y"
-      "CONFIG_TOUCHSCREEN_GOODIX=y"
-      "CONFIG_USB_VIDEO_CLASS=y"
-      "CONFIG_USB_EHCI_HCD_PLATFORM=y"
-      "CONFIG_USB_MUSB_SUNXI=y"
-      "CONFIG_GPIO_SYSFS=y"
-      "CONFIG_GPIO_SYSFS_LEGACY=y"
-      "CONFIG_CGROUPS=y"
-      "CONFIG_NAMESPACES=y"
-      "CONFIG_ZRAM=y"
-      "CONFIG_SUN8I_THERMAL=y"
-      "CONFIG_SUNXI_WATCHDOG=y"
-      "CONFIG_UNIX98_PTYS=y"
-      "CONFIG_IKCONFIG=y"
-      "CONFIG_IKCONFIG_PROC=y"
-    )
-    FORBIDDEN_OPTS=(
-      "CONFIG_MFD_AXP20X=y"
-      "CONFIG_PINCTRL_SUN8I_H3=y"
-      "CONFIG_SUN8I_H3_CCU=y"
-      "CONFIG_PWM_SUN4I=y"
-      "CONFIG_SPI=y"
-      "CONFIG_RC_CORE=y"
-      "CONFIG_SQUASHFS_DECOMP_SINGLE=y"
-    )
-    missing=0
-    for opt in "''${REQUIRED_OPTS[@]}"; do
-      if ! grep -Fxq "$opt" .config; then
-        echo "ERROR: required kernel option missing from resolved .config: $opt" >&2
-        grep -E "^#? ?''${opt%%=*}" .config >&2 || true
-        missing=1
-      fi
-    done
-    for opt in "''${FORBIDDEN_OPTS[@]}"; do
-      if grep -Fxq "$opt" .config; then
-        echo "ERROR: stripped kernel bloat re-enabled in resolved .config: $opt" >&2
-        missing=1
-      fi
-    done
-    if [ "$missing" -ne 0 ]; then
-      exit 1
-    fi
+    # Guardrail: verify 100% of directives in kernel/k2plus.config (both
+    # CONFIG_FOO=val and `# CONFIG_FOO is not set`) plus built-in regulatory.db
+    # actually took effect in the resolved .config (zero silent Kconfig drops).
+    python3 - "${configFragment}" <<'PY'
+    import re, sys
+    from pathlib import Path
+
+    frag_lines = Path(sys.argv[1]).read_text().splitlines()
+    resolved = Path(".config").read_text().splitlines()
+    resolved_set = set(resolved)
+    resolved_map = {}
+    for ln in resolved:
+        if ln.startswith("CONFIG_") and "=" in ln:
+            resolved_map[ln.split("=", 1)[0]] = ln
+
+    errors = []
+    for lineno, raw in enumerate(frag_lines, 1):
+        s = raw.strip()
+        if not s:
+            continue
+        m_not = re.match(r"^# (CONFIG_[A-Z0-9_]+) is not set$", s)
+        m_set = re.match(r"^(CONFIG_[A-Z0-9_]+)=(.+)$", s)
+        if m_not:
+            sym = m_not.group(1)
+            if sym in resolved_map:
+                errors.append(f"line {lineno}: requested `{s}` but resolved `{resolved_map[sym]}`")
+        elif m_set:
+            sym = m_set.group(1)
+            if s not in resolved_set:
+                act = resolved_map.get(sym, "<not enabled>")
+                errors.append(f"line {lineno}: requested `{s}` but resolved `{act}`")
+
+    req_fw = 'CONFIG_EXTRA_FIRMWARE="regulatory.db regulatory.db.p7s"'
+    if req_fw not in resolved_set:
+        errors.append(f"missing `{req_fw}` in resolved .config")
+
+    if errors:
+        for e in errors:
+            print(f"ERROR: Kconfig drift: {e}", file=sys.stderr)
+        sys.exit(1)
+    print(f"Verified all Kconfig directives in {sys.argv[1]} against resolved .config.")
+    PY
 
     # Compile zImage once alongside both Slot A and Slot B K2 Plus DTBs
     make -j"$NIX_BUILD_CORES" \

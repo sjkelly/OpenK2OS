@@ -496,6 +496,8 @@
 		interrupts = <4 15 IRQ_TYPE_EDGE_FALLING>; /* PE15 */
 		irq-gpios = <&pio 4 15 GPIO_ACTIVE_HIGH>;  /* PE15 */
 		reset-gpios = <&pio 4 14 GPIO_ACTIVE_HIGH>; /* PE14 */
+		AVDD28-supply = <&reg_3v3>;
+		VDDIO-supply = <&reg_3v3>;
 		touchscreen-size-x = <480>;
 		touchscreen-size-y = <800>;
 	};
