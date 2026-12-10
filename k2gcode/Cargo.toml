@@ -1,0 +1,10 @@
+[package]
+name = "k2gcode"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Static pure-Rust streaming G-code object preprocessor for Creality K2 (Moonraker exclude_object)"
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"

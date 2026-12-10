@@ -175,6 +175,16 @@ fn cli_daemon_ctl_subcommands_and_sigterm_cleanup() {
         .unwrap();
     assert!(out.status.success());
 
+    // k2busd ctl monitor (default disabled, zero surprise bus frames)
+    let out = Command::new(bin())
+        .args(["ctl", "--socket", sock.to_str().unwrap(), "monitor"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "ctl monitor failed: {:?}", out);
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["enabled"], false);
+
     // k2busd ctl stats
     let out = Command::new(bin())
         .args(["ctl", "--socket", sock.to_str().unwrap(), "stats"])

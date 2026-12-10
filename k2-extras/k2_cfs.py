@@ -577,6 +577,8 @@ class K2CFS:
             'print_poll_interval', 0., minval=0.)
         self.last_actuation_time = 0.
         self.env_poll_failures = 0
+        self._busd_cfs_cfg = None
+        self._busd_slot_event_seq = 0
         self.cutter_switch_state = None
         # Knife-sensor changes recorded during a cut, to tell whether the
         # blade went all the way through (None = not recording)
@@ -740,6 +742,11 @@ class K2CFS:
         if not fitted:
             self.status.update({'online': False, 'feed_enabled': None,
                                 'active_slot': None, 'active_mask': None})
+        bus = getattr(self, 'bus', None)
+        if fitted and bus is not None and hasattr(bus, 'configure_busd_monitor'):
+            bus.configure_busd_monitor()
+        else:
+            self._sync_busd_monitor()
         # Orca's lanes switch between the CFS slots and the external spool
         slots = self.printer.lookup_object('hark_cfs_slots', None)
         if slots is not None:
@@ -835,21 +842,145 @@ class K2CFS:
                     self.printer.get_reactor().monotonic()
                 ).get('state') == 'printing')
 
+    def _desired_busd_cfs_monitor(self, printing=None):
+        if (not getattr(self, 'fitted', False)
+                or getattr(self, 'fitted_mode', 'auto') == 'no'):
+            return 0, []
+        bus = getattr(self, 'bus', None)
+        if getattr(bus, 'cfs_detected', None) is False:
+            return 0, []
+        interval = float(getattr(self, 'env_poll_interval', 0.) or 0.)
+        if interval <= 0.:
+            return 0, []
+        if printing is None:
+            printing = self._printing()
+        print_iv = float(getattr(self, 'print_poll_interval', 0.) or 0.)
+        if print_iv > 0. and printing:
+            interval = print_iv
+        cmds = [bytes(self.QUERIES['MEASURING'][0]).hex()]
+        if printing:
+            cmds.append(bytes(self.QUERIES['FILAMENT_SENSOR'][0]).hex())
+            if getattr(self, 'clog_detection', False):
+                cmds.append(bytes(self.QUERIES['MEASURING_WHEEL'][0]).hex())
+        return int(round(interval * 1000.)), cmds
+
+    def _sync_busd_monitor(self, printing=None):
+        bus = getattr(self, 'bus', None)
+        if bus is None or not hasattr(bus, 'update_busd_monitor'):
+            return
+        if (not getattr(bus, '_monitor_configured', False)
+                and not getattr(bus, '_monitor_wanted', False)):
+            return
+        iv_ms, cmds = self._desired_busd_cfs_monitor(printing=printing)
+        cfg_key = (int(self.addr), iv_ms, tuple(cmds))
+        if getattr(self, '_busd_cfs_cfg', None) == cfg_key:
+            return
+        if bus.update_busd_monitor(cfs_addr=int(self.addr),
+                                   cfs_interval_ms=iv_ms,
+                                   cfs_cmds=cmds):
+            self._busd_cfs_cfg = cfg_key
+
+    def _decode_cached_cfs_cmd(self, cfs_snap, cmd_name, max_age_ms):
+        if not isinstance(cfs_snap, dict):
+            return False, None
+        payload, dec = self.QUERIES[cmd_name]
+        cmd_hex = bytes(payload).hex()
+        entry = (cfs_snap.get('cmds') or {}).get(cmd_hex)
+        if not isinstance(entry, dict):
+            return False, None
+        failures = int(entry.get('consecutive_failures') or 0)
+        raw_hex = entry.get('raw')
+        age = entry.get('age_ms')
+        attempt_age = entry.get('attempt_age_ms')
+        if (failures == 0 and raw_hex and age is not None
+                and float(age) <= max_age_ms):
+            try:
+                resp = bytes.fromhex(raw_hex)
+            except ValueError:
+                return False, None
+            p = self._payload(resp)
+            if p is None:
+                return True, {'error': 'no/short response',
+                              'resp': resp.hex(' ') if resp else '(none)'}
+            return True, getattr(self, dec)(p)
+        if (failures > 0 and attempt_age is not None
+                and float(attempt_age) <= max_age_ms):
+            return True, {'error': 'no/short response', 'resp': '(none)'}
+        return False, None
+
+    def _note_slot_events(self, events):
+        if events:
+            text = ", ".join("%s %s" % (s, e)
+                             for s, e in sorted(events.items()))
+            self.status['last_slot_event'] = text
+            logging.info("k2_cfs: slot event: %s", text)
+
+    def _note_measuring_box_state(self, m):
+        if 'box_state' in m:
+            if m['box_runout'] and not self.status.get('box_runout'):
+                logging.info("k2_cfs: the box reports a runout (0x50)")
+                if self.status.get('feed_slot') in getattr(
+                        self, 'slot_stats', {}):
+                    self._count(self.status['feed_slot'], 'runouts')
+            for key in ('box_state', 'box_state_name', 'box_runout'):
+                self.status[key] = m[key]
+            self.status['box_status_code'] = m['status']
+
+    def _measuring_from_busd(self, cfs_snap, max_age_ms):
+        if not isinstance(cfs_snap, dict):
+            return False, None
+        last_seq = getattr(self, '_busd_slot_event_seq', 0)
+        for ev in (cfs_snap.get('slot_events') or ()):
+            seq = int(ev.get('seq') or 0)
+            if seq <= last_seq:
+                continue
+            last_seq = seq
+            try:
+                p = self._payload(bytes.fromhex(ev.get('raw') or ''))
+            except ValueError:
+                p = None
+            if p is not None:
+                em = self._dec_measuring(p)
+                self._note_slot_events(em.get('slot_events'))
+        self._busd_slot_event_seq = last_seq
+        hit, m = self._decode_cached_cfs_cmd(cfs_snap, 'MEASURING', max_age_ms)
+        if not hit:
+            return False, None
+        if m.get('slot_events') is not None:
+            self._note_slot_events(m.get('slot_events'))
+        self._note_measuring_box_state(m)
+        return True, m
+
     def _env_poll(self, eventtime):
         interval = self.env_poll_interval
         if not self.fitted:
+            self._sync_busd_monitor(printing=False)
             return eventtime + interval
         if self.status.get('online') and self.status.get('detected') is False:
             # Answered later than the startup check
             self.status['detected'] = True
-        if self.print_poll_interval and self._printing():
+        printing = self._printing()
+        if self.print_poll_interval and printing:
             interval = self.print_poll_interval
+        self._sync_busd_monitor(printing=printing)
         if (self.print_start_transaction
                 or eventtime - self.last_actuation_time < 5.):
             self.clog_baseline = None
             return eventtime + interval
+        cfs_snap = None
+        max_age_ms = max(2. * float(interval), 0.5) * 1000.
+        bus = getattr(self, 'bus', None)
+        if bus is not None and hasattr(bus, 'get_busd_monitor'):
+            try:
+                mon = bus.get_busd_monitor()
+                if mon and int(mon.get('cfs_interval_ms') or 0) > 0:
+                    cfs_snap = mon.get('cfs')
+            except Exception:
+                logging.exception("k2_cfs: monitor cache lookup failed")
         try:
-            m = self._measuring()
+            hit, m = self._measuring_from_busd(cfs_snap, max_age_ms)
+            if not hit:
+                m = self._measuring()
         except Exception:
             logging.exception("k2_cfs: environment poll failed")
             m = {'error': 'exception'}
@@ -877,15 +1008,16 @@ class K2CFS:
                         " holder (external spool) until a CFS is connected"
                         " again.")
                     return eventtime + interval
-        self._check_running_out()
+        self._check_running_out(cfs_snap=cfs_snap, max_age_ms=max_age_ms)
         try:
-            self._check_clog(eventtime)
+            self._check_clog(eventtime, cfs_snap=cfs_snap,
+                             max_age_ms=max_age_ms)
         except Exception:
             logging.exception("k2_cfs: clog check failed")
             self.clog_baseline = None
         return eventtime + interval
 
-    def _check_clog(self, eventtime):
+    def _check_clog(self, eventtime, cfs_snap=None, max_age_ms=0.):
         # Jacob10383's _check_clog: while the box feeds the print, the hub
         # wheel turns as the buffer is refilled in ~25-30 mm chunks. If the
         # extruder has pushed clog_extruder_length since the wheel last
@@ -900,7 +1032,11 @@ class K2CFS:
                 or self.status.get('box_runout')):
             self.clog_baseline = None
             return
-        wheel = self._run_query('MEASURING_WHEEL').get('wheel_mm')
+        hit, wres = self._decode_cached_cfs_cmd(
+            cfs_snap, 'MEASURING_WHEEL', max_age_ms)
+        if not hit:
+            wres = self._run_query('MEASURING_WHEEL')
+        wheel = wres.get('wheel_mm')
         if wheel is None:
             return
         toolhead = self.printer.lookup_object('toolhead')
@@ -939,7 +1075,7 @@ class K2CFS:
                 logging.exception("k2_cfs: clog pause failed")
         self.printer.get_reactor().register_callback(pause)
 
-    def _check_running_out(self):
+    def _check_running_out(self, cfs_snap=None, max_age_ms=0.):
         # Early runout warning. The end of a spool passes the slot's entry
         # sensor while about a tube's length is still on its way to the
         # nozzle, so tell the user what will happen when it gets there.
@@ -952,7 +1088,11 @@ class K2CFS:
         if self.status.get('running_out') == slot:
             return
         try:
-            loaded = self._run_query('FILAMENT_SENSOR').get('slots_loaded')
+            hit, fres = self._decode_cached_cfs_cmd(
+                cfs_snap, 'FILAMENT_SENSOR', max_age_ms)
+            if not hit:
+                fres = self._run_query('FILAMENT_SENSOR')
+            loaded = fres.get('slots_loaded')
         except Exception:
             logging.exception("k2_cfs: runout check failed")
             return
@@ -1099,22 +1239,11 @@ class K2CFS:
             events = m.get('slot_events')
             if events is None:
                 break
-            if events:
-                text = ", ".join("%s %s" % (s, e)
-                                 for s, e in sorted(events.items()))
-                self.status['last_slot_event'] = text
-                logging.info("k2_cfs: slot event: %s", text)
+            self._note_slot_events(events)
         else:
             logging.info("k2_cfs: slot events did not drain after %d reads",
                          self.STATE_EVENT_DRAIN)
-        if 'box_state' in m:
-            if m['box_runout'] and not self.status.get('box_runout'):
-                logging.info("k2_cfs: the box reports a runout (0x50)")
-                if self.status.get('feed_slot') in self.slot_stats:
-                    self._count(self.status['feed_slot'], 'runouts')
-            for key in ('box_state', 'box_state_name', 'box_runout'):
-                self.status[key] = m[key]
-            self.status['box_status_code'] = m['status']
+        self._note_measuring_box_state(m)
         return m
 
     def _path_mask(self, measuring):
@@ -1276,6 +1405,10 @@ class K2CFS:
 
     def _run_actuation(self, name, payload, timeout=0.2):
         reactor = self.printer.get_reactor()
+        bus = getattr(self, 'bus', None)
+        if (bus is not None and getattr(bus, '_monitor_configured', False)
+                and hasattr(bus, 'suppress_busd_cfs')):
+            bus.suppress_busd_cfs(max(5., float(timeout) + 5.))
         opcode = payload[1]
         busy = 0
         while True:
@@ -1473,6 +1606,7 @@ class K2CFS:
             # that ran out, so the runout refill knows what to match.
             'feed_slot': slot,
         })
+        self._sync_busd_monitor()
         gcmd.respond_info(
             "CFS feed armed for slot %s\n%s"
             % (slot, self._frames_note(sent)))
@@ -2657,6 +2791,7 @@ class K2CFS:
             'last_loaded_slot': slot,
             'feed_slot': slot,
         })
+        self._sync_busd_monitor()
         gcmd.respond_info(
             "CFS slot %s load complete; nozzle sensor is triggered" % slot)
 

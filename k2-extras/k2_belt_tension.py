@@ -117,6 +117,7 @@ class K2BeltTension:
         self.park_y_margin = config.getfloat('park_y_margin', 20., minval=0.)
         self.bus = None
         self.last = {}
+        self._last_axis = None
         self.printer.register_event_handler('klippy:ready', self._ready)
         for name, func, desc in (
                 ('BELT_TENSION_STATUS', self.cmd_BELT_TENSION_STATUS,
@@ -142,9 +143,16 @@ class K2BeltTension:
         if self.bus is None:
             raise self.printer.command_error("No motor bus")
         addr = self.addrs[axis]
+        if self._last_axis is not None and self._last_axis != axis:
+            # Tensioner MCUs use a ~4.5 ms UART idle end-of-frame timer after
+            # hearing another device's reply on the shared RS485 bus.
+            self.reactor.pause(self.reactor.monotonic() + 0.008)
+        self._last_axis = axis
+        is_read = func in (FUNC_VERSION, FUNC_READ_FLASH, FUNC_READ_ADC)
         try:
             frame, resp = self.bus.xfer(addr, [0x00, func] + list(data),
-                                        read_len=64, timeout=0.3, check=True)
+                                        read_len=64, timeout=0.3, check=True,
+                                        retry=is_read)
         except Exception as e:
             # A bus that cannot open (no port, in use) is a command error,
             # not a Klipper shutdown

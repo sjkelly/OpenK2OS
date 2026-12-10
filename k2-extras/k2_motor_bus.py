@@ -382,6 +382,8 @@ class BusdClient:
             return result
 
 def is_read_request(addr, payload):
+    if addr in (0x21, 0x22) and len(payload) >= 2 and payload[0] == 0x00:
+        return payload[1] in (0x00, 0x02, 0x06)
     if addr not in proto.MOTOR_ADDRS or len(payload) < 3:
         return False
     return (payload[1] == proto.FUNC_GET
@@ -396,6 +398,10 @@ class K2MotorBus:
         # k2busd's socket ('' = always open the serial port directly)
         self.bus_socket = config.get('bus_socket', DEFAULT_BUS_SOCKET).strip()
         self.busd = None
+        self.busd_mon = None
+        self._monitor_configured = False
+        self._monitor_wanted = False
+        self._cfs_suppressed_until = 0.
         self.reactor = self.printer.get_reactor()
         # A reactor mutex: a caller waiting for the bus pauses its greenlet
         # instead of blocking the whole klippy thread.
@@ -494,7 +500,8 @@ class K2MotorBus:
                 if obj_name not in pheaters.available_sensors:
                     pheaters.available_sensors.append(obj_name)
                 self.temp_sensors[axis] = sensor
-        if self.init_motors or self.cfs_detect or self.temp_poll_interval:
+        if (self.init_motors or self.cfs_detect or self.temp_poll_interval
+                or self.bus_socket):
             self.printer.register_event_handler("klippy:ready",
                                                 self._handle_ready)
         gcode = self.gcode = self.printer.lookup_object('gcode')
@@ -631,10 +638,12 @@ class K2MotorBus:
                      self.baud)
 
     def _close(self):
-        client = getattr(self, 'busd', None)
-        if client is not None:
-            client.close()
-            self.busd = None
+        self._monitor_configured = False
+        for attr in ('busd_mon', 'busd'):
+            client = getattr(self, attr, None)
+            if client is not None:
+                client.close()
+                setattr(self, attr, None)
         if self.ser is not None:
             try:
                 self.ser.close()
@@ -718,6 +727,189 @@ class K2MotorBus:
         except BusdError as e:
             logging.info("k2_motor_bus: k2busd quiet=%s not set: %s",
                          quiet, e)
+
+    def _busd_fast(self):
+        """Return a non-blocked k2busd client for instant RAM ops
+        (get_monitor / configure_monitor). Reuses the primary socket when
+        idle, or opens a secondary socket if a foreground xfer holds it."""
+        client = self._busd()
+        if client is None:
+            return None
+        if not client.lock.test():
+            return client
+        mon = getattr(self, 'busd_mon', None)
+        if mon is None:
+            mon = self.busd_mon = BusdClient(self.reactor, self.bus_socket)
+        return mon
+
+    def _busd_rpc_fast(self, msg, timeout=1.):
+        client = self._busd_fast()
+        if client is None:
+            return None
+        for attempt in range(2):
+            try:
+                reply = client.request(msg, timeout)
+                if isinstance(reply, dict) and reply.get('ok'):
+                    return reply
+                return None
+            except BusdUnavailable:
+                if attempt:
+                    self._monitor_configured = False
+                    return None
+            except BusdError:
+                self._monitor_configured = False
+                return None
+        return None
+
+    def configure_busd_monitor(self, enabled=None, fault_interval_ms=None,
+                               temp_interval_ms=None, cfs_addr=None,
+                               cfs_interval_ms=None, cfs_cmds=None,
+                               cfs_grace_ms=None, cfs_suppress_ms=None):
+        """Configure k2busd's CPU0 background RS485 monitor for bus_motors
+        and CFS. Extruder 'e' stays on nozzle_mcu transparent_send."""
+        if self._busd() is None:
+            self._monitor_configured = False
+            return False
+        lookup = getattr(self.printer, 'lookup_object', None)
+        motors_ready = getattr(self, 'motors_ready', True)
+        motors = [{'name': name, 'addr': int(addr)}
+                  for name, addr in getattr(self, 'bus_motors', ())]
+
+        if fault_interval_ms is None:
+            safety = lookup('hark_safety', None) if lookup else None
+            if safety is not None and motors_ready and motors:
+                fault_interval_ms = int(round(
+                    float(getattr(safety, 'poll_interval', 3.)) * 1000.))
+            else:
+                fault_interval_ms = 0
+
+        if temp_interval_ms is None:
+            tp = float(getattr(self, 'temp_poll_interval', 0.) or 0.)
+            if tp > 0. and motors_ready and motors:
+                temp_interval_ms = int(round(tp * 1000.))
+            else:
+                temp_interval_ms = 0
+
+        cfs = lookup('k2_cfs', None) if lookup else None
+        if cfs_addr is None:
+            cfs_addr = int(getattr(cfs, 'addr', getattr(self, 'cfs_addr', 1)))
+        if cfs_interval_ms is None or cfs_cmds is None:
+            want_iv, want_cmds = 0, []
+            if cfs is not None and hasattr(cfs, '_desired_busd_cfs_monitor'):
+                want_iv, want_cmds = cfs._desired_busd_cfs_monitor()
+            elif (cfs is not None and getattr(cfs, 'fitted', False)
+                  and getattr(self, 'cfs_detected', None) is not False
+                  and float(getattr(cfs, 'env_poll_interval', 0.) or 0.) > 0.):
+                want_iv = int(round(float(cfs.env_poll_interval) * 1000.))
+                want_cmds = [bytes(cfs.QUERIES['MEASURING'][0]).hex()]
+            if cfs_interval_ms is None:
+                cfs_interval_ms = want_iv
+            if cfs_cmds is None:
+                cfs_cmds = want_cmds
+
+        if enabled is None:
+            enabled = bool(fault_interval_ms > 0 or temp_interval_ms > 0
+                           or (cfs_interval_ms > 0 and cfs_cmds))
+        self._monitor_wanted = bool(enabled)
+
+        msg = {
+            'op': 'configure_monitor',
+            'enabled': bool(enabled),
+            'motors': motors,
+            'fault_interval_ms': int(fault_interval_ms),
+            'temp_interval_ms': int(temp_interval_ms),
+            'cfs_addr': int(cfs_addr),
+            'cfs_interval_ms': int(cfs_interval_ms),
+            'cfs_cmds': list(cfs_cmds),
+        }
+        if cfs_grace_ms is not None:
+            msg['cfs_grace_ms'] = int(cfs_grace_ms)
+        if cfs_suppress_ms is not None:
+            msg['cfs_suppress_ms'] = int(cfs_suppress_ms)
+
+        reply = self._busd_rpc_fast(msg, timeout=2.)
+        ok = bool(reply and reply.get('ok'))
+        self._monitor_configured = ok and bool(enabled)
+        if ok and cfs is not None:
+            cfs._busd_cfs_cfg = (int(cfs_addr), int(cfs_interval_ms),
+                                 tuple(cfs_cmds))
+        return ok
+
+    def update_busd_monitor(self, **patch):
+        """Send a partial configure_monitor update to k2busd."""
+        if self._busd() is None:
+            return False
+        msg = {'op': 'configure_monitor'}
+        msg.update(patch)
+        reply = self._busd_rpc_fast(msg, timeout=2.)
+        if reply and 'enabled' in reply:
+            self._monitor_configured = bool(reply.get('enabled'))
+        return bool(reply and reply.get('ok'))
+
+    def suppress_busd_cfs(self, duration_s=5.):
+        """Suppress k2busd background polling during a CFS actuation."""
+        if not getattr(self, '_monitor_configured', False):
+            return False
+        now = self.reactor.monotonic()
+        until = now + float(duration_s)
+        if until <= getattr(self, '_cfs_suppressed_until', 0.) + 1.:
+            return True
+        ms = int(round(max(1., float(duration_s)) * 1000.))
+        ok = self.update_busd_monitor(cfs_suppress_ms=ms)
+        if ok:
+            self._cfs_suppressed_until = until
+        return ok
+
+    def get_busd_monitor(self):
+        """Fetch k2busd's cached RS485 monitor snapshot (<0.1 ms RAM lookup),
+        or None if k2busd is unavailable or its monitor is disabled."""
+        if self._busd() is None:
+            return None
+        reply = self._busd_rpc_fast({'op': 'get_monitor'}, timeout=1.)
+        if (not reply or not isinstance(reply.get('motors'), dict)
+                or not isinstance(reply.get('cfs'), dict)):
+            return None
+        if not reply.get('enabled'):
+            if getattr(self, '_monitor_wanted', False):
+                self.configure_busd_monitor()
+            return None
+        return reply
+
+    def get_cached_protections(self, max_age):
+        """Return {motor_name: detail_or_None} for RS485 bus motors from ONE
+        k2busd get_monitor lookup when fresh within max_age seconds, or None
+        if the monitor cache is inactive."""
+        snap = self.get_busd_monitor()
+        if snap is None or int(snap.get('fault_interval_ms') or 0) <= 0:
+            return None
+        max_age_ms = max(0., float(max_age)) * 1000.
+        motors_snap = snap.get('motors') or {}
+        out = {}
+        for name, addr in getattr(self, 'bus_motors', ()):
+            entry = motors_snap.get(name)
+            if not isinstance(entry, dict) or entry.get('addr') != addr:
+                continue
+            prot = entry.get('protection')
+            failures = int(entry.get('protection_failures') or 0)
+            attempt_age = entry.get('protection_attempt_age_ms')
+            if (isinstance(prot, dict) and failures == 0
+                    and prot.get('raw')
+                    and float(prot.get('age_ms', 1e12)) <= max_age_ms):
+                try:
+                    raw = bytes.fromhex(prot['raw'])
+                    frame = proto.parse_frame(raw)
+                    if proto.reply_problem(
+                            raw, addr, proto.FUNC_PROTECTION) is None:
+                        detail = proto.decode_protection(frame)
+                        detail['raw'] = raw.hex(' ')
+                        self.last_faults[name] = detail
+                        out[name] = detail
+                except ValueError:
+                    pass
+            elif (failures > 0 and attempt_age is not None
+                  and float(attempt_age) <= max_age_ms):
+                out[name] = None
+        return out or None
 
     def _read_frame(self, timeout, read_len, match=None):
         # Poll between reactor pauses rather than block in a serial read: a
@@ -884,6 +1076,7 @@ class K2MotorBus:
             self.wake_motors()
         if self.cfs_detect:
             self.address_cfs()
+        self.configure_busd_monitor()
         if self.temp_sensors and self.motors_ready:
             try:
                 self.read_temps()
@@ -1178,6 +1371,8 @@ class K2MotorBus:
         for msg in self.param_override_warnings:
             logging.warning("k2_motor_bus: %s", msg)
             self.gcode.respond_raw("!! Motor param override: %s" % (msg,))
+        if self.motors_ready:
+            self.configure_busd_monitor()
         return self.motors_ready
 
     def _wake_once(self):
@@ -1477,27 +1672,62 @@ class K2MotorBus:
                              for v in values)))
         return base
 
-    def read_temps(self):
+    def _record_temp(self, name, temp):
         temp_sensors = getattr(self, 'temp_sensors', {})
+        self.temps[name] = temp
+        sensor = temp_sensors.get(name)
+        if sensor is not None:
+            sensor.note(temp)
+        if temp > self.temp_warn and name not in self._temp_hot:
+            self._temp_hot.add(name)
+            msg = ("Motor %s controller MCU at %.0f C (warning above "
+                   "%.0f C, firmware limit %.0f C)"
+                   % (name.upper(), temp, self.temp_warn,
+                      proto.MCU_TEMP_MAX))
+            logging.warning("k2_motor_bus: %s", msg)
+            self.gcode.respond_raw("!! %s" % (msg,))
+        elif temp < self.temp_warn - TEMP_HYSTERESIS:
+            self._temp_hot.discard(name)
+
+    def read_temps(self):
         for name in self.motor_names():
             temp = self.read_temp(name)
             if temp is None:
                 continue
-            self.temps[name] = temp
-            sensor = temp_sensors.get(name)
-            if sensor is not None:
-                sensor.note(temp)
-            if temp > self.temp_warn and name not in self._temp_hot:
-                self._temp_hot.add(name)
-                msg = ("Motor %s controller MCU at %.0f C (warning above "
-                       "%.0f C, firmware limit %.0f C)"
-                       % (name.upper(), temp, self.temp_warn,
-                          proto.MCU_TEMP_MAX))
-                logging.warning("k2_motor_bus: %s", msg)
-                self.gcode.respond_raw("!! %s" % (msg,))
-            elif temp < self.temp_warn - TEMP_HYSTERESIS:
-                self._temp_hot.discard(name)
+            self._record_temp(name, temp)
         return dict(self.temps)
+
+    def _read_temps_cached(self, max_age):
+        """Read RS485 motor temperatures from ONE k2busd get_monitor lookup
+        plus extruder 'e' over nozzle_mcu. Returns True if served from
+        k2busd's monitor cache, False to fall back to synchronous reads."""
+        snap = self.get_busd_monitor()
+        if snap is None or int(snap.get('temp_interval_ms') or 0) <= 0:
+            return False
+        max_age_ms = max(0., float(max_age)) * 1000.
+        motors_snap = snap.get('motors') or {}
+        cached = {}
+        for name, addr in getattr(self, 'bus_motors', ()):
+            entry = motors_snap.get(name)
+            if not isinstance(entry, dict) or entry.get('addr') != addr:
+                continue
+            tinfo = entry.get('temp')
+            failures = int(entry.get('temp_failures') or 0)
+            attempt_age = entry.get('temp_attempt_age_ms')
+            if (isinstance(tinfo, dict) and failures == 0
+                    and tinfo.get('temp_c') is not None
+                    and float(tinfo.get('age_ms', 1e12)) <= max_age_ms):
+                cached[name] = round(float(tinfo['temp_c']), 1)
+            elif (failures > 0 and attempt_age is not None
+                  and float(attempt_age) <= max_age_ms):
+                cached[name] = None
+        if not cached:
+            return False
+        for name in self.motor_names():
+            temp = cached[name] if name in cached else self.read_temp(name)
+            if temp is not None:
+                self._record_temp(name, temp)
+        return True
 
     def _bus_quiet(self, eventtime):
         if getattr(self, 'stall_armed', False):
@@ -1516,7 +1746,10 @@ class K2MotorBus:
         if not self._bus_quiet(eventtime):
             return eventtime + 1.
         try:
-            self.read_temps()
+            max_age = max(2. * float(self.temp_poll_interval), 5.)
+            if not (self._busd() is not None
+                    and self._read_temps_cached(max_age)):
+                self.read_temps()
         except Exception:
             logging.exception("k2_motor_bus: temperature poll failed")
         return self.reactor.monotonic() + self.temp_poll_interval

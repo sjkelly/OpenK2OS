@@ -203,6 +203,42 @@ class ModuleTest(unittest.TestCase):
         mod.cmd_BELT_TENSION(gcmd)
         self.assertIn("MAINTENANCE_DONE ITEM=belt_tensioning", scripts)
 
+    def test_axis_switch_pauses_and_only_reads_enable_retry(self):
+        pauses = []
+        reactor = types.SimpleNamespace(
+            monotonic=lambda: 10.0,
+            pause=lambda t: pauses.append(round(t - 10.0, 4)),
+        )
+        gcode = types.SimpleNamespace(
+            register_command=lambda *a, **k: None,
+            run_script_from_command=lambda s: None,
+        )
+        printer = types.SimpleNamespace(
+            get_reactor=lambda: reactor,
+            lookup_object=lambda n, d=None: gcode if n == 'gcode' else d,
+            register_event_handler=lambda *a: None,
+            command_error=Exception,
+        )
+        mod = bt.K2BeltTension(FakeConfig(printer))
+        retries = []
+        base_bus = FakeBus()
+
+        def tracking_xfer(addr, payload, **kw):
+            retries.append((addr, payload[1], kw.get('retry')))
+            return base_bus.xfer(addr, payload, **kw)
+
+        mod.bus = types.SimpleNamespace(xfer=tracking_xfer)
+        mod.read('x')
+        self.assertEqual(pauses, [])
+        mod.read('y')
+        self.assertIn(0.008, pauses)
+        mod.move('y', 1, 2)
+        for _addr, func, retry in retries:
+            if func == bt.FUNC_MOVE:
+                self.assertFalse(retry)
+            else:
+                self.assertTrue(retry)
+
 
 if __name__ == "__main__":
     unittest.main()

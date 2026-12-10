@@ -6,8 +6,9 @@ use std::sync::Arc;
 
 use k2busd::bus::{BusController, CheckMode, VERSION};
 use k2busd::client::{
-    ctl_close, ctl_faults, ctl_param_read, ctl_param_write, ctl_ping, ctl_quiet, ctl_stats,
-    ctl_temps, ctl_xfer, parse_addr, parse_bool_word, parse_mode, parse_u8_id, CtlXferArgs,
+    ctl_close, ctl_configure_monitor, ctl_faults, ctl_monitor, ctl_param_read, ctl_param_write,
+    ctl_ping, ctl_quiet, ctl_stats, ctl_temps, ctl_xfer, parse_addr, parse_bool_word, parse_mode,
+    parse_u8_id, CtlXferArgs,
 };
 use k2busd::proto::{default_param_type, parse_param_type, ParamType};
 use k2busd::server::{bind_unix_socket, serve, StopPipe, DEFAULT_SOCKET_PATH};
@@ -36,6 +37,7 @@ USAGE:
   k2busd [serve] [--serial /dev/ttyS5] [--baud 230400] [--socket /var/run/k2busd.sock] [--verbose]
   k2busd ctl [--socket /var/run/k2busd.sock] ping
   k2busd ctl [--socket /var/run/k2busd.sock] stats
+  k2busd ctl [--socket /var/run/k2busd.sock] monitor [on|off]
   k2busd ctl [--socket /var/run/k2busd.sock] close
   k2busd ctl [--socket /var/run/k2busd.sock] quiet <on|off> [--ttl-ms MS]
   k2busd ctl [--socket /var/run/k2busd.sock] xfer <addr> <hex> [OPTIONS]
@@ -229,7 +231,7 @@ fn run_ctl(args: &[String]) -> Result<(), String> {
         .map(|s| s.as_str())
         .ok_or_else(|| {
             format!(
-                "missing ctl subcommand (ping|stats|xfer|quiet|close|faults|temps|param)\n\n{}",
+                "missing ctl subcommand (ping|stats|monitor|xfer|quiet|close|faults|temps|param)\n\n{}",
                 usage()
             )
         })?;
@@ -237,6 +239,13 @@ fn run_ctl(args: &[String]) -> Result<(), String> {
     let resp = match sub {
         "ping" => ctl_ping(&socket)?,
         "stats" => ctl_stats(&socket)?,
+        "monitor" => match positional.get(1) {
+            None => ctl_monitor(&socket)?,
+            Some(word) => {
+                let enabled = parse_bool_word(word)?;
+                ctl_configure_monitor(&socket, &serde_json::json!({"enabled": enabled}))?
+            }
+        },
         "close" => ctl_close(&socket)?,
         "quiet" => {
             let val = positional

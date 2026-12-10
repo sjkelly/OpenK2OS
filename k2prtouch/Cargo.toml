@@ -1,0 +1,12 @@
+[package]
+name = "k2prtouch"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-dependency no_std C-ABI accelerator for K2 PRTouch HX711 zip decode, IIR/triplet filter, 9-rule trigger cascade, and LIS2DW sample unpacking"
+
+[lib]
+name = "k2prtouch"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]

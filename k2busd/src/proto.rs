@@ -12,6 +12,13 @@ pub const PACK_HEAD: u8 = 0xF7;
 pub const PACK_LEN_MIN: u8 = 3; // status + func + crc
 pub const MOTOR_ADDR_MIN: u8 = 0x81;
 pub const MOTOR_ADDR_MAX: u8 = 0x8F;
+pub const TENSIONER_ADDR_X: u8 = 0x21;
+pub const TENSIONER_ADDR_Y: u8 = 0x22;
+/// Belt-tensioner MCUs (`0x21`/`0x22`) use a ~4.5 ms UART idle end-of-frame
+/// timer to reset their RX buffer after hearing another device's reply on the
+/// shared RS485 bus. Enforce an 8 ms idle gap when switching from any other
+/// bus address to a tensioner.
+pub const TENSIONER_TURNAROUND_MS: u64 = 8;
 pub const FUNC_SYS_PARAM: u8 = 0x06;
 pub const FUNC_FLASH_PARAM: u8 = 0x07;
 pub const FUNC_GET: u8 = 0x08;
@@ -96,6 +103,11 @@ pub fn is_motor_addr(addr: u8) -> bool {
     (MOTOR_ADDR_MIN..=MOTOR_ADDR_MAX).contains(&addr)
 }
 
+#[inline]
+pub fn is_tensioner_addr(addr: u8) -> bool {
+    addr == TENSIONER_ADDR_X || addr == TENSIONER_ADDR_Y
+}
+
 pub fn build_frame(addr: u8, payload: &[u8]) -> Result<Vec<u8>, String> {
     if payload.len() > 254 {
         return Err(format!(
@@ -122,16 +134,19 @@ pub fn check_crc(frame: &[u8]) -> bool {
 /// Function byte the reply must echo, or `None` when not checked (e.g. CFS).
 #[inline]
 pub fn request_func(addr: u8, payload: &[u8]) -> Option<u8> {
-    if is_motor_addr(addr) && payload.len() >= 2 {
+    if (is_motor_addr(addr) || is_tensioner_addr(addr)) && payload.len() >= 2 {
         Some(payload[1])
     } else {
         None
     }
 }
 
-/// Whether a request is a side-effect-free motor read eligible for automatic retry.
+/// Whether a request is a side-effect-free read eligible for automatic retry.
 #[inline]
 pub fn is_read_request(addr: u8, payload: &[u8]) -> bool {
+    if is_tensioner_addr(addr) && payload.len() >= 2 && payload[0] == 0x00 {
+        return matches!(payload[1], 0x00 | 0x02 | 0x06);
+    }
     if !is_motor_addr(addr) || payload.len() < 3 {
         return false;
     }

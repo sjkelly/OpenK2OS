@@ -41,6 +41,7 @@ import math
 
 from . import mcu_protocol as proto
 from . import filter as _filter
+from . import _native
 
 
 # -- contact-detection rule constants -------------------------------------
@@ -243,6 +244,24 @@ class PressureSampler:
         See upstream prtouch.py for the original implementation. Behaviour is
         intended to be byte-identical for the same input sequence.
         """
+        if _native is not None and _native.is_available():
+            res = _native.check_trigger(
+                arg_index,
+                fit_vals,
+                unfit_vals,
+                self.cfg.pi_count,
+                self.filter.lft_k1_oft,
+                min_hold,
+                max_hold,
+            )
+            if res is not None:
+                return res
+        return self._py_check_trigger(
+            arg_index, fit_vals, unfit_vals, min_hold, max_hold
+        )
+
+    def _py_check_trigger(self, arg_index, fit_vals, unfit_vals, min_hold, max_hold):
+        """Pure-Python reference implementation of the 9-rule trigger cascade."""
         pi_count = self.cfg.pi_count
 
         # Rule 2: out-max-run at end of window

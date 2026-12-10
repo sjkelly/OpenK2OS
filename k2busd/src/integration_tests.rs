@@ -662,3 +662,171 @@ fn daemon_blocks_unsafe_writes_and_serves_ctl_param_faults_temps() {
     m.join().unwrap();
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn background_monitor_polls_over_pty_yields_to_foreground_and_halts_on_quiet() {
+    use crate::client::{ctl_configure_monitor, ctl_monitor};
+    use serde_json::json;
+    use std::sync::Mutex;
+
+    let dir = temp_dir("monitor-pty");
+    let sock = dir.join("k2busd.sock");
+    let pty = Arc::new(PtyPair::open().expect("openpty"));
+    let mut daemon = RunningDaemon::start(&pty.slave_path, sock.clone());
+
+    // Default startup: monitor disabled, zero bus frames
+    let m0 = ctl_monitor(&sock).unwrap();
+    assert_eq!(m0["ok"], true);
+    assert_eq!(m0["enabled"], false);
+    assert_eq!(ctl_stats(&sock).unwrap()["tx_frames"], 0);
+
+    let stop_m = Arc::new(AtomicBool::new(false));
+    let stop_cl = Arc::clone(&stop_m);
+    let pty_cl = Arc::clone(&pty);
+    let wire_tx = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+    let wire_cl = Arc::clone(&wire_tx);
+    let inject_x_fault = Arc::new(AtomicBool::new(false));
+    let fault_cl = Arc::clone(&inject_x_fault);
+
+    let responder = thread::spawn(move || {
+        while !stop_cl.load(Ordering::Acquire) {
+            let Some(req) = pty_cl.read_frame(Duration::from_millis(25)) else {
+                continue;
+            };
+            wire_cl.lock().unwrap().push(req.clone());
+            // Simulate ~5ms RS485 wire + controller turnaround
+            thread::sleep(Duration::from_millis(5));
+            let addr = req[1];
+            let func = req[4];
+            let sub = req.get(5).copied().unwrap_or(0);
+            let rep = if addr == 0x01 {
+                // CFS measuring (ff 0a) or 001008
+                proto::build_frame(0x01, &[0x00, func, 25, 42, 0x00, 0x02, 0x01, 0x01]).unwrap()
+            } else if func == 0x0C && sub == 0x0B {
+                if addr == 0x81 && fault_cl.load(Ordering::Acquire) {
+                    proto::build_frame(addr, &[0x02, 0x0C, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).unwrap()
+                } else {
+                    proto::build_frame(addr, &[0x00, 0x0C, 0, 0, 0, 0, 0, 0, 0, 0]).unwrap()
+                }
+            } else if func == 0x08 && sub == 0x11 {
+                let temp = 42.0_f32 + ((addr - 0x81) as f32) * 1.5;
+                let mut p = vec![0x00, 0x08];
+                p.extend_from_slice(&temp.to_le_bytes());
+                proto::build_frame(addr, &p).unwrap()
+            } else {
+                proto::build_frame(addr, &[0x00, func, sub]).unwrap()
+            };
+            pty_cl.write_all(&rep);
+        }
+    });
+
+    // Enable background polling for 4 motors + CFS
+    let ack = ctl_configure_monitor(
+        &sock,
+        &json!({
+            "enabled": true,
+            "motors": [
+                {"name": "x", "addr": 0x81},
+                {"name": "y", "addr": 0x82},
+                {"name": "z", "addr": 0x83},
+                {"name": "z1", "addr": 0x84}
+            ],
+            "fault_interval_ms": 60,
+            "temp_interval_ms": 90,
+            "cfs_addr": 1,
+            "cfs_interval_ms": 70,
+            "cfs_cmds": ["ff0a", "001008"]
+        }),
+    )
+    .unwrap();
+    assert_eq!(ack["ok"], true);
+    assert_eq!(ack["enabled"], true);
+
+    // Wait until initial cycle populates all 4 motors + 2 CFS cmds
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut snap = ctl_monitor(&sock).unwrap();
+    while Instant::now() < deadline {
+        snap = ctl_monitor(&sock).unwrap();
+        let all_motors = ["x", "y", "z", "z1"].iter().all(|m| {
+            !snap["motors"][m]["protection"].is_null() && !snap["motors"][m]["temp"].is_null()
+        });
+        let all_cfs = snap["cfs"]["replies"].get("ff0a").is_some()
+            && snap["cfs"]["replies"].get("001008").is_some();
+        if all_motors && all_cfs {
+            break;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert!(!snap["motors"]["x"]["protection"].is_null());
+    assert_eq!(snap["motors"]["x"]["temp"]["temp_c"], 42.0);
+    assert_eq!(snap["motors"]["z1"]["temp"]["temp_c"], 46.5);
+    assert!(snap["cfs"]["replies"]["ff0a"].as_str().is_some());
+    assert!(snap["cfs"]["replies"]["001008"].as_str().is_some());
+
+    // Verify get_monitor RAM lookup latency (< 1 ms over real Unix socket)
+    let t0 = Instant::now();
+    let fast_snap = ctl_monitor(&sock).unwrap();
+    let elapsed = t0.elapsed();
+    assert_eq!(fast_snap["ok"], true);
+    assert!(
+        elapsed < Duration::from_millis(5),
+        "get_monitor took {:?}",
+        elapsed
+    );
+
+    // Foreground xfer preempts cleanly while background polling is active
+    let fg_t0 = Instant::now();
+    let fg = ctl_xfer(
+        &sock,
+        &CtlXferArgs {
+            addr: 0x81,
+            payload_hex: "001102".into(),
+            read_len: 64,
+            timeout_ms: 200,
+            mode: CheckMode::Strict,
+            retry: Some(false),
+            force: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(fg["ok"], true);
+    assert!(
+        fg_t0.elapsed() < Duration::from_millis(40),
+        "foreground xfer delayed behind background cycle: {:?}",
+        fg_t0.elapsed()
+    );
+
+    // Quiet mode immediately halts all background monitor TX frames on the wire
+    ctl_quiet(&sock, true, Some(5000)).unwrap();
+    // Allow any single in-flight ~5ms frame to finish draining
+    thread::sleep(Duration::from_millis(20));
+    let count_at_quiet = wire_tx.lock().unwrap().len();
+    thread::sleep(Duration::from_millis(140));
+    assert_eq!(
+        wire_tx.lock().unwrap().len(),
+        count_at_quiet,
+        "zero background TX frames allowed while set_quiet is active"
+    );
+
+    // Inject motor X tracking fault and release quiet mode -> picked up automatically
+    inject_x_fault.store(true, Ordering::Release);
+    ctl_quiet(&sock, false, None).unwrap();
+    let dl2 = Instant::now() + Duration::from_secs(2);
+    loop {
+        let s = ctl_monitor(&sock).unwrap();
+        if s["motors"]["x"]["protection"]["has_error"] == true {
+            assert_eq!(
+                s["motors"]["x"]["protection"]["errors"][0],
+                "excessive position tracking error"
+            );
+            break;
+        }
+        assert!(Instant::now() < dl2, "fault not observed after quiet off");
+        thread::sleep(Duration::from_millis(15));
+    }
+
+    stop_m.store(true, Ordering::Release);
+    daemon.stop();
+    responder.join().unwrap();
+    let _ = fs::remove_dir_all(&dir);
+}

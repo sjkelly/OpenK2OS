@@ -3,7 +3,10 @@ resolver = "2"
 members = [
   "k2busd",
   "k2cam",
+  "k2fast",
+  "k2gcode",
   "k2pa",
+  "k2prtouch",
   "k2vision",
 ]
 
@@ -13,7 +16,7 @@ edition = "2021"
 license = "GPL-3.0-or-later"
 
 [profile.release]
-opt-level = 2
+opt-level = 3
 lto = true
 codegen-units = 1
 panic = "abort"

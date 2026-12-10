@@ -311,7 +311,8 @@ class RequestMappingTest(SocketTestCase):
         bus = make_bus(self.path)
         bus.xfer(0x81, (0x00, 0x0c, 0x05), timeout=.05)     # clear: no retry
         bus.xfer(0x01, [0xff, 0x10, 0x01], read_len=260, timeout=30.)
-        bus.xfer(0x21, [0x00, 6], check=True)                # belt tensioner
+        bus.xfer(0x21, [0x00, 6], check=True)                # belt tensioner read: retry
+        bus.xfer(0x21, [0x00, 8, 1, 0, 0, 0, 5], check=True) # belt tensioner move: no retry
         bus.xfer(0x81, STATUS, check=False)                  # raw
         bus.xfer(0x81, STATUS, 1024, 2., check=True, retry=False)
         log_bus = make_bus(self.path, reply_check='log')
@@ -321,6 +322,7 @@ class RequestMappingTest(SocketTestCase):
         self.assertEqual(got, [
             (0x81, 'strict', False, 50, 64),
             (0x01, 'strict', False, 30000, 260),
+            (0x21, 'strict', True, 200, 64),
             (0x21, 'strict', False, 200, 64),
             (0x81, 'off', False, 200, 64),
             (0x81, 'strict', False, 2000, 1024),

@@ -19,12 +19,18 @@
             overlays = [ (import rust-overlay) ];
           }));
 
-      # Workspace crates cross-compiled into static ARMv7 Cortex-A7 musl binaries:
-      #   k2busd   -> RS485 motor-bus daemon (/dev/ttyS5)
-      #   k2cam    -> V4L2 H.264 -> WebRTC WHEP camera daemon
-      #   k2pa     -> PA calibration math CLI (no NumPy in klippy)
-      #   k2vision -> Nozzle-camera capture & optical calibration CLI
-      k2RustCrates = [ "k2busd" "k2cam" "k2pa" "k2vision" ];
+      # Workspace crates cross-compiled into static ARMv7 Cortex-A7 musl binaries
+      # and ARMv7 glibc CFFI shared libraries:
+      #   k2busd    -> RS485 motor/CFS daemon & background poller (/dev/ttyS5)
+      #   k2cam     -> V4L2 H.264 -> WebRTC WHEP camera daemon
+      #   k2gcode   -> Streaming G-code object preprocessor for Moonraker
+      #   k2pa      -> PA & Welch FFT input-shaper solver CLI (no NumPy in klippy)
+      #   k2vision  -> Nozzle-camera capture & optical calibration CLI
+      #   k2fast    -> CPU1 CFFI motion, arc, bed-mesh & lookahead accelerator (.so)
+      #   k2prtouch -> CPU1 CFFI PRTouch strain-gauge & LIS2DW accelerator (.so)
+      k2RustBinCrates = [ "k2busd" "k2cam" "k2gcode" "k2pa" "k2vision" ];
+      k2RustLibCrates = [ "k2fast" "k2prtouch" ];
+      k2RustCrates = k2RustBinCrates ++ k2RustLibCrates;
       workspaceVersion = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).workspace.package.version;
 
       mkHelpers = pkgs:
@@ -56,6 +62,7 @@
 
           pythonTestEnv = pkgs.python3.withPackages (ps: [
             ps.cffi
+            ps.greenlet
             ps.pillow
             ps.jinja2
             ps.pyserial
@@ -105,6 +112,7 @@
                       (dir + "/Cargo.toml")
                       (dir + "/src")
                       (fs.maybeMissing (dir + "/build.rs"))
+                      (fs.maybeMissing (dir + "/exports.map"))
                     ]
                     ++ pkgs.lib.optionals includeTests [
                       (fs.maybeMissing (dir + "/tests"))
@@ -133,7 +141,8 @@
           fs = pkgs.lib.fileset;
           helpers = mkHelpers pkgs;
 
-          # Build and ABI-verify all 4 static ARMv7 Cortex-A7 musl binaries in one derivation.
+          # Build and ABI-verify all 5 static ARMv7 Cortex-A7 musl binaries and
+          # 2 ARMv7 glibc CFFI shared libraries in one derivation.
           k2-bins = helpers.rustPlatform.buildRustPackage {
             pname = "k2-openklipper-bins";
             version = workspaceVersion;
@@ -144,6 +153,7 @@
               helpers.zigArmMuslCc
               helpers.zigArmMuslCxx
               helpers.zigArmMuslAr
+              pkgs.zig
               pkgs.cmake
               pkgs.gnumake
               pkgs.python3
@@ -154,7 +164,7 @@
             doCheck = false;
 
             CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_LINKER = "${helpers.zigArmMuslCc}/bin/zig-arm-musl-cc";
-            CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_RUSTFLAGS = "-C target-feature=+crt-static -C link-self-contained=no";
+            CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_RUSTFLAGS = "-C target-cpu=cortex-a7 -C target-feature=+crt-static -C link-self-contained=no";
             CC_armv7_unknown_linux_musleabihf = "${helpers.zigArmMuslCc}/bin/zig-arm-musl-cc";
             CXX_armv7_unknown_linux_musleabihf = "${helpers.zigArmMuslCxx}/bin/zig-arm-musl-cxx";
             AR_armv7_unknown_linux_musleabihf = "${helpers.zigArmMuslAr}/bin/zig-arm-musl-ar";
@@ -165,16 +175,59 @@
               export HOME="$TMPDIR"
               export ZIG_GLOBAL_CACHE_DIR="$TMPDIR/zig-global"
               export ZIG_LOCAL_CACHE_DIR="$TMPDIR/zig-local"
-              cargo build --release --offline --workspace --target armv7-unknown-linux-musleabihf
+              cargo build --release --offline --bins --target armv7-unknown-linux-musleabihf
+
+              mkdir -p "$TMPDIR/cffi-libs"
+              for lib in ${pkgs.lib.concatStringsSep " " k2RustLibCrates}; do
+                CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_RUSTFLAGS="" \
+                  cargo rustc --release --offline -p "$lib" \
+                  --target armv7-unknown-linux-musleabihf \
+                  --crate-type staticlib \
+                  -- -C target-cpu=cortex-a7 -C relocation-model=pic
+                zig cc \
+                  -target arm-linux-gnueabihf.2.28 \
+                  -mcpu=cortex_a7 \
+                  -O3 -shared -fPIC \
+                  -Wl,-s -Wl,--gc-sections \
+                  -Wl,--version-script="$lib/exports.map" \
+                  -Wl,--whole-archive "target/armv7-unknown-linux-musleabihf/release/lib''${lib}.a" -Wl,--no-whole-archive \
+                  -o "$TMPDIR/cffi-libs/lib''${lib}.so" \
+                  -lm -lc
+              done
               runHook postBuild
             '';
 
             installPhase = ''
               runHook preInstall
-              for bin in ${pkgs.lib.concatStringsSep " " k2RustCrates}; do
+              for bin in ${pkgs.lib.concatStringsSep " " k2RustBinCrates}; do
                 install -Dm755 "target/armv7-unknown-linux-musleabihf/release/$bin" "$out/bin/$bin"
               done
               python3 ${./nix/verify-arm-musl.py} "$out"/bin/*
+
+              for lib in ${pkgs.lib.concatStringsSep " " k2RustLibCrates}; do
+                install -Dm755 "$TMPDIR/cffi-libs/lib''${lib}.so" "$out/lib/lib''${lib}.so"
+              done
+              python3 - "$out/lib"/lib*.so <<'PY'
+              import re, subprocess, sys
+              allowed = {"libc.so.6", "libm.so.6", "libpthread.so.0", "ld-linux-armhf.so.3"}
+              for so in sys.argv[1:]:
+                  hdr = subprocess.check_output(["readelf", "-h", so], text=True)
+                  for pat in (r"Class:\s+ELF32", r"Type:\s+DYN", r"Machine:\s+ARM", r"hard-float ABI"):
+                      if not re.search(pat, hdr):
+                          sys.exit(f"ABI FAIL ({pat}) in {so}:\n{hdr}")
+                  dyn = subprocess.check_output(["readelf", "-d", so], text=True)
+                  needed = set(re.findall(r"\(NEEDED\)\s+Shared library:\s+\[([^\]]+)\]", dyn))
+                  if not needed <= allowed:
+                      sys.exit(f"ABI FAIL: disallowed NEEDED {needed - allowed} in {so}")
+                  ver = subprocess.check_output(["readelf", "--version-info", so], text=True)
+                  for maj, min_ in re.findall(r"GLIBC_(\d+)\.(\d+)", ver):
+                      if (int(maj), int(min_)) > (2, 29):
+                          sys.exit(f"ABI FAIL: GLIBC_{maj}.{min_} > 2.29 in {so}")
+                  syms = subprocess.check_output(["readelf", "-Ws", "--dyn-syms", so], text=True)
+                  if "rust_eh_personality" in syms or "_Unwind_Resume" in syms:
+                      sys.exit(f"ABI FAIL: leaked unwind symbol in {so}")
+                  print(f"ABI CHECK PASS (ARMv7 CFFI DYN): {so}")
+              PY
               runHook postInstall
             '';
           };
@@ -242,7 +295,7 @@
                 zig cc \
                   -target arm-linux-gnueabihf.2.28 \
                   -mcpu=cortex_a7 \
-                  -Wall -Wno-unknown-attributes -g -O2 -shared -fPIC \
+                  -Wall -Wno-unknown-attributes -g -O2 -flto -shared -fPIC \
                   $SRCS \
                   -o "$TMPDIR/out/c_helper.so" \
                   -lm -lpthread
@@ -417,6 +470,8 @@
               p.write_text(s, encoding="utf-8")
               PY
 
+              python3 ${./nix/patch-moonraker-k2gcode.py} "$out/moonraker/components/file_manager/metadata.py"
+
               python3 -m compileall -q "$out/moonraker"
               find "$out/moonraker" -name '__pycache__' -type d -exec rm -rf {} +
               runHook postInstall
@@ -449,14 +504,18 @@
                 --out "$out" \
                 --c-helper "${c-helper}/lib/c_helper.so" \
                 --bins-dir "${k2-bins}/bin" \
+                --libs-dir "${k2-bins}/lib" \
                 --mainsail "${mainsail}" \
                 --moonraker "${moonraker}"
 
               for f in \
                 k2busd/k2busd \
                 k2cam/k2cam \
+                k2gcode/k2gcode \
                 k2pa/k2pa \
                 k2vision/k2vision \
+                k2fast/libk2fast.so \
+                k2prtouch/libk2prtouch.so \
                 klippy/chelper/c_helper.so \
                 moonraker/moonraker/moonraker.py; do
                 if [ ! -x "$out/$f" ]; then
@@ -541,25 +600,33 @@
               runHook preBuild
               unset AWS_LC_SYS_USE_SYSTEM
               cargo test --workspace --offline
-              cargo build --workspace --offline --bins
+              cargo build --workspace --offline
               runHook postBuild
             '';
 
             installPhase = ''
               runHook preInstall
-              for bin in ${pkgs.lib.concatStringsSep " " k2RustCrates}; do
+              for bin in ${pkgs.lib.concatStringsSep " " k2RustBinCrates}; do
                 install -Dm755 "target/debug/$bin" "$out/bin/$bin"
+              done
+              for lib in ${pkgs.lib.concatStringsSep " " k2RustLibCrates}; do
+                install -Dm755 "target/debug/lib''${lib}.so" "$out/lib/lib''${lib}.so"
               done
               runHook postInstall
             '';
           };
 
-          hostBinEnv = pkgs.lib.listToAttrs (map
+          hostBinEnv = (pkgs.lib.listToAttrs (map
             (name: {
               name = "${pkgs.lib.toUpper name}_BIN";
               value = "${rust-tests}/bin/${name}";
             })
-            k2RustCrates);
+            k2RustBinCrates)) // (pkgs.lib.listToAttrs (map
+            (name: {
+              name = "${pkgs.lib.toUpper name}_LIB";
+              value = "${rust-tests}/lib/lib${name}.so";
+            })
+            k2RustLibCrates));
         in
         {
           inherit rust-tests;

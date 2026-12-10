@@ -68,6 +68,8 @@ class HarkSafety:
         self.homing = 0
         self.homing_changed = 0.
         self.need_clear = False
+        self._fresh_clear = False
+        self._last_clear_time = None
         self.printer.register_event_handler("homing:home_rails_begin",
                                             self._homing_begin)
         self.printer.register_event_handler("homing:home_rails_end",
@@ -92,6 +94,11 @@ class HarkSafety:
         self.part_fan = self.printer.lookup_object('fan', None)
         self.hotend_fan = self.printer.lookup_object('heater_fan hotend_fan',
                                                      None)
+        if (self.bus is not None
+                and hasattr(self.bus, 'configure_busd_monitor')
+                and hasattr(self.reactor, 'register_callback')):
+            self.reactor.register_callback(
+                lambda _et: self.bus.configure_busd_monitor())
         self.reactor.register_timer(self._poll, self.reactor.NOW)
 
     # --- polling -------------------------------------------------------
@@ -205,8 +212,24 @@ class HarkSafety:
     def _check_motors(self, eventtime):
         if self.bus is None:
             return
+        cached = None
+        if getattr(self, '_fresh_clear', False):
+            self._fresh_clear = False
+        elif hasattr(self.bus, 'get_cached_protections'):
+            max_age = 2. * float(getattr(self, 'poll_interval', 3.))
+            last_clear = getattr(self, '_last_clear_time', None)
+            if last_clear is not None and eventtime >= last_clear:
+                max_age = min(max_age, max(0., eventtime - last_clear))
+            if max_age > 0.:
+                try:
+                    cached = self.bus.get_cached_protections(max_age)
+                except Exception as e:
+                    logging.info("hark_safety: monitor lookup failed: %s", e)
         for name in self.bus.motor_names():
-            detail = self._status(name)
+            if cached is not None and name != 'e' and name in cached:
+                detail = cached[name]
+            else:
+                detail = self._status(name)
             self._note_status(name, detail)
             if detail is None:
                 continue        # no answer: never trip on a missed reply
@@ -271,6 +294,9 @@ class HarkSafety:
         except Exception:
             logging.exception("hark_safety: motor fault clear failed")
             return
+        self._fresh_clear = True
+        if getattr(self, 'reactor', None) is not None:
+            self._last_clear_time = self.reactor.monotonic()
         logging.info("hark_safety: print start motor faults before %s, "
                      "after %s", self.bus.describe_faults(before),
                      self.bus.describe_faults(after))

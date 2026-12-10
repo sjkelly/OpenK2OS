@@ -2,9 +2,10 @@
 """Assemble the K2-OpenKlipper runtime application tree (/opt/k2-openklipper).
 
 Combines upstream Klipper + patches/klipper + k2-extras + c_helper.so,
-Moonraker, Hark Mainsail, Klipper configs, and the 4 static ARMv7 Rust
-binaries (k2busd, k2cam, k2pa, k2vision). Works both locally and inside
-a read-only Nix sandbox.
+Moonraker, Hark Mainsail, Klipper configs, the 5 static ARMv7 Rust
+binaries (k2busd, k2cam, k2gcode, k2pa, k2vision), and the 2 ARMv7 Rust
+CFFI shared libraries (libk2fast.so, libk2prtouch.so). Works both locally
+and inside a read-only Nix sandbox.
 """
 
 import argparse
@@ -22,7 +23,11 @@ ROOT_FILES = (
     "COPYING",
 )
 
-NATIVE_BINS = ("k2busd", "k2cam", "k2pa", "k2vision")
+NATIVE_BINS = ("k2busd", "k2cam", "k2gcode", "k2pa", "k2vision")
+NATIVE_LIBS = (
+    ("k2fast", "libk2fast.so"),
+    ("k2prtouch", "libk2prtouch.so"),
+)
 
 
 def make_writable(path: Path) -> None:
@@ -200,10 +205,17 @@ def main() -> int:
     ap.add_argument(
         "--bins-dir",
         default=None,
-        help="Directory containing prebuilt binaries (k2busd, k2cam, k2pa, k2vision)",
+        help="Directory containing prebuilt binaries (k2busd, k2cam, k2gcode, k2pa, k2vision)",
+    )
+    ap.add_argument(
+        "--libs-dir",
+        default=None,
+        help="Directory containing prebuilt CFFI shared libraries (libk2fast.so, libk2prtouch.so)",
     )
     for bname in NATIVE_BINS:
         ap.add_argument(f"--{bname}", default=None, help=f"Prebuilt {bname} binary")
+    for ldir, lname in NATIVE_LIBS:
+        ap.add_argument(f"--{ldir}-lib", default=None, help=f"Prebuilt {lname} shared library")
     ap.add_argument("--mainsail", default=None, help="Prebuilt Mainsail dist/ directory")
     ap.add_argument("--moonraker", default=None, help="Prebuilt upstream Moonraker directory")
     ap.add_argument("--klipper-version", default=None, help="Override klippy/.version string")
@@ -255,6 +267,16 @@ def main() -> int:
             else ((bins_dir / bname).resolve() if bins_dir and (bins_dir / bname).is_file() else None)
         )
         install_binary(resolved, out_dir / bname / bname)
+
+    libs_dir = Path(args.libs_dir).resolve() if args.libs_dir else None
+    for ldir, lname in NATIVE_LIBS:
+        explicit = getattr(args, f"{ldir}_lib")
+        resolved = (
+            Path(explicit).resolve()
+            if explicit
+            else ((libs_dir / lname).resolve() if libs_dir and (libs_dir / lname).is_file() else None)
+        )
+        install_binary(resolved, out_dir / ldir / lname)
 
     k2_extras = Path(args.k2_extras).resolve() if args.k2_extras else (src_root / "k2-extras")
     c_helper = Path(args.c_helper).resolve() if args.c_helper else None

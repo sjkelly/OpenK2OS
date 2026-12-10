@@ -2,12 +2,15 @@
 //! validation, retry logic, error statistics, and homing quiet-mode guard.
 
 use std::os::fd::RawFd;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use crate::monitor::{
+    ConfigureMonitorAck, MonitorConfigPatch, MonitorController, MonitorSnapshot,
+};
 use crate::proto::{self, RejectReason};
 use crate::serial::{BusTransport, LazySerial, PollRead};
 
@@ -146,8 +149,11 @@ pub struct BusController<T: BusTransport = LazySerial> {
     serial_path: String,
     baud: u32,
     transport: Mutex<T>,
+    last_bus_io: Mutex<Option<(u8, Instant)>>,
     stats: Mutex<BusStatsInner>,
     quiet: Mutex<QuietState>,
+    monitor: MonitorController,
+    foreground_active: AtomicUsize,
     serial_open: AtomicBool,
     stop_fd: Option<RawFd>,
 }
@@ -172,11 +178,38 @@ impl<T: BusTransport> BusController<T> {
             serial_path: serial_path.into(),
             baud,
             transport: Mutex::new(transport),
+            last_bus_io: Mutex::new(None),
             stats: Mutex::new(BusStatsInner::default()),
             quiet: Mutex::new(QuietState::default()),
+            monitor: MonitorController::new(),
+            foreground_active: AtomicUsize::new(0),
             serial_open: AtomicBool::new(open),
             stop_fd,
         }
+    }
+
+    pub fn monitor(&self) -> &MonitorController {
+        &self.monitor
+    }
+
+    pub fn notify_monitor(&self) {
+        self.monitor.notify();
+    }
+
+    pub fn foreground_active(&self) -> usize {
+        self.foreground_active.load(Ordering::Acquire)
+    }
+
+    pub fn configure_monitor(
+        &self,
+        patch: MonitorConfigPatch,
+    ) -> Result<ConfigureMonitorAck, String> {
+        self.monitor.configure(patch)
+    }
+
+    pub fn get_monitor(&self) -> MonitorSnapshot {
+        let (quiet, _) = self.is_quiet();
+        self.monitor.snapshot(quiet)
     }
 
     pub fn is_quiet(&self) -> (bool, Option<u64>) {
@@ -185,8 +218,12 @@ impl<T: BusTransport> BusController<T> {
     }
 
     pub fn set_quiet(&self, quiet: bool, ttl_ms: Option<u64>) -> (bool, Option<u64>) {
-        let mut q = self.quiet.lock().unwrap();
-        q.set(quiet, ttl_ms, Instant::now())
+        let res = {
+            let mut q = self.quiet.lock().unwrap();
+            q.set(quiet, ttl_ms, Instant::now())
+        };
+        self.monitor.notify();
+        res
     }
 
     pub fn close_serial(&self) {
@@ -254,6 +291,41 @@ impl<T: BusTransport> BusController<T> {
         let attempts = if retry { 2 } else { 1 };
         let timeout = Duration::from_millis(params.timeout_ms);
 
+        let is_cfs_act = !params.background
+            && self
+                .monitor
+                .is_foreground_cfs_actuation(params.addr, &params.payload);
+        let is_motor_clear = !params.background
+            && (proto::is_motor_addr(params.addr) || params.addr == 0xFF)
+            && params.payload.as_slice() == [0x00, proto::FUNC_PROTECTION, 0x05];
+
+        struct ForegroundGuard<'a, T: BusTransport> {
+            bus: &'a BusController<T>,
+            is_cfs_act: bool,
+        }
+        impl<T: BusTransport> Drop for ForegroundGuard<'_, T> {
+            fn drop(&mut self) {
+                if self.is_cfs_act {
+                    self.bus.monitor.note_cfs_actuation();
+                }
+                self.bus.foreground_active.fetch_sub(1, Ordering::AcqRel);
+                self.bus.monitor.notify();
+            }
+        }
+
+        let _fg_guard = if !params.background {
+            self.foreground_active.fetch_add(1, Ordering::AcqRel);
+            if is_cfs_act {
+                self.monitor.note_cfs_actuation();
+            }
+            Some(ForegroundGuard {
+                bus: self,
+                is_cfs_act,
+            })
+        } else {
+            None
+        };
+
         let mut tr = self.transport.lock().unwrap();
 
         // Re-check quiet mode now that we hold the serial mutex, preventing a
@@ -275,6 +347,28 @@ impl<T: BusTransport> BusController<T> {
             return Err(format!("cannot open {}: {}", self.serial_path, e));
         }
         self.serial_open.store(tr.is_open(), Ordering::Release);
+
+        // K2 Plus belt tensioner modules (0x21/0x22) require >=5 ms of RS485
+        // bus idle after hearing another device's bytes before resetting their
+        // UART RX frame parser. Hold the transport mutex across this settle gap
+        // so background monitor polls cannot transmit into the idle window.
+        if proto::is_tensioner_addr(params.addr) {
+            let wait = {
+                let last = self.last_bus_io.lock().unwrap();
+                match *last {
+                    Some((prev_addr, ts)) if prev_addr != params.addr => {
+                        let min_gap = Duration::from_millis(proto::TENSIONER_TURNAROUND_MS);
+                        min_gap.checked_sub(ts.elapsed())
+                    }
+                    _ => None,
+                }
+            };
+            if let Some(d) = wait {
+                if !d.is_zero() {
+                    std::thread::sleep(d);
+                }
+            }
+        }
 
         let mut all_rejects = Vec::new();
         let mut retried = false;
@@ -352,6 +446,7 @@ impl<T: BusTransport> BusController<T> {
             }
 
             resp = got;
+            *self.last_bus_io.lock().unwrap() = Some((params.addr, Instant::now()));
             if !resp.is_empty() || !retry {
                 break;
             }
@@ -375,6 +470,10 @@ impl<T: BusTransport> BusController<T> {
                     all_rejects.push(w);
                 }
             }
+        }
+
+        if is_motor_clear {
+            self.monitor.invalidate_motor_protection(params.addr);
         }
 
         Ok(XferOutcome {
@@ -658,5 +757,75 @@ mod tests {
             .unwrap();
         assert!(!after.suppressed);
         assert_eq!(after.resp, healthy());
+    }
+
+    #[test]
+    fn tensioner_address_switch_waits_turnaround_and_retries_only_reads() {
+        let ver_x = proto::build_frame(0x21, &[0x00, 0x00, 0x01, 0x02, 0x03, 0x04]).unwrap();
+        let ver_y = proto::build_frame(0x22, &[0x00, 0x00, 0x01, 0x02, 0x03, 0x04]).unwrap();
+        let move_y = proto::build_frame(0x22, &[0x00, 0x08, 0x01, 0, 0, 0, 5]).unwrap();
+        // First query to 0x21 succeeds; switch to 0x22 waits >=8ms turnaround and
+        // also exercises strict read retry on an empty first response; move (0x08)
+        // must never auto-retry.
+        let tr = MockTransport::new(vec![
+            vec![ver_x.clone()],
+            vec![],
+            vec![ver_y.clone()],
+            vec![],
+            vec![move_y],
+        ]);
+        let bus = BusController::with_transport("/dev/mock", 230400, tr, None);
+
+        let out_x = bus
+            .xfer(XferParams {
+                addr: 0x21,
+                payload: vec![0x00, 0x00],
+                read_len: 64,
+                timeout_ms: 50,
+                mode: CheckMode::Strict,
+                retry: None,
+                force: false,
+                background: false,
+            })
+            .unwrap();
+        assert_eq!(out_x.resp, ver_x);
+
+        let t0 = Instant::now();
+        let out_y = bus
+            .xfer(XferParams {
+                addr: 0x22,
+                payload: vec![0x00, 0x00],
+                read_len: 64,
+                timeout_ms: 50,
+                mode: CheckMode::Strict,
+                retry: None,
+                force: false,
+                background: false,
+            })
+            .unwrap();
+        assert!(
+            t0.elapsed() >= Duration::from_millis(proto::TENSIONER_TURNAROUND_MS - 1),
+            "expected >= {}ms turnaround gap on 0x21->0x22 switch, got {:?}",
+            proto::TENSIONER_TURNAROUND_MS,
+            t0.elapsed()
+        );
+        assert!(out_y.retried);
+        assert_eq!(out_y.resp, ver_y);
+
+        // FUNC_MOVE (0x08) is non-idempotent and must NOT auto-retry
+        let out_move = bus
+            .xfer(XferParams {
+                addr: 0x22,
+                payload: vec![0x00, 0x08, 0x01, 0, 0, 0, 5],
+                read_len: 64,
+                timeout_ms: 50,
+                mode: CheckMode::Strict,
+                retry: None,
+                force: false,
+                background: false,
+            })
+            .unwrap();
+        assert!(!out_move.retried);
+        assert!(out_move.resp.is_empty());
     }
 }

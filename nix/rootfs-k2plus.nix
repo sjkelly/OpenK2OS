@@ -438,12 +438,15 @@ PY
       touch -d "2026-01-02 00:00:00 UTC" "$ROOT/opt/k2-openklipper/klippy/chelper/c_helper.so"
     fi
     # Convenience symlinks for static Rust helpers
-    for bin_rel in k2cam/k2cam k2busd/k2busd k2pa/k2pa k2vision/k2vision; do
+    for bin_rel in k2cam/k2cam k2busd/k2busd k2gcode/k2gcode k2pa/k2pa k2vision/k2vision; do
       if [ -x "$ROOT/opt/k2-openklipper/$bin_rel" ]; then
         bname=$(basename "$bin_rel")
         ln -sfn "/opt/k2-openklipper/$bin_rel" "$ROOT/usr/bin/$bname"
       fi
     done
+    if [ -x "$ROOT/opt/k2-openklipper/k2gcode/k2gcode" ]; then
+      ln -sfn "/opt/k2-openklipper/k2gcode/k2gcode" "$ROOT/usr/bin/preprocess-cancellation"
+    fi
 
     # 5. Install K2OS init, s6 service definitions, shims, and configuration
     install -Dm755 "${osDir}/init" "$ROOT/init"
@@ -640,8 +643,11 @@ check_bins = [
     "sbin/fw_printenv",
     "usr/bin/python3",
     "opt/k2-openklipper/klippy/chelper/c_helper.so",
+    "opt/k2-openklipper/k2fast/libk2fast.so",
+    "opt/k2-openklipper/k2prtouch/libk2prtouch.so",
     "opt/k2-openklipper/k2cam/k2cam",
     "opt/k2-openklipper/k2busd/k2busd",
+    "opt/k2-openklipper/k2gcode/k2gcode",
     "opt/k2-openklipper/k2pa/k2pa",
     "opt/k2-openklipper/k2vision/k2vision",
     "opt/helixscreen/bin/helix-screen",

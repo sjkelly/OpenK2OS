@@ -39,6 +39,22 @@ filter outputs are aligned with the most-recent sample on the right.
 
 import math
 
+try:
+    from . import _native
+except ImportError:
+    import importlib.util as _ilu
+    import pathlib as _pl
+    import sys as _sys
+    _native_key = "prtouch_open._native"
+    _native = _sys.modules.get(_native_key)
+    if _native is None:
+        _np = _pl.Path(__file__).resolve().with_name("_native.py")
+        if _np.is_file():
+            _sp = _ilu.spec_from_file_location(_native_key, _np)
+            _native = _ilu.module_from_spec(_sp)
+            _sys.modules[_native_key] = _native
+            _sp.loader.exec_module(_native)
+
 
 # ---------------------------------------------------------------------------
 # Acquisition-frequency assumption
@@ -165,6 +181,13 @@ class Filter:
 
     # ---- aggregator entry points ----
 
+    def _py_cal_offset_by_vals(self, s_count, valss, lft_k1, cut_len):
+        """Pure-Python slow-baseline (offset) filter chain."""
+        return self._apply_chain(
+            s_count, valss, cut_len,
+            chain=[TripletMinFilter(), LowPassIIR(lft_k1)],
+        )
+
     def cal_offset_by_vals(self, s_count, valss, lft_k1, cut_len):
         """Slow-baseline (offset) filter chain.
 
@@ -173,9 +196,21 @@ class Filter:
             tmp_vals : per-channel filtered series (abs-valued, trimmed to cut_len)
             out_vals : cross-channel absolute-sum, trimmed to cut_len
         """
+        if _native is not None and _native.is_available():
+            res = _native.cal_offset_by_vals(s_count, valss, lft_k1, cut_len)
+            if res is not None:
+                return res
+        return self._py_cal_offset_by_vals(s_count, valss, lft_k1, cut_len)
+
+    def _py_cal_filter_by_vals(self, s_count, valss, hft_hz, lft_k1, cut_len):
+        """Pure-Python bandpass-ish trigger filter chain."""
         return self._apply_chain(
             s_count, valss, cut_len,
-            chain=[TripletMinFilter(), LowPassIIR(lft_k1)],
+            chain=[
+                TripletMinFilter(),
+                HighPassIIR(hft_hz, HP_FILTER_ACQ_FRQ_HZ),
+                LowPassIIR(lft_k1),
+            ],
         )
 
     def cal_filter_by_vals(self, s_count, valss, hft_hz, lft_k1, cut_len):
@@ -184,13 +219,14 @@ class Filter:
         Per channel: TripletMin -> HighPass(hft_hz, 80Hz) -> LowPass(lft_k1).
         Returns (out_vals, tmp_vals) — same shape as cal_offset_by_vals.
         """
-        return self._apply_chain(
-            s_count, valss, cut_len,
-            chain=[
-                TripletMinFilter(),
-                HighPassIIR(hft_hz, HP_FILTER_ACQ_FRQ_HZ),
-                LowPassIIR(lft_k1),
-            ],
+        if _native is not None and _native.is_available():
+            res = _native.cal_filter_by_vals(
+                s_count, valss, hft_hz, lft_k1, cut_len
+            )
+            if res is not None:
+                return res
+        return self._py_cal_filter_by_vals(
+            s_count, valss, hft_hz, lft_k1, cut_len
         )
 
     # ---- internals ----

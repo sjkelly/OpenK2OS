@@ -13,6 +13,10 @@
 # This file may be distributed under the terms of the GNU GPLv3 license.
 import logging, threading
 from . import bus, adxl345, bulk_sensor
+try:
+    from .prtouch_open import _native as _prtouch_native
+except ImportError:
+    _prtouch_native = None
 
 REG_LIS2DW_WHO_AM_I_ADDR = 0x0F
 REG_LIS2DW_CTRL_REG1_ADDR = 0x20
@@ -93,7 +97,7 @@ class LIS2DW_K2:
     def _handle_lis2dw_data(self, params):
         with self.lock:
             self.raw_samples.append(params)
-    def _extract_samples(self, raw_samples):
+    def _py_extract_samples(self, raw_samples):
         (x_pos, x_scale), (y_pos, y_scale), (z_pos, z_scale) = self.axes_map
         last_sequence = self.last_sequence
         time_base, chip_base, inv_freq = self.clock_sync.get_time_translation()
@@ -121,6 +125,17 @@ class LIS2DW_K2:
         self.clock_sync.set_last_chip_clock(seq * SAMPLES_PER_BLOCK + i)
         del samples[count:]
         return samples
+    def _extract_samples(self, raw_samples):
+        if _prtouch_native is not None and _prtouch_native.is_available():
+            res = _prtouch_native.extract_lis2dw_samples(
+                raw_samples,
+                self.axes_map,
+                self.last_sequence,
+                self.clock_sync,
+            )
+            if res is not None:
+                return res
+        return self._py_extract_samples(raw_samples)
     def _update_clock(self, minclock=0):
         for retry in range(5):
             params = self.query_lis2dw_status_cmd.send([self.oid],

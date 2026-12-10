@@ -1,9 +1,13 @@
-//! k2pa: static pure-Rust pressure advance math for the Creality K2.
+//! k2pa: static pure-Rust pressure advance & input shaper math for Creality K2.
 //!
 //!   k2pa cal-run <dir> <name>   drop-in for `pa_analysis.py <dir> <name>`
 //!   k2pa step-response          pa_tester StepResponseTest fits (JSON stdin)
 //!   k2pa overshoot-eval         one SearchOvershootTest test move (JSON stdin)
 //!   k2pa search-overshoot       PAPosterior + corrected PA (JSON stdin)
+//!   k2pa shaper-psd             Welch PSD calc_freq_response (JSON stdin)
+//!   k2pa shaper-fit             Input shaper auto-tuner fit (JSON stdin)
+//!   k2pa shaper-calibrate       End-to-end Welch PSD + shaper fit (JSON stdin)
+//!   k2pa lis2dw-unpack          Decode packed LIS2DW sample blocks (JSON stdin)
 //!
 //! Results are printed to stdout as JSON exactly as CPython's `json.dumps`
 //! would print them; errors go to stderr with a non-zero exit status.
@@ -11,6 +15,7 @@
 mod cal_run;
 mod pyfmt;
 mod search_overshoot;
+mod shaper;
 mod stats;
 mod step_response;
 
@@ -20,6 +25,7 @@ use std::process::ExitCode;
 
 const USAGE: &str = "usage: k2pa cal-run <dir> <name>\n       \
 k2pa step-response | overshoot-eval | search-overshoot  (JSON on stdin)\n       \
+k2pa shaper-psd | shaper-fit | shaper-calibrate | lis2dw-unpack  (JSON on stdin)\n       \
 k2pa --version";
 
 fn stdin_json<T: serde::de::DeserializeOwned>() -> Result<T, String> {
@@ -42,6 +48,10 @@ fn run(args: &[String]) -> Result<Option<pyfmt::Json>, String> {
         Some("step-response") => step_response::run(stdin_json()?).map(Some),
         Some("overshoot-eval") => Ok(Some(search_overshoot::run_overshoot_eval(stdin_json()?))),
         Some("search-overshoot") => search_overshoot::run_search_overshoot(stdin_json()?).map(Some),
+        Some("shaper-psd") => shaper::run_shaper_psd(stdin_json()?).map(Some),
+        Some("shaper-fit") => shaper::run_shaper_fit(stdin_json()?).map(Some),
+        Some("shaper-calibrate") => shaper::run_shaper_calibrate(stdin_json()?).map(Some),
+        Some("lis2dw-unpack") => shaper::run_lis2dw_unpack(stdin_json()?).map(Some),
         _ => Err(USAGE.to_string()),
     }
 }

@@ -15,6 +15,9 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use crate::bus::{BusController, BusErrors, CheckMode, XferParams, VERSION};
+use crate::monitor::{
+    run_monitor_loop, ConfigureMonitorAck, MonitorConfigPatch, MonitorSnapshot,
+};
 use crate::proto::{self, RejectReason};
 use crate::serial::BusTransport;
 
@@ -34,6 +37,8 @@ pub enum Request {
         #[serde(default)]
         ttl_ms: Option<u64>,
     },
+    ConfigureMonitor(MonitorConfigPatch),
+    GetMonitor,
     Xfer {
         addr: u8,
         payload: String,
@@ -63,6 +68,8 @@ fn default_timeout_ms() -> u64 {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Response {
+    Monitor(MonitorSnapshot),
+    ConfigureMonitor(ConfigureMonitorAck),
     Ping {
         ok: bool,
         version: String,
@@ -244,6 +251,15 @@ pub fn serve<T: BusTransport + Send + 'static>(
     let mut handles: Vec<thread::JoinHandle<()>> = Vec::new();
     let listen_fd = listener.as_raw_fd();
 
+    let mon_bus = Arc::clone(&bus);
+    let mon_stop = Arc::clone(&stop_flag);
+    let monitor_handle = thread::Builder::new()
+        .name("k2busd-mon".to_string())
+        .stack_size(CLIENT_STACK_BYTES)
+        .spawn(move || {
+            run_monitor_loop(mon_bus, mon_stop, verbose);
+        })?;
+
     while !stop_flag.load(Ordering::Acquire) {
         let mut fds = [
             libc::pollfd {
@@ -320,7 +336,10 @@ pub fn serve<T: BusTransport + Send + 'static>(
         }
     }
 
+    stop_flag.store(true, Ordering::SeqCst);
+    bus.notify_monitor();
     drop(listener);
+    let _ = monitor_handle.join();
     for h in handles {
         let _ = h.join();
     }
@@ -459,6 +478,23 @@ fn dispatch_line<T: BusTransport>(
                 remaining_ms,
             }
         }
+        Request::ConfigureMonitor(patch) => match bus.configure_monitor(patch) {
+            Ok(ack) => {
+                if verbose {
+                    eprintln!(
+                        "k2busd: configure_monitor enabled={} motors={} fault_ms={} temp_ms={} cfs_ms={}",
+                        ack.enabled,
+                        ack.motors.len(),
+                        ack.fault_interval_ms,
+                        ack.temp_interval_ms,
+                        ack.cfs_interval_ms
+                    );
+                }
+                Response::ConfigureMonitor(ack)
+            }
+            Err(e) => Response::error(e),
+        },
+        Request::GetMonitor => Response::Monitor(bus.get_monitor()),
         Request::Stats => {
             let s = bus.stats();
             Response::Stats {

@@ -36,16 +36,25 @@ binary-wrapper dependency.
 """
 
 
-def unzip_data(blob, signed=True):
-    """Decode a ticks= or datas= binary blob into (count, [values]).
+try:
+    from . import _native
+except ImportError:
+    import importlib.util as _ilu
+    import pathlib as _pl
+    import sys as _sys
+    _native_key = "prtouch_open._native"
+    _native = _sys.modules.get(_native_key)
+    if _native is None:
+        _np = _pl.Path(__file__).resolve().with_name("_native.py")
+        if _np.is_file():
+            _sp = _ilu.spec_from_file_location(_native_key, _np)
+            _native = _ilu.module_from_spec(_sp)
+            _sys.modules[_native_key] = _native
+            _sp.loader.exec_module(_native)
 
-    Args:
-        blob   : bytes — the on-wire payload
-        signed : bool   — interpret values as signed int (default True)
 
-    Returns:
-        (count: int, values: list[int])
-    """
+def _py_unzip_data(blob, signed=True):
+    """Pure-Python reference decoder for ticks= or datas= binary blobs."""
     if not blob:
         return 0, []
 
@@ -87,3 +96,20 @@ def unzip_data(blob, signed=True):
         values.append(accumulator)
 
     return count, values
+
+
+def unzip_data(blob, signed=True):
+    """Decode a ticks= or datas= binary blob into (count, [values]).
+
+    Args:
+        blob   : bytes — the on-wire payload
+        signed : bool   — interpret values as signed int (default True)
+
+    Returns:
+        (count: int, values: list[int])
+    """
+    if _native is not None and _native.is_available():
+        rc, vals = _native.unzip_data(blob, signed=signed)
+        if rc >= 0:
+            return rc, vals
+    return _py_unzip_data(blob, signed=signed)

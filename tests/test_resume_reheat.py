@@ -168,6 +168,51 @@ class ResumeReheatTest(unittest.TestCase):
         self.assertIn("M107", out_done)
         self.assertIn("SET_GCODE_VARIABLE MACRO=_COOLDOWN_FAN VARIABLE=active VALUE=0", out_done)
 
+    def test_end_print_scales_retract_by_nozzle_blasts_fan_hops_and_wipes(self):
+        def make_end_state(nozzle_d=0.8, act_z=48.08, can_extrude=True,
+                           pause_retracted=0, homed="xyz"):
+            return {
+                'gcode_macro END_PRINT': {'retract': 0, 'z_hop': 5.0, 'end_wipe': 1},
+                'gcode_macro PAUSE': {'retracted': pause_retracted},
+                'extruder': {'can_extrude': can_extrude, 'temperature': 220.0, 'target': 220.0},
+                'configfile': {'settings': {'extruder': {'nozzle_diameter': nozzle_d}}},
+                'toolhead': {
+                    'homed_axes': homed,
+                    'position': {'z': act_z},
+                    'axis_maximum': {'z': 360.0},
+                },
+                'k2_cfs': {'fitted': False},
+            }
+
+        # 1. 0.8 mm nozzle hot finish at Z=48.08: retracts 2.60 mm, blasts fan,
+        # hops 5.0 mm at F1800, wipes on rear brush before M107 & park
+        out_08 = render("END_PRINT", make_end_state(nozzle_d=0.8, act_z=48.08))
+        self.assertIn("G1 E-2.60 F2400", out_08)
+        self.assertIn("M106 S255", out_08)
+        self.assertIn("G1 Z5.0 F1800", out_08)
+        self.assertIn("NOZZLE_WIPE CONFIRM=1", out_08)
+        self.assertLess(out_08.index("M106 S255"), out_08.index("G1 Z5.0 F1800"))
+        self.assertLess(out_08.index("G1 Z5.0 F1800"), out_08.index("NOZZLE_WIPE CONFIRM=1"))
+        self.assertLess(out_08.index("NOZZLE_WIPE CONFIRM=1"), out_08.index("M107"))
+
+        # 2. 0.4 mm nozzle 1-layer pad at Z=0.20: retracts 1.50 mm and lifts
+        # 9.8 mm so Z reaches 10.0 mm (>= purge_min_z) before NOZZLE_WIPE
+        out_04 = render("END_PRINT", make_end_state(nozzle_d=0.4, act_z=0.2))
+        self.assertIn("G1 E-1.50 F2400", out_04)
+        self.assertIn("G1 Z9.8 F1800", out_04)
+        self.assertIn("NOZZLE_WIPE CONFIRM=1", out_04)
+
+        # 3. Cancel from already-paused state (PAUSE retracted 2.0 mm): skips
+        # double-retraction and clears PAUSE.retracted
+        out_paused = render("END_PRINT", make_end_state(nozzle_d=0.8, pause_retracted=1))
+        self.assertFalse(any(l.startswith("G1 E-") for l in out_paused))
+        self.assertIn("SET_GCODE_VARIABLE MACRO=PAUSE VARIABLE=retracted VALUE=0", out_paused)
+
+        # 4. Cold extruder: no retract and no hot wipe
+        out_cold = render("END_PRINT", make_end_state(can_extrude=False))
+        self.assertFalse(any(l.startswith("G1 E-") for l in out_cold))
+        self.assertNotIn("NOZZLE_WIPE CONFIRM=1", out_cold)
+
 
 def paused(detected=False, enabled=True, state="paused", fitted=True,
            active=None, feed="B", last="B", change_pending=False,

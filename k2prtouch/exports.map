@@ -1,0 +1,6 @@
+{
+  global:
+    k2prtouch_*;
+  local:
+    *;
+};

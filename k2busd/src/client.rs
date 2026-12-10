@@ -46,6 +46,23 @@ pub fn ctl_stats(socket_path: &Path) -> Result<Value, String> {
     rpc(socket_path, &json!({"op": "stats"}), Duration::from_secs(5))
 }
 
+pub fn ctl_monitor(socket_path: &Path) -> Result<Value, String> {
+    rpc(
+        socket_path,
+        &json!({"op": "get_monitor"}),
+        Duration::from_secs(5),
+    )
+}
+
+pub fn ctl_configure_monitor(socket_path: &Path, req: &Value) -> Result<Value, String> {
+    let mut obj = req
+        .as_object()
+        .cloned()
+        .ok_or_else(|| "configure_monitor payload must be a JSON object".to_string())?;
+    obj.insert("op".into(), json!("configure_monitor"));
+    rpc(socket_path, &Value::Object(obj), Duration::from_secs(5))
+}
+
 pub fn ctl_close(socket_path: &Path) -> Result<Value, String> {
     rpc(socket_path, &json!({"op": "close"}), Duration::from_secs(5))
 }
