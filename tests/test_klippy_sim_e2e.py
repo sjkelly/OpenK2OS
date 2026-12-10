@@ -255,6 +255,22 @@ max_deviation: 0.01
 
 [exclude_object]
 
+[gcode_macro SILENT_MODE]
+variable_on: 0
+gcode:
+    {{% set on = params.ENABLE|default(1)|int %}}
+    SET_GCODE_VARIABLE MACRO=SILENT_MODE VARIABLE=on VALUE={{1 if on else 0}}
+
+[gcode_macro M204]
+rename_existing: M204.1
+gcode:
+    {{% if printer["gcode_macro SILENT_MODE"].on|int %}}
+        {{% set s = params.S|default(params.P|default(params.T|default(0)))|float %}}
+        M204.1 S{{[s, 2500]|min if s > 0 else 2500}}
+    {{% else %}}
+        M204.1 {{rawparams}}
+    {{% endif %}}
+
 [force_move]
 enable_force_move: True
 {sd_section}
@@ -348,19 +364,27 @@ class TestKlippyCoreXYSimulatorE2E(unittest.TestCase):
                 glines.append(f"G0 X40.000 Y40.000 Z{z:.3f} F24000\n")
                 glines.append(f"M106 S{60 * layer}\n")
                 if layer == 2:
-                    glines.append("SET_VELOCITY_LIMIT ACCEL=18000 SQUARE_CORNER_VELOCITY=8.0\n")
+                    glines.append("SILENT_MODE ENABLE=1\n")
+                    glines.append("M204 S16000\n")
+                    glines.append("SET_VELOCITY_LIMIT SQUARE_CORNER_VELOCITY=8.0\n")
                     glines.append("SET_PRESSURE_ADVANCE ADVANCE=0.032\n")
                 if layer == 3:
-                    glines.append("EXCLUDE_OBJECT NAME=part_b\n")
+                    glines.append("SILENT_MODE ENABLE=0\n")
+                    glines.append("M204 P18000 T22000\n")
+                    glines.append("EXCLUDE_OBJECT NAME=part_b_id_1_copy_0\n")
                 for idx, (oname, ox, oy) in enumerate((("part_a", 60.0, 60.0), ("part_b", 220.0, 220.0))):
                     glines.append(f"; printing object {oname} id:{idx} copy 0\n")
+                    glines.append(f"M204 S{14000 + idx * 4000}\n")
                     glines.append(f"G0 X{ox:.3f} Y{oy:.3f} F36000\n")
                     for seg in range(120):
                         ang = 2.0 * math.pi * (seg + 1) / 120.0
                         x = ox + 35.0 * math.cos(ang)
                         y = oy + 35.0 * math.sin(ang)
                         glines.append(f"G1 X{x:.4f} Y{y:.4f} E0.03200 F30000\n")
+                    # Retract + arc + unretract inside each object (tests ExcludeObject extruder_adj!)
+                    glines.append("G1 E-0.60000 F3600\n")
                     glines.append(f"G2 X{ox + 20.0:.3f} Y{oy + 20.0:.3f} I-15.000 J20.000 E0.85000 F18000\n")
+                    glines.append("G1 E0.60000 F3600\n")
                     glines.append(f"G3 X{ox + 35.0:.3f} Y{oy:.3f} I15.000 J-20.000 E0.85000 F18000\n")
                     glines.append(f"; stop printing object {oname} id:{idx} copy 0\n")
             glines.append("FASTPATH_STATUS\n")
@@ -447,10 +471,19 @@ class TestKlippyCoreXYSimulatorE2E(unittest.TestCase):
             self.assertIn("k2_fastpath: loaded native ", rust_log_txt)
             self.assertIn(
                 "k2_fastpath: connected direct C trapq_append engine "
-                "(virtual_sdcard=False, bed_mesh=True, gcode_arcs=True)",
+                "(virtual_sdcard=False, bed_mesh=True, gcode_arcs=True, exclude_object=True)",
                 rust_log_txt,
             )
             self.assertIn("direct_trapq=True", rust_log_txt)
+            st_batch = [
+                ln for ln in rust_log_txt.splitlines() if "k2_fastpath: native_loaded=True" in ln
+            ][-1]
+            kv_batch = dict(
+                tok.split("=", 1) for tok in st_batch.split() if "=" in tok and not tok.startswith("lib=")
+            )
+            self.assertGreaterEqual(int(kv_batch["vel_limits"]), 8)
+            self.assertGreaterEqual(int(kv_batch["eo_markers"]), 12)
+            self.assertGreaterEqual(int(kv_batch["excluded_moves"]), 200)
 
             cmds_py = _decode_mcu_stream(klippy_dir, dict_path, out_py.read_bytes())
             cmds_rust = _decode_mcu_stream(klippy_dir, dict_path, out_rust.read_bytes())
@@ -488,25 +521,48 @@ class TestKlippyCoreXYSimulatorE2E(unittest.TestCase):
                 "; 800 mm/s virtual_sdcard -> libk2fast.so -> trapq_append E2E test\n",
                 "SET_KINEMATIC_POSITION X=175 Y=175 Z=2.0\n",
                 "BED_MESH_PROFILE LOAD=default\n",
+                "EXCLUDE_OBJECT_DEFINE NAME=obj_keep CENTER=100,100\n",
+                "EXCLUDE_OBJECT_DEFINE NAME=obj_skip CENTER=250,250\n",
                 "G90\n",
                 "M83\n",
                 "G92 E0\n",
                 "G0 X75.000 Y175.000 Z0.240 F48000\n",
             ]
-            for i in range(1, 2101):
+            for i in range(1, 2081):
+                if i == 641:
+                    # Exclude obj_skip mid-SD-stream and test SILENT_MODE M204 clamping!
+                    lines.append("EXCLUDE_OBJECT NAME=obj_skip\n")
+                    lines.append("SILENT_MODE ENABLE=1\n")
+                elif i == 1121:
+                    lines.append("SILENT_MODE ENABLE=0\n")
+
+                if i % 80 == 1:
+                    blk_idx = i // 80
+                    oname = "obj_skip" if (blk_idx % 2 == 1) else "obj_keep"
+                    lines.append(f"EXCLUDE_OBJECT_START NAME={oname}\n")
+                    lines.append(f"M204 S{14000 + (blk_idx % 8) * 1000}\n")
+
                 ang = 2.0 * math.pi * i / 300.0
                 r = 90.0 + 10.0 * math.sin(i * 0.05)
                 x = 175.0 + r * math.cos(ang)
                 y = 175.0 + r * math.sin(ang)
                 lines.append(f"G1 X{x:.4f} Y{y:.4f} E0.04150 F48000 ; seg {i:04d}\n")
-                if i % 350 == 0:
-                    lines.append(f"M106 S{40 + (i // 350) * 30}\n")
-                    lines.append(f"SET_VELOCITY_LIMIT ACCEL={20000 + (i // 350) * 1500}\n")
-                    lines.append(f"SET_PRESSURE_ADVANCE ADVANCE={0.030 + 0.002 * (i // 350):.4f}\n")
+                if i % 80 == 0:
+                    blk_idx = (i - 1) // 80
+                    oname = "obj_skip" if (blk_idx % 2 == 1) else "obj_keep"
+                    lines.append("G1 E-0.5000 F3600\n")
                     lines.append(
                         f"G2 X{x + 8.0:.4f} Y{y + 8.0:.4f} I4.0000 J4.0000 E0.32000 F36000\n"
                     )
-                    lines.append("G91\nG1 Z0.120 F1800\nG90\nG92 E0\n")
+                    lines.append("G1 E0.5000 F3600\n")
+                    lines.append(f"EXCLUDE_OBJECT_END NAME={oname}\n")
+                    lines.append(f"M106 S{40 + (blk_idx % 7) * 30}\n")
+                    lines.append(
+                        f"SET_VELOCITY_LIMIT ACCEL={18000 + (blk_idx % 6) * 1500} "
+                        f"SQUARE_CORNER_VELOCITY={5.0 + 0.5 * (blk_idx % 6):.1f}\n"
+                    )
+                    lines.append(f"SET_PRESSURE_ADVANCE ADVANCE={0.030 + 0.002 * (blk_idx % 6):.4f}\n")
+                    lines.append("G91\nG1 Z0.040 F1800\nG90\nG92 E0\n")
             lines.append("FASTPATH_STATUS\n")
             lines.append("M400\n")
             sd_payload = "".join(lines)
@@ -579,14 +635,15 @@ class TestKlippyCoreXYSimulatorE2E(unittest.TestCase):
             self.assertNotIn("Shutdown", log_rust)
             self.assertIn(
                 "k2_fastpath: connected direct C trapq_append engine "
-                "(virtual_sdcard=True, bed_mesh=True, gcode_arcs=True)",
+                "(virtual_sdcard=True, bed_mesh=True, gcode_arcs=True, exclude_object=True)",
                 log_rust,
             )
             self.assertIn("Starting SD card print (position 0) [k2fast direct trapq]", log_rust)
             self.assertIn("Finished SD card print", log_rust)
             self.assertIn("direct_trapq=True", log_rust)
 
-            # Verify FASTPATH_STATUS reported >2000 g1_moves, >70000 sd_bytes, and >=3 sd_blocks!
+            # Verify FASTPATH_STATUS reported >2000 g1_moves, >70000 sd_bytes, >=3 sd_blocks,
+            # and native execution of M204/SET_VELOCITY_LIMIT + ExcludeObject!
             status_lines = [
                 ln for ln in log_rust.splitlines() if "k2_fastpath: native_loaded=True" in ln
             ]
@@ -597,9 +654,12 @@ class TestKlippyCoreXYSimulatorE2E(unittest.TestCase):
                 tok.split("=", 1) for tok in st_line.split() if "=" in tok and not tok.startswith("lib=")
             )
             self.assertGreaterEqual(int(kv["g1_moves"]), 2000)
-            self.assertGreaterEqual(int(kv["trapq_moves"]), 2000)
+            self.assertGreaterEqual(int(kv["trapq_moves"]), 1300)
             self.assertGreaterEqual(int(kv["sd_blocks"]), 3)
             self.assertGreaterEqual(int(kv["sd_bytes"]), 70000)
+            self.assertGreaterEqual(int(kv["vel_limits"]), 10)
+            self.assertGreaterEqual(int(kv["eo_markers"]), 10)
+            self.assertGreaterEqual(int(kv["excluded_moves"]), 600)
 
             cmds_py = _decode_mcu_stream(klippy_dir, dict_path, raw_py)
             cmds_rust = _decode_mcu_stream(klippy_dir, dict_path, raw_rust)

@@ -1,17 +1,21 @@
 //! Consolidated zero-Python native motion engine (`virtual_sdcard` / G-code bytes
-//! -> G0/G1/G2/G3 + modal parser -> arc chord expander -> `bed_mesh` Z-fade &
-//! splitter -> CoreXY/Cartesian + Extruder/`SET_MAX_FLOW` check -> power-of-two
-//! lookahead ring buffer -> direct C `trapq_append` calls into `c_helper.so`).
+//! -> G0/G1/G2/G3 + modal + M204/SET_VELOCITY_LIMIT + ExcludeObject parser ->
+//! active ExcludeObject offset transform -> arc chord expander -> `bed_mesh`
+//! Z-fade & splitter -> CoreXY/Cartesian + Extruder/`SET_MAX_FLOW` check ->
+//! power-of-two lookahead ring buffer -> direct C `trapq_append` calls into
+//! `c_helper.so`).
 //!
 //! Eliminates per-segment Python `Move` allocations, string splitting/encoding,
-//! and CFFI ping-pong marshaling on `CPU1` while maintaining 100% IEEE-754
-//! floating-point equivalence with upstream Klipper.
+//! block breakouts on per-feature accel/object transitions, and CFFI ping-pong
+//! marshaling on `CPU1` while maintaining 100% IEEE-754 floating-point
+//! equivalence with upstream Klipper.
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::mem;
 use core::slice;
+use core::str;
 
 use crate::arcs::{k2fast_plan_arc, K2FAST_ARC_PLANE_XY, K2FAST_ARC_PLANE_XZ, K2FAST_ARC_PLANE_YZ};
 use crate::gcode::{
@@ -38,7 +42,13 @@ pub const K2FAST_MODAL_M83: u32 = 1 << 3;
 pub const K2FAST_MODAL_G92: u32 = 1 << 4;
 pub const K2FAST_MODAL_G21: u32 = 1 << 5;
 pub const K2FAST_MODAL_G17_19: u32 = 1 << 6;
-pub const K2FAST_MODAL_ALL: u32 = 0x7f;
+pub const K2FAST_MODAL_M204: u32 = 1 << 7;
+pub const K2FAST_MODAL_SET_VELOCITY_LIMIT: u32 = 1 << 8;
+pub const K2FAST_MODAL_EXCLUDE_OBJECT: u32 = 1 << 9;
+pub const K2FAST_MODAL_ALL: u32 = 0x3ff;
+
+pub const K2FAST_VEL_UPDATED_M204: u32 = 1 << 0;
+pub const K2FAST_VEL_UPDATED_SVL: u32 = 1 << 1;
 
 const MASK_XYZEF: u32 =
     K2FAST_MASK_X | K2FAST_MASK_Y | K2FAST_MASK_Z | K2FAST_MASK_E | K2FAST_MASK_F;
@@ -63,7 +73,7 @@ pub type TrapqAppendFn = unsafe extern "C" fn(
 );
 
 /// Configuration and kinematic limits pushed from Python whenever limits,
-/// active extruder parameters, or `bed_mesh` metadata change.
+/// active extruder parameters, `ExcludeObject`, or `bed_mesh` metadata change.
 ///
 /// Uses `u64` for raw C pointers so struct size and field offsets are identical
 /// across 32-bit ARMv7 (`arm-linux-gnueabihf`) and 64-bit `x86_64`.
@@ -82,6 +92,7 @@ pub struct K2FastEngineConfig {
     pub max_z_accel: f64,
     pub limits_min: [f64; 3],
     pub limits_max: [f64; 3],
+    pub silent_accel_cap: f64,
 
     pub max_e_velocity: f64,
     pub max_e_accel: f64,
@@ -117,10 +128,11 @@ pub struct K2FastEngineConfig {
     pub bed_mesh_active: u32,
     pub has_z_mesh: u32,
     pub modal_fast_mask: u32,
-    pub _pad: u32,
+    pub eo_transform_active: u32,
 }
 
-/// Live position, modal, and timing state synchronized between Python and Rust.
+/// Live position, modal, dynamic velocity-limit, `ExcludeObject`, and timing state
+/// synchronized between Python and Rust.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct K2FastSyncState {
@@ -136,6 +148,22 @@ pub struct K2FastSyncState {
     pub junction_flush: f64,
     pub fade_completed_z: f64,
 
+    pub th_max_velocity: f64,
+    pub th_max_accel: f64,
+    pub th_square_corner_velocity: f64,
+    pub th_min_cruise_ratio: f64,
+    pub th_junction_deviation: f64,
+    pub th_mcr_pseudo_accel: f64,
+
+    pub eo_offset: [f64; 4],
+    pub eo_last_pos: [f64; 4],
+    pub eo_last_pos_extruded: [f64; 4],
+    pub eo_last_pos_excluded: [f64; 4],
+    pub eo_max_pos_extruded: f64,
+    pub eo_max_pos_excluded: f64,
+    pub eo_extruder_adj: f64,
+    pub eo_last_speed: f64,
+
     pub gm_absolute_coord: u32,
     pub gm_absolute_extrude: u32,
     pub arc_plane: i32,
@@ -144,6 +172,15 @@ pub struct K2FastSyncState {
     pub special_queuing_state_active: u32,
     pub did_prime_transition: u32,
     pub did_sync_print_time: u32,
+
+    pub eo_current_object_idx: i32,
+    pub eo_initial_extrusion_moves: u32,
+    pub eo_in_excluded_region: u32,
+    pub eo_was_excluded_at_start: u32,
+    pub eo_did_update_current: u32,
+    pub eo_has_last_speed: u32,
+    pub did_update_velocity_limits: u32,
+    pub _pad: u32,
 }
 
 /// Outcome of a single `k2fast_engine_process_block` or `k2fast_engine_flush_to_trapq` call.
@@ -166,6 +203,10 @@ pub struct K2FastBlockResult {
     pub did_emit_trapq: u32,
     pub emitted_cb_count: u32,
     pub overflow_cb_count: u32,
+    pub velocity_limit_updates: u32,
+    pub eo_markers: u32,
+    pub excluded_moves: u32,
+    pub _pad: u32,
 }
 
 impl Default for K2FastBlockResult {
@@ -184,7 +225,140 @@ impl Default for K2FastBlockResult {
             did_emit_trapq: 0,
             emitted_cb_count: 0,
             overflow_cb_count: 0,
+            velocity_limit_updates: 0,
+            eo_markers: 0,
+            excluded_moves: 0,
+            _pad: 0,
         }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ExcludeObjectEntry {
+    name_upper: Vec<u8>,
+    is_excluded: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct EoSimState {
+    offset: [f64; 4],
+    last_pos: [f64; 4],
+    last_pos_extruded: [f64; 4],
+    last_pos_excluded: [f64; 4],
+    max_pos_extruded: f64,
+    max_pos_excluded: f64,
+    extruder_adj: f64,
+    last_speed: f64,
+    current_object_idx: i32,
+    initial_extrusion_moves: u32,
+    in_excluded_region: u32,
+    has_last_speed: u32,
+}
+
+impl EoSimState {
+    #[inline(always)]
+    fn from_sync(st: &K2FastSyncState) -> Self {
+        Self {
+            offset: st.eo_offset,
+            last_pos: st.eo_last_pos,
+            last_pos_extruded: st.eo_last_pos_extruded,
+            last_pos_excluded: st.eo_last_pos_excluded,
+            max_pos_extruded: st.eo_max_pos_extruded,
+            max_pos_excluded: st.eo_max_pos_excluded,
+            extruder_adj: st.eo_extruder_adj,
+            last_speed: st.eo_last_speed,
+            current_object_idx: st.eo_current_object_idx,
+            initial_extrusion_moves: st.eo_initial_extrusion_moves,
+            in_excluded_region: st.eo_in_excluded_region,
+            has_last_speed: st.eo_has_last_speed,
+        }
+    }
+
+    #[inline(always)]
+    fn commit_to_sync(&self, st: &mut K2FastSyncState) {
+        st.eo_offset = self.offset;
+        st.eo_last_pos = self.last_pos;
+        st.eo_last_pos_extruded = self.last_pos_extruded;
+        st.eo_last_pos_excluded = self.last_pos_excluded;
+        st.eo_max_pos_extruded = self.max_pos_extruded;
+        st.eo_max_pos_excluded = self.max_pos_excluded;
+        st.eo_extruder_adj = self.extruder_adj;
+        st.eo_last_speed = self.last_speed;
+        st.eo_initial_extrusion_moves = self.initial_extrusion_moves;
+        st.eo_in_excluded_region = self.in_excluded_region;
+        st.eo_has_last_speed = self.has_last_speed;
+    }
+
+    /// Exact port of `ExcludeObject.move(newpos, speed)` (`extras/exclude_object.py`).
+    /// Returns `Some(tx_pos)` to forward to `next_transform.move(tx_pos, speed)`,
+    /// or `None` when the move is ignored inside an excluded object.
+    #[inline(always)]
+    fn step_move(
+        &mut self,
+        objects: &[ExcludeObjectEntry],
+        newpos: &[f64; 4],
+        speed: f64,
+    ) -> Option<[f64; 4]> {
+        let move_in_excluded_region = self.current_object_idx >= 0
+            && (self.current_object_idx as usize) < objects.len()
+            && objects[self.current_object_idx as usize].is_excluded
+            && self.initial_extrusion_moves == 0;
+
+        self.last_speed = speed;
+        self.has_last_speed = 1;
+
+        if move_in_excluded_region {
+            self.in_excluded_region = 1;
+            self.offset[0] = newpos[0] - self.last_pos_extruded[0];
+            self.offset[1] = newpos[1] - self.last_pos_extruded[1];
+            self.offset[2] = newpos[2] - self.last_pos_extruded[2];
+            self.offset[3] = (self.offset[3] + newpos[3]) - self.last_pos[3];
+            self.last_pos = *newpos;
+            self.last_pos_excluded = *newpos;
+            self.max_pos_excluded = m_max(self.max_pos_excluded, newpos[3]);
+            return None;
+        }
+
+        if self.in_excluded_region != 0 {
+            self.in_excluded_region = 0;
+            self.extruder_adj = (self.max_pos_excluded - self.last_pos_excluded[3])
+                - (self.max_pos_extruded - self.last_pos_extruded[3]);
+        }
+
+        if self.initial_extrusion_moves > 0 && self.last_pos[3] != newpos[3] {
+            self.initial_extrusion_moves -= 1;
+        }
+
+        self.last_pos = *newpos;
+        self.last_pos_extruded = *newpos;
+        self.max_pos_extruded = m_max(self.max_pos_extruded, newpos[3]);
+
+        if (self.offset[0] != 0.0 || self.offset[1] != 0.0)
+            && (newpos[0] != self.last_pos_excluded[0]
+                || newpos[1] != self.last_pos_excluded[1])
+        {
+            self.offset[0] = 0.0;
+            self.offset[1] = 0.0;
+            self.offset[2] = 0.0;
+            self.offset[3] += self.extruder_adj;
+            self.extruder_adj = 0.0;
+        }
+
+        if self.offset[2] != 0.0 && newpos[2] != self.last_pos_excluded[2] {
+            self.offset[2] = 0.0;
+        }
+
+        if self.extruder_adj != 0.0 && newpos[3] != self.last_pos_excluded[3] {
+            self.offset[3] += self.extruder_adj;
+            self.extruder_adj = 0.0;
+        }
+
+        Some([
+            newpos[0] - self.offset[0],
+            newpos[1] - self.offset[1],
+            newpos[2] - self.offset[2],
+            newpos[3] - self.offset[3],
+        ])
     }
 }
 
@@ -298,12 +472,35 @@ fn solve_trapezoid(m: &mut EngineMove, start_v2: f64, cruise_v2: f64, end_v2: f6
     m.s_decel_t = decel_d / ((end_v + cruise_v) * 0.5);
 }
 
+#[inline(always)]
+fn recalc_junction_deviation(state: &mut K2FastSyncState) {
+    let scv = state.th_square_corner_velocity;
+    let scv2 = scv * scv;
+    let sqrt2_minus_1 = m_sqrt(2.0) - 1.0;
+    state.th_junction_deviation = (scv2 * sqrt2_minus_1) / state.th_max_accel;
+    state.th_mcr_pseudo_accel = state.th_max_accel * (1.0 - state.th_min_cruise_ratio);
+}
+
+#[inline(always)]
+fn eq_ignore_ascii_case(a: &[u8], b_upper: &[u8]) -> bool {
+    if a.len() != b_upper.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if to_ascii_upper(a[i]) != b_upper[i] {
+            return false;
+        }
+    }
+    true
+}
+
 pub struct K2FastEngine {
     cfg: K2FastEngineConfig,
     state: K2FastSyncState,
     mesh_grid: Vec<f64>,
     mesh_x_cnt: usize,
     mesh_y_cnt: usize,
+    objects: Vec<ExcludeObjectEntry>,
 
     // Power-of-two ring buffer of queued moves
     ring: Vec<EngineMove>,
@@ -327,12 +524,14 @@ impl K2FastEngine {
         state.gm_absolute_coord = 1;
         state.gm_absolute_extrude = 1;
         state.junction_flush = K2FAST_LOOKAHEAD_FLUSH_TIME;
+        state.eo_current_object_idx = -1;
         Self {
             cfg: K2FastEngineConfig::default(),
             state,
             mesh_grid: Vec::new(),
             mesh_x_cnt: 0,
             mesh_y_cnt: 0,
+            objects: Vec::new(),
             ring,
             ring_head: 0,
             ring_len: 0,
@@ -340,6 +539,35 @@ impl K2FastEngine {
             seg_scratch: Vec::with_capacity(256),
             overflow_cbs: Vec::new(),
         }
+    }
+
+    #[inline(always)]
+    fn active_limits(&self) -> (f64, f64, f64, f64) {
+        if self.state.th_max_velocity > 0.0 && self.state.th_max_accel > 0.0 {
+            (
+                self.state.th_max_velocity,
+                self.state.th_max_accel,
+                self.state.th_junction_deviation,
+                self.state.th_mcr_pseudo_accel,
+            )
+        } else {
+            (
+                self.cfg.max_velocity,
+                self.cfg.max_accel,
+                self.cfg.junction_deviation,
+                self.cfg.mcr_pseudo_accel,
+            )
+        }
+    }
+
+    #[inline(always)]
+    fn find_object_idx(&self, raw_name: &[u8]) -> Option<usize> {
+        for (idx, entry) in self.objects.iter().enumerate() {
+            if eq_ignore_ascii_case(raw_name, &entry.name_upper) {
+                return Some(idx);
+            }
+        }
+        None
     }
 
     #[inline(always)]
@@ -372,9 +600,10 @@ impl K2FastEngine {
         newpos: &[f64; 4],
         speed: f64,
     ) -> Result<Option<EngineMove>, ()> {
+        let (max_vel, max_acc, junc_dev, mcr_acc) = self.active_limits();
         let mut end_pos = *newpos;
-        let mut accel = self.cfg.max_accel;
-        let mut velocity = m_min(speed, self.cfg.max_velocity);
+        let mut accel = max_acc;
+        let mut velocity = m_min(speed, max_vel);
         let mut is_kinematic = true;
         let mut axes_d = [
             end_pos[0] - start_pos[0],
@@ -421,13 +650,13 @@ impl K2FastEngine {
             move_d,
             min_move_t,
             accel,
-            junction_deviation: self.cfg.junction_deviation,
+            junction_deviation: junc_dev,
             max_start_v2: 0.0,
             max_cruise_v2: velocity * velocity,
             delta_v2: 2.0 * move_d * accel,
             next_junction_v2: 999999999.9,
             max_mcr_start_v2: 0.0,
-            mcr_delta_v2: 2.0 * move_d * self.cfg.mcr_pseudo_accel,
+            mcr_delta_v2: 2.0 * move_d * mcr_acc,
             s_start_v: 0.0,
             s_cruise_v: 0.0,
             s_end_v: 0.0,
@@ -735,7 +964,7 @@ impl K2FastEngine {
     }
 
     /// Stage all mesh-split (or direct) toolhead `EngineMove`s for one G-code move
-    /// `(prev_bm_pos -> next_gm_pos)` at `speed` into `self.seg_scratch`, validating
+    /// `(prev_bm_pos -> next_tx_pos)` at `speed` into `self.seg_scratch`, validating
     /// every segment before mutating any state. Returns `(n_split_pts, did_fade_complete)`.
     fn stage_transform_move(
         &mut self,
@@ -800,7 +1029,9 @@ impl K2FastEngine {
         let split_dz = self.cfg.split_delta_z;
 
         let calc_z_off = |x: f64, y: f64| -> f64 {
-            let z = mesh_calc_z_slice(tbl, mx_cnt, my_cnt, mx_min, mx_dist, my_min, my_dist, ox, oy, x, y);
+            let z = mesh_calc_z_slice(
+                tbl, mx_cnt, my_cnt, mx_min, mx_dist, my_min, my_dist, ox, oy, x, y,
+            );
             factor * (z - fade_ofs) + fade_ofs
         };
 
@@ -884,159 +1115,411 @@ impl K2FastEngine {
         }
         self.seg_scratch.clear();
     }
-}
 
-/// Try to parse and execute lightweight modal G-codes (`G90`, `G91`, `M82`, `M83`,
-/// `G21`, `G17`, `G18`, `G19`, `G92 [X..] [Y..] [Z..] [E..]`) inline without breaking
-/// block streaming, gated by `modal_mask` so user `[gcode_macro ...]` overrides fall back.
-fn try_exec_modal_line(
-    raw_clean: &[u8],
-    modal_mask: u32,
-    arc_enabled: bool,
-    state: &mut K2FastSyncState,
-) -> bool {
-    if modal_mask == 0 {
-        return false;
-    }
-    let mut pos = 0usize;
-    let len = raw_clean.len();
-    if len < 2 {
-        return false;
-    }
-
-    // Optional `N<digits>` prefix
-    if to_ascii_upper(raw_clean[pos]) == b'N' {
-        pos += 1;
-        while pos < len && is_ascii_ws(raw_clean[pos]) {
-            pos += 1;
-        }
-        if pos < len && (raw_clean[pos] == b'+' || raw_clean[pos] == b'-') {
-            pos += 1;
-        }
-        let n_start = pos;
-        while pos < len && raw_clean[pos].is_ascii_digit() {
-            pos += 1;
-        }
-        if pos == n_start {
+    /// Try to parse and execute lightweight traditional modal G-codes (`G90`, `G91`, `M82`,
+    /// `M83`, `G21`, `G17`, `G18`, `G19`, `G92`, `M204`) and extended non-quoted commands
+    /// (`SET_VELOCITY_LIMIT`, `EXCLUDE_OBJECT_START`, `EXCLUDE_OBJECT_END`) inline without
+    /// breaking 32 KiB block streaming.
+    fn try_exec_inline_command(
+        &mut self,
+        raw_clean: &[u8],
+        had_star: bool,
+        res: &mut K2FastBlockResult,
+    ) -> bool {
+        let modal_mask = self.cfg.modal_fast_mask;
+        if modal_mask == 0 {
             return false;
         }
-        while pos < len && is_ascii_ws(raw_clean[pos]) {
-            pos += 1;
-        }
-        if pos + 1 >= len {
+        let len = raw_clean.len();
+        if len < 2 {
             return false;
         }
-    }
 
-    let c0 = to_ascii_upper(raw_clean[pos]);
-    if c0 != b'G' && c0 != b'M' {
-        return false;
-    }
-    pos += 1;
-    let num_start = pos;
-    let mut code: u32 = 0;
-    while pos < len && raw_clean[pos].is_ascii_digit() {
-        let d = (raw_clean[pos] - b'0') as u32;
-        if pos == num_start && d == 0 && pos + 1 < len && raw_clean[pos + 1].is_ascii_digit() {
-            // Leading zero like G090 -> let Python handle
-            return false;
-        }
-        code = code.saturating_mul(10).saturating_add(d);
-        pos += 1;
-    }
-    if pos == num_start {
-        return false;
-    }
-    if pos < len && !is_ascii_ws(raw_clean[pos]) && !is_ascii_alpha(raw_clean[pos]) {
-        return false;
-    }
-    while pos < len && is_ascii_ws(raw_clean[pos]) {
-        pos += 1;
-    }
-
-    match (c0, code) {
-        (b'G', 90) if pos == len && (modal_mask & K2FAST_MODAL_G90) != 0 => {
-            state.gm_absolute_coord = 1;
-            true
-        }
-        (b'G', 91) if pos == len && (modal_mask & K2FAST_MODAL_G91) != 0 => {
-            state.gm_absolute_coord = 0;
-            true
-        }
-        (b'M', 82) if pos == len && (modal_mask & K2FAST_MODAL_M82) != 0 => {
-            state.gm_absolute_extrude = 1;
-            true
-        }
-        (b'M', 83) if pos == len && (modal_mask & K2FAST_MODAL_M83) != 0 => {
-            state.gm_absolute_extrude = 0;
-            true
-        }
-        (b'G', 21) if pos == len && (modal_mask & K2FAST_MODAL_G21) != 0 => true,
-        (b'G', 17) if pos == len && arc_enabled && (modal_mask & K2FAST_MODAL_G17_19) != 0 => {
-            state.arc_plane = K2FAST_ARC_PLANE_XY;
-            true
-        }
-        (b'G', 18) if pos == len && arc_enabled && (modal_mask & K2FAST_MODAL_G17_19) != 0 => {
-            state.arc_plane = K2FAST_ARC_PLANE_XZ;
-            true
-        }
-        (b'G', 19) if pos == len && arc_enabled && (modal_mask & K2FAST_MODAL_G17_19) != 0 => {
-            state.arc_plane = K2FAST_ARC_PLANE_YZ;
-            true
-        }
-        (b'G', 92) if (modal_mask & K2FAST_MODAL_G92) != 0 => {
-            let mut has_any = false;
-            let mut seen = [false; 4];
-            let mut vals = [0.0f64; 4];
-            while pos < len {
-                while pos < len && is_ascii_ws(raw_clean[pos]) {
-                    pos += 1;
-                }
-                if pos >= len {
-                    break;
-                }
-                let idx = match to_ascii_upper(raw_clean[pos]) {
-                    b'X' => 0usize,
-                    b'Y' => 1usize,
-                    b'Z' => 2usize,
-                    b'E' => 3usize,
-                    _ => return false,
-                };
-                pos += 1;
-                while pos < len && is_ascii_ws(raw_clean[pos]) {
-                    pos += 1;
-                }
-                let Some(v) = parse_gcode_decimal(raw_clean, &mut pos) else {
-                    return false;
-                };
-                seen[idx] = true;
-                vals[idx] = v;
-                has_any = true;
+        // 1. Check extended G-code commands (`SET_VELOCITY_LIMIT`, `EXCLUDE_OBJECT_START/END`).
+        // Extended commands do not strip `*` checksums and support `#`/quotes via Python shlex,
+        // so reject if any `*`, `#`, `'`, `"`, or `\` is present.
+        let first_up = to_ascii_upper(raw_clean[0]);
+        if !had_star && (first_up == b'S' || first_up == b'E') {
+            if raw_clean
+                .iter()
+                .any(|&b| b == b'#' || b == b'"' || b == b'\'' || b == b'\\')
+            {
+                return false;
             }
-            if !has_any {
-                state.gm_base_pos = state.gm_last_pos;
-            } else {
-                for i in 0..4 {
-                    if seen[i] {
-                        let mut ofs = vals[i];
-                        if i == 3 {
-                            ofs *= state.gm_extrude_factor;
+            let mut ws_pos = 0usize;
+            while ws_pos < len && !is_ascii_ws(raw_clean[ws_pos]) {
+                ws_pos += 1;
+            }
+            let cmd_tok = &raw_clean[..ws_pos];
+            let mut cursor = ws_pos;
+            while cursor < len && is_ascii_ws(raw_clean[cursor]) {
+                cursor += 1;
+            }
+
+            if (modal_mask & K2FAST_MODAL_SET_VELOCITY_LIMIT) != 0
+                && eq_ignore_ascii_case(cmd_tok, b"SET_VELOCITY_LIMIT")
+            {
+                if cursor >= len || !(self.state.th_max_velocity > 0.0 && self.state.th_max_accel > 0.0) {
+                    // Bare `SET_VELOCITY_LIMIT` prints current values via `respond_info` in Python
+                    return false;
+                }
+                let mut new_vel: Option<f64> = None;
+                let mut new_acc: Option<f64> = None;
+                let mut new_scv: Option<f64> = None;
+                let mut new_mcr: Option<f64> = None;
+                let mut any_param = false;
+
+                while cursor < len {
+                    let tok_start = cursor;
+                    while cursor < len && !is_ascii_ws(raw_clean[cursor]) {
+                        cursor += 1;
+                    }
+                    let tok = &raw_clean[tok_start..cursor];
+                    while cursor < len && is_ascii_ws(raw_clean[cursor]) {
+                        cursor += 1;
+                    }
+                    let Some(eq_rel) = tok.iter().position(|&b| b == b'=') else {
+                        return false;
+                    };
+                    let key = &tok[..eq_rel];
+                    let val_bytes = &tok[eq_rel + 1..];
+                    if val_bytes.is_empty() {
+                        return false;
+                    }
+                    let Ok(val_str) = str::from_utf8(val_bytes) else {
+                        return false;
+                    };
+                    let Ok(v) = val_str.parse::<f64>() else {
+                        return false;
+                    };
+                    if !v.is_finite() {
+                        return false;
+                    }
+
+                    if eq_ignore_ascii_case(key, b"VELOCITY") {
+                        if !(v > 0.0) {
+                            return false;
                         }
-                        state.gm_base_pos[i] = state.gm_last_pos[i] - ofs;
+                        new_vel = Some(v);
+                    } else if eq_ignore_ascii_case(key, b"ACCEL") {
+                        if !(v > 0.0) {
+                            return false;
+                        }
+                        new_acc = Some(v);
+                    } else if eq_ignore_ascii_case(key, b"SQUARE_CORNER_VELOCITY") {
+                        if !(v >= 0.0) {
+                            return false;
+                        }
+                        new_scv = Some(v);
+                    } else if eq_ignore_ascii_case(key, b"MINIMUM_CRUISE_RATIO") {
+                        if !(v >= 0.0 && v < 1.0) {
+                            return false;
+                        }
+                        new_mcr = Some(v);
+                    } else {
+                        return false;
+                    }
+                    any_param = true;
+                }
+
+                if !any_param {
+                    return false;
+                }
+                if let Some(v) = new_vel {
+                    self.state.th_max_velocity = v;
+                }
+                if let Some(a) = new_acc {
+                    self.state.th_max_accel = a;
+                }
+                if let Some(s) = new_scv {
+                    self.state.th_square_corner_velocity = s;
+                }
+                if let Some(m) = new_mcr {
+                    self.state.th_min_cruise_ratio = m;
+                }
+                recalc_junction_deviation(&mut self.state);
+                self.state.did_update_velocity_limits |= K2FAST_VEL_UPDATED_SVL;
+                res.velocity_limit_updates += 1;
+                return true;
+            }
+
+            if (modal_mask & K2FAST_MODAL_EXCLUDE_OBJECT) != 0 {
+                if eq_ignore_ascii_case(cmd_tok, b"EXCLUDE_OBJECT_START") {
+                    if cursor >= len {
+                        return false;
+                    }
+                    let tok_start = cursor;
+                    while cursor < len && !is_ascii_ws(raw_clean[cursor]) {
+                        cursor += 1;
+                    }
+                    let tok = &raw_clean[tok_start..cursor];
+                    while cursor < len && is_ascii_ws(raw_clean[cursor]) {
+                        cursor += 1;
+                    }
+                    // Must have exact single `NAME=<known_obj>` parameter
+                    if cursor != len {
+                        return false;
+                    }
+                    let Some(eq_rel) = tok.iter().position(|&b| b == b'=') else {
+                        return false;
+                    };
+                    if !eq_ignore_ascii_case(&tok[..eq_rel], b"NAME") {
+                        return false;
+                    }
+                    let raw_name = &tok[eq_rel + 1..];
+                    if raw_name.is_empty() {
+                        return false;
+                    }
+                    let Some(obj_idx) = self.find_object_idx(raw_name) else {
+                        // Unknown object -> let Python add it to `self.objects`
+                        return false;
+                    };
+                    self.state.eo_current_object_idx = obj_idx as i32;
+                    let was_exc = self.objects[obj_idx].is_excluded
+                        && self.state.eo_initial_extrusion_moves == 0;
+                    self.state.eo_was_excluded_at_start = if was_exc { 1 } else { 0 };
+                    self.state.eo_did_update_current |= 3;
+                    res.eo_markers += 1;
+                    return true;
+                }
+
+                if eq_ignore_ascii_case(cmd_tok, b"EXCLUDE_OBJECT_END") {
+                    if self.state.eo_current_object_idx < 0 && self.cfg.eo_transform_active != 0 {
+                        // Let Python emit `respond_info("EXCLUDE_OBJECT_END called, but no object...")`
+                        return false;
+                    }
+                    if cursor < len {
+                        let tok_start = cursor;
+                        while cursor < len && !is_ascii_ws(raw_clean[cursor]) {
+                            cursor += 1;
+                        }
+                        let tok = &raw_clean[tok_start..cursor];
+                        while cursor < len && is_ascii_ws(raw_clean[cursor]) {
+                            cursor += 1;
+                        }
+                        if cursor != len {
+                            return false;
+                        }
+                        let Some(eq_rel) = tok.iter().position(|&b| b == b'=') else {
+                            return false;
+                        };
+                        if !eq_ignore_ascii_case(&tok[..eq_rel], b"NAME") {
+                            return false;
+                        }
+                        let raw_name = &tok[eq_rel + 1..];
+                        if raw_name.is_empty() {
+                            return false;
+                        }
+                        let cur_idx = self.state.eo_current_object_idx;
+                        if cur_idx < 0
+                            || (cur_idx as usize) >= self.objects.len()
+                            || !eq_ignore_ascii_case(
+                                raw_name,
+                                &self.objects[cur_idx as usize].name_upper,
+                            )
+                        {
+                            // Mismatched NAME -> let Python emit warning `respond_info`
+                            return false;
+                        }
+                    }
+                    self.state.eo_current_object_idx = -1;
+                    self.state.eo_did_update_current |= 1;
+                    res.eo_markers += 1;
+                    return true;
+                }
+            }
+        }
+
+        // 2. Traditional `G` / `M` modal commands (with optional `N<digits>` prefix)
+        let mut pos = 0usize;
+        if to_ascii_upper(raw_clean[pos]) == b'N' {
+            pos += 1;
+            while pos < len && is_ascii_ws(raw_clean[pos]) {
+                pos += 1;
+            }
+            if pos < len && (raw_clean[pos] == b'+' || raw_clean[pos] == b'-') {
+                pos += 1;
+            }
+            let n_start = pos;
+            while pos < len && raw_clean[pos].is_ascii_digit() {
+                pos += 1;
+            }
+            if pos == n_start {
+                return false;
+            }
+            while pos < len && is_ascii_ws(raw_clean[pos]) {
+                pos += 1;
+            }
+            if pos + 1 >= len {
+                return false;
+            }
+        }
+
+        let c0 = to_ascii_upper(raw_clean[pos]);
+        if c0 != b'G' && c0 != b'M' {
+            return false;
+        }
+        pos += 1;
+        let num_start = pos;
+        let mut code: u32 = 0;
+        while pos < len && raw_clean[pos].is_ascii_digit() {
+            let d = (raw_clean[pos] - b'0') as u32;
+            if pos == num_start && d == 0 && pos + 1 < len && raw_clean[pos + 1].is_ascii_digit() {
+                return false;
+            }
+            code = code.saturating_mul(10).saturating_add(d);
+            pos += 1;
+        }
+        if pos == num_start {
+            return false;
+        }
+        if pos < len && !is_ascii_ws(raw_clean[pos]) && !is_ascii_alpha(raw_clean[pos]) {
+            return false;
+        }
+        while pos < len && is_ascii_ws(raw_clean[pos]) {
+            pos += 1;
+        }
+
+        let arc_enabled = self.cfg.arc_enabled != 0;
+        match (c0, code) {
+            (b'G', 90) if pos == len && (modal_mask & K2FAST_MODAL_G90) != 0 => {
+                self.state.gm_absolute_coord = 1;
+                true
+            }
+            (b'G', 91) if pos == len && (modal_mask & K2FAST_MODAL_G91) != 0 => {
+                self.state.gm_absolute_coord = 0;
+                true
+            }
+            (b'M', 82) if pos == len && (modal_mask & K2FAST_MODAL_M82) != 0 => {
+                self.state.gm_absolute_extrude = 1;
+                true
+            }
+            (b'M', 83) if pos == len && (modal_mask & K2FAST_MODAL_M83) != 0 => {
+                self.state.gm_absolute_extrude = 0;
+                true
+            }
+            (b'G', 21) if pos == len && (modal_mask & K2FAST_MODAL_G21) != 0 => true,
+            (b'G', 17) if pos == len && arc_enabled && (modal_mask & K2FAST_MODAL_G17_19) != 0 => {
+                self.state.arc_plane = K2FAST_ARC_PLANE_XY;
+                true
+            }
+            (b'G', 18) if pos == len && arc_enabled && (modal_mask & K2FAST_MODAL_G17_19) != 0 => {
+                self.state.arc_plane = K2FAST_ARC_PLANE_XZ;
+                true
+            }
+            (b'G', 19) if pos == len && arc_enabled && (modal_mask & K2FAST_MODAL_G17_19) != 0 => {
+                self.state.arc_plane = K2FAST_ARC_PLANE_YZ;
+                true
+            }
+            (b'G', 92) if (modal_mask & K2FAST_MODAL_G92) != 0 => {
+                let mut has_any = false;
+                let mut seen = [false; 4];
+                let mut vals = [0.0f64; 4];
+                while pos < len {
+                    while pos < len && is_ascii_ws(raw_clean[pos]) {
+                        pos += 1;
+                    }
+                    if pos >= len {
+                        break;
+                    }
+                    let idx = match to_ascii_upper(raw_clean[pos]) {
+                        b'X' => 0usize,
+                        b'Y' => 1usize,
+                        b'Z' => 2usize,
+                        b'E' => 3usize,
+                        _ => return false,
+                    };
+                    pos += 1;
+                    while pos < len && is_ascii_ws(raw_clean[pos]) {
+                        pos += 1;
+                    }
+                    let Some(v) = parse_gcode_decimal(raw_clean, &mut pos) else {
+                        return false;
+                    };
+                    seen[idx] = true;
+                    vals[idx] = v;
+                    has_any = true;
+                }
+                if !has_any {
+                    self.state.gm_base_pos = self.state.gm_last_pos;
+                } else {
+                    for i in 0..4 {
+                        if seen[i] {
+                            let mut ofs = vals[i];
+                            if i == 3 {
+                                ofs *= self.state.gm_extrude_factor;
+                            }
+                            self.state.gm_base_pos[i] = self.state.gm_last_pos[i] - ofs;
+                        }
                     }
                 }
+                true
             }
-            true
+            (b'M', 204)
+                if (modal_mask & K2FAST_MODAL_M204) != 0
+                    && self.state.th_max_velocity > 0.0
+                    && self.state.th_max_accel > 0.0 =>
+            {
+                let mut s_val: Option<f64> = None;
+                let mut p_val: Option<f64> = None;
+                let mut t_val: Option<f64> = None;
+                while pos < len {
+                    while pos < len && is_ascii_ws(raw_clean[pos]) {
+                        pos += 1;
+                    }
+                    if pos >= len {
+                        break;
+                    }
+                    let letter = to_ascii_upper(raw_clean[pos]);
+                    if letter != b'S' && letter != b'P' && letter != b'T' {
+                        return false;
+                    }
+                    pos += 1;
+                    while pos < len && is_ascii_ws(raw_clean[pos]) {
+                        pos += 1;
+                    }
+                    let Some(v) = parse_gcode_decimal(raw_clean, &mut pos) else {
+                        return false;
+                    };
+                    match letter {
+                        b'S' => s_val = Some(v),
+                        b'P' => p_val = Some(v),
+                        b'T' => t_val = Some(v),
+                        _ => unreachable!(),
+                    }
+                }
+                let mut accel = if let Some(s) = s_val {
+                    if !(s > 0.0) {
+                        return false;
+                    }
+                    s
+                } else if let (Some(p), Some(t)) = (p_val, t_val) {
+                    if !(p > 0.0 && t > 0.0) {
+                        return false;
+                    }
+                    m_min(p, t)
+                } else {
+                    return false;
+                };
+                if self.cfg.silent_accel_cap > 0.0 {
+                    accel = m_min(accel, self.cfg.silent_accel_cap);
+                }
+                self.state.th_max_accel = accel;
+                recalc_junction_deviation(&mut self.state);
+                self.state.did_update_velocity_limits |= K2FAST_VEL_UPDATED_M204;
+                res.velocity_limit_updates += 1;
+                true
+            }
+            _ => false,
         }
-        _ => false,
     }
 }
 
 /// Strip `;` comment, ASCII whitespace, and optional `*<digits>` checksum from a single line.
-/// Returns `Ok(Some(clean_slice))` for non-empty ASCII code, `Ok(None)` for blank/comment-only,
-/// or `Err(())` if non-ASCII bytes or malformed checksum precede `;`.
+/// Returns `Ok(Some((clean_slice, had_star)))` for non-empty ASCII code, `Ok(None)` for
+/// blank/comment-only, or `Err(())` if non-ASCII bytes or malformed checksum precede `;`.
 #[inline(always)]
-fn clean_gcode_line(line: &[u8]) -> Result<Option<&[u8]>, ()> {
+fn clean_gcode_line(line: &[u8]) -> Result<Option<(&[u8], bool)>, ()> {
     let mut end = line.len();
     for (idx, &b) in line.iter().enumerate() {
         if b == b';' {
@@ -1061,11 +1544,13 @@ fn clean_gcode_line(line: &[u8]) -> Result<Option<&[u8]>, ()> {
         }
     }
     let mut clean_len = bytes.len();
+    let mut had_star = false;
     if let Some(star_rel) = bytes.iter().rposition(|&b| b == b'*') {
         let tail = &bytes[star_rel + 1..];
         if tail.is_empty() || !tail.iter().all(|&b| b.is_ascii_digit()) {
             return Err(());
         }
+        had_star = true;
         clean_len = star_rel;
         while clean_len > 0 && is_ascii_ws(bytes[clean_len - 1]) {
             clean_len -= 1;
@@ -1074,7 +1559,7 @@ fn clean_gcode_line(line: &[u8]) -> Result<Option<&[u8]>, ()> {
             return Ok(None);
         }
     }
-    Ok(Some(&bytes[..clean_len]))
+    Ok(Some((&bytes[..clean_len], had_star)))
 }
 
 // ---------------------------------------------------------------------------
@@ -1136,6 +1621,65 @@ pub extern "C" fn k2fast_engine_set_mesh(
     0
 }
 
+/// Upload the `ExcludeObject` table of known object names and excluded flags.
+#[no_mangle]
+pub extern "C" fn k2fast_engine_set_objects(
+    engine: *mut K2FastEngine,
+    names_blob: *const u8,
+    names_blob_len: usize,
+    name_offsets: *const u32,
+    name_lens: *const u32,
+    excluded_flags: *const u8,
+    n_objects: usize,
+) -> i32 {
+    if engine.is_null() {
+        return -1;
+    }
+    let eng = unsafe { &mut *engine };
+    eng.objects.clear();
+    if n_objects == 0 {
+        return 0;
+    }
+    if (names_blob_len > 0 && names_blob.is_null())
+        || name_offsets.is_null()
+        || name_lens.is_null()
+        || excluded_flags.is_null()
+    {
+        return -1;
+    }
+    let blob = if names_blob_len > 0 {
+        unsafe { slice::from_raw_parts(names_blob, names_blob_len) }
+    } else {
+        &[][..]
+    };
+    let offs = unsafe { slice::from_raw_parts(name_offsets, n_objects) };
+    let lens = unsafe { slice::from_raw_parts(name_lens, n_objects) };
+    let excs = unsafe { slice::from_raw_parts(excluded_flags, n_objects) };
+
+    eng.objects.reserve(n_objects);
+    for i in 0..n_objects {
+        let off = offs[i] as usize;
+        let ln = lens[i] as usize;
+        let Some(end) = off.checked_add(ln) else {
+            eng.objects.clear();
+            return -1;
+        };
+        if end > blob.len() {
+            eng.objects.clear();
+            return -1;
+        }
+        let mut up = Vec::with_capacity(ln);
+        for &b in &blob[off..end] {
+            up.push(to_ascii_upper(b));
+        }
+        eng.objects.push(ExcludeObjectEntry {
+            name_upper: up,
+            is_excluded: excs[i] != 0,
+        });
+    }
+    0
+}
+
 #[no_mangle]
 pub extern "C" fn k2fast_engine_set_state(
     engine: *mut K2FastEngine,
@@ -1145,7 +1689,14 @@ pub extern "C" fn k2fast_engine_set_state(
         return -1;
     }
     let eng = unsafe { &mut *engine };
-    eng.state = unsafe { *state };
+    let mut st = unsafe { *state };
+    if st.th_max_velocity <= 0.0 && eng.cfg.max_velocity > 0.0 {
+        st.th_max_velocity = eng.cfg.max_velocity;
+        st.th_max_accel = eng.cfg.max_accel;
+        st.th_junction_deviation = eng.cfg.junction_deviation;
+        st.th_mcr_pseudo_accel = eng.cfg.mcr_pseudo_accel;
+    }
+    eng.state = st;
     0
 }
 
@@ -1273,6 +1824,9 @@ pub extern "C" fn k2fast_engine_flush_to_trapq(
     eng.state.fade_completed_now = 0;
     eng.state.did_prime_transition = 0;
     eng.state.did_sync_print_time = 0;
+    eng.state.did_update_velocity_limits = 0;
+    eng.state.eo_did_update_current = 0;
+    eng.state.eo_has_last_speed = 0;
     eng.overflow_cbs.clear();
     let mut res = K2FastBlockResult::default();
     let flushed = eng.flush_to_trapq_inner(lazy != 0, prime_min_print_time, &mut res);
@@ -1290,7 +1844,7 @@ pub extern "C" fn k2fast_engine_flush_to_trapq(
 }
 
 /// Push a single 4-axis `ToolHead.move(newpos, speed)` directly into the unified native
-/// ring buffer (used when macros, `ExcludeObject`, or plugins call `toolhead.move` from Python).
+/// ring buffer (used when macros or plugins call `toolhead.move` from Python).
 /// Returns `0` on success, `< 0` if kinematic/extruder check failed (so Python `orig_move` raises).
 #[no_mangle]
 pub extern "C" fn k2fast_engine_push_toolhead_move(
@@ -1308,6 +1862,9 @@ pub extern "C" fn k2fast_engine_push_toolhead_move(
     eng.state.fade_completed_now = 0;
     eng.state.did_prime_transition = 0;
     eng.state.did_sync_print_time = 0;
+    eng.state.did_update_velocity_limits = 0;
+    eng.state.eo_did_update_current = 0;
+    eng.state.eo_has_last_speed = 0;
     eng.overflow_cbs.clear();
     let newpos_s = unsafe { slice::from_raw_parts(newpos_ptr, 4) };
     let newpos = [newpos_s[0], newpos_s[1], newpos_s[2], newpos_s[3]];
@@ -1336,17 +1893,11 @@ pub extern "C" fn k2fast_engine_push_toolhead_move(
     0
 }
 
-/// Stream a raw byte block (`block_ptr[0..block_len]`, e.g. 8-32 KiB from `virtual_sdcard`
-/// or joined command lines) through G-code parsing -> modal updates -> G2/G3 arc expansion
-/// -> `bed_mesh` Z-splitting -> kinematic/extruder/max_flow checks -> lookahead ring buffer
-/// -> direct C `trapq_append`.
-///
-/// Stops cleanly on a line boundary (`consumed_bytes`) whenever:
-/// - `block_len` is exhausted (`K2FAST_STOP_BLOCK_DONE`)
-/// - `print_time > pause_print_time` after a lazy flush (`K2FAST_STOP_BUFFER_FULL`)
-/// - a non-fast command or error-producing move is encountered (`K2FAST_STOP_FALLBACK_LINE`,
-///   with `consumed_bytes` pointing to the start of that line and all prior state intact)
-/// - matured callbacks fill the inline batch (`K2FAST_STOP_CALLBACKS_FULL`)
+/// Stream a raw byte block (`block_ptr[0..block_len]`, e.g. 32 KiB from `virtual_sdcard`
+/// or joined command lines) through G-code parsing -> modal + `M204`/`SET_VELOCITY_LIMIT` +
+/// `EXCLUDE_OBJECT_START/END` updates -> active `ExcludeObject` filtering -> G2/G3 arc
+/// expansion -> `bed_mesh` Z-splitting -> kinematic/extruder/max_flow checks -> lookahead
+/// ring buffer -> direct C `trapq_append`.
 #[no_mangle]
 pub extern "C" fn k2fast_engine_process_block(
     engine: *mut K2FastEngine,
@@ -1366,6 +1917,9 @@ pub extern "C" fn k2fast_engine_process_block(
     eng.state.fade_completed_now = 0;
     eng.state.did_prime_transition = 0;
     eng.state.did_sync_print_time = 0;
+    eng.state.did_update_velocity_limits = 0;
+    eng.state.eo_did_update_current = 0;
+    eng.state.eo_has_last_speed = 0;
     eng.overflow_cbs.clear();
 
     let mut res = K2FastBlockResult::default();
@@ -1386,7 +1940,7 @@ pub extern "C" fn k2fast_engine_process_block(
     let buf = unsafe { slice::from_raw_parts(block_ptr, block_len) };
     let mut cursor = 0usize;
     let mut parsed = K2FastGcodeLine::default();
-    let modal_mask = eng.cfg.modal_fast_mask;
+    let eo_active = eng.cfg.eo_transform_active != 0;
 
     while cursor < block_len {
         let line_start = cursor;
@@ -1406,14 +1960,12 @@ pub extern "C" fn k2fast_engine_process_block(
             line = &line[..line.len() - 1];
         }
 
-        // Check for blank or comment-only lines
         match clean_gcode_line(line) {
             Err(()) => {
                 res.stop_reason = K2FAST_STOP_FALLBACK_LINE;
                 break;
             }
             Ok(None) => {
-                // If debug logging is active and line had non-whitespace comment, let Python log it
                 if debug_comments != 0 && line.iter().any(|&b| !is_ascii_ws(b)) {
                     res.stop_reason = K2FAST_STOP_FALLBACK_LINE;
                     break;
@@ -1423,8 +1975,7 @@ pub extern "C" fn k2fast_engine_process_block(
                 res.lines_processed += 1;
                 continue;
             }
-            Ok(Some(clean)) => {
-                // 1. Try G0 / G1 / G2 / G3 via `k2fast_parse_gcode_line`
+            Ok(Some((clean, had_star))) => {
                 if k2fast_parse_gcode_line(line.as_ptr(), line.len(), &mut parsed) == 1 {
                     let cmd = parsed.cmd;
                     let mask = parsed.mask;
@@ -1478,30 +2029,48 @@ pub extern "C" fn k2fast_engine_process_block(
                         };
 
                         eng.seg_scratch.clear();
-                        let prev_bm = eng.state.bm_last_pos;
-                        let mut sim_th = eng.state.th_commanded_pos;
-                        let Ok((splits, fade_z)) =
-                            eng.stage_transform_move(&prev_bm, &mut sim_th, &cand_gm_pos, cand_speed)
-                        else {
-                            eng.seg_scratch.clear();
-                            res.stop_reason = K2FAST_STOP_FALLBACK_LINE;
-                            break;
+                        let mut sim_eo = EoSimState::from_sync(&eng.state);
+                        let tx_opt = if eo_active {
+                            sim_eo.step_move(&eng.objects, &cand_gm_pos, cand_speed)
+                        } else {
+                            Some(cand_gm_pos)
                         };
 
-                        // Commit line atomically
-                        eng.state.gm_last_pos = cand_gm_pos;
-                        eng.state.gm_speed = cand_speed;
-                        if eng.cfg.bed_mesh_active != 0 {
-                            eng.state.bm_last_pos = cand_gm_pos;
-                            if let Some(fz) = fade_z {
-                                eng.state.bm_log_fade_complete = 0;
-                                eng.state.fade_completed_now = 1;
-                                eng.state.fade_completed_z = fz;
+                        if let Some(tx_pos) = tx_opt {
+                            let prev_bm = eng.state.bm_last_pos;
+                            let mut sim_th = eng.state.th_commanded_pos;
+                            let Ok((splits, fade_z)) =
+                                eng.stage_transform_move(&prev_bm, &mut sim_th, &tx_pos, cand_speed)
+                            else {
+                                eng.seg_scratch.clear();
+                                res.stop_reason = K2FAST_STOP_FALLBACK_LINE;
+                                break;
+                            };
+
+                            eng.state.gm_last_pos = cand_gm_pos;
+                            eng.state.gm_speed = cand_speed;
+                            if eo_active {
+                                sim_eo.commit_to_sync(&mut eng.state);
                             }
+                            if eng.cfg.bed_mesh_active != 0 {
+                                eng.state.bm_last_pos = tx_pos;
+                                if let Some(fz) = fade_z {
+                                    eng.state.bm_log_fade_complete = 0;
+                                    eng.state.fade_completed_now = 1;
+                                    eng.state.fade_completed_z = fz;
+                                }
+                            }
+                            eng.commit_staged_segments(prime_min_print_time, &mut res);
+                            res.g1_moves += 1;
+                            res.mesh_splits += splits;
+                        } else {
+                            // Excluded move skipped natively in ~10 ns!
+                            eng.state.gm_last_pos = cand_gm_pos;
+                            eng.state.gm_speed = cand_speed;
+                            sim_eo.commit_to_sync(&mut eng.state);
+                            res.g1_moves += 1;
+                            res.excluded_moves += 1;
                         }
-                        eng.commit_staged_segments(prime_min_print_time, &mut res);
-                        res.g1_moves += 1;
-                        res.mesh_splits += splits;
                     } else {
                         // G2 / G3 arc move
                         if eng.cfg.arc_enabled == 0
@@ -1616,9 +2185,11 @@ pub extern "C" fn k2fast_engine_process_block(
 
                         eng.seg_scratch.clear();
                         let mut sim_gm = eng.state.gm_last_pos;
+                        let mut sim_eo = EoSimState::from_sync(&eng.state);
                         let mut sim_bm = eng.state.bm_last_pos;
                         let mut sim_th = eng.state.th_commanded_pos;
                         let mut total_splits = 0u32;
+                        let mut ignored_segs = 0u32;
                         let mut first_fade_z: Option<f64> = None;
                         let mut arc_ok = true;
 
@@ -1638,26 +2209,35 @@ pub extern "C" fn k2fast_engine_process_block(
                                     sim_gm[3] += pe * ef;
                                 }
                             }
-                            let prev_bm_seg = sim_bm;
-                            match eng.stage_transform_move(
-                                &prev_bm_seg,
-                                &mut sim_th,
-                                &sim_gm,
-                                cand_speed,
-                            ) {
-                                Ok((sp, fz)) => {
-                                    total_splits += sp;
-                                    if first_fade_z.is_none() {
-                                        first_fade_z = fz;
+                            let tx_opt = if eo_active {
+                                sim_eo.step_move(&eng.objects, &sim_gm, cand_speed)
+                            } else {
+                                Some(sim_gm)
+                            };
+                            if let Some(tx_pos) = tx_opt {
+                                let prev_bm_seg = sim_bm;
+                                match eng.stage_transform_move(
+                                    &prev_bm_seg,
+                                    &mut sim_th,
+                                    &tx_pos,
+                                    cand_speed,
+                                ) {
+                                    Ok((sp, fz)) => {
+                                        total_splits += sp;
+                                        if first_fade_z.is_none() {
+                                            first_fade_z = fz;
+                                        }
+                                        if eng.cfg.bed_mesh_active != 0 {
+                                            sim_bm = tx_pos;
+                                        }
                                     }
-                                    if eng.cfg.bed_mesh_active != 0 {
-                                        sim_bm = sim_gm;
+                                    Err(()) => {
+                                        arc_ok = false;
+                                        break;
                                     }
                                 }
-                                Err(()) => {
-                                    arc_ok = false;
-                                    break;
-                                }
+                            } else {
+                                ignored_segs += 1;
                             }
                         }
 
@@ -1669,6 +2249,9 @@ pub extern "C" fn k2fast_engine_process_block(
 
                         eng.state.gm_last_pos = sim_gm;
                         eng.state.gm_speed = cand_speed;
+                        if eo_active {
+                            sim_eo.commit_to_sync(&mut eng.state);
+                        }
                         if eng.cfg.bed_mesh_active != 0 {
                             eng.state.bm_last_pos = sim_bm;
                             if let Some(fz) = first_fade_z {
@@ -1680,13 +2263,9 @@ pub extern "C" fn k2fast_engine_process_block(
                         eng.commit_staged_segments(prime_min_print_time, &mut res);
                         res.arc_segments += seg_cnt as u32;
                         res.mesh_splits += total_splits;
+                        res.excluded_moves += ignored_segs;
                     }
-                } else if !try_exec_modal_line(
-                    clean,
-                    modal_mask,
-                    eng.cfg.arc_enabled != 0,
-                    &mut eng.state,
-                ) {
+                } else if !eng.try_exec_inline_command(clean, had_star, &mut res) {
                     res.stop_reason = K2FAST_STOP_FALLBACK_LINE;
                     break;
                 }
@@ -1745,7 +2324,11 @@ mod tests {
         accel: f64,
     }
 
-    static mut RECORDED_CALLS: Option<Vec<RecordedTrapqCall>> = None;
+    use std::cell::RefCell;
+
+    std::thread_local! {
+        static RECORDED_CALLS: RefCell<Vec<RecordedTrapqCall>> = const { RefCell::new(Vec::new()) };
+    }
 
     unsafe extern "C" fn mock_trapq_append(
         tq: *mut c_void,
@@ -1763,8 +2346,8 @@ mod tests {
         cruise_v: f64,
         accel: f64,
     ) {
-        if let Some(ref mut v) = *ptr::addr_of_mut!(RECORDED_CALLS) {
-            v.push(RecordedTrapqCall {
+        RECORDED_CALLS.with(|cell| {
+            cell.borrow_mut().push(RecordedTrapqCall {
                 tq: tq as usize,
                 print_time,
                 accel_t,
@@ -1780,7 +2363,7 @@ mod tests {
                 cruise_v,
                 accel,
             });
-        }
+        });
     }
 
     fn base_test_config() -> K2FastEngineConfig {
@@ -1796,6 +2379,7 @@ mod tests {
             max_z_accel: 1000.0,
             limits_min: [0.0, 0.0, -5.0],
             limits_max: [350.0, 350.0, 350.0],
+            silent_accel_cap: 0.0,
             max_e_velocity: 120.0,
             max_e_accel: 5000.0,
             max_e_dist: 50.0,
@@ -1827,25 +2411,23 @@ mod tests {
             bed_mesh_active: 1,
             has_z_mesh: 1,
             modal_fast_mask: K2FAST_MODAL_ALL,
-            _pad: 0,
+            eo_transform_active: 0,
         }
     }
 
     #[test]
     fn test_fixed_cross_arch_abi_sizes() {
-        assert_eq!(size_of::<K2FastEngineConfig>(), 344);
-        assert_eq!(offset_of!(K2FastEngineConfig, has_extruder), 312);
-        assert_eq!(size_of::<K2FastSyncState>(), 216);
-        assert_eq!(offset_of!(K2FastSyncState, gm_absolute_coord), 184);
-        assert_eq!(size_of::<K2FastBlockResult>(), 432);
+        assert_eq!(size_of::<K2FastEngineConfig>(), 352);
+        assert_eq!(offset_of!(K2FastEngineConfig, has_extruder), 320);
+        assert_eq!(size_of::<K2FastSyncState>(), 456);
+        assert_eq!(offset_of!(K2FastSyncState, gm_absolute_coord), 392);
+        assert_eq!(size_of::<K2FastBlockResult>(), 448);
         assert_eq!(offset_of!(K2FastBlockResult, stop_reason), 392);
     }
 
     #[test]
     fn test_engine_streams_g1_g2_mesh_and_emits_direct_trapq_calls() {
-        unsafe {
-            *ptr::addr_of_mut!(RECORDED_CALLS) = Some(Vec::new());
-        }
+        RECORDED_CALLS.with(|c| c.borrow_mut().clear());
         let eng = k2fast_engine_create();
         assert!(!eng.is_null());
 
@@ -1870,6 +2452,7 @@ mod tests {
         st.gm_absolute_extrude = 0;
         st.junction_flush = 1.0;
         st.special_queuing_state_active = 1;
+        st.eo_current_object_idx = -1;
         assert_eq!(k2fast_engine_set_state(eng, &st), 0);
 
         let block = b"; layer 1\nG90\nM83\nG92 E0\nG1 X220 Y180 E2.5 F12000\nG2 X240 Y200 I0 J20 E0.8 F9000\nM106 S255\n";
@@ -1889,7 +2472,6 @@ mod tests {
             ),
             0
         );
-        // Should stop cleanly right before `M106 S255\n` and have already primed mid-arc!
         assert_eq!(res.stop_reason, K2FAST_STOP_FALLBACK_LINE);
         assert_eq!(&block[res.consumed_bytes as usize..], b"M106 S255\n");
         assert_eq!(res.g1_moves, 1);
@@ -1898,10 +2480,8 @@ mod tests {
         assert_eq!(out_st.did_prime_transition, 1);
         assert_eq!(out_st.did_sync_print_time, 1);
 
-        // Attach a callback slot to the tail move, then full-flush remaining tail to trapq
         let cb_slot = k2fast_engine_attach_callback(eng, 7);
         assert_eq!(cb_slot, 7);
-        // Second callback on the same move must reuse slot 7
         assert_eq!(k2fast_engine_attach_callback(eng, 8), 7);
 
         let mut flush_res = K2FastBlockResult::default();
@@ -1912,16 +2492,150 @@ mod tests {
         assert_eq!(flush_res.emitted_cb_ids[0], 7);
         assert!((flush_res.emitted_cb_times[0] - out_st.print_time).abs() < 1e-12);
 
-        let calls = unsafe { (*ptr::addr_of!(RECORDED_CALLS)).as_ref().unwrap() };
-        let first_xyz = calls.iter().find(|c| c.tq == 0x1111).unwrap();
-        assert!((first_xyz.print_time - 0.250).abs() < 1e-12);
-        assert!(first_xyz.accel_t >= 0.0 && first_xyz.cruise_t >= 0.0 && first_xyz.decel_t >= 0.0);
-        assert!((first_xyz.sx - 100.0).abs() < 1e-9 && (first_xyz.sy - 100.0).abs() < 1e-9);
-        assert!(first_xyz.sz > 0.1 && first_xyz.sz < 0.3);
-        assert!((first_xyz.rx * first_xyz.rx + first_xyz.ry * first_xyz.ry + first_xyz.rz * first_xyz.rz - 1.0).abs() < 1e-9);
-        assert_eq!(first_xyz.start_v, 0.0);
-        assert!(first_xyz.cruise_v > 0.0 && first_xyz.accel > 0.0);
-        assert!(calls.iter().any(|c| c.tq == 0x2222 && c.rx == 1.0 && c.ry == 1.0 && c.rz == 0.0));
+        RECORDED_CALLS.with(|cell| {
+            let calls = cell.borrow();
+            let first_xyz = calls.iter().find(|c| c.tq == 0x1111).unwrap();
+            assert!((first_xyz.print_time - 0.250).abs() < 1e-12);
+            assert!(
+                first_xyz.accel_t >= 0.0 && first_xyz.cruise_t >= 0.0 && first_xyz.decel_t >= 0.0
+            );
+            assert!((first_xyz.sx - 100.0).abs() < 1e-9 && (first_xyz.sy - 100.0).abs() < 1e-9);
+            assert!(first_xyz.sz > 0.1 && first_xyz.sz < 0.3);
+            assert!(
+                (first_xyz.rx * first_xyz.rx
+                    + first_xyz.ry * first_xyz.ry
+                    + first_xyz.rz * first_xyz.rz
+                    - 1.0)
+                    .abs()
+                    < 1e-9
+            );
+            assert_eq!(first_xyz.start_v, 0.0);
+            assert!(first_xyz.cruise_v > 0.0 && first_xyz.accel > 0.0);
+            assert!(calls
+                .iter()
+                .any(|c| c.tq == 0x2222 && c.rx == 1.0 && c.ry == 1.0 && c.rz == 0.0));
+        });
+
+        k2fast_engine_destroy(eng);
+    }
+
+    #[test]
+    fn test_inline_m204_set_velocity_limit_and_active_exclude_object() {
+        RECORDED_CALLS.with(|c| c.borrow_mut().clear());
+        let eng = k2fast_engine_create();
+        let mut cfg = base_test_config();
+        cfg.bed_mesh_active = 0;
+        cfg.silent_accel_cap = 2500.0;
+        cfg.eo_transform_active = 1;
+        assert_eq!(k2fast_engine_configure(eng, &cfg), 0);
+
+        let blob = b"PART_APART_B";
+        let offs = [0u32, 6u32];
+        let lens = [6u32, 6u32];
+        let excs = [0u8, 1u8]; // PART_B is excluded!
+        assert_eq!(
+            k2fast_engine_set_objects(
+                eng,
+                blob.as_ptr(),
+                blob.len(),
+                offs.as_ptr(),
+                lens.as_ptr(),
+                excs.as_ptr(),
+                2,
+            ),
+            0
+        );
+
+        let mut st = K2FastSyncState::default();
+        st.gm_last_pos = [50.0, 50.0, 0.2, 0.0];
+        st.th_commanded_pos = [50.0, 50.0, 0.2, 0.0];
+        st.eo_last_pos = [50.0, 50.0, 0.2, 0.0];
+        st.eo_last_pos_extruded = [50.0, 50.0, 0.2, 0.0];
+        st.eo_last_pos_excluded = [50.0, 50.0, 0.2, 0.0];
+        st.gm_speed = 200.0;
+        st.gm_speed_factor = 1.0 / 60.0;
+        st.gm_extrude_factor = 1.0;
+        st.gm_absolute_coord = 1;
+        st.gm_absolute_extrude = 0;
+        st.junction_flush = 100.0;
+        st.th_max_velocity = 800.0;
+        st.th_max_accel = 20000.0;
+        st.th_square_corner_velocity = 10.0;
+        st.th_min_cruise_ratio = 0.0;
+        recalc_junction_deviation(&mut st);
+        st.eo_current_object_idx = -1;
+        st.eo_initial_extrusion_moves = 0;
+        assert_eq!(k2fast_engine_set_state(eng, &st), 0);
+
+        // Stream an entire multi-object block with M204 (clamped to 2500 by silent_accel_cap!),
+        // SET_VELOCITY_LIMIT, EXCLUDE_OBJECT_START/END for PART_A & excluded PART_B — zero fallbacks!
+        let block = b"M204 S15000\n\
+EXCLUDE_OBJECT_START NAME=part_a\n\
+G1 X80 Y50 E1.2 F12000\n\
+EXCLUDE_OBJECT_END NAME=part_a\n\
+EXCLUDE_OBJECT_START NAME=part_b\n\
+G0 X200 Y200 F24000\n\
+G1 X230 Y200 E1.5 F12000\n\
+G2 X240 Y210 I5 J5 E0.8 F9000\n\
+EXCLUDE_OBJECT_END NAME=part_b\n\
+SET_VELOCITY_LIMIT ACCEL=9000 SQUARE_CORNER_VELOCITY=6.0 MINIMUM_CRUISE_RATIO=0.25\n\
+EXCLUDE_OBJECT_START NAME=part_a\n\
+G0 X80 Y60 F24000\n\
+G1 X110 Y60 E1.2 F12000\n\
+EXCLUDE_OBJECT_END\n";
+
+        let mut out_st = K2FastSyncState::default();
+        let mut res = K2FastBlockResult::default();
+        assert_eq!(
+            k2fast_engine_process_block(
+                eng,
+                block.as_ptr(),
+                block.len(),
+                1,
+                0,
+                0.250,
+                1e9,
+                &mut out_st,
+                &mut res,
+            ),
+            0
+        );
+        // Entire block consumed in one shot without a single fallback!
+        assert_eq!(res.stop_reason, K2FAST_STOP_BLOCK_DONE);
+        assert_eq!(res.consumed_bytes as usize, block.len());
+        assert_eq!(res.velocity_limit_updates, 2);
+        assert_eq!(res.eo_markers, 6);
+        assert!(res.excluded_moves > 10);
+        assert_eq!(
+            out_st.did_update_velocity_limits,
+            K2FAST_VEL_UPDATED_M204 | K2FAST_VEL_UPDATED_SVL
+        );
+        assert!((out_st.th_max_accel - 9000.0).abs() < 1e-12);
+        assert!((out_st.th_square_corner_velocity - 6.0).abs() < 1e-12);
+        assert!((out_st.th_min_cruise_ratio - 0.25).abs() < 1e-12);
+        assert_eq!(out_st.eo_current_object_idx, -1);
+
+        // Only 3 real PART_A moves should be in the ring buffer (first move had SILENT_MODE accel=2500,
+        // last two moves had SET_VELOCITY_LIMIT accel=9000, and PART_B's E=2.3 extrusion was subtracted!)
+        assert_eq!(k2fast_engine_queue_len(eng), 3);
+        assert!((out_st.gm_last_pos[3] - 4.7).abs() < 1e-12);
+        assert!((out_st.th_commanded_pos[3] - 2.4).abs() < 1e-12);
+
+        let mut flush_res = K2FastBlockResult::default();
+        assert_eq!(
+            k2fast_engine_flush_to_trapq(eng, 0, 0.250, &mut out_st, &mut flush_res),
+            3
+        );
+        RECORDED_CALLS.with(|cell| {
+            let calls = cell.borrow();
+            let xyz_calls: Vec<_> = calls.iter().filter(|c| c.tq == 0x1111).collect();
+            assert_eq!(xyz_calls.len(), 3);
+            assert!((xyz_calls[0].accel - 2500.0).abs() < 1e-12);
+            assert!((xyz_calls[1].accel - 9000.0).abs() < 1e-12);
+            assert!((xyz_calls[2].accel - 9000.0).abs() < 1e-12);
+            // Confirm no move ever visited X>=200 (excluded PART_B)!
+            assert!(xyz_calls.iter().all(|c| c.sx < 120.0));
+        });
 
         k2fast_engine_destroy(eng);
     }
@@ -1943,10 +2657,9 @@ mod tests {
         st.gm_extrude_factor = 1.0;
         st.gm_absolute_coord = 1;
         st.gm_absolute_extrude = 0;
-        st.junction_flush = 100.0; // Prevent lazy flush while queuing 40 moves
+        st.junction_flush = 100.0;
         assert_eq!(k2fast_engine_set_state(eng, &st), 0);
 
-        // Queue 40 short valid moves, attaching a distinct callback slot to each
         for k in 1..=40u32 {
             let newpos = [100.0 + (k as f64), 100.0, 0.4, (k as f64) * 0.05];
             assert_eq!(
@@ -1964,7 +2677,6 @@ mod tests {
         }
         assert_eq!(k2fast_engine_queue_len(eng), 40);
 
-        // Now stream an out-of-bounds move (`X400 > 350.0`): must stop at byte 0 and leave state intact!
         st.gm_last_pos = st.th_commanded_pos;
         assert_eq!(k2fast_engine_set_state(eng, &st), 0);
         let bad_block = b"G1 X400 Y100 E1.0 F12000\n";
@@ -1989,7 +2701,6 @@ mod tests {
         assert_eq!(after_bad.gm_last_pos, st.gm_last_pos);
         assert_eq!(k2fast_engine_queue_len(eng), 40);
 
-        // Flush all 40 moves: 32 inline + 8 overflow callbacks, zero dropped!
         let mut flush_res = K2FastBlockResult::default();
         assert_eq!(
             k2fast_engine_flush_to_trapq(eng, 0, 0.250, &mut after_bad, &mut flush_res),

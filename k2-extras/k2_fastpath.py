@@ -14,7 +14,7 @@ try:
 except ImportError:
     cffi = None
 
-K2FAST_ABI_EXPECTED = 2
+K2FAST_ABI_EXPECTED = 3
 
 K2FAST_CMD_G0 = 0
 K2FAST_CMD_G1 = 1
@@ -44,7 +44,13 @@ K2FAST_MODAL_M83 = 1 << 3
 K2FAST_MODAL_G92 = 1 << 4
 K2FAST_MODAL_G21 = 1 << 5
 K2FAST_MODAL_G17_19 = 1 << 6
-K2FAST_MODAL_ALL = 0x7F
+K2FAST_MODAL_M204 = 1 << 7
+K2FAST_MODAL_SET_VELOCITY_LIMIT = 1 << 8
+K2FAST_MODAL_EXCLUDE_OBJECT = 1 << 9
+K2FAST_MODAL_ALL = 0x3FF
+
+K2FAST_VEL_UPDATED_M204 = 1 << 0
+K2FAST_VEL_UPDATED_SVL = 1 << 1
 
 K2FAST_MAX_EMITTED_CBS = 32
 _SD_BLOCK_BYTES = 32768
@@ -116,6 +122,7 @@ typedef struct {
     double max_z_accel;
     double limits_min[3];
     double limits_max[3];
+    double silent_accel_cap;
 
     double max_e_velocity;
     double max_e_accel;
@@ -151,7 +158,7 @@ typedef struct {
     uint32_t bed_mesh_active;
     uint32_t has_z_mesh;
     uint32_t modal_fast_mask;
-    uint32_t _pad;
+    uint32_t eo_transform_active;
 } K2FastEngineConfig;
 
 typedef struct {
@@ -167,6 +174,22 @@ typedef struct {
     double junction_flush;
     double fade_completed_z;
 
+    double th_max_velocity;
+    double th_max_accel;
+    double th_square_corner_velocity;
+    double th_min_cruise_ratio;
+    double th_junction_deviation;
+    double th_mcr_pseudo_accel;
+
+    double eo_offset[4];
+    double eo_last_pos[4];
+    double eo_last_pos_extruded[4];
+    double eo_last_pos_excluded[4];
+    double eo_max_pos_extruded;
+    double eo_max_pos_excluded;
+    double eo_extruder_adj;
+    double eo_last_speed;
+
     uint32_t gm_absolute_coord;
     uint32_t gm_absolute_extrude;
     int32_t arc_plane;
@@ -175,6 +198,15 @@ typedef struct {
     uint32_t special_queuing_state_active;
     uint32_t did_prime_transition;
     uint32_t did_sync_print_time;
+
+    int32_t eo_current_object_idx;
+    uint32_t eo_initial_extrusion_moves;
+    uint32_t eo_in_excluded_region;
+    uint32_t eo_was_excluded_at_start;
+    uint32_t eo_did_update_current;
+    uint32_t eo_has_last_speed;
+    uint32_t did_update_velocity_limits;
+    uint32_t _pad;
 } K2FastSyncState;
 
 typedef struct {
@@ -191,6 +223,10 @@ typedef struct {
     uint32_t did_emit_trapq;
     uint32_t emitted_cb_count;
     uint32_t overflow_cb_count;
+    uint32_t velocity_limit_updates;
+    uint32_t eo_markers;
+    uint32_t excluded_moves;
+    uint32_t _pad;
 } K2FastBlockResult;
 
 uint32_t k2fast_abi_version(void);
@@ -316,6 +352,15 @@ int32_t k2fast_engine_set_mesh(
     const double *grid_ptr,
     size_t x_cnt,
     size_t y_cnt
+);
+int32_t k2fast_engine_set_objects(
+    K2FastEngine *engine,
+    const uint8_t *names_blob,
+    size_t names_blob_len,
+    const uint32_t *name_offsets,
+    const uint32_t *name_lens,
+    const uint8_t *excluded_flags,
+    size_t n_objects
 );
 int32_t k2fast_engine_set_state(
     K2FastEngine *engine,
@@ -1053,6 +1098,9 @@ class K2FastPath:
         self.fast_sd_bytes = 0
         self.fast_sd_blocks = 0
         self.fast_trapq_moves = 0
+        self.fast_velocity_limits = 0
+        self.fast_eo_markers = 0
+        self.fast_excluded_moves = 0
 
         self._restore_callbacks = []
         self._engine = None
@@ -1068,6 +1116,14 @@ class K2FastPath:
         self._ov_ids_c = None
         self._ov_times_c = None
         self._uploaded_mesh_key = None
+        self._uploaded_eo_key = None
+        self._eo_names = ()
+        self._eo_name_to_idx = {}
+        self._expected_m204 = None
+        self._m204_uses_silent_mode = False
+        self._expected_svl = None
+        self._expected_eo_start = None
+        self._expected_eo_end = None
         self._cb_slots = {}
         self._next_cb_slot = 1
         self._buffer_time_start = 0.250
@@ -1080,6 +1136,7 @@ class K2FastPath:
         )
 
         self.printer.register_event_handler("klippy:connect", self._handle_connect)
+        self.printer.register_event_handler("klippy:ready", self._handle_ready)
         self.printer.register_event_handler(
             "klippy:disconnect", self._handle_disconnect
         )
@@ -1090,7 +1147,8 @@ class K2FastPath:
         gcmd.respond_info(
             "k2_fastpath: native_loaded=%s enabled=%s direct_trapq=%s lib=%s "
             "g1_moves=%d mesh_splits=%d arc_segments=%d lookahead_flushes=%d "
-            "trapq_moves=%d sd_blocks=%d sd_bytes=%d"
+            "trapq_moves=%d sd_blocks=%d sd_bytes=%d vel_limits=%d "
+            "eo_markers=%d excluded_moves=%d"
             % (
                 self.native_loaded,
                 self.enabled,
@@ -1103,6 +1161,9 @@ class K2FastPath:
                 self.fast_trapq_moves,
                 self.fast_sd_blocks,
                 self.fast_sd_bytes,
+                self.fast_velocity_limits,
+                self.fast_eo_markers,
+                self.fast_excluded_moves,
             )
         )
 
@@ -1119,6 +1180,9 @@ class K2FastPath:
             "fast_trapq_moves": self.fast_trapq_moves,
             "fast_sd_blocks": self.fast_sd_blocks,
             "fast_sd_bytes": self.fast_sd_bytes,
+            "fast_velocity_limits": self.fast_velocity_limits,
+            "fast_eo_markers": self.fast_eo_markers,
+            "fast_excluded_moves": self.fast_excluded_moves,
         }
 
     def set_enabled(self, enabled):
@@ -1140,6 +1204,9 @@ class K2FastPath:
         self._engine = None
         self._direct_trapq_active = False
         self._uploaded_mesh_key = None
+        self._uploaded_eo_key = None
+        self._eo_names = ()
+        self._eo_name_to_idx = {}
         self._cb_slots.clear()
 
     def _handle_disconnect(self):
@@ -1214,6 +1281,11 @@ class K2FastPath:
         self.bed_mesh = self.printer.lookup_object("bed_mesh", None)
         self.gcode_arcs = self.printer.lookup_object("gcode_arcs", None)
         self.virtual_sdcard = self.printer.lookup_object("virtual_sdcard", None)
+        self.exclude_object = self.printer.lookup_object("exclude_object", None)
+        self.silent_mode_macro = self.printer.lookup_object(
+            "gcode_macro SILENT_MODE", None
+        )
+        self.m204_macro = self.printer.lookup_object("gcode_macro M204", None)
 
         if self._try_init_direct_engine():
             if self.bed_mesh is not None:
@@ -1223,10 +1295,11 @@ class K2FastPath:
             self._install_direct_engine_hooks()
             logging.info(
                 "k2_fastpath: connected direct C trapq_append engine "
-                "(virtual_sdcard=%s, bed_mesh=%s, gcode_arcs=%s)",
+                "(virtual_sdcard=%s, bed_mesh=%s, gcode_arcs=%s, exclude_object=%s)",
                 self.virtual_sdcard is not None,
                 self.bed_mesh is not None,
                 self.gcode_arcs is not None,
+                self.exclude_object is not None,
             )
             return
 
@@ -1242,6 +1315,45 @@ class K2FastPath:
             self.bed_mesh is not None,
             self.gcode_arcs is not None,
         )
+
+    def _handle_ready(self):
+        if not self.native_loaded or self._engine is None:
+            return
+        ready_handlers = self.gcode.ready_gcode_handlers
+
+        # Capture M204 handler (either stock Klipper M204 or K2 SILENT_MODE M204->M204.1 wrapper)
+        self._expected_m204 = None
+        self._m204_uses_silent_mode = False
+        if self.m204_macro is None:
+            self._expected_m204 = ready_handlers.get("M204")
+        elif (
+            getattr(self.m204_macro, "rename_existing", None) == "M204.1"
+            and "M204.1" in ready_handlers
+            and self.silent_mode_macro is not None
+            and "on" in getattr(self.silent_mode_macro, "variables", {})
+        ):
+            self._expected_m204 = self.m204_macro.cmd
+            self._m204_uses_silent_mode = True
+
+        # Capture SET_VELOCITY_LIMIT handler if not overridden by a user gcode_macro
+        if self.printer.lookup_object("gcode_macro SET_VELOCITY_LIMIT", None) is None:
+            self._expected_svl = ready_handlers.get("SET_VELOCITY_LIMIT")
+        else:
+            self._expected_svl = None
+
+        # Capture EXCLUDE_OBJECT_START / EXCLUDE_OBJECT_END handlers if not overridden
+        if (
+            self.exclude_object is not None
+            and self.printer.lookup_object("gcode_macro EXCLUDE_OBJECT_START", None)
+            is None
+            and self.printer.lookup_object("gcode_macro EXCLUDE_OBJECT_END", None)
+            is None
+        ):
+            self._expected_eo_start = ready_handlers.get("EXCLUDE_OBJECT_START")
+            self._expected_eo_end = ready_handlers.get("EXCLUDE_OBJECT_END")
+        else:
+            self._expected_eo_start = None
+            self._expected_eo_end = None
 
     def _get_or_build_flat_mesh(self, z_mesh):
         flat_c = getattr(z_mesh, "_k2fast_flat_c", None)
@@ -1270,7 +1382,91 @@ class K2FastPath:
             and _is_standard_kinematics(th.kin)
         )
 
-    def _sync_engine_config(self, bm_transform_active=False, arc_ok=False, modal_mask=0):
+    def _sync_eo_objects(self):
+        eo = self.exclude_object
+        if eo is None:
+            if self._uploaded_eo_key is not None:
+                self.lib.k2fast_engine_set_objects(
+                    self._engine,
+                    self.ffi.NULL,
+                    0,
+                    self.ffi.NULL,
+                    self.ffi.NULL,
+                    self.ffi.NULL,
+                    0,
+                )
+                self._uploaded_eo_key = None
+                self._eo_names = ()
+                self._eo_name_to_idx = {}
+            return True
+
+        names = tuple(o["name"] for o in eo.objects)
+        excl = tuple(eo.excluded_objects)
+        key = (names, excl)
+        if key != self._uploaded_eo_key:
+            if not all(isinstance(n, str) and n.isascii() for n in names):
+                return False
+            n_objs = len(names)
+            if n_objs == 0:
+                rc = int(
+                    self.lib.k2fast_engine_set_objects(
+                        self._engine,
+                        self.ffi.NULL,
+                        0,
+                        self.ffi.NULL,
+                        self.ffi.NULL,
+                        self.ffi.NULL,
+                        0,
+                    )
+                )
+            else:
+                excl_set = set(excl)
+                blob_parts = []
+                offs = []
+                lens = []
+                flags = []
+                cur_off = 0
+                for n in names:
+                    b = n.encode("ascii")
+                    blob_parts.append(b)
+                    offs.append(cur_off)
+                    lens.append(len(b))
+                    flags.append(1 if n in excl_set else 0)
+                    cur_off += len(b)
+                blob = b"".join(blob_parts)
+                offs_c = self.ffi.new("uint32_t[]", offs)
+                lens_c = self.ffi.new("uint32_t[]", lens)
+                flags_c = self.ffi.new("uint8_t[]", flags)
+                rc = int(
+                    self.lib.k2fast_engine_set_objects(
+                        self._engine,
+                        self.ffi.from_buffer(blob) if blob else self.ffi.NULL,
+                        len(blob),
+                        offs_c,
+                        lens_c,
+                        flags_c,
+                        n_objs,
+                    )
+                )
+            if rc != 0:
+                return False
+            self._uploaded_eo_key = key
+            self._eo_names = names
+            self._eo_name_to_idx = {n: i for i, n in enumerate(names)}
+
+        cur_obj = eo.current_object
+        if cur_obj is not None and cur_obj not in self._eo_name_to_idx:
+            return False
+        return True
+
+    def _sync_engine_config(
+        self,
+        bm_transform_active=False,
+        eo_transform_active=False,
+        arc_ok=False,
+        modal_mask=0,
+        silent_accel_cap=0.0,
+    ):
         th = self.toolhead
         kin = th.kin
         ea0 = th.extra_axes[0]
@@ -1322,6 +1518,7 @@ class K2FastPath:
         cfg.limits_max[1] = lims[1][1]
         cfg.limits_min[2] = lims[2][0]
         cfg.limits_max[2] = lims[2][1]
+        cfg.silent_accel_cap = silent_accel_cap
 
         arc_obj = self.gcode_arcs
         cfg.arc_enabled = 1 if arc_ok else 0
@@ -1375,12 +1572,14 @@ class K2FastPath:
             cfg.has_z_mesh = 0
 
         cfg.modal_fast_mask = modal_mask
+        cfg.eo_transform_active = 1 if eo_transform_active else 0
         self.lib.k2fast_engine_configure(self._engine, cfg)
 
-    def _push_state_to_engine(self):
+    def _push_state_to_engine(self, eo_transform_active=False):
         gm = self.gcode_move
         th = self.toolhead
         bm = self.bed_mesh
+        eo = self.exclude_object
         arc_obj = self.gcode_arcs
         st = self._state_in_c
 
@@ -1416,6 +1615,58 @@ class K2FastPath:
         st.ext_last_pos = getattr(th.extra_axes[0], "last_position", 0.0)
         st.print_time = th.print_time
         st.junction_flush = th.lookahead.junction_flush
+
+        st.th_max_velocity = th.max_velocity
+        st.th_max_accel = th.max_accel
+        st.th_square_corner_velocity = th.square_corner_velocity
+        st.th_min_cruise_ratio = th.min_cruise_ratio
+        st.th_junction_deviation = th.junction_deviation
+        st.th_mcr_pseudo_accel = th.mcr_pseudo_accel
+
+        if eo is not None:
+            cur_obj = eo.current_object
+            st.eo_current_object_idx = (
+                -1 if cur_obj is None else self._eo_name_to_idx.get(cur_obj, -1)
+            )
+            st.eo_initial_extrusion_moves = int(
+                getattr(eo, "initial_extrusion_moves", 0)
+            )
+            st.eo_was_excluded_at_start = (
+                1 if getattr(eo, "was_excluded_at_start", False) else 0
+            )
+            if eo_transform_active:
+                ofs = eo._get_extrusion_offsets(4)
+                elp = eo.last_position
+                elpe = eo.last_position_extruded
+                elpx = eo.last_position_excluded
+                st.eo_offset[0] = ofs[0]
+                st.eo_offset[1] = ofs[1]
+                st.eo_offset[2] = ofs[2]
+                st.eo_offset[3] = ofs[3]
+                st.eo_last_pos[0] = elp[0]
+                st.eo_last_pos[1] = elp[1]
+                st.eo_last_pos[2] = elp[2]
+                st.eo_last_pos[3] = elp[3]
+                st.eo_last_pos_extruded[0] = elpe[0]
+                st.eo_last_pos_extruded[1] = elpe[1]
+                st.eo_last_pos_extruded[2] = elpe[2]
+                st.eo_last_pos_extruded[3] = elpe[3]
+                st.eo_last_pos_excluded[0] = elpx[0]
+                st.eo_last_pos_excluded[1] = elpx[1]
+                st.eo_last_pos_excluded[2] = elpx[2]
+                st.eo_last_pos_excluded[3] = elpx[3]
+                st.eo_max_pos_extruded = float(eo.max_position_extruded)
+                st.eo_max_pos_excluded = float(eo.max_position_excluded)
+                st.eo_extruder_adj = float(eo.extruder_adj)
+                st.eo_in_excluded_region = 1 if eo.in_excluded_region else 0
+            else:
+                st.eo_in_excluded_region = 0
+        else:
+            st.eo_current_object_idx = -1
+            st.eo_initial_extrusion_moves = 0
+            st.eo_in_excluded_region = 0
+            st.eo_was_excluded_at_start = 0
+
         st.gm_absolute_coord = 1 if gm.absolute_coord else 0
         st.gm_absolute_extrude = 1 if gm.absolute_extrude else 0
         st.arc_plane = arc_obj.plane if arc_obj is not None else 0
@@ -1423,6 +1674,9 @@ class K2FastPath:
         st.fade_completed_now = 0
         st.did_prime_transition = 0
         st.did_sync_print_time = 0
+        st.eo_did_update_current = 0
+        st.eo_has_last_speed = 0
+        st.did_update_velocity_limits = 0
         self.lib.k2fast_engine_set_state(self._engine, st)
 
     def _calc_prime_context(self):
@@ -1467,6 +1721,68 @@ class K2FastPath:
                         "bed_mesh fade complete: Current Z: %.4f fade_target: %.4f "
                         % (st_out.fade_completed_z, bm.fade_target)
                     )
+
+            eo = self.exclude_object
+            if eo is not None:
+                eo_upd = int(st_out.eo_did_update_current)
+                if eo_upd:
+                    cidx = int(st_out.eo_current_object_idx)
+                    eo.current_object = (
+                        self._eo_names[cidx]
+                        if (0 <= cidx < len(self._eo_names))
+                        else None
+                    )
+                    if eo_upd & 2:
+                        eo.was_excluded_at_start = bool(
+                            st_out.eo_was_excluded_at_start
+                        )
+                if self._cfg_c.eo_transform_active:
+                    ofs = eo._get_extrusion_offsets(4)
+                    ofs[0] = st_out.eo_offset[0]
+                    ofs[1] = st_out.eo_offset[1]
+                    ofs[2] = st_out.eo_offset[2]
+                    ofs[3] = st_out.eo_offset[3]
+                    elp = eo.last_position
+                    elp[0] = st_out.eo_last_pos[0]
+                    elp[1] = st_out.eo_last_pos[1]
+                    elp[2] = st_out.eo_last_pos[2]
+                    elp[3] = st_out.eo_last_pos[3]
+                    elpe = eo.last_position_extruded
+                    elpe[0] = st_out.eo_last_pos_extruded[0]
+                    elpe[1] = st_out.eo_last_pos_extruded[1]
+                    elpe[2] = st_out.eo_last_pos_extruded[2]
+                    elpe[3] = st_out.eo_last_pos_extruded[3]
+                    elpx = eo.last_position_excluded
+                    elpx[0] = st_out.eo_last_pos_excluded[0]
+                    elpx[1] = st_out.eo_last_pos_excluded[1]
+                    elpx[2] = st_out.eo_last_pos_excluded[2]
+                    elpx[3] = st_out.eo_last_pos_excluded[3]
+                    eo.max_position_extruded = float(st_out.eo_max_pos_extruded)
+                    eo.max_position_excluded = float(st_out.eo_max_pos_excluded)
+                    eo.extruder_adj = float(st_out.eo_extruder_adj)
+                    eo.initial_extrusion_moves = int(
+                        st_out.eo_initial_extrusion_moves
+                    )
+                    eo.in_excluded_region = bool(st_out.eo_in_excluded_region)
+                    if st_out.eo_has_last_speed:
+                        eo.last_speed = float(st_out.eo_last_speed)
+
+            vel_upd = int(st_out.did_update_velocity_limits)
+            if vel_upd:
+                mv, ma, scv, mcr = th.set_max_velocities(
+                    float(st_out.th_max_velocity),
+                    float(st_out.th_max_accel),
+                    float(st_out.th_square_corner_velocity),
+                    float(st_out.th_min_cruise_ratio),
+                )
+                if vel_upd & K2FAST_VEL_UPDATED_SVL:
+                    msg = (
+                        "max_velocity: %.6f\n"
+                        "max_accel: %.6f\n"
+                        "minimum_cruise_ratio: %.6f\n"
+                        "square_corner_velocity: %.6f" % (mv, ma, mcr, scv)
+                    )
+                    self.printer.set_rollover_info("toolhead", "toolhead: %s" % (msg,))
 
         cp = th.commanded_pos
         cp[0] = st_out.th_commanded_pos[0]
@@ -1528,6 +1844,9 @@ class K2FastPath:
         self.fast_mesh_splits += int(res_out.mesh_splits)
         self.fast_lookahead_flushes += int(res_out.lookahead_flushes)
         self.fast_trapq_moves += int(res_out.trapq_moves_emitted)
+        self.fast_velocity_limits += int(res_out.velocity_limit_updates)
+        self.fast_eo_markers += int(res_out.eo_markers)
+        self.fast_excluded_moves += int(res_out.excluded_moves)
 
     def _install_direct_engine_hooks(self):
         th = self.toolhead
@@ -1564,32 +1883,48 @@ class K2FastPath:
         expected_cmd_g19 = arc_obj.cmd_G19 if arc_obj is not None else None
 
         def _compute_block_capabilities():
-            """Return `(ok, bm_active, arc_ok, modal_mask)` for direct block streaming."""
+            """Return `(ok, bm_active, eo_active, arc_ok, modal_mask, silent_cap)`."""
             if (
                 not self._can_use_engine_toolhead()
                 or not gcode.is_printer_ready
                 or not gm.is_printer_ready
                 or gm.axis_map != _STD_AXIS_MAP
             ):
-                return False, False, False, 0
+                return False, False, False, False, 0, 0.0
 
             handlers = gcode.gcode_handlers
             if (
                 handlers.get("G1") != expected_cmd_g1
                 or handlers.get("G0") != expected_cmd_g1
             ):
-                return False, False, False, 0
+                return False, False, False, False, 0, 0.0
 
-            if bm is not None:
+            eo = self.exclude_object
+            eo_active = False
+            if eo is not None and gm.move_transform is eo:
+                if gm.move_with_transform != eo.move:
+                    return False, False, False, False, 0, 0.0
+                if bm is not None:
+                    if eo.next_transform is not bm:
+                        return False, False, False, False, 0, 0.0
+                    bm_active = True
+                else:
+                    if eo.next_transform not in (None, th):
+                        return False, False, False, False, 0, 0.0
+                    bm_active = False
+                if not self._sync_eo_objects():
+                    return False, False, False, False, 0, 0.0
+                eo_active = True
+            elif bm is not None:
                 if gm.move_transform is not bm or gm.move_with_transform != bm.move:
-                    return False, False, False, 0
+                    return False, False, False, False, 0, 0.0
                 bm_active = True
             else:
                 if (
                     gm.move_transform not in (None, th)
                     or gm.move_with_transform != th.move
                 ):
-                    return False, False, False, 0
+                    return False, False, False, False, 0, 0.0
                 bm_active = False
 
             arc_ok = (
@@ -1619,7 +1954,33 @@ class K2FastPath:
             ):
                 modal_mask |= K2FAST_MODAL_G17_19
 
-            return True, bm_active, arc_ok, modal_mask
+            silent_cap = 0.0
+            if (
+                self._expected_m204 is not None
+                and handlers.get("M204") == self._expected_m204
+            ):
+                modal_mask |= K2FAST_MODAL_M204
+                if self._m204_uses_silent_mode and self.silent_mode_macro is not None:
+                    if int(self.silent_mode_macro.variables.get("on", 0)):
+                        silent_cap = 2500.0
+
+            if (
+                self._expected_svl is not None
+                and handlers.get("SET_VELOCITY_LIMIT") == self._expected_svl
+            ):
+                modal_mask |= K2FAST_MODAL_SET_VELOCITY_LIMIT
+
+            if (
+                eo is not None
+                and self._expected_eo_start is not None
+                and self._expected_eo_end is not None
+                and handlers.get("EXCLUDE_OBJECT_START") == self._expected_eo_start
+                and handlers.get("EXCLUDE_OBJECT_END") == self._expected_eo_end
+                and (eo_active or self._sync_eo_objects())
+            ):
+                modal_mask |= K2FAST_MODAL_EXCLUDE_OBJECT
+
+            return True, bm_active, eo_active, arc_ok, modal_mask, silent_cap
 
         # 1. Unified LookAheadQueue & ToolHead methods
         def fast_la_is_empty():
@@ -1747,13 +2108,20 @@ class K2FastPath:
             ):
                 return orig_process_commands(commands, need_ack)
 
-            ok, bm_active, arc_ok, modal_mask = _compute_block_capabilities()
+            (
+                ok,
+                bm_active,
+                eo_active,
+                arc_ok,
+                modal_mask,
+                silent_cap,
+            ) = _compute_block_capabilities()
             if not ok:
                 return orig_process_commands(commands, need_ack)
 
             if len(commands) == 1:
                 s0 = commands[0].lstrip()
-                if not s0 or s0[0] not in "GgMmNn;":
+                if not s0 or s0[0] not in "GgMmNnSsEe;":
                     return orig_process_commands(commands, need_ack)
 
             raw_block = ("\n".join(commands) + "\n").encode("utf-8", "surrogateescape")
@@ -1767,7 +2135,14 @@ class K2FastPath:
             byte_cursor = 0
             while byte_cursor < total_len:
                 if byte_cursor > 0:
-                    ok, bm_active, arc_ok, modal_mask = _compute_block_capabilities()
+                    (
+                        ok,
+                        bm_active,
+                        eo_active,
+                        arc_ok,
+                        modal_mask,
+                        silent_cap,
+                    ) = _compute_block_capabilities()
                     if not ok:
                         rem_text = raw_block[byte_cursor:-1].decode(
                             "utf-8", "surrogateescape"
@@ -1788,10 +2163,12 @@ class K2FastPath:
 
                 self._sync_engine_config(
                     bm_transform_active=bm_active,
+                    eo_transform_active=eo_active,
                     arc_ok=arc_ok,
                     modal_mask=modal_mask,
+                    silent_accel_cap=silent_cap,
                 )
-                self._push_state_to_engine()
+                self._push_state_to_engine(eo_transform_active=eo_active)
                 prime_min_pt, prime_ctx = self._calc_prime_context()
 
                 lib.k2fast_engine_process_block(
@@ -1936,7 +2313,14 @@ class K2FastPath:
                         v_sd.reactor.pause(v_sd.reactor.monotonic() + 0.050)
                         continue
 
-                    ok, bm_active, arc_ok, modal_mask = _compute_block_capabilities()
+                    (
+                        ok,
+                        bm_active,
+                        eo_active,
+                        arc_ok,
+                        modal_mask,
+                        silent_cap,
+                    ) = _compute_block_capabilities()
                     if ok:
                         if th.can_pause:
                             curtime = th.reactor.monotonic()
@@ -1955,10 +2339,12 @@ class K2FastPath:
                         with gcode_mutex:
                             self._sync_engine_config(
                                 bm_transform_active=bm_active,
+                                eo_transform_active=eo_active,
                                 arc_ok=arc_ok,
                                 modal_mask=modal_mask,
+                                silent_accel_cap=silent_cap,
                             )
-                            self._push_state_to_engine()
+                            self._push_state_to_engine(eo_transform_active=eo_active)
                             prime_min_pt, prime_ctx = self._calc_prime_context()
                             buf_ptr = ffi.from_buffer(raw_chunk) + chunk_off
                             rem_len = len(raw_chunk) - chunk_off
@@ -1976,7 +2362,8 @@ class K2FastPath:
                             consumed = int(res_out.consumed_bytes)
                             stop_reason = int(res_out.stop_reason)
                             had_moves = bool(
-                                res_out.g1_moves or res_out.arc_segments
+                                (res_out.g1_moves or res_out.arc_segments)
+                                and not st_out.eo_in_excluded_region
                             )
                             self._apply_engine_output(
                                 st_out, res_out, sync_gcode=True, prime_ctx=prime_ctx
