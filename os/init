@@ -292,7 +292,20 @@ if [ -w /sys/block/mmcblk0/queue/scheduler ] \
     echo none > /sys/block/mmcblk0/queue/scheduler 2>/dev/null || true
 fi
 
-# 7. Hostname & loopback networking
+# 7. Hostname & loopback networking (auto-derive k2/k2pro/k2plus from board model
+#    unless the user has customized /etc/hostname in /overlay/k2os/upper/hostname)
+if [ ! -f /overlay/k2os/upper/hostname ] && [ -x /usr/bin/get_sn_mac.sh ]; then
+    _model=$(/usr/bin/get_sn_mac.sh model 2>/dev/null | tr -d ' \t\r\n' || true)
+    _want_host=""
+    case "$_model" in
+        F021) _want_host=k2 ;;
+        F012) _want_host=k2pro ;;
+        F008) _want_host=k2plus ;;
+    esac
+    if [ -n "$_want_host" ] && [ "$(cat /etc/hostname 2>/dev/null || true)" != "$_want_host" ]; then
+        printf '%s\n' "$_want_host" > /etc/hostname 2>/dev/null || true
+    fi
+fi
 if [ -r /etc/hostname ]; then
     hostname -F /etc/hostname 2>/dev/null || hostname "$(cat /etc/hostname)" 2>/dev/null || true
 else

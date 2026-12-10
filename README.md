@@ -21,14 +21,14 @@ All metrics below are measured on live **Creality K2 Plus (`F008` / `CR0CN240319
 | Metric | Stock Creality OS (`1.1.8.0`) | K2-OpenKlipper OS (`k2os`) | Why It Matters |
 | :--- | :--- | :--- | :--- |
 | **Linux Kernel** | Allwinner BSP `5.4.61` (2019) | **Mainline `6.18.64-k2plus` LTS** (`985` Kconfig symbols, LZ4 `6.32 MiB`) | Adds cgroups v2, namespaces, `zram` (`zstd`), ZSTD SquashFS, BBR + `fq`, WireGuard, and pure lowmem (`HIGHMEM=n`) |
-| **OS RootFS Size** | `132.5 MiB` gzip (`380.1 MiB` raw) | **`62.9 MiB` full OS incl. HelixScreen** (`zstd -19`, `128 KiB` blocks) | Uses `~21%` of the `300 MiB` A/B partition; removes `220+ MiB` of factory sample G-codes, OpenCV/NCNN, YOLOv5, and cloud SDKs |
-| **USB OTA `.img` Size** | `138.9 MiB` (includes `uboot`) | **`75.6 MiB`** (`uboot` omitted) | Accepted natively by stock Creality USB `swupdate`; bootloader flash is never touched |
+| **OS RootFS Size** | `132.5 MiB` gzip (`380.1 MiB` raw) | **`56.9 MiB` full OS incl. HelixScreen** (`zstd -19`, `128 KiB` blocks) | Uses `~19%` of the `300 MiB` A/B partition; removes `220+ MiB` of factory sample G-codes, OpenCV/NCNN, YOLOv5, and cloud SDKs |
+| **USB OTA `.img` Size** | `138.9 MiB` (includes `uboot`) | **`69.6 MiB`** (`uboot` omitted) | Accepted natively by stock Creality USB `swupdate`; bootloader flash is never touched |
 | **Available RAM (Idle)** | `~140–180 MiB` free | **`390 MiB` free / `483 MiB`** (`~81%` free) + `128 MiB` `zstd` zram | Eliminating `display-server`, `master-server`, `app-server`, and `webrtc` + sharing `/lib` glibc/C++ pages frees `> 210 MiB` RAM (`0 MiB` swap used) |
 | **Chamber Camera (`720p15`)** | MJPEG / proprietary `webrtc` (`~850+ KB/s`) | **Static Rust `k2cam` H.264 WebRTC** (`~140 KB/s`, `2.3 MiB` RSS) | `~6×` lower Wi-Fi bandwidth; auto-closes V4L2 device `10s` after last viewer leaves (**`0%` CPU, `0` USB IRQs/s at idle**) |
 | **Service Poll Overhead** | Heavy shell/daemon polling | **Native C `systemctl` → `s6` shim** (`0.5–1.0 forks/s` system-wide) | Cuts Moonraker's 2s service poll from `28 forks / 121 ms` down to **`1 exec / ~6 ms`** |
 | **Idle eMMC Write Rate** | Continuous (`rw,sync` mounts + logs) | **`0` writes/s at idle** | Immutable SquashFS `/` + RAM `tmpfs` `/run`, `/tmp`, `/var`, and logs (`2 × 8 MiB` cap) + `async,noatime,commit=60` `UDISK` |
 | **Network Performance** | Stock `5.4` RMII & `brcmfmac` (fails on 80 MHz Wi-Fi 6/7 APs) | **`93 Mbps` (`11.1 MiB/s`) wired TCP**; **`150 Mbps` 5 GHz 802.11ac VHT40** (`0%` loss) | Fixes `BCM43456` 80 MHz channel-context Auth TX bug, `RTL8201F` warm-reboot PHY reset, and dual-NIC policy routing |
-| **Cold Boot Time** | Heavy `procd` + multi-daemon init | **`1.15s` splash · `3.2s` Wi-Fi · `11.5s` Moonraker/UI · `27.5s` Klipper Ready** | Pre-compiled PEP 552 `.pyc` bytecode, `128 KiB` SquashFS blocks, async SDIO Wi-Fi rebind, and direct `s6` HelixScreen launch (zero `fbcon` flash) |
+| **Cold Boot Time** | Heavy `procd` + multi-daemon init | **`1.15s` splash · `3.2s` Wi-Fi · `11.5s` Moonraker/UI · `17.3s` Klipper Ready** | Pre-compiled PEP 552 `.pyc` + pre-baked Jinja2 macro bytecode cache (`109` templates), `128 KiB` SquashFS blocks, async SDIO Wi-Fi rebind, and direct `s6` HelixScreen launch |
 | **Pre-Print Start Time** | Multi-cycle heat/cool probing | **Single heat cycle before probing** (`~5 min` faster) | Purges hot, cool-wipes once, zeroes Z on clean nozzle, scrubs rear strip, and runs adaptive mesh |
 | **Cloud / Telemetry** | Aliyun OSS, Creality MQTT, `ntp5.aliyun.com` | **`0` proprietary daemons** + `/etc/hosts` sinkhole + OpenWrt NTP | 100% local LAN operation (Mainsail `:4409`/`:4408`, Moonraker `:7126`, mDNS/Zeroconf, OrcaSlicer direct) |
 
@@ -92,7 +92,7 @@ Stock `5.4.61` lacks cgroups, namespaces, `zram`, and ZSTD SquashFS, so modern L
 ### 4. Immutable A/B SquashFS + Lossless Stock Coexistence
 - **Dual-Slot Safety:** The K2 eMMC has two independent firmware slots (`bootA`+`rootfsA` and `bootB`+`rootfsB`). Both the USB `.img` ([nix/mk-usb-ota.py](nix/mk-usb-ota.py)) and SSH deployer ([nix/deploy-os.py](nix/deploy-os.py)) write **exclusively to the inactive slot**, verify page-cache-dropped MD5 readbacks on eMMC, and keep the other slot armed as `boot_safe`.
 - **Isolated `/etc` Overlay:** K2OS mounts its writable `/etc` overlay from `/overlay/k2os/{upper,work}`, copying your existing Wi-Fi config, Dropbear SSH keys, root password hash (`$5$`/`$1$` compatible), and timezone on first boot **without modifying stock `/overlay/upper`**. Rolling back boots your exact pre-install Creality environment.
-- **Declarative Nix + Full-System QEMU Verification:** Every build artifact is pinned in [flake.nix](flake.nix), verified by **518 offline unit tests** (including stock `swupdate -c` validation and 100% Kconfig fragment verification) and a **15-stage ARMv7 QEMU boot, SSH, Moonraker, Klipper `c_helper.so`, `s6` crash-recovery, and reboot-persistence test suite** ([tests/test_phase3_qemu.py](tests/test_phase3_qemu.py)).
+- **Declarative Nix + Full-System QEMU Verification:** Every build artifact is pinned in [flake.nix](flake.nix), verified by **520 offline unit tests** (including stock `swupdate -c` validation and 100% Kconfig fragment verification) and a **15-stage ARMv7 QEMU boot, SSH, Moonraker, Klipper `c_helper.so`, `s6` crash-recovery, and reboot-persistence test suite** ([tests/test_phase3_qemu.py](tests/test_phase3_qemu.py)).
 
 ---
 
@@ -100,9 +100,9 @@ Stock `5.4.61` lacks cgroups, namespaces, `zram`, and ZSTD SquashFS, so modern L
 
 | Subsystem | K2-OpenKlipper Implementation |
 | :--- | :--- |
-| **Klipper & Moonraker** | Pinned upstream Klipper (`d7cea5b`) + 11 zero-fuzz patches + Moonraker `v0.9.3` (`API 1.4.0`) on ARMv7 Python `3.12` |
+| **Klipper & Moonraker** | Pinned upstream Klipper (`d7cea5b`) + 12 zero-fuzz patches + Moonraker `v0.9.3` (`API 1.4.0`) on ARMv7 Python `3.12` |
 | **Web UI** | **Hark Mainsail** (`v2.18.2-hark.3` on `:4409` and `:4408`): CFS slot panel, external-spool card, PA/flow test launchers, control-centre dashboard |
-| **Touchscreen UI** | **HelixScreen `v1.1.2`** cross-compiled from C++/LVGL source in `/opt/helixscreen` (`270°` landscape `/dev/fb0`, `<1.2s` early splash, `PWM5` dimming/sleep, model-aware `K2`/`K2 Pro`/`K2 Plus` config, `wpa_supplicant` Wi-Fi UI) |
+| **Touchscreen UI** | **HelixScreen `v1.1.2`** cross-compiled at `-O2` + NEON-VFPv4 from C++/LVGL source in `/opt/helixscreen` (`270°` landscape `/dev/fb0`, `<1.2s` early splash, `PWM5` dimming/sleep, model-aware `K2`/`K2 Pro`/`K2 Plus` config & hostname, `wpa_supplicant` Wi-Fi UI) |
 | **Nozzle Load-Cell Probe** | Open `prtouch_mainline` + `prtouch_open`: `PA15`/`PA8` optical bottom reference, strain-gauge Z home, dual-Z tilt, adaptive mesh, contamination guard ([docs/PRTOUCH.md](docs/PRTOUCH.md)) |
 | **Closed-Loop FOC Servos** | `k2busd` + `k2_motor_bus`: motor wake-up, sensorless stall homing, live fault monitoring, RAM-only parameter tuning ([docs/MOTOR-CONTROLLER.md](docs/MOTOR-CONTROLLER.md)) |
 | **4-Slot CFS & Runout** | Load, purge, cut, unload, toolchanges, pre-loading take-up tension, automatic same-material runout failover, OrcaSlicer filament sync ([docs/CFS-PROTOCOL.md](docs/CFS-PROTOCOL.md)) |
@@ -129,7 +129,7 @@ Full step-by-step instructions (including OrcaSlicer profiles and rollback) are 
 1. Build (or download) the Creality USB OTA image:
    ```bash
    nix build '.?submodules=1#usb-ota-img'
-   # Produces: result/CR0CN240110C10_R_202612090000_ota_img_V1.2.0.0.img (75.6 MiB)
+   # Produces: result/CR0CN240110C10_R_202612090000_ota_img_V1.2.0.0.img (69.6 MiB)
    ```
 2. Copy `CR0CN240110C10_R_202612090000_ota_img_V1.2.0.0.img` to the root of a **FAT32** or **exFAT** USB stick and plug it into an idle printer running Creality OS (`1.1.7.0` / `1.1.8.0`).
 3. Tap **Upgrade** on the touchscreen. In ~2 minutes the printer reboots into **K2-OpenKlipper OS** with **HelixScreen** on the display and **Hark Mainsail** at `http://<PRINTER-IP>:4409/`.
@@ -152,7 +152,7 @@ nix run '.?submodules=1#deploy-os' -- --host 192.168.1.194 --persist-only
 ### Developer Build & CI Commands
 
 ```bash
-nix flake check '.?submodules=1'   # Cargo tests + 518 Python/OS/kernel/OTA unit tests + shellcheck
+nix flake check '.?submodules=1'   # Cargo tests + 520 Python/OS/kernel/OTA unit tests + shellcheck
 nix run '.?submodules=1#qemu-test' # Boot real ARMv7 SquashFS + Linux 6.18 in QEMU (15 integration checks)
 ```
 

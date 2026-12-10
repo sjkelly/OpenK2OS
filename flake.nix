@@ -312,6 +312,111 @@
               cp -r moonraker "$out/moonraker"
               chmod -R u+w "$out/moonraker"
               printf 'v0.9.3-k2-open\n' > "$out/moonraker/.version"
+
+              # Fix upstream dual-NIC cold-boot race in ZeroconfRegistrar where
+              # machine:net_state_changed (e.g. eth0 DHCP lease arriving ~45 ms after
+              # wlan0) invokes async_update_service(self.service_info) concurrently
+              # while async_register_service(self.service_info) is still probing mDNS,
+              # sending python-zeroconf into an infinite conflict-rename spin.
+              python3 - "$out/moonraker/components/zeroconf.py" <<'PY'
+              from pathlib import Path
+              import sys
+
+              p = Path(sys.argv[1])
+              s = p.read_text(encoding="utf-8")
+
+              old_init = """        self.bound_all = addr in ["0.0.0.0", "::"]
+                      if self.bound_all:
+                          self.server.register_event_handler(
+                              "machine:net_state_changed", self._update_service)"""
+              # Dedent target to match file indentation (8 spaces inside __init__)
+              old_init = (
+                  '        self.bound_all = addr in ["0.0.0.0", "::"]\n'
+                  '        if self.bound_all:\n'
+                  '            self.server.register_event_handler(\n'
+                  '                "machine:net_state_changed", self._update_service)'
+              )
+              new_init = (
+                  '        self._zc_lock = asyncio.Lock()\n'
+                  '        self._registered = False\n'
+                  '        self._pending_network: Optional[Dict[str, Any]] = None\n'
+                  '        self.bound_all = addr in ["0.0.0.0", "::"]\n'
+                  '        if self.bound_all:\n'
+                  '            self.server.register_event_handler(\n'
+                  '                "machine:net_state_changed", self._update_service)'
+              )
+              assert old_init in s, "zeroconf.py __init__ target not found"
+              s = s.replace(old_init, new_init, 1)
+
+              old_reg = "        await self.runner.register_services([self.service_info])\n"
+              new_reg = (
+                  "        async with self._zc_lock:\n"
+                  "            try:\n"
+                  "                await asyncio.wait_for(\n"
+                  "                    self.runner.register_services([self.service_info]),\n"
+                  "                    timeout=8.0,\n"
+                  "                )\n"
+                  "                self._registered = True\n"
+                  "            except Exception:\n"
+                  "                logging.warning('Zeroconf register_services timed out or failed')\n"
+                  "        if self._registered and self._pending_network is not None:\n"
+                  "            pending = self._pending_network\n"
+                  "            self._pending_network = None\n"
+                  "            await self._update_service(pending)\n"
+              )
+              assert old_reg in s, "zeroconf.py register_services target not found"
+              s = s.replace(old_reg, new_reg, 1)
+
+              old_upd = (
+                  "    async def close(self) -> None:\n"
+                  "        await self.runner.unregister_services([self.service_info])\n"
+                  "        if self.ssdp_server is not None:\n"
+                  "            await self.ssdp_server.stop()\n"
+                  "\n"
+                  "    async def _update_service(self, network: Dict[str, Any]) -> None:\n"
+                  "        if self.bound_all:\n"
+                  "            addresses = [x for x in self._extract_ip_addresses(network)]\n"
+                  "            self.service_info.addresses = addresses\n"
+                  "            await self.runner.update_services([self.service_info])\n"
+              )
+              new_upd = (
+                  "    async def close(self) -> None:\n"
+                  "        self._registered = False\n"
+                  "        if self.runner.aiozc is not None and hasattr(self, 'service_info'):\n"
+                  "            try:\n"
+                  "                await asyncio.wait_for(\n"
+                  "                    self.runner.unregister_services([self.service_info]),\n"
+                  "                    timeout=5.0,\n"
+                  "                )\n"
+                  "            except Exception:\n"
+                  "                pass\n"
+                  "        if self.ssdp_server is not None:\n"
+                  "            await self.ssdp_server.stop()\n"
+                  "\n"
+                  "    async def _update_service(self, network: Dict[str, Any]) -> None:\n"
+                  "        if not self.bound_all:\n"
+                  "            return\n"
+                  "        if not self._registered:\n"
+                  "            self._pending_network = network\n"
+                  "            return\n"
+                  "        async with self._zc_lock:\n"
+                  "            if not self._registered:\n"
+                  "                return\n"
+                  "            addresses = [x for x in self._extract_ip_addresses(network)]\n"
+                  "            self.service_info.addresses = addresses\n"
+                  "            try:\n"
+                  "                await asyncio.wait_for(\n"
+                  "                    self.runner.update_services([self.service_info]),\n"
+                  "                    timeout=8.0,\n"
+                  "                )\n"
+                  "            except Exception:\n"
+                  "                logging.warning('Zeroconf update_services timed out or failed')\n"
+              )
+              assert old_upd in s, "zeroconf.py close/_update_service target not found"
+              s = s.replace(old_upd, new_upd, 1)
+              p.write_text(s, encoding="utf-8")
+              PY
+
               python3 -m compileall -q "$out/moonraker"
               find "$out/moonraker" -name '__pycache__' -type d -exec rm -rf {} +
               runHook postInstall

@@ -54,6 +54,13 @@ let
       patchShebangs scripts lib
       substituteInPlace Makefile \
         --replace-fail "SHELL := /bin/bash" "SHELL := ${pkgs.bash}/bin/bash"
+      # Skip helix-watchdog (25 objects; s6-supervise manages lifecycle) and bluetooth-plugin
+      substituteInPlace mk/rules.mk \
+        --replace-fail 'splash watchdog $(TARGET) strip $(EGL_RUNG_GOALS) $(IMPLIB_GOALS) bluetooth-plugin' 'splash $(TARGET)'
+      # Fix upstream v1.1.2 !HELIX_HAS_TIMELAPSE_VIEWER stub block missing helix:: namespace & vtable slot
+      substituteInPlace src/ui/ui_overlay_timelapse_videos.cpp \
+        --replace-fail 'void init_global_timelapse_videos(IMoonrakerAPI* api)' 'void init_global_timelapse_videos(helix::IMoonrakerAPI* api)' \
+        --replace-fail 'TimelapseVideosOverlay::TimelapseVideosOverlay(IMoonrakerAPI* api) : api_(api) {}' 'TimelapseVideosOverlay::TimelapseVideosOverlay(helix::IMoonrakerAPI* api) : api_(api) {} void TimelapseVideosOverlay::register_callbacks() {} void TimelapseVideosOverlay::open_video(const std::string&) {}'
     '';
 
     buildPhase = ''
@@ -71,7 +78,7 @@ let
 
       make -j"$JOBS" \
         NPROC="$JOBS" \
-        OPT=1 \
+        OPT=2 \
         DBGLEVEL=0 \
         DEPFLAGS="" \
         "emit-compile-command=" \
@@ -79,9 +86,23 @@ let
         PLATFORM_TARGET=k2 \
         SKIP_OPTIONAL_DEPS=1 \
         NO_COLOR=1 \
+        HELIX_PACKAGING=1 \
+        ENABLE_MOCKS=no \
         ENABLE_SSL=no \
         ENABLE_REMOTE_CONTROL=no \
         ENABLE_DIAGNOSTIC_UPLOADS=no \
+        ENABLE_SCREENSAVER=no \
+        HELIX_HAS_PLUGINS=0 \
+        HELIX_HAS_LABEL_PRINTER=0 \
+        HELIX_HAS_IFS=0 \
+        HELIX_HAS_ACE=0 \
+        HELIX_HAS_QIDI=0 \
+        HELIX_HAS_SNAPMAKER=0 \
+        HELIX_HAS_TIMELAPSE_VIEWER=0 \
+        HELIX_HAS_SIDE_BAND=0 \
+        HELIX_HAS_IMAGE_TAGGER=0 \
+        HELIX_HAS_HIDPI_FONTS=0 \
+        FONT_TIERS="medium" \
         HELIX_GIT_HASH="v${version}-k2os" \
         CROSS_COMPILE="${crossPrefix}" \
         CC="${crossPrefix}gcc" \
@@ -90,12 +111,14 @@ let
         RANLIB="${crossPrefix}ranlib" \
         STRIP="${crossPrefix}strip" \
         LD="${crossPrefix}ld" \
-        TARGET_CFLAGS="-march=armv7-a -mtune=cortex-a7 -mfpu=neon-vfpv4 -mfloat-abi=hard -O1 -ffunction-sections -fdata-sections -fno-omit-frame-pointer -funwind-tables -fmerge-all-constants -fno-ident -Wno-psabi -w -DHELIX_RELEASE_BUILD -DHELIX_PLATFORM_K2" \
+        TARGET_CFLAGS="-march=armv7-a -mtune=cortex-a7 -mfpu=neon-vfpv4 -mfloat-abi=hard -O2 -ffunction-sections -fdata-sections -fno-omit-frame-pointer -funwind-tables -fmerge-all-constants -fno-ident -Wno-psabi -w -DHELIX_RELEASE_BUILD -DHELIX_PLATFORM_K2" \
         TARGET_LDFLAGS="-Wl,--gc-sections -Wl,-O2 -Wl,--as-needed -Wl,--dynamic-linker=/lib/ld-linux-armhf.so.3 -Wl,-rpath,/lib" \
         all
 
+      "${crossPrefix}strip" --strip-unneeded build/k2/bin/helix-screen build/k2/bin/helix-splash
+
       # Verify ARMv7 ELF32 ABI and ensure only base K2OS /lib shared libraries are required
-      python3 - build/k2/bin/helix-screen build/k2/bin/helix-splash build/k2/bin/helix-watchdog <<'PY'
+      python3 - build/k2/bin/helix-screen build/k2/bin/helix-splash <<'PY'
       import re, subprocess, sys
       allowed = {
           "libc.so.6",
@@ -126,7 +149,7 @@ let
     installPhase = ''
       runHook preInstall
       mkdir -p "$out/bin" "$out/translations"
-      for b in helix-screen helix-splash helix-watchdog; do
+      for b in helix-screen helix-splash; do
         install -Dm755 "build/k2/bin/$b" "$out/bin/$b"
       done
       if [ -d ui_xml/translations ]; then
@@ -184,12 +207,11 @@ pkgs.stdenvNoCC.mkDerivation {
     runHook preInstall
     mkdir -p "$out/bin" "$out/assets" "$out/config.ro/printer_database.d" "$out/platform"
 
-    for b in helix-screen helix-splash helix-watchdog; do
+    for b in helix-screen helix-splash; do
       install -Dm755 "${helixscreenBins}/bin/$b" "$out/bin/$b"
     done
-    install -Dm755 scripts/helix-launcher.sh "$out/bin/helix-launcher.sh"
 
-    # Stage generated locale packs + minify LVGL XML layouts
+    # Stage generated locale packs + prune unreachable viewport layouts + minify LVGL XML
     cp -r ui_xml "$out/ui_xml"
     chmod -R u+w "$out/ui_xml"
     if [ -d "${helixscreenBins}/translations" ]; then
@@ -197,7 +219,13 @@ pkgs.stdenvNoCC.mkDerivation {
       cp -r "${helixscreenBins}/translations/." "$out/ui_xml/translations/"
       chmod -R u+w "$out/ui_xml/translations"
     fi
-    rm -f "$out/ui_xml/glyphs_panel.xml"
+    rm -rf \
+      "$out/ui_xml/glyphs_panel.xml" \
+      "$out/ui_xml/micro" \
+      "$out/ui_xml/micro_portrait" \
+      "$out/ui_xml/portrait" \
+      "$out/ui_xml/ultrawide"
+    rm -f "$out/ui_xml"/*.c "$out/ui_xml"/*.h
     python3 scripts/minify_xml_tree.py "$out/ui_xml"
 
     # Stage runtime assets (excluding dev/test fixtures, source .ttf/.otf/.c fonts, and tracker audio)
@@ -214,8 +242,40 @@ pkgs.stdenvNoCC.mkDerivation {
     cp -r build/assets/images/printers/prerendered/* "$out/assets/images/printers/prerendered/"
 
     find "$out/assets/fonts" \( -name '*.c' -o -name '*.ttf' -o -name '*.otf' -o -name '.clang-format' \) -delete
+    # Prune CJK .bin faces above HELIX_MAX_FONT_TIER=3 (medium) / HELIX_HAS_HIDPI_FONTS=0
+    # (saves ~5.9 MiB of unreachable glyph bitmaps while preserving full zh/ja support).
+    for cjk_unused in \
+      noto_sans_cjk_28.bin noto_sans_cjk_32.bin noto_sans_cjk_40.bin noto_sans_cjk_48.bin noto_sans_cjk_64.bin \
+      noto_sans_cjk_bold_32.bin noto_sans_cjk_bold_40.bin noto_sans_cjk_bold_48.bin noto_sans_cjk_bold_64.bin \
+      noto_sans_cjk_light_14.bin noto_sans_cjk_light_18.bin noto_sans_cjk_light_20.bin \
+      noto_sans_cjk_light_26.bin noto_sans_cjk_light_32.bin noto_sans_cjk_light_40.bin; do
+      rm -f "$out/assets/fonts/cjk/$cjk_unused"
+    done
+
     find "$out/assets" \( -name '*.icns' -o -name 'mdi-icon-metadata.json.gz' -o -name '.DS_Store' \) -delete
-    rm -f "$out/assets/images/orcaslicer test cube.PNG"
+    rm -rf \
+      "$out/assets/images/screensaver" \
+      "$out/assets/images/orcaslicer test cube.PNG" \
+      "$out/assets/images/README-gradient.md" \
+      "$out/assets/images/helixscreen-logo-3d-dark.png" \
+      "$out/assets/images/helixscreen-logo-3d-light.png" \
+      "$out/assets/images/helixscreen-logo.png" \
+      "$out/assets/images/helixscreen-alt-logo.png" \
+      "$out/assets/images/helixscreen-logo-bounce.png" \
+      "$out/assets/images/helix-icon.png"
+
+    # Keep only Creality K2 presets and strip compiled-out vendor AMS artwork
+    if [ -d "$out/assets/config/presets" ]; then
+      for p in "$out/assets/config/presets"/*; do
+        [ -e "$p" ] || continue
+        case "$(basename "$p")" in
+          k2*.json) ;;
+          *) rm -rf "$p" ;;
+        esac
+      done
+    fi
+    rm -f "$out/assets/images/ams"/qidi_box* "$out/assets/images/ams"/quattro_box*
+
     python3 scripts/platform_manifest.py prune-assets k2 "$out"
 
     # Read-only default templates; /opt/helixscreen/config symlinks to writable /run/helixscreen/config
@@ -228,11 +288,25 @@ pkgs.stdenvNoCC.mkDerivation {
       cp -r "config/klipper_includes" "$out/config.ro/klipper_includes"
     fi
     install -Dm644 "${printerDbFile}" "$out/config.ro/printer_database.d/k2_openklipper.json"
+    # No-op config relink hook (s6 helixscreen/run already manages /run/helixscreen/config symlinks)
+    printf '#!/bin/sh\nexit 0\n' > "$out/config.ro/restore-user-config.sh"
+    chmod 755 "$out/config.ro/restore-user-config.sh"
     ln -s /run/helixscreen/config "$out/config"
 
     install -Dm755 "${hooksFile}" "$out/platform/hooks.sh"
-    printf '{"project_name":"helixscreen","project_owner":"prestonbrown","version":"v%s-k2os","source_built":true}\n' "${version}" \
+    # Minimal stub for HelixPluginInstaller::bundled_plugin_version() path probe
+    # so /tmp/helixscreen.log stays 0-byte clean with zero missing-install.sh warnings.
+    mkdir -p "$out/moonraker-plugin"
+    printf '#!/bin/sh\nexit 0\n' > "$out/moonraker-plugin/install.sh"
+    chmod 755 "$out/moonraker-plugin/install.sh"
+    printf 'PLUGIN_VERSION = "%s"\n' "${version}" > "$out/moonraker-plugin/helix_print.py"
+
+    printf '{"project_name":"helixscreen","project_owner":"prestonbrown","version":"v%s","asset_name":"helixscreen-k2.zip","source_built":true}\n' "${version}" \
       > "$out/release_info.json"
+
+    # Stamp immutable assets at epoch @1 so theme_token_scan's racy-stat guard trusts
+    # cached XML parses on pass 1 even on offline cold boot before NTP syncs.
+    find "$out" -exec touch -h -d "@1" {} +
 
     runHook postInstall
   '';

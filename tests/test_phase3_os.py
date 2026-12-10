@@ -78,6 +78,8 @@ class TestPhase3OsScripts(unittest.TestCase):
         self.assertIn("mount_ext4_fast", text)
         self.assertIn("/opt/helixscreen/bin/helix-splash", text)
         self.assertIn("4021000.mmc", text)
+        self.assertIn("F021) _want_host=k2 ;;", text)
+        self.assertIn("F012) _want_host=k2pro ;;", text)
 
     def test_wifi_supervisor_and_dhcp_dual_nic_isolation(self):
         wlan_run = (OS_DIR / "s6" / "services" / "net-wlan0" / "run").read_text(encoding="utf-8")
@@ -144,7 +146,8 @@ class TestPhase3OsScripts(unittest.TestCase):
         self.assertIn("HELIX_DIR=/opt/helixscreen", helix)
         self.assertIn("HELIX_RUN_CFG=/run/helixscreen/config", helix)
         self.assertIn("HELIX_PD_HELIX_DIR", helix)
-        self.assertIn("helix-launcher.sh", helix)
+        self.assertNotIn("helix-launcher.sh", helix)
+        self.assertIn('exec taskset 0x1 nice -n "${HELIX_NICE:-10}" "$HELIX_BIN"', helix)
         self.assertIn("nc -z 127.0.0.1 7126", helix)
         self.assertIn("Creality K2 (OpenKlipper)", helix)
         self.assertIn("Creality K2 Pro (OpenKlipper)", helix)
@@ -152,6 +155,8 @@ class TestPhase3OsScripts(unittest.TestCase):
 
         rootfs_nix = (REPO_ROOT / "nix" / "rootfs-k2plus.nix").read_text(encoding="utf-8")
         self.assertIn("--invalidation-mode=unchecked-hash", rootfs_nix)
+        self.assertIn("prebake_jinja_cache", rootfs_nix)
+        self.assertIn("127.0.0.1 localhost k2plus k2pro k2", rootfs_nix)
         self.assertIn("-b 131072", rootfs_nix)
 
         klip = (OS_DIR / "s6" / "services" / "klipper" / "run").read_text(encoding="utf-8")
@@ -343,6 +348,81 @@ class TestPhase3OsScripts(unittest.TestCase):
             no_phy.write_bytes(b"hdr root=/dev/mmcblk0p7 tail")
             with self.assertRaises(ValueError):
                 mod.verify_bootimg_targets_slot(no_phy, t_b)
+
+    def test_klipper_gcode_macro_jinja_bytecode_cache(self):
+        gm_path = REPO_ROOT / "klippy" / "extras" / "gcode_macro.py"
+        if not gm_path.is_file():
+            self.skipTest("assembled klippy/extras/gcode_macro.py not present")
+        spec = importlib.util.spec_from_file_location("okl_gcode_macro_test", gm_path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        import jinja2
+
+        env = jinja2.Environment("{%", "%}", "{", "}")
+        script = "{% if val > 10 %}M118 HIGH={val}{% else %}M118 LOW={val}{% endif %}"
+
+        with tempfile.TemporaryDirectory() as td:
+            pre_dir = Path(td) / "prebaked"
+            rt_dir = Path(td) / "runtime"
+            old_pre = mod._PREBAKED_JINJA_CACHE_DIR
+            old_rt_env = os.environ.get("OKL_RUNTIME_JINJA_CACHE_DIR")
+            try:
+                # 1. Pre-bake cache hit renders identically without touching runtime cache
+                n = mod.prebake_jinja_cache(str(pre_dir), [script, ""])
+                self.assertEqual(n, 2)
+                mod._PREBAKED_JINJA_CACHE_DIR = str(pre_dir)
+                os.environ["OKL_RUNTIME_JINJA_CACHE_DIR"] = str(rt_dir)
+                tmpl = mod._load_or_compile_template(env, script)
+                self.assertEqual(tmpl.render({"val": 42}), "M118 HIGH=42")
+                self.assertEqual(tmpl.render({"val": 3}), "M118 LOW=3")
+                self.assertFalse(rt_dir.exists())
+
+                # 2. Runtime cache miss writes .bc atomically to runtime dir and hits on reload
+                custom_script = "G1 X{x} Y{y} F6000"
+                tmpl2 = mod._load_or_compile_template(env, custom_script)
+                self.assertEqual(tmpl2.render({"x": 150, "y": 175}), "G1 X150 Y175 F6000")
+                bc_files = list(rt_dir.glob("*.bc"))
+                self.assertEqual(len(bc_files), 1)
+                tmpl2_hit = mod._load_or_compile_template(env, custom_script)
+                self.assertEqual(tmpl2_hit.render({"x": 10, "y": 20}), "G1 X10 Y20 F6000")
+
+                # 3. TemplateSyntaxError still surfaces through TemplateWrapper as gcode.error
+                class DummyGCode:
+                    class error(Exception):
+                        pass
+
+                class DummyMacroObj:
+                    @staticmethod
+                    def create_template_context():
+                        return {}
+
+                class DummyPrinter:
+                    class config_error(Exception):
+                        pass
+
+                    @staticmethod
+                    def lookup_object(name):
+                        return DummyGCode if name == "gcode" else DummyMacroObj
+
+                with self.assertRaises(DummyGCode.error) as ctx:
+                    mod.TemplateWrapper(DummyPrinter(), env, "gcode_macro BAD:gcode", "{% if unclosed %}")
+                self.assertIn("Error loading template 'gcode_macro BAD:gcode'", str(ctx.exception))
+            finally:
+                mod._PREBAKED_JINJA_CACHE_DIR = old_pre
+                if old_rt_env is None:
+                    os.environ.pop("OKL_RUNTIME_JINJA_CACHE_DIR", None)
+                else:
+                    os.environ["OKL_RUNTIME_JINJA_CACHE_DIR"] = old_rt_env
+
+    def test_moonraker_zeroconf_serializes_boot_net_state_updates(self):
+        zc_path = REPO_ROOT / "moonraker" / "moonraker" / "components" / "zeroconf.py"
+        if not zc_path.is_file():
+            self.skipTest("assembled moonraker zeroconf.py not present")
+        text = zc_path.read_text(encoding="utf-8")
+        self.assertIn("self._zc_lock = asyncio.Lock()", text)
+        self.assertIn("self._pending_network", text)
+        self.assertIn("if not self._registered:", text)
 
 
 if __name__ == "__main__":

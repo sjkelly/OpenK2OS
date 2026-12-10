@@ -9,7 +9,6 @@ if [ ! -x "$HELIX_DIR/bin/helix-screen" ] && [ -x /mnt/UDISK/helixscreen/bin/hel
     HELIX_DIR=/mnt/UDISK/helixscreen
 fi
 HELIX_BIN="$HELIX_DIR/bin/helix-screen"
-HELIX_LAUNCHER="$HELIX_DIR/bin/helix-launcher.sh"
 HELIX_SPLASH="$HELIX_DIR/bin/helix-splash"
 HELIX_PD_HELIX=/mnt/UDISK/printer_data_mainline/config/helixscreen
 HELIX_RUN_CFG=/run/helixscreen/config
@@ -159,13 +158,6 @@ done
 
 echo "${HELIX_OOM_SCORE_ADJ:-500}" > /proc/self/oom_score_adj 2>/dev/null || true
 cd "$HELIX_DIR" || exit 1
-
-# Optional debug fallback to upstream's 1,800-line helix-launcher.sh wrapper;
-# default under s6 is direct helix-screen execution (saves ~3.8s of shell startup
-# and avoids running helix-watchdog on top of s6-supervise).
-if [ "${HELIX_USE_LAUNCHER:-0}" = "1" ] && [ -x "$HELIX_LAUNCHER" ]; then
-    exec taskset 0x1 "$HELIX_LAUNCHER"
-fi
 
 SPLASH_ARG=""
 if [ -n "$EARLY_SPLASH_PID" ] && kill -0 "$EARLY_SPLASH_PID" 2>/dev/null; then

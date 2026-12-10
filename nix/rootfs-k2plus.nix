@@ -10,6 +10,7 @@ let
   arm = pkgs.pkgsCross.armv7l-hf-multiplatform;
   crossCC = arm.buildPackages.gcc;
   crossPrefix = arm.stdenv.cc.targetPrefix;
+  hostJinjaPython = arm.buildPackages.python312.withPackages (ps: [ ps.jinja2 ]);
 
   # Use standard `arm.python312` so all host `buildPackages.python312Packages` build tools
   # hit `cache.nixos.org` (avoiding a 100-derivation host Python/Boost/SciPy source rebuild
@@ -370,6 +371,57 @@ pkgs.stdenvNoCC.mkDerivation {
     # 4. Install K2-OpenKlipper runtime bundle & HelixScreen into immutable /opt
     cp -a "${bundle}" "$ROOT/opt/k2-openklipper"
     chmod -R u+w "$ROOT/opt/k2-openklipper"
+    cp -a "${helixscreen}" "$ROOT/opt/helixscreen"
+    chmod -R u+w "$ROOT/opt/helixscreen"
+    # Preserve epoch @1 on HelixScreen ui_xml so theme_token_scan's racy-stat guard
+    # trusts cached XML parses on pass 1 even on offline cold boot before NTP syncs.
+    find "$ROOT/opt/helixscreen/ui_xml" -exec touch -h -d "@1" {} +
+
+    # Pre-bake architecture-independent Python 3.12 Jinja2 template bytecode for all
+    # shipped G-code macros (~12.1s faster klippy.py _read_config() on Cortex-A7).
+    "${hostJinjaPython}/bin/python3" - "$ROOT" <<'PY'
+import configparser, glob, os, sys
+root = sys.argv[1]
+klippy_dir = os.path.join(root, "opt/k2-openklipper/klippy")
+sys.path.insert(0, klippy_dir)
+import configfile
+from extras import gcode_macro
+
+reader = configfile.ConfigFileReader()
+scripts = {"TURN_OFF_HEATERS\nM84", ""}
+cfg_globs = [
+    os.path.join(root, "opt/k2-openklipper/config/**/*.cfg"),
+    os.path.join(root, "opt/helixscreen/config.ro/klipper_includes/**/*.cfg"),
+]
+for pattern in cfg_globs:
+    for cfg in sorted(glob.glob(pattern, recursive=True)):
+        data = reader.read_config_file(cfg)
+        fc = reader._create_fileconfig()
+        buf = []
+        for line in data.split("\n"):
+            pos = line.find("#")
+            if pos >= 0:
+                line = line[:pos]
+            mo = configparser.RawConfigParser.SECTCRE.match(line)
+            header = mo and mo.group("header")
+            if header and header.startswith("include "):
+                reader.append_fileconfig(fc, "\n".join(buf), cfg)
+                del buf[:]
+            else:
+                buf.append(line)
+        reader.append_fileconfig(fc, "\n".join(buf), cfg)
+        for sec in fc.sections():
+            for opt in fc.options(sec):
+                if opt == "gcode" or opt.endswith("_gcode") or opt == "text":
+                    scripts.add(fc.get(sec, opt))
+
+cache_dir = os.path.join(klippy_dir, ".jinja-cache")
+written = gcode_macro.prebake_jinja_cache(cache_dir, scripts)
+if written < 100:
+    sys.exit(f"ERROR: expected >= 100 pre-baked Jinja2 macro templates, got {written}")
+print(f"Pre-baked {written} Jinja2 G-code macro templates into {cache_dir}")
+PY
+
     # Pre-compile Python 3.12 PEP 552 unchecked-hash .pyc bytecode into read-only
     # SquashFS so Klipper and Moonraker skip runtime AST parsing/compilation on Cortex-A7
     # (and never invalidate due to SquashFS/RTC timestamps).
@@ -377,8 +429,6 @@ pkgs.stdenvNoCC.mkDerivation {
       --invalidation-mode=unchecked-hash \
       "$ROOT/opt/k2-openklipper/klippy" \
       "$ROOT/opt/k2-openklipper/moonraker"
-    cp -a "${helixscreen}" "$ROOT/opt/helixscreen"
-    chmod -R u+w "$ROOT/opt/helixscreen"
     # Keep empty docs/ dir so Moonraker file_manager registers it with zero warnings (0 bytes)
     mkdir -p "$ROOT/opt/k2-openklipper/docs"
     # Ensure cross-compiled c_helper.so is never older than chelper C sources
@@ -473,7 +523,7 @@ EOF
     printf 'k2plus\n' > "$ROOT/etc/hostname"
 
     cat <<'EOF' > "$ROOT/etc/hosts"
-127.0.0.1 localhost k2plus
+127.0.0.1 localhost k2plus k2pro k2
 ::1       localhost ip6-localhost ip6-loopback
 
 # BEGIN K2-OPENKLIPPER SINKHOLE
@@ -596,7 +646,6 @@ check_bins = [
     "opt/k2-openklipper/k2vision/k2vision",
     "opt/helixscreen/bin/helix-screen",
     "opt/helixscreen/bin/helix-splash",
-    "opt/helixscreen/bin/helix-watchdog",
 ]
 def resolve_in_root(p):
     cur = p
