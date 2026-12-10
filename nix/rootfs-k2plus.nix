@@ -266,6 +266,14 @@ pkgs.stdenvNoCC.mkDerivation {
     \) -prune -exec rm -rf {} + 2>/dev/null || true
     find "$ROOT/nix/store" -type f \( \
       -name "*.a" -o -name "*.la" -o -name "*.opt-1.pyc" -o -name "*.opt-2.pyc" \
+      -o -name "libasan.so*" -o -name "libubsan.so*" -o -name "libtsan.so*" \
+      -o -name "liblsan.so*" -o -name "libhwasan.so*" -o -name "libgomp.so*" \
+      -o -name "libquadmath.so*" -o -name "libssp.so*" \
+    \) -delete 2>/dev/null || true
+    find "$ROOT/nix/store" -type l \( \
+      -name "libasan.so*" -o -name "libubsan.so*" -o -name "libtsan.so*" \
+      -o -name "liblsan.so*" -o -name "libhwasan.so*" -o -name "libgomp.so*" \
+      -o -name "libquadmath.so*" -o -name "libssp.so*" \
     \) -delete 2>/dev/null || true
     # Keep only common terminal definitions in ncurses terminfo (~9.5 MiB -> ~20 KiB)
     for ti in "$ROOT"/nix/store/*/share/terminfo; do
@@ -362,6 +370,13 @@ pkgs.stdenvNoCC.mkDerivation {
     # 4. Install K2-OpenKlipper runtime bundle & HelixScreen into immutable /opt
     cp -a "${bundle}" "$ROOT/opt/k2-openklipper"
     chmod -R u+w "$ROOT/opt/k2-openklipper"
+    # Pre-compile Python 3.12 PEP 552 unchecked-hash .pyc bytecode into read-only
+    # SquashFS so Klipper and Moonraker skip runtime AST parsing/compilation on Cortex-A7
+    # (and never invalidate due to SquashFS/RTC timestamps).
+    "${arm.buildPackages.python312}/bin/python3" -m compileall -q -j "$NIX_BUILD_CORES" \
+      --invalidation-mode=unchecked-hash \
+      "$ROOT/opt/k2-openklipper/klippy" \
+      "$ROOT/opt/k2-openklipper/moonraker"
     cp -a "${helixscreen}" "$ROOT/opt/helixscreen"
     chmod -R u+w "$ROOT/opt/helixscreen"
     # Keep empty docs/ dir so Moonraker file_manager registers it with zero warnings (0 bytes)
@@ -618,7 +633,7 @@ for req_lib in ("ld-linux-armhf.so.3", "libc.so.6", "libm.so.6", "libpthread.so.
 print(f"Verified {len(check_bins)} ARMv7 ELF binaries + /lib glibc/libstdc++ ABI.")
 PY
 
-    # 7. Build zstd-compressed SquashFS (256 KiB blocks, level 19, deterministic timestamps)
+    # 7. Build zstd-compressed SquashFS (128 KiB blocks for fast cold random reads, level 19)
     PSEUDO="$TMPDIR/pseudo.txt"
     cat <<'EOF' > "$PSEUDO"
 dev/console c 600 0 0 5 1
@@ -626,16 +641,21 @@ dev/null    c 666 0 0 1 3
 EOF
 
     UNCOMP_MB=$(du -sm "$ROOT" | awk '{print $1}')
+    SQFS_PROCS="$NIX_BUILD_CORES"
+    MEM_KB=$(awk '/^MemTotal:/ { print $2 }' /proc/meminfo 2>/dev/null || echo 0)
+    if [ "$MEM_KB" -gt 0 ] && [ "$MEM_KB" -lt 12582912 ] && [ "$SQFS_PROCS" -gt 3 ]; then
+      SQFS_PROCS=3
+    fi
     mkdir -p "$TMPDIR/out"
     mksquashfs "$ROOT" "$TMPDIR/out/rootfs-k2plus.sqfs" \
       -comp zstd \
       -Xcompression-level 19 \
-      -b 262144 \
+      -b 131072 \
       -no-xattrs \
       -all-root \
       -noappend \
       -pf "$PSEUDO" \
-      -processors "$NIX_BUILD_CORES" \
+      -processors "$SQFS_PROCS" \
       -quiet
 
     SQFS_BYTES=$(stat -c %s "$TMPDIR/out/rootfs-k2plus.sqfs")

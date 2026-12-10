@@ -72,9 +72,12 @@ class TestPhase3OsScripts(unittest.TestCase):
         # Never mount /mnt/UDISK synchronously
         self.assertIn("noatime,nodiratime,commit=60", text)
         self.assertNotIn(",sync", text)
-        # wpa_cli & HelixScreen UNIX client socket directory + debugfs
+        # wpa_cli & HelixScreen UNIX client socket directory + debugfs + fast boot
         self.assertIn("/run/wpa_supplicant/client", text)
         self.assertIn("mount -t debugfs", text)
+        self.assertIn("mount_ext4_fast", text)
+        self.assertIn("/opt/helixscreen/bin/helix-splash", text)
+        self.assertIn("4021000.mmc", text)
 
     def test_wifi_supervisor_and_dhcp_dual_nic_isolation(self):
         wlan_run = (OS_DIR / "s6" / "services" / "net-wlan0" / "run").read_text(encoding="utf-8")
@@ -142,7 +145,14 @@ class TestPhase3OsScripts(unittest.TestCase):
         self.assertIn("HELIX_RUN_CFG=/run/helixscreen/config", helix)
         self.assertIn("HELIX_PD_HELIX_DIR", helix)
         self.assertIn("helix-launcher.sh", helix)
+        self.assertIn("nc -z 127.0.0.1 7126", helix)
+        self.assertIn("Creality K2 (OpenKlipper)", helix)
+        self.assertIn("Creality K2 Pro (OpenKlipper)", helix)
         self.assertIn("270", helix)
+
+        rootfs_nix = (REPO_ROOT / "nix" / "rootfs-k2plus.nix").read_text(encoding="utf-8")
+        self.assertIn("--invalidation-mode=unchecked-hash", rootfs_nix)
+        self.assertIn("-b 131072", rootfs_nix)
 
         klip = (OS_DIR / "s6" / "services" / "klipper" / "run").read_text(encoding="utf-8")
         self.assertIn("F021|F012)", klip)

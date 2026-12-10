@@ -28,8 +28,11 @@ source via `buildNpmPackage` from the `upstream/mainsail` submodule
 
 ## HelixScreen
 
-HelixScreen `v1.1.2` is fetched declaratively via `nix/helixscreen.nix` from
-<https://github.com/prestonbrown/helixscreen> (GNU GPLv3).
+HelixScreen `v1.1.2` is fetched from source and cross-compiled declaratively for
+ARMv7 (`Allwinner T113-i`) via `nix/helixscreen.nix` from
+<https://github.com/prestonbrown/helixscreen> (GNU GPLv3), with cloud SSL/self-update
+and telemetry upload subsystems compiled out (`ENABLE_SSL=no`,
+`ENABLE_DIAGNOSTIC_UPLOADS=no`).
 
 ## Linux Kernel
 

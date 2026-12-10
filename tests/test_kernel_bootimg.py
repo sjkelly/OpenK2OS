@@ -253,9 +253,11 @@ class TestSun20iPwmAndDvfsSimulation(unittest.TestCase):
         # runs BEFORE sun8i_dwmac_reset() across 6.18 -> 6.18 warm reboots.
         self.assertIn('"ethernet-phy-id001c.c816"', dts)
         self.assertIn("reset-deassert-us = <150000>;", dts)
-        # Never reintroduce RGMII delay skew on RMII Ethernet
+        # Never reintroduce RGMII delay skew on RMII Ethernet or fbcon console flash
         self.assertNotIn("allwinner,tx-delay-ps", dts)
         self.assertNotIn("allwinner,rx-delay-ps", dts)
+        self.assertNotIn("console=tty0", dts)
+        self.assertIn("console=ttyS0,115200 quiet", dts)
 
         # Critical Kconfig performance & stripping invariants
         for opt in (
@@ -271,6 +273,8 @@ class TestSun20iPwmAndDvfsSimulation(unittest.TestCase):
             "CONFIG_REGULATOR_PWM=y",
             "CONFIG_CPUFREQ_DT=y",
             "CONFIG_CPU_FREQ_DEFAULT_GOV_PERFORMANCE=y",
+            "CONFIG_FB_SIMPLE=y",
+            "# CONFIG_FRAMEBUFFER_CONSOLE is not set",
             "CONFIG_BACKLIGHT_PWM=y",
             "CONFIG_SQUASHFS_FILE_DIRECT=y",
             "CONFIG_SQUASHFS_COMPILE_DECOMP_MULTI_PERCPU=y",

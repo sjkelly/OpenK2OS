@@ -21,13 +21,14 @@ All metrics below are measured on live **Creality K2 Plus (`F008` / `CR0CN240319
 | Metric | Stock Creality OS (`1.1.8.0`) | K2-OpenKlipper OS (`k2os`) | Why It Matters |
 | :--- | :--- | :--- | :--- |
 | **Linux Kernel** | Allwinner BSP `5.4.61` (2019) | **Mainline `6.18.64-k2plus` LTS** (`985` Kconfig symbols, LZ4 `6.32 MiB`) | Adds cgroups v2, namespaces, `zram` (`zstd`), ZSTD SquashFS, BBR + `fq`, WireGuard, and pure lowmem (`HIGHMEM=n`) |
-| **OS RootFS Size** | `132.5 MiB` gzip (`380.1 MiB` raw) | **`37.8 MiB` core / `67.3 MiB` with HelixScreen** (`zstd -19` SquashFS) | Uses `< 23%` of the `300 MiB` A/B partition; removes `220+ MiB` of factory sample G-codes, OpenCV/NCNN, YOLOv5, and cloud SDKs |
-| **USB OTA `.img` Size** | `138.9 MiB` (includes `uboot`) | **`80.1 MiB`** (`uboot` omitted) | Accepted natively by stock Creality USB `swupdate`; bootloader flash is never touched |
-| **Available RAM (Idle)** | `~140–180 MiB` free | **`382–399 MiB` free / `483 MiB`** (`~79%` free) + `128 MiB` `zstd` zram | Eliminating `display-server`, `master-server`, `app-server`, and `webrtc` frees `> 200 MiB` RAM (`0 MiB` swap used) |
+| **OS RootFS Size** | `132.5 MiB` gzip (`380.1 MiB` raw) | **`62.9 MiB` full OS incl. HelixScreen** (`zstd -19`, `128 KiB` blocks) | Uses `~21%` of the `300 MiB` A/B partition; removes `220+ MiB` of factory sample G-codes, OpenCV/NCNN, YOLOv5, and cloud SDKs |
+| **USB OTA `.img` Size** | `138.9 MiB` (includes `uboot`) | **`75.6 MiB`** (`uboot` omitted) | Accepted natively by stock Creality USB `swupdate`; bootloader flash is never touched |
+| **Available RAM (Idle)** | `~140–180 MiB` free | **`390 MiB` free / `483 MiB`** (`~81%` free) + `128 MiB` `zstd` zram | Eliminating `display-server`, `master-server`, `app-server`, and `webrtc` + sharing `/lib` glibc/C++ pages frees `> 210 MiB` RAM (`0 MiB` swap used) |
 | **Chamber Camera (`720p15`)** | MJPEG / proprietary `webrtc` (`~850+ KB/s`) | **Static Rust `k2cam` H.264 WebRTC** (`~140 KB/s`, `2.3 MiB` RSS) | `~6×` lower Wi-Fi bandwidth; auto-closes V4L2 device `10s` after last viewer leaves (**`0%` CPU, `0` USB IRQs/s at idle**) |
 | **Service Poll Overhead** | Heavy shell/daemon polling | **Native C `systemctl` → `s6` shim** (`0.5–1.0 forks/s` system-wide) | Cuts Moonraker's 2s service poll from `28 forks / 121 ms` down to **`1 exec / ~6 ms`** |
 | **Idle eMMC Write Rate** | Continuous (`rw,sync` mounts + logs) | **`0` writes/s at idle** | Immutable SquashFS `/` + RAM `tmpfs` `/run`, `/tmp`, `/var`, and logs (`2 × 8 MiB` cap) + `async,noatime,commit=60` `UDISK` |
 | **Network Performance** | Stock `5.4` RMII & `brcmfmac` (fails on 80 MHz Wi-Fi 6/7 APs) | **`93 Mbps` (`11.1 MiB/s`) wired TCP**; **`150 Mbps` 5 GHz 802.11ac VHT40** (`0%` loss) | Fixes `BCM43456` 80 MHz channel-context Auth TX bug, `RTL8201F` warm-reboot PHY reset, and dual-NIC policy routing |
+| **Cold Boot Time** | Heavy `procd` + multi-daemon init | **`1.15s` splash · `3.2s` Wi-Fi · `11.5s` Moonraker/UI · `27.5s` Klipper Ready** | Pre-compiled PEP 552 `.pyc` bytecode, `128 KiB` SquashFS blocks, async SDIO Wi-Fi rebind, and direct `s6` HelixScreen launch (zero `fbcon` flash) |
 | **Pre-Print Start Time** | Multi-cycle heat/cool probing | **Single heat cycle before probing** (`~5 min` faster) | Purges hot, cool-wipes once, zeroes Z on clean nozzle, scrubs rear strip, and runs adaptive mesh |
 | **Cloud / Telemetry** | Aliyun OSS, Creality MQTT, `ntp5.aliyun.com` | **`0` proprietary daemons** + `/etc/hosts` sinkhole + OpenWrt NTP | 100% local LAN operation (Mainsail `:4409`/`:4408`, Moonraker `:7126`, mDNS/Zeroconf, OrcaSlicer direct) |
 
@@ -84,7 +85,7 @@ Instead of shipping heavy runtime dependencies (`ffmpeg`, `OpenCV`, `NCNN`, `go2
 ### 3. Mainline Linux `6.18` LTS Tailored to T113-i Silicon
 Stock `5.4.61` lacks cgroups, namespaces, `zram`, and ZSTD SquashFS, so modern Linux tooling cannot run on it. Our custom monolithic kernel ([kernel/](kernel), [patches/kernel/](patches/kernel), [nix/kernel-k2plus.nix](nix/kernel-k2plus.nix)) solves every T113-i hardware quirk cleanly:
 - **Full `480–1200 MHz` DVFS & Hardware LCD Dimming:** Adds the `cpux` PLL-bypass clock notifier and 8-channel `sun20i-pwm` driver (`PWM7` regulates `vdd-cpu` `0.80–1.15 V` across 6 OPPs with `80 °C` thermal throttling; `PWM5` drives `/sys/class/backlight/backlight` `0..255` for HelixScreen sleep/dimming).
-- **OP-TEE Physical DRAM Guard & Pure Lowmem:** Enforces `reloc_top < 0x41900000` at build time (`2,889 KiB` safety margin below stock OP-TEE) and disables `CONFIG_HIGHMEM` so all `512 MiB` DDR3L is direct-mapped with zero `kmap` indirection.
+- **OP-TEE Physical DRAM Guard & Pure Lowmem:** Enforces `reloc_top < 0x41900000` at build time (`2,918 KiB` safety margin below stock OP-TEE) and disables `CONFIG_HIGHMEM` so all `512 MiB` DDR3L is direct-mapped with zero `kmap` indirection.
 - **Exact MCU Baud Timing:** Locks `APB1` to `100 MHz` in the device tree so `8250_dw` hits exact `230400` / `250000` baud for Klipper MCU links.
 - **5 GHz Wi-Fi 6/7 AP Compatibility & Dual-NIC Isolation:** Caps `BCM43456` (`AP6256`) 5 GHz `bw_cap` to `VHT40` (`150 Mbps`, bypassing Broadcom firmware `7.45.96.192`'s broken `80 MHz` channel-context Auth TX path), maps internal CLM regulatory codes in DT, and isolates `eth0` (policy table `100`) from `wlan0` (policy table `200`) with ARP-flux suppression so wired and wireless work simultaneously on the same subnet.
 
@@ -101,7 +102,7 @@ Stock `5.4.61` lacks cgroups, namespaces, `zram`, and ZSTD SquashFS, so modern L
 | :--- | :--- |
 | **Klipper & Moonraker** | Pinned upstream Klipper (`d7cea5b`) + 11 zero-fuzz patches + Moonraker `v0.9.3` (`API 1.4.0`) on ARMv7 Python `3.12` |
 | **Web UI** | **Hark Mainsail** (`v2.18.2-hark.3` on `:4409` and `:4408`): CFS slot panel, external-spool card, PA/flow test launchers, control-centre dashboard |
-| **Touchscreen UI** | **HelixScreen `v1.1.2`** bundled in `/opt/helixscreen` (`270°` landscape `/dev/fb0`, `PWM5` dimming/sleep, `wpa_supplicant` Wi-Fi UI) |
+| **Touchscreen UI** | **HelixScreen `v1.1.2`** cross-compiled from C++/LVGL source in `/opt/helixscreen` (`270°` landscape `/dev/fb0`, `<1.2s` early splash, `PWM5` dimming/sleep, model-aware `K2`/`K2 Pro`/`K2 Plus` config, `wpa_supplicant` Wi-Fi UI) |
 | **Nozzle Load-Cell Probe** | Open `prtouch_mainline` + `prtouch_open`: `PA15`/`PA8` optical bottom reference, strain-gauge Z home, dual-Z tilt, adaptive mesh, contamination guard ([docs/PRTOUCH.md](docs/PRTOUCH.md)) |
 | **Closed-Loop FOC Servos** | `k2busd` + `k2_motor_bus`: motor wake-up, sensorless stall homing, live fault monitoring, RAM-only parameter tuning ([docs/MOTOR-CONTROLLER.md](docs/MOTOR-CONTROLLER.md)) |
 | **4-Slot CFS & Runout** | Load, purge, cut, unload, toolchanges, pre-loading take-up tension, automatic same-material runout failover, OrcaSlicer filament sync ([docs/CFS-PROTOCOL.md](docs/CFS-PROTOCOL.md)) |
@@ -128,7 +129,7 @@ Full step-by-step instructions (including OrcaSlicer profiles and rollback) are 
 1. Build (or download) the Creality USB OTA image:
    ```bash
    nix build '.?submodules=1#usb-ota-img'
-   # Produces: result/CR0CN240110C10_R_202612090000_ota_img_V1.2.0.0.img (80.1 MiB)
+   # Produces: result/CR0CN240110C10_R_202612090000_ota_img_V1.2.0.0.img (75.6 MiB)
    ```
 2. Copy `CR0CN240110C10_R_202612090000_ota_img_V1.2.0.0.img` to the root of a **FAT32** or **exFAT** USB stick and plug it into an idle printer running Creality OS (`1.1.7.0` / `1.1.8.0`).
 3. Tap **Upgrade** on the touchscreen. In ~2 minutes the printer reboots into **K2-OpenKlipper OS** with **HelixScreen** on the display and **Hark Mainsail** at `http://<PRINTER-IP>:4409/`.

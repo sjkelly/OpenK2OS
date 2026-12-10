@@ -60,6 +60,45 @@ chmod 1777 /tmp /tmp/okl-logs
 
 log "Booting K2-OpenKlipper OS (kernel $(uname -r))"
 
+# Launch early boot splash on /dev/fb0 (<1s after kernel handoff) before
+# mounting ext4 partitions so the LCD transitions seamlessly from U-Boot.
+if [ -c /dev/fb0 ] && [ -x /opt/helixscreen/bin/helix-splash ]; then
+    printf 'Booting K2-OpenKlipper OS...\n' > /tmp/helix-splash-status 2>/dev/null || true
+    HELIX_DISPLAY_BACKEND=fbdev \
+    HELIX_FB_DEVICE=/dev/fb0 \
+    HELIX_DISPLAY_ROTATION=270 \
+    HELIX_DATA_DIR=/opt/helixscreen \
+    HELIX_SPLASH_STATUS_FILE=/tmp/helix-splash-status \
+        taskset 0x1 /opt/helixscreen/bin/helix-splash >/dev/null 2>&1 &
+    printf '%s\n' "$!" > /run/helix-splash.pid 2>/dev/null || true
+fi
+
+# Fast-path ext4 mount: let the kernel replay clean/normal journals in ~15 ms
+# without blocking PID 1 on a synchronous e2fsck scan of the 27.5 GiB UDISK,
+# falling back automatically to e2fsck -p if mount fails or errors_count > 0.
+mount_ext4_fast() {
+    _dev=$1
+    _mp=$2
+    _opts=$3
+    if mount -t ext4 -o "$_opts" "$_dev" "$_mp" 2>/dev/null; then
+        _rdev=$(readlink -f "$_dev" 2>/dev/null || printf '%s' "$_dev")
+        _rbname=${_rdev##*/}
+        _err=0
+        if [ -r "/sys/fs/ext4/$_rbname/errors_count" ]; then
+            _err=$(cat "/sys/fs/ext4/$_rbname/errors_count" 2>/dev/null || echo 0)
+        fi
+        case "$_err" in
+            ""|0) return 0 ;;
+        esac
+        log "ext4 $_rbname reported errors_count=$_err; running e2fsck -p"
+        umount "$_mp" 2>/dev/null || true
+    fi
+    if command -v e2fsck >/dev/null 2>&1; then
+        e2fsck -p "$_dev" >/dev/null 2>&1 || true
+    fi
+    mount -t ext4 -o "$_opts" "$_dev" "$_mp" 2>/dev/null
+}
+
 # 2. Populate /dev/by-name/* symlinks from GPT PARTNAME uevents
 populate_by_name() {
     mkdir -p /dev/by-name
@@ -101,10 +140,7 @@ fi
 
 OVERLAY_MOUNTED=0
 if [ -n "$OVERLAY_DEV" ] && [ -b "$OVERLAY_DEV" ]; then
-    if command -v e2fsck >/dev/null 2>&1; then
-        e2fsck -p "$OVERLAY_DEV" >/dev/null 2>&1 || true
-    fi
-    if mount -t ext4 -o rw,noatime,nodiratime,commit=60 "$OVERLAY_DEV" /overlay 2>/dev/null; then
+    if mount_ext4_fast "$OVERLAY_DEV" /overlay "rw,noatime,nodiratime,commit=60"; then
         OVERLAY_MOUNTED=1
         log "Mounted /overlay from $OVERLAY_DEV"
     else
@@ -169,11 +205,8 @@ fi
 
 mkdir -p /mnt/UDISK /mnt/exUDISK
 if [ -n "$UDISK_DEV" ] && [ -b "$UDISK_DEV" ]; then
-    if command -v e2fsck >/dev/null 2>&1; then
-        e2fsck -p "$UDISK_DEV" >/dev/null 2>&1 || true
-    fi
-    if mount -t ext4 -o rw,noatime,nodiratime,commit=60,data=ordered "$UDISK_DEV" /mnt/UDISK 2>/dev/null \
-            || mount -t ext4 -o rw,noatime,nodiratime "$UDISK_DEV" /mnt/UDISK 2>/dev/null; then
+    if mount_ext4_fast "$UDISK_DEV" /mnt/UDISK "rw,noatime,nodiratime,commit=60,data=ordered" \
+            || mount_ext4_fast "$UDISK_DEV" /mnt/UDISK "rw,noatime,nodiratime"; then
         log "Mounted /mnt/UDISK from $UDISK_DEV"
     else
         log "WARN: failed to mount $UDISK_DEV on /mnt/UDISK"
@@ -226,6 +259,16 @@ if [ ! -f /mnt/UDISK/firmware/brcm/brcmfmac43456-sdio.bin ]; then
 fi
 if [ -d /mnt/UDISK/firmware/brcm ] && [ -d /lib/firmware/brcm ]; then
     mount --bind /mnt/UDISK/firmware/brcm /lib/firmware/brcm 2>/dev/null || true
+    # Trigger asynchronous SDIO mmc1 rebind immediately now that Broadcom firmware
+    # is visible, eliminating the 3s sleep/rebind stall in s6 net-wlan0.
+    if [ ! -d /sys/class/net/wlan0 ] \
+            && [ -e /sys/bus/platform/drivers/sunxi-mmc/4021000.mmc ] \
+            && [ -r /lib/firmware/brcm/brcmfmac43456-sdio.bin ]; then
+        (
+            echo 4021000.mmc > /sys/bus/platform/drivers/sunxi-mmc/unbind 2>/dev/null || true
+            echo 4021000.mmc > /sys/bus/platform/drivers/sunxi-mmc/bind 2>/dev/null || true
+        ) >/dev/null 2>&1 &
+    fi
 fi
 
 # 5. zram0 zstd compressed swap (128 MiB)
@@ -294,6 +337,9 @@ if [ -x /usr/libexec/k2-usb-mount ]; then
 fi
 
 # 10. Stage s6 supervision directory in RAM (/run/service) and exec s6-svscan as PID 1
+if [ -f /tmp/helix-splash-status ]; then
+    printf 'Starting Klipper & Moonraker...\n' > /tmp/helix-splash-status 2>/dev/null || true
+fi
 rm -rf /run/service/*
 cp -a /etc/s6/services/. /run/service/
 # Ensure s6-svscan runs with clean stdio on the active console

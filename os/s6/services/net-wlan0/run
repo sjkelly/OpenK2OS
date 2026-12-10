@@ -46,19 +46,19 @@ sanitize_wpa_conf() {
     fi
 }
 
-# Wait for brcmfmac on mmc1; rebind 4021000.mmc once if firmware became visible after /mnt/UDISK mounted.
+# Wait for brcmfmac on mmc1 (/init triggers asynchronous rebind as soon as firmware mounts;
+# rebind once here as a fallback if wlan0 still has not appeared after 1.5s).
 n=0
 rebound=0
-while [ ! -d "/sys/class/net/$IFACE" ] && [ "$n" -lt 12 ]; do
-    if [ "$n" -eq 2 ] && [ "$rebound" -eq 0 ] \
+while [ ! -d "/sys/class/net/$IFACE" ] && [ "$n" -lt 40 ]; do
+    if [ "$n" -eq 8 ] && [ "$rebound" -eq 0 ] \
             && [ -e /sys/bus/platform/drivers/sunxi-mmc/4021000.mmc ] \
             && [ -r /lib/firmware/brcm/brcmfmac43456-sdio.bin ]; then
         rebound=1
         echo 4021000.mmc > /sys/bus/platform/drivers/sunxi-mmc/unbind 2>/dev/null || true
-        sleep 1
         echo 4021000.mmc > /sys/bus/platform/drivers/sunxi-mmc/bind 2>/dev/null || true
     fi
-    sleep 1
+    sleep 0.2 2>/dev/null || sleep 1
     n=$((n + 1))
 done
 

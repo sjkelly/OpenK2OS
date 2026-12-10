@@ -35,10 +35,24 @@ case "$KEY" in
         ;;
     model)
         read_id_key model && exit 0
+        if command -v fw_printenv >/dev/null 2>&1; then
+            val=$(fw_printenv -n model 2>/dev/null || true)
+            if [ -n "$val" ]; then
+                printf '%s\n' "$val"
+                exit 0
+            fi
+        fi
         echo "F008"
         ;;
     board)
         read_id_key board && exit 0
+        if command -v fw_printenv >/dev/null 2>&1; then
+            val=$(fw_printenv -n board 2>/dev/null || true)
+            if [ -n "$val" ]; then
+                printf '%s\n' "$val"
+                exit 0
+            fi
+        fi
         echo "CR0CN240319C13"
         ;;
     structure_version)

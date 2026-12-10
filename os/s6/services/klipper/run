@@ -72,12 +72,15 @@ elif [ ! -f "$CONF/printer.cfg" ] && [ -f "$BUNDLE/config/$STAGE_CFG" ]; then
     cp "$BUNDLE/config/$STAGE_CFG" "$CONF/printer.cfg"
 fi
 
-# Wait briefly for k2busd socket if /dev/ttyS5 hardware is present
+# Wait briefly for k2busd socket if /dev/ttyS5 hardware is present (100 ms poll)
 if [ -c /dev/ttyS5 ] && [ -x "$BUNDLE/k2busd/k2busd" ]; then
     n=0
-    while [ "$n" -lt 8 ]; do
-        "$BUNDLE/k2busd/k2busd" ctl --socket /var/run/k2busd.sock ping >/dev/null 2>&1 && break
-        sleep 1
+    while [ "$n" -lt 50 ]; do
+        if [ -S /var/run/k2busd.sock ] \
+                && "$BUNDLE/k2busd/k2busd" ctl --socket /var/run/k2busd.sock ping >/dev/null 2>&1; then
+            break
+        fi
+        sleep 0.1 2>/dev/null || sleep 1
         n=$((n + 1))
     done
 fi

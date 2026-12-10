@@ -9,12 +9,12 @@ if [ ! -x "$HELIX_DIR/bin/helix-screen" ] && [ -x /mnt/UDISK/helixscreen/bin/hel
     HELIX_DIR=/mnt/UDISK/helixscreen
 fi
 HELIX_BIN="$HELIX_DIR/bin/helix-screen"
-HELIX_WD="$HELIX_DIR/bin/helix-watchdog"
 HELIX_LAUNCHER="$HELIX_DIR/bin/helix-launcher.sh"
 HELIX_SPLASH="$HELIX_DIR/bin/helix-splash"
 HELIX_PD_HELIX=/mnt/UDISK/printer_data_mainline/config/helixscreen
 HELIX_RUN_CFG=/run/helixscreen/config
 ENV_FILE="$HELIX_PD_HELIX/helixscreen.env"
+SPLASH_STATUS=/tmp/helix-splash-status
 
 if [ ! -x "$HELIX_BIN" ] || [ ! -c /dev/fb0 ]; then
     s6-svc -d . 2>/dev/null || true
@@ -36,13 +36,13 @@ export HELIX_DISABLE_AUTO_UPDATES=1
 export HELIX_MOONRAKER_READY_URL=http://127.0.0.1:7126/server/info
 export HELIX_DATA_DIR="$HELIX_DIR"
 export HELIX_SUPERVISED=1
+export HELIX_SPLASH_STATUS_FILE="$SPLASH_STATUS"
 
 if [ -r /etc/TZ ]; then
     TZ=$(head -n 1 /etc/TZ 2>/dev/null || true)
     [ -n "$TZ" ] && export TZ
 fi
 
-# Seed persistent HelixScreen user config directory on /mnt/UDISK on first boot
 mkdir -p \
     /var/lib/helixscreen \
     "$HELIX_CACHE_DIR" \
@@ -62,14 +62,40 @@ if [ -f "$ENV_FILE" ]; then
     chown 0:0 "$ENV_FILE" 2>/dev/null || true
     chmod 644 "$ENV_FILE" 2>/dev/null || true
 fi
+
+# Model-aware first-boot seeding (F008 K2 Plus vs F012 K2 Pro vs F021 base K2)
 if [ ! -f "$HELIX_PD_HELIX/settings.json" ] && [ -r /etc/helixscreen/settings.json.example ]; then
-    cp /etc/helixscreen/settings.json.example "$HELIX_PD_HELIX/settings.json" 2>/dev/null || true
+    MODEL=""
+    if [ -x /usr/bin/get_sn_mac.sh ]; then
+        MODEL=$(/usr/bin/get_sn_mac.sh model 2>/dev/null | tr -d ' \t\r\n' || true)
+    fi
+    case "$MODEL" in
+        F021)
+            # Base K2 has passive chamber thermistor only (no PTC chamber_heater / ptc_fan)
+            sed \
+                -e 's/"name": "Creality K2 Plus"/"name": "Creality K2"/' \
+                -e 's/"type": "Creality K2 Plus (OpenKlipper)"/"type": "Creality K2 (OpenKlipper)"/' \
+                -e 's/"chamber": "heater_generic chamber_heater"/"chamber": ""/' \
+                -e 's/"chamber": "heater_fan ptc_fan"/"chamber": ""/' \
+                -e 's/"chamber_heater": "heater_generic chamber_heater"/"chamber_heater": ""/' \
+                -e 's/"chamber": "enable"/"chamber": "disable"/' \
+                /etc/helixscreen/settings.json.example > "$HELIX_PD_HELIX/settings.json" 2>/dev/null \
+                || cp /etc/helixscreen/settings.json.example "$HELIX_PD_HELIX/settings.json" 2>/dev/null || true
+            ;;
+        F012)
+            sed \
+                -e 's/"name": "Creality K2 Plus"/"name": "Creality K2 Pro"/' \
+                -e 's/"type": "Creality K2 Plus (OpenKlipper)"/"type": "Creality K2 Pro (OpenKlipper)"/' \
+                /etc/helixscreen/settings.json.example > "$HELIX_PD_HELIX/settings.json" 2>/dev/null \
+                || cp /etc/helixscreen/settings.json.example "$HELIX_PD_HELIX/settings.json" 2>/dev/null || true
+            ;;
+        *)
+            cp /etc/helixscreen/settings.json.example "$HELIX_PD_HELIX/settings.json" 2>/dev/null || true
+            ;;
+    esac
 fi
 
-# Populate RAM-backed /run/helixscreen/config (symlinked from /opt/helixscreen/config):
-# read-only templates come from config.ro/, persistent settings symlink to UDISK, and
-# transient runtime files (.helix-screen.lock, event_journal.json, .crash_restart_count)
-# stay in tmpfs with zero eMMC wear.
+# Populate RAM-backed /run/helixscreen/config (symlinked from /opt/helixscreen/config)
 if [ -d "$HELIX_DIR/config.ro" ]; then
     for ro_item in "$HELIX_DIR/config.ro"/*; do
         [ -e "$ro_item" ] || continue
@@ -99,37 +125,57 @@ if [ -r "$ENV_FILE" ]; then
     . "$ENV_FILE"
 fi
 
-# Start early splash while waiting for Moonraker so boot transition is flicker-free
+# Adopt early /init splash PID if running, otherwise start splash on service restart
 EARLY_SPLASH_PID=""
-if [ -x "$HELIX_SPLASH" ] && [ "${HELIX_NO_SPLASH:-0}" != "1" ]; then
+if [ -r /run/helix-splash.pid ]; then
+    _sp=$(cat /run/helix-splash.pid 2>/dev/null || true)
+    if [ -n "$_sp" ] && kill -0 "$_sp" 2>/dev/null; then
+        EARLY_SPLASH_PID=$_sp
+    fi
+    rm -f /run/helix-splash.pid 2>/dev/null || true
+fi
+if [ -z "$EARLY_SPLASH_PID" ] && [ -x "$HELIX_SPLASH" ] && [ "${HELIX_NO_SPLASH:-0}" != "1" ]; then
+    printf 'Starting HelixScreen...\n' > "$SPLASH_STATUS" 2>/dev/null || true
     taskset 0x1 "$HELIX_SPLASH" >/dev/null 2>&1 &
     EARLY_SPLASH_PID=$!
-    export HELIX_SPLASH_PID="$EARLY_SPLASH_PID"
 fi
+[ -n "$EARLY_SPLASH_PID" ] && export HELIX_SPLASH_PID="$EARLY_SPLASH_PID"
+
+# Lightweight TCP readiness gate on Moonraker :7126 (1 ms BusyBox nc check, zero Python
+# forks) so CPU0 stays 100% dedicated to Moonraker startup and helix-screen connects on
+# its very first attempt without 16s splash discovery timeouts.
+n=0
+while [ "$n" -lt 150 ]; do
+    if nc -z 127.0.0.1 7126 >/dev/null 2>&1; then
+        break
+    fi
+    if [ $((n % 10)) -eq 0 ] && [ -n "$EARLY_SPLASH_PID" ]; then
+        printf 'Starting Moonraker & Klipper...\n' > "$SPLASH_STATUS" 2>/dev/null || true
+    fi
+    sleep 0.2 2>/dev/null || sleep 1
+    n=$((n + 1))
+done
+[ -n "$EARLY_SPLASH_PID" ] && printf 'Starting HelixScreen...\n' > "$SPLASH_STATUS" 2>/dev/null || true
 
 echo "${HELIX_OOM_SCORE_ADJ:-500}" > /proc/self/oom_score_adj 2>/dev/null || true
 cd "$HELIX_DIR" || exit 1
 
-if [ -x "$HELIX_LAUNCHER" ]; then
+# Optional debug fallback to upstream's 1,800-line helix-launcher.sh wrapper;
+# default under s6 is direct helix-screen execution (saves ~3.8s of shell startup
+# and avoids running helix-watchdog on top of s6-supervise).
+if [ "${HELIX_USE_LAUNCHER:-0}" = "1" ] && [ -x "$HELIX_LAUNCHER" ]; then
     exec taskset 0x1 "$HELIX_LAUNCHER"
 fi
 
-n=0
-while [ "$n" -lt 60 ]; do
-    if python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:7126/server/info', timeout=2).read()" >/dev/null 2>&1; then
-        break
-    fi
-    sleep 1
-    n=$((n + 1))
-done
-
-ROT_ARG="--rotate=${HELIX_DISPLAY_ROTATION:-270}"
-if [ -x "$HELIX_WD" ]; then
-    exec taskset 0x1 nice -n "${HELIX_NICE:-10}" "$HELIX_WD" -- \
-        "$HELIX_BIN" "$ROT_ARG" --log-level="${HELIX_LOG_LEVEL}" \
-        --log-dest="${HELIX_LOG_DEST}" --log-file="${HELIX_LOG_FILE}"
+SPLASH_ARG=""
+if [ -n "$EARLY_SPLASH_PID" ] && kill -0 "$EARLY_SPLASH_PID" 2>/dev/null; then
+    SPLASH_ARG="--splash-pid=${EARLY_SPLASH_PID}"
 fi
+
+# shellcheck disable=SC2086
 exec taskset 0x1 nice -n "${HELIX_NICE:-10}" "$HELIX_BIN" \
-    "$ROT_ARG" \
-    --log-level="${HELIX_LOG_LEVEL}" \
-    --log-dest="${HELIX_LOG_DEST}" --log-file="${HELIX_LOG_FILE}"
+    $SPLASH_ARG \
+    --rotate="${HELIX_DISPLAY_ROTATION:-270}" \
+    --log-level="${HELIX_LOG_LEVEL:-warn}" \
+    --log-dest="${HELIX_LOG_DEST:-file}" \
+    --log-file="${HELIX_LOG_FILE:-/tmp/helixscreen.log}"

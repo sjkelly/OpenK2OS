@@ -34,6 +34,46 @@
           "reason": "K2-OpenKlipper mainline firmware CFS slot module"
         }
       ]
+    },
+    {
+      "id": "creality_k2_pro_openklipper",
+      "variant_of": "creality_k2_pro",
+      "variant_label": "K2-OpenKlipper",
+      "enclosed": true,
+      "name": "Creality K2 Pro (OpenKlipper)",
+      "manufacturer": "Creality",
+      "toolhead_style": "creality_k2",
+      "image": "creality-k2-pro.png",
+      "image_variants": [
+        {
+          "when": {
+            "filament_system": "cfs"
+          },
+          "image": "creality-k2-pro-cfs.png"
+        }
+      ],
+      "print_start_profile": "default",
+      "heuristics": []
+    },
+    {
+      "id": "creality_k2_openklipper",
+      "variant_of": "creality_k2",
+      "variant_label": "K2-OpenKlipper",
+      "enclosed": true,
+      "name": "Creality K2 (OpenKlipper)",
+      "manufacturer": "Creality",
+      "toolhead_style": "creality_k2",
+      "image": "creality-k2.png",
+      "image_variants": [
+        {
+          "when": {
+            "filament_system": "cfs"
+          },
+          "image": "creality-k2-cfs.png"
+        }
+      ],
+      "print_start_profile": "default",
+      "heuristics": []
     }
   ]
 }
