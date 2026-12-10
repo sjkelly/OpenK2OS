@@ -64,17 +64,19 @@ mod rt {
 }
 
 pub mod arcs;
+pub mod engine;
 pub mod gcode;
 pub mod lookahead;
 pub mod math;
 pub mod mesh;
 
 pub use arcs::*;
+pub use engine::*;
 pub use gcode::*;
 pub use lookahead::*;
 pub use mesh::*;
 
-pub const K2FAST_ABI_VERSION: u32 = 1;
+pub const K2FAST_ABI_VERSION: u32 = 2;
 
 #[no_mangle]
 pub extern "C" fn k2fast_abi_version() -> u32 {

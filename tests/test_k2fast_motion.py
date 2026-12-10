@@ -1177,5 +1177,161 @@ class K2FastMotionParityTest(unittest.TestCase):
         self.assertGreater(stream_speedup, 1.2)
 
 
+class K2FastDirectTrapqEngineTest(unittest.TestCase):
+    """Tests `K2FastEngine` writing directly into real `c_helper.so` `trapq_alloc`
+    memory via C `trapq_append` function pointer with zero Python `Move` allocations."""
+
+    def test_direct_c_trapq_append_and_zero_python_move_allocations(self):
+        k2_fastpath.load_native(force_reload=True)
+        if not k2_fastpath.is_native_loaded():
+            raise unittest.SkipTest("host libk2fast.so not built")
+
+        import shutil
+
+        so = KLIPPY_DIR / "chelper" / "c_helper.so"
+        if not so.is_file() and not (
+            shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+        ):
+            raise unittest.SkipTest("c_helper.so not prebuilt and no host C compiler")
+
+        chelper = importlib.import_module("chelper")
+        try:
+            c_ffi, c_lib = chelper.get_ffi()
+        except Exception as exc:
+            raise unittest.SkipTest(f"chelper unavailable: {exc}")
+
+        ffi, lib = k2_fastpath._require_native()
+        xyz_tq = c_ffi.gc(c_lib.trapq_alloc(), c_lib.trapq_free)
+        ext_tq = c_ffi.gc(c_lib.trapq_alloc(), c_lib.trapq_free)
+
+        eng = lib.k2fast_engine_create()
+        self.assertNotEqual(eng, ffi.NULL)
+        try:
+            cfg = ffi.new("K2FastEngineConfig *")
+            cfg.trapq_append_fn = int(c_ffi.cast("uintptr_t", c_lib.trapq_append))
+            cfg.xyz_trapq = int(c_ffi.cast("uintptr_t", xyz_tq))
+            cfg.ext_trapq = int(c_ffi.cast("uintptr_t", ext_tq))
+            cfg.max_velocity = 800.0
+            cfg.max_accel = 20000.0
+            cfg.junction_deviation = (10.0 ** 2) * (math.sqrt(2.0) - 1.0) / 20000.0
+            cfg.mcr_pseudo_accel = 20000.0
+            cfg.max_z_velocity = 20.0
+            cfg.max_z_accel = 500.0
+            cfg.limits_min = [0.0, 0.0, -5.0]
+            cfg.limits_max = [350.0, 350.0, 350.0]
+            cfg.max_e_velocity = 120.0
+            cfg.max_e_accel = 5000.0
+            cfg.max_e_dist = 100.0
+            cfg.max_extrude_ratio = 20.0
+            cfg.nozzle_diameter = 0.8
+            cfg.filament_area = math.pi * (0.5 * 1.75) ** 2
+            cfg.instant_corner_v = 1.0
+            cfg.max_flow = 0.0
+            cfg.mm_per_arc_segment = 1.0
+            cfg.arc_max_deviation = 0.01
+            cfg.has_extruder = 1
+            cfg.can_extrude = 1
+            cfg.arc_enabled = 1
+            cfg.bed_mesh_active = 1
+            cfg.has_z_mesh = 1
+            cfg.modal_fast_mask = k2_fastpath.K2FAST_MODAL_ALL
+
+            zm = _build_zmesh_9x9_to_57x57(algo="bicubic", tension=0.2)
+            flat_grid = [v for row in zm.mesh_matrix for v in row]
+            grid_c = ffi.new("double[]", flat_grid)
+            self.assertEqual(
+                lib.k2fast_engine_set_mesh(eng, grid_c, zm.mesh_x_count, zm.mesh_y_count),
+                0,
+            )
+            cfg.mesh_x_min = zm.mesh_x_min
+            cfg.mesh_x_dist = zm.mesh_x_dist
+            cfg.mesh_y_min = zm.mesh_y_min
+            cfg.mesh_y_dist = zm.mesh_y_dist
+            cfg.fade_start = 1.0
+            cfg.fade_end = 10.0
+            cfg.fade_dist = 9.0
+            cfg.move_check_distance = 5.0
+            cfg.split_delta_z = 0.015
+            self.assertEqual(lib.k2fast_engine_configure(eng, cfg), 0)
+
+            st_in = ffi.new("K2FastSyncState *")
+            z0 = zm.calc_z(100.0, 100.0)
+            st_in.gm_last_pos = [100.0, 100.0, 0.2, 0.0]
+            st_in.bm_last_pos = [100.0, 100.0, 0.2, 0.0]
+            st_in.th_commanded_pos = [100.0, 100.0, 0.2 + z0, 0.0]
+            st_in.gm_speed = 800.0
+            st_in.gm_speed_factor = 1.0 / 60.0
+            st_in.gm_extrude_factor = 1.0
+            st_in.gm_absolute_coord = 1
+            st_in.gm_absolute_extrude = 0
+            st_in.junction_flush = 1.0
+            st_in.special_queuing_state_active = 1
+            self.assertEqual(lib.k2fast_engine_set_state(eng, st_in), 0)
+
+            # Build a 32 KiB 800 mm/s block of G1 + G2/G3 moves
+            raw_lines = [b"G90\n", b"M83\n", b"G92 E0\n"]
+            for i in range(1, 901):
+                ang = 2.0 * math.pi * i / 180.0
+                x = 175.0 + 90.0 * math.cos(ang)
+                y = 175.0 + 90.0 * math.sin(ang)
+                if i % 150 == 0:
+                    raw_lines.append(
+                        f"G2 X{x + 6.0:.4f} Y{y + 6.0:.4f} I3.0000 J3.0000 E0.2400 F48000\n".encode()
+                    )
+                else:
+                    raw_lines.append(
+                        f"G1 X{x:.4f} Y{y:.4f} E0.0420 F48000\n".encode()
+                    )
+            raw_block = b"".join(raw_lines)
+
+            st_out = ffi.new("K2FastSyncState *")
+            res_out = ffi.new("K2FastBlockResult *")
+
+            # Assert `toolhead.Move.__init__` is called ZERO times during direct block streaming!
+            with mock.patch.object(
+                toolhead_mod.Move,
+                "__init__",
+                side_effect=AssertionError("Python Move allocated on direct trapq path!"),
+            ):
+                t0 = time.perf_counter()
+                rc = lib.k2fast_engine_process_block(
+                    eng,
+                    ffi.from_buffer(raw_block),
+                    len(raw_block),
+                    1,
+                    0,
+                    0.250,
+                    1e9,
+                    st_out,
+                    res_out,
+                )
+                flushed_tail = lib.k2fast_engine_flush_to_trapq(
+                    eng, 0, 0.250, st_out, ffi.NULL
+                )
+                elapsed_s = time.perf_counter() - t0
+
+            self.assertEqual(rc, 0)
+            self.assertEqual(res_out.stop_reason, k2_fastpath.K2FAST_STOP_BLOCK_DONE)
+            self.assertEqual(int(res_out.consumed_bytes), len(raw_block))
+            total_segs = int(res_out.trapq_moves_emitted) + int(flushed_tail)
+            self.assertGreater(total_segs, 1000)
+
+            # Extract trapezoids directly from C `c_helper.so` `xyz_trapq` & `ext_trapq`!
+            c_lib.trapq_finalize_moves(xyz_tq, 1e12, 0.0)
+            c_lib.trapq_finalize_moves(ext_tq, 1e12, 0.0)
+            pulls = c_ffi.new("struct pull_move[]", 4096)
+            n_xyz_pulls = int(c_lib.trapq_extract_old(xyz_tq, pulls, 4096, 0.0, 1e12))
+            n_ext_pulls = int(c_lib.trapq_extract_old(ext_tq, pulls, 4096, 0.0, 1e12))
+            self.assertGreater(n_xyz_pulls, 1000)
+            self.assertGreater(n_ext_pulls, 1000)
+            print(
+                f"\n[k2fast direct trapq] {total_segs} segments -> {n_xyz_pulls} C trapq phases "
+                f"in {elapsed_s * 1000.0:.3f} ms ({total_segs / max(elapsed_s, 1e-9):,.0f} seg/s, "
+                f"0 Python Move allocations)"
+            )
+        finally:
+            lib.k2fast_engine_destroy(eng)
+
+
 if __name__ == "__main__":
     unittest.main()

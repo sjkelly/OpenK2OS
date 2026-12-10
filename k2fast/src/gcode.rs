@@ -48,17 +48,17 @@ const POW10: [f64; 23] = [
 ];
 
 #[inline(always)]
-fn is_ascii_ws(b: u8) -> bool {
+pub(crate) fn is_ascii_ws(b: u8) -> bool {
     b == b' ' || (b >= b'\t' && b <= b'\r')
 }
 
 #[inline(always)]
-fn is_ascii_alpha(b: u8) -> bool {
+pub(crate) fn is_ascii_alpha(b: u8) -> bool {
     (b >= b'A' && b <= b'Z') || (b >= b'a' && b <= b'z')
 }
 
 #[inline(always)]
-fn to_ascii_upper(b: u8) -> u8 {
+pub(crate) fn to_ascii_upper(b: u8) -> u8 {
     if b >= b'a' && b <= b'z' {
         b - 32
     } else {
@@ -89,7 +89,7 @@ fn param_index(upper: u8) -> Option<usize> {
 /// letter `A-Z` (including `E`), so `G1 X10E5` is `X=10, E=5` and parameter
 /// values NEVER include scientific-notation `e`/`E`, `inf`, or `nan`.
 #[inline(always)]
-fn parse_gcode_decimal(bytes: &[u8], pos: &mut usize) -> Option<f64> {
+pub(crate) fn parse_gcode_decimal(bytes: &[u8], pos: &mut usize) -> Option<f64> {
     let len = bytes.len();
     let mut i = *pos;
     if i >= len {

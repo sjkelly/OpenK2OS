@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
-"""End-to-end Klipper CoreXY batch-simulator (`klippy.py -i -d -o`) test.
+"""End-to-end Klipper CoreXY simulator (`klippy.py -d -o`) tests for `k2fast`.
 
-Runs a multi-object high-speed K2 Plus CoreXY G-code job (preprocessed by Rust
-`k2gcode`, with 9x9 -> 57x57 Lagrange `bed_mesh`, `gcode_arcs` `max_deviation`,
-`input_shaper`, `SET_MAX_FLOW`, and mid-print `EXCLUDE_OBJECT`) through the real
-assembled `klippy.py` + `c_helper.so` batch simulator with `[k2_fastpath]` OFF
-vs ON (`libk2fast.so`), verifying byte-for-byte identical compiled MCU serial
-step streams!
+Verifies 100% bit-for-bit identical decoded MCU `queue_step` and
+`queue_digital_out` command streams between pure-Python Klipper and the direct
+native `libk2fast.so -> c_helper.so trapq_append` engine (`buffer_headroom: 0`)
+across BOTH:
+  1. `klippy.py -i` batch G-code streaming (preprocessed by `k2gcode`, with
+     9x9 -> 57x57 bicubic `bed_mesh` + Z-fade, `G2`/`G3` arcs, `M106` fan
+     lookahead callbacks, `SET_PRESSURE_ADVANCE` callbacks, `SET_VELOCITY_LIMIT`,
+     `SET_MAX_FLOW`, and mid-print `EXCLUDE_OBJECT`), AND
+  2. `[virtual_sdcard]` (`M23` + `M24`) 32 KiB raw `os.pread` byte-block
+     streaming spanning multiple 32 KiB chunk boundaries!
 """
 
 import json
@@ -25,7 +29,6 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def _find_or_assemble_klippy(tmp_dir: Path) -> Path:
     if (ROOT / "klippy" / "klippy.py").is_file():
-        # Copy so chelper C compilation (if c_helper.so isn't prebuilt) stays isolated
         dst = tmp_dir / "klippy_run"
         shutil.copytree(ROOT / "klippy", dst, symlinks=True)
         return dst
@@ -50,7 +53,6 @@ def _find_or_assemble_klippy(tmp_dir: Path) -> Path:
 def _ensure_host_c_helper(klippy_dir: Path) -> None:
     so = klippy_dir / "chelper" / "c_helper.so"
     if so.is_file():
-        # Ensure it matches host architecture (not cross-compiled ARMv7)
         try:
             import cffi
 
@@ -162,41 +164,27 @@ MCU_DICT = {
 }
 
 
-class TestKlippyCoreXYSimulatorE2E(unittest.TestCase):
-    def test_k2gcode_and_k2fast_produce_bit_identical_mcu_step_streams(self):
-        k2gcode_bin = _find_k2gcode_bin()
-        k2fast_lib = _find_k2fast_lib()
-        self.assertIsNotNone(k2gcode_bin, "k2gcode binary must be built for simulator E2E test")
-        self.assertIsNotNone(k2fast_lib, "libk2fast.so must be built for simulator E2E test")
+def _build_sim_cfg(sd_dir: Path | None = None) -> str:
+    points_lines = []
+    for y in range(9):
+        row = [f"{0.06 * math.sin(x * 0.45) * math.cos(y * 0.45):.6f}" for x in range(9)]
+        points_lines.append("#*# \t" + ", ".join(row))
+    points_str = "\n".join(points_lines)
+    sd_section = f"\n[virtual_sdcard]\npath: {sd_dir}\n" if sd_dir is not None else ""
 
-        with tempfile.TemporaryDirectory() as td:
-            td_path = Path(td)
-            klippy_dir = _find_or_assemble_klippy(td_path)
-            _ensure_host_c_helper(klippy_dir)
-
-            dict_path = td_path / "k2plus_sim.dict"
-            dict_path.write_text(json.dumps(MCU_DICT), encoding="utf-8")
-
-            # Build a 9x9 saved bed_mesh profile matching K2 Plus dimensions (350x350)
-            points_lines = []
-            for y in range(9):
-                row = [f"{0.06 * math.sin(x * 0.45) * math.cos(y * 0.45):.6f}" for x in range(9)]
-                points_lines.append("#*# \t" + ", ".join(row))
-            points_str = "\n".join(points_lines)
-
-            base_cfg = f"""
+    return f"""
 [mcu]
 serial: /dev/ttyS2
 
 [printer]
 kinematics: corexy
-max_velocity: 500
+max_velocity: 800
 max_accel: 30000
 max_z_velocity: 30
 max_z_accel: 1000
 square_corner_velocity: 5.0
 minimum_cruise_ratio: 0.5
-buffer_headroom: 0.5
+buffer_headroom: 0
 
 [stepper_x]
 step_pin: PA0
@@ -252,6 +240,9 @@ min_extrude_temp: -273.15
 max_extrude_cross_section: 50.0
 pressure_advance: 0.045
 
+[fan]
+pin: PC2
+
 [input_shaper]
 shaper_type_x: mzv
 shaper_freq_x: 54.8
@@ -266,7 +257,7 @@ max_deviation: 0.01
 
 [force_move]
 enable_force_move: True
-
+{sd_section}
 [bed_mesh]
 speed: 150
 horizontal_move_z: 5
@@ -277,6 +268,8 @@ mesh_pps: 6, 6
 algorithm: bicubic
 fade_start: 1.0
 fade_end: 10.0
+
+[k2_fastpath]
 
 #*# <---------------------- SAVE_CONFIG ---------------------->
 #*# DO NOT EDIT THIS BLOCK OR BELOW. The contents are auto-generated.
@@ -296,12 +289,50 @@ fade_end: 10.0
 #*# min_y = 10.0
 #*# max_y = 340.0
 """
-            cfg_sim = td_path / "sim_k2plus.cfg"
-            head, sep, tail = base_cfg.partition("#*# <---------------------- SAVE_CONFIG ---------------------->")
-            cfg_sim.write_text(head + "\n[k2_fastpath]\n\n" + sep + tail, encoding="utf-8")
 
-            # Generate a realistic multi-object OrcaSlicer job with gyroid-like curves,
-            # G2/G3 arcs, Z-mesh traversal, SET_MAX_FLOW, and mid-job EXCLUDE_OBJECT
+
+def _decode_mcu_stream(klippy_dir: Path, dict_path: Path, raw: bytes) -> list[str]:
+    sys.path.insert(0, str(klippy_dir))
+    try:
+        import msgproto
+
+        mp = msgproto.MessageParser()
+        mp.process_identify(dict_path.read_bytes(), decompress=False)
+        cmds: list[str] = []
+        pos = 0
+        mv = memoryview(raw)
+        while pos < len(raw):
+            chunk = raw[pos : pos + 128]
+            plen = mp.check_packet(chunk)
+            if plen <= 0:
+                pos += 1
+                continue
+            cmds.extend(mp.dump(mv[pos : pos + plen])[1:])
+            pos += plen
+        return cmds
+    finally:
+        if str(klippy_dir) in sys.path:
+            sys.path.remove(str(klippy_dir))
+
+
+class TestKlippyCoreXYSimulatorE2E(unittest.TestCase):
+    def test_k2gcode_and_k2fast_produce_bit_identical_mcu_step_streams(self):
+        k2gcode_bin = _find_k2gcode_bin()
+        k2fast_lib = _find_k2fast_lib()
+        self.assertIsNotNone(k2gcode_bin, "k2gcode binary must be built for simulator E2E test")
+        self.assertIsNotNone(k2fast_lib, "libk2fast.so must be built for simulator E2E test")
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            klippy_dir = _find_or_assemble_klippy(td_path)
+            _ensure_host_c_helper(klippy_dir)
+
+            dict_path = td_path / "k2plus_sim.dict"
+            dict_path.write_text(json.dumps(MCU_DICT), encoding="utf-8")
+
+            cfg_sim = td_path / "sim_k2plus.cfg"
+            cfg_sim.write_text(_build_sim_cfg(sd_dir=None), encoding="utf-8")
+
             gcode_path = td_path / "job.gcode"
             glines = [
                 "; generated by OrcaSlicer 2.2.0\n",
@@ -310,28 +341,32 @@ fade_end: 10.0
                 "SET_MAX_FLOW FLOW=24.0\n",
                 "G90\n",
                 "M83\n",
+                "G92 E0\n",
             ]
             for layer in range(1, 5):
-                z = 0.2 * layer
-                glines.append(f"G0 X40.000 Y40.000 Z{z:.3f} F18000\n")
+                z = 0.2 * layer if layer < 4 else 10.5  # Layer 4 crosses bed_mesh fade_end=10.0!
+                glines.append(f"G0 X40.000 Y40.000 Z{z:.3f} F24000\n")
+                glines.append(f"M106 S{60 * layer}\n")
+                if layer == 2:
+                    glines.append("SET_VELOCITY_LIMIT ACCEL=18000 SQUARE_CORNER_VELOCITY=8.0\n")
+                    glines.append("SET_PRESSURE_ADVANCE ADVANCE=0.032\n")
                 if layer == 3:
                     glines.append("EXCLUDE_OBJECT NAME=part_b\n")
                 for idx, (oname, ox, oy) in enumerate((("part_a", 60.0, 60.0), ("part_b", 220.0, 220.0))):
                     glines.append(f"; printing object {oname} id:{idx} copy 0\n")
-                    glines.append(f"G0 X{ox:.3f} Y{oy:.3f} F24000\n")
-                    # High-density segmented perimeter + diagonal mesh-crossing infill + G2/G3 arcs
+                    glines.append(f"G0 X{ox:.3f} Y{oy:.3f} F36000\n")
                     for seg in range(120):
                         ang = 2.0 * math.pi * (seg + 1) / 120.0
                         x = ox + 35.0 * math.cos(ang)
                         y = oy + 35.0 * math.sin(ang)
-                        glines.append(f"G1 X{x:.4f} Y{y:.4f} E0.03200 F18000\n")
-                    glines.append(f"G2 X{ox + 20.0:.3f} Y{oy + 20.0:.3f} I-15.000 J20.000 E0.85000 F12000\n")
-                    glines.append(f"G3 X{ox + 35.0:.3f} Y{oy:.3f} I15.000 J-20.000 E0.85000 F12000\n")
+                        glines.append(f"G1 X{x:.4f} Y{y:.4f} E0.03200 F30000\n")
+                    glines.append(f"G2 X{ox + 20.0:.3f} Y{oy + 20.0:.3f} I-15.000 J20.000 E0.85000 F18000\n")
+                    glines.append(f"G3 X{ox + 35.0:.3f} Y{oy:.3f} I15.000 J-20.000 E0.85000 F18000\n")
                     glines.append(f"; stop printing object {oname} id:{idx} copy 0\n")
+            glines.append("FASTPATH_STATUS\n")
             glines.append("M400\n")
             gcode_path.write_text("".join(glines), encoding="utf-8")
 
-            # 1. Preprocess multi-object job with Rust k2gcode
             subprocess.run(
                 [k2gcode_bin, "preprocess", "--mode", "slicer", str(gcode_path)],
                 check=True,
@@ -343,7 +378,6 @@ fade_end: 10.0
             self.assertIn("EXCLUDE_OBJECT_DEFINE NAME=part_b", preprocessed)
             self.assertIn("EXCLUDE_OBJECT_START NAME=part_a", preprocessed)
 
-            # 2. Run real klippy.py batch simulator with native .so disabled vs enabled
             out_py = td_path / "mcu_py.bin"
             out_rust = td_path / "mcu_rust.bin"
             log_py = td_path / "klippy_py.log"
@@ -412,38 +446,14 @@ fade_end: 10.0
             self.assertNotIn("Shutdown", rust_log_txt)
             self.assertIn("k2_fastpath: loaded native ", rust_log_txt)
             self.assertIn(
-                "k2_fastpath: connected (bed_mesh=True, gcode_arcs=True, lookahead=True, gcode=True)",
+                "k2_fastpath: connected direct C trapq_append engine "
+                "(virtual_sdcard=False, bed_mesh=True, gcode_arcs=True)",
                 rust_log_txt,
             )
+            self.assertIn("direct_trapq=True", rust_log_txt)
 
-            # Decode full MCU command streams via Klipper's own msgproto.MessageParser
-            sys.path.insert(0, str(klippy_dir))
-            try:
-                import msgproto
-
-                mp = msgproto.MessageParser()
-                mp.process_identify(dict_path.read_bytes(), decompress=False)
-
-                def decode_stream(raw: bytes) -> list[str]:
-                    cmds: list[str] = []
-                    pos = 0
-                    mv = memoryview(raw)
-                    while pos < len(raw):
-                        chunk = raw[pos : pos + 128]
-                        plen = mp.check_packet(chunk)
-                        if plen <= 0:
-                            pos += 1
-                            continue
-                        # dump() returns ['seq: XX', 'cmd1 ...', 'cmd2 ...']
-                        cmds.extend(mp.dump(mv[pos : pos + plen])[1:])
-                        pos += plen
-                    return cmds
-
-                cmds_py = decode_stream(out_py.read_bytes())
-                cmds_rust = decode_stream(out_rust.read_bytes())
-            finally:
-                if str(klippy_dir) in sys.path:
-                    sys.path.remove(str(klippy_dir))
+            cmds_py = _decode_mcu_stream(klippy_dir, dict_path, out_py.read_bytes())
+            cmds_rust = _decode_mcu_stream(klippy_dir, dict_path, out_rust.read_bytes())
 
             self.assertGreater(len(cmds_py), 2000, "Expected >2000 compiled MCU commands")
             self.assertEqual(
@@ -451,6 +461,154 @@ fade_end: 10.0
                 cmds_rust,
                 f"Decoded MCU command stream differed (py={len(cmds_py)} cmds in {dt_py*1000:.1f}ms vs "
                 f"rust={len(cmds_rust)} cmds in {dt_rust*1000:.1f}ms)",
+            )
+
+    def test_virtual_sdcard_32k_direct_trapq_produces_bit_identical_mcu_steps(self):
+        k2fast_lib = _find_k2fast_lib()
+        self.assertIsNotNone(k2fast_lib, "libk2fast.so must be built for virtual_sdcard E2E test")
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            klippy_dir = _find_or_assemble_klippy(td_path)
+            _ensure_host_c_helper(klippy_dir)
+
+            dict_path = td_path / "k2plus_sim.dict"
+            dict_path.write_text(json.dumps(MCU_DICT), encoding="utf-8")
+
+            sd_dir = td_path / "gcodes"
+            sd_dir.mkdir(parents=True, exist_ok=True)
+            cfg_sim = td_path / "sim_vsd.cfg"
+            cfg_sim.write_text(_build_sim_cfg(sd_dir=sd_dir), encoding="utf-8")
+
+            # Build an >85 KiB 800 mm/s (F48000) G-code file spanning 3+ 32 KiB pread blocks,
+            # with lines crossing exact 32768-byte boundaries, G2/G3 arcs, 9x9->57x57 bed_mesh,
+            # G90/G91/M82/M83/G92 modals, M106 fan lookahead callbacks, and SET_VELOCITY_LIMIT!
+            sd_job = sd_dir / "fast800.gcode"
+            lines = [
+                "; 800 mm/s virtual_sdcard -> libk2fast.so -> trapq_append E2E test\n",
+                "SET_KINEMATIC_POSITION X=175 Y=175 Z=2.0\n",
+                "BED_MESH_PROFILE LOAD=default\n",
+                "G90\n",
+                "M83\n",
+                "G92 E0\n",
+                "G0 X75.000 Y175.000 Z0.240 F48000\n",
+            ]
+            for i in range(1, 2101):
+                ang = 2.0 * math.pi * i / 300.0
+                r = 90.0 + 10.0 * math.sin(i * 0.05)
+                x = 175.0 + r * math.cos(ang)
+                y = 175.0 + r * math.sin(ang)
+                lines.append(f"G1 X{x:.4f} Y{y:.4f} E0.04150 F48000 ; seg {i:04d}\n")
+                if i % 350 == 0:
+                    lines.append(f"M106 S{40 + (i // 350) * 30}\n")
+                    lines.append(f"SET_VELOCITY_LIMIT ACCEL={20000 + (i // 350) * 1500}\n")
+                    lines.append(f"SET_PRESSURE_ADVANCE ADVANCE={0.030 + 0.002 * (i // 350):.4f}\n")
+                    lines.append(
+                        f"G2 X{x + 8.0:.4f} Y{y + 8.0:.4f} I4.0000 J4.0000 E0.32000 F36000\n"
+                    )
+                    lines.append("G91\nG1 Z0.120 F1800\nG90\nG92 E0\n")
+            lines.append("FASTPATH_STATUS\n")
+            lines.append("M400\n")
+            sd_payload = "".join(lines)
+            sd_job.write_text(sd_payload, encoding="utf-8")
+            self.assertGreater(sd_job.stat().st_size, 75000)
+
+            def run_vsd_sim(tag: str, k2fast_so: str) -> tuple[bytes, str, float]:
+                fifo_path = td_path / f"cmd_{tag}.fifo"
+                os.mkfifo(fifo_path)
+                out_bin = td_path / f"mcu_vsd_{tag}.bin"
+                log_file = td_path / f"klippy_vsd_{tag}.log"
+                env = os.environ.copy()
+                env["K2FAST_LIB"] = k2fast_so
+
+                t0 = time.perf_counter()
+                proc = subprocess.Popen(
+                    [
+                        sys.executable,
+                        str(klippy_dir / "klippy.py"),
+                        str(cfg_sim),
+                        "-i",
+                        str(fifo_path),
+                        "-d",
+                        str(dict_path),
+                        "-o",
+                        str(out_bin),
+                        "-l",
+                        str(log_file),
+                    ],
+                    env=env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                try:
+                    with open(fifo_path, "w", encoding="utf-8") as wf:
+                        wf.write("M23 fast800.gcode\nM24\n")
+                        wf.flush()
+                        deadline = time.monotonic() + 45.0
+                        done = False
+                        while time.monotonic() < deadline:
+                            if proc.poll() is not None:
+                                break
+                            if log_file.is_file():
+                                txt = log_file.read_text(encoding="utf-8", errors="replace")
+                                if "Exiting SD card print" in txt:
+                                    done = True
+                                    break
+                            time.sleep(0.02)
+                        self.assertTrue(
+                            done,
+                            f"virtual_sdcard run ({tag}) did not finish:\n"
+                            + (log_file.read_text(errors="replace")[-2000:] if log_file.is_file() else ""),
+                        )
+                    # Closing `wf` sends clean EOF to GCodeIO -> flushes final steps and exits
+                    _, stderr_txt = proc.communicate(timeout=15.0)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait()
+                dt = time.perf_counter() - t0
+                log_txt = log_file.read_text(encoding="utf-8", errors="replace")
+                self.assertEqual(proc.returncode, 0, f"vsd {tag} failed:\n{stderr_txt}\n{log_txt[-2000:]}")
+                return out_bin.read_bytes(), log_txt, dt
+
+            raw_py, log_py, dt_py = run_vsd_sim("py", "/nonexistent/disabled.so")
+            raw_rust, log_rust, dt_rust = run_vsd_sim("rust", k2fast_lib)
+
+            self.assertNotIn("Traceback", log_rust)
+            self.assertNotIn("Shutdown", log_rust)
+            self.assertIn(
+                "k2_fastpath: connected direct C trapq_append engine "
+                "(virtual_sdcard=True, bed_mesh=True, gcode_arcs=True)",
+                log_rust,
+            )
+            self.assertIn("Starting SD card print (position 0) [k2fast direct trapq]", log_rust)
+            self.assertIn("Finished SD card print", log_rust)
+            self.assertIn("direct_trapq=True", log_rust)
+
+            # Verify FASTPATH_STATUS reported >2000 g1_moves, >70000 sd_bytes, and >=3 sd_blocks!
+            status_lines = [
+                ln for ln in log_rust.splitlines() if "k2_fastpath: native_loaded=True" in ln
+            ]
+            self.assertTrue(status_lines, f"FASTPATH_STATUS missing in log:\n{log_rust[-2000:]}")
+            st_line = status_lines[-1]
+            self.assertIn("direct_trapq=True", st_line)
+            kv = dict(
+                tok.split("=", 1) for tok in st_line.split() if "=" in tok and not tok.startswith("lib=")
+            )
+            self.assertGreaterEqual(int(kv["g1_moves"]), 2000)
+            self.assertGreaterEqual(int(kv["trapq_moves"]), 2000)
+            self.assertGreaterEqual(int(kv["sd_blocks"]), 3)
+            self.assertGreaterEqual(int(kv["sd_bytes"]), 70000)
+
+            cmds_py = _decode_mcu_stream(klippy_dir, dict_path, raw_py)
+            cmds_rust = _decode_mcu_stream(klippy_dir, dict_path, raw_rust)
+            self.assertGreater(len(cmds_py), 3000)
+            self.assertEqual(
+                cmds_py,
+                cmds_rust,
+                f"virtual_sdcard MCU stream differed (py={len(cmds_py)} in {dt_py*1000:.1f}ms vs "
+                f"rust={len(cmds_rust)} in {dt_rust*1000:.1f}ms)",
             )
 
 

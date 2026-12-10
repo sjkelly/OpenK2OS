@@ -1,5 +1,6 @@
-# Real-time print-motion, arc, bed-mesh, G-code parser & lookahead CFFI
-# accelerator for Klipper on Creality K2 / K2 Plus (CPU1).
+# Consolidated zero-Python real-time print-motion, arc, bed-mesh, G-code block
+# streamer, lookahead & direct C `trapq_append` engine for Klipper on Creality
+# K2 / K2 Plus (`CPU1`).
 #
 # Copyright (C) 2026  K2-OpenKlipper contributors
 #
@@ -13,7 +14,7 @@ try:
 except ImportError:
     cffi = None
 
-K2FAST_ABI_EXPECTED = 1
+K2FAST_ABI_EXPECTED = 2
 
 K2FAST_CMD_G0 = 0
 K2FAST_CMD_G1 = 1
@@ -30,6 +31,23 @@ K2FAST_MASK_J = 1 << 6
 K2FAST_MASK_K = 1 << 7
 K2FAST_MASK_R = 1 << 8
 K2FAST_MASK_P = 1 << 9
+
+K2FAST_STOP_BLOCK_DONE = 0
+K2FAST_STOP_BUFFER_FULL = 1
+K2FAST_STOP_FALLBACK_LINE = 2
+K2FAST_STOP_CALLBACKS_FULL = 3
+
+K2FAST_MODAL_G90 = 1 << 0
+K2FAST_MODAL_G91 = 1 << 1
+K2FAST_MODAL_M82 = 1 << 2
+K2FAST_MODAL_M83 = 1 << 3
+K2FAST_MODAL_G92 = 1 << 4
+K2FAST_MODAL_G21 = 1 << 5
+K2FAST_MODAL_G17_19 = 1 << 6
+K2FAST_MODAL_ALL = 0x7F
+
+K2FAST_MAX_EMITTED_CBS = 32
+_SD_BLOCK_BYTES = 32768
 
 _MASK_XYZEF = (
     K2FAST_MASK_X | K2FAST_MASK_Y | K2FAST_MASK_Z | K2FAST_MASK_E | K2FAST_MASK_F
@@ -82,6 +100,98 @@ typedef struct {
     uint32_t is_kinematic_move;
     uint32_t need_calc_junction;
 } K2FastMove;
+
+typedef struct K2FastEngine K2FastEngine;
+
+typedef struct {
+    uint64_t trapq_append_fn;
+    uint64_t xyz_trapq;
+    uint64_t ext_trapq;
+
+    double max_velocity;
+    double max_accel;
+    double junction_deviation;
+    double mcr_pseudo_accel;
+    double max_z_velocity;
+    double max_z_accel;
+    double limits_min[3];
+    double limits_max[3];
+
+    double max_e_velocity;
+    double max_e_accel;
+    double max_e_dist;
+    double max_extrude_ratio;
+    double nozzle_diameter;
+    double filament_area;
+    double instant_corner_v;
+    double max_flow;
+
+    double mm_per_arc_segment;
+    double arc_max_deviation;
+
+    double mesh_x_min;
+    double mesh_x_dist;
+    double mesh_y_min;
+    double mesh_y_dist;
+    double mesh_offset_x;
+    double mesh_offset_y;
+    double fade_start;
+    double fade_end;
+    double fade_dist;
+    double fade_target;
+    double tool_offset;
+    double splitter_fade_offset;
+    double move_check_distance;
+    double split_delta_z;
+
+    uint32_t has_extruder;
+    uint32_t can_extrude;
+    uint32_t enable_pa_extrude_only;
+    uint32_t arc_enabled;
+    uint32_t bed_mesh_active;
+    uint32_t has_z_mesh;
+    uint32_t modal_fast_mask;
+    uint32_t _pad;
+} K2FastEngineConfig;
+
+typedef struct {
+    double gm_last_pos[4];
+    double gm_base_pos[4];
+    double gm_speed;
+    double gm_speed_factor;
+    double gm_extrude_factor;
+    double bm_last_pos[4];
+    double th_commanded_pos[4];
+    double ext_last_pos;
+    double print_time;
+    double junction_flush;
+    double fade_completed_z;
+
+    uint32_t gm_absolute_coord;
+    uint32_t gm_absolute_extrude;
+    int32_t arc_plane;
+    uint32_t bm_log_fade_complete;
+    uint32_t fade_completed_now;
+    uint32_t special_queuing_state_active;
+    uint32_t did_prime_transition;
+    uint32_t did_sync_print_time;
+} K2FastSyncState;
+
+typedef struct {
+    uint64_t consumed_bytes;
+    double emitted_cb_times[32];
+    uint32_t emitted_cb_ids[32];
+    uint32_t stop_reason;
+    uint32_t lines_processed;
+    uint32_t g1_moves;
+    uint32_t arc_segments;
+    uint32_t mesh_splits;
+    uint32_t lookahead_flushes;
+    uint32_t trapq_moves_emitted;
+    uint32_t did_emit_trapq;
+    uint32_t emitted_cb_count;
+    uint32_t overflow_cb_count;
+} K2FastBlockResult;
 
 uint32_t k2fast_abi_version(void);
 
@@ -194,6 +304,67 @@ int32_t k2fast_lookahead_flush_f64(
     int32_t lazy,
     double extruder_icv
 );
+
+K2FastEngine *k2fast_engine_create(void);
+void k2fast_engine_destroy(K2FastEngine *engine);
+int32_t k2fast_engine_configure(
+    K2FastEngine *engine,
+    const K2FastEngineConfig *cfg
+);
+int32_t k2fast_engine_set_mesh(
+    K2FastEngine *engine,
+    const double *grid_ptr,
+    size_t x_cnt,
+    size_t y_cnt
+);
+int32_t k2fast_engine_set_state(
+    K2FastEngine *engine,
+    const K2FastSyncState *state
+);
+int32_t k2fast_engine_get_state(
+    const K2FastEngine *engine,
+    K2FastSyncState *out_state
+);
+size_t k2fast_engine_queue_len(const K2FastEngine *engine);
+void k2fast_engine_reset_queue(K2FastEngine *engine);
+void k2fast_engine_set_flush_time(K2FastEngine *engine, double flush_time);
+void k2fast_engine_limit_last_junction_speed(K2FastEngine *engine, double speed);
+uint32_t k2fast_engine_attach_callback(
+    K2FastEngine *engine,
+    uint32_t proposed_cb_slot
+);
+size_t k2fast_engine_drain_overflow_cbs(
+    K2FastEngine *engine,
+    uint32_t *out_ids,
+    double *out_times,
+    size_t max_count
+);
+int32_t k2fast_engine_flush_to_trapq(
+    K2FastEngine *engine,
+    int32_t lazy,
+    double prime_min_print_time,
+    K2FastSyncState *out_state,
+    K2FastBlockResult *out_result
+);
+int32_t k2fast_engine_push_toolhead_move(
+    K2FastEngine *engine,
+    const double *newpos_ptr,
+    double speed,
+    double prime_min_print_time,
+    K2FastSyncState *out_state,
+    K2FastBlockResult *out_result
+);
+int32_t k2fast_engine_process_block(
+    K2FastEngine *engine,
+    const uint8_t *block_ptr,
+    size_t block_len,
+    int32_t require_newline,
+    int32_t debug_comments,
+    double prime_min_print_time,
+    double pause_print_time,
+    K2FastSyncState *out_state,
+    K2FastBlockResult *out_result
+);
 """
 
 _FFI = None
@@ -274,7 +445,7 @@ def load_native(force_reload=False):
             _FFI = ffi
             _LIB = lib
             _LIB_PATH = os.path.abspath(candidate)
-            logging.info("k2_fastpath: loaded native %s", _LIB_PATH)
+            logging.info("k2_fastpath: loaded native %s (ABI v%d)", _LIB_PATH, ver)
             return _FFI, _LIB, _LIB_PATH
         except Exception as exc:
             logging.debug("k2_fastpath: skipping %s (%s)", candidate, exc)
@@ -673,7 +844,13 @@ class _LookaheadScratch:
         self.cap = new_cap
 
 
-def lookahead_flush(lookahead_queue, lazy=False, extruder_icv=1.0, _scratch=None, _set_flush_time=0.150):
+def lookahead_flush(
+    lookahead_queue,
+    lazy=False,
+    extruder_icv=1.0,
+    _scratch=None,
+    _set_flush_time=0.150,
+):
     ffi, lib = _require_native()
     if _set_flush_time is not None:
         lookahead_queue.junction_flush = _set_flush_time
@@ -684,7 +861,6 @@ def lookahead_flush(lookahead_queue, lazy=False, extruder_icv=1.0, _scratch=None
     scratch = _scratch if _scratch is not None else _LookaheadScratch(ffi)
     scratch.ensure(n)
     dbls = scratch.dbls_c
-    u32s = scratch.u32s_c
 
     had_need_junc = False
     flat_in = []
@@ -780,10 +956,14 @@ def _install_zmesh_class_hooks(zmesh_cls):
     orig_set_zref = zmesh_cls.set_zero_reference
     orig_direct = zmesh_cls._sample_direct
 
+    def _bump_rev(self):
+        self._k2fast_rev = getattr(self, "_k2fast_rev", 0) + 1
+
     def _patched_lagrange(self, z_matrix):
         fp = _ACTIVE_FASTPATH
         if fp is None or not fp.native_loaded or not fp.enabled:
             self._k2fast_flat_c = None
+            _bump_rev(self)
             return orig_lagrange(self, z_matrix)
         rows, out_c = mesh_interpolate_lagrange(
             z_matrix,
@@ -797,12 +977,14 @@ def _install_zmesh_class_hooks(zmesh_cls):
         )
         self.mesh_matrix = rows
         self._k2fast_flat_c = out_c
+        _bump_rev(self)
         fp.fast_mesh_builds += 1
 
     def _patched_bicubic(self, z_matrix):
         fp = _ACTIVE_FASTPATH
         if fp is None or not fp.native_loaded or not fp.enabled:
             self._k2fast_flat_c = None
+            _bump_rev(self)
             return orig_bicubic(self, z_matrix)
         rows, out_c = mesh_interpolate_bicubic(
             z_matrix,
@@ -817,15 +999,18 @@ def _install_zmesh_class_hooks(zmesh_cls):
         )
         self.mesh_matrix = rows
         self._k2fast_flat_c = out_c
+        _bump_rev(self)
         fp.fast_mesh_builds += 1
 
     def _patched_direct(self, z_matrix):
         orig_direct(self, z_matrix)
         self._k2fast_flat_c = None
+        _bump_rev(self)
 
     def _patched_set_zero_reference(self, xpos, ypos):
         orig_set_zref(self, xpos, ypos)
         self._k2fast_flat_c = None
+        _bump_rev(self)
 
     zmesh_cls._k2fast_orig_lagrange = orig_lagrange
     zmesh_cls._k2fast_orig_bicubic = orig_bicubic
@@ -839,12 +1024,18 @@ def _install_zmesh_class_hooks(zmesh_cls):
 
 
 # ---------------------------------------------------------------------------
-# Klipper `[k2_fastpath]` Extra
+# Klipper `[k2_fastpath]` Extra — Unified Direct `K2FastEngine` Pipeline
 # ---------------------------------------------------------------------------
 
 def _is_standard_extra_axis(ea):
-    cls_name = ea.__class__.__name__
-    return cls_name in ("PrinterExtruder", "DummyExtruder")
+    return ea.__class__.__name__ in ("PrinterExtruder", "DummyExtruder")
+
+
+def _is_standard_kinematics(kin):
+    return (
+        kin.__class__.__name__ in ("CoreXYKinematics", "CartKinematics")
+        and getattr(kin, "dc_module", None) is None
+    )
 
 
 class K2FastPath:
@@ -859,8 +1050,27 @@ class K2FastPath:
         self.fast_arc_segments = 0
         self.fast_lookahead_flushes = 0
         self.fast_mesh_builds = 0
+        self.fast_sd_bytes = 0
+        self.fast_sd_blocks = 0
+        self.fast_trapq_moves = 0
 
         self._restore_callbacks = []
+        self._engine = None
+        self._direct_trapq_active = False
+        self._chelper_ffi = None
+        self._trapq_append_addr = 0
+        self._xyz_trapq_addr = 0
+        self._cfg_c = None
+        self._state_in_c = None
+        self._state_out_c = None
+        self._res_out_c = None
+        self._pos4_c = None
+        self._ov_ids_c = None
+        self._ov_times_c = None
+        self._uploaded_mesh_key = None
+        self._cb_slots = {}
+        self._next_cb_slot = 1
+        self._buffer_time_start = 0.250
 
         self.gcode = self.printer.lookup_object("gcode")
         self.gcode.register_command(
@@ -878,16 +1088,21 @@ class K2FastPath:
 
     def cmd_FASTPATH_STATUS(self, gcmd):
         gcmd.respond_info(
-            "k2_fastpath: native_loaded=%s enabled=%s lib=%s "
-            "g1_moves=%d mesh_splits=%d arc_segments=%d lookahead_flushes=%d"
+            "k2_fastpath: native_loaded=%s enabled=%s direct_trapq=%s lib=%s "
+            "g1_moves=%d mesh_splits=%d arc_segments=%d lookahead_flushes=%d "
+            "trapq_moves=%d sd_blocks=%d sd_bytes=%d"
             % (
                 self.native_loaded,
                 self.enabled,
+                self._direct_trapq_active,
                 self.lib_path or "none",
                 self.fast_g1_moves,
                 self.fast_mesh_splits,
                 self.fast_arc_segments,
                 self.fast_lookahead_flushes,
+                self.fast_trapq_moves,
+                self.fast_sd_blocks,
+                self.fast_sd_bytes,
             )
         )
 
@@ -895,25 +1110,43 @@ class K2FastPath:
         return {
             "native_loaded": self.native_loaded,
             "enabled": self.enabled,
+            "direct_trapq": self._direct_trapq_active,
             "lib_path": self.lib_path or "",
             "fast_g1_moves": self.fast_g1_moves,
             "fast_mesh_splits": self.fast_mesh_splits,
             "fast_arc_segments": self.fast_arc_segments,
             "fast_lookahead_flushes": self.fast_lookahead_flushes,
+            "fast_trapq_moves": self.fast_trapq_moves,
+            "fast_sd_blocks": self.fast_sd_blocks,
+            "fast_sd_bytes": self.fast_sd_bytes,
         }
 
     def set_enabled(self, enabled):
         global _ACTIVE_FASTPATH
+        was_enabled = self.enabled
         self.enabled = bool(enabled)
+        if was_enabled and not self.enabled and self._engine is not None:
+            # Flush any pending native moves before disabling so zero moves are stranded
+            if self.lib.k2fast_engine_queue_len(self._engine) > 0:
+                self.toolhead._process_lookahead(lazy=False)
         if self.enabled and self.native_loaded:
             _ACTIVE_FASTPATH = self
         elif _ACTIVE_FASTPATH is self and not self.enabled:
             _ACTIVE_FASTPATH = None
 
+    def _destroy_engine(self):
+        if self._engine is not None and self.lib is not None:
+            self.lib.k2fast_engine_destroy(self._engine)
+        self._engine = None
+        self._direct_trapq_active = False
+        self._uploaded_mesh_key = None
+        self._cb_slots.clear()
+
     def _handle_disconnect(self):
         global _ACTIVE_FASTPATH
         if _ACTIVE_FASTPATH is self:
             _ACTIVE_FASTPATH = None
+        self._destroy_engine()
 
     def uninstall(self):
         """Restore all patched instance methods (useful in side-by-side tests)."""
@@ -923,6 +1156,50 @@ class K2FastPath:
         while self._restore_callbacks:
             cb = self._restore_callbacks.pop()
             cb()
+        self._destroy_engine()
+
+    def _try_init_direct_engine(self):
+        th = self.toolhead
+        if (
+            getattr(th, "trapq", None) is None
+            or getattr(th, "motion_queuing", None) is None
+            or getattr(th, "kin", None) is None
+            or getattr(th, "mcu", None) is None
+        ):
+            return False
+        try:
+            import chelper
+            ffi_main, ffi_lib = chelper.get_ffi()
+            trapq_fn_addr = int(ffi_main.cast("uintptr_t", ffi_lib.trapq_append))
+            xyz_tq_addr = int(ffi_main.cast("uintptr_t", th.trapq))
+        except Exception as exc:
+            logging.warning("k2_fastpath: chelper trapq binding unavailable (%s)", exc)
+            return False
+
+        if not trapq_fn_addr or not xyz_tq_addr:
+            return False
+
+        eng = self.lib.k2fast_engine_create()
+        if eng == self.ffi.NULL:
+            return False
+
+        import sys
+        th_mod = sys.modules.get(th.__class__.__module__)
+        self._buffer_time_start = float(getattr(th_mod, "BUFFER_TIME_START", 0.250))
+
+        self._chelper_ffi = ffi_main
+        self._trapq_append_addr = trapq_fn_addr
+        self._xyz_trapq_addr = xyz_tq_addr
+        self._engine = eng
+        self._cfg_c = self.ffi.new("K2FastEngineConfig *")
+        self._state_in_c = self.ffi.new("K2FastSyncState *")
+        self._state_out_c = self.ffi.new("K2FastSyncState *")
+        self._res_out_c = self.ffi.new("K2FastBlockResult *")
+        self._pos4_c = self.ffi.new("double[4]")
+        self._ov_ids_c = self.ffi.new("uint32_t[64]")
+        self._ov_times_c = self.ffi.new("double[64]")
+        self._direct_trapq_active = True
+        return True
 
     def _handle_connect(self):
         global _ACTIVE_FASTPATH
@@ -936,16 +1213,32 @@ class K2FastPath:
         self.gcode_move = self.printer.lookup_object("gcode_move")
         self.bed_mesh = self.printer.lookup_object("bed_mesh", None)
         self.gcode_arcs = self.printer.lookup_object("gcode_arcs", None)
+        self.virtual_sdcard = self.printer.lookup_object("virtual_sdcard", None)
 
+        if self._try_init_direct_engine():
+            if self.bed_mesh is not None:
+                self._patch_bed_mesh(self.bed_mesh)
+            if self.gcode_arcs is not None:
+                self._patch_gcode_arcs(self.gcode_arcs)
+            self._install_direct_engine_hooks()
+            logging.info(
+                "k2_fastpath: connected direct C trapq_append engine "
+                "(virtual_sdcard=%s, bed_mesh=%s, gcode_arcs=%s)",
+                self.virtual_sdcard is not None,
+                self.bed_mesh is not None,
+                self.gcode_arcs is not None,
+            )
+            return
+
+        # Fallback stateless CFFI hooks for synthetic harness environments without C trapq
         if self.bed_mesh is not None:
             self._patch_bed_mesh(self.bed_mesh)
         if self.gcode_arcs is not None:
             self._patch_gcode_arcs(self.gcode_arcs)
         self._patch_lookahead(self.toolhead)
         self._patch_gcode_dispatch(self.gcode, self.gcode_move, self.gcode_arcs)
-
         logging.info(
-            "k2_fastpath: connected (bed_mesh=%s, gcode_arcs=%s, lookahead=True, gcode=True)",
+            "k2_fastpath: connected stateless CFFI hooks (bed_mesh=%s, gcode_arcs=%s)",
             self.bed_mesh is not None,
             self.gcode_arcs is not None,
         )
@@ -961,6 +1254,829 @@ class K2FastPath:
         flat_c = self.ffi.new("double[]", flat)
         z_mesh._k2fast_flat_c = flat_c
         return flat_c
+
+    # -----------------------------------------------------------------------
+    # Consolidated Zero-Python `K2FastEngine` -> `c_helper.so trapq_append`
+    # -----------------------------------------------------------------------
+
+    def _can_use_engine_toolhead(self):
+        if not self.enabled or self._engine is None:
+            return False
+        th = self.toolhead
+        eas = th.extra_axes
+        return (
+            len(eas) == 1
+            and _is_standard_extra_axis(eas[0])
+            and _is_standard_kinematics(th.kin)
+        )
+
+    def _sync_engine_config(self, bm_transform_active=False, arc_ok=False, modal_mask=0):
+        th = self.toolhead
+        kin = th.kin
+        ea0 = th.extra_axes[0]
+        cfg = self._cfg_c
+
+        cfg.trapq_append_fn = self._trapq_append_addr
+        cfg.xyz_trapq = self._xyz_trapq_addr
+
+        if ea0.__class__.__name__ == "PrinterExtruder":
+            ext_tq = getattr(ea0, "trapq", None)
+            cfg.ext_trapq = (
+                int(self._chelper_ffi.cast("uintptr_t", ext_tq))
+                if ext_tq is not None
+                else 0
+            )
+            cfg.has_extruder = 1
+            heater = getattr(ea0, "heater", None)
+            cfg.can_extrude = 1 if (heater.can_extrude if heater is not None else True) else 0
+            cfg.enable_pa_extrude_only = (
+                1 if getattr(ea0, "enable_pa_for_extrude_only_moves", False) else 0
+            )
+            cfg.max_e_velocity = ea0.max_e_velocity
+            cfg.max_e_accel = ea0.max_e_accel
+            cfg.max_e_dist = ea0.max_e_dist
+            cfg.max_extrude_ratio = ea0.max_extrude_ratio
+            cfg.nozzle_diameter = ea0.nozzle_diameter
+            cfg.filament_area = ea0.filament_area
+            cfg.instant_corner_v = ea0.instant_corner_v
+            cfg.max_flow = getattr(ea0, "max_flow", 0.0)
+        else:
+            cfg.ext_trapq = 0
+            cfg.has_extruder = 0
+            cfg.can_extrude = 0
+            cfg.enable_pa_extrude_only = 0
+            cfg.instant_corner_v = -1.0
+            cfg.max_flow = 0.0
+
+        cfg.max_velocity = th.max_velocity
+        cfg.max_accel = th.max_accel
+        cfg.junction_deviation = th.junction_deviation
+        cfg.mcr_pseudo_accel = th.mcr_pseudo_accel
+        cfg.max_z_velocity = kin.max_z_velocity
+        cfg.max_z_accel = kin.max_z_accel
+
+        lims = kin.limits
+        cfg.limits_min[0] = lims[0][0]
+        cfg.limits_max[0] = lims[0][1]
+        cfg.limits_min[1] = lims[1][0]
+        cfg.limits_max[1] = lims[1][1]
+        cfg.limits_min[2] = lims[2][0]
+        cfg.limits_max[2] = lims[2][1]
+
+        arc_obj = self.gcode_arcs
+        cfg.arc_enabled = 1 if arc_ok else 0
+        if arc_obj is not None:
+            cfg.mm_per_arc_segment = arc_obj.mm_per_arc_segment
+            cfg.arc_max_deviation = getattr(arc_obj, "max_deviation", 0.0)
+
+        bm = self.bed_mesh
+        cfg.bed_mesh_active = 1 if bm_transform_active else 0
+        if bm is not None and bm_transform_active:
+            cfg.fade_start = bm.fade_start
+            cfg.fade_end = bm.fade_end
+            cfg.fade_dist = bm.fade_dist
+            cfg.fade_target = bm.fade_target
+            cfg.tool_offset = bm.tool_offset
+            splitter = bm.splitter
+            cfg.splitter_fade_offset = splitter.fade_offset
+            cfg.move_check_distance = splitter.move_check_distance
+            cfg.split_delta_z = splitter.split_delta_z
+
+            zm = bm.z_mesh
+            if zm is not None:
+                cfg.has_z_mesh = 1
+                cfg.mesh_x_min = zm.mesh_x_min
+                cfg.mesh_x_dist = zm.mesh_x_dist
+                cfg.mesh_y_min = zm.mesh_y_min
+                cfg.mesh_y_dist = zm.mesh_y_dist
+                offsets = zm.mesh_offsets
+                cfg.mesh_offset_x = offsets[0]
+                cfg.mesh_offset_y = offsets[1]
+
+                mesh_key = (id(zm), getattr(zm, "_k2fast_rev", 0))
+                if mesh_key != self._uploaded_mesh_key:
+                    flat_c = self._get_or_build_flat_mesh(zm)
+                    if flat_c is not None:
+                        self.lib.k2fast_engine_set_mesh(
+                            self._engine,
+                            flat_c,
+                            zm.mesh_x_count,
+                            zm.mesh_y_count,
+                        )
+                        self._uploaded_mesh_key = mesh_key
+                    else:
+                        cfg.has_z_mesh = 0
+            else:
+                cfg.has_z_mesh = 0
+                if self._uploaded_mesh_key is not None:
+                    self.lib.k2fast_engine_set_mesh(self._engine, self.ffi.NULL, 0, 0)
+                    self._uploaded_mesh_key = None
+        else:
+            cfg.has_z_mesh = 0
+
+        cfg.modal_fast_mask = modal_mask
+        self.lib.k2fast_engine_configure(self._engine, cfg)
+
+    def _push_state_to_engine(self):
+        gm = self.gcode_move
+        th = self.toolhead
+        bm = self.bed_mesh
+        arc_obj = self.gcode_arcs
+        st = self._state_in_c
+
+        lp = gm.last_position
+        bp = gm.base_position
+        cp = th.commanded_pos
+        st.gm_last_pos[0] = lp[0]
+        st.gm_last_pos[1] = lp[1]
+        st.gm_last_pos[2] = lp[2]
+        st.gm_last_pos[3] = lp[3]
+        st.gm_base_pos[0] = bp[0]
+        st.gm_base_pos[1] = bp[1]
+        st.gm_base_pos[2] = bp[2]
+        st.gm_base_pos[3] = bp[3]
+        st.gm_speed = gm.speed
+        st.gm_speed_factor = gm.speed_factor
+        st.gm_extrude_factor = gm.extrude_factor
+
+        if bm is not None:
+            bmlp = bm.last_position
+            st.bm_last_pos[0] = bmlp[0]
+            st.bm_last_pos[1] = bmlp[1]
+            st.bm_last_pos[2] = bmlp[2]
+            st.bm_last_pos[3] = bmlp[3]
+            st.bm_log_fade_complete = 1 if bm.log_fade_complete else 0
+        else:
+            st.bm_log_fade_complete = 0
+
+        st.th_commanded_pos[0] = cp[0]
+        st.th_commanded_pos[1] = cp[1]
+        st.th_commanded_pos[2] = cp[2]
+        st.th_commanded_pos[3] = cp[3]
+        st.ext_last_pos = getattr(th.extra_axes[0], "last_position", 0.0)
+        st.print_time = th.print_time
+        st.junction_flush = th.lookahead.junction_flush
+        st.gm_absolute_coord = 1 if gm.absolute_coord else 0
+        st.gm_absolute_extrude = 1 if gm.absolute_extrude else 0
+        st.arc_plane = arc_obj.plane if arc_obj is not None else 0
+        st.special_queuing_state_active = 1 if th.special_queuing_state else 0
+        st.fade_completed_now = 0
+        st.did_prime_transition = 0
+        st.did_sync_print_time = 0
+        self.lib.k2fast_engine_set_state(self._engine, st)
+
+    def _calc_prime_context(self):
+        th = self.toolhead
+        if not th.special_queuing_state:
+            return 0.0, None
+        curtime = th.reactor.monotonic()
+        est_pt = th.mcu.estimated_print_time(curtime)
+        kin_time = th.motion_queuing.calc_step_gen_restart(est_pt)
+        prime_min_pt = max(est_pt + self._buffer_time_start, kin_time)
+        return prime_min_pt, (curtime, est_pt, prime_min_pt)
+
+    def _apply_engine_output(self, st_out, res_out, sync_gcode, prime_ctx):
+        th = self.toolhead
+        if sync_gcode:
+            gm = self.gcode_move
+            lp = gm.last_position
+            bp = gm.base_position
+            lp[0] = st_out.gm_last_pos[0]
+            lp[1] = st_out.gm_last_pos[1]
+            lp[2] = st_out.gm_last_pos[2]
+            lp[3] = st_out.gm_last_pos[3]
+            bp[0] = st_out.gm_base_pos[0]
+            bp[1] = st_out.gm_base_pos[1]
+            bp[2] = st_out.gm_base_pos[2]
+            bp[3] = st_out.gm_base_pos[3]
+            gm.speed = st_out.gm_speed
+            gm.absolute_coord = bool(st_out.gm_absolute_coord)
+            gm.absolute_extrude = bool(st_out.gm_absolute_extrude)
+            if self.gcode_arcs is not None:
+                self.gcode_arcs.plane = int(st_out.arc_plane)
+            if self.bed_mesh is not None and self._cfg_c.bed_mesh_active:
+                bm = self.bed_mesh
+                bmlp = bm.last_position
+                bmlp[0] = st_out.bm_last_pos[0]
+                bmlp[1] = st_out.bm_last_pos[1]
+                bmlp[2] = st_out.bm_last_pos[2]
+                bmlp[3] = st_out.bm_last_pos[3]
+                bm.log_fade_complete = bool(st_out.bm_log_fade_complete)
+                if st_out.fade_completed_now:
+                    logging.info(
+                        "bed_mesh fade complete: Current Z: %.4f fade_target: %.4f "
+                        % (st_out.fade_completed_z, bm.fade_target)
+                    )
+
+        cp = th.commanded_pos
+        cp[0] = st_out.th_commanded_pos[0]
+        cp[1] = st_out.th_commanded_pos[1]
+        cp[2] = st_out.th_commanded_pos[2]
+        cp[3] = st_out.th_commanded_pos[3]
+        th.lookahead.junction_flush = st_out.junction_flush
+
+        if self._cfg_c.has_extruder:
+            th.extra_axes[0].last_position = st_out.ext_last_pos
+
+        if st_out.did_prime_transition:
+            th.special_queuing_state = ""
+            th.need_check_pause = -1.0
+            if st_out.did_sync_print_time and prime_ctx is not None:
+                curtime, est_pt, prime_min_pt = prime_ctx
+                th.print_time = prime_min_pt
+                self.printer.send_event(
+                    "toolhead:sync_print_time", curtime, est_pt, prime_min_pt
+                )
+
+        cb_cnt = int(res_out.emitted_cb_count)
+        if cb_cnt > 0:
+            cb_slots = self._cb_slots
+            with th.reactor.assert_no_pause():
+                for i in range(cb_cnt):
+                    slot = int(res_out.emitted_cb_ids[i])
+                    cb_time = float(res_out.emitted_cb_times[i])
+                    cbs = cb_slots.pop(slot, None)
+                    if cbs:
+                        for cb in cbs:
+                            cb(cb_time)
+                if res_out.overflow_cb_count > 0:
+                    ov_ids = self._ov_ids_c
+                    ov_times = self._ov_times_c
+                    while True:
+                        drained = int(
+                            self.lib.k2fast_engine_drain_overflow_cbs(
+                                self._engine, ov_ids, ov_times, 64
+                            )
+                        )
+                        if drained <= 0:
+                            break
+                        for i in range(drained):
+                            slot = int(ov_ids[i])
+                            cb_time = float(ov_times[i])
+                            cbs = cb_slots.pop(slot, None)
+                            if cbs:
+                                for cb in cbs:
+                                    cb(cb_time)
+
+        if res_out.did_emit_trapq:
+            next_pt = float(st_out.print_time)
+            th._advance_move_time(next_pt)
+            th.motion_queuing.note_mcu_movequeue_activity(next_pt)
+
+        self.fast_g1_moves += int(res_out.g1_moves)
+        self.fast_arc_segments += int(res_out.arc_segments)
+        self.fast_mesh_splits += int(res_out.mesh_splits)
+        self.fast_lookahead_flushes += int(res_out.lookahead_flushes)
+        self.fast_trapq_moves += int(res_out.trapq_moves_emitted)
+
+    def _install_direct_engine_hooks(self):
+        th = self.toolhead
+        la = th.lookahead
+        gcode = self.gcode
+        gm = self.gcode_move
+        bm = self.bed_mesh
+        arc_obj = self.gcode_arcs
+        v_sd = self.virtual_sdcard
+        lib = self.lib
+        ffi = self.ffi
+        root_logger = logging.getLogger()
+
+        orig_th_move = th.move
+        orig_th_process_la = th._process_lookahead
+        orig_th_reg_cb = th.register_lookahead_callback
+        orig_th_limit_junc = th.limit_next_junction_speed
+        orig_la_is_empty = la.is_empty
+        orig_la_reset = la.reset
+        orig_la_set_flush_time = la.set_flush_time
+        orig_process_commands = gcode._process_commands
+
+        expected_cmd_g1 = gm.cmd_G1
+        expected_cmd_g90 = gm.cmd_G90
+        expected_cmd_g91 = gm.cmd_G91
+        expected_cmd_m82 = gm.cmd_M82
+        expected_cmd_m83 = gm.cmd_M83
+        expected_cmd_g92 = gm.cmd_G92
+        expected_cmd_g21 = gm.cmd_G21
+        expected_cmd_g2 = arc_obj.cmd_G2 if arc_obj is not None else None
+        expected_cmd_g3 = arc_obj.cmd_G3 if arc_obj is not None else None
+        expected_cmd_g17 = arc_obj.cmd_G17 if arc_obj is not None else None
+        expected_cmd_g18 = arc_obj.cmd_G18 if arc_obj is not None else None
+        expected_cmd_g19 = arc_obj.cmd_G19 if arc_obj is not None else None
+
+        def _compute_block_capabilities():
+            """Return `(ok, bm_active, arc_ok, modal_mask)` for direct block streaming."""
+            if (
+                not self._can_use_engine_toolhead()
+                or not gcode.is_printer_ready
+                or not gm.is_printer_ready
+                or gm.axis_map != _STD_AXIS_MAP
+            ):
+                return False, False, False, 0
+
+            handlers = gcode.gcode_handlers
+            if (
+                handlers.get("G1") != expected_cmd_g1
+                or handlers.get("G0") != expected_cmd_g1
+            ):
+                return False, False, False, 0
+
+            if bm is not None:
+                if gm.move_transform is not bm or gm.move_with_transform != bm.move:
+                    return False, False, False, 0
+                bm_active = True
+            else:
+                if (
+                    gm.move_transform not in (None, th)
+                    or gm.move_with_transform != th.move
+                ):
+                    return False, False, False, 0
+                bm_active = False
+
+            arc_ok = (
+                arc_obj is not None
+                and handlers.get("G2") == expected_cmd_g2
+                and handlers.get("G3") == expected_cmd_g3
+            )
+
+            modal_mask = 0
+            if handlers.get("G90") == expected_cmd_g90:
+                modal_mask |= K2FAST_MODAL_G90
+            if handlers.get("G91") == expected_cmd_g91:
+                modal_mask |= K2FAST_MODAL_G91
+            if handlers.get("M82") == expected_cmd_m82:
+                modal_mask |= K2FAST_MODAL_M82
+            if handlers.get("M83") == expected_cmd_m83:
+                modal_mask |= K2FAST_MODAL_M83
+            if handlers.get("G92") == expected_cmd_g92:
+                modal_mask |= K2FAST_MODAL_G92
+            if handlers.get("G21") == expected_cmd_g21:
+                modal_mask |= K2FAST_MODAL_G21
+            if (
+                arc_ok
+                and handlers.get("G17") == expected_cmd_g17
+                and handlers.get("G18") == expected_cmd_g18
+                and handlers.get("G19") == expected_cmd_g19
+            ):
+                modal_mask |= K2FAST_MODAL_G17_19
+
+            return True, bm_active, arc_ok, modal_mask
+
+        # 1. Unified LookAheadQueue & ToolHead methods
+        def fast_la_is_empty():
+            if self._engine is not None and lib.k2fast_engine_queue_len(self._engine) > 0:
+                return False
+            return orig_la_is_empty()
+
+        def fast_la_reset():
+            if self._engine is not None:
+                lib.k2fast_engine_reset_queue(self._engine)
+            self._cb_slots.clear()
+            orig_la_reset()
+
+        def fast_la_set_flush_time(flush_time):
+            if self._engine is not None:
+                lib.k2fast_engine_set_flush_time(self._engine, float(flush_time))
+            orig_la_set_flush_time(flush_time)
+
+        def fast_th_limit_next_junction_speed(speed):
+            if self._engine is not None and lib.k2fast_engine_queue_len(self._engine) > 0:
+                lib.k2fast_engine_limit_last_junction_speed(self._engine, float(speed))
+                return
+            orig_th_limit_junc(speed)
+
+        def fast_th_register_lookahead_callback(callback):
+            if self._engine is not None and lib.k2fast_engine_queue_len(self._engine) > 0:
+                proposed = self._next_cb_slot
+                slot = int(lib.k2fast_engine_attach_callback(self._engine, proposed))
+                if slot != 0:
+                    if slot == proposed:
+                        self._next_cb_slot = (proposed + 1) if proposed < 0x7FFFFFFE else 1
+                        self._cb_slots[slot] = [callback]
+                    else:
+                        self._cb_slots.setdefault(slot, []).append(callback)
+                    return
+            orig_th_reg_cb(callback)
+
+        def fast_th_process_lookahead(lazy=False):
+            if self._engine is not None and lib.k2fast_engine_queue_len(self._engine) > 0:
+                self._sync_engine_config(bm_transform_active=False, arc_ok=False, modal_mask=0)
+                self._push_state_to_engine()
+                prime_min_pt, prime_ctx = self._calc_prime_context()
+                st_out = self._state_out_c
+                res_out = self._res_out_c
+                lib.k2fast_engine_flush_to_trapq(
+                    self._engine,
+                    1 if lazy else 0,
+                    prime_min_pt,
+                    st_out,
+                    res_out,
+                )
+                self._apply_engine_output(
+                    st_out, res_out, sync_gcode=False, prime_ctx=prime_ctx
+                )
+            if la.queue:
+                orig_th_process_la(lazy=lazy)
+
+        def fast_th_move(newpos, speed):
+            if not self._can_use_engine_toolhead() or len(newpos) != 4:
+                if self._engine is not None and lib.k2fast_engine_queue_len(self._engine) > 0:
+                    fast_th_process_lookahead(lazy=False)
+                return orig_th_move(newpos, speed)
+
+            self._sync_engine_config(bm_transform_active=False, arc_ok=False, modal_mask=0)
+            self._push_state_to_engine()
+            pos_c = self._pos4_c
+            pos_c[0] = newpos[0]
+            pos_c[1] = newpos[1]
+            pos_c[2] = newpos[2]
+            pos_c[3] = newpos[3]
+            prime_min_pt, prime_ctx = self._calc_prime_context()
+            st_out = self._state_out_c
+            res_out = self._res_out_c
+            rc = int(
+                lib.k2fast_engine_push_toolhead_move(
+                    self._engine,
+                    pos_c,
+                    float(speed),
+                    prime_min_pt,
+                    st_out,
+                    res_out,
+                )
+            )
+            if rc < 0:
+                # Delegate error formatting & raising to upstream ToolHead.move
+                return orig_th_move(newpos, speed)
+            self._apply_engine_output(
+                st_out, res_out, sync_gcode=False, prime_ctx=prime_ctx
+            )
+            if th.print_time > th.need_check_pause:
+                th._check_pause()
+
+        la.is_empty = fast_la_is_empty
+        la.reset = fast_la_reset
+        la.set_flush_time = fast_la_set_flush_time
+        th.limit_next_junction_speed = fast_th_limit_next_junction_speed
+        th.register_lookahead_callback = fast_th_register_lookahead_callback
+        th._process_lookahead = fast_th_process_lookahead
+        th.move = fast_th_move
+        if gm.move_transform in (None, th) and gm.move_with_transform == orig_th_move:
+            gm.move_with_transform = fast_th_move
+
+        def _restore_th():
+            if gm.move_with_transform == fast_th_move:
+                gm.move_with_transform = orig_th_move
+            th.move = orig_th_move
+            th._process_lookahead = orig_th_process_la
+            th.register_lookahead_callback = orig_th_reg_cb
+            th.limit_next_junction_speed = orig_th_limit_junc
+            la.set_flush_time = orig_la_set_flush_time
+            la.reset = orig_la_reset
+            la.is_empty = orig_la_is_empty
+
+        self._restore_callbacks.append(_restore_th)
+
+        # 2. Direct multi-line / single-line GCodeDispatch._process_commands hook
+        def fast_process_commands(commands, need_ack=True):
+            if not commands:
+                return
+            # Avoid redundant re-check on single-line SD fallback dispatch
+            if (
+                len(commands) == 1
+                and v_sd is not None
+                and getattr(v_sd, "_k2fast_in_sd_fallback", False)
+            ):
+                return orig_process_commands(commands, need_ack)
+
+            ok, bm_active, arc_ok, modal_mask = _compute_block_capabilities()
+            if not ok:
+                return orig_process_commands(commands, need_ack)
+
+            if len(commands) == 1:
+                s0 = commands[0].lstrip()
+                if not s0 or s0[0] not in "GgMmNn;":
+                    return orig_process_commands(commands, need_ack)
+
+            raw_block = ("\n".join(commands) + "\n").encode("utf-8", "surrogateescape")
+            total_len = len(raw_block)
+            raw_buf = ffi.from_buffer(raw_block)
+            debug_comments = 1 if root_logger.isEnabledFor(logging.DEBUG) else 0
+            has_out_cbs = bool(gcode.output_callbacks)
+            st_out = self._state_out_c
+            res_out = self._res_out_c
+
+            byte_cursor = 0
+            while byte_cursor < total_len:
+                if byte_cursor > 0:
+                    ok, bm_active, arc_ok, modal_mask = _compute_block_capabilities()
+                    if not ok:
+                        rem_text = raw_block[byte_cursor:-1].decode(
+                            "utf-8", "surrogateescape"
+                        )
+                        return orig_process_commands(rem_text.split("\n"), need_ack)
+
+                if th.can_pause:
+                    curtime = th.reactor.monotonic()
+                    est_pt = th.mcu.estimated_print_time(curtime)
+                    pause_pt = est_pt + th.buffer_time_high
+                    if th.print_time > pause_pt:
+                        th._check_pause()
+                        curtime = th.reactor.monotonic()
+                        est_pt = th.mcu.estimated_print_time(curtime)
+                        pause_pt = est_pt + th.buffer_time_high
+                else:
+                    pause_pt = 1e30
+
+                self._sync_engine_config(
+                    bm_transform_active=bm_active,
+                    arc_ok=arc_ok,
+                    modal_mask=modal_mask,
+                )
+                self._push_state_to_engine()
+                prime_min_pt, prime_ctx = self._calc_prime_context()
+
+                lib.k2fast_engine_process_block(
+                    self._engine,
+                    raw_buf + byte_cursor,
+                    total_len - byte_cursor,
+                    1,
+                    debug_comments,
+                    prime_min_pt,
+                    pause_pt,
+                    st_out,
+                    res_out,
+                )
+                consumed = int(res_out.consumed_bytes)
+                lines_done = int(res_out.lines_processed)
+                stop_reason = int(res_out.stop_reason)
+                self._apply_engine_output(
+                    st_out, res_out, sync_gcode=True, prime_ctx=prime_ctx
+                )
+                byte_cursor += consumed
+
+                if need_ack and has_out_cbs and lines_done > 0:
+                    for _ in range(lines_done):
+                        gcode.respond_raw("ok")
+
+                if stop_reason == K2FAST_STOP_BLOCK_DONE:
+                    if th.print_time > th.need_check_pause:
+                        th._check_pause()
+                    break
+                if stop_reason == K2FAST_STOP_BUFFER_FULL:
+                    th._check_pause()
+                    continue
+                if stop_reason == K2FAST_STOP_CALLBACKS_FULL:
+                    if th.print_time > th.need_check_pause:
+                        th._check_pause()
+                    continue
+
+                # K2FAST_STOP_FALLBACK_LINE: execute the single line at `byte_cursor` via Python
+                if th.print_time > th.need_check_pause:
+                    th._check_pause()
+                nl_pos = raw_block.find(b"\n", byte_cursor)
+                if nl_pos < 0:
+                    nl_pos = total_len
+                fb_line = raw_block[byte_cursor:nl_pos].decode(
+                    "utf-8", "surrogateescape"
+                )
+                orig_process_commands([fb_line], need_ack)
+                byte_cursor = nl_pos + 1
+
+        gcode._process_commands = fast_process_commands
+        self._restore_callbacks.append(
+            lambda: setattr(gcode, "_process_commands", orig_process_commands)
+        )
+
+        # 3. Zero-Python `virtual_sdcard.work_handler` 32 KiB raw byte-block streamer
+        if v_sd is not None:
+            orig_sd_work_handler = v_sd.work_handler
+
+            def fast_sd_work_handler(eventtime):
+                if not self.enabled or self._engine is None:
+                    return orig_sd_work_handler(eventtime)
+                cur_file = v_sd.current_file
+                if cur_file is None:
+                    return orig_sd_work_handler(eventtime)
+                try:
+                    fd = cur_file.fileno()
+                except Exception:
+                    return orig_sd_work_handler(eventtime)
+
+                logging.info(
+                    "Starting SD card print (position %d) [k2fast direct trapq]",
+                    v_sd.file_position,
+                )
+                v_sd.reactor.unregister_timer(v_sd.work_timer)
+                try:
+                    cur_file.seek(v_sd.file_position)
+                except Exception:
+                    logging.exception("virtual_sdcard seek")
+                    v_sd.work_timer = None
+                    return v_sd.reactor.NEVER
+
+                v_sd.print_stats.note_start()
+                gcode_mutex = v_sd.gcode.get_mutex()
+                error_message = None
+                raw_chunk = b""
+                chunk_base_pos = v_sd.file_position
+                chunk_off = 0
+                st_out = self._state_out_c
+                res_out = self._res_out_c
+
+                while not v_sd.must_pause_work:
+                    if chunk_off >= len(raw_chunk):
+                        try:
+                            raw_chunk = os.pread(fd, _SD_BLOCK_BYTES, v_sd.file_position)
+                        except Exception:
+                            logging.exception("virtual_sdcard pread")
+                            break
+                        if not raw_chunk:
+                            v_sd.current_file.close()
+                            v_sd.current_file = None
+                            logging.info("Finished SD card print")
+                            v_sd.gcode.respond_raw("Done printing file")
+                            break
+
+                        # Handle rare single line > 32 KiB or trailing unterminated EOF fragment
+                        if b"\n" not in raw_chunk:
+                            scan_pos = v_sd.file_position + len(raw_chunk)
+                            pieces = [raw_chunk]
+                            found_nl = False
+                            eof_hit = False
+                            while not found_nl:
+                                try:
+                                    more = os.pread(fd, _SD_BLOCK_BYTES, scan_pos)
+                                except Exception:
+                                    logging.exception("virtual_sdcard pread")
+                                    more = b""
+                                    eof_hit = True
+                                    break
+                                if not more:
+                                    eof_hit = True
+                                    break
+                                pieces.append(more)
+                                scan_pos += len(more)
+                                if b"\n" in more:
+                                    found_nl = True
+                            if eof_hit and not found_nl:
+                                # Matches upstream virtual_sdcard: unterminated final partial_input at EOF
+                                v_sd.current_file.close()
+                                v_sd.current_file = None
+                                logging.info("Finished SD card print")
+                                v_sd.gcode.respond_raw("Done printing file")
+                                break
+                            raw_chunk = b"".join(pieces)
+
+                        chunk_base_pos = v_sd.file_position
+                        chunk_off = 0
+                        v_sd.reactor.pause(v_sd.reactor.NOW)
+                        if v_sd.must_pause_work:
+                            break
+
+                    if gcode_mutex.test():
+                        v_sd.reactor.pause(v_sd.reactor.monotonic() + 0.050)
+                        continue
+
+                    ok, bm_active, arc_ok, modal_mask = _compute_block_capabilities()
+                    if ok:
+                        if th.can_pause:
+                            curtime = th.reactor.monotonic()
+                            est_pt = th.mcu.estimated_print_time(curtime)
+                            pause_pt = est_pt + th.buffer_time_high
+                            if th.print_time > pause_pt:
+                                th._check_pause()
+                                continue
+                        else:
+                            pause_pt = 1e30
+
+                        debug_comments = (
+                            1 if root_logger.isEnabledFor(logging.DEBUG) else 0
+                        )
+                        v_sd.cmd_from_sd = True
+                        with gcode_mutex:
+                            self._sync_engine_config(
+                                bm_transform_active=bm_active,
+                                arc_ok=arc_ok,
+                                modal_mask=modal_mask,
+                            )
+                            self._push_state_to_engine()
+                            prime_min_pt, prime_ctx = self._calc_prime_context()
+                            buf_ptr = ffi.from_buffer(raw_chunk) + chunk_off
+                            rem_len = len(raw_chunk) - chunk_off
+                            lib.k2fast_engine_process_block(
+                                self._engine,
+                                buf_ptr,
+                                rem_len,
+                                1,
+                                debug_comments,
+                                prime_min_pt,
+                                pause_pt,
+                                st_out,
+                                res_out,
+                            )
+                            consumed = int(res_out.consumed_bytes)
+                            stop_reason = int(res_out.stop_reason)
+                            had_moves = bool(
+                                res_out.g1_moves or res_out.arc_segments
+                            )
+                            self._apply_engine_output(
+                                st_out, res_out, sync_gcode=True, prime_ctx=prime_ctx
+                            )
+                            if consumed > 0:
+                                chunk_off += consumed
+                                new_fpos = chunk_base_pos + chunk_off
+                                v_sd.file_position = new_fpos
+                                v_sd.next_file_position = new_fpos
+                                self.fast_sd_bytes += consumed
+                                self.fast_sd_blocks += 1
+                                if had_moves:
+                                    plr_owner = getattr(v_sd.gcode, "_owner", None)
+                                    if plr_owner is not None:
+                                        plr_owner.after_line("G1")
+                        v_sd.cmd_from_sd = False
+
+                        if stop_reason == K2FAST_STOP_BUFFER_FULL:
+                            th._check_pause()
+                            continue
+                        if stop_reason == K2FAST_STOP_CALLBACKS_FULL:
+                            if th.print_time > th.need_check_pause:
+                                th._check_pause()
+                            continue
+                        if stop_reason == K2FAST_STOP_BLOCK_DONE:
+                            if th.print_time > th.need_check_pause:
+                                th._check_pause()
+                            # Any remaining bytes after `consumed` are a partial line without `\n`;
+                            # trigger fresh pread starting at `v_sd.file_position`.
+                            chunk_off = len(raw_chunk)
+                            continue
+                        # K2FAST_STOP_FALLBACK_LINE falls through to single-line Python execution
+                        if th.print_time > th.need_check_pause:
+                            th._check_pause()
+
+                    # Single-line Python fallback (macros, M106, M204, SET_VELOCITY_LIMIT, ExcludeObject, errors)
+                    nl_idx = raw_chunk.find(b"\n", chunk_off)
+                    if nl_idx < 0:
+                        chunk_off = len(raw_chunk)
+                        continue
+
+                    line_bytes = raw_chunk[chunk_off:nl_idx]
+                    next_file_position = v_sd.file_position + (nl_idx - chunk_off) + 1
+                    if line_bytes.endswith(b"\r"):
+                        # Note: io.open(..., newline='') in upstream virtual_sdcard keeps '\r'
+                        pass
+                    line = line_bytes.decode("utf-8", "surrogateescape")
+
+                    v_sd.cmd_from_sd = True
+                    v_sd.next_file_position = next_file_position
+                    v_sd._k2fast_in_sd_fallback = True
+                    try:
+                        v_sd.gcode.run_script(line)
+                    except v_sd.gcode.error as exc:
+                        error_message = str(exc)
+                        v_sd._k2fast_in_sd_fallback = False
+                        try:
+                            v_sd.gcode.run_script(v_sd.on_error_gcode.render())
+                        except Exception:
+                            logging.exception("virtual_sdcard on_error")
+                        break
+                    except Exception:
+                        v_sd._k2fast_in_sd_fallback = False
+                        logging.exception("virtual_sdcard dispatch")
+                        break
+                    v_sd._k2fast_in_sd_fallback = False
+                    v_sd.cmd_from_sd = False
+                    v_sd.file_position = v_sd.next_file_position
+
+                    if v_sd.next_file_position != next_file_position:
+                        raw_chunk = b""
+                        chunk_off = 0
+                    else:
+                        chunk_off = nl_idx + 1
+
+                if v_sd.current_file is not None:
+                    try:
+                        v_sd.current_file.seek(v_sd.file_position)
+                    except Exception:
+                        pass
+                logging.info("Exiting SD card print (position %d)", v_sd.file_position)
+                v_sd.work_timer = None
+                v_sd.cmd_from_sd = False
+                v_sd._k2fast_in_sd_fallback = False
+                if error_message is not None:
+                    v_sd.print_stats.note_error(error_message)
+                elif v_sd.current_file is not None:
+                    v_sd.print_stats.note_pause()
+                else:
+                    v_sd.print_stats.note_complete()
+                return v_sd.reactor.NEVER
+
+            v_sd.work_handler = fast_sd_work_handler
+            self._restore_callbacks.append(
+                lambda: setattr(v_sd, "work_handler", orig_sd_work_handler)
+            )
+
+    # -----------------------------------------------------------------------
+    # Auxiliary / Fallback Component Hooks (BedMesh, Arcs, Stateless Harness)
+    # -----------------------------------------------------------------------
 
     def _patch_bed_mesh(self, bm):
         zmesh_cls = None
@@ -1501,7 +2617,6 @@ class K2FastPath:
                     self.fast_g1_moves += 1
                     continue
 
-                # G2 / G3 fast direct dispatch
                 if (
                     arc_ok
                     and gm.absolute_coord

@@ -10,12 +10,12 @@ use core::slice;
 use crate::math::{m_fabs, m_floor, m_max, m_sqrt};
 
 #[inline(always)]
-fn lerp(t: f64, v0: f64, v1: f64) -> f64 {
+pub(crate) fn lerp(t: f64, v0: f64, v1: f64) -> f64 {
     (1.0 - t) * v0 + t * v1
 }
 
 #[inline(always)]
-fn isclose_zero(d: f64) -> bool {
+pub(crate) fn isclose_zero(d: f64) -> bool {
     let ad = m_fabs(d);
     ad <= m_max(1e-9 * ad, 1e-10)
 }
