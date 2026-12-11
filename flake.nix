@@ -26,10 +26,11 @@
       #   k2gcode   -> Streaming G-code object preprocessor for Moonraker
       #   k2pa      -> PA & Welch FFT input-shaper solver CLI (no NumPy in klippy)
       #   k2vision  -> Nozzle-camera capture & optical calibration CLI
+      #   k2chelper -> Pure-Rust replacement for Klipper chelper/c_helper.so (.so)
       #   k2fast    -> CPU1 CFFI motion, arc, bed-mesh & lookahead accelerator (.so)
       #   k2prtouch -> CPU1 CFFI PRTouch strain-gauge & LIS2DW accelerator (.so)
       k2RustBinCrates = [ "k2busd" "k2cam" "k2gcode" "k2pa" "k2vision" ];
-      k2RustLibCrates = [ "k2fast" "k2prtouch" ];
+      k2RustLibCrates = [ "k2chelper" "k2fast" "k2prtouch" ];
       k2RustCrates = k2RustBinCrates ++ k2RustLibCrates;
       workspaceVersion = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).workspace.package.version;
 
@@ -192,7 +193,7 @@
                   -Wl,--version-script="$lib/exports.map" \
                   -Wl,--whole-archive "target/armv7-unknown-linux-musleabihf/release/lib''${lib}.a" -Wl,--no-whole-archive \
                   -o "$TMPDIR/cffi-libs/lib''${lib}.so" \
-                  -lm -lc
+                  -lm -lc -lpthread
               done
               runHook postBuild
             '';
@@ -228,88 +229,23 @@
                       sys.exit(f"ABI FAIL: leaked unwind symbol in {so}")
                   print(f"ABI CHECK PASS (ARMv7 CFFI DYN): {so}")
               PY
+              # Pure-Rust c_helper.so replacement must satisfy every Klipper CFFI symbol & ABI check.
+              python3 ${./nix/verify-c-helper.py} "$out/lib/libk2chelper.so"
               runHook postInstall
             '';
           };
 
-          # Cross-compile Klipper's chelper/c_helper.so for Allwinner T113-i (ARMv7 Cortex-A7).
-          c-helper = pkgs.stdenvNoCC.mkDerivation {
-            pname = "k2-klipper-c-helper";
-            version = "d7cea5b";
-            src = fs.toSource {
-              root = ./.;
-              fileset = fs.unions [
-                (fs.maybeMissing ./upstream/klipper/klippy)
-                ./patches/klipper
-                ./nix/verify-c-helper.py
-              ];
-            };
-
+          # Pure-Rust replacement for Klipper's chelper/c_helper.so (k2chelper)
+          # cross-compiled for Allwinner T113-i (ARMv7 Cortex-A7, glibc <= 2.29).
+          c-helper = pkgs.runCommand "k2-klipper-c-helper" {
             nativeBuildInputs = [
-              pkgs.zig
-              pkgs.gnupatch
               pkgs.python3
               pkgs.binutils
             ];
-
-            dontConfigure = true;
-            dontStrip = true;
-            dontPatchELF = true;
-
-            buildPhase = ''
-              runHook preBuild
-              if [ ! -f upstream/klipper/klippy/klippy.py ]; then
-                echo "ERROR: upstream/klipper submodule missing from flake source." >&2
-                echo "Hint: evaluate with '.?submodules=1' (e.g. nix build '.?submodules=1#c-helper')." >&2
-                exit 1
-              fi
-
-              export HOME="$TMPDIR"
-              export ZIG_GLOBAL_CACHE_DIR="$TMPDIR/zig-global"
-              export ZIG_LOCAL_CACHE_DIR="$TMPDIR/zig-local"
-
-              cp -r upstream/klipper/klippy "$TMPDIR/klippy"
-              chmod -R u+w "$TMPDIR/klippy"
-              for pf in patches/klipper/*.patch; do
-                [ -f "$pf" ] || continue
-                patch -d "$TMPDIR/klippy" -p1 --batch --forward --no-backup-if-mismatch -F 0 -i "$PWD/$pf"
-              done
-
-              SRCS=$(python3 - "$TMPDIR/klippy/chelper/__init__.py" <<'PY'
-              import ast, sys
-              tree = ast.parse(open(sys.argv[1]).read())
-              for node in tree.body:
-                  if isinstance(node, ast.Assign):
-                      for t in node.targets:
-                          if isinstance(t, ast.Name) and t.id == "SOURCE_FILES":
-                              print(" ".join(ast.literal_eval(node.value)))
-                              raise SystemExit(0)
-              raise SystemExit("SOURCE_FILES not found in chelper/__init__.py")
-              PY
-              )
-
-              mkdir -p "$TMPDIR/out"
-              (
-                cd "$TMPDIR/klippy/chelper"
-                # shellcheck disable=SC2086
-                zig cc \
-                  -target arm-linux-gnueabihf.2.28 \
-                  -mcpu=cortex_a7 \
-                  -Wall -Wno-unknown-attributes -g -O2 -flto -shared -fPIC \
-                  $SRCS \
-                  -o "$TMPDIR/out/c_helper.so" \
-                  -lm -lpthread
-              )
-              python3 nix/verify-c-helper.py "$TMPDIR/out/c_helper.so"
-              runHook postBuild
-            '';
-
-            installPhase = ''
-              runHook preInstall
-              install -Dm755 "$TMPDIR/out/c_helper.so" "$out/lib/c_helper.so"
-              runHook postInstall
-            '';
-          };
+          } ''
+            install -Dm755 "${k2-bins}/lib/libk2chelper.so" "$out/lib/c_helper.so"
+            python3 ${./nix/verify-c-helper.py} "$out/lib/c_helper.so"
+          '';
 
           # Build Hark K2 edition of Mainsail from pinned git submodule source.
           mainsail = pkgs.buildNpmPackage {
@@ -649,6 +585,7 @@
             python3 "${helpers.appSource}/tools/assemble.py" \
               --source-root "${helpers.appSource}" \
               --out "$TMPDIR/tree" \
+              --c-helper "$K2CHELPER_LIB" \
               --moonraker "${packages.moonraker}" \
               --skip-k2plus-regen
 

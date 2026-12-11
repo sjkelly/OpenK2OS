@@ -1,0 +1,12 @@
+[package]
+name = "k2chelper"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-dependency no_std pure-Rust replacement for Klipper c_helper.so (TrapQ, monomorphized itersolve, stepcompress, inline CPU1 steppersync, serialqueue, trdispatch)"
+
+[lib]
+name = "k2chelper"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]

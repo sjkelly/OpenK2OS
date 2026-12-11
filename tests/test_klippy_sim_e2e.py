@@ -331,6 +331,34 @@ def _decode_mcu_stream(klippy_dir: Path, dict_path: Path, raw: bytes) -> list[st
             sys.path.remove(str(klippy_dir))
 
 
+def _partition_mcu_stream(cmds: list[str]) -> tuple[list[str], list[str], dict[str, list[str]]]:
+    """Return (global_stepper_cmds, non_oid_cmds, per_oid_cmds).
+
+    In `-o` (`SQT_DEBUGFILE`, 1e12 Hz unpaced) simulator mode on multi-core hosts,
+    `serialqueue`'s background I/O thread drains independent `command_queue`s
+    concurrently with Python's `flush_callbacks` loop (e.g. `[fan]` `cq` vs
+    `stepper_enable` `default_cq`), whereas all steppers share `steppersync`'s
+    single `cq` and every `oid`'s causal command stream is 100% deterministic.
+    """
+    stepper_prefixes = ("queue_step ", "set_next_step_dir ", "reset_step_clock ")
+    global_stepper: list[str] = []
+    non_oid: list[str] = []
+    per_oid: dict[str, list[str]] = {}
+    for cmd in cmds:
+        if cmd.startswith(stepper_prefixes):
+            global_stepper.append(cmd)
+        oid_key = None
+        for tok in cmd.split():
+            if tok.startswith("oid="):
+                oid_key = tok
+                break
+        if oid_key is None:
+            non_oid.append(cmd)
+        else:
+            per_oid.setdefault(oid_key, []).append(cmd)
+    return global_stepper, non_oid, per_oid
+
+
 class TestKlippyCoreXYSimulatorE2E(unittest.TestCase):
     def test_k2gcode_and_k2fast_produce_bit_identical_mcu_step_streams(self):
         k2gcode_bin = _find_k2gcode_bin()
@@ -489,12 +517,16 @@ class TestKlippyCoreXYSimulatorE2E(unittest.TestCase):
             cmds_rust = _decode_mcu_stream(klippy_dir, dict_path, out_rust.read_bytes())
 
             self.assertGreater(len(cmds_py), 2000, "Expected >2000 compiled MCU commands")
-            self.assertEqual(
-                cmds_py,
-                cmds_rust,
+            msg = (
                 f"Decoded MCU command stream differed (py={len(cmds_py)} cmds in {dt_py*1000:.1f}ms vs "
-                f"rust={len(cmds_rust)} cmds in {dt_rust*1000:.1f}ms)",
+                f"rust={len(cmds_rust)} cmds in {dt_rust*1000:.1f}ms)"
             )
+            st_py, noid_py, oid_py = _partition_mcu_stream(cmds_py)
+            st_rs, noid_rs, oid_rs = _partition_mcu_stream(cmds_rust)
+            self.assertEqual(len(cmds_py), len(cmds_rust), msg)
+            self.assertEqual(noid_py, noid_rs, msg)
+            self.assertEqual(st_py, st_rs, msg)
+            self.assertEqual(oid_py, oid_rs, msg)
 
     def test_virtual_sdcard_32k_direct_trapq_produces_bit_identical_mcu_steps(self):
         k2fast_lib = _find_k2fast_lib()
@@ -564,6 +596,7 @@ class TestKlippyCoreXYSimulatorE2E(unittest.TestCase):
                     lines.append(f"SET_PRESSURE_ADVANCE ADVANCE={0.030 + 0.002 * (blk_idx % 6):.4f}\n")
                     lines.append("G91\nG1 Z0.040 F1800\nG90\nG92 E0\n")
             lines.append("FASTPATH_STATUS\n")
+            lines.append("G4 P2000\n")
             lines.append("M400\n")
             sd_payload = "".join(lines)
             sd_job.write_text(sd_payload, encoding="utf-8")
@@ -617,6 +650,20 @@ class TestKlippyCoreXYSimulatorE2E(unittest.TestCase):
                             f"virtual_sdcard run ({tag}) did not finish:\n"
                             + (log_file.read_text(errors="replace")[-2000:] if log_file.is_file() else ""),
                         )
+                        # Deterministically drain `_flush_handler_debug` before closing `fifo_path`
+                        # (without advancing `print_time` asynchronously on the FIFO).
+                        wf.write("M400\nSET_IDLE_TIMEOUT TIMEOUT=601\n")
+                        wf.flush()
+                        sync_ok = False
+                        while time.monotonic() < deadline:
+                            if proc.poll() is not None:
+                                break
+                            txt = log_file.read_text(encoding="utf-8", errors="replace")
+                            if "idle_timeout: Timeout set to 601.00 s" in txt:
+                                sync_ok = True
+                                break
+                            time.sleep(0.01)
+                        self.assertTrue(sync_ok, f"Post-SD M400 drain did not complete ({tag})")
                     # Closing `wf` sends clean EOF to GCodeIO -> flushes final steps and exits
                     _, stderr_txt = proc.communicate(timeout=15.0)
                 finally:
@@ -664,12 +711,16 @@ class TestKlippyCoreXYSimulatorE2E(unittest.TestCase):
             cmds_py = _decode_mcu_stream(klippy_dir, dict_path, raw_py)
             cmds_rust = _decode_mcu_stream(klippy_dir, dict_path, raw_rust)
             self.assertGreater(len(cmds_py), 3000)
-            self.assertEqual(
-                cmds_py,
-                cmds_rust,
+            msg = (
                 f"virtual_sdcard MCU stream differed (py={len(cmds_py)} in {dt_py*1000:.1f}ms vs "
-                f"rust={len(cmds_rust)} in {dt_rust*1000:.1f}ms)",
+                f"rust={len(cmds_rust)} in {dt_rust*1000:.1f}ms)"
             )
+            st_py, noid_py, oid_py = _partition_mcu_stream(cmds_py)
+            st_rs, noid_rs, oid_rs = _partition_mcu_stream(cmds_rust)
+            self.assertEqual(len(cmds_py), len(cmds_rust), msg)
+            self.assertEqual(noid_py, noid_rs, msg)
+            self.assertEqual(st_py, st_rs, msg)
+            self.assertEqual(oid_py, oid_rs, msg)
 
 
 if __name__ == "__main__":
