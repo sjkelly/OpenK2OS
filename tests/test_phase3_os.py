@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Offline unit tests for K2-OpenKlipper Phase 3 OS scripts & configuration.
 
-Validates os/init, os/src/systemctl.c, os/bin/get_sn_mac.sh, os/bin/udhcpc-script,
-os/bin/k2-v4l-hotplug, multi-call k2bin assembly, and s6 service definitions without
-requiring QEMU or live hardware.
+Validates os/init, pure-Rust k2init (s6-svscan/s6-svc/s6-svstat/systemctl),
+os/bin/get_sn_mac.sh, os/bin/udhcpc-script, os/bin/k2-v4l-hotplug, multi-call
+k2bin assembly, and service definitions without requiring QEMU or live hardware.
 """
 
 import importlib.util
@@ -42,7 +42,6 @@ class TestPhase3OsScripts(unittest.TestCase):
             "s6/services/moonraker/run",
             "s6/services/k2cam/run",
             "s6/services/helixscreen/run",
-            "s6/services/tune-irq/run",
         ]
         for rel in exec_files:
             p = OS_DIR / rel
@@ -50,19 +49,27 @@ class TestPhase3OsScripts(unittest.TestCase):
             self.assertTrue(os.access(p, os.X_OK), f"os/{rel} must be executable")
             text = p.read_text(encoding="utf-8")
             self.assertNotIn("/nix/store/", text, f"os/{rel} must not hardcode /nix/store")
+            active_lines = "\n".join(
+                ln for ln in text.splitlines() if not ln.lstrip().startswith("#")
+            )
+            self.assertNotIn("python", active_lines.lower(), f"os/{rel} must not invoke python")
         for retired in (
             "etc/nginx.conf",
             "s6/services/nginx",
             "s6/services/nginx/run",
+            "s6/services/tune-irq",
+            "s6/services/tune-irq/run",
+            "src",
+            "src/systemctl.c",
             "bin/seed-k2cam-webcam",
             "bin/sudo",
             "bin/shutdown",
             "bin/systemd-detect-virt",
         ):
             self.assertFalse((OS_DIR / retired).exists(), f"retired os/{retired} must not exist")
-        src_c = OS_DIR / "src" / "systemctl.c"
-        self.assertTrue(src_c.is_file(), "missing os/src/systemctl.c")
-        self.assertNotIn("/nix/store/", src_c.read_text(encoding="utf-8"))
+        k2init_rs = REPO_ROOT / "k2init" / "src" / "lib.rs"
+        if k2init_rs.is_file():
+            self.assertNotIn("/nix/store/", k2init_rs.read_text(encoding="utf-8"))
 
     def test_init_preserves_phase1_overlay_isolation(self):
         text = (OS_DIR / "init").read_text(encoding="utf-8")
@@ -85,6 +92,18 @@ class TestPhase3OsScripts(unittest.TestCase):
         self.assertIn("4021000.mmc", text)
         self.assertIn("F021) _want_host=k2 ;;", text)
         self.assertIn("F012) _want_host=k2pro ;;", text)
+        self.assertIn("/proc/irq/default_smp_affinity", text)
+        self.assertIn("/sys/devices/virtual/workqueue/*/cpumask", text)
+
+        kcfg_path = REPO_ROOT / "kernel" / "k2plus.config"
+        if kcfg_path.is_file():
+            kcfg = kcfg_path.read_text(encoding="utf-8")
+            self.assertIn("CONFIG_RCU_EXPERT=y", kcfg)
+            self.assertIn("CONFIG_RCU_NOCB_CPU=y", kcfg)
+        dts_path = REPO_ROOT / "kernel" / "sun8i-t113i-creality-k2plus.dts"
+        if dts_path.is_file():
+            dts = dts_path.read_text(encoding="utf-8")
+            self.assertIn("irqaffinity=0 rcu_nocbs=1", dts)
 
     def test_wifi_supervisor_and_dhcp_dual_nic_isolation(self):
         wlan_run = (OS_DIR / "s6" / "services" / "net-wlan0" / "run").read_text(encoding="utf-8")
@@ -135,16 +154,19 @@ class TestPhase3OsScripts(unittest.TestCase):
         self.assertNotIn("nginx", init_txt)
         power_txt = (OS_DIR / "bin" / "k2-power").read_text(encoding="utf-8")
         self.assertNotIn("nginx", power_txt)
-        sc_txt = (OS_DIR / "src" / "systemctl.c").read_text(encoding="utf-8")
-        self.assertNotIn("nginx", sc_txt)
-        self.assertIn('execl("/sbin/reboot", "reboot", (char *)NULL)', sc_txt)
-        self.assertIn('execl("/sbin/poweroff", "poweroff", (char *)NULL)', sc_txt)
+        k2init_rs = REPO_ROOT / "k2init" / "src" / "lib.rs"
+        if k2init_rs.is_file():
+            sc_txt = k2init_rs.read_text(encoding="utf-8")
+            self.assertIn('c"/sbin/reboot"', sc_txt)
+            self.assertIn('c"/sbin/poweroff"', sc_txt)
 
         flake_path = REPO_ROOT / "flake.nix"
         if flake_path.is_file():
             flake_txt = flake_path.read_text(encoding="utf-8")
             self.assertIn("-p k2bin --bin k2bin", flake_txt)
-            self.assertIn("gzip -9 -k -n", flake_txt)
+            self.assertIn("gzip -9 -f -n", flake_txt)
+            self.assertIn('"k2init"', flake_txt)
+            self.assertIn('"k2klippy"', flake_txt)
 
         assemble_py = REPO_ROOT / "tools" / "assemble.py"
         self.assertTrue(assemble_py.is_file(), "missing tools/assemble.py")
@@ -177,10 +199,36 @@ class TestPhase3OsScripts(unittest.TestCase):
             )
             self.assertTrue((out1 / "k2bin" / "k2bin").is_file())
             self.assertFalse((out1 / "k2bin" / "k2bin").is_symlink())
-            for bname in ("k2busd", "k2cam", "k2gcode", "k2pa", "k2raker", "k2vision"):
+            for bname in ("k2busd", "k2cam", "k2gcode", "k2init", "k2klippy", "k2pa", "k2raker", "k2vision"):
                 bp = out1 / bname / bname
                 self.assertTrue(bp.is_symlink(), f"{bname}/{bname} must symlink to ../k2bin/k2bin")
                 self.assertEqual(os.readlink(bp), "../k2bin/k2bin")
+            self.assertTrue((out1 / "klippy" / "klippy.py").is_file())
+
+            # --no-python-klippy omits klippy/ and CFFI .so directories completely
+            out_nopy = td_path / "out_nopy"
+            subprocess.run(
+                [
+                    sys.executable,
+                    str(assemble_py),
+                    "--source-root",
+                    str(fake_src),
+                    "--out",
+                    str(out_nopy),
+                    "--no-python-klippy",
+                    "--bins-dir",
+                    str(bins_dir),
+                    "--skip-k2plus-regen",
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertFalse((out_nopy / "klippy").exists())
+            self.assertFalse((out_nopy / "k2fast").exists())
+            self.assertFalse((out_nopy / "k2prtouch").exists())
+            for bname in ("k2busd", "k2cam", "k2gcode", "k2init", "k2klippy", "k2pa", "k2raker", "k2vision"):
+                self.assertTrue((out_nopy / bname / bname).is_symlink())
 
             # Standalone --<bname> override fallback still copies directly
             standalone = td_path / "custom_k2raker"
@@ -210,7 +258,9 @@ class TestPhase3OsScripts(unittest.TestCase):
 
     def test_klipper_service_pinned_to_cpu1_and_others_to_cpu0(self):
         klip = (OS_DIR / "s6" / "services" / "klipper" / "run").read_text(encoding="utf-8")
-        self.assertIn("taskset 0x2", klip)
+        self.assertIn('exec taskset 0x2 "$BUNDLE/k2klippy/k2klippy"', klip)
+        self.assertNotIn("klippy.py", klip)
+        self.assertNotIn("python", klip)
         for svc in ("moonraker", "k2cam", "k2busd", "dropbear", "net-eth0", "net-wlan0", "helixscreen"):
             txt = (OS_DIR / "s6" / "services" / svc / "run").read_text(encoding="utf-8")
             self.assertIn("taskset 0x1", txt, f"{svc} must be pinned to CPU0 (taskset 0x1)")
@@ -226,8 +276,8 @@ class TestPhase3OsScripts(unittest.TestCase):
         self.assertIn("270", helix)
 
         rootfs_nix = (REPO_ROOT / "nix" / "rootfs-k2plus.nix").read_text(encoding="utf-8")
-        self.assertIn("--invalidation-mode=unchecked-hash", rootfs_nix)
-        self.assertIn("prebake_jinja_cache", rootfs_nix)
+        self.assertNotIn("pythonEnv", rootfs_nix)
+        self.assertNotIn("prebake_jinja_cache", rootfs_nix)
         self.assertIn("127.0.0.1 localhost k2plus k2pro k2", rootfs_nix)
         self.assertIn("-b 131072", rootfs_nix)
 
@@ -239,17 +289,87 @@ class TestPhase3OsScripts(unittest.TestCase):
         mr = (OS_DIR / "s6" / "services" / "moonraker" / "run").read_text(encoding="utf-8")
         self.assertNotIn("seed-k2cam-webcam", mr)
 
+    _cached_cargo_td: "tempfile.TemporaryDirectory | None" = None
+    _cached_target_bin: "Path | None" = None
+
     def _ensure_systemctl_bin(self, tmpdir: Path) -> str:
+        cls = type(self)
         prebuilt = OS_DIR / "bin" / "systemctl"
-        if prebuilt.is_file() and os.access(prebuilt, os.X_OK):
+        if prebuilt.exists() and os.access(prebuilt, os.X_OK):
             return str(prebuilt)
-        cc = shutil.which("cc") or shutil.which("gcc")
-        self.assertIsNotNone(cc, "C compiler required to compile os/src/systemctl.c")
+        if cls._cached_target_bin is not None and cls._cached_target_bin.is_file():
+            out = tmpdir / "systemctl"
+            if out.exists() or out.is_symlink():
+                out.unlink()
+            os.symlink(cls._cached_target_bin, out)
+            return str(out)
+
+        k2init_src = REPO_ROOT / "k2init" / "src" / "lib.rs"
+        src_mtime = k2init_src.stat().st_mtime if k2init_src.is_file() else 0.0
+        env_cands = [os.environ.get("K2INIT_BIN"), os.environ.get("K2BIN_BIN")]
+        file_cands = [
+            str(REPO_ROOT / "k2bin" / "k2bin"),
+            str(REPO_ROOT / "target" / "release" / "k2bin"),
+            str(REPO_ROOT / "target" / "debug" / "k2bin"),
+            str(REPO_ROOT / "target" / "release" / "k2init"),
+            str(REPO_ROOT / "target" / "debug" / "k2init"),
+        ]
+        target_bin = None
+        for idx, cand in enumerate(env_cands + file_cands):
+            if not cand:
+                continue
+            cand_path = Path(cand)
+            if not (cand_path.is_file() and os.access(cand_path, os.X_OK)):
+                continue
+            # Skip stale target/ binaries older than k2init/src/lib.rs unless explicitly set via env
+            if idx >= len(env_cands) and cand_path.stat().st_mtime < src_mtime:
+                continue
+            resolved = cand_path.resolve()
+            probe = tmpdir / "systemctl_probe"
+            if probe.exists() or probe.is_symlink():
+                probe.unlink()
+            os.symlink(resolved, probe)
+            try:
+                pr = subprocess.run([str(probe), "--version"], capture_output=True, text=True)
+                if pr.returncode == 0 and "K2-OpenKlipper s6" in pr.stdout:
+                    target_bin = resolved
+                    break
+            finally:
+                if probe.exists() or probe.is_symlink():
+                    probe.unlink()
+
+        if target_bin is None:
+            cargo = shutil.which("cargo")
+            if cargo is None:
+                import glob as _glob
+
+                matches = sorted(_glob.glob("/nix/store/*-rust-default-*/bin/cargo"))
+                if matches:
+                    cargo = matches[-1]
+            self.assertIsNotNone(cargo, "prebuilt os/bin/systemctl or cargo required for k2init")
+            if cls._cached_cargo_td is None:
+                import atexit
+
+                cls._cached_cargo_td = tempfile.TemporaryDirectory(prefix="k2init_test_")
+                atexit.register(cls._cached_cargo_td.cleanup)
+            cargo_td = Path(cls._cached_cargo_td.name)
+            env = os.environ.copy()
+            env["PATH"] = f"{Path(cargo).parent}:{env.get('PATH', '')}"
+            subprocess.run(
+                [cargo, "build", "--offline", "--target-dir", str(cargo_td), "-p", "k2init"],
+                cwd=str(REPO_ROOT),
+                env=env,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            target_bin = cargo_td / "debug" / "k2init"
+
+        cls._cached_target_bin = target_bin
         out = tmpdir / "systemctl"
-        subprocess.run(
-            [cc, "-O2", "-Wall", "-Wextra", "-Werror", "-o", str(out), str(OS_DIR / "src" / "systemctl.c")],
-            check=True,
-        )
+        if out.exists() or out.is_symlink():
+            out.unlink()
+        os.symlink(target_bin, out)
         return str(out)
 
     def test_systemctl_shim_state_dir_contract(self):
@@ -509,10 +629,21 @@ class TestPhase3OsScripts(unittest.TestCase):
 
         rootfs_nix = (REPO_ROOT / "nix" / "rootfs-k2plus.nix").read_text(encoding="utf-8")
         self.assertIn("opt/k2-openklipper/k2raker/k2raker", rootfs_nix)
-        self.assertIn("k2raker/k2raker", rootfs_nix)
-        for keep_pkg in ("ps.cffi", "ps.greenlet", "ps.jinja2", "ps.markupsafe", "ps.pyserial"):
-            self.assertIn(keep_pkg, rootfs_nix)
+        self.assertIn("opt/k2-openklipper/k2klippy/k2klippy", rootfs_nix)
+        self.assertIn("opt/k2-openklipper/k2init/k2init", rootfs_nix)
         for dropped_pkg in (
+            "pythonEnv",
+            "hostJinjaPython",
+            "pkgs.cacert",
+            "usr/bin/python",
+            "c_helper.so",
+            "libk2fast.so",
+            "libk2prtouch.so",
+            "ps.cffi",
+            "ps.greenlet",
+            "ps.jinja2",
+            "ps.markupsafe",
+            "ps.pyserial",
             "ps.tornado",
             "ps.lmdb",
             "ps.streaming-form-data",
@@ -531,40 +662,73 @@ class TestPhase3OsScripts(unittest.TestCase):
         self.assertNotIn("iproute2Lean", rootfs_nix)
         self.assertNotIn("nginxLean", rootfs_nix)
         self.assertNotIn("usr/sbin/nginx", rootfs_nix)
+        self.assertNotIn("systemctlBin", rootfs_nix)
+        self.assertNotIn("s6Pkg", rootfs_nix)
         self.assertIn("opt/k2-openklipper/k2bin/k2bin", rootfs_nix)
+        self.assertIn("CONFIG_TLS=internal", rootfs_nix)
+        self.assertIn("vm.swappiness=10", rootfs_nix)
+        self.assertIn("vm.stat_interval=10", rootfs_nix)
+        self.assertIn("/opt/helixscreen/assets/zoneinfo", rootfs_nix)
+        self.assertIn("banned_store_prefixes", rootfs_nix)
+        self.assertIn('fn.endswith((".py", ".pyc", ".pyo"))', rootfs_nix)
         self.assertIn("Store GC kept", rootfs_nix)
         self.assertIn("missing DT_NEEDED", rootfs_nix)
-        self.assertIn("systemctlBin", rootfs_nix)
 
-        check_py = (REPO_ROOT / "nix" / "check-printer.py").read_text(encoding="utf-8")
+        check_py_path = REPO_ROOT / "nix" / "check-printer.py"
+        check_py = check_py_path.read_text(encoding="utf-8")
         self.assertNotIn("ip -br", check_py)
         self.assertIn("ip -4 -o addr show", check_py)
+        spec_cp = importlib.util.spec_from_file_location("check_printer_mod", check_py_path)
+        cp_mod = importlib.util.module_from_spec(spec_cp)
+        spec_cp.loader.exec_module(cp_mod)
+        self.assertNotIn("python", cp_mod.REMOTE_AUDIT.lower())
 
-        # Verify `systemctl status <pid>` maps a running `k2raker` process to `moonraker.service`
+        deploy_py_path = REPO_ROOT / "nix" / "deploy-os.py"
+        spec_dp = importlib.util.spec_from_file_location("deploy_os_mod2", deploy_py_path)
+        dp_mod = importlib.util.module_from_spec(spec_dp)
+        sys.modules["deploy_os_mod2"] = dp_mod
+        spec_dp.loader.exec_module(dp_mod)
+        self.assertNotIn("python", dp_mod.PROBE_SCRIPT.lower())
+
+        # Verify `systemctl status <pid>` maps running `k2raker` and `k2klippy` processes cleanly
         with tempfile.TemporaryDirectory() as td:
             td_path = Path(td)
             sc = self._ensure_systemctl_bin(td_path)
             env = os.environ.copy()
             env["OKL_SHIM_STATE_DIR"] = td
             subprocess.run([sc, "start", "moonraker.service"], env=env, check=True)
-            dummy = subprocess.Popen(
-                [sys.executable, "-c", "import time; time.sleep(30)", "/opt/k2-openklipper/k2raker/k2raker"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            try:
-                r = subprocess.run(
-                    [sc, "status", str(dummy.pid)],
-                    env=env,
-                    capture_output=True,
+            subprocess.run([sc, "start", "klipper.service"], env=env, check=True)
+            for exe_arg, expected_unit in (
+                ("/opt/k2-openklipper/k2raker/k2raker", "moonraker.service"),
+                ("/opt/k2-openklipper/k2klippy/k2klippy", "klipper.service"),
+            ):
+                dummy = subprocess.Popen(
+                    [
+                        sys.executable,
+                        "-c",
+                        "import sys, time; sys.stdout.write('READY\\n'); sys.stdout.flush(); time.sleep(30)",
+                        exe_arg,
+                    ],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
                     text=True,
-                    check=True,
                 )
-                self.assertIn("moonraker.service", r.stdout)
-                self.assertIn("Active: active (running)", r.stdout)
-            finally:
-                dummy.terminate()
-                dummy.wait(timeout=5)
+                try:
+                    self.assertEqual(dummy.stdout.readline().strip(), "READY")
+                    r = subprocess.run(
+                        [sc, "status", str(dummy.pid)],
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        check=True,
+                    )
+                    self.assertIn(expected_unit, r.stdout)
+                    self.assertIn("Active: active (running)", r.stdout)
+                finally:
+                    if dummy.stdout:
+                        dummy.stdout.close()
+                    dummy.terminate()
+                    dummy.wait(timeout=5)
 
 
 if __name__ == "__main__":

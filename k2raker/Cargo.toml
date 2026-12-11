@@ -9,6 +9,7 @@ description = "Static pure-Rust Moonraker API 1.4.0 server for Creality K2 OpenK
 bytes = "1"
 data-encoding = "2.11"
 fastrand = "2.5"
+flate2 = "1.1"
 k2busd = { path = "../k2busd" }
 k2gcode = { path = "../k2gcode" }
 libc = "0.2"

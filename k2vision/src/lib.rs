@@ -1,11 +1,11 @@
-mod calib;
-mod flow;
-mod gpio;
-mod img;
-mod pa;
+pub mod calib;
+pub mod flow;
+pub mod gpio;
+pub mod img;
+pub mod pa;
 #[cfg(test)]
 mod synth;
-mod v4l2;
+pub mod v4l2;
 
 use std::fs;
 use std::path::PathBuf;

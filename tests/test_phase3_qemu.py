@@ -1,16 +1,20 @@
 #!/usr/bin/env python3
 """End-to-end QEMU ARMv7 (Cortex-A7, 2 CPU, 512 MiB) boot & integration test
-for K2-OpenKlipper Phase 3 OS (Nix-built zstd SquashFS + s6-svscan + Klipper +
-k2raker Moonraker API 1.4.0 / Hark Mainsail UI & /webcam/ proxy + Dropbear SSH +
-multi-call k2bin: k2cam/k2busd/k2gcode/k2pa/k2raker/k2vision).
+for K2-OpenKlipper Phase 3 Zero-Python OS (Nix-built zstd SquashFS + pure-Rust
+k2init PID-1 supervisor + k2klippy Klipper host + k2raker Moonraker API 1.4.0 /
+.gz-only Hark Mainsail UI & /webcam/ proxy + Dropbear SSH + multi-call k2bin:
+k2init/k2klippy/k2raker/k2cam/k2busd/k2gcode/k2pa/k2vision/systemctl/s6-*).
 
 Boots the EXACT rootfs-k2plus.sqfs image under Linux 6.18.64 with virtual
-rootfs_data (/overlay) and UDISK (/mnt/UDISK) ext4 disks, verifies 15+ live
-system assertions (including real SSH key login, HTTP Mainsail + gzip + SPA +
-/webcam/ proxy + Moonraker requests over QEMU user-net port-forwards on
-:7126/:4409/:4408, trimmed Klipper Python 3.12 + c_helper.so load, BusyBox ip
-policy routing, s6 crash respawn, U-Boot fw_printenv/fw_setenv, Phase 1 overlay
-isolation & migration, and persistence across a clean reboot).
+rootfs_data (/overlay) and UDISK (/mnt/UDISK) ext4 disks, verifies 16 live
+system assertions (including zero Python/Bash/OpenSSL/s6/nginx in the guest,
+real SSH key & $5$ password login, HTTP .gz-only sendfile + transparent gunzip
+Mainsail + SPA + /webcam/ proxy + Moonraker/k2klippy G-code/Jinja2 macro
+execution + multipart k2gcode upload + virtual_sdcard print completion over
+QEMU user-net port-forwards on :7126/:4409/:4408, single-inode k2bin sharing
+with CPU1/CPU0 isolation, BusyBox ip policy routing, k2init 1s crash respawn,
+U-Boot fw_printenv/fw_setenv, Phase 1 overlay isolation & migration, and
+persistence across a clean reboot).
 """
 
 import argparse
@@ -165,9 +169,10 @@ def http_request(
     url: str,
     method: str = "GET",
     headers: dict[str, str] | None = None,
+    data: bytes | None = None,
     timeout: float = 5.0,
 ) -> tuple[int, dict[str, str], bytes]:
-    req = urllib.request.Request(url, headers=headers or {}, method=method)
+    req = urllib.request.Request(url, data=data, headers=headers or {}, method=method)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             hdrs = {k.lower(): v for k, v in resp.headers.items()}
@@ -210,7 +215,8 @@ def build_qemu_cmd(
     # so placing rootfs LAST makes rootfs consistently /dev/vda while LABEL=
     # resolution in os/init makes /overlay and /mnt/UDISK slot-order independent.
     cmdline = (
-        "console=ttyAMA0,115200 root=/dev/vda rootfstype=squashfs rootwait "
+        "console=ttyAMA0,115200 irqaffinity=0 rcu_nocbs=1 "
+        "root=/dev/vda rootfstype=squashfs rootwait "
         "init=/init okl.overlay=LABEL=rootfs_data okl.udisk=LABEL=UDISK "
         "okl.offline=1"
     )
@@ -324,7 +330,24 @@ def run_suite(args: argparse.Namespace) -> int:
         cfg_dir = ud_seed / "printer_data_mainline" / "config"
         cfg_dir.mkdir(parents=True)
         (cfg_dir / "printer.cfg").write_text(
-            "[mcu]\nserial: /dev/null\n\n[printer]\nkinematics: none\nmax_velocity: 300\nmax_accel: 3000\n",
+            "[mcu]\n"
+            "serial: /dev/null\n\n"
+            "[printer]\n"
+            "kinematics: none\n"
+            "max_velocity: 300\n"
+            "max_accel: 3000\n\n"
+            "[virtual_sdcard]\n"
+            "path: /mnt/UDISK/printer_data/gcodes\n\n"
+            "[display_status]\n\n"
+            "[pause_resume]\n\n"
+            "[exclude_object]\n\n"
+            "[gcode_macro QEMU_MACRO_TEST]\n"
+            "variable_last_sum: 0\n"
+            "gcode:\n"
+            "    {% set total = params.A|default(17)|int + params.B|default(25)|int %}\n"
+            "    SET_GCODE_VARIABLE MACRO=QEMU_MACRO_TEST VARIABLE=last_sum VALUE={total}\n"
+            "    M117 SUM={total}\n"
+            "    M118 QEMU_JINJA_SUM={total}\n",
             encoding="utf-8",
         )
         (ud_seed / "printer_data" / "gcodes").mkdir(parents=True)
@@ -375,15 +398,28 @@ def run_suite(args: argparse.Namespace) -> int:
 
             def t_boot_and_pid1():
                 vm.wait_for_shell(timeout=args.timeout)
-                rc, out = vm.run_cmd("uname -rm && cat /proc/1/comm && nproc")
-                assert_eq("uname/pid1/nproc rc", rc, 0)
+                rc, out = vm.run_cmd(
+                    "uname -rm && cat /proc/1/comm && readlink -f /proc/1/exe && nproc && "
+                    "grep -q 'rcu_nocbs=1' /proc/cmdline && grep -q 'irqaffinity=0' /proc/cmdline && "
+                    "! command -v python3 >/dev/null 2>&1 && "
+                    "! command -v python >/dev/null 2>&1 && "
+                    "! command -v bash >/dev/null 2>&1 && "
+                    "! command -v nginx >/dev/null 2>&1 && "
+                    "[ -z \"$(find /opt /nix/store \\( -name '*.py' -o -name '*.pyc' \\) 2>/dev/null)\" ] && "
+                    "! test -e /etc/s6/services/tune-irq && "
+                    "! ls /nix/store 2>/dev/null | grep -qE '(python|bash|openssl|-s6-|execline|skalibs|nginx|iproute2|sqlite|tzdata|nss-cacert|libffi|bzip2|-xz-|mailcap|ncurses|readline|gdbm|expat|mpdecimal)' && "
+                    "echo K2INIT_ZERO_PYTHON_OK"
+                )
+                assert_eq("uname/pid1/nproc/zero-python rc", rc, 0)
                 lines = [l.strip() for l in out.splitlines() if l.strip()]
                 assert_in("kernel 6.18 armv7l", "6.18.", lines[0])
                 assert_in("armv7l arch", "armv7l", lines[0])
-                assert_eq("PID 1 is s6-svscan", lines[1], "s6-svscan")
-                assert_eq("2 Cortex-A7 cores", lines[2], "2")
+                assert_eq("PID 1 comm is s6-svscan", lines[1], "s6-svscan")
+                assert_eq("PID 1 exe is static k2bin (k2init)", lines[2], "/opt/k2-openklipper/k2bin/k2bin")
+                assert_eq("2 Cortex-A7 cores", lines[3], "2")
+                assert_in("zero Python/Bash/OpenSSL/s6/nginx/tzdata", "K2INIT_ZERO_PYTHON_OK", out)
 
-            check("Boot Linux 6.18 ARMv7 2-core Cortex-A7 -> s6-svscan PID 1", t_boot_and_pid1)
+            check("Boot Linux 6.18 ARMv7 (rcu_nocbs=1 irqaffinity=0) -> k2init PID 1 + 100% Zero-Python/Bash/OpenSSL/s6", t_boot_and_pid1)
 
             def t_mounts_and_isolation():
                 rc, out = vm.run_cmd("cat /proc/mounts")
@@ -413,6 +449,10 @@ def run_suite(args: argparse.Namespace) -> int:
                     "cat /proc/sys/net/ipv4/tcp_congestion_control && "
                     "cat /proc/sys/net/core/default_qdisc && "
                     "cat /proc/sys/vm/dirty_writeback_centisecs && "
+                    "printf 'SWAPPINESS=%s STAT_INT=%s IRQ_DEF=%s\n' "
+                    "\"$(cat /proc/sys/vm/swappiness)\" "
+                    "\"$(cat /proc/sys/vm/stat_interval)\" "
+                    "\"$(cat /proc/irq/default_smp_affinity)\" && "
                     "test -c /dev/net/tun && echo TUN_OK"
                 )
                 assert_eq("tuning rc", rc, 0)
@@ -421,9 +461,10 @@ def run_suite(args: argparse.Namespace) -> int:
                 assert_in("BBR active", "bbr", out)
                 assert_in("fq default qdisc", "fq", out)
                 assert_in("dirty_writeback=3000", "3000", out)
+                assert_in("vm.swappiness=10 + stat_interval=10 + CPU0 default IRQ", "SWAPPINESS=10 STAT_INT=10 IRQ_DEF=1", out)
                 assert_in("TUN device present", "TUN_OK", out)
 
-            check("zram0 zstd 128 MiB swap + BBR + fq + eMMC sysctl + /dev/net/tun", t_zram_and_kernel_tuning)
+            check("zram0 zstd 128 MiB + BBR/fq + swappiness=10 + CPU0 IRQ/RCU isolation", t_zram_and_kernel_tuning)
 
             def t_no_creality_and_sinkhole():
                 rc, out = vm.run_cmd(
@@ -500,10 +541,13 @@ def run_suite(args: argparse.Namespace) -> int:
 
             def t_k2raker_mainsail_and_webcam():
                 rc_ng, out_ng = vm.run_cmd(
-                    "! test -e /etc/s6/services/nginx && ! test -e /usr/sbin/nginx && echo NO_NGINX_OK"
+                    "! test -e /etc/s6/services/nginx && ! test -e /usr/sbin/nginx && "
+                    "test -f /opt/k2-openklipper/mainsail/index.html.gz && "
+                    "! test -f /opt/k2-openklipper/mainsail/index.html && "
+                    "echo NO_NGINX_GZ_ONLY_OK"
                 )
-                assert_eq("nginx retired check rc", rc_ng, 0)
-                assert_in("nginx absent from rootfs", "NO_NGINX_OK", out_ng)
+                assert_eq("nginx retired & .gz-only Mainsail check rc", rc_ng, 0)
+                assert_in("nginx absent & Mainsail .gz-only", "NO_NGINX_GZ_ONLY_OK", out_ng)
 
                 for guest_port, host_port in ((4409, mainsail_port), (4408, mainsail_alt_port)):
                     status, body = wait_http(f"http://127.0.0.1:{host_port}/", timeout=35.0)
@@ -511,7 +555,7 @@ def run_suite(args: argparse.Namespace) -> int:
                     assert_in(f"Mainsail :{guest_port} HTML doctype", "<!doctype html>", body.lower())
                     assert_in(f"Mainsail :{guest_port} title", "<title>Mainsail</title>", body)
 
-                    # Pre-compressed .gz static serving + Cache-Control: no-store on /index.html
+                    # 1. Pre-compressed .gz zero-copy sendfile(2) serving + Cache-Control: no-store on /index.html
                     gz_st, gz_hdrs, gz_raw = http_request(
                         f"http://127.0.0.1:{host_port}/index.html",
                         headers={"Accept-Encoding": "gzip"},
@@ -521,6 +565,17 @@ def run_suite(args: argparse.Namespace) -> int:
                     assert_in(f":{guest_port} /index.html no-store", "no-store", gz_hdrs.get("cache-control", "").lower())
                     gz_html = gzip.decompress(gz_raw).decode("utf-8", errors="replace")
                     assert_in(f":{guest_port} decompressed Mainsail title", "<title>Mainsail</title>", gz_html)
+
+                    # 2. Transparent flate2 gunzip fallback when client omits gzip Accept-Encoding
+                    raw_st, raw_hdrs, raw_bytes = http_request(
+                        f"http://127.0.0.1:{host_port}/index.html",
+                        headers={"Accept-Encoding": "identity"},
+                    )
+                    assert_eq(f":{guest_port} gunzip fallback /index.html 200", raw_st, 200)
+                    assert_eq(f":{guest_port} gunzip fallback no content-encoding", raw_hdrs.get("content-encoding", ""), "")
+                    raw_html = raw_bytes.decode("utf-8", errors="replace")
+                    assert_in(f":{guest_port} gunzip fallback doctype", "<!doctype html>", raw_html.lower())
+                    assert_in(f":{guest_port} gunzip fallback title", "<title>Mainsail</title>", raw_html)
 
                     rel_st, rel_hdrs, rel_raw = http_request(
                         f"http://127.0.0.1:{host_port}/release_info.json",
@@ -583,235 +638,218 @@ def run_suite(args: argparse.Namespace) -> int:
 
             check("k2raker Moonraker API 1.4.0 (:7126 + :4409 + :4408) + native K2 Chamber webcam", t_moonraker_api)
 
-            def t_klipper_python_and_chelper():
-                rc, out = vm.run_cmd(
-                    "python3 - <<'PY' && test -S /tmp/klippy_uds && echo UDS_OK\n"
-                    "import sys, cffi, greenlet, jinja2, markupsafe, serial\n"
-                    "for mod in ('tornado', 'lmdb', 'zeroconf', 'yaml', 'dbus_next', 'libnacl', 'PIL', 'sqlite3', 'curses', 'tkinter', 'turtle', 'unittest'):\n"
-                    "    ok = False\n"
-                    "    try:\n"
-                    "        __import__(mod)\n"
-                    "    except ImportError:\n"
-                    "        ok = True\n"
-                    "    assert ok, f'unexpected pruned Python module still importable: {mod}'\n"
-                    "sys.path.insert(0, '/opt/k2-openklipper/klippy')\n"
-                    "import chelper, configfile, gcode, pins, reactor, webhooks\n"
-                    "from extras import (\n"
-                    "    hark_calib, hark_cfs_slots, hark_plr, hark_update,\n"
-                    "    k2_fastpath, k2_motor_bus, k2_nozzle_cam,\n"
-                    "    pa_pressure_log, pa_tester, shaper_calibrate,\n"
-                    ")\n"
-                    "ffi, lib = chelper.get_ffi()\n"
-                    "tq = lib.trapq_alloc()\n"
-                    "assert tq != ffi.NULL\n"
-                    "lib.trapq_free(tq)\n"
-                    "print('CHELPER_OK', hasattr(lib, 'trapq_alloc'), hasattr(lib, 'serialqueue_alloc'))\n"
-                    "PY"
-                )
-                assert_eq(f"Klipper python/chelper rc (out={out})", rc, 0)
-                assert_in("c_helper.so loaded on ARMv7 glibc", "CHELPER_OK True True", out)
-                assert_in("klippy_uds active", "UDS_OK", out)
-                # Confirm Klipper runs on CPU1 (taskset 0x2) and k2raker runs on CPU0 (taskset 0x1)
-                rc2, aff = vm.run_cmd(
-                    "pid=$(pgrep -f 'klippy\\.py' | head -n 1); "
-                    "awk '/Cpus_allowed_list/{print $2}' /proc/$pid/status"
-                )
-                assert_eq("Klipper CPU1 affinity rc", rc2, 0)
-                assert_eq("Klipper pinned to CPU1", aff.strip(), "1")
-                rc3, mr_aff = vm.run_cmd(
-                    "pid=$(pgrep -f 'k2raker' | head -n 1); "
-                    "awk '/Cpus_allowed_list/{print $2}' /proc/$pid/status"
-                )
-                assert_eq("k2raker CPU0 affinity rc", rc3, 0)
-                assert_eq("k2raker pinned to CPU0", mr_aff.strip(), "0")
+            def t_k2klippy_cpu_isolation_and_shared_k2bin_inode():
+                # Wait for /tmp/klippy_uds and running k2klippy + k2raker + k2cam daemons
+                deadline = time.monotonic() + 30.0
+                last_out = ""
+                while time.monotonic() < deadline:
+                    rc, out = vm.run_cmd(
+                        "test -S /tmp/klippy_uds && "
+                        "KINO=$(stat -c '%d:%i' /opt/k2-openklipper/k2bin/k2bin) && "
+                        "[ \"$(stat -Lc '%d:%i' /proc/1/exe)\" = \"$KINO\" ] && "
+                        "KPID=$(s6-svstat -o pid /run/service/klipper) && [ \"$KPID\" -gt 1 ] && "
+                        "MPID=$(s6-svstat -o pid /run/service/moonraker) && [ \"$MPID\" -gt 1 ] && "
+                        "CPID=$(s6-svstat -o pid /run/service/k2cam) && [ \"$CPID\" -gt 1 ] && "
+                        "[ \"$(stat -Lc '%d:%i' /proc/$KPID/exe)\" = \"$KINO\" ] && "
+                        "[ \"$(stat -Lc '%d:%i' /proc/$MPID/exe)\" = \"$KINO\" ] && "
+                        "[ \"$(stat -Lc '%d:%i' /proc/$CPID/exe)\" = \"$KINO\" ] && "
+                        "[ \"$(stat -c '%d:%i' \"$(readlink -f /opt/k2-openklipper/k2busd/k2busd)\")\" = \"$KINO\" ] && "
+                        "printf 'K_COMM=%s K_CPU=%s\\n' \"$(cat /proc/$KPID/comm)\" \"$(awk '/Cpus_allowed_list/{print $2}' /proc/$KPID/status)\" && "
+                        "printf 'M_COMM=%s M_CPU=%s\\n' \"$(cat /proc/$MPID/comm)\" \"$(awk '/Cpus_allowed_list/{print $2}' /proc/$MPID/status)\" && "
+                        "printf 'C_COMM=%s C_CPU=%s\\n' \"$(cat /proc/$CPID/comm)\" \"$(awk '/Cpus_allowed_list/{print $2}' /proc/$CPID/status)\" && "
+                        "grep -q 'taskset 0x1' /etc/s6/services/k2busd/run && "
+                        "s6-svstat /run/service/k2busd && "
+                        "echo SHARED_INODE_OK"
+                    )
+                    last_out = out
+                    if rc == 0 and "SHARED_INODE_OK" in out:
+                        break
+                    time.sleep(0.5)
+                assert_in(f"shared k2bin inode & /tmp/klippy_uds (out={last_out})", "SHARED_INODE_OK", last_out)
+                assert_in("k2klippy comm + CPU1 isolation", "K_COMM=k2klippy K_CPU=1", last_out)
+                assert_in("k2raker comm + CPU0 pinning", "M_COMM=k2raker M_CPU=0", last_out)
+                assert_in("k2cam comm + CPU0 pinning", "C_COMM=k2cam C_CPU=0", last_out)
+                assert (
+                    ("down (exitcode 0)" in last_out or "down (signal 15)" in last_out)
+                    and "want up" not in last_out
+                ), f"k2busd not cleanly parked when /dev/ttyS5 absent: {last_out}"
 
-            check("Trimmed Klipper Python 3.12 + k2-extras imports + c_helper.so FFI + CPU1/CPU0 pins", t_klipper_python_and_chelper)
+            check("Pure-Rust k2klippy (CPU1) + k2raker/k2cam/k2busd (CPU0) sharing single k2bin SquashFS inode", t_k2klippy_cpu_isolation_and_shared_k2bin_inode)
 
             def t_rust_helpers_and_k2cam():
                 rc, out = vm.run_cmd(
-                    "/usr/bin/k2bin --version >/dev/null && /usr/bin/k2bin --list | grep -qx 'k2raker' && echo BIN_OK:k2bin && "
+                    "/usr/bin/k2bin --version >/dev/null && "
+                    "for app in k2init k2klippy k2raker k2cam k2busd k2gcode k2pa k2vision systemctl s6-svscan s6-svc s6-svstat; do "
+                    "/usr/bin/k2bin --list | grep -qx \"$app\" || exit 1; done && echo BIN_OK:k2bin && "
                     "(/usr/bin/k2cam --help 2>&1 || true) | grep -q 'usage: k2cam' && echo BIN_OK:k2cam && "
-                    "for b in k2busd k2gcode k2pa k2raker k2vision preprocess-cancellation; do "
-                    "/usr/bin/$b --version >/dev/null 2>&1 || exit 1; "
+                    "for b in k2init k2klippy k2busd k2gcode k2pa k2raker k2vision preprocess-cancellation systemctl; do "
+                    "\"$(command -v $b)\" --version >/dev/null 2>&1 || exit 1; "
                     "echo \"BIN_OK:$b\"; done && "
-                    "for b in k2busd k2cam k2gcode k2pa k2raker k2vision; do "
+                    "/bin/s6-svc --version >/dev/null 2>&1 && echo BIN_OK:s6-svc && "
+                    "/bin/s6-svstat --version >/dev/null 2>&1 && echo BIN_OK:s6-svstat && "
+                    "for p in /bin/k2init /bin/s6-svscan /bin/s6-svc /bin/s6-svstat /usr/bin/systemctl /usr/bin/k2klippy; do "
+                    "[ \"$(readlink -f \"$p\")\" = /opt/k2-openklipper/k2bin/k2bin ] || exit 1; "
+                    "done && "
+                    "for b in k2init k2klippy k2busd k2cam k2gcode k2pa k2raker k2vision; do "
                     "[ \"$(readlink -f /opt/k2-openklipper/$b/$b)\" = /opt/k2-openklipper/k2bin/k2bin ] || exit 1; "
                     "done && echo MULTICALL_SYMLINKS_OK && "
+                    "/usr/sbin/wpa_supplicant -v >/dev/null && "
+                    "! grep -qaE 'libssl\\.so|libcrypto\\.so' \"$(readlink -f /usr/sbin/wpa_supplicant)\" && echo WPA_NO_OPENSSL_OK && "
                     "s6-svstat /run/service/k2cam"
                 )
                 assert_eq("Rust bins rc", rc, 0)
-                for b in ("k2bin", "k2cam", "k2busd", "k2gcode", "k2pa", "k2raker", "k2vision", "preprocess-cancellation"):
+                for b in (
+                    "k2bin", "k2init", "k2klippy", "k2cam", "k2busd", "k2gcode",
+                    "k2pa", "k2raker", "k2vision", "preprocess-cancellation",
+                    "systemctl", "s6-svc", "s6-svstat",
+                ):
                     assert_in(f"{b} runs on ARMv7", f"BIN_OK:{b}", out)
-                assert_in("all 6 applets symlink to k2bin", "MULTICALL_SYMLINKS_OK", out)
+                assert_in("all applets symlink to k2bin", "MULTICALL_SYMLINKS_OK", out)
+                assert_in("wpa_supplicant internal TLS (zero OpenSSL)", "WPA_NO_OPENSSL_OK", out)
                 assert_in("k2cam supervised up", "up (pid", out)
 
-            check("Multi-call ARMv7 k2bin (all 7 entrypoints + preprocess-cancellation) + k2cam supervised", t_rust_helpers_and_k2cam)
+            check("Multi-call ARMv7 k2bin (all 12 applets execute cleanly) + wpa_supplicant internal TLS", t_rust_helpers_and_k2cam)
 
-            def t_tier1_tier2_rust_accelerators():
-                rc, out = vm.run_cmd(
-                    "python3 - <<'PY'\n"
-                    "import base64, json, math, os, subprocess, sys, tempfile, urllib.request\n"
-                    "sys.path.insert(0, '/opt/k2-openklipper/klippy')\n"
-                    "# 1. Verify numpy is NOT installed on Phase 3 K2OS, yet ShaperCalibrate works via k2pa\n"
-                    "try:\n"
-                    "    import numpy\n"
-                    "    raise SystemExit('UNEXPECTED: numpy installed in lean rootfs')\n"
-                    "except ImportError:\n"
-                    "    pass\n"
-                    "from extras import shaper_calibrate\n"
-                    "class RawData:\n"
-                    "    def __init__(self, s): self._s = s\n"
-                    "    def get_samples(self): return self._s\n"
-                    "samples = []\n"
-                    "for i in range(4800):\n"
-                    "    t = i / 1600.0\n"
-                    "    x = 12.0 * math.sin(2.0 * math.pi * 54.0 * t) + 0.5 * math.sin(2.0 * math.pi * 110.0 * t)\n"
-                    "    samples.append((t, x, 0.1, 0.1))\n"
-                    "sc = shaper_calibrate.ShaperCalibrate(printer=None)\n"
-                    "cd = sc.process_accelerometer_data('x', RawData(samples))\n"
-                    "cd.normalize_to_frequencies()\n"
-                    "best, all_res = sc.find_best_shaper(cd, shapers=['zv', 'mzv', 'ei'], scv=5.0)\n"
-                    "assert best.name in ('zv', 'mzv', 'ei') and 45.0 <= best.freq <= 65.0, best\n"
-                    "print(f'SHAPER_OK:{best.name}@{best.freq:.1f}')\n"
-                    "\n"
-                    "# 2. Verify ARMv7 CFFI libk2fast.so ABI v4 + bulk trapq_append_segs + inline M204/SVL(JERK)/EO + stripped chelper C sources\n"
-                    "import glob, chelper\n"
-                    "assert not glob.glob('/opt/k2-openklipper/klippy/chelper/*.[ch]'), 'dead C sources left in chelper'\n"
-                    "from extras import k2_fastpath\n"
-                    "_ffi, lib_fast, _path = k2_fastpath.load_native()\n"
-                    "assert lib_fast is not None, 'libk2fast.so failed to dlopen on ARMv7'\n"
-                    "assert int(lib_fast.k2fast_abi_version()) == 4\n"
-                    "parsed = k2_fastpath.parse_gcode_line('G1 X123.45 Y67.89 E0.125 F12000 ; move')\n"
-                    "assert parsed is not None and abs(parsed['X'] - 123.45) < 1e-9, parsed\n"
-                    "c_ffi, c_lib = chelper.get_ffi()\n"
-                    "xyz_tq = c_ffi.gc(c_lib.trapq_alloc(), c_lib.trapq_free)\n"
-                    "ext_tq = c_ffi.gc(c_lib.trapq_alloc(), c_lib.trapq_free)\n"
-                    "eng = lib_fast.k2fast_engine_create()\n"
-                    "cfg = _ffi.new('K2FastEngineConfig *')\n"
-                    "cfg.trapq_append_fn = int(c_ffi.cast('uintptr_t', c_lib.trapq_append))\n"
-                    "cfg.trapq_append_segs_fn = int(c_ffi.cast('uintptr_t', c_lib.trapq_append_segs))\n"
-                    "cfg.xyz_trapq = int(c_ffi.cast('uintptr_t', xyz_tq))\n"
-                    "cfg.ext_trapq = int(c_ffi.cast('uintptr_t', ext_tq))\n"
-                    "cfg.max_velocity = 800.0; cfg.max_accel = 20000.0; cfg.max_jerk = 7500000.0; cfg.junction_deviation = 0.002; cfg.mcr_pseudo_accel = 20000.0\n"
-                    "cfg.max_z_velocity = 20.0; cfg.max_z_accel = 500.0; cfg.limits_max = [350.0, 350.0, 350.0]\n"
-                    "cfg.max_e_velocity = 120.0; cfg.max_e_accel = 5000.0; cfg.max_e_dist = 100.0; cfg.max_extrude_ratio = 20.0\n"
-                    "cfg.nozzle_diameter = 0.8; cfg.filament_area = 2.405; cfg.instant_corner_v = 1.0\n"
-                    "cfg.mm_per_arc_segment = 1.0; cfg.arc_max_deviation = 0.01\n"
-                    "cfg.has_extruder = 1; cfg.can_extrude = 1; cfg.arc_enabled = 1; cfg.modal_fast_mask = 0x3FF; cfg.eo_transform_active = 1\n"
-                    "assert lib_fast.k2fast_engine_configure(eng, cfg) == 0\n"
-                    "assert lib_fast.k2fast_engine_set_objects(eng, b'KEEPDROP', 8, _ffi.new('uint32_t[]', [0, 4]), _ffi.new('uint32_t[]', [4, 4]), _ffi.new('uint8_t[]', [0, 1]), 2) == 0\n"
-                    "st = _ffi.new('K2FastSyncState *')\n"
-                    "st.gm_speed = 200.0; st.gm_speed_factor = 1.0 / 60.0; st.gm_extrude_factor = 1.0; st.eo_current_object_idx = -1\n"
-                    "st.th_max_velocity = 800.0; st.th_max_accel = 20000.0; st.th_square_corner_velocity = 10.0\n"
-                    "st.gm_absolute_coord = 1; st.gm_absolute_extrude = 0; st.junction_flush = 1.0; st.special_queuing_state_active = 1\n"
-                    "lib_fast.k2fast_engine_set_state(eng, st)\n"
-                    "blk = b'G90\\nM83\\nM204 S12000\\nEXCLUDE_OBJECT_START NAME=drop\\nG1 X200 Y200 E1.0 F24000\\nEXCLUDE_OBJECT_END NAME=drop\\nSET_VELOCITY_LIMIT ACCEL=15000 JERK=500000\\nEXCLUDE_OBJECT_START NAME=keep\\nG1 X50 Y50 Z0.2 E1.2 F48000\\nG2 X70 Y70 I10 J10 E0.8 F36000\\nEXCLUDE_OBJECT_END\\n'\n"
-                    "res = _ffi.new('K2FastBlockResult *')\n"
-                    "assert lib_fast.k2fast_engine_process_block(eng, blk, len(blk), 1, 0, 0.25, 1e9, st, res) == 0\n"
-                    "assert res.stop_reason == 0 and res.velocity_limit_updates == 2 and res.eo_markers == 4 and res.excluded_moves == 1 and abs(st.th_max_jerk - 500000.0) < 1e-6\n"
-                    "lib_fast.k2fast_engine_flush_to_trapq(eng, 0, 0.25, st, _ffi.NULL)\n"
-                    "lib_fast.k2fast_engine_destroy(eng)\n"
-                    "# Drive pure-Rust c_helper.so (k2chelper) ShapedCoreXY + ExtruderPA step generation!\n"
-                    "devnull_fd = os.open('/dev/null', os.O_WRONLY)\n"
-                    "sq = c_lib.serialqueue_alloc(devnull_fd, b'f', 0, b'qemu_dbg')\n"
-                    "c_lib.serialqueue_set_clock_est(sq, 1e12, 0.0, 0)\n"
-                    "ssm = c_ffi.gc(c_lib.steppersyncmgr_alloc(), c_lib.steppersyncmgr_free)\n"
-                    "ss = c_lib.steppersyncmgr_alloc_steppersync(ssm)\n"
-                    "c_lib.steppersync_setup_movequeue(ss, sq, 64)\n"
-                    "se_xy = c_lib.steppersync_alloc_syncemitter(ss, b'stepper_x', 1)\n"
-                    "sc_xy = c_lib.syncemitter_get_stepcompress(se_xy)\n"
-                    "c_lib.stepcompress_fill(sc_xy, 1, 1800, 21, 22)\n"
-                    "sk_raw = c_ffi.gc(c_lib.corexy_stepper_alloc(b'+'), c_lib.free)\n"
-                    "sk_is = c_ffi.gc(c_lib.input_shaper_alloc(), c_lib.free)\n"
-                    "assert c_lib.input_shaper_set_sk(sk_is, sk_raw) == 0\n"
-                    "assert c_lib.input_shaper_set_shaper_params(sk_is, b'x', 3, c_ffi.new('double[]', [0.38, 0.48, 0.14]), c_ffi.new('double[]', [0.0, 0.009, 0.018])) == 0\n"
-                    "c_lib.itersolve_set_trapq(sk_is, xyz_tq, 0.0125)\n"
-                    "c_lib.itersolve_set_position(sk_is, 0.0, 0.0, 0.0)\n"
-                    "c_lib.syncemitter_set_stepper_kinematics(se_xy, sk_is)\n"
-                    "se_e = c_lib.steppersync_alloc_syncemitter(ss, b'extruder', 1)\n"
-                    "sc_e = c_lib.syncemitter_get_stepcompress(se_e)\n"
-                    "c_lib.stepcompress_fill(sc_e, 2, 1800, 21, 22)\n"
-                    "sk_e = c_ffi.gc(c_lib.extruder_stepper_alloc(), c_lib.extruder_stepper_free)\n"
-                    "c_lib.extruder_set_pressure_advance(sk_e, 0.0, 0.032, 0.040)\n"
-                    "c_lib.itersolve_set_trapq(sk_e, ext_tq, 0.004)\n"
-                    "c_lib.itersolve_set_position(sk_e, 0.0, 0.0, 0.0)\n"
-                    "c_lib.syncemitter_set_stepper_kinematics(se_e, sk_e)\n"
-                    "c_lib.steppersync_set_time(ss, 0.0, 72000000.0)\n"
-                    "assert c_lib.stepcompress_reset(sc_xy, 0) == 0\n"
-                    "assert c_lib.stepcompress_reset(sc_e, 0) == 0\n"
-                    "assert c_lib.steppersyncmgr_gen_steps(ssm, float(st.print_time) + 0.5, float(st.print_time) + 0.5, 0.0) == c_ffi.NULL\n"
-                    "hist = c_ffi.new('struct pull_history_steps[]', 64)\n"
-                    "assert int(c_lib.stepcompress_extract_old(sc_xy, hist, 64, 0, 1 << 60)) > 0\n"
-                    "assert int(c_lib.stepcompress_extract_old(sc_e, hist, 64, 0, 1 << 60)) > 0\n"
-                    "c_lib.serialqueue_exit(sq); c_lib.serialqueue_free(sq); os.close(devnull_fd)\n"
-                    "c_lib.trapq_finalize_moves(xyz_tq, 1e9, 0.0)\n"
-                    "pulls = c_ffi.new('struct pull_move[]', 128)\n"
-                    "assert int(c_lib.trapq_extract_old(xyz_tq, pulls, 128, 0.0, 1e9)) > 5\n"
-                    "print('K2FAST_OK')\n"
-                    "\n"
-                    "# 3. Verify ARMv7 CFFI libk2prtouch.so loads and decodes HX711 stream + filter\n"
-                    "from extras.prtouch_open import _native as pr_native, zip as pzip, filter as pfilter\n"
-                    "assert pr_native.reload_native() is not None, 'libk2prtouch.so failed to dlopen on ARMv7'\n"
-                    "blob = bytes([8, 0x00, 0x00]) + bytes([10, 20, 30, 40, 250, 5, 15, 25])\n"
-                    "cnt, vals = pzip.unzip_data(blob, signed=True)\n"
-                    "assert cnt == 8 and len(vals) == 8, (cnt, vals)\n"
-                    "flt = pfilter.Filter(hft_hz=5.0, lft_k1=0.8, lft_k1_oft=0.8, lft_k1_cal=0.8)\n"
-                    "fv, _ = flt.cal_filter_by_vals(1, [vals], 5.0, 0.8, 8)\n"
-                    "assert len(fv) == 8\n"
-                    "print('K2PRTOUCH_OK')\n"
-                    "\n"
-                    "# 4. Verify k2raker HTTP multipart upload + k2gcode object & thumbnail extraction on ARMv7\n"
-                    "png_1x1 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=='\n"
-                    "gcode_body = (\n"
-                    "    '; generated by OrcaSlicer 2.2.0 on 2026-12-10\\n'\n"
-                    "    f'; thumbnail begin 32x32 {len(png_1x1)}\\n'\n"
-                    "    f'; {png_1x1}\\n'\n"
-                    "    '; thumbnail end\\n'\n"
-                    "    'G90\\nM83\\n'\n"
-                    "    '; printing object cube_a id:0 copy 0\\n'\n"
-                    "    'G1 X10 Y10 E0.5 F6000\\nG1 X30 Y10 E0.5\\nG1 X30 Y30 E0.5\\nG1 X10 Y30 E0.5\\n'\n"
-                    "    '; stop printing object cube_a id:0 copy 0\\n'\n"
-                    "    '; estimated printing time (normal mode) = 4m 12s\\n'\n"
-                    ").encode('utf-8')\n"
-                    "boundary = '----K2QemuBoundary987654'\n"
-                    "mp = (\n"
-                    "    f'--{boundary}\\r\\n'\n"
-                    "    'Content-Disposition: form-data; name=\"root\"\\r\\n\\r\\ngcodes\\r\\n'\n"
-                    "    f'--{boundary}\\r\\n'\n"
-                    "    'Content-Disposition: form-data; name=\"file\"; filename=\"qemu_multi.gcode\"\\r\\n'\n"
-                    "    'Content-Type: application/octet-stream\\r\\n\\r\\n'\n"
-                    ").encode('utf-8') + gcode_body + f'\\r\\n--{boundary}--\\r\\n'.encode('utf-8')\n"
-                    "req = urllib.request.Request(\n"
-                    "    'http://127.0.0.1:7126/server/files/upload',\n"
-                    "    data=mp,\n"
-                    "    headers={'Content-Type': f'multipart/form-data; boundary={boundary}'},\n"
-                    "    method='POST',\n"
-                    ")\n"
-                    "with urllib.request.urlopen(req, timeout=15) as up_resp:\n"
-                    "    assert up_resp.status == 201, up_resp.status\n"
-                    "    up_json = json.load(up_resp)\n"
-                    "    assert up_json['item']['path'] == 'qemu_multi.gcode', up_json\n"
-                    "with urllib.request.urlopen('http://127.0.0.1:7126/server/files/metadata?filename=qemu_multi.gcode', timeout=10) as m_resp:\n"
-                    "    meta = json.load(m_resp)['result']\n"
-                    "objs = meta.get('objects') or []\n"
-                    "assert meta.get('slicer') == 'OrcaSlicer' and len(objs) == 1 and objs[0]['name'] == 'cube_a_id_0_copy_0', meta\n"
-                    "thumbs = meta.get('thumbnails') or []\n"
-                    "assert len(thumbs) >= 1 and thumbs[0]['relative_path'].endswith('.png'), meta\n"
-                    "with urllib.request.urlopen('http://127.0.0.1:7126/server/files/gcodes/' + thumbs[0]['relative_path'], timeout=10) as t_resp:\n"
-                    "    assert t_resp.read(8) == b'\\x89PNG\\r\\n\\x1a\\n'\n"
-                    "with urllib.request.urlopen('http://127.0.0.1:7126/server/files/gcodes/qemu_multi.gcode', timeout=10) as g_resp:\n"
-                    "    assert b'EXCLUDE_OBJECT_DEFINE NAME=cube_a_id_0_copy_0' in g_resp.read()\n"
-                    "del_req = urllib.request.Request('http://127.0.0.1:7126/server/files/gcodes/qemu_multi.gcode', method='DELETE')\n"
-                    "urllib.request.urlopen(del_req, timeout=10).read()\n"
-                    "print('K2GCODE_OK')\n"
-                    "PY",
-                    timeout=45.0,
+            def t_k2klippy_macro_gcode_upload_and_virtual_sdcard_print():
+                # 1. Wait for k2raker + k2klippy to reach klippy_state == "ready" over /tmp/klippy_uds
+                deadline = time.monotonic() + 35.0
+                si_data = {}
+                while time.monotonic() < deadline:
+                    st, body = wait_http(f"http://127.0.0.1:{moonraker_port}/server/info", timeout=5.0)
+                    if st == 200:
+                        si_data = json.loads(body)["result"]
+                        if si_data.get("klippy_connected") and si_data.get("klippy_state") == "ready":
+                            break
+                    time.sleep(0.5)
+                assert_eq(f"k2klippy ready via k2raker (info={si_data})", si_data.get("klippy_state"), "ready")
+                assert_eq("zero missing_klippy_requirements", si_data.get("missing_klippy_requirements", []), [])
+
+                # 2. Execute G-code + Jinja2 macro on ARMv7 k2klippy via POST /printer/gcode/script
+                gc_payload = json.dumps({"script": "G90\nM83\nQEMU_MACRO_TEST A=19 B=23"}).encode("utf-8")
+                gc_st, _, gc_raw = http_request(
+                    f"http://127.0.0.1:{moonraker_port}/printer/gcode/script",
+                    method="POST",
+                    headers={"Content-Type": "application/json"},
+                    data=gc_payload,
+                    timeout=10.0,
                 )
-                assert_eq(f"ARMv7 Tier 1+2 accelerators rc (out={out})", rc, 0)
-                for marker in ("SHAPER_OK:", "K2FAST_OK", "K2PRTOUCH_OK", "K2GCODE_OK"):
-                    assert_in(marker, marker, out)
+                assert_eq(f"POST /printer/gcode/script 200 (body={gc_raw!r})", gc_st, 200)
 
-            check("Tier 1+2 ARMv7 Rust CFFI (.so) + k2pa shaper (no NumPy) + k2raker/k2gcode upload", t_tier1_tier2_rust_accelerators)
+                q_st, q_body = http_get(
+                    f"http://127.0.0.1:{moonraker_port}/printer/objects/query?gcode_macro%20QEMU_MACRO_TEST&display_status",
+                    timeout=5.0,
+                )
+                assert_eq("query macro & display_status 200", q_st, 200)
+                q_status = json.loads(q_body)["result"]["status"]
+                assert_eq("Jinja2 macro variable_last_sum", q_status["gcode_macro QEMU_MACRO_TEST"]["last_sum"], 42)
+                assert_eq("Jinja2 macro M117 display_status", q_status["display_status"]["message"], "SUM=42")
+
+                gs_st, gs_body = http_get(f"http://127.0.0.1:{moonraker_port}/server/gcode_store?count=20", timeout=5.0)
+                assert_eq("gcode_store 200", gs_st, 200)
+                assert_in("M118 macro output in gcode_store", "QEMU_JINJA_SUM=42", gs_body)
+
+                # 3. Multipart upload of qemu_multi.gcode -> ARMv7 k2gcode thumbnail & object preprocessing
+                png_1x1 = (
+                    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk"
+                    "+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+                )
+                gcode_body = (
+                    "; generated by OrcaSlicer 2.2.0 on 2026-12-10\n"
+                    f"; thumbnail begin 32x32 {len(png_1x1)}\n"
+                    f"; {png_1x1}\n"
+                    "; thumbnail end\n"
+                    "G90\nM83\n"
+                    "; printing object cube_a id:0 copy 0\n"
+                    "G1 X10 Y10 E0.5 F6000\nG1 X30 Y10 E0.5\nG1 X30 Y30 E0.5\nG1 X10 Y30 E0.5\n"
+                    "; stop printing object cube_a id:0 copy 0\n"
+                    "M117 PRINT_FINISHED_OK\n"
+                    "; estimated printing time (normal mode) = 4m 12s\n"
+                ).encode("utf-8")
+                boundary = "----K2QemuBoundary987654"
+                mp = (
+                    f"--{boundary}\r\n"
+                    'Content-Disposition: form-data; name="root"\r\n\r\ngcodes\r\n'
+                    f"--{boundary}\r\n"
+                    'Content-Disposition: form-data; name="file"; filename="qemu_multi.gcode"\r\n'
+                    "Content-Type: application/octet-stream\r\n\r\n"
+                ).encode("utf-8") + gcode_body + f"\r\n--{boundary}--\r\n".encode("utf-8")
+                up_st, _, up_raw = http_request(
+                    f"http://127.0.0.1:{moonraker_port}/server/files/upload",
+                    method="POST",
+                    headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+                    data=mp,
+                    timeout=15.0,
+                )
+                assert_eq(f"multipart upload 201 (body={up_raw!r})", up_st, 201)
+                up_json = json.loads(up_raw.decode("utf-8"))
+                assert_eq("uploaded item path", up_json["item"]["path"], "qemu_multi.gcode")
+
+                m_st, m_body = http_get(
+                    f"http://127.0.0.1:{moonraker_port}/server/files/metadata?filename=qemu_multi.gcode",
+                    timeout=10.0,
+                )
+                assert_eq("metadata 200", m_st, 200)
+                meta = json.loads(m_body)["result"]
+                objs = meta.get("objects") or []
+                assert_eq("OrcaSlicer metadata", meta.get("slicer"), "OrcaSlicer")
+                assert_eq("extracted object name", objs[0]["name"] if objs else "", "cube_a_id_0_copy_0")
+                thumbs = meta.get("thumbnails") or []
+                assert thumbs and thumbs[0]["relative_path"].endswith(".png"), f"missing PNG thumb in {meta}"
+                t_st, _, t_raw = http_request(
+                    f"http://127.0.0.1:{moonraker_port}/server/files/gcodes/{thumbs[0]['relative_path']}",
+                    timeout=10.0,
+                )
+                assert_eq("thumbnail download 200", t_st, 200)
+                assert_eq("PNG magic header", t_raw[:8], b"\x89PNG\r\n\x1a\n")
+                dl_st, _, dl_raw = http_request(
+                    f"http://127.0.0.1:{moonraker_port}/server/files/gcodes/qemu_multi.gcode",
+                    timeout=10.0,
+                )
+                assert_eq("preprocessed gcode download 200", dl_st, 200)
+                assert_in(
+                    "k2gcode injected EXCLUDE_OBJECT_DEFINE",
+                    "EXCLUDE_OBJECT_DEFINE NAME=cube_a_id_0_copy_0",
+                    dl_raw.decode("utf-8", errors="replace"),
+                )
+
+                # 4. Start and complete a virtual_sdcard print job on pure-Rust k2klippy!
+                pr_st, _, pr_raw = http_request(
+                    f"http://127.0.0.1:{moonraker_port}/printer/print/start",
+                    method="POST",
+                    headers={"Content-Type": "application/json"},
+                    data=json.dumps({"filename": "qemu_multi.gcode"}).encode("utf-8"),
+                    timeout=10.0,
+                )
+                assert_eq(f"POST /printer/print/start 200 (body={pr_raw!r})", pr_st, 200)
+
+                deadline = time.monotonic() + 20.0
+                final_ps = {}
+                while time.monotonic() < deadline:
+                    ps_st, ps_body = http_get(
+                        f"http://127.0.0.1:{moonraker_port}/printer/objects/query?print_stats&virtual_sdcard&display_status",
+                        timeout=5.0,
+                    )
+                    if ps_st == 200:
+                        final_ps = json.loads(ps_body)["result"]["status"]
+                        if final_ps.get("print_stats", {}).get("state") == "complete":
+                            break
+                    time.sleep(0.25)
+                assert_eq(
+                    f"virtual_sdcard print reached complete (status={final_ps})",
+                    final_ps.get("print_stats", {}).get("state"),
+                    "complete",
+                )
+                assert_eq("printed filename", final_ps["print_stats"].get("filename"), "qemu_multi.gcode")
+                assert_eq("print final M117 message", final_ps.get("display_status", {}).get("message"), "PRINT_FINISHED_OK")
+
+                del_st, _, _ = http_request(
+                    f"http://127.0.0.1:{moonraker_port}/server/files/gcodes/qemu_multi.gcode",
+                    method="DELETE",
+                    timeout=10.0,
+                )
+                assert_eq("DELETE qemu_multi.gcode 200", del_st, 200)
+
+            check("Pure-Rust k2klippy ready + Jinja2 macro G-code + k2gcode upload + virtual_sdcard print complete", t_k2klippy_macro_gcode_upload_and_virtual_sdcard_print)
 
             def t_fw_env_tools():
                 rc, out = vm.run_cmd(
@@ -867,7 +905,7 @@ def run_suite(args: argparse.Namespace) -> int:
                 status, _ = wait_http(f"http://127.0.0.1:{moonraker_port}/server/info", timeout=30.0)
                 assert_eq("Moonraker recovered after SIGKILL", status, 200)
 
-            check("Native C systemctl (zero-subshell) + s6 auto-respawn + HTTP recovery", t_s6_respawn_and_systemctl)
+            check("Pure-Rust k2init systemctl + s6-svscan 1s auto-respawn + HTTP recovery", t_s6_respawn_and_systemctl)
 
             def t_helixscreen_abi_libs():
                 rc, out = vm.run_cmd(

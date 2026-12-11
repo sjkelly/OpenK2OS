@@ -9,4 +9,7 @@ description = "Zero-dependency no_std CFFI motion, arc, bed-mesh, G-code parser,
 name = "k2fast"
 crate-type = ["cdylib", "staticlib", "rlib"]
 
+[features]
+std = []
+
 [dependencies]

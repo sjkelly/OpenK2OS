@@ -2259,6 +2259,7 @@ pub extern "C" fn k2fast_engine_set_state(
     if st.th_max_velocity <= 0.0 && eng.cfg.max_velocity > 0.0 {
         st.th_max_velocity = eng.cfg.max_velocity;
         st.th_max_accel = eng.cfg.max_accel;
+        st.th_max_jerk = eng.cfg.max_jerk;
         st.th_junction_deviation = eng.cfg.junction_deviation;
         st.th_mcr_pseudo_accel = eng.cfg.mcr_pseudo_accel;
     }

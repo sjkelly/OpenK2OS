@@ -601,8 +601,9 @@ class NativeHelpersLifecycleTest(unittest.TestCase):
     def test_klipper_service_waits_for_k2busd_socket_before_klippy(self):
         text = self._text("os/s6/services/klipper/run")
         ping_idx = text.index("ctl --socket /var/run/k2busd.sock ping")
-        klippy_idx = text.index('"$BUNDLE/klippy/klippy.py"')
+        klippy_idx = text.index('"$BUNDLE/k2klippy/k2klippy"')
         self.assertLess(ping_idx, klippy_idx)
+        self.assertNotIn("klippy.py", text)
 
     def test_tune_irq_pins_mcu_uarts_to_cpu1_and_io_to_cpu0(self):
         text = self._text("os/s6/services/tune-irq/run")
@@ -617,7 +618,11 @@ class NativeHelpersLifecycleTest(unittest.TestCase):
 
     def test_assemble_places_native_binaries(self):
         text = self._text("tools/assemble.py")
-        self.assertIn('NATIVE_BINS = ("k2busd", "k2cam", "k2gcode", "k2pa", "k2raker", "k2vision")', text)
+        self.assertIn(
+            'NATIVE_BINS = ("k2busd", "k2cam", "k2gcode", "k2init", "k2klippy", "k2pa", "k2raker", "k2vision")',
+            text,
+        )
+        self.assertIn("--no-python-klippy", text)
         self.assertIn('"libk2fast.so"', text)
         self.assertIn('"libk2prtouch.so"', text)
         self.assertNotIn("k2relay", text)

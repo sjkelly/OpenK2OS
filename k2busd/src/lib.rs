@@ -164,6 +164,15 @@ fn run_daemon(args: &[String]) -> Result<(), String> {
     let listener = bind_unix_socket(&socket)
         .map_err(|e| format!("failed to bind {}: {}", socket.display(), e))?;
 
+    // Best-effort real-time isolation on CPU0: lock daemon pages into RAM,
+    // steer uart5/ttyS5 IRQ to CPU0 if already registered (SerialPort::open
+    // also steers it right after lazy open()), and elevate to SCHED_FIFO 40.
+    let _ = crate::serial::try_mlockall();
+    if crate::serial::is_tty_s5_path(&serial) {
+        let _ = crate::serial::try_steer_uart5_irq_cpu0();
+    }
+    let _ = crate::serial::try_set_current_thread_fifo(crate::serial::RS485_FIFO_PRIORITY);
+
     let stop_arc = Arc::new(AtomicBool::new(false));
     // SIGTERM/SIGINT write to the stop pipe: serve(), every client thread
     // and any in-flight serial poll() wake on it at once.

@@ -10,26 +10,62 @@ let
   arm = pkgs.pkgsCross.armv7l-hf-multiplatform;
   crossCC = arm.buildPackages.gcc;
   crossPrefix = arm.stdenv.cc.targetPrefix;
-  hostJinjaPython = arm.buildPackages.python312.withPackages (ps: [ ps.jinja2 ]);
 
-  # Use standard `arm.python312` so all host `buildPackages.python312Packages` build tools
-  # hit `cache.nixos.org` (avoiding a 100-derivation host Python/Boost/SciPy source rebuild
-  # and avoiding compiling a second ARMv7 Python interpreter). Only Klipper's 5 runtime
-  # packages are installed; Moonraker is replaced by static pure-Rust `k2raker` + `k2gcode`.
-  pythonEnv = arm.python312.withPackages (ps: [
-    ps.cffi
-    ps.greenlet
-    ps.jinja2
-    ps.markupsafe
-    ps.pyserial
-  ]);
-
-  wpaLean = arm.wpa_supplicant.override {
+  # Build wpa_supplicant with built-in TLSv1/crypto + LibTomMath (zero OpenSSL dependency).
+  wpaLean = (arm.wpa_supplicant.override {
+    openssl = null;
     dbusSupport = false;
     withPcsclite = false;
     withReadline = false;
     wpa_supplicant_gui = null;
-  };
+  }).overrideAttrs (old: {
+    buildInputs = builtins.filter (p: p != null) old.buildInputs;
+    extraConfig = ''
+      CONFIG_TLS=internal
+      CONFIG_CRYPTO=internal
+      CONFIG_INTERNAL_LIBTOMMATH=y
+      CONFIG_INTERNAL_LIBTOMMATH_FAST=y
+      CONFIG_WPA_CLI_EDIT=y
+      CONFIG_AP=y
+      CONFIG_BGSCAN_LEARN=y
+      CONFIG_BGSCAN_SIMPLE=y
+      CONFIG_DEBUG_SYSLOG=y
+      CONFIG_ELOOP=eloop
+      CONFIG_EXT_PASSWORD_FILE=y
+      CONFIG_HT_OVERRIDES=y
+      CONFIG_IEEE80211AC=y
+      CONFIG_IEEE80211AX=y
+      CONFIG_IEEE80211N=y
+      CONFIG_IEEE80211R=y
+      CONFIG_IEEE80211W=y
+      CONFIG_L2_PACKET=linux
+      CONFIG_LIBNL32=y
+      CONFIG_P2P=y
+      CONFIG_TDLS=y
+      CONFIG_VHT_OVERRIDES=y
+      CONFIG_WNM=y
+      CONFIG_WPS=y
+      undefine CONFIG_CTRL_IFACE_DBUS
+      undefine CONFIG_CTRL_IFACE_DBUS_NEW
+      undefine CONFIG_CTRL_IFACE_DBUS_INTRO
+      undefine CONFIG_IEEE80211BE
+      undefine CONFIG_SAE
+      undefine CONFIG_SAE_PK
+      undefine CONFIG_MESH
+      undefine CONFIG_OWE
+      undefine CONFIG_DPP
+      undefine CONFIG_DPP2
+      undefine CONFIG_DPP3
+      undefine CONFIG_EAP_PWD
+      undefine CONFIG_EAP_TEAP
+      undefine CONFIG_EAP_FAST
+      undefine CONFIG_EAP_EKE
+      undefine CONFIG_EAP_IKEV2
+      undefine CONFIG_SUITEB
+      undefine CONFIG_SUITEB192
+      undefine CONFIG_PASN
+    '';
+  });
 
   # Omit FUSE and libarchive (mke2fs tarball seeding) so e2fsprogs does not pull
   # libarchive/libxml2/zstd/acl into the rootfs closure.
@@ -37,22 +73,6 @@ let
     withFuse = false;
     libarchive = null;
   };
-
-  # Work around nixpkgs skawarePackages cross-build invoking bare `pkg-config`
-  crossPkgConfigShim = pkgs.writeShellScriptBin "pkg-config" ''
-    exec ${arm.buildPackages.pkg-config}/bin/${crossPrefix}pkg-config "$@"
-  '';
-
-  fixSkawareCross = pkg: pkg.overrideAttrs (old: {
-    nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [
-      arm.buildPackages.pkg-config
-      crossPkgConfigShim
-    ];
-  });
-
-  s6Pkg = fixSkawareCross (arm.s6.override {
-    execline = fixSkawareCross arm.execline;
-  });
 
   # Cross-compile genuine upstream U-Boot envtools (fw_printenv / fw_setenv)
   # directly without pulling in ubootTools' Python/cryptography/Sphinx host deps.
@@ -94,40 +114,20 @@ let
   # stock Creality / OpenWrt $5$ (SHA-256) and $1$ (MD5) root shadow hashes authenticate.
   dropbearPkg = arm.dropbear.override { libxcrypt = arm.libxcrypt-legacy; };
 
-  # Native ARMv7 C s6 supervision shim for Moonraker's SystemdCliProvider.
-  systemctlBin = arm.stdenv.mkDerivation {
-    pname = "k2-systemctl";
-    version = "0.1.0";
-    src = "${osDir}/src";
-    dontConfigure = true;
-    buildPhase = ''
-      runHook preBuild
-      "$CC" -O2 -Wall -Wextra -Werror -o systemctl systemctl.c
-      runHook postBuild
-    '';
-    installPhase = ''
-      runHook preInstall
-      install -Dm755 systemctl "$out/bin/systemctl"
-      runHook postInstall
-    '';
-  };
-
   # Core runtime packages whose transitive Nix store closure is packed into SquashFS.
-  # Includes glibc + libstdc++/libgcc_s so prebuilt ARMv7 HelixScreen runs natively.
+  # PID-1 supervision (k2init: s6-svscan/s6-svc/s6-svstat/systemctl), Klipper host
+  # (k2klippy), Moonraker API/UI (k2raker), WHEP camera (k2cam), and RS485 bus (k2busd)
+  # all live inside static ARMv7 musl k2bin — zero Python, zero Bash, zero OpenSSL, zero s6.
   runtimePackages = [
     arm.glibc
     arm.stdenv.cc.cc.lib
     arm.zlib
     arm.busybox
     dropbearPkg
-    s6Pkg
-    systemctlBin
     arm.iw
     wpaLean
     e2fsLean
     fwEnvTools
-    pythonEnv
-    pkgs.cacert
   ];
 
   closure = pkgs.closureInfo { rootPaths = runtimePackages; };
@@ -153,7 +153,7 @@ pkgs.stdenvNoCC.mkDerivation {
     ROOT="$TMPDIR/rootfs"
     mkdir -p "$ROOT"/{bin,sbin,usr/bin,usr/sbin,usr/libexec,lib,usr/lib,etc,dev,proc,sys,run,tmp,overlay,mnt/UDISK,mnt/exUDISK,root,opt,nix/store}
     mkdir -p "$ROOT"/lib/firmware/brcm
-    mkdir -p "$ROOT"/etc/{dropbear,helixscreen,sysctl.d,wifi/wpa_supplicant/sockets,s6/services,ssl/certs,profile.d}
+    mkdir -p "$ROOT"/etc/{dropbear,helixscreen,sysctl.d,wifi/wpa_supplicant/sockets,s6/services,profile.d}
     chmod 1777 "$ROOT/tmp"
     chmod 700 "$ROOT/root" "$ROOT/etc/dropbear"
     # Upstream Dropbear reads /root/.ssh/authorized_keys while OpenWrt tooling uses
@@ -171,89 +171,49 @@ pkgs.stdenvNoCC.mkDerivation {
     done < ${closure}/store-paths
     chmod -R u+w "$ROOT/nix/store"
 
-    # Strip documentation, headers, static archives, tests, unused Python stdlib,
-    # duplicate Python opt-1/opt-2 bytecode (Klipper/Moonraker use standard .pyc),
-    # and unneeded locales/gconv/terminfo bloat.
+    # Strip documentation, headers, static archives, tests, GDB Python pretty-printers,
+    # and unneeded locales/gconv/sanitizer libraries.
     find "$ROOT/nix/store" -type d \( \
       -name "man" -o -name "doc" -o -name "info" -o -name "gtk-doc" \
       -o -name "include" -o -name "pkgconfig" -o -name "aclocal" \
       -o -name "locale" -o -name "i18n" -o -name "gconv" \
-      -o -name "test" -o -name "tests" -o -name "idlelib" -o -name "tkinter" \
-      -o -name "ensurepip" -o -name "pydoc_data" -o -name "lib2to3" \
-      -o -name "turtledemo" -o -name "config-3.12-*" \
+      -o -name "test" -o -name "tests" \
     \) -prune -exec rm -rf {} + 2>/dev/null || true
     find "$ROOT/nix/store" -type f \( \
-      -name "*.a" -o -name "*.la" -o -name "*.opt-1.pyc" -o -name "*.opt-2.pyc" \
+      -name "*.a" -o -name "*.la" -o -name "*.py" -o -name "*.pyc" -o -name "*.pyo" \
       -o -name "libasan.so*" -o -name "libubsan.so*" -o -name "libtsan.so*" \
       -o -name "liblsan.so*" -o -name "libhwasan.so*" -o -name "libgomp.so*" \
       -o -name "libquadmath.so*" -o -name "libssp.so*" \
+      -o -name "libitm.so*" -o -name "libatomic.so*" \
+      -o -name "libfdisk.so*" -o -name "libmount.so*" -o -name "libsmartcols.so*" \
     \) -delete 2>/dev/null || true
     find "$ROOT/nix/store" -type l \( \
       -name "libasan.so*" -o -name "libubsan.so*" -o -name "libtsan.so*" \
       -o -name "liblsan.so*" -o -name "libhwasan.so*" -o -name "libgomp.so*" \
       -o -name "libquadmath.so*" -o -name "libssp.so*" \
+      -o -name "libitm.so*" -o -name "libatomic.so*" \
+      -o -name "libfdisk.so*" -o -name "libmount.so*" -o -name "libsmartcols.so*" \
     \) -delete 2>/dev/null || true
-    # Prune unused Python 3.12 C-extensions, CLI scripts, and stdlib packages
-    # (verified unreferenced across Klipper, k2-extras, cffi, pycparser, greenlet,
-    # jinja2, markupsafe, and pyserial; unblocks store-path GC of sqlite, ncurses,
-    # readline, mpdecimal, expat, and gdbm without rebuilding Python from source).
-    for dyn in "$ROOT"/nix/store/*-python3-*/lib/python3.*/lib-dynload; do
-      [ -d "$dyn" ] && [ ! -L "$dyn" ] || continue
-      find "$dyn" -maxdepth 1 \( -type f -o -type l \) \( \
-        -name "_sqlite3*" -o -name "readline*" -o -name "_curses*" \
-        -o -name "_decimal*" -o -name "_gdbm*" -o -name "_dbm*" \
-        -o -name "_tkinter*" -o -name "nis*" -o -name "ossaudiodev*" \
-        -o -name "_test*" -o -name "_xx*" -o -name "xxlimited*" \
-        -o -name "_ctypes_test*" -o -name "audioop*" \
-        -o -name "pyexpat*" -o -name "_elementtree*" \
+    rm -rf "$ROOT"/nix/store/*-gcc-*-lib/share 2>/dev/null || true
+
+    # Keep only e2fsck/fsck.* and mke2fs/mkfs.* in e2fsprogs-bin
+    for ebin in "$ROOT"/nix/store/*-e2fsprogs-*-bin/bin "$ROOT"/nix/store/*-e2fsprogs-*-bin/sbin; do
+      [ -d "$ebin" ] && [ ! -L "$ebin" ] || continue
+      find "$ebin" -maxdepth 1 \( -type f -o -type l \) ! \( \
+        -name "e2fsck" -o -name "fsck*" -o -name "mke2fs" -o -name "mkfs*" \
       \) -delete 2>/dev/null || true
-    done
-    for pbin in "$ROOT"/nix/store/*-python3*/bin; do
-      [ -d "$pbin" ] && [ ! -L "$pbin" ] || continue
-      find "$pbin" -maxdepth 1 \( -type f -o -type l \) \( \
-        -name "idle*" -o -name "pydoc*" -o -name "2to3*" \
-        -o -name "python*-config" \
-      \) -delete 2>/dev/null || true
-    done
-    for pylib in "$ROOT"/nix/store/*-python3-*/lib/python3.*; do
-      [ -d "$pylib" ] && [ ! -L "$pylib" ] || continue
-      for sdir in sqlite3 unittest venv curses dbm xml xmlrpc; do
-        rm -rf "$pylib/$sdir"
-      done
-      if [ -d "$pylib/ctypes" ] && [ ! -L "$pylib/ctypes" ]; then
-        rm -rf "$pylib/ctypes/macholib"
-      fi
-      rm -f "$pylib/doctest.py" "$pylib/turtle.py" "$pylib/pydoc.py"
-      if [ -d "$pylib/__pycache__" ] && [ ! -L "$pylib/__pycache__" ]; then
-        rm -f \
-          "$pylib"/__pycache__/doctest.*.pyc \
-          "$pylib"/__pycache__/turtle.*.pyc \
-          "$pylib"/__pycache__/pydoc.*.pyc
-      fi
-      # Library modules are imported, not executed directly (e.g. cgi.py has #!/usr/local/bin/python)
-      find "$pylib" -type f -name "*.py" -exec chmod a-x {} + 2>/dev/null || true
     done
 
-    # Keep only common terminal definitions in ncurses terminfo (~9.5 MiB -> ~20 KiB)
-    for ti in "$ROOT"/nix/store/*/share/terminfo; do
-      [ -d "$ti" ] && [ ! -L "$ti" ] || continue
-      find "$ti" \( -type f -o -type l \) ! \( \
-        -name "xterm" -o -name "xterm-256color" -o -name "vt100" -o -name "vt102" \
-        -name "linux" -o -name "dumb" -o -name "ansi" \
-        -o -name "screen" -o -name "screen-256color" -o -name "tmux-256color" \
-      \) -delete 2>/dev/null || true
-      find "$ti" -type d -empty -delete 2>/dev/null || true
-    done
-
-    # 2. Populate standard FHS /bin, /sbin, /usr/bin, /usr/sbin symlinks
+    # 2. Populate standard FHS /bin, /sbin, /usr/bin, /usr/sbin symlinks (scanning
+    #    pruned $ROOT/nix/store so deleted binaries never leave dangling symlinks)
     link_bins() {
       src_dir=$1
       dst_dir=$2
-      [ -d "$src_dir" ] || return 0
-      for item in "$src_dir"/*; do
+      [ -d "$ROOT$src_dir" ] || return 0
+      for item in "$ROOT$src_dir"/*; do
         [ -e "$item" ] || [ -L "$item" ] || continue
         name=$(basename "$item")
-        ln -sfn "$item" "$ROOT/$dst_dir/$name"
+        ln -sfn "''${item#"$ROOT"}" "$ROOT/$dst_dir/$name"
       done
     }
 
@@ -261,9 +221,6 @@ pkgs.stdenvNoCC.mkDerivation {
     link_bins "${arm.busybox}/bin" "bin"
     link_bins "${arm.busybox}/sbin" "sbin"
     ln -sfn "${arm.busybox}/bin/busybox" "$ROOT/bin/busybox"
-
-    # s6 supervision binaries (s6-svscan, s6-supervise, s6-svc, s6-svstat, ...)
-    link_bins "${s6Pkg}/bin" "bin"
 
     # Core daemons & system tools
     link_bins "${dropbearPkg}/bin" "usr/bin"
@@ -277,11 +234,6 @@ pkgs.stdenvNoCC.mkDerivation {
     link_bins "${fwEnvTools}/sbin" "sbin"
     ln -sfn /sbin/fw_printenv "$ROOT/usr/sbin/fw_printenv"
     ln -sfn /sbin/fw_setenv "$ROOT/usr/sbin/fw_setenv"
-
-    # Python 3.12 runtime (for Klipper, Moonraker, and scripts)
-    ln -sfn "${pythonEnv}/bin/python3" "$ROOT/usr/bin/python3"
-    ln -sfn "${pythonEnv}/bin/python3" "$ROOT/usr/bin/python"
-    ln -sfn /usr/bin/python3 "$ROOT/usr/bin/env-python3"
 
     # Common PATH compatibility symlinks (some upstream scripts expect /usr/bin/taskset, /usr/sbin/ntpd, etc.)
     for util in taskset awk sed grep env tr cut head tail sort uniq wc readlink pidof killall nice; do
@@ -301,14 +253,14 @@ pkgs.stdenvNoCC.mkDerivation {
     fi
 
     # 3. Standard /lib loader & shared library symlinks for prebuilt ARMv7 binaries
-    #    (HelixScreen /mnt/UDISK/helixscreen/bin/helix-screen + Klipper c_helper.so)
+    #    (scanning pruned $ROOT/nix/store so stripped lib*san/libitm/libatomic never dangle)
     link_libs() {
       src_dir=$1
-      [ -d "$src_dir" ] || return 0
-      for so in "$src_dir"/*.so*; do
+      [ -d "$ROOT$src_dir" ] || return 0
+      for so in "$ROOT$src_dir"/*.so*; do
         [ -e "$so" ] || [ -L "$so" ] || continue
         name=$(basename "$so")
-        ln -sfn "$so" "$ROOT/lib/$name"
+        ln -sfn "''${so#"$ROOT"}" "$ROOT/lib/$name"
       done
     }
     link_libs "${arm.glibc}/lib"
@@ -324,73 +276,16 @@ pkgs.stdenvNoCC.mkDerivation {
     chmod -R u+w "$ROOT/opt/k2-openklipper"
     cp -a "${helixscreen}" "$ROOT/opt/helixscreen"
     chmod -R u+w "$ROOT/opt/helixscreen"
+    # helix_print is implemented natively inside pure-Rust k2raker; drop legacy Python plugin dir.
+    rm -rf "$ROOT/opt/helixscreen/moonraker-plugin"
     # Preserve epoch @1 on HelixScreen ui_xml so theme_token_scan's racy-stat guard
     # trusts cached XML parses on pass 1 even on offline cold boot before NTP syncs.
     find "$ROOT/opt/helixscreen/ui_xml" -exec touch -h -d "@1" {} +
 
-    # Pre-bake architecture-independent Python 3.12 Jinja2 template bytecode for all
-    # shipped G-code macros (~12.1s faster klippy.py _read_config() on Cortex-A7).
-    "${hostJinjaPython}/bin/python3" - "$ROOT" <<'PY'
-import configparser, glob, os, sys
-root = sys.argv[1]
-klippy_dir = os.path.join(root, "opt/k2-openklipper/klippy")
-sys.path.insert(0, klippy_dir)
-import configfile
-from extras import gcode_macro
-
-reader = configfile.ConfigFileReader()
-scripts = {"TURN_OFF_HEATERS\nM84", ""}
-cfg_globs = [
-    os.path.join(root, "opt/k2-openklipper/config/**/*.cfg"),
-    os.path.join(root, "opt/helixscreen/config.ro/klipper_includes/**/*.cfg"),
-]
-for pattern in cfg_globs:
-    for cfg in sorted(glob.glob(pattern, recursive=True)):
-        data = reader.read_config_file(cfg)
-        fc = reader._create_fileconfig()
-        buf = []
-        for line in data.split("\n"):
-            pos = line.find("#")
-            if pos >= 0:
-                line = line[:pos]
-            mo = configparser.RawConfigParser.SECTCRE.match(line)
-            header = mo and mo.group("header")
-            if header and header.startswith("include "):
-                reader.append_fileconfig(fc, "\n".join(buf), cfg)
-                del buf[:]
-            else:
-                buf.append(line)
-        reader.append_fileconfig(fc, "\n".join(buf), cfg)
-        for sec in fc.sections():
-            for opt in fc.options(sec):
-                if opt == "gcode" or opt.endswith("_gcode") or opt == "text":
-                    scripts.add(fc.get(sec, opt))
-
-cache_dir = os.path.join(klippy_dir, ".jinja-cache")
-written = gcode_macro.prebake_jinja_cache(cache_dir, scripts)
-if written < 100:
-    sys.exit(f"ERROR: expected >= 100 pre-baked Jinja2 macro templates, got {written}")
-print(f"Pre-baked {written} Jinja2 G-code macro templates into {cache_dir}")
-PY
-
-    # Pre-compile Python 3.12 PEP 552 unchecked-hash .pyc bytecode into read-only
-    # SquashFS so Klipper skips runtime AST parsing/compilation on Cortex-A7
-    # (and never invalidates due to SquashFS/RTC timestamps).
-    "${arm.buildPackages.python312}/bin/python3" -m compileall -q -j "$NIX_BUILD_CORES" \
-      --invalidation-mode=unchecked-hash \
-      "$ROOT/opt/k2-openklipper/klippy"
-    # Strip executable bit from legacy Python 2 interactive debug script
-    chmod a-x "$ROOT/opt/k2-openklipper/klippy/console.py" 2>/dev/null || true
     # Keep empty docs/ dir so k2raker file_manager registers it with zero warnings (0 bytes)
     mkdir -p "$ROOT/opt/k2-openklipper/docs"
-    # Ensure cross-compiled c_helper.so is never older than chelper C sources
-    # (prevents Klipper from attempting an on-printer gcc rebuild when RTC reads 1970)
-    if [ -f "$ROOT/opt/k2-openklipper/klippy/chelper/c_helper.so" ]; then
-      touch -d "2026-01-01 00:00:00 UTC" "$ROOT/opt/k2-openklipper/klippy/chelper"/* 2>/dev/null || true
-      touch -d "2026-01-02 00:00:00 UTC" "$ROOT/opt/k2-openklipper/klippy/chelper/c_helper.so"
-    fi
     # Convenience symlinks for multi-call static Rust k2bin & daemons
-    for bin_rel in k2bin/k2bin k2cam/k2cam k2busd/k2busd k2gcode/k2gcode k2pa/k2pa k2raker/k2raker k2vision/k2vision; do
+    for bin_rel in k2bin/k2bin k2init/k2init k2klippy/k2klippy k2cam/k2cam k2busd/k2busd k2gcode/k2gcode k2pa/k2pa k2raker/k2raker k2vision/k2vision; do
       if [ -x "$ROOT/opt/k2-openklipper/$bin_rel" ]; then
         bname=$(basename "$bin_rel")
         ln -sfn "/opt/k2-openklipper/$bin_rel" "$ROOT/usr/bin/$bname"
@@ -399,10 +294,15 @@ PY
     if [ -x "$ROOT/opt/k2-openklipper/k2gcode/k2gcode" ]; then
       ln -sfn "/opt/k2-openklipper/k2gcode/k2gcode" "$ROOT/usr/bin/preprocess-cancellation"
     fi
+    # Multi-call k2init (PID-1 supervisor + s6-svc/s6-svstat/systemctl) & k2klippy symlinks
+    for init_app in k2init s6-svscan s6-svc s6-svstat; do
+      ln -sfn /opt/k2-openklipper/k2bin/k2bin "$ROOT/bin/$init_app"
+    done
+    ln -sfn /opt/k2-openklipper/k2bin/k2bin "$ROOT/usr/bin/systemctl"
+    ln -sfn /opt/k2-openklipper/k2bin/k2bin "$ROOT/usr/bin/k2klippy"
 
-    # 5. Install K2OS init, s6 service definitions, shims, and configuration
+    # 5. Install K2OS init, service definitions, power/hotplug helpers, and configuration
     install -Dm755 "${osDir}/init" "$ROOT/init"
-    ln -sfn "${systemctlBin}/bin/systemctl" "$ROOT/usr/bin/systemctl"
     install -Dm755 "${osDir}/bin/k2-power" "$ROOT/usr/libexec/k2-power"
     ln -sfn /usr/libexec/k2-power "$ROOT/sbin/reboot"
     ln -sfn /usr/libexec/k2-power "$ROOT/sbin/poweroff"
@@ -492,7 +392,6 @@ EOF
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 export HOME="/root"
 export TERM="''${TERM:-xterm}"
-export SSL_CERT_FILE="/etc/ssl/certs/ca-bundle.crt"
 if [ -r /etc/TZ ]; then
     TZ=$(head -n 1 /etc/TZ 2>/dev/null || true)
     [ -n "$TZ" ] && export TZ
@@ -503,10 +402,11 @@ done
 EOF
 
     cat <<'EOF' > "$ROOT/etc/sysctl.d/99-k2-openklipper.conf"
-# K2-OpenKlipper OS eMMC wear reduction & zram tuning
+# K2-OpenKlipper OS eMMC wear reduction, zram tuning, & low-jitter VM shepherd interval
 vm.dirty_writeback_centisecs=3000
 vm.dirty_expire_centisecs=6000
-vm.swappiness=60
+vm.swappiness=10
+vm.stat_interval=10
 
 # Dual-NIC (eth0 + wlan0) same-subnet ARP isolation & automatic linkdown failover
 net.ipv4.conf.all.arp_ignore=1
@@ -529,18 +429,9 @@ video[0-9]+ 0:0 660 */usr/libexec/k2-v4l-hotplug
 sd[a-z][0-9]* 0:0 660 */usr/libexec/k2-usb-mount
 EOF
 
-    # TLS root certificates for HTTPS (Moonraker / Python)
-    ln -sfn "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt" "$ROOT/etc/ssl/certs/ca-bundle.crt"
-    ln -sfn "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt" "$ROOT/etc/ssl/certs/ca-certificates.crt"
-
-    # Symlink /usr/share/zoneinfo to tzdata already in Python's closure (0 extra bytes)
-    for zd in "$ROOT"/nix/store/*-tzdata-*/share/zoneinfo; do
-      if [ -d "$zd" ]; then
-        mkdir -p "$ROOT/usr/share"
-        ln -sfn "''${zd#"$ROOT"}" "$ROOT/usr/share/zoneinfo"
-        break
-      fi
-    done
+    # Deduplicate tzdata (3.22 MiB): reuse HelixScreen's bundled IANA zoneinfo tree
+    mkdir -p "$ROOT/usr/share"
+    ln -sfn /opt/helixscreen/assets/zoneinfo "$ROOT/usr/share/zoneinfo"
 
     ${pkgs.lib.optionalString (authorizedKeys != "") ''
       printf '%s\n' ${pkgs.lib.escapeShellArg authorizedKeys} > "$ROOT/etc/dropbear/authorized_keys"
@@ -621,22 +512,26 @@ for dead in unreferenced:
     print(f"GC swept unreferenced /nix/store/{dead}")
 print(f"Store GC kept {len(reachable)} paths, swept {len(unreferenced)} unreferenced paths.")
 
-# 6b. Verify required entrypoints, /lib ABI, EVERY ELF's PT_INTERP + DT_NEEDED, and EVERY executable shebang
+# 6b. Verify required entrypoints, /lib ABI, Zero-Python/Zero-Bloat store invariants,
+#     EVERY ELF's PT_INTERP + DT_NEEDED, and EVERY executable shebang
 check_bins = [
     "bin/busybox",
+    "bin/k2init",
     "bin/s6-svscan",
-    "bin/s6-supervise",
+    "bin/s6-svc",
+    "bin/s6-svstat",
     "usr/bin/systemctl",
+    "usr/bin/k2klippy",
     "usr/sbin/dropbear",
     "usr/sbin/wpa_supplicant",
+    "usr/sbin/wpa_cli",
     "usr/sbin/iw",
     "sbin/e2fsck",
+    "sbin/mke2fs",
     "sbin/fw_printenv",
-    "usr/bin/python3",
-    "opt/k2-openklipper/klippy/chelper/c_helper.so",
-    "opt/k2-openklipper/k2fast/libk2fast.so",
-    "opt/k2-openklipper/k2prtouch/libk2prtouch.so",
     "opt/k2-openklipper/k2bin/k2bin",
+    "opt/k2-openklipper/k2init/k2init",
+    "opt/k2-openklipper/k2klippy/k2klippy",
     "opt/k2-openklipper/k2cam/k2cam",
     "opt/k2-openklipper/k2busd/k2busd",
     "opt/k2-openklipper/k2gcode/k2gcode",
@@ -648,23 +543,89 @@ check_bins = [
 ]
 
 def resolve_in_root(p):
-    cur = p if p.startswith("/") else ("/" + p)
-    for _ in range(24):
-        full = os.path.join(root, cur.lstrip("/"))
+    parts = [seg for seg in p.split("/") if seg and seg != "."]
+    cur = "/"
+    hops = 0
+    while parts:
+        seg = parts.pop(0)
+        if seg == "..":
+            cur = os.path.dirname(cur)
+            continue
+        nxt = os.path.normpath(os.path.join(cur, seg))
+        full = os.path.join(root, nxt.lstrip("/"))
         if os.path.islink(full):
+            hops += 1
+            if hops > 32:
+                break
             t = os.readlink(full)
+            t_parts = [s for s in t.split("/") if s and s != "."]
             if t.startswith("/"):
-                cur = t
-            else:
-                cur = os.path.normpath(os.path.join(os.path.dirname(cur), t))
+                cur = "/"
+            parts = t_parts + parts
         else:
-            return full
+            cur = nxt
     return os.path.join(root, cur.lstrip("/"))
 
 for rel in check_bins:
     fp = resolve_in_root("/" + rel)
     if not os.path.isfile(fp):
         sys.exit(f"ERROR: required binary missing from rootfs: /{rel} -> {fp}")
+
+if not os.path.isfile(resolve_in_root("/usr/share/zoneinfo/America/New_York")):
+    sys.exit("ERROR: /usr/share/zoneinfo/America/New_York missing from rootfs!")
+
+for wbin in ("usr/sbin/wpa_supplicant", "usr/sbin/wpa_cli"):
+    wfp = resolve_in_root("/" + wbin)
+    wdyn = subprocess.check_output(["readelf", "-d", wfp], text=True)
+    if "libssl" in wdyn or "libcrypto" in wdyn:
+        sys.exit(f"ERROR: /{wbin} unexpectedly links OpenSSL:\n{wdyn}")
+
+banned_store_prefixes = (
+    "python",
+    "bash",
+    "openssl",
+    "s6-",
+    "execline",
+    "skalibs",
+    "k2-systemctl",
+    "nginx",
+    "iproute2",
+    "sqlite",
+    "tzdata",
+    "nss-cacert",
+    "libffi",
+    "bzip2",
+    "xz",
+    "mailcap",
+    "ncurses",
+    "readline",
+    "gdbm",
+    "expat",
+    "mpdecimal",
+)
+for rem in sorted(os.listdir(store_root)):
+    pkg_name = rem[33:] if (len(rem) > 33 and rem[32] == "-") else rem
+    for banned in banned_store_prefixes:
+        if pkg_name.startswith(banned) or f"-{banned}" in rem:
+            sys.exit(f"ERROR: banned/retired package remained in /nix/store after GC: {rem} (matched {banned!r})")
+
+for dp, _dns, fns in os.walk(root):
+    for fn in fns:
+        if fn.endswith((".py", ".pyc", ".pyo")):
+            vpy = "/" + os.path.relpath(os.path.join(dp, fn), root)
+            sys.exit(f"ERROR: Python file remained in zero-Python rootfs: {vpy}")
+
+for chk_sub in ("bin", "sbin", "usr", "lib", "opt"):
+    for dp, dns, fns in os.walk(os.path.join(root, chk_sub)):
+        for name in list(dns) + fns:
+            lp = os.path.join(dp, name)
+            if os.path.islink(lp):
+                raw_target = os.readlink(lp)
+                if raw_target.startswith(("/run/", "/tmp/", "/mnt/", "/var/", "/dev/", "/proc/", "/sys/")):
+                    continue
+                vlink = "/" + os.path.relpath(lp, root)
+                if not os.path.exists(resolve_in_root(vlink)):
+                    sys.exit(f"ERROR: dangling symlink in rootfs: {vlink} -> {raw_target}")
 
 # Verify standard /lib loader + C++ runtime for prebuilt HelixScreen
 for req_lib in ("ld-linux-armhf.so.3", "libc.so.6", "libm.so.6", "libpthread.so.0", "libstdc++.so.6", "libgcc_s.so.1"):

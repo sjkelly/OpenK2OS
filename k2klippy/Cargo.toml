@@ -1,0 +1,22 @@
+[package]
+name = "k2klippy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-Rust Klipper host daemon for Creality K2 / K2 Plus"
+
+[dependencies]
+bytes = "1"
+flate2 = "1.1"
+k2busd = { path = "../k2busd" }
+k2chelper = { path = "../k2chelper", features = ["std"] }
+k2fast = { path = "../k2fast", features = ["std"] }
+k2pa = { path = "../k2pa" }
+k2prtouch = { path = "../k2prtouch", features = ["std"] }
+k2vision = { path = "../k2vision" }
+libc = "0.2"
+memchr = "2"
+rustc-hash = "2"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+slab = "0.4"

@@ -96,8 +96,7 @@ case "$LOG_REAL" in
 esac
 
 rm -f /tmp/klippy_uds
-exec taskset 0x2 /usr/bin/python3 \
-    "$BUNDLE/klippy/klippy.py" \
+exec taskset 0x2 "$BUNDLE/k2klippy/k2klippy" \
     "$CONF/printer.cfg" \
     -l "$PDATA/logs/klippy.log" \
     -a /tmp/klippy_uds

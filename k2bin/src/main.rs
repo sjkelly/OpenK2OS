@@ -7,12 +7,19 @@ const SUPPORTED_APPLETS: &[&str] = &[
     "k2busd",
     "k2cam",
     "k2gcode",
+    "k2init",
+    "k2klippy",
     "k2pa",
     "k2raker",
     "k2vision",
+    "klippy",
     "moonraker",
     "preprocess-cancellation",
     "preprocess_cancellation",
+    "s6-svc",
+    "s6-svscan",
+    "s6-svstat",
+    "systemctl",
 ];
 
 fn applet_basename(arg0: &str) -> &str {
@@ -37,6 +44,8 @@ APPLETS:
   k2busd                    RS485 closed-loop motor & CFS bus daemon and CLI
   k2cam                     V4L2 H.264 to WebRTC (WHEP) camera streamer
   k2gcode                   Streaming G-code object preprocessor, metadata & thumbnail extractor
+  k2init (s6-*/systemctl)   PID 1 supervisor and service control CLI
+  k2klippy (klippy)         Pure-Rust Klipper host daemon
   k2pa                      Pressure advance & input shaper calibration math CLI
   k2raker (moonraker)       Moonraker API 1.4.0 server, Mainsail UI host & /webcam/ proxy
   k2vision                  Nozzle-camera capture & optical PA/Flow/Focus/Offset calibration
@@ -114,6 +123,10 @@ fn dispatch_args(mut args: Vec<String>, update_comm: bool) -> i32 {
         "k2gcode" | "preprocess-cancellation" | "preprocess_cancellation" => {
             k2gcode::cli_main_args(args)
         }
+        "k2init" | "s6-svscan" | "s6-svc" | "s6-svstat" | "systemctl" => {
+            k2init::cli_main_args(args)
+        }
+        "k2klippy" | "klippy" => k2klippy::cli_main_args(args),
         "k2pa" => k2pa::cli_main_args(args),
         "k2raker" | "moonraker" => k2raker::cli_main_args(args),
         "k2vision" => k2vision::cli_main_args(args),

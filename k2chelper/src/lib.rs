@@ -1,11 +1,11 @@
 //! `k2chelper`: Zero-dependency `#![no_std]` pure-Rust replacement for Klipper's
 //! `c_helper.so` optimized for Creality K2 / K2 Plus (`CPU1`).
 
-#![cfg_attr(all(not(test), panic = "abort"), no_std)]
+#![cfg_attr(all(not(test), not(feature = "std"), panic = "abort"), no_std)]
 
 extern crate alloc;
 
-#[cfg(all(not(test), panic = "abort"))]
+#[cfg(all(not(test), not(feature = "std"), panic = "abort"))]
 mod rt {
     use core::alloc::{GlobalAlloc, Layout};
     use core::panic::PanicInfo;
@@ -74,5 +74,8 @@ pub use pyhelper::*;
 pub use serialqueue::*;
 pub use stepcompress::*;
 pub use steppersync::*;
+pub use sys::{
+    enable_realtime, k2chelper_enable_realtime, RT_MLOCKALL_OK, RT_SCHED_FIFO_OK,
+};
 pub use trapq::*;
 pub use trdispatch::*;

@@ -1,11 +1,11 @@
 //! `k2fast`: `#![no_std]` CFFI motion, arc, bed-mesh, G-code parser, and
 //! lookahead accelerator for Klipper on Creality K2 / K2 Plus (`CPU1`).
 
-#![cfg_attr(all(not(test), panic = "abort"), no_std)]
+#![cfg_attr(all(not(test), not(feature = "std"), panic = "abort"), no_std)]
 
 extern crate alloc;
 
-#[cfg(all(not(test), panic = "abort"))]
+#[cfg(all(not(test), not(feature = "std"), panic = "abort"))]
 mod rt {
     use core::alloc::{GlobalAlloc, Layout};
     use core::panic::PanicInfo;

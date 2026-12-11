@@ -147,91 +147,156 @@ def run_ssh(host: str, user: str, port: int, script: str, stdin_path: Path | Non
 
 
 PROBE_SCRIPT = r"""
-PY=$(command -v python3 2>/dev/null || echo /usr/share/klippy-env/bin/python3)
-"$PY" - <<'PY'
-import json, os, subprocess, urllib.request
+PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+export PATH
+sec() { printf '\n<<<OKL_PROBE:%s>>>\n' "$1"; }
 
-def sh(c):
-    try:
-        return subprocess.check_output(c, shell=True, stderr=subprocess.DEVNULL, text=True).strip()
-    except Exception:
-        return ""
+sec OS_RELEASE
+cat /etc/os-release 2>/dev/null || true
+sec UNAME_R
+uname -r 2>/dev/null || true
+sec PID1
+cat /proc/1/comm 2>/dev/null || true
+sec CMDLINE
+cat /proc/cmdline 2>/dev/null || true
+sec MOUNTS
+cat /proc/mounts 2>/dev/null || true
+sec BOOT_NORMAL
+fw_printenv -n boot_normal 2>/dev/null || true
+sec BOOT_SAFE
+fw_printenv -n boot_safe 2>/dev/null || true
+sec BY_NAME
+for n in bootA bootB rootfsA rootfsB; do
+  if [ -e "/dev/by-name/$n" ]; then
+    printf '%s=%s\n' "$n" "$(readlink -f "/dev/by-name/$n" 2>/dev/null || true)"
+  else
+    printf '%s=\n' "$n"
+  fi
+done
+sec FLAGS
+for kv in \
+  "has_brcm_fw:/mnt/UDISK/firmware/brcm/brcmfmac43456-sdio.bin" \
+  "has_board_id:/mnt/UDISK/.system/board-identity" \
+  "has_k2os_shadow:/overlay/k2os/upper/shadow" \
+  "has_k2os_tz:/overlay/k2os/upper/TZ"; do
+  k=${kv%%:*}
+  p=${kv#*:}
+  if [ -f "$p" ]; then
+    printf '%s=1\n' "$k"
+  else
+    printf '%s=0\n' "$k"
+  fi
+done
+sec S6_SVCS
+if [ -d /run/service ]; then
+  for name in klipper moonraker k2cam k2busd helixscreen dropbear net-eth0 net-wlan0 ntpd; do
+    if [ -d "/run/service/$name" ]; then
+      st=$(s6-svstat "/run/service/$name" 2>/dev/null || echo "unknown")
+      printf '%s:%s\n' "$name" "$st"
+    fi
+  done
+fi
+sec MR_7126_PS
+wget -T 2 -qO- "http://127.0.0.1:7126/printer/objects/query?print_stats" 2>/dev/null || true
+sec MR_7126_INFO
+wget -T 2 -qO- "http://127.0.0.1:7126/server/info" 2>/dev/null || true
+sec MR_7125_PS
+wget -T 2 -qO- "http://127.0.0.1:7125/printer/objects/query?print_stats" 2>/dev/null || true
+sec MR_7125_INFO
+wget -T 2 -qO- "http://127.0.0.1:7125/server/info" 2>/dev/null || true
+sec UI_4409
+if wget -T 2 -qO /dev/null "http://127.0.0.1:4409/" 2>/dev/null; then
+  echo 1
+else
+  echo 0
+fi
+sec END
+"""
 
-os_id = ""
-try:
-    for ln in open("/etc/os-release"):
+
+def parse_probe_output(raw: str) -> dict:
+    sections: dict[str, str] = {}
+    parts = re.split(r"(?:^|\n)<<<OKL_PROBE:([A-Z0-9_]+)>>>\n", raw)
+    for idx in range(1, len(parts) - 1, 2):
+        sections[parts[idx]] = parts[idx + 1]
+
+    os_id = ""
+    for ln in sections.get("OS_RELEASE", "").splitlines():
         if ln.startswith("ID="):
             os_id = ln.split("=", 1)[1].strip().strip('"')
-except Exception:
-    pass
 
-print_state = "unknown"
-klippy_state = "unknown"
-mr_warnings = None
-mr_failed = None
-for port in (7126, 7125):
-    try:
-        ps = json.load(urllib.request.urlopen(f"http://127.0.0.1:{port}/printer/objects/query?print_stats", timeout=2))
-        print_state = ps["result"]["status"]["print_stats"]["state"]
-        si = json.load(urllib.request.urlopen(f"http://127.0.0.1:{port}/server/info", timeout=2))["result"]
-        klippy_state = si.get("klippy_state", "unknown")
-        mr_warnings = si.get("warnings", [])
-        mr_failed = si.get("failed_components", [])
-        break
-    except Exception:
-        pass
+    print_state = "unknown"
+    klippy_state = "unknown"
+    mr_warnings = None
+    mr_failed = None
+    for port in ("7126", "7125"):
+        ps_raw = sections.get(f"MR_{port}_PS", "").strip()
+        si_raw = sections.get(f"MR_{port}_INFO", "").strip()
+        if not ps_raw or not si_raw:
+            continue
+        try:
+            ps = json.loads(ps_raw)
+            si = json.loads(si_raw)["result"]
+            print_state = ps["result"]["status"]["print_stats"]["state"]
+            klippy_state = si.get("klippy_state", "unknown")
+            mr_warnings = si.get("warnings", [])
+            mr_failed = si.get("failed_components", [])
+            break
+        except Exception:
+            continue
 
-ui_4409_ok = True
-if os_id == "k2os":
-    ui_4409_ok = False
-    try:
-        with urllib.request.urlopen("http://127.0.0.1:4409/", timeout=2) as r_ui:
-            ui_4409_ok = (r_ui.status == 200)
-    except Exception:
-        pass
+    ui_4409_ok = True
+    if os_id == "k2os":
+        ui_4409_ok = sections.get("UI_4409", "").strip() == "1"
 
-s6_down = []
-if os.path.isdir("/run/service"):
-    for name in ("klipper", "moonraker", "k2cam", "k2busd", "helixscreen", "dropbear", "net-eth0", "net-wlan0", "ntpd"):
-        p = f"/run/service/{name}"
-        if os.path.isdir(p):
-            st = sh(f"s6-svstat {p}")
-            if not st.startswith("up "):
-                s6_down.append(f"{name}:{st}")
+    s6_down = []
+    for ln in sections.get("S6_SVCS", "").splitlines():
+        ln = ln.strip()
+        if not ln or ":" not in ln:
+            continue
+        name, st = ln.split(":", 1)
+        if not st.startswith("up "):
+            s6_down.append(f"{name}:{st}")
 
-out = {
-    "os_id": os_id,
-    "uname_r": sh("uname -r"),
-    "pid1": open("/proc/1/comm").read().strip() if os.path.isfile("/proc/1/comm") else "",
-    "cmdline": open("/proc/cmdline").read().strip(),
-    "mounts": open("/proc/mounts").read(),
-    "print_state": print_state,
-    "klippy_state": klippy_state,
-    "mr_warnings": mr_warnings,
-    "mr_failed": mr_failed,
-    "ui_4409_ok": ui_4409_ok,
-    "s6_down": s6_down,
-    "boot_normal": sh("fw_printenv -n boot_normal"),
-    "boot_safe": sh("fw_printenv -n boot_safe"),
-    "by_name": {
-        n: os.path.realpath(f"/dev/by-name/{n}") if os.path.exists(f"/dev/by-name/{n}") else ""
-        for n in ("bootA", "bootB", "rootfsA", "rootfsB")
-    },
-    "has_brcm_fw": os.path.isfile("/mnt/UDISK/firmware/brcm/brcmfmac43456-sdio.bin"),
-    "has_board_id": os.path.isfile("/mnt/UDISK/.system/board-identity"),
-    "has_k2os_shadow": os.path.isfile("/overlay/k2os/upper/shadow"),
-    "has_k2os_tz": os.path.isfile("/overlay/k2os/upper/TZ"),
-}
-print(json.dumps(out))
-PY
-"""
+    by_name: dict[str, str] = {"bootA": "", "bootB": "", "rootfsA": "", "rootfsB": ""}
+    for ln in sections.get("BY_NAME", "").splitlines():
+        if "=" in ln:
+            k, v = ln.split("=", 1)
+            by_name[k.strip()] = v.strip()
+
+    flags: dict[str, bool] = {}
+    for ln in sections.get("FLAGS", "").splitlines():
+        if "=" in ln:
+            k, v = ln.split("=", 1)
+            flags[k.strip()] = v.strip() == "1"
+
+    return {
+        "os_id": os_id,
+        "uname_r": sections.get("UNAME_R", "").strip(),
+        "pid1": sections.get("PID1", "").strip(),
+        "cmdline": sections.get("CMDLINE", "").strip(),
+        "mounts": sections.get("MOUNTS", ""),
+        "print_state": print_state,
+        "klippy_state": klippy_state,
+        "mr_warnings": mr_warnings,
+        "mr_failed": mr_failed,
+        "ui_4409_ok": ui_4409_ok,
+        "s6_down": s6_down,
+        "boot_normal": sections.get("BOOT_NORMAL", "").strip(),
+        "boot_safe": sections.get("BOOT_SAFE", "").strip(),
+        "by_name": by_name,
+        "has_brcm_fw": flags.get("has_brcm_fw", False),
+        "has_board_id": flags.get("has_board_id", False),
+        "has_k2os_shadow": flags.get("has_k2os_shadow", False),
+        "has_k2os_tz": flags.get("has_k2os_tz", False),
+    }
 
 
 def probe_printer(host: str, user: str, port: int) -> dict:
     res = run_ssh(host, user, port, PROBE_SCRIPT)
     if res.returncode != 0:
         raise RuntimeError(f"SSH probe failed (rc={res.returncode}): {res.stderr.strip()}")
-    return json.loads(res.stdout)
+    return parse_probe_output(res.stdout)
 
 
 SSH_KEY_RE = re.compile(

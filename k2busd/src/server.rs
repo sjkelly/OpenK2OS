@@ -257,6 +257,7 @@ pub fn serve<T: BusTransport + Send + 'static>(
         .name("k2busd-mon".to_string())
         .stack_size(CLIENT_STACK_BYTES)
         .spawn(move || {
+            let _ = crate::serial::try_set_current_thread_fifo(crate::serial::RS485_FIFO_PRIORITY);
             run_monitor_loop(mon_bus, mon_stop, verbose);
         })?;
 
@@ -312,6 +313,9 @@ pub fn serve<T: BusTransport + Send + 'static>(
                             .stack_size(CLIENT_STACK_BYTES)
                             .spawn(move || {
                                 let _g = guard;
+                                let _ = crate::serial::try_set_current_thread_fifo(
+                                    crate::serial::RS485_FIFO_PRIORITY,
+                                );
                                 handle_client(stream, bus_cl, stop_fd, stop_cl, verbose);
                             });
                         match spawn {

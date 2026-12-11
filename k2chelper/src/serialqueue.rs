@@ -949,6 +949,7 @@ unsafe extern "C" fn command_event(data: *mut u8, eventtime: f64) -> f64 {
 unsafe extern "C" fn background_thread(data: *mut u8) -> *mut u8 {
     let sq = data as *mut SerialQueue;
     let _ = set_thread_name((*sq).name.as_ptr() as *const _);
+    let _ = sys::try_set_current_thread_fifo(80);
     pollreactor_run(*(*sq).pr.get());
     if (*sq).serial_fd_type == SQT_DEBUGFILE {
         #[allow(unused_unsafe)]
@@ -1070,6 +1071,9 @@ pub unsafe extern "C" fn serialqueue_alloc(
     fd_set_non_blocking(serial_fd);
     fd_set_non_blocking(pipe_fds[0]);
     fd_set_non_blocking(pipe_fds[1]);
+    if fd_type != SQT_DEBUGFILE {
+        sys::configure_mcu_tty_realtime(serial_fd);
+    }
 
     let r_tx = sys::pthread_mutex_init((*sq).tx_lock.get(), ptr::null());
     let r_lk = sys::pthread_mutex_init((*sq).lock.get(), ptr::null());

@@ -696,6 +696,8 @@ dependencies = [
  "k2busd",
  "k2cam",
  "k2gcode",
+ "k2init",
+ "k2klippy",
  "k2pa",
  "k2raker",
  "k2vision",
@@ -738,6 +740,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "k2init"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
+name = "k2klippy"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "flate2",
+ "k2busd",
+ "k2chelper",
+ "k2fast",
+ "k2pa",
+ "k2prtouch",
+ "k2vision",
+ "libc",
+ "memchr",
+ "rustc-hash",
+ "serde",
+ "serde_json",
+ "slab",
+]
+
+[[package]]
 name = "k2pa"
 version = "0.1.0"
 dependencies = [
@@ -756,6 +785,7 @@ dependencies = [
  "bytes",
  "data-encoding",
  "fastrand",
+ "flate2",
  "k2busd",
  "k2gcode",
  "libc",

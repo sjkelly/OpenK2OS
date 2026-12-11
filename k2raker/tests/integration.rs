@@ -775,6 +775,268 @@ fn full_stack_mainsail_helixscreen_orcaslicer_klippy_and_history_e2e() {
 }
 
 #[test]
+fn gz_only_mainsail_sendfile_transparent_gunzip_fallback_and_large_stream_dontneed_e2e() {
+    use flate2::read::GzDecoder;
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+
+    let gzip_bytes = |plain: &[u8]| -> Vec<u8> {
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(plain).unwrap();
+        enc.finish().unwrap()
+    };
+
+    let tmp = std::env::temp_dir().join(format!("k2raker-gz-only-e2e-{}", fastrand::u64(..)));
+    let pdata = tmp.join("pdata");
+    let ui_dir = tmp.join("mainsail_gz_only");
+    fs::create_dir_all(pdata.join("config")).unwrap();
+    fs::create_dir_all(pdata.join("gcodes")).unwrap();
+    fs::create_dir_all(ui_dir.join("assets")).unwrap();
+    fs::create_dir_all(ui_dir.join("fonts")).unwrap();
+    fs::write(tmp.join("outside.txt"), b"FORBIDDEN").unwrap();
+
+    // Write ONLY `.gz` files for compressible assets (NO uncompressed `index.html`, `app.js`, or `.version`!)
+    let plain_index = b"<!doctype html><html><head><title>Mainsail</title></head><body>gz-only spa</body></html>";
+    let gz_index = gzip_bytes(plain_index);
+    fs::write(ui_dir.join("index.html.gz"), &gz_index).unwrap();
+    assert!(!ui_dir.join("index.html").exists());
+
+    let plain_ver = b"2.18.2-hark.3\n";
+    fs::write(ui_dir.join(".version.gz"), gzip_bytes(plain_ver)).unwrap();
+    assert!(!ui_dir.join(".version").exists());
+
+    // Build a >300 KiB `.gz` bundle (pseudo-random incompressible JS comment payload so `.gz` itself
+    // exceeds `256 KiB` and exercises multi-chunk `sendfile(2)` + `POSIX_FADV_DONTNEED`!)
+    let mut plain_js = b"export const HARK_MAINSAIL = 1;\n/*".to_vec();
+    let mut rng_state = 0x9E37_79B9_7F4A_7C15u64;
+    for _ in 0..(450 * 1024) {
+        rng_state ^= rng_state << 13;
+        rng_state ^= rng_state >> 7;
+        rng_state ^= rng_state << 17;
+        plain_js.push(b'A' + ((rng_state as u8) % 57));
+    }
+    plain_js.extend_from_slice(b"*/\n");
+    let gz_js = gzip_bytes(&plain_js);
+    assert!(gz_js.len() > 256 * 1024, "gz_js.len()={}", gz_js.len());
+    fs::write(ui_dir.join("assets/app.js.gz"), &gz_js).unwrap();
+    assert!(!ui_dir.join("assets/app.js").exists());
+
+    // Also include an uncompressed binary font asset (`sendfile` + `Range` byte-range path)
+    let raw_woff2 = b"WOFF2_BINARY_FONT_0123456789ABCDEF";
+    fs::write(ui_dir.join("fonts/inter.woff2"), raw_woff2).unwrap();
+
+    // Also write a >300 KiB G-code file in `gcodes/` to test `sendfile` + `Range` + `POSIX_FADV_DONTNEED`
+    let large_gcode: Vec<u8> = "G1 X100.000 Y100.000 E0.050 F12000\n"
+        .as_bytes()
+        .iter()
+        .copied()
+        .cycle()
+        .take(320 * 1024)
+        .collect();
+    fs::write(pdata.join("gcodes/big_plate.gcode"), &large_gcode).unwrap();
+
+    let listener = k2raker::http::bind_reuseaddr_listener("127.0.0.1", 0).unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let mut cfg = MoonrakerConfig::default();
+    cfg.server.host = "127.0.0.1".to_string();
+    cfg.server.port = addr.port();
+    cfg.server.ui_root = Some(ui_dir.clone());
+    cfg.server.klippy_uds_address = tmp.join("nonexistent_klippy.sock");
+
+    let router = AppRouter::new(AppOptions::for_test(pdata, cfg)).unwrap();
+    let stop_pipe = StopPipe::new().unwrap();
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let app_srv: Arc<dyn HttpApp> = Arc::clone(&router) as Arc<dyn HttpApp>;
+    let stop_srv = Arc::clone(&stop_flag);
+    let stop_rfd = stop_pipe.read_fd();
+    let http_thread = thread::spawn(move || {
+        k2raker::http::serve_http(listener, app_srv, stop_rfd, stop_srv).unwrap();
+    });
+
+    // 1. `Accept-Encoding: gzip` on `/` (`index.html.gz`) -> `200` + `Content-Encoding: gzip` via `sendfile(2)`
+    let (st_idx_gz, hdr_idx_gz, b_idx_gz) = http_raw_request(
+        addr,
+        b"GET / HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip, deflate\r\nConnection: close\r\n\r\n",
+        false,
+    );
+    assert_eq!(st_idx_gz, 200);
+    assert_eq!(b_idx_gz, gz_index);
+    assert!(hdr_idx_gz.contains("Content-Type: text/html; charset=utf-8\r\n"));
+    assert!(hdr_idx_gz.contains("Content-Encoding: gzip\r\n"));
+    assert!(hdr_idx_gz.contains("Vary: Accept-Encoding\r\n"));
+    assert!(hdr_idx_gz.contains("Cache-Control: no-store, no-cache, must-revalidate\r\n"));
+    let mut dec_idx = Vec::new();
+    GzDecoder::new(&b_idx_gz[..]).read_to_end(&mut dec_idx).unwrap();
+    assert_eq!(dec_idx, plain_index);
+
+    // 2. `Accept-Encoding: gzip` on >256 KiB `/assets/app.js` -> `200` via `sendfile(2)` + `304` ETag
+    let (st_js_gz, hdr_js_gz, b_js_gz) = http_raw_request(
+        addr,
+        b"GET /assets/app.js HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n",
+        false,
+    );
+    assert_eq!(st_js_gz, 200);
+    assert_eq!(b_js_gz, gz_js);
+    assert!(hdr_js_gz.contains("Content-Type: application/javascript; charset=utf-8\r\n"));
+    assert!(hdr_js_gz.contains("Content-Encoding: gzip\r\n"));
+    assert!(hdr_js_gz.contains("Cache-Control: public, max-age=31536000, immutable\r\n"));
+    let js_gz_etag = hdr_js_gz
+        .lines()
+        .find(|l| l.to_ascii_lowercase().starts_with("etag:"))
+        .unwrap()
+        .split_once(':')
+        .unwrap()
+        .1
+        .trim()
+        .to_string();
+
+    let (st_js_gz_304, _, b_js_gz_304) = http_raw_request(
+        addr,
+        format!(
+            "GET /assets/app.js HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\nIf-None-Match: {js_gz_etag}\r\nConnection: close\r\n\r\n"
+        )
+        .as_bytes(),
+        false,
+    );
+    assert_eq!(st_js_gz_304, 304);
+    assert!(b_js_gz_304.is_empty());
+
+    // 3. NO `Accept-Encoding` (e.g. `urllib.request`, plain `curl`) -> transparent `flate2` gunzip!
+    let (st_idx_raw, hdr_idx_raw, b_idx_raw) = http_raw_request(
+        addr,
+        b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        false,
+    );
+    assert_eq!(st_idx_raw, 200);
+    assert_eq!(b_idx_raw, plain_index);
+    assert!(hdr_idx_raw.contains("Content-Type: text/html; charset=utf-8\r\n"));
+    assert!(hdr_idx_raw.contains("Vary: Accept-Encoding\r\n"));
+    assert!(!hdr_idx_raw.contains("Content-Encoding: gzip"));
+
+    // SPA route `/files` without `Accept-Encoding` -> gunzipped `index.html.gz`!
+    let (st_spa_raw, hdr_spa_raw, b_spa_raw) = http_raw_request(
+        addr,
+        b"GET /files HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        false,
+    );
+    assert_eq!(st_spa_raw, 200);
+    assert_eq!(b_spa_raw, plain_index);
+    assert!(hdr_spa_raw.contains("Cache-Control: no-store, no-cache, must-revalidate\r\n"));
+
+    // `/.version` (`.version.gz`-only) without `Accept-Encoding` -> gunzipped version string!
+    let (st_ver_raw, hdr_ver_raw, b_ver_raw) = http_raw_request(
+        addr,
+        b"GET /.version HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        false,
+    );
+    assert_eq!(st_ver_raw, 200);
+    assert_eq!(b_ver_raw, plain_ver);
+    assert!(hdr_ver_raw.contains("Cache-Control: no-store, no-cache, must-revalidate\r\n"));
+
+    // `/assets/app.js` without `Accept-Encoding` -> gunzipped JS + distinct uncompressed ETag + `HEAD` + `304`!
+    let (st_js_raw, hdr_js_raw, b_js_raw) = http_raw_request(
+        addr,
+        b"GET /assets/app.js HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        false,
+    );
+    assert_eq!(st_js_raw, 200);
+    assert_eq!(b_js_raw, plain_js);
+    assert!(!hdr_js_raw.contains("Content-Encoding: gzip"));
+    let js_raw_etag = hdr_js_raw
+        .lines()
+        .find(|l| l.to_ascii_lowercase().starts_with("etag:"))
+        .unwrap()
+        .split_once(':')
+        .unwrap()
+        .1
+        .trim()
+        .to_string();
+    assert_ne!(js_raw_etag, js_gz_etag);
+
+    // `If-None-Match` with `js_gz_etag` when NOT accepting gzip must NOT falsely 304; `js_raw_etag` MUST 304!
+    let (st_cross_etag, _, b_cross_etag) = http_raw_request(
+        addr,
+        format!(
+            "GET /assets/app.js HTTP/1.1\r\nHost: localhost\r\nIf-None-Match: {js_gz_etag}\r\nConnection: close\r\n\r\n"
+        )
+        .as_bytes(),
+        false,
+    );
+    assert_eq!(st_cross_etag, 200);
+    assert_eq!(b_cross_etag.len(), plain_js.len());
+
+    let (st_js_raw_304, _, b_js_raw_304) = http_raw_request(
+        addr,
+        format!(
+            "GET /assets/app.js HTTP/1.1\r\nHost: localhost\r\nIf-None-Match: {js_raw_etag}\r\nConnection: close\r\n\r\n"
+        )
+        .as_bytes(),
+        false,
+    );
+    assert_eq!(st_js_raw_304, 304);
+    assert!(b_js_raw_304.is_empty());
+
+    // `HEAD` on `.gz`-only `/` (both with and without `Accept-Encoding: gzip`)
+    let (st_head_gz, hdr_head_gz, b_head_gz) = http_raw_request(
+        addr,
+        b"HEAD / HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n",
+        true,
+    );
+    assert_eq!(st_head_gz, 200);
+    assert!(b_head_gz.is_empty());
+    assert!(hdr_head_gz.contains(&format!("Content-Length: {}\r\n", gz_index.len())));
+
+    let (st_head_raw, hdr_head_raw, b_head_raw) = http_raw_request(
+        addr,
+        b"HEAD / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        true,
+    );
+    assert_eq!(st_head_raw, 200);
+    assert!(b_head_raw.is_empty());
+    assert!(hdr_head_raw.contains(&format!("Content-Length: {}\r\n", plain_index.len())));
+
+    // 4. Uncompressed `fonts/inter.woff2` + >256 KiB G-code `Range` `sendfile(2)` + traversal guard
+    let (st_font_rng, hdr_font_rng, b_font_rng) = http_raw_request(
+        addr,
+        b"GET /fonts/inter.woff2 HTTP/1.1\r\nHost: localhost\r\nRange: bytes=6-16\r\nConnection: close\r\n\r\n",
+        false,
+    );
+    assert_eq!(st_font_rng, 206);
+    assert_eq!(b_font_rng, &raw_woff2[6..=16]);
+    assert!(hdr_font_rng.contains(&format!("Content-Range: bytes 6-16/{}\r\n", raw_woff2.len())));
+
+    let (st_gc_full, _, b_gc_full) = http_raw_request(
+        addr,
+        b"GET /server/files/gcodes/big_plate.gcode HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        false,
+    );
+    assert_eq!(st_gc_full, 200);
+    assert_eq!(b_gc_full, large_gcode);
+
+    let (st_gc_rng, _, b_gc_rng) = http_raw_request(
+        addr,
+        b"GET /server/files/gcodes/big_plate.gcode HTTP/1.1\r\nHost: localhost\r\nRange: bytes=1000-2047\r\nConnection: close\r\n\r\n",
+        false,
+    );
+    assert_eq!(st_gc_rng, 206);
+    assert_eq!(b_gc_rng, &large_gcode[1000..=2047]);
+
+    let (st_trav, _, _) = http_raw_request(
+        addr,
+        b"GET /../outside.txt HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        false,
+    );
+    assert_eq!(st_trav, 403);
+
+    stop_flag.store(true, Ordering::SeqCst);
+    stop_pipe.trigger();
+    http_thread.join().unwrap();
+    router.shutdown();
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
 fn multi_port_mainsail_spa_gzip_webcam_whep_proxy_and_uds_lanes_sync_e2e() {
     // 0. Verify library multi-call `cli_main_args` entrypoint (`args[0]` = applet name)
     assert_eq!(

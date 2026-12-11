@@ -1,44 +1,58 @@
 # Project status
 
-Status at `v0.4.25-alpha.1` (originally developed on K2 `F021`, now also running
-and live-verified on K2 Plus `F008` / `CR0CN240319C13` on **Phase 3 K2-OpenKlipper OS**:
-mainline Linux `6.18.64-k2plus` + **`47.9 MiB`** Nix/BusyBox/`s6-svscan` `zstd` SquashFS
-(`60.6 MiB` USB OTA `.img`) with HelixScreen `v1.1.2`, multi-call static ARMv7 Rust `k2bin`
-(`k2raker` Moonraker `API 1.4.0` serving Hark Mainsail directly on `:4409`/`:4408` without `nginx`,
-`k2cam` WebRTC, `k2busd`, `k2gcode`, `k2pa`, `k2vision`), and Klipper Python `3.12` on isolated
-`CPU1` accelerated by pure-Rust `c_helper.so` (`k2chelper`), `libk2fast.so`, and `libk2prtouch.so`;
-live-verified through full printing with 0 stalls / 0 MCU retransmits and consecutive warm reboots).
+Status at `v0.4.25-alpha.1` (originally developed on K2 `F021`, now running and
+live-verified on K2 Plus `F008` / `CR0CN240319C13` on the **100% Zero-Python Pure-Rust
+K2-OpenKlipper OS**: mainline Linux `6.18.64-k2plus` (`CONFIG_RCU_NOCB_CPU=y`,
+`irqaffinity=0 rcu_nocbs=1`, `vm.swappiness=10`) + **`29.8 MiB`** `zstd -19` SquashFS
+(`~31.2 MB`, `76 MiB` uncompressed, **`14` `/nix/store` paths**, `<10%` of the `300 MiB`
+A/B partition — **`0` Python, `0` Bash, `0` OpenSSL, `0` `s6`/`execline`, `0` `nginx`,
+`0` `iproute2`, `0` `sqlite`**) and **`42.5 MiB`** USB OTA `.img`, powered by HelixScreen
+`v1.1.2`, internal-TLS `wpa_supplicant`, and a single **`~9.0 MiB`** fat-LTO static ARMv7
+musl multi-call binary **`k2bin`** across **12 workspace crates**: `k2init` (`PID 1`
+`s6-svscan` + `s6-svc` + `s6-svstat` + `systemctl`), `k2klippy` on isolated `CPU1`
+(`SCHED_FIFO 50/80` + `mlockall`, 7-tag/17-filter Jinja2 macro AST compiler, linking
+`k2chelper`, `k2fast` 7-segment S-curve planner, `k2prtouch`, `k2pa`, `k2vision`, and
+`k2busd` natively in-process with zero CFFI and zero subprocess forks), `k2raker`
+(Moonraker `API 1.4.0` + `.gz`-only zero-copy `sendfile(2)` Hark Mainsail on
+`:4409`/`:4408` + `/webcam/` WHEP proxy + `POSIX_FADV_DONTNEED` streaming hygiene),
+`k2cam` WebRTC, `k2busd` (`SCHED_FIFO 40` + `mlockall`), `k2gcode`, `k2pa`, and
+`k2vision`; verified across **`293` Cargo tests + `593` Python/OS/kernel/OTA reference
+unit tests + `16` ARMv7 Linux `6.18.64` QEMU Zero-Python system integration checks + live
+K2 Plus multi-bus hardware verification** with `~51.8 MiB` locked in RAM, **`~399 MiB` /
+`82.5%` RAM free**, `0` swap used, and `0` MCU retransmits).
 Active feature parity, newly identified gaps, and verification logs are tracked
 in [PARITY-MASTER-PLAN.md](PARITY-MASTER-PLAN.md).
 
-## What works on the development K2 (F021)
+## What works on K2 (`F021`) and K2 Plus (`F008`)
 
 | Area | Current result |
 | --- | --- |
-| Upstream Klipper host | Pinned commit in the build manifest |
-| Cold boot | Motors woken by `k2_motor_bus` (X usually on the second pass); no stock motor init needed |
-| X/Y homing | Closed-loop stall homing |
-| Z reference | PA15 bottom switch at every print start, then a strain-gauge tap (within 0.06 mm of the reference) |
-| Adaptive mesh | Validated, with a contamination guard |
+| Printer host (`CPU1`) | Pure-Rust `k2klippy` (`SCHED_FIFO 50/80` + `mlockall`, Jinja2 macro AST compiler, in-process `k2chelper` + `k2fast` 7-segment S-curve planner + `k2prtouch`) |
+| Control plane (`CPU0`) | Pure-Rust `k2init` (`PID 1` supervisor) + `k2raker` (Moonraker `API 1.4.0` on `:7126` + `.gz`-only `sendfile(2)` Hark Mainsail on `:4409`/`:4408` + `/webcam/` WHEP proxy) |
+| Cold boot | Motors woken by `k2klippy` + `k2busd` (`SCHED_FIFO 40`); no stock motor init needed |
+| X/Y homing | Closed-loop stall homing with self-healing `x` `Kp` restore |
+| Z reference | `PA15` / `PA8` optical bottom switches + dual-Z alignment (`KZ_ALIGN_BOTTOM`), then strain-gauge tap |
+| Adaptive mesh | Validated, with in-process `K2MeshGuard` contamination guard |
 | CFS | Load, purge, unload, idle slot change, mid-print tool change, ERR8 retry, pre-loading take-up |
-| Full prints | Multiple completed jobs, including PETG functional parts and test towers |
-| Pressure advance | Strain-gauge measurement validated by printed comparison (PETG 0.085) |
-| Input shaping | Head accelerometer via `lis2dw_k2` (X mzv 54.8 Hz, Y mzv 45.4 Hz on F021) |
-| Touchscreen | Bundled HelixScreen `v1.1.2` (`/opt/helixscreen`) on `/dev/fb0` |
-| Camera | Native Rust V4L2 H.264 WebRTC (`k2cam`) in Mainsail + nozzle-cam optical calibration (`k2vision`) |
+| Full prints | Multiple completed jobs, including PETG functional parts, test towers, and K2 Plus runs |
+| Pressure advance | In-process `k2pa` load-cell step-response + `k2vision` sensor-fused calibration |
+| Input shaping | 1600 Hz `lis2dw` toolhead accelerometer via in-process `k2prtouch` + `k2pa` Welch PSD/FFT solver |
+| Touchscreen | Bundled HelixScreen `v1.1.2` (`/opt/helixscreen`) on `/dev/fb0` + `PWM5` dimming |
+| Camera | Native Rust V4L2 H.264 WebRTC (`k2cam`) in Mainsail + in-process nozzle-cam optical calibration (`k2vision`) |
 
 ## Known limitations
 
 - One K2 (`F021`) and one K2 Plus (`F008`, `1.1.8.0`, no CFS attached) have been
   verified so far; K2 Pro (`F012`) and K2 Plus `structure_version=1` remain
   untested.
-- The board MCUs run Creality firmware. Klipper warns about deprecated
-  features (`STEPPER_STEP_BOTH_EDGE`, `spi_set_sw_bus`); the fallbacks work
-  today but could be removed upstream.
+- The board MCUs run Creality firmware; `k2klippy` natively implements Creality's
+  signed-VLQ MCU dictionaries (`STEPPER_BOTH_EDGE`, `spi_set_sw_bus`, PRTouch,
+  dual-Z `query_z_align`, and `lis2dw` commands) directly in Rust.
 - The motor notch filters and ripple compensator are locked in the motor
   firmware.
-- Klipper and Moonraker self-update are disabled: updates are built and
-  deployed deliberately (see [NIX-DEPLOY.md](NIX-DEPLOY.md)).
+- In-place self-update is disabled by design on the immutable SquashFS OS:
+  updates are built declaratively via Nix and flashed atomically to the inactive
+  A/B slot (see [NIX-DEPLOY.md](NIX-DEPLOY.md)).
 - Runout refill was tested with real runouts on 2026-10-27 (slot A to slot C,
   1 min 38 s pause). Power-loss resume and multi-box CFS still need
   structured testing.

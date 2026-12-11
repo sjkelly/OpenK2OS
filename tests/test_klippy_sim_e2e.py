@@ -447,68 +447,79 @@ class TestKlippyCoreXYSimulatorE2E(unittest.TestCase):
             self.assertIn("EXCLUDE_OBJECT_DEFINE NAME=part_b", preprocessed)
             self.assertIn("EXCLUDE_OBJECT_START NAME=part_a", preprocessed)
 
-            out_py = td_path / "mcu_py.bin"
-            out_rust = td_path / "mcu_rust.bin"
-            log_py = td_path / "klippy_py.log"
-            log_rust = td_path / "klippy_rust.log"
+            def run_batch_sim(tag: str, k2fast_val: str) -> tuple[Path, Path, float]:
+                out_p = td_path / f"mcu_{tag}.bin"
+                log_p = td_path / f"klippy_{tag}.log"
+                fifo_p = td_path / f"cmd_{tag}.fifo"
+                os.mkfifo(fifo_p)
+                env_sim = os.environ.copy()
+                env_sim["K2FAST_LIB"] = k2fast_val
+                t0 = time.perf_counter()
+                proc = subprocess.Popen(
+                    [
+                        sys.executable,
+                        str(klippy_dir / "klippy.py"),
+                        str(cfg_sim),
+                        "-i",
+                        str(fifo_p),
+                        "-d",
+                        str(dict_path),
+                        "-o",
+                        str(out_p),
+                        "-l",
+                        str(log_p),
+                    ],
+                    env=env_sim,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                try:
+                    with open(fifo_p, "w", encoding="utf-8") as wf:
+                        wf.write(preprocessed)
+                        if not preprocessed.endswith("\n"):
+                            wf.write("\n")
+                        wf.flush()
+                        deadline = time.monotonic() + 45.0
+                        for target_to in ("600", "601"):
+                            cmd_str = (
+                                f"M400\nSET_IDLE_TIMEOUT TIMEOUT={target_to}\n"
+                                if target_to == "600"
+                                else f"SET_IDLE_TIMEOUT TIMEOUT={target_to}\n"
+                            )
+                            wf.write(cmd_str)
+                            wf.flush()
+                            sync_ok = False
+                            while time.monotonic() < deadline:
+                                if proc.poll() is not None:
+                                    break
+                                if log_p.is_file():
+                                    txt = log_p.read_text(encoding="utf-8", errors="replace")
+                                    if f"idle_timeout: Timeout set to {target_to}.00 s" in txt:
+                                        sync_ok = True
+                                        break
+                                time.sleep(0.01)
+                            self.assertTrue(
+                                sync_ok,
+                                f"Batch M400 drain ({target_to}s) did not complete ({tag})",
+                            )
+                        time.sleep(0.05)
+                    _, stderr_txt = proc.communicate(timeout=15.0)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait()
+                dt_sim = time.perf_counter() - t0
+                log_tail = log_p.read_text(errors="replace")[-2000:] if log_p.is_file() else ""
+                self.assertEqual(
+                    proc.returncode,
+                    0,
+                    f"klippy batch sim ({tag}) failed:\n{stderr_txt}\n{log_tail}",
+                )
+                return out_p, log_p, dt_sim
 
-            env_py = os.environ.copy()
-            env_py["K2FAST_LIB"] = "/nonexistent/disabled.so"
-            t0 = time.perf_counter()
-            r_py = subprocess.run(
-                [
-                    sys.executable,
-                    str(klippy_dir / "klippy.py"),
-                    str(cfg_sim),
-                    "-i",
-                    str(gcode_path),
-                    "-d",
-                    str(dict_path),
-                    "-o",
-                    str(out_py),
-                    "-l",
-                    str(log_py),
-                ],
-                env=env_py,
-                capture_output=True,
-                text=True,
-            )
-            dt_py = time.perf_counter() - t0
-            log_py_tail = log_py.read_text(errors="replace")[-2000:] if log_py.is_file() else ""
-            self.assertEqual(
-                r_py.returncode,
-                0,
-                f"Pure-Python klippy sim failed:\n{r_py.stderr}\n{log_py_tail}",
-            )
-
-            env_rust = os.environ.copy()
-            env_rust["K2FAST_LIB"] = k2fast_lib
-            t0 = time.perf_counter()
-            r_rust = subprocess.run(
-                [
-                    sys.executable,
-                    str(klippy_dir / "klippy.py"),
-                    str(cfg_sim),
-                    "-i",
-                    str(gcode_path),
-                    "-d",
-                    str(dict_path),
-                    "-o",
-                    str(out_rust),
-                    "-l",
-                    str(log_rust),
-                ],
-                env=env_rust,
-                capture_output=True,
-                text=True,
-            )
-            dt_rust = time.perf_counter() - t0
-            log_rust_tail = log_rust.read_text(errors="replace")[-2000:] if log_rust.is_file() else ""
-            self.assertEqual(
-                r_rust.returncode,
-                0,
-                f"Rust-fastpath klippy sim failed:\n{r_rust.stderr}\n{log_rust_tail}",
-            )
+            out_py, log_py, dt_py = run_batch_sim("py", "/nonexistent/disabled.so")
+            out_rust, log_rust, dt_rust = run_batch_sim("rust", k2fast_lib)
 
             rust_log_txt = log_rust.read_text(encoding="utf-8", errors="replace")
             self.assertNotIn("Traceback", rust_log_txt)
@@ -667,20 +678,31 @@ class TestKlippyCoreXYSimulatorE2E(unittest.TestCase):
                             f"virtual_sdcard run ({tag}) did not finish:\n"
                             + (log_file.read_text(errors="replace")[-2000:] if log_file.is_file() else ""),
                         )
-                        # Deterministically drain `_flush_handler_debug` before closing `fifo_path`
-                        # (without advancing `print_time` asynchronously on the FIFO).
-                        wf.write("M400\nSET_IDLE_TIMEOUT TIMEOUT=601\n")
-                        wf.flush()
-                        sync_ok = False
-                        while time.monotonic() < deadline:
-                            if proc.poll() is not None:
-                                break
-                            txt = log_file.read_text(encoding="utf-8", errors="replace")
-                            if "idle_timeout: Timeout set to 601.00 s" in txt:
-                                sync_ok = True
-                                break
-                            time.sleep(0.01)
-                        self.assertTrue(sync_ok, f"Post-SD M400 drain did not complete ({tag})")
+                        # Deterministically drain both passes of `_flush_handler_debug` before closing
+                        # `fifo_path` (Pass 1 flushes to `need_flush_time - 1.5` and returns `reactor.NOW`;
+                        # Pass 2 flushes `need_flush_time + BGFLUSH_EXTRA_TIME`).
+                        for target_to in ("600", "601"):
+                            cmd_str = (
+                                f"M400\nSET_IDLE_TIMEOUT TIMEOUT={target_to}\n"
+                                if target_to == "600"
+                                else f"SET_IDLE_TIMEOUT TIMEOUT={target_to}\n"
+                            )
+                            wf.write(cmd_str)
+                            wf.flush()
+                            sync_ok = False
+                            while time.monotonic() < deadline:
+                                if proc.poll() is not None:
+                                    break
+                                txt = log_file.read_text(encoding="utf-8", errors="replace")
+                                if f"idle_timeout: Timeout set to {target_to}.00 s" in txt:
+                                    sync_ok = True
+                                    break
+                                time.sleep(0.01)
+                            self.assertTrue(
+                                sync_ok,
+                                f"Post-SD M400 drain ({target_to}s) did not complete ({tag})",
+                            )
+                        time.sleep(0.05)
                     # Closing `wf` sends clean EOF to GCodeIO -> flushes final steps and exits
                     _, stderr_txt = proc.communicate(timeout=15.0)
                 finally:
@@ -869,18 +891,28 @@ class TestKlippyCoreXYSimulatorE2E(unittest.TestCase):
                                     break
                             time.sleep(0.02)
                         self.assertTrue(done, f"S-curve run ({tag}) did not finish")
-                        wf.write("M400\nSET_IDLE_TIMEOUT TIMEOUT=601\n")
-                        wf.flush()
-                        sync_ok = False
-                        while time.monotonic() < deadline:
-                            if proc.poll() is not None:
-                                break
-                            txt = log_file.read_text(encoding="utf-8", errors="replace")
-                            if "idle_timeout: Timeout set to 601.00 s" in txt:
-                                sync_ok = True
-                                break
-                            time.sleep(0.01)
-                        self.assertTrue(sync_ok, f"Post-SD M400 drain failed ({tag})")
+                        for target_to in ("600", "601"):
+                            cmd_str = (
+                                f"M400\nSET_IDLE_TIMEOUT TIMEOUT={target_to}\n"
+                                if target_to == "600"
+                                else f"SET_IDLE_TIMEOUT TIMEOUT={target_to}\n"
+                            )
+                            wf.write(cmd_str)
+                            wf.flush()
+                            sync_ok = False
+                            while time.monotonic() < deadline:
+                                if proc.poll() is not None:
+                                    break
+                                txt = log_file.read_text(encoding="utf-8", errors="replace")
+                                if f"idle_timeout: Timeout set to {target_to}.00 s" in txt:
+                                    sync_ok = True
+                                    break
+                                time.sleep(0.01)
+                            self.assertTrue(
+                                sync_ok,
+                                f"Post-SD M400 drain ({target_to}s) failed ({tag})",
+                            )
+                        time.sleep(0.05)
                     _, stderr_txt = proc.communicate(timeout=15.0)
                 finally:
                     if proc.poll() is None:

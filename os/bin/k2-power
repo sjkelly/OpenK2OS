@@ -1,5 +1,5 @@
 #!/bin/sh
-# Clean shutdown/reboot wrapper for K2OS (s6-svscan PID 1).
+# Clean shutdown/reboot wrapper for K2OS (k2init / s6-svscan PID 1).
 # Invoked via symlinks /sbin/reboot, /sbin/poweroff, /sbin/halt.
 set -u
 

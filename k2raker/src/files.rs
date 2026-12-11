@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, BufWriter, Write};
-use std::os::fd::RawFd;
+use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -1154,6 +1154,9 @@ impl FileManager {
             .into_inner()
             .map_err(|e| RpcError::internal(e.to_string()))?;
         file.sync_all()?;
+        unsafe {
+            let _ = libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED);
+        }
         drop(file);
 
         if let Some(exp) = expected_sha256.map(str::trim).filter(|s| !s.is_empty()) {
@@ -1227,6 +1230,15 @@ impl FileManager {
                 }
             });
             let _ = jh.join();
+        }
+
+        // Release uploaded/preprocessed G-code pages from kernel page cache so large print
+        // uploads never evict resident `k2bin` / `helix-screen` pages or push into `zram0`.
+        if let Ok(f) = File::open(&session.dest_path) {
+            let _ = f.sync_all();
+            unsafe {
+                let _ = libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED);
+            }
         }
 
         let root_entry = self

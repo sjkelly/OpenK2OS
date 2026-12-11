@@ -9,4 +9,7 @@ description = "Zero-dependency no_std C-ABI accelerator for K2 PRTouch HX711 zip
 name = "k2prtouch"
 crate-type = ["cdylib", "staticlib", "rlib"]
 
+[features]
+std = []
+
 [dependencies]

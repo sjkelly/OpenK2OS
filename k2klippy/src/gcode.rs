@@ -1,0 +1,11130 @@
+#![deny(warnings)]
+//! G-code parser, command registry, Jinja2 `[gcode_macro]` runtime, and core host objects.
+//!
+//! Implements:
+//! - Traditional (`G0/G1/G28/M104/M106.1/...` + `N<line>` / `*<csum>`) and extended
+//!   (`MACRO KEY=VAL QUOTED="a; b"`) G-code line parsing with quote-aware `;` comment stripping.
+//! - Command & mux-command registry with help strings and `rename_existing` chaining.
+//! - Built-in Klipper host objects & commands:
+//!   * `[gcode_macro <name>]` (`variable_*` state, `SET_GCODE_VARIABLE`, recursion guard)
+//!   * `[delayed_gcode <name>]` (`initial_duration`, `UPDATE_DELAYED_GCODE`)
+//!   * `[respond]` (`M118`, `RESPOND` with `// `, `!! `, `echo: ` prefixes)
+//!   * `[pause_resume]` (`PAUSE`, `RESUME`, `CLEAR_PAUSE`, `CANCEL_PRINT`)
+//!   * `[display_status]` (`M73`, `M117`, `SET_DISPLAY_TEXT`)
+//!   * `[idle_timeout]` (`SET_IDLE_TIMEOUT`)
+//!   * `[print_stats]` (`SET_PRINT_STATS_INFO`, lifecycle tracking)
+//!   * `[virtual_sdcard]` (streaming chunked reader with `POSIX_FADV_DONTNEED`,
+//!     `M20`/`M21`/`M23`/`M24`/`M25`/`M26`/`M27`, `SDCARD_PRINT_FILE`, `SDCARD_RESET_FILE`).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, Seek, SeekFrom};
+use std::os::unix::fs::FileTypeExt;
+use std::os::unix::io::AsRawFd;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use rustc_hash::FxHashMap;
+use serde_json::{json, Map as JsonMap, Value as JsonValue};
+
+use crate::config::{ConfigError, KlipperConfig};
+use crate::k2_cfs_hark::{
+    resolve_config_dir, FanReading, HarkCalib, HarkCfsSlots, HarkPlr, HarkPlrConfig, HostAdapter,
+    K2BusdSocketTransport, K2CfsHarkSuite, MotorBusTransport, PlrZFrame, PrintStateSnapshot,
+    ToolheadSnapshot, ZMeshData,
+};
+use crate::k2_drivers::{
+    calibrate_shaper_from_samples, parse_confirm_flag, parse_optional_axes, BeltAxis,
+    BeltTensionBusBackend, K2BeltTensionConfig, K2BeltTensionDriver, K2MeshGuardConfig,
+    K2NozzleCamConfig, K2NozzleCamDriver, K2ZAlignConfig, K2ZAlignDriver, Lis2dwBackend,
+    Lis2dwK2Driver, Lis2dwRawBlock, Lis2dwStatusReply, PaPressureLogDriver, PrtouchAck,
+    PrtouchBackend, PrtouchConfig, PrtouchDriver, PrtouchPresPacket, PrtouchStepPacket,
+    StartPresParams, V4l2NozzleCamSource, ZAlignBackend, ZAlignMotorConfig, ZAlignQueryOutcome,
+    ZAlignTimings, ZTiltSavedStore, K2_DRIVER_GCODE_COMMANDS,
+};
+use crate::mcu::{
+    default_simulated_dict_json, resolve_temperature_converter, ControlAutoTune, ControlBangBang,
+    ControlPid, CoolingFan, FilamentSwitchSensor, Heater, HeaterControl, HeaterFan, HeaterManager,
+    HostThermalSensor, LinearAdcTemperature, Mcu, McuAdc, McuAdcPool, McuButtons, McuDigitalOut,
+    McuError, McuPulseCounter, McuPwm, McuRegistry, McuTransport, OutputPin, PassiveTempSensor,
+    PinParams, RestartMethod, SteinhartHartThermistor, VerifyHeater, PID_PARAM_BASE,
+};
+use crate::motion::{
+    AxisShaperParams, BedMeshProfile, ExcludeObjectDefinition, ExtruderKinConfig,
+    HomingAbortController, HomingEndstop, InputShaperConfig, KinematicsKind, MeshAlgorithm,
+    ScrewThread, ScrewsTiltAdjust, ShaperType, StepperConfig, StepperKinSpec, Toolhead,
+    ToolheadConfig, ZTilt,
+};
+use crate::msgproto::ParamValue;
+use crate::reactor::{monotonic_sec, Reactor, ReactorWaker, TimerId, NEVER, NOW};
+use crate::template::{
+    parse_python_literal, CompiledTemplate, EvalContext, TemplateActions, TemplateError,
+    TemplateValue,
+};
+
+const MAX_MACRO_CALL_DEPTH: usize = 32;
+const SDCARD_LINES_PER_TICK: usize = 64;
+const SDCARD_FADV_STRIDE_BYTES: u64 = 256 * 1024;
+
+/// Error raised during G-code parsing or command execution.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GCodeError(pub String);
+
+impl GCodeError {
+    pub fn new(msg: impl Into<String>) -> Self {
+        Self(msg.into())
+    }
+}
+
+impl fmt::Display for GCodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for GCodeError {}
+
+impl From<ConfigError> for GCodeError {
+    fn from(e: ConfigError) -> Self {
+        Self(e.to_string())
+    }
+}
+
+impl From<TemplateError> for GCodeError {
+    fn from(e: TemplateError) -> Self {
+        Self(e.to_string())
+    }
+}
+
+/// Parsed single G-code command ready for handler dispatch.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GCodeCommand {
+    pub command: String,
+    pub rawparams: String,
+    pub params: FxHashMap<String, String>,
+    pub traditional: bool,
+}
+
+impl GCodeCommand {
+    pub fn get_str(&self, key: &str) -> Result<&str, GCodeError> {
+        let upper = key.to_ascii_uppercase();
+        self.params
+            .get(&upper)
+            .map(|s| s.as_str())
+            .ok_or_else(|| GCodeError::new(format!("Missing '{}' parameter on {}", upper, self.command)))
+    }
+
+    pub fn get_opt_str(&self, key: &str) -> Option<&str> {
+        self.params
+            .get(&key.to_ascii_uppercase())
+            .map(|s| s.as_str())
+    }
+
+    pub fn get_str_or<'a>(&'a self, key: &str, default: &'a str) -> &'a str {
+        self.get_opt_str(key).unwrap_or(default)
+    }
+
+    pub fn get_int(&self, key: &str) -> Result<i64, GCodeError> {
+        let raw = self.get_str(key)?;
+        raw.trim().parse::<i64>().map_err(|_| {
+            GCodeError::new(format!(
+                "Unable to parse '{}'={:?} as integer on {}",
+                key, raw, self.command
+            ))
+        })
+    }
+
+    pub fn get_int_or(&self, key: &str, default: i64) -> Result<i64, GCodeError> {
+        match self.get_opt_str(key) {
+            Some(raw) if !raw.trim().is_empty() => raw.trim().parse::<i64>().map_err(|_| {
+                GCodeError::new(format!(
+                    "Unable to parse '{}'={:?} as integer on {}",
+                    key, raw, self.command
+                ))
+            }),
+            _ => Ok(default),
+        }
+    }
+
+    pub fn get_f64(&self, key: &str) -> Result<f64, GCodeError> {
+        let raw = self.get_str(key)?;
+        let val = raw.trim().parse::<f64>().map_err(|_| {
+            GCodeError::new(format!(
+                "Unable to parse '{}'={:?} as float on {}",
+                key, raw, self.command
+            ))
+        })?;
+        if !val.is_finite() {
+            return Err(GCodeError::new(format!(
+                "Non-finite float '{}'={:?} on {}",
+                key, raw, self.command
+            )));
+        }
+        Ok(val)
+    }
+
+    pub fn get_f64_or(&self, key: &str, default: f64) -> Result<f64, GCodeError> {
+        match self.get_opt_str(key) {
+            Some(raw) if !raw.trim().is_empty() => {
+                let val = raw.trim().parse::<f64>().map_err(|_| {
+                    GCodeError::new(format!(
+                        "Unable to parse '{}'={:?} as float on {}",
+                        key, raw, self.command
+                    ))
+                })?;
+                if !val.is_finite() {
+                    return Err(GCodeError::new(format!(
+                        "Non-finite float '{}'={:?} on {}",
+                        key, raw, self.command
+                    )));
+                }
+                Ok(val)
+            }
+            _ => Ok(default),
+        }
+    }
+
+    pub fn has_flag(&self, key: &str) -> bool {
+        self.params.contains_key(&key.to_ascii_uppercase())
+    }
+}
+
+/// Parse a single G-code line, returning `Ok(None)` for blank or comment-only lines.
+pub fn parse_gcode_line(raw_line: &str) -> Result<Option<GCodeCommand>, GCodeError> {
+    let trimmed_cr = raw_line.trim_matches(|c| c == '\r' || c == '\n');
+
+    // Special case: `M117 ` takes raw display text (including semicolons if unquoted, though
+    // trailing newline is already stripped).
+    let leading_ws_trimmed = trimmed_cr.trim_start();
+    if leading_ws_trimmed.is_empty() || leading_ws_trimmed.starts_with(';') {
+        return Ok(None);
+    }
+
+    // Strip optional `N<digits>` serial line prefix and `*<checksum>` suffix.
+    let without_lineno = strip_line_number_and_checksum(leading_ws_trimmed);
+
+    // Upstream `gcode.py` rule: `M117` and `M118` take the raw remainder string BEFORE
+    // semicolon comment stripping so unquoted `;` in display/echo messages is preserved!
+    let pre_first_end = without_lineno
+        .find(|c: char| c.is_ascii_whitespace())
+        .unwrap_or(without_lineno.len());
+    let pre_first_tok = &without_lineno[..pre_first_end];
+    if pre_first_tok.eq_ignore_ascii_case("M117") || pre_first_tok.eq_ignore_ascii_case("M118") {
+        let cmd_upper = pre_first_tok.to_ascii_uppercase();
+        let raw_tail = without_lineno[pre_first_end..]
+            .strip_prefix(' ')
+            .unwrap_or(&without_lineno[pre_first_end..])
+            .trim_end();
+        let mut params = FxHashMap::default();
+        if !raw_tail.is_empty() {
+            params.insert("MSG".to_string(), raw_tail.to_string());
+        }
+        return Ok(Some(GCodeCommand {
+            command: cmd_upper,
+            rawparams: raw_tail.to_string(),
+            params,
+            traditional: true,
+        }));
+    }
+
+    let cleaned = strip_gcode_semicolon_comment(without_lineno).trim();
+    if cleaned.is_empty() {
+        return Ok(None);
+    }
+
+    let first_end = cleaned
+        .find(|c: char| c.is_ascii_whitespace())
+        .unwrap_or(cleaned.len());
+    let first_tok = &cleaned[..first_end];
+
+    // Note: Traditional G-code allows compact lines without whitespace like `G1X10Y20F6000`!
+    if let Some((cmd_upper, rest_start)) = split_traditional_prefix(first_tok, cleaned) {
+        let raw_tail = cleaned[rest_start..].trim();
+        if cmd_upper == "M23" {
+            let mut params = FxHashMap::default();
+            if !raw_tail.is_empty() {
+                params.insert("MSG".to_string(), raw_tail.to_string());
+            }
+            return Ok(Some(GCodeCommand {
+                command: cmd_upper,
+                rawparams: raw_tail.to_string(),
+                params,
+                traditional: true,
+            }));
+        }
+
+        let params = parse_traditional_args(raw_tail);
+        return Ok(Some(GCodeCommand {
+            command: cmd_upper,
+            rawparams: raw_tail.to_string(),
+            params,
+            traditional: true,
+        }));
+    }
+
+    // Extended Klipper command (`MACRO_NAME KEY=VAL QUOTED="hello world"`).
+    let cmd_upper = first_tok.to_ascii_uppercase();
+    let rawparams = cleaned[first_end..].trim().to_string();
+    let params = parse_extended_args(&rawparams, &cmd_upper)?;
+    Ok(Some(GCodeCommand {
+        command: cmd_upper,
+        rawparams,
+        params,
+        traditional: false,
+    }))
+}
+
+fn strip_line_number_and_checksum(s: &str) -> &str {
+    let mut cur = s;
+    let bytes = cur.as_bytes();
+    if (bytes[0] == b'N' || bytes[0] == b'n') && bytes.len() > 1 && bytes[1].is_ascii_digit() {
+        let mut idx = 1usize;
+        while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+            idx += 1;
+        }
+        if idx == bytes.len() || bytes[idx].is_ascii_whitespace() {
+            cur = cur[idx..].trim_start();
+        }
+    }
+    // Strip trailing `*<digits>` checksum outside quotes.
+    if let Some(star_pos) = rfind_unquoted_star(cur) {
+        let after = cur[star_pos + 1..].trim();
+        if !after.is_empty() && after.bytes().all(|b| b.is_ascii_digit()) {
+            cur = cur[..star_pos].trim_end();
+        }
+    }
+    cur
+}
+
+fn rfind_unquoted_star(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut last_star = None;
+    for (i, &b) in bytes.iter().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if b == b'\\' && (in_single || in_double) {
+            escaped = true;
+            continue;
+        }
+        if b == b'\'' && !in_double {
+            in_single = !in_single;
+            continue;
+        }
+        if b == b'"' && !in_single {
+            in_double = !in_double;
+            continue;
+        }
+        if !in_single && !in_double && b == b'*' {
+            last_star = Some(i);
+        }
+    }
+    last_star
+}
+
+fn strip_gcode_semicolon_comment(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for (i, &b) in bytes.iter().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if b == b'\\' && (in_single || in_double) {
+            escaped = true;
+            continue;
+        }
+        if b == b'\'' && !in_double {
+            in_single = !in_single;
+            continue;
+        }
+        if b == b'"' && !in_single {
+            in_double = !in_double;
+            continue;
+        }
+        if !in_single && !in_double && b == b';' {
+            return &s[..i];
+        }
+    }
+    s
+}
+
+/// Detect traditional `[GMT]<digits>[.<digits>]` command prefix (including compact `G1X10Y20`).
+fn split_traditional_prefix(first_tok: &str, full_line: &str) -> Option<(String, usize)> {
+    let fb = first_tok.as_bytes();
+    if fb.len() < 2 {
+        return None;
+    }
+    let lead = fb[0].to_ascii_uppercase();
+    if !matches!(lead, b'G' | b'M' | b'T') || !fb[1].is_ascii_digit() {
+        return None;
+    }
+    // If `first_tok` contains `=` or `_`, it's an extended command, not traditional G-code.
+    if first_tok.contains('_') || full_line.contains('=') && fb.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'.') {
+        // Wait: e.g. `M106.1 S255` has no `=`, while `T0` has no `=`. What if someone calls an
+        // overridden macro with extended syntax like `M106 S=255`? Allowing extended parser when
+        // `full_line` uses `KEY=VAL` on a whitespace-separated `M106` command is great!
+        let after_tok = full_line[first_tok.len()..].trim_start();
+        if !after_tok.is_empty() && looks_like_extended_kv(after_tok) {
+            return None;
+        }
+    }
+
+    let mut idx = 1usize;
+    while idx < fb.len() && fb[idx].is_ascii_digit() {
+        idx += 1;
+    }
+    if idx < fb.len() && fb[idx] == b'.' && idx + 1 < fb.len() && fb[idx + 1].is_ascii_digit() {
+        idx += 1;
+        while idx < fb.len() && fb[idx].is_ascii_digit() {
+            idx += 1;
+        }
+    }
+
+    // Either end of token (`G1 X10`) or immediately followed by another traditional axis letter (`G1X10`).
+    if idx == fb.len() || fb[idx].is_ascii_alphabetic() {
+        let mut cmd = full_line[..idx].to_ascii_uppercase();
+        // Normalize `G00` -> `G0`, `G01` -> `G1` while keeping `M107.1` sub-codes intact!
+        if !cmd.contains('.') {
+            if let Ok(num) = cmd[1..].parse::<u32>() {
+                cmd = format!("{}{}", cmd.as_bytes()[0] as char, num);
+            }
+        }
+        Some((cmd, idx))
+    } else {
+        None
+    }
+}
+
+fn looks_like_extended_kv(s: &str) -> bool {
+    let first_ws = s.find(|c: char| c.is_ascii_whitespace()).unwrap_or(s.len());
+    let tok = &s[..first_ws];
+    if let Some((k, _)) = tok.split_once('=') {
+        !k.is_empty() && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    } else {
+        false
+    }
+}
+
+fn parse_traditional_args(tail: &str) -> FxHashMap<String, String> {
+    let mut map = FxHashMap::default();
+    let bytes = tail.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        if bytes[i].is_ascii_alphabetic() {
+            let key = (bytes[i].to_ascii_uppercase() as char).to_string();
+            i += 1;
+            while i < len && (bytes[i] == b' ' || bytes[i] == b'\t') {
+                // Only skip spaces if followed by sign/digit/dot (so `G28 X Y` keeps `X=""`, `Y=""`).
+                if i + 1 < len
+                    && (bytes[i + 1].is_ascii_digit()
+                        || matches!(bytes[i + 1], b'+' | b'-' | b'.'))
+                {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            let val_start = i;
+            if i < len && (bytes[i] == b'+' || bytes[i] == b'-') {
+                i += 1;
+            }
+            while i < len && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+                i += 1;
+            }
+            map.insert(key, tail[val_start..i].to_string());
+        } else {
+            i += 1;
+        }
+    }
+    map
+}
+
+fn parse_extended_args(
+    rawparams: &str,
+    command: &str,
+) -> Result<FxHashMap<String, String>, GCodeError> {
+    let mut map = FxHashMap::default();
+    let tokens = shlex_split(rawparams).map_err(|msg| {
+        GCodeError::new(format!("Malformed parameters on {}: {}", command, msg))
+    })?;
+    for tok in tokens {
+        let Some((k, v)) = tok.split_once('=') else {
+            return Err(GCodeError::new(format!(
+                "Malformed parameter {:?} on {} (expected KEY=VALUE)",
+                tok, command
+            )));
+        };
+        if k.is_empty() {
+            return Err(GCodeError::new(format!(
+                "Empty parameter key in {:?} on {}",
+                tok, command
+            )));
+        }
+        map.insert(k.to_ascii_uppercase(), v.to_string());
+    }
+    Ok(map)
+}
+
+fn shlex_split(input: &str) -> Result<Vec<String>, &'static str> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+    let mut chars = input.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            } else if ch == '\\' && q == '"' {
+                if let Some(&next) = chars.peek() {
+                    if matches!(next, '"' | '\\' | 'n' | 't') {
+                        chars.next();
+                        match next {
+                            'n' => cur.push('\n'),
+                            't' => cur.push('\t'),
+                            other => cur.push(other),
+                        }
+                    } else {
+                        cur.push('\\');
+                    }
+                } else {
+                    cur.push('\\');
+                }
+            } else {
+                cur.push(ch);
+            }
+            in_token = true;
+        } else if ch == '\'' || ch == '"' {
+            quote = Some(ch);
+            in_token = true;
+        } else if ch.is_ascii_whitespace() {
+            if in_token {
+                tokens.push(std::mem::take(&mut cur));
+                in_token = false;
+            }
+        } else {
+            cur.push(ch);
+            in_token = true;
+        }
+    }
+
+    if quote.is_some() {
+        return Err("unclosed quote");
+    }
+    if in_token {
+        tokens.push(cur);
+    }
+    Ok(tokens)
+}
+
+// ============================================================================
+// Core Host State & Built-in Klipper Objects
+// ============================================================================
+
+/// High-level Klipper host state reported by `webhooks` and `info`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrinterState {
+    Startup,
+    Ready,
+    Shutdown,
+    Error,
+}
+
+impl PrinterState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PrinterState::Startup => "startup",
+            PrinterState::Ready => "ready",
+            PrinterState::Shutdown => "shutdown",
+            PrinterState::Error => "error",
+        }
+    }
+}
+
+pub type CommandHandler =
+    Arc<dyn Fn(&mut GCodeHost, &GCodeCommand) -> Result<(), GCodeError> + Send + Sync>;
+pub type OutputListener = Arc<dyn Fn(&str) + Send + Sync>;
+pub type RemoteMethodHook = Arc<dyn Fn(&str, &JsonValue) + Send + Sync>;
+pub type StatusProvider = Arc<dyn Fn() -> JsonValue + Send + Sync>;
+
+#[derive(Clone)]
+struct RegisteredCommand {
+    help: String,
+    handler: CommandHandler,
+}
+
+#[derive(Clone)]
+struct MacroEntry {
+    section_name: String,
+    cmd_name: String,
+    template: CompiledTemplate,
+    variables: Arc<Mutex<Vec<(String, TemplateValue)>>>,
+}
+
+#[derive(Clone)]
+struct DelayedGcodeEntry {
+    id_upper: String,
+    section_name: String,
+    initial_duration: f64,
+    duration: f64,
+    template: CompiledTemplate,
+    timer_id: Option<TimerId>,
+}
+
+#[derive(Debug, Clone)]
+struct SavedGCodeMoveState {
+    absolute_coordinates: bool,
+    absolute_extrude: bool,
+    speed: f64,
+    speed_factor: f64,
+    extrude_factor: f64,
+    homing_origin: [f64; 4],
+    position: [f64; 4],
+    gcode_position: [f64; 4],
+}
+
+#[derive(Debug, Clone)]
+struct GCodeMoveState {
+    absolute_coordinates: bool,
+    absolute_extrude: bool,
+    speed: f64,
+    speed_factor: f64,
+    extrude_factor: f64,
+    position: [f64; 4],
+    gcode_position: [f64; 4],
+    homing_origin: [f64; 4],
+    homed_axes: String,
+    axis_minimum: [f64; 4],
+    axis_maximum: [f64; 4],
+    max_velocity: f64,
+    max_accel: f64,
+    max_jerk: f64,
+    minimum_cruise_ratio: f64,
+    square_corner_velocity: f64,
+    saved_states: FxHashMap<String, SavedGCodeMoveState>,
+}
+
+impl Default for GCodeMoveState {
+    fn default() -> Self {
+        Self {
+            absolute_coordinates: true,
+            absolute_extrude: true,
+            speed: 1500.0,
+            speed_factor: 1.0,
+            extrude_factor: 1.0,
+            position: [0.0; 4],
+            gcode_position: [0.0; 4],
+            homing_origin: [0.0; 4],
+            homed_axes: String::new(),
+            axis_minimum: [-5.0, -5.0, -5.0, 0.0],
+            axis_maximum: [350.0, 350.0, 350.0, 0.0],
+            max_velocity: 300.0,
+            max_accel: 3000.0,
+            max_jerk: 0.0,
+            minimum_cruise_ratio: 0.5,
+            square_corner_velocity: 5.0,
+            saved_states: FxHashMap::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PrintStatsState {
+    filename: String,
+    state: &'static str,
+    message: String,
+    start_time: Option<f64>,
+    print_start_time: Option<f64>,
+    pause_accum: f64,
+    last_pause_time: Option<f64>,
+    total_duration_frozen: f64,
+    print_duration_frozen: f64,
+    filament_used: f64,
+    total_layer: Option<i64>,
+    current_layer: Option<i64>,
+}
+
+impl Default for PrintStatsState {
+    fn default() -> Self {
+        Self {
+            filename: String::new(),
+            state: "standby",
+            message: String::new(),
+            start_time: None,
+            print_start_time: None,
+            pause_accum: 0.0,
+            last_pause_time: None,
+            total_duration_frozen: 0.0,
+            print_duration_frozen: 0.0,
+            filament_used: 0.0,
+            total_layer: None,
+            current_layer: None,
+        }
+    }
+}
+
+impl PrintStatsState {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn note_start(&mut self, filename: &str, now: f64) {
+        if self.state == "paused" {
+            if let Some(p_start) = self.last_pause_time.take() {
+                self.pause_accum += (now - p_start).max(0.0);
+            }
+            self.state = "printing";
+            return;
+        }
+        self.reset();
+        self.filename = filename.to_string();
+        self.state = "printing";
+        self.start_time = Some(now);
+        self.print_start_time = Some(now);
+    }
+
+    fn note_pause(&mut self, now: f64) {
+        if self.state == "printing" {
+            self.state = "paused";
+            self.last_pause_time = Some(now);
+        }
+    }
+
+    fn freeze_durations(&mut self, now: f64) {
+        if let Some(p_start) = self.last_pause_time.take() {
+            self.pause_accum += (now - p_start).max(0.0);
+        }
+        if let Some(st) = self.start_time {
+            self.total_duration_frozen = (now - st).max(0.0);
+        }
+        if let Some(pst) = self.print_start_time {
+            self.print_duration_frozen = ((now - pst) - self.pause_accum).max(0.0);
+        }
+        self.start_time = None;
+        self.print_start_time = None;
+    }
+
+    fn note_complete(&mut self, now: f64) {
+        self.freeze_durations(now);
+        self.state = "complete";
+    }
+
+    fn note_cancel(&mut self, now: f64) {
+        self.freeze_durations(now);
+        self.state = "cancelled";
+    }
+
+    fn note_error(&mut self, msg: &str, now: f64) {
+        self.freeze_durations(now);
+        self.state = "error";
+        self.message = msg.to_string();
+    }
+
+    fn durations(&self, now: f64) -> (f64, f64) {
+        let total = match self.start_time {
+            Some(st) => (now - st).max(0.0),
+            None => self.total_duration_frozen,
+        };
+        let extra_pause = self
+            .last_pause_time
+            .map(|p| (now - p).max(0.0))
+            .unwrap_or(0.0);
+        let print = match self.print_start_time {
+            Some(pst) => ((now - pst) - self.pause_accum - extra_pause).max(0.0),
+            None => self.print_duration_frozen,
+        };
+        (total, print)
+    }
+
+    fn to_json(&self, now: f64) -> JsonValue {
+        let (total, print) = self.durations(now);
+        json!({
+            "filename": self.filename,
+            "total_duration": total,
+            "print_duration": print,
+            "filament_used": self.filament_used,
+            "state": self.state,
+            "message": self.message,
+            "info": {
+                "total_layer": self.total_layer,
+                "current_layer": self.current_layer,
+            }
+        })
+    }
+}
+
+struct VirtualSdcardState {
+    root_dir: Option<PathBuf>,
+    selected_rel_path: Option<String>,
+    full_path: Option<PathBuf>,
+    reader: Option<BufReader<File>>,
+    file_position: u64,
+    file_size: u64,
+    last_fadvise_offset: u64,
+    is_active: bool,
+    cmd_from_sd: bool,
+    timer_id: Option<TimerId>,
+}
+
+impl Default for VirtualSdcardState {
+    fn default() -> Self {
+        Self {
+            root_dir: None,
+            selected_rel_path: None,
+            full_path: None,
+            reader: None,
+            file_position: 0,
+            file_size: 0,
+            last_fadvise_offset: 0,
+            is_active: false,
+            cmd_from_sd: false,
+            timer_id: None,
+        }
+    }
+}
+
+impl VirtualSdcardState {
+    fn progress(&self) -> f64 {
+        if self.file_size == 0 {
+            0.0
+        } else {
+            (self.file_position as f64 / self.file_size as f64).clamp(0.0, 1.0)
+        }
+    }
+
+    fn evict_page_cache(&mut self, full_file: bool) {
+        let Some(ref reader) = self.reader else {
+            return;
+        };
+        let fd = reader.get_ref().as_raw_fd();
+        let len = if full_file {
+            0 as libc::off_t
+        } else {
+            (self.file_position.min(libc::off_t::MAX as u64)) as libc::off_t
+        };
+        // SAFETY: Best-effort Linux page-cache eviction hint on owned open SD G-code file.
+        unsafe {
+            let _ = libc::posix_fadvise(fd, 0, len, libc::POSIX_FADV_DONTNEED);
+        }
+        self.last_fadvise_offset = self.file_position;
+    }
+
+    fn close_file(&mut self) {
+        self.evict_page_cache(true);
+        self.reader = None;
+    }
+
+    fn reset(&mut self) {
+        self.close_file();
+        self.selected_rel_path = None;
+        self.full_path = None;
+        self.file_position = 0;
+        self.file_size = 0;
+        self.last_fadvise_offset = 0;
+        self.is_active = false;
+    }
+
+    fn to_json(&self) -> JsonValue {
+        json!({
+            "file_path": self.full_path.as_ref().map(|p| p.display().to_string()),
+            "progress": self.progress(),
+            "is_active": self.is_active,
+            "file_position": self.file_position,
+            "file_size": self.file_size,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+struct VirtualHeater {
+    temperature: f64,
+    target: f64,
+    power: f64,
+}
+
+struct HostActions<'a> {
+    outputs: Vec<String>,
+    remote_calls: Vec<(String, JsonValue)>,
+    estop_msg: Option<String>,
+    _marker: std::marker::PhantomData<&'a ()>,
+}
+
+impl<'a> HostActions<'a> {
+    fn new() -> Self {
+        Self {
+            outputs: Vec::new(),
+            remote_calls: Vec::new(),
+            estop_msg: None,
+            _marker: std::marker::PhantomData,
+        }
+    }
+}
+
+impl<'a> TemplateActions for HostActions<'a> {
+    fn respond_info(&mut self, msg: &str) {
+        for line in msg.split('\n') {
+            self.outputs.push(format!("// {}", line));
+        }
+    }
+
+    fn call_remote_method(&mut self, method: &str, kwargs: &[(String, TemplateValue)]) {
+        let mut map = JsonMap::new();
+        for (k, v) in kwargs {
+            map.insert(k.clone(), v.to_json());
+        }
+        self.remote_calls
+            .push((method.to_string(), JsonValue::Object(map)));
+    }
+
+    fn emergency_stop(&mut self, msg: &str) {
+        self.estop_msg = Some(msg.to_string());
+    }
+}
+
+/// Core Klipper G-code interpreter, macro evaluator, and host object registry.
+pub struct GCodeHost {
+    config: KlipperConfig,
+    state: PrinterState,
+    state_message: String,
+    restart_requested: Option<&'static str>,
+    waker: Option<ReactorWaker>,
+
+    commands: FxHashMap<String, RegisteredCommand>,
+    mux_commands: FxHashMap<(String, String, String), CommandHandler>,
+    mux_keys: FxHashMap<String, String>,
+
+    macros: FxHashMap<String, MacroEntry>,
+    macro_renames: FxHashMap<String, String>,
+    active_macro_stack: Vec<String>,
+
+    delayed_gcodes: FxHashMap<String, DelayedGcodeEntry>,
+
+    respond_default_prefix: String,
+    is_paused: bool,
+    pause_recover_velocity: f64,
+    display_progress: f64,
+    display_message: Option<String>,
+    idle_timeout_sec: f64,
+    idle_timeout_template: CompiledTemplate,
+    idle_expired: bool,
+    in_idle_gcode: bool,
+    idle_timer_id: Option<TimerId>,
+    last_activity_time: f64,
+
+    gcode_move: GCodeMoveState,
+    print_stats: PrintStatsState,
+    sdcard: VirtualSdcardState,
+
+    heaters: FxHashMap<String, VirtualHeater>,
+    fans: FxHashMap<String, f64>,
+    pins: FxHashMap<String, f64>,
+    extra_status_providers: FxHashMap<String, StatusProvider>,
+
+    hw: Option<Box<HardwareRuntime>>,
+    failed_registry: Option<McuRegistry>,
+    failed_toolhead: Option<Toolhead>,
+    suite: Option<Box<K2CfsHarkSuite>>,
+    bus_transport: Option<Box<dyn MotorBusTransport + Send>>,
+    cached_suite_statuses: FxHashMap<String, JsonValue>,
+
+    output_listeners: Vec<OutputListener>,
+    remote_method_hook: Option<RemoteMethodHook>,
+}
+
+impl GCodeHost {
+    /// Construct and initialize a [`GCodeHost`] from a parsed [`KlipperConfig`].
+    pub fn new(config: KlipperConfig) -> Result<Self, GCodeError> {
+        let now = monotonic_sec();
+        let mut gm = GCodeMoveState::default();
+        if config.has_section("printer") {
+            gm.max_velocity = config.get_f64_or("printer", "max_velocity", 300.0)?;
+            gm.max_accel = config.get_f64_or("printer", "max_accel", 3000.0)?;
+            let max_jerk = config.get_f64_or("printer", "max_jerk", 0.0)?;
+            if max_jerk < 0.0 {
+                return Err(GCodeError::new(
+                    "Option 'max_jerk' in section 'printer' must have minimum of 0.0",
+                ));
+            }
+            gm.max_jerk = max_jerk;
+            gm.minimum_cruise_ratio =
+                config.get_f64_or("printer", "minimum_cruise_ratio", 0.5)?;
+            gm.square_corner_velocity =
+                config.get_f64_or("printer", "square_corner_velocity", 5.0)?;
+        }
+
+        let respond_default_prefix = if config.has_section("respond") {
+            let p = config.get_str_or("respond", "default_prefix", "echo:");
+            if p.ends_with(' ') {
+                p.to_string()
+            } else {
+                format!("{} ", p)
+            }
+        } else {
+            "echo: ".to_string()
+        };
+
+        let idle_timeout_sec = if config.has_section("idle_timeout") {
+            config.get_f64_or("idle_timeout", "timeout", 600.0)?
+        } else {
+            600.0
+        };
+        let idle_gcode_src = if config.has_section("idle_timeout") && config.has_option("idle_timeout", "gcode") {
+            config.get_multiline("idle_timeout", "gcode")?
+        } else {
+            "TURN_OFF_HEATERS\nM84"
+        };
+        let idle_timeout_template = CompiledTemplate::compile(idle_gcode_src)?;
+
+        let mut sdcard = VirtualSdcardState::default();
+        if config.has_section("virtual_sdcard") {
+            if let Ok(raw_p) = config.get_str("virtual_sdcard", "path") {
+                sdcard.root_dir = Some(expand_tilde(raw_p));
+            }
+        }
+
+        let mut heaters = FxHashMap::default();
+        heaters.insert(
+            "extruder".to_string(),
+            VirtualHeater {
+                temperature: 25.0,
+                target: 0.0,
+                power: 0.0,
+            },
+        );
+        if config.has_section("heater_bed") {
+            heaters.insert(
+                "heater_bed".to_string(),
+                VirtualHeater {
+                    temperature: 25.0,
+                    target: 0.0,
+                    power: 0.0,
+                },
+            );
+        }
+        for sec in config.sections_with_prefix("heater_generic ") {
+            heaters.insert(
+                sec.to_string(),
+                VirtualHeater {
+                    temperature: 25.0,
+                    target: 0.0,
+                    power: 0.0,
+                },
+            );
+        }
+
+        let mut fans = FxHashMap::default();
+        fans.insert("fan".to_string(), 0.0);
+        for sec in config.sections_with_prefix("fan_generic ") {
+            fans.insert(sec.to_string(), 0.0);
+        }
+
+        let mut pins = FxHashMap::default();
+        for sec in config.sections_with_prefix("output_pin ") {
+            let init_val = config.get_f64_or(sec, "value", 0.0).unwrap_or(0.0);
+            pins.insert(sec.to_string(), init_val);
+        }
+
+        let pause_recover_velocity = if config.has_section("pause_resume") {
+            config.get_f64_or("pause_resume", "recover_velocity", 50.0)?
+        } else {
+            50.0
+        };
+
+        let mut host = Self {
+            config,
+            state: PrinterState::Startup,
+            state_message: "Printer is initializing".to_string(),
+            restart_requested: None,
+            waker: None,
+            commands: FxHashMap::default(),
+            mux_commands: FxHashMap::default(),
+            mux_keys: FxHashMap::default(),
+            macros: FxHashMap::default(),
+            macro_renames: FxHashMap::default(),
+            active_macro_stack: Vec::new(),
+            delayed_gcodes: FxHashMap::default(),
+            respond_default_prefix,
+            is_paused: false,
+            pause_recover_velocity,
+            display_progress: 0.0,
+            display_message: None,
+            idle_timeout_sec,
+            idle_timeout_template,
+            idle_expired: false,
+            in_idle_gcode: false,
+            idle_timer_id: None,
+            last_activity_time: now,
+            gcode_move: gm,
+            print_stats: PrintStatsState::default(),
+            sdcard,
+            heaters,
+            fans,
+            pins,
+            extra_status_providers: FxHashMap::default(),
+            hw: None,
+            failed_registry: None,
+            failed_toolhead: None,
+            suite: None,
+            bus_transport: None,
+            cached_suite_statuses: FxHashMap::default(),
+            output_listeners: Vec::new(),
+            remote_method_hook: None,
+        };
+
+        host.register_builtin_commands();
+        host.load_macros_and_delayed_gcodes()?;
+        Ok(host)
+    }
+
+    /// Attach a [`Reactor`] to wire `[delayed_gcode]` timers and `[virtual_sdcard]` streaming.
+    pub fn attach_reactor(host_arc: &Arc<Mutex<Self>>, reactor: &mut Reactor) {
+        let waker = reactor.waker();
+        let now = reactor.monotonic();
+
+        // Register the virtual_sdcard step timer (initially disarmed at NEVER).
+        let sd_host = Arc::clone(host_arc);
+        let sd_timer = reactor.register_timer(NEVER, move |_, _| {
+            let mut guard = sd_host.lock().unwrap();
+            guard.step_virtual_sdcard()
+        });
+
+        let idle_wake = {
+            let guard = host_arc.lock().unwrap();
+            now + guard.idle_timeout_sec.max(0.001)
+        };
+        let idle_host = Arc::clone(host_arc);
+        let idle_timer = reactor.register_timer(idle_wake, move |_, eventtime| {
+            let mut guard = idle_host.lock().unwrap();
+            guard.check_idle_timeout(eventtime)
+        });
+
+        let delayed_specs: Vec<(String, f64)> = {
+            let mut guard = host_arc.lock().unwrap();
+            guard.waker = Some(waker);
+            guard.sdcard.timer_id = Some(sd_timer);
+            guard.idle_timer_id = Some(idle_timer);
+            guard
+                .delayed_gcodes
+                .values()
+                .map(|d| (d.id_upper.clone(), d.initial_duration))
+                .collect()
+        };
+
+        for (id_upper, init_dur) in delayed_specs {
+            let dg_host = Arc::clone(host_arc);
+            let id_for_cb = id_upper.clone();
+            let wake = if init_dur > 0.0 {
+                now + init_dur
+            } else {
+                NEVER
+            };
+            let tid = reactor.register_timer(wake, move |_, _| {
+                let mut guard = dg_host.lock().unwrap();
+                guard.fire_delayed_gcode(&id_for_cb);
+                NEVER
+            });
+            let mut guard = host_arc.lock().unwrap();
+            if let Some(entry) = guard.delayed_gcodes.get_mut(&id_upper) {
+                entry.timer_id = Some(tid);
+            }
+        }
+    }
+
+    pub fn config(&self) -> &KlipperConfig {
+        &self.config
+    }
+
+    pub fn config_mut(&mut self) -> &mut KlipperConfig {
+        &mut self.config
+    }
+
+    pub fn state(&self) -> PrinterState {
+        self.state
+    }
+
+    pub fn state_message(&self) -> &str {
+        &self.state_message
+    }
+
+    pub fn restart_requested(&self) -> Option<&'static str> {
+        self.restart_requested
+    }
+
+    pub fn set_ready(&mut self) {
+        self.state = PrinterState::Ready;
+        self.state_message = "Printer is ready".to_string();
+    }
+
+    pub fn set_error(&mut self, message: impl Into<String>) {
+        self.state = PrinterState::Error;
+        self.state_message = message.into();
+    }
+
+    pub fn trigger_emergency_stop(&mut self, reason: &str) {
+        let now = monotonic_sec();
+        self.state = PrinterState::Shutdown;
+        self.state_message = if reason.is_empty() {
+            "Shutdown due to webhooks/M112 request".to_string()
+        } else {
+            reason.to_string()
+        };
+        if let Some(ref mut hw) = self.hw {
+            hw.heater_mgr.turn_off_all_heaters();
+            hw.registry.emergency_stop_all();
+        }
+        if self.sdcard.is_active {
+            self.sdcard.is_active = false;
+            self.print_stats.note_error(&self.state_message, now);
+        }
+        self.emit_output(&format!("!! {}", self.state_message));
+        if let Some(ref waker) = self.waker {
+            waker.wake();
+        }
+    }
+
+    pub fn request_restart(&mut self, kind: &'static str) {
+        self.restart_requested = Some(kind);
+        self.emit_output(&format!("// Requested {}", kind));
+        if let Some(ref waker) = self.waker {
+            waker.wake();
+        }
+    }
+
+    pub fn add_output_listener(&mut self, listener: OutputListener) {
+        self.output_listeners.push(listener);
+    }
+
+    pub fn set_remote_method_hook(&mut self, hook: RemoteMethodHook) {
+        self.remote_method_hook = Some(hook);
+    }
+
+    pub fn register_status_object(&mut self, name: impl Into<String>, provider: StatusProvider) {
+        self.extra_status_providers.insert(name.into(), provider);
+    }
+
+    /// Register a G-code command handler with optional help description.
+    ///
+    /// If a `[gcode_macro <name>]` already wrapped `<name>` with `rename_existing: <base_name>`,
+    /// late registrations (such as Wave 2 motion/driver handlers) install seamlessly under
+    /// `<base_name>` while keeping the user/config macro wrapper active at `<name>`.
+    pub fn register_command<F>(&mut self, name: &str, help: impl Into<String>, handler: F)
+    where
+        F: Fn(&mut GCodeHost, &GCodeCommand) -> Result<(), GCodeError> + Send + Sync + 'static,
+    {
+        let upper = name.to_ascii_uppercase();
+        if let Some(renamed_base) = self.macro_renames.get(&upper).cloned() {
+            self.insert_command_direct(&renamed_base, help, handler);
+            return;
+        }
+        if self.macros.contains_key(&upper) {
+            // Keep explicit `[gcode_macro]` override active when `rename_existing` was not set.
+            return;
+        }
+        self.insert_command_direct(&upper, help, handler);
+    }
+
+    fn insert_command_direct<F>(&mut self, upper_name: &str, help: impl Into<String>, handler: F)
+    where
+        F: Fn(&mut GCodeHost, &GCodeCommand) -> Result<(), GCodeError> + Send + Sync + 'static,
+    {
+        self.commands.insert(
+            upper_name.to_string(),
+            RegisteredCommand {
+                help: help.into(),
+                handler: Arc::new(handler),
+            },
+        );
+    }
+
+    /// Register a Klipper mux G-code command (`cmd`, `key`, `value`).
+    pub fn register_mux_command<F>(
+        &mut self,
+        cmd: &str,
+        key: &str,
+        value: &str,
+        help: impl Into<String>,
+        handler: F,
+    ) where
+        F: Fn(&mut GCodeHost, &GCodeCommand) -> Result<(), GCodeError> + Send + Sync + 'static,
+    {
+        let cmd_u = cmd.to_ascii_uppercase();
+        let key_u = key.to_ascii_uppercase();
+        let val_u = value.to_ascii_uppercase();
+
+        if !self.mux_keys.contains_key(&cmd_u) {
+            self.mux_keys.insert(cmd_u.clone(), key_u.clone());
+            let key_for_closure = key_u.clone();
+            let cmd_for_closure = cmd_u.clone();
+            self.register_command(&cmd_u, help, move |host, gcmd| {
+                let raw_val = gcmd.get_str(&key_for_closure)?.to_ascii_uppercase();
+                let mux_fn = host
+                    .mux_commands
+                    .get(&(
+                        cmd_for_closure.clone(),
+                        key_for_closure.clone(),
+                        raw_val.clone(),
+                    ))
+                    .cloned()
+                    .ok_or_else(|| {
+                        GCodeError::new(format!(
+                            "Unknown {}={} value on {}",
+                            key_for_closure, raw_val, cmd_for_closure
+                        ))
+                    })?;
+                mux_fn(host, gcmd)
+            });
+        }
+        self.mux_commands
+            .insert((cmd_u, key_u, val_u), Arc::new(handler));
+    }
+
+    /// Rename an existing registered command (used by `[gcode_macro]` `rename_existing`).
+    pub fn rename_command(&mut self, old_name: &str, new_name: &str) -> bool {
+        let old_u = old_name.to_ascii_uppercase();
+        if let Some(existing) = self.commands.remove(&old_u) {
+            self.commands.insert(new_name.to_ascii_uppercase(), existing);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Map of `{ "CMD": "Help description" }` for `gcode/help` and `HELP`.
+    pub fn command_help_map(&self) -> JsonValue {
+        let mut names: Vec<&String> = self.commands.keys().collect();
+        names.sort();
+        let mut map = JsonMap::new();
+        for name in names {
+            if let Some(cmd) = self.commands.get(name) {
+                if !cmd.help.is_empty() {
+                    map.insert(name.clone(), JsonValue::String(cmd.help.clone()));
+                }
+            }
+        }
+        JsonValue::Object(map)
+    }
+
+    pub fn emit_output(&self, line: &str) {
+        for listener in &self.output_listeners {
+            listener(line);
+        }
+    }
+
+    pub fn respond_info(&self, msg: &str) {
+        for line in msg.split('\n') {
+            self.emit_output(&format!("// {}", line));
+        }
+    }
+
+    pub fn respond_error(&self, msg: &str) {
+        self.emit_output(&format!("!! {}", msg));
+    }
+
+    /// Execute a multi-line G-code script synchronously.
+    pub fn run_script(&mut self, script: &str) -> Result<(), GCodeError> {
+        if !self.in_idle_gcode {
+            let now = monotonic_sec();
+            self.last_activity_time = now;
+            self.idle_expired = false;
+            self.arm_idle_timer(now + self.idle_timeout_sec);
+        }
+        for raw_line in script.split('\n') {
+            let Some(gcmd) = parse_gcode_line(raw_line)? else {
+                continue;
+            };
+            if let Err(err) = self.dispatch_command(&gcmd) {
+                if let Some(shut_msg) = self.check_and_propagate_mcu_shutdown() {
+                    let final_err = if err.0.contains(&shut_msg) {
+                        err
+                    } else {
+                        GCodeError::new(shut_msg)
+                    };
+                    return Err(final_err);
+                }
+                self.respond_error(&err.0);
+                return Err(err);
+            }
+        }
+        if self.active_macro_stack.is_empty() && !self.sdcard.cmd_from_sd {
+            self.flush_pending_motion();
+        }
+        Ok(())
+    }
+
+    fn flush_pending_motion(&mut self) {
+        if let Some(ref mut hw) = self.hw {
+            if let Some(ref mut th) = hw.toolhead {
+                let _ = th.flush_step_generation();
+                self.gcode_move.position = th.position();
+            }
+        }
+    }
+
+    fn arm_idle_timer(&self, waketime: f64) {
+        if let (Some(tid), Some(ref waker)) = (self.idle_timer_id, &self.waker) {
+            waker.send_async(move |reactor, _| {
+                reactor.update_timer(tid, waketime);
+            });
+        }
+    }
+
+    /// Evaluate `[idle_timeout]` expiration at `now`, firing `[idle_timeout] gcode:` once when due
+    /// and returning the next monotonic waketime for the reactor timer.
+    pub fn check_idle_timeout(&mut self, now: f64) -> f64 {
+        if self.state != PrinterState::Ready {
+            return now + self.idle_timeout_sec.max(0.1);
+        }
+        if self.print_stats.state == "printing" || self.sdcard.is_active {
+            self.last_activity_time = now;
+            self.idle_expired = false;
+            return now + self.idle_timeout_sec.max(0.1);
+        }
+        let elapsed = now - self.last_activity_time;
+        if elapsed + 1e-6 < self.idle_timeout_sec {
+            return now + (self.idle_timeout_sec - elapsed).max(0.01);
+        }
+        if !self.idle_expired {
+            self.idle_expired = true;
+            let printer_val = self.build_template_printer_snapshot();
+            let mut actions = HostActions::new();
+            let rendered_res = {
+                let mut eval_ctx = EvalContext::new(
+                    printer_val,
+                    TemplateValue::dict(Vec::new()),
+                    "",
+                    &mut actions,
+                );
+                self.idle_timeout_template.render(&mut eval_ctx)
+            };
+            for out_line in &actions.outputs {
+                self.emit_output(out_line);
+            }
+            if let Some(ref hook) = self.remote_method_hook {
+                for (method, kwargs_json) in &actions.remote_calls {
+                    hook(method, kwargs_json);
+                }
+            }
+            if let Some(estop_reason) = actions.estop_msg {
+                self.trigger_emergency_stop(&estop_reason);
+                return NEVER;
+            }
+            match rendered_res {
+                Ok(script) => {
+                    self.in_idle_gcode = true;
+                    let _ = self.run_script(&script);
+                    self.in_idle_gcode = false;
+                }
+                Err(err) => {
+                    self.respond_error(&err.to_string());
+                }
+            }
+        }
+        NEVER
+    }
+
+    fn dispatch_command(&mut self, gcmd: &GCodeCommand) -> Result<(), GCodeError> {
+        // M112 emergency stop is always honored regardless of state!
+        if gcmd.command == "M112" {
+            self.trigger_emergency_stop("Shutdown due to M112 command");
+            return Ok(());
+        }
+        if matches!(self.state, PrinterState::Shutdown | PrinterState::Error)
+            && !matches!(
+                gcmd.command.as_str(),
+                "FIRMWARE_RESTART" | "RESTART" | "STATUS" | "HELP"
+            )
+        {
+            let prefix = if self.state == PrinterState::Shutdown {
+                "Printer is shutdown"
+            } else {
+                "Printer is not ready"
+            };
+            return Err(GCodeError::new(format!("{}: {}", prefix, self.state_message)));
+        }
+
+        let handler = self
+            .commands
+            .get(&gcmd.command)
+            .map(|c| Arc::clone(&c.handler))
+            .ok_or_else(|| GCodeError::new(format!("Unknown command:\"{}\"", gcmd.command)))?;
+
+        handler(self, gcmd)
+    }
+
+    /// List all queryable status object names (`objects/list`).
+    pub fn list_objects(&self) -> Vec<String> {
+        let mut objs = vec![
+            "webhooks".to_string(),
+            "configfile".to_string(),
+            "gcode_move".to_string(),
+            "toolhead".to_string(),
+            "pause_resume".to_string(),
+            "display_status".to_string(),
+            "idle_timeout".to_string(),
+            "print_stats".to_string(),
+            "virtual_sdcard".to_string(),
+            "motion_report".to_string(),
+            "system_stats".to_string(),
+        ];
+        if let Some(ref hw) = self.hw {
+            objs.push("heaters".to_string());
+            objs.push("query_endstops".to_string());
+            objs.push("stepper_enable".to_string());
+            for mcu_name in hw.registry.iter().map(|(n, _)| n.as_str()) {
+                if mcu_name == "mcu" {
+                    objs.push("mcu".to_string());
+                } else {
+                    objs.push(format!("mcu {}", mcu_name));
+                }
+            }
+            for h in hw.heater_mgr.heaters.keys() {
+                objs.push(h.clone());
+            }
+            for s in hw.heater_mgr.passive_sensors.keys() {
+                objs.push(s.clone());
+            }
+            for hs in hw.heater_mgr.host_sensors.keys() {
+                objs.push(hs.clone());
+            }
+            for f in hw.fans.keys() {
+                objs.push(f.clone());
+            }
+            for p in hw.output_pins.keys() {
+                objs.push(p.clone());
+            }
+            for fs_name in hw.filament_sensors.keys() {
+                objs.push(fs_name.clone());
+            }
+            if hw.toolhead.is_some() {
+                if self.config.has_section("bed_mesh") {
+                    objs.push("bed_mesh".to_string());
+                }
+                if self.config.has_section("exclude_object") {
+                    objs.push("exclude_object".to_string());
+                }
+                if self.config.has_section("firmware_retraction") {
+                    objs.push("firmware_retraction".to_string());
+                }
+                if self.config.has_section("input_shaper") {
+                    objs.push("input_shaper".to_string());
+                }
+            }
+            if hw.z_tilt.is_some() {
+                objs.push("z_tilt".to_string());
+            }
+            if hw.screws_tilt.is_some() {
+                objs.push("screws_tilt_adjust".to_string());
+            }
+            if hw.prtouch.is_some() {
+                objs.push("probe".to_string());
+                objs.push("prtouch_mainline".to_string());
+                objs.push("prtouch_v3".to_string());
+            }
+            if hw.z_align.is_some() {
+                objs.push("k2_z_align".to_string());
+            }
+            if hw.lis2dw.is_some() {
+                objs.push("lis2dw_k2".to_string());
+            }
+            if self.config.has_section("pa_pressure_log") {
+                objs.push("pa_pressure_log".to_string());
+            }
+            if hw.nozzle_cam.is_some() {
+                objs.push("k2_nozzle_cam".to_string());
+            }
+            if hw.belt_tension.is_some() {
+                objs.push("k2_belt_tension".to_string());
+            }
+            if self.config.has_section("hark_update") {
+                objs.push("hark_update".to_string());
+            }
+        }
+        for h in self.heaters.keys() {
+            objs.push(h.clone());
+        }
+        for f in self.fans.keys() {
+            objs.push(f.clone());
+        }
+        for p in self.pins.keys() {
+            objs.push(p.clone());
+        }
+        if let Some(ref suite) = self.suite {
+            let view = LiveHostAdapterView(self);
+            for k in suite.all_statuses(&view).into_keys() {
+                objs.push(k);
+            }
+        } else {
+            for k in self.cached_suite_statuses.keys() {
+                objs.push(k.clone());
+            }
+        }
+        for m in self.macros.values() {
+            objs.push(m.section_name.clone());
+        }
+        for d in self.delayed_gcodes.values() {
+            objs.push(d.section_name.clone());
+        }
+        for extra in self.extra_status_providers.keys() {
+            if !objs.contains(extra) {
+                objs.push(extra.clone());
+            }
+        }
+        objs.sort();
+        objs.dedup();
+        objs
+    }
+
+    /// Query status for a single object name (`None` if object does not exist).
+    pub fn query_object_status(&self, object_name: &str, now: f64) -> Option<JsonValue> {
+        if let Some(provider) = self.extra_status_providers.get(object_name) {
+            return Some(provider());
+        }
+        match object_name {
+            "webhooks" => Some(json!({
+                "state": self.state.as_str(),
+                "state_message": self.state_message,
+                "can_force_stop_homing": true,
+            })),
+            "configfile" => Some(self.config.get_status()),
+            "gcode_move" => Some(json!({
+                "speed_factor": self.gcode_move.speed_factor,
+                "speed": self.gcode_move.speed,
+                "extrude_factor": self.gcode_move.extrude_factor,
+                "absolute_coordinates": self.gcode_move.absolute_coordinates,
+                "absolute_extrude": self.gcode_move.absolute_extrude,
+                "homing_origin": self.gcode_move.homing_origin,
+                "position": self.live_toolhead_position(),
+                "gcode_position": self.gcode_move.gcode_position,
+            })),
+            "toolhead" => {
+                let (pt, est_pt, pos, homed) = self.live_toolhead_timing_and_pos(now);
+                Some(json!({
+                    "homed_axes": homed,
+                    "print_time": pt,
+                    "stalls": 0,
+                    "estimated_print_time": est_pt,
+                    "extruder": "extruder",
+                    "position": pos,
+                    "max_velocity": self.gcode_move.max_velocity,
+                    "max_accel": self.gcode_move.max_accel,
+                    "minimum_cruise_ratio": self.gcode_move.minimum_cruise_ratio,
+                    "square_corner_velocity": self.gcode_move.square_corner_velocity,
+                    "max_jerk": self.gcode_move.max_jerk,
+                    "axis_minimum": self.gcode_move.axis_minimum,
+                    "axis_maximum": self.gcode_move.axis_maximum,
+                }))
+            }
+            "motion_report" => {
+                let pos = self.live_toolhead_position();
+                let steppers: Vec<String> = if let Some(ref hw) = self.hw {
+                    if let Some(ref th) = hw.toolhead {
+                        th.steppers
+                            .iter()
+                            .map(|s| s.name.clone())
+                            .chain(th.extruder_stepper.iter().map(|e| e.name.clone()))
+                            .collect()
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    Vec::new()
+                };
+                Some(json!({
+                    "live_position": pos,
+                    "live_velocity": 0.0,
+                    "live_extruder_velocity": 0.0,
+                    "steppers": steppers,
+                    "trapq": ["toolhead", "extruder"],
+                }))
+            }
+            "system_stats" => Some(read_live_system_stats()),
+            "pause_resume" => Some(json!({
+                "is_paused": self.is_paused,
+            })),
+            "display_status" => Some(json!({
+                "progress": self.display_progress,
+                "message": self.display_message,
+            })),
+            "idle_timeout" => {
+                let idle_state = if self.print_stats.state == "printing" {
+                    "Printing"
+                } else if self.idle_expired
+                    || (now - self.last_activity_time) >= self.idle_timeout_sec
+                {
+                    "Idle"
+                } else {
+                    "Ready"
+                };
+                let (_, print_dur) = self.print_stats.durations(now);
+                Some(json!({
+                    "state": idle_state,
+                    "printing_time": print_dur,
+                    "idle_timeout": self.idle_timeout_sec,
+                }))
+            }
+            "print_stats" => Some(self.print_stats.to_json(now)),
+            "virtual_sdcard" => Some(self.sdcard.to_json()),
+            _ => {
+                if let Some(val) = self.query_hardware_or_suite_status(object_name) {
+                    return Some(val);
+                }
+                if let Some(h) = self.heaters.get(object_name) {
+                    let mut obj = json!({
+                        "temperature": h.temperature,
+                        "target": h.target,
+                        "power": h.power,
+                    });
+                    if object_name == "extruder" {
+                        obj["can_extrude"] =
+                            JsonValue::Bool(h.temperature >= 170.0 || h.target == 0.0);
+                        obj["pressure_advance"] = json!(0.04);
+                        obj["smooth_time"] = json!(0.04);
+                    }
+                    return Some(obj);
+                }
+                if let Some(&spd) = self.fans.get(object_name) {
+                    return Some(json!({ "speed": spd, "rpm": null }));
+                }
+                if let Some(&val) = self.pins.get(object_name) {
+                    return Some(json!({ "value": val }));
+                }
+                if let Some(macro_name) = object_name.strip_prefix("gcode_macro ") {
+                    if let Some(m) = self.macros.get(&macro_name.to_ascii_uppercase()) {
+                        let guard = m.variables.lock().unwrap();
+                        let mut map = JsonMap::new();
+                        for (k, v) in guard.iter() {
+                            map.insert(k.clone(), v.to_json());
+                        }
+                        return Some(JsonValue::Object(map));
+                    }
+                }
+                if let Some(dg_name) = object_name.strip_prefix("delayed_gcode ") {
+                    if self.delayed_gcodes.contains_key(&dg_name.to_ascii_uppercase()) {
+                        return Some(json!({}));
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    /// Query filtered object status map matching Klipper's `objects/query` & `objects/subscribe`.
+    pub fn query_objects_filtered(
+        &self,
+        requested: &FxHashMap<String, Option<Vec<String>>>,
+        now: f64,
+    ) -> JsonMap<String, JsonValue> {
+        let mut status = JsonMap::new();
+        for (obj_name, fields_opt) in requested {
+            let Some(full_val) = self.query_object_status(obj_name, now) else {
+                continue;
+            };
+            match (fields_opt, full_val) {
+                (None, val) => {
+                    status.insert(obj_name.clone(), val);
+                }
+                (Some(fields), JsonValue::Object(mut map)) => {
+                    let mut filtered = JsonMap::new();
+                    for f in fields {
+                        if let Some(v) = map.remove(f) {
+                            filtered.insert(f.clone(), v);
+                        }
+                    }
+                    status.insert(obj_name.clone(), JsonValue::Object(filtered));
+                }
+                (Some(_), other) => {
+                    status.insert(obj_name.clone(), other);
+                }
+            }
+        }
+        status
+    }
+
+    fn build_template_printer_snapshot(&self) -> TemplateValue {
+        let now = monotonic_sec();
+        let all_names = self.list_objects();
+        let mut entries = Vec::with_capacity(all_names.len());
+        for name in all_names {
+            // Skip materializing `configfile` (huge) unless needed? Even with 150 sections it's fast,
+            // and macros like `_CLIENT_VARIABLE` inspect `printer.configfile.settings`!
+            if let Some(val) = self.query_object_status(&name, now) {
+                entries.push((name, TemplateValue::from_json(&val)));
+            }
+        }
+        TemplateValue::dict(entries)
+    }
+
+    fn execute_macro(&mut self, cmd_upper: &str, gcmd: &GCodeCommand) -> Result<(), GCodeError> {
+        if self.active_macro_stack.contains(&cmd_upper.to_string()) {
+            return Err(GCodeError::new(format!(
+                "Macro {} called recursively",
+                cmd_upper
+            )));
+        }
+        if self.active_macro_stack.len() >= MAX_MACRO_CALL_DEPTH {
+            return Err(GCodeError::new(format!(
+                "Maximum macro nesting depth ({}) exceeded on {}",
+                MAX_MACRO_CALL_DEPTH, cmd_upper
+            )));
+        }
+
+        let entry = self
+            .macros
+            .get(cmd_upper)
+            .cloned()
+            .ok_or_else(|| GCodeError::new(format!("Unknown macro {}", cmd_upper)))?;
+
+        let printer_val = self.build_template_printer_snapshot();
+        let params_entries: Vec<(String, TemplateValue)> = gcmd
+            .params
+            .iter()
+            .map(|(k, v)| (k.clone(), TemplateValue::Str(v.clone())))
+            .collect();
+        let params_val = TemplateValue::dict(params_entries);
+
+        let mut actions = HostActions::new();
+        let rendered_res = {
+            let mut eval_ctx =
+                EvalContext::new(printer_val, params_val, gcmd.rawparams.clone(), &mut actions);
+            // In Klipper `gcode_macro`, `variable_*` fields are also bound in the template root scope!
+            for (k, v) in entry.variables.lock().unwrap().iter() {
+                eval_ctx.set_global(k.clone(), v.clone());
+            }
+            entry.template.render(&mut eval_ctx)
+        };
+
+        for out_line in &actions.outputs {
+            self.emit_output(out_line);
+        }
+        if let Some(ref hook) = self.remote_method_hook {
+            for (method, kwargs_json) in &actions.remote_calls {
+                hook(method, kwargs_json);
+            }
+        }
+        if let Some(estop_reason) = actions.estop_msg {
+            self.trigger_emergency_stop(&estop_reason);
+            return Ok(());
+        }
+
+        let rendered = rendered_res?;
+        self.active_macro_stack.push(cmd_upper.to_string());
+        let exec_res = self.run_script(&rendered);
+        self.active_macro_stack.pop();
+        exec_res
+    }
+
+    fn fire_delayed_gcode(&mut self, id_upper: &str) {
+        if self.state != PrinterState::Ready {
+            return;
+        }
+        let Some(entry) = self.delayed_gcodes.get(id_upper).cloned() else {
+            return;
+        };
+        let printer_val = self.build_template_printer_snapshot();
+        let mut actions = HostActions::new();
+        let rendered_res = {
+            let mut eval_ctx = EvalContext::new(
+                printer_val,
+                TemplateValue::dict(Vec::new()),
+                "",
+                &mut actions,
+            );
+            entry.template.render(&mut eval_ctx)
+        };
+        for out_line in &actions.outputs {
+            self.emit_output(out_line);
+        }
+        if let Some(ref hook) = self.remote_method_hook {
+            for (method, kwargs_json) in &actions.remote_calls {
+                hook(method, kwargs_json);
+            }
+        }
+        if let Some(estop_reason) = actions.estop_msg {
+            self.trigger_emergency_stop(&estop_reason);
+            return;
+        }
+        match rendered_res {
+            Ok(script) => {
+                let _ = self.run_script(&script);
+            }
+            Err(err) => {
+                self.respond_error(&err.to_string());
+            }
+        }
+    }
+
+    // ========================================================================
+    // Built-in Commands & Config Macro Loading
+    // ========================================================================
+
+    fn register_builtin_commands(&mut self) {
+        // Core system commands
+        self.register_command("STATUS", "Report the printer status", |host, _| {
+            host.respond_info(&host.state_message.clone());
+            Ok(())
+        });
+        self.register_command("HELP", "Report the list of available extended G-Code commands", |host, _| {
+            let help_obj = host.command_help_map();
+            if let Some(map) = help_obj.as_object() {
+                let mut lines = Vec::with_capacity(map.len());
+                for (k, v) in map {
+                    if !k.starts_with('G') && !k.starts_with('M') && !k.starts_with('T') {
+                        lines.push(format!("{}: {}", k, v.as_str().unwrap_or("")));
+                    }
+                }
+                host.respond_info(&lines.join("\n"));
+            }
+            Ok(())
+        });
+        self.register_command("RESTART", "Reload config file and restart host software", |host, _| {
+            host.request_restart("restart");
+            Ok(())
+        });
+        self.register_command("FIRMWARE_RESTART", "Restart firmware, host, and reload config", |host, _| {
+            host.request_restart("firmware_restart");
+            Ok(())
+        });
+        self.register_command("SAVE_CONFIG", "Overwrite config file and restart", |host, _| {
+            host.config.save_config()?;
+            host.request_restart("save_config_restart");
+            Ok(())
+        });
+        self.register_command("M110", "Set current line number", |_, _| Ok(()));
+        self.register_command("M112", "Emergency Stop", |host, _| {
+            host.trigger_emergency_stop("Shutdown due to M112 command");
+            Ok(())
+        });
+        self.register_command("M115", "Get firmware version and capabilities", |host, _| {
+            host.respond_info("FIRMWARE_NAME:Klipper FIRMWARE_VERSION:v0.12.0-k2klippy-rust");
+            Ok(())
+        });
+        self.register_command("ECHO", "Echo command arguments", |host, gcmd| {
+            host.respond_info(&gcmd.rawparams);
+            Ok(())
+        });
+
+        // Motion / gcode_move baseline + live hardware commands
+        let move_handler = |host: &mut GCodeHost, gcmd: &GCodeCommand| -> Result<(), GCodeError> {
+            host.exec_linear_move(gcmd)
+        };
+        self.register_command("G0", "Linear move", move_handler);
+        self.register_command("G1", "Linear move", move_handler);
+        self.register_command("G2", "Clockwise arc move", |host, gcmd| {
+            host.exec_arc_move(gcmd, true)
+        });
+        self.register_command("G3", "Counter-clockwise arc move", |host, gcmd| {
+            host.exec_arc_move(gcmd, false)
+        });
+        self.register_command("G17", "Select XY arc plane", |host, _| {
+            if let Some(ref mut hw) = host.hw {
+                if let Some(ref mut th) = hw.toolhead {
+                    th.arcs.set_plane_gcode(17).map_err(|e| GCodeError::new(e.to_string()))?;
+                }
+            }
+            Ok(())
+        });
+        self.register_command("G18", "Select XZ arc plane", |host, _| {
+            if let Some(ref mut hw) = host.hw {
+                if let Some(ref mut th) = hw.toolhead {
+                    th.arcs.set_plane_gcode(18).map_err(|e| GCodeError::new(e.to_string()))?;
+                }
+            }
+            Ok(())
+        });
+        self.register_command("G19", "Select YZ arc plane", |host, _| {
+            if let Some(ref mut hw) = host.hw {
+                if let Some(ref mut th) = hw.toolhead {
+                    th.arcs.set_plane_gcode(19).map_err(|e| GCodeError::new(e.to_string()))?;
+                }
+            }
+            Ok(())
+        });
+        self.register_command("G10", "Firmware retract", |host, _| {
+            host.exec_firmware_retract(true)
+        });
+        self.register_command("G11", "Firmware unretract", |host, _| {
+            host.exec_firmware_retract(false)
+        });
+        self.register_command("G4", "Dwell", |host, gcmd| host.exec_dwell(gcmd));
+        self.register_command("M400", "Wait for current moves to finish", |host, _| {
+            host.wait_moves()
+        });
+        self.register_command("M114", "Get current position", |host, _| {
+            let p = host.gcode_move.gcode_position;
+            host.respond_info(&format!(
+                "X:{:.3} Y:{:.3} Z:{:.3} E:{:.3}",
+                p[0], p[1], p[2], p[3]
+            ));
+            Ok(())
+        });
+        self.register_command("G28", "Home axes", |host, gcmd| host.exec_g28(gcmd));
+        self.register_command("M84", "Disable steppers", |host, _| host.exec_motor_off());
+        self.register_command("M18", "Disable steppers", |host, _| host.exec_motor_off());
+        self.register_command("G90", "Use absolute coordinates", |host, _| {
+            host.gcode_move.absolute_coordinates = true;
+            Ok(())
+        });
+        self.register_command("G91", "Use relative coordinates", |host, _| {
+            host.gcode_move.absolute_coordinates = false;
+            Ok(())
+        });
+        self.register_command("M82", "Use absolute extruder distances", |host, _| {
+            host.gcode_move.absolute_extrude = true;
+            Ok(())
+        });
+        self.register_command("M83", "Use relative extruder distances", |host, _| {
+            host.gcode_move.absolute_extrude = false;
+            Ok(())
+        });
+        self.register_command("G92", "Set position", |host, gcmd| {
+            let mut any = false;
+            for (idx, axis) in ["X", "Y", "Z", "E"].iter().enumerate() {
+                if let Some(s) = gcmd.get_opt_str(axis) {
+                    if !s.is_empty() {
+                        let new_gp = gcmd.get_f64(axis)?;
+                        host.gcode_move.homing_origin[idx] =
+                            host.gcode_move.position[idx] - new_gp;
+                        host.gcode_move.gcode_position[idx] = new_gp;
+                        any = true;
+                    }
+                }
+            }
+            if !any {
+                for idx in 0..4 {
+                    host.gcode_move.homing_origin[idx] = host.gcode_move.position[idx];
+                    host.gcode_move.gcode_position[idx] = 0.0;
+                }
+            }
+            // Note: In Klipper, `G92` adjusts `base_position` (except on `E` where `homing_origin[3]` stays 0 and toolhead E resets).
+            host.gcode_move.homing_origin[3] = 0.0;
+            if let Some(ref mut hw) = host.hw {
+                if let Some(ref mut th) = hw.toolhead {
+                    let mut pos = th.position();
+                    pos[3] = host.gcode_move.gcode_position[3];
+                    th.set_position(pos, "")
+                        .map_err(|e| GCodeError::new(e.to_string()))?;
+                    host.gcode_move.position = pos;
+                }
+            }
+            Ok(())
+        });
+        self.register_command("M204", "Set default acceleration", |host, gcmd| {
+            let accel = if gcmd.get_opt_str("S").is_some() {
+                let s = gcmd.get_f64("S")?;
+                if s <= 0.0 {
+                    return Err(GCodeError::new("M204 acceleration must be > 0"));
+                }
+                s
+            } else if gcmd.get_opt_str("P").is_some() && gcmd.get_opt_str("T").is_some() {
+                let p = gcmd.get_f64("P")?;
+                let t = gcmd.get_f64("T")?;
+                if p <= 0.0 || t <= 0.0 {
+                    return Err(GCodeError::new("M204 acceleration must be > 0"));
+                }
+                p.min(t)
+            } else if gcmd.get_opt_str("P").is_some() {
+                let p = gcmd.get_f64("P")?;
+                if p <= 0.0 {
+                    return Err(GCodeError::new("M204 acceleration must be > 0"));
+                }
+                p
+            } else if gcmd.get_opt_str("T").is_some() {
+                let t = gcmd.get_f64("T")?;
+                if t <= 0.0 {
+                    return Err(GCodeError::new("M204 acceleration must be > 0"));
+                }
+                t
+            } else {
+                let cmdline = if gcmd.rawparams.is_empty() {
+                    gcmd.command.clone()
+                } else {
+                    format!("{} {}", gcmd.command, gcmd.rawparams)
+                };
+                host.respond_info(&format!("Invalid M204 command \"{}\"", cmdline));
+                return Ok(());
+            };
+            host.gcode_move.max_accel = accel;
+            host.sync_toolhead_limits();
+            Ok(())
+        });
+        self.register_command(
+            "SET_VELOCITY_LIMIT",
+            "Set printer velocity limits",
+            |host, gcmd| {
+                let new_vel = if gcmd.get_opt_str("VELOCITY").is_some() {
+                    let v = gcmd.get_f64("VELOCITY")?;
+                    if v <= 0.0 {
+                        return Err(GCodeError::new("VELOCITY must be > 0"));
+                    }
+                    Some(v)
+                } else {
+                    None
+                };
+                let new_acc = if gcmd.get_opt_str("ACCEL").is_some() {
+                    let a = gcmd.get_f64("ACCEL")?;
+                    if a <= 0.0 {
+                        return Err(GCodeError::new("ACCEL must be > 0"));
+                    }
+                    Some(a)
+                } else {
+                    None
+                };
+                let new_mcr = if gcmd.get_opt_str("MINIMUM_CRUISE_RATIO").is_some() {
+                    let mcr = gcmd.get_f64("MINIMUM_CRUISE_RATIO")?;
+                    if !(0.0..1.0).contains(&mcr) {
+                        return Err(GCodeError::new(
+                            "MINIMUM_CRUISE_RATIO must be in [0.0, 1.0)",
+                        ));
+                    }
+                    Some(mcr)
+                } else {
+                    None
+                };
+                let new_scv = if gcmd.get_opt_str("SQUARE_CORNER_VELOCITY").is_some() {
+                    let scv = gcmd.get_f64("SQUARE_CORNER_VELOCITY")?;
+                    if scv < 0.0 {
+                        return Err(GCodeError::new("SQUARE_CORNER_VELOCITY must be >= 0"));
+                    }
+                    Some(scv)
+                } else {
+                    None
+                };
+                let new_jerk = if gcmd.get_opt_str("JERK").is_some() {
+                    let j = gcmd.get_f64("JERK")?;
+                    if j < 0.0 {
+                        return Err(GCodeError::new("JERK must be >= 0"));
+                    }
+                    Some(j)
+                } else {
+                    None
+                };
+                let has_accel_to_decel = if gcmd.get_opt_str("ACCEL_TO_DECEL").is_some() {
+                    let atd = gcmd.get_f64("ACCEL_TO_DECEL")?;
+                    if atd <= 0.0 {
+                        return Err(GCodeError::new("ACCEL_TO_DECEL must be > 0"));
+                    }
+                    true
+                } else {
+                    false
+                };
+
+                let mut changed = false;
+                if let Some(v) = new_vel {
+                    host.gcode_move.max_velocity = v;
+                    changed = true;
+                }
+                if let Some(a) = new_acc {
+                    host.gcode_move.max_accel = a;
+                    changed = true;
+                }
+                if let Some(mcr) = new_mcr {
+                    host.gcode_move.minimum_cruise_ratio = mcr;
+                    changed = true;
+                }
+                if let Some(scv) = new_scv {
+                    host.gcode_move.square_corner_velocity = scv;
+                    changed = true;
+                }
+                if let Some(j) = new_jerk {
+                    host.gcode_move.max_jerk = j;
+                    changed = true;
+                }
+                if changed {
+                    host.sync_toolhead_limits();
+                } else if !has_accel_to_decel {
+                    let mut msg = format!(
+                        "max_velocity: {:.6}\nmax_accel: {:.6}\nminimum_cruise_ratio: {:.6}\nsquare_corner_velocity: {:.6}",
+                        host.gcode_move.max_velocity,
+                        host.gcode_move.max_accel,
+                        host.gcode_move.minimum_cruise_ratio,
+                        host.gcode_move.square_corner_velocity,
+                    );
+                    if host.gcode_move.max_jerk > 0.0 {
+                        msg.push_str(&format!("\nmax_jerk: {:.6}", host.gcode_move.max_jerk));
+                    }
+                    host.respond_info(&msg);
+                }
+                Ok(())
+            },
+        );
+        self.register_command("M220", "Set speed factor override percentage", |host, gcmd| {
+            let pct = gcmd.get_f64_or("S", 100.0)?;
+            if pct <= 0.0 {
+                return Err(GCodeError::new("M220 S percentage must be > 0"));
+            }
+            host.gcode_move.speed_factor = pct / 100.0;
+            Ok(())
+        });
+        self.register_command("M221", "Set extrude factor override percentage", |host, gcmd| {
+            let pct = gcmd.get_f64_or("S", 100.0)?;
+            if pct <= 0.0 {
+                return Err(GCodeError::new("M221 S percentage must be > 0"));
+            }
+            host.gcode_move.extrude_factor = pct / 100.0;
+            Ok(())
+        });
+        self.register_command("SET_GCODE_OFFSET", "Set a virtual offset to g-code positions", |host, gcmd| {
+            let prev_origin = host.gcode_move.homing_origin;
+            for (idx, axis) in ["X", "Y", "Z"].iter().enumerate() {
+                if gcmd.get_opt_str(axis).is_some() {
+                    host.gcode_move.homing_origin[idx] = gcmd.get_f64(axis)?;
+                }
+                let adj_key = format!("{}_ADJUST", axis);
+                if gcmd.get_opt_str(&adj_key).is_some() {
+                    host.gcode_move.homing_origin[idx] += gcmd.get_f64(&adj_key)?;
+                }
+            }
+            let do_move = gcmd.get_int_or("MOVE", 0)? != 0;
+            if do_move {
+                let mut target = host.gcode_move.position;
+                for idx in 0..3 {
+                    target[idx] += host.gcode_move.homing_origin[idx] - prev_origin[idx];
+                }
+                let spd = gcmd.get_f64_or("MOVE_SPEED", host.gcode_move.speed / 60.0)?;
+                host.gcode_move.position = target;
+                if let Some(ref mut hw) = host.hw {
+                    if let Some(ref mut th) = hw.toolhead {
+                        th.move_to(target, spd.max(0.1))
+                            .map_err(|e| GCodeError::new(e.to_string()))?;
+                    }
+                }
+            } else {
+                for idx in 0..3 {
+                    host.gcode_move.gcode_position[idx] =
+                        host.gcode_move.position[idx] - host.gcode_move.homing_origin[idx];
+                }
+            }
+            Ok(())
+        });
+        self.register_command("SAVE_GCODE_STATE", "Save G-Code coordinate state", |host, gcmd| {
+            let name = gcmd.get_str_or("NAME", "default").to_string();
+            host.save_gcode_state(&name);
+            Ok(())
+        });
+        self.register_command("RESTORE_GCODE_STATE", "Restore a previously saved G-Code state", |host, gcmd| {
+            let name = gcmd.get_str_or("NAME", "default").to_string();
+            let do_move = gcmd.get_int_or("MOVE", 0)? != 0;
+            let move_speed = if gcmd.get_opt_str("MOVE_SPEED").is_some() {
+                let ms = gcmd.get_f64("MOVE_SPEED")?;
+                if ms <= 0.0 {
+                    return Err(GCodeError::new("MOVE_SPEED must be > 0"));
+                }
+                Some(ms)
+            } else {
+                None
+            };
+            host.restore_gcode_state(&name, do_move, move_speed)
+        });
+
+        // Baseline + live thermal / fan / pin commands
+        self.register_command("M105", "Get extruder and bed temperatures", |host, _| {
+            let line = host.format_m105_report();
+            host.respond_info(&line);
+            Ok(())
+        });
+        self.register_command("M104", "Set extruder temperature", |host, gcmd| {
+            let s = gcmd.get_f64_or("S", 0.0)?;
+            host.exec_set_heater_temp("extruder", s, false)
+        });
+        self.register_command("M109", "Wait for extruder temperature", |host, gcmd| {
+            let s = gcmd.get_f64_or("S", 0.0)?;
+            host.exec_set_heater_temp("extruder", s, true)
+        });
+        self.register_command("M140", "Set bed temperature", |host, gcmd| {
+            let s = gcmd.get_f64_or("S", 0.0)?;
+            host.exec_set_heater_temp("heater_bed", s, false)
+        });
+        self.register_command("M190", "Wait for bed temperature", |host, gcmd| {
+            let s = gcmd.get_f64_or("S", 0.0)?;
+            host.exec_set_heater_temp("heater_bed", s, true)
+        });
+        self.register_command("SET_HEATER_TEMPERATURE", "Sets a heater temperature", |host, gcmd| {
+            let heater = gcmd.get_str("HEATER")?.to_string();
+            let target = gcmd.get_f64_or("TARGET", 0.0)?;
+            host.exec_set_heater_temp(&heater, target, false)
+        });
+        self.register_command("TURN_OFF_HEATERS", "Turn off all heaters", |host, _| {
+            host.exec_turn_off_heaters();
+            Ok(())
+        });
+        self.register_command("TEMPERATURE_WAIT", "Wait for temperature on a sensor", |host, gcmd| {
+            host.exec_temperature_wait(gcmd)
+        });
+        self.register_command("PID_CALIBRATE", "Run PID calibration test", |host, gcmd| {
+            host.exec_pid_calibrate(gcmd)
+        });
+        self.register_command("M106", "Set fan speed", |host, gcmd| {
+            let s = gcmd.get_f64_or("S", 255.0)?;
+            host.exec_set_fan_speed("fan", (s / 255.0).clamp(0.0, 1.0))
+        });
+        self.register_command("M107", "Turn off fan", |host, _| {
+            host.exec_set_fan_speed("fan", 0.0)
+        });
+        self.register_command("SET_FAN_SPEED", "Sets the speed of a fan", |host, gcmd| {
+            let fan = gcmd.get_str("FAN")?.to_string();
+            let speed = gcmd.get_f64_or("SPEED", 0.0)?.clamp(0.0, 1.0);
+            host.exec_set_fan_speed(&fan, speed)
+        });
+        self.register_command("SET_PIN", "Set the value of an output pin", |host, gcmd| {
+            let pin = gcmd.get_str("PIN")?.to_string();
+            let value = gcmd.get_f64("VALUE")?;
+            host.exec_set_pin(&pin, value)
+        });
+
+        // `[gcode_macro]` variable mutation
+        self.register_command(
+            "SET_GCODE_VARIABLE",
+            "Set the value of a G-Code macro variable",
+            |host, gcmd| {
+                let macro_name = gcmd.get_str("MACRO")?.to_ascii_uppercase();
+                let var_name = gcmd.get_str("VARIABLE")?.to_ascii_lowercase();
+                let raw_val = gcmd.get_str("VALUE")?;
+                let parsed = parse_python_literal(raw_val).map_err(|e| {
+                    GCodeError::new(format!(
+                        "Unable to parse SET_GCODE_VARIABLE VALUE={:?}: {}",
+                        raw_val, e
+                    ))
+                })?;
+                let entry = host.macros.get(&macro_name).ok_or_else(|| {
+                    GCodeError::new(format!("Unknown gcode_macro '{}'", macro_name))
+                })?;
+                let mut guard = entry.variables.lock().unwrap();
+                let Some(slot) = guard.iter_mut().find(|(k, _)| k == &var_name) else {
+                    return Err(GCodeError::new(format!(
+                        "Unknown gcode_macro variable '{}' on '{}'",
+                        var_name, macro_name
+                    )));
+                };
+                slot.1 = parsed;
+                Ok(())
+            },
+        );
+
+        // `[delayed_gcode]` dynamic timer rescheduling
+        self.register_command(
+            "UPDATE_DELAYED_GCODE",
+            "Update the duration of a delayed_gcode",
+            |host, gcmd| {
+                let id = gcmd.get_str("ID")?.to_ascii_uppercase();
+                let duration = gcmd.get_f64("DURATION")?;
+                if duration < 0.0 {
+                    return Err(GCodeError::new("DURATION must be >= 0"));
+                }
+                let entry = host.delayed_gcodes.get_mut(&id).ok_or_else(|| {
+                    GCodeError::new(format!("Unknown delayed_gcode ID={:?}", id))
+                })?;
+                entry.duration = duration;
+                let timer_id = entry.timer_id;
+                if let (Some(tid), Some(ref waker)) = (timer_id, &host.waker) {
+                    let wake = if duration == 0.0 {
+                        NEVER
+                    } else {
+                        monotonic_sec() + duration
+                    };
+                    waker.send_async(move |reactor, _| {
+                        reactor.update_timer(tid, wake);
+                    });
+                }
+                Ok(())
+            },
+        );
+
+        // `[respond]` (`M118` & `RESPOND`)
+        self.register_command("M118", "Echo message to host console", |host, gcmd| {
+            let line = format!("{}{}", host.respond_default_prefix, gcmd.rawparams);
+            host.emit_output(&line);
+            Ok(())
+        });
+        self.register_command(
+            "RESPOND",
+            "Send a message to the host console",
+            |host, gcmd| {
+                let msg = gcmd.get_str_or("MSG", "");
+                let prefix = if let Some(custom_prefix) = gcmd.get_opt_str("PREFIX") {
+                    format!("{} ", custom_prefix)
+                } else {
+                    match gcmd.get_str_or("TYPE", "echo").to_ascii_lowercase().as_str() {
+                        "echo" => host.respond_default_prefix.clone(),
+                        "echo_no_space" => host.respond_default_prefix.trim_end().to_string(),
+                        "command" => "// ".to_string(),
+                        "error" => "!! ".to_string(),
+                        other => {
+                            return Err(GCodeError::new(format!(
+                                "Unknown RESPOND TYPE={:?}",
+                                other
+                            )));
+                        }
+                    }
+                };
+                host.emit_output(&format!("{}{}", prefix, msg));
+                Ok(())
+            },
+        );
+
+        // `[pause_resume]` (`PAUSE`, `RESUME`, `CLEAR_PAUSE`, `CANCEL_PRINT`)
+        // Registered BEFORE `[gcode_macro]` loading so `rename_existing: PAUSE_BASE` chains cleanly!
+        self.register_command("PAUSE", "Pauses the current print", |host, _| {
+            host.builtin_pause();
+            Ok(())
+        });
+        self.register_command("RESUME", "Resumes the print from a pause", |host, gcmd| {
+            let vel = gcmd.get_f64_or("VELOCITY", host.pause_recover_velocity)?;
+            if vel <= 0.0 {
+                return Err(GCodeError::new("VELOCITY must be > 0"));
+            }
+            host.builtin_resume(Some(vel))
+        });
+        self.register_command(
+            "CLEAR_PAUSE",
+            "Clears the current paused state without resuming the print",
+            |host, _| {
+                host.is_paused = false;
+                Ok(())
+            },
+        );
+        self.register_command("CANCEL_PRINT", "Cancel the current print", |host, _| {
+            host.builtin_cancel_print();
+            Ok(())
+        });
+
+        // `[display_status]` (`M73`, `M117`, `SET_DISPLAY_TEXT`)
+        self.register_command("M73", "Set build percentage", |host, gcmd| {
+            if gcmd.get_opt_str("P").is_some() {
+                let p = gcmd.get_f64("P")?;
+                host.display_progress = (p / 100.0).clamp(0.0, 1.0);
+            }
+            Ok(())
+        });
+        self.register_command("M117", "Set display message", |host, gcmd| {
+            host.display_message = if gcmd.rawparams.is_empty() {
+                None
+            } else {
+                Some(gcmd.rawparams.clone())
+            };
+            Ok(())
+        });
+        self.register_command("SET_DISPLAY_TEXT", "Set or clear the display message", |host, gcmd| {
+            let msg = gcmd.get_str_or("MSG", "");
+            host.display_message = if msg.is_empty() {
+                None
+            } else {
+                Some(msg.to_string())
+            };
+            Ok(())
+        });
+
+        // `[idle_timeout]`
+        self.register_command("SET_IDLE_TIMEOUT", "Set the idle timeout in seconds", |host, gcmd| {
+            let t = gcmd.get_f64_or("TIMEOUT", host.idle_timeout_sec)?;
+            if t <= 0.0 {
+                return Err(GCodeError::new("IDLE_TIMEOUT must be > 0"));
+            }
+            host.idle_timeout_sec = t;
+            host.idle_expired = false;
+            host.arm_idle_timer(monotonic_sec() + t);
+            host.respond_info(&format!(
+                "idle_timeout: Timeout set to {:.2} s",
+                host.idle_timeout_sec
+            ));
+            Ok(())
+        });
+
+        // `[print_stats]`
+        self.register_command(
+            "SET_PRINT_STATS_INFO",
+            "Pass slicer info like layer act and total to klipper",
+            |host, gcmd| {
+                if gcmd.get_opt_str("TOTAL_LAYER").is_some() {
+                    let tl = gcmd.get_int("TOTAL_LAYER")?;
+                    host.print_stats.total_layer = if tl <= 0 { None } else { Some(tl) };
+                }
+                if gcmd.get_opt_str("CURRENT_LAYER").is_some() {
+                    let cl = gcmd.get_int("CURRENT_LAYER")?;
+                    host.print_stats.current_layer = Some(cl.max(0));
+                }
+                Ok(())
+            },
+        );
+
+        // `[virtual_sdcard]` (`SDCARD_PRINT_FILE`, `SDCARD_RESET_FILE`, `M20`..`M27`)
+        self.register_command(
+            "SDCARD_PRINT_FILE",
+            "Loads a file and starts SD print",
+            |host, gcmd| {
+                if host.sdcard.cmd_from_sd {
+                    return Err(GCodeError::new(
+                        "SDCARD_PRINT_FILE cannot be run from an active SD file",
+                    ));
+                }
+                let filename = gcmd.get_str("FILENAME")?;
+                host.sdcard_select_file(filename)?;
+                host.sdcard_start_print();
+                Ok(())
+            },
+        );
+        self.register_command(
+            "SDCARD_RESET_FILE",
+            "Clears a loaded SD file. Stops the print if necessary",
+            |host, _| {
+                if host.sdcard.cmd_from_sd {
+                    return Err(GCodeError::new(
+                        "SDCARD_RESET_FILE cannot be run from an active SD file",
+                    ));
+                }
+                host.sdcard_reset_file();
+                Ok(())
+            },
+        );
+        self.register_command("M20", "List SD card", |host, _| {
+            let files = host.sdcard_list_files();
+            let mut msg = String::from("Begin file list\n");
+            for (rel, sz) in files {
+                msg.push_str(&format!("{} {}\n", rel, sz));
+            }
+            msg.push_str("End file list");
+            host.respond_info(&msg);
+            Ok(())
+        });
+        self.register_command("M21", "Initialize SD card", |host, _| {
+            host.respond_info("SD card ok");
+            Ok(())
+        });
+        self.register_command("M23", "Select SD file", |host, gcmd| {
+            let fname = gcmd.rawparams.trim();
+            if fname.is_empty() {
+                return Err(GCodeError::new("M23 requires a filename"));
+            }
+            host.sdcard_select_file(fname)?;
+            host.respond_info(&format!(
+                "File opened:{} Size:{}\nFile selected",
+                fname, host.sdcard.file_size
+            ));
+            Ok(())
+        });
+        self.register_command("M24", "Start/resume SD print", |host, _| {
+            host.sdcard_start_print();
+            Ok(())
+        });
+        self.register_command("M25", "Pause SD print", |host, _| {
+            host.sdcard_pause_print();
+            Ok(())
+        });
+        self.register_command("M26", "Set SD position", |host, gcmd| {
+            if host.sdcard.is_active {
+                return Err(GCodeError::new("Cannot M26 seek while SD card is active"));
+            }
+            let pos = gcmd.get_int_or("S", 0)?;
+            if pos < 0 {
+                return Err(GCodeError::new("M26 S offset must be >= 0"));
+            }
+            host.sdcard_seek(pos as u64)?;
+            Ok(())
+        });
+        self.register_command("M27", "Report SD print status", |host, _| {
+            if host.sdcard.selected_rel_path.is_none() {
+                host.respond_info("Not SD printing.");
+            } else {
+                host.respond_info(&format!(
+                    "SD printing byte {}/{}",
+                    host.sdcard.file_position, host.sdcard.file_size
+                ));
+            }
+            Ok(())
+        });
+    }
+
+    fn load_macros_and_delayed_gcodes(&mut self) -> Result<(), GCodeError> {
+        let macro_sections: Vec<String> = self
+            .config
+            .sections_with_prefix("gcode_macro ")
+            .into_iter()
+            .map(|s| s.to_string())
+            .collect();
+
+        for sec in macro_sections {
+            let raw_name = sec["gcode_macro ".len()..].trim();
+            if raw_name.is_empty() {
+                continue;
+            }
+            let cmd_upper = raw_name.to_ascii_uppercase();
+            let description = self
+                .config
+                .get_str_or(&sec, "description", "G-Code macro")
+                .to_string();
+            let gcode_src = self.config.get_multiline(&sec, "gcode")?;
+            let template = CompiledTemplate::compile(gcode_src)?;
+
+            let mut vars = Vec::new();
+            for (opt_key, opt_raw) in self.config.options_with_prefix(&sec, "variable_") {
+                let var_name = opt_key["variable_".len()..].to_string();
+                let val = parse_python_literal(opt_raw)?;
+                vars.push((var_name, val));
+            }
+
+            if let Ok(rename_to) = self
+                .config
+                .get_str(&sec, "rename_existing")
+                .map(|s| s.to_string())
+            {
+                if !rename_to.is_empty() {
+                    let rename_upper = rename_to.to_ascii_uppercase();
+                    self.rename_command(&cmd_upper, &rename_upper);
+                    self.macro_renames
+                        .insert(cmd_upper.clone(), rename_upper);
+                }
+            }
+
+            let entry = MacroEntry {
+                section_name: sec.clone(),
+                cmd_name: cmd_upper.clone(),
+                template,
+                variables: Arc::new(Mutex::new(vars)),
+            };
+            let cmd_for_cb = entry.cmd_name.clone();
+            self.macros.insert(cmd_upper.clone(), entry);
+            self.insert_command_direct(&cmd_upper, description, move |host, gcmd| {
+                host.execute_macro(&cmd_for_cb, gcmd)
+            });
+        }
+
+        let delayed_sections: Vec<String> = self
+            .config
+            .sections_with_prefix("delayed_gcode ")
+            .into_iter()
+            .map(|s| s.to_string())
+            .collect();
+
+        for sec in delayed_sections {
+            let raw_id = sec["delayed_gcode ".len()..].trim();
+            if raw_id.is_empty() {
+                continue;
+            }
+            let id_upper = raw_id.to_ascii_uppercase();
+            let initial_duration = self.config.get_f64_or(&sec, "initial_duration", 0.0)?;
+            let gcode_src = self.config.get_multiline(&sec, "gcode")?;
+            let template = CompiledTemplate::compile(gcode_src)?;
+            self.delayed_gcodes.insert(
+                id_upper.clone(),
+                DelayedGcodeEntry {
+                    id_upper,
+                    section_name: sec,
+                    initial_duration,
+                    duration: initial_duration,
+                    template,
+                    timer_id: None,
+                },
+            );
+        }
+
+        Ok(())
+    }
+
+    // ========================================================================
+    // Pause / Resume / Cancel & Virtual SD Card Lifecycle
+    // ========================================================================
+
+    pub fn save_gcode_state(&mut self, name: &str) {
+        let cur_pos = self.live_toolhead_position();
+        self.gcode_move.position = cur_pos;
+        let gm = &self.gcode_move;
+        let saved = SavedGCodeMoveState {
+            absolute_coordinates: gm.absolute_coordinates,
+            absolute_extrude: gm.absolute_extrude,
+            speed: gm.speed,
+            speed_factor: gm.speed_factor,
+            extrude_factor: gm.extrude_factor,
+            homing_origin: gm.homing_origin,
+            position: cur_pos,
+            gcode_position: gm.gcode_position,
+        };
+        self.gcode_move
+            .saved_states
+            .insert(name.to_string(), saved);
+    }
+
+    pub fn restore_gcode_state(
+        &mut self,
+        name: &str,
+        do_move: bool,
+        move_speed_mm_s: Option<f64>,
+    ) -> Result<(), GCodeError> {
+        let Some(saved) = self.gcode_move.saved_states.get(name).cloned() else {
+            return Err(GCodeError::new(format!("Unknown g-code state: {}", name)));
+        };
+        let cur_pos = self.live_toolhead_position();
+        self.gcode_move.absolute_coordinates = saved.absolute_coordinates;
+        self.gcode_move.absolute_extrude = saved.absolute_extrude;
+        self.gcode_move.homing_origin = saved.homing_origin;
+        self.gcode_move.speed = saved.speed;
+        self.gcode_move.speed_factor = saved.speed_factor;
+        self.gcode_move.extrude_factor = saved.extrude_factor;
+        // Preserve live MCU extruder position while restoring saved relative E coordinate.
+        self.gcode_move.position = cur_pos;
+        self.gcode_move.gcode_position[3] = saved.gcode_position[3];
+
+        if do_move {
+            let spd_mm_s = move_speed_mm_s
+                .filter(|&v| v > 0.0)
+                .unwrap_or_else(|| ((saved.speed / 60.0) * saved.speed_factor).max(0.1));
+            let target = [
+                saved.position[0],
+                saved.position[1],
+                saved.position[2],
+                cur_pos[3],
+            ];
+            if let Some(ref mut hw) = self.hw {
+                if let Some(ref mut th) = hw.toolhead {
+                    th.move_to(target, spd_mm_s.max(0.1))
+                        .map_err(|e| GCodeError::new(e.to_string()))?;
+                }
+            }
+            self.gcode_move.position = target;
+            self.gcode_move.gcode_position[0] = saved.gcode_position[0];
+            self.gcode_move.gcode_position[1] = saved.gcode_position[1];
+            self.gcode_move.gcode_position[2] = saved.gcode_position[2];
+        } else {
+            self.gcode_move.gcode_position[0] = cur_pos[0] - saved.homing_origin[0];
+            self.gcode_move.gcode_position[1] = cur_pos[1] - saved.homing_origin[1];
+            self.gcode_move.gcode_position[2] = cur_pos[2] - saved.homing_origin[2];
+        }
+        Ok(())
+    }
+
+    pub fn builtin_pause(&mut self) {
+        if self.is_paused {
+            return;
+        }
+        self.save_gcode_state("PAUSE_STATE");
+        self.is_paused = true;
+        self.sdcard_pause_print();
+    }
+
+    pub fn builtin_resume(&mut self, velocity: Option<f64>) -> Result<(), GCodeError> {
+        if !self.is_paused {
+            return Ok(());
+        }
+        let vel = velocity.unwrap_or(self.pause_recover_velocity).max(0.1);
+        if self.gcode_move.saved_states.contains_key("PAUSE_STATE") {
+            self.restore_gcode_state("PAUSE_STATE", true, Some(vel))?;
+        }
+        self.is_paused = false;
+        if self.sdcard.selected_rel_path.is_some() && self.print_stats.state == "paused" {
+            self.sdcard_start_print();
+        }
+        Ok(())
+    }
+
+    pub fn builtin_cancel_print(&mut self) {
+        let now = monotonic_sec();
+        self.is_paused = false;
+        self.sdcard.is_active = false;
+        self.sdcard.close_file();
+        self.sdcard.selected_rel_path = None;
+        self.sdcard.full_path = None;
+        self.sdcard.file_position = 0;
+        if matches!(self.print_stats.state, "printing" | "paused") {
+            self.print_stats.note_cancel(now);
+        }
+    }
+
+    /// Invoke `PAUSE` (running any `[gcode_macro PAUSE]` override if registered).
+    pub fn execute_pause(&mut self) -> Result<(), GCodeError> {
+        self.run_script("PAUSE")
+    }
+
+    /// Invoke `RESUME` (running any `[gcode_macro RESUME]` override if registered).
+    pub fn execute_resume(&mut self) -> Result<(), GCodeError> {
+        self.run_script("RESUME")
+    }
+
+    /// Invoke `CANCEL_PRINT` (running any `[gcode_macro CANCEL_PRINT]` override if registered).
+    pub fn execute_cancel(&mut self) -> Result<(), GCodeError> {
+        if self.commands.contains_key("CANCEL_PRINT") {
+            self.run_script("CANCEL_PRINT")?;
+        }
+        // Guarantee cancellation state even if custom macro omitted `CANCEL_PRINT_BASE`.
+        if matches!(self.print_stats.state, "printing" | "paused") {
+            self.builtin_cancel_print();
+        }
+        Ok(())
+    }
+
+    fn resolve_sdcard_path(&self, rel: &str) -> Result<(String, PathBuf), GCodeError> {
+        let root = self.sdcard.root_dir.as_ref().ok_or_else(|| {
+            GCodeError::new("virtual_sdcard path is not configured in [virtual_sdcard]")
+        })?;
+        let trimmed = rel.trim_start_matches('/');
+        let rel_path = Path::new(trimmed);
+        for comp in rel_path.components() {
+            if matches!(
+                comp,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            ) {
+                return Err(GCodeError::new(format!(
+                    "Invalid virtual_sdcard filename {:?}",
+                    rel
+                )));
+            }
+        }
+        let candidate = root.join(rel_path);
+        Ok((trimmed.to_string(), candidate))
+    }
+
+    fn sdcard_select_file(&mut self, rel: &str) -> Result<(), GCodeError> {
+        self.sdcard_reset_file();
+        let (clean_rel, full_path) = self.resolve_sdcard_path(rel)?;
+        let file = File::open(&full_path).map_err(|e| {
+            GCodeError::new(format!(
+                "Unable to open virtual_sdcard file '{}': {}",
+                full_path.display(),
+                e
+            ))
+        })?;
+        let meta = file.metadata().map_err(|e| {
+            GCodeError::new(format!(
+                "Unable to stat virtual_sdcard file '{}': {}",
+                full_path.display(),
+                e
+            ))
+        })?;
+        self.sdcard.file_size = meta.len();
+        self.sdcard.file_position = 0;
+        self.sdcard.last_fadvise_offset = 0;
+        self.sdcard.selected_rel_path = Some(clean_rel.clone());
+        self.sdcard.full_path = Some(full_path);
+        self.sdcard.reader = Some(BufReader::with_capacity(16 * 1024, file));
+        self.print_stats.reset();
+        self.print_stats.filename = clean_rel;
+        Ok(())
+    }
+
+    fn sdcard_seek(&mut self, offset: u64) -> Result<(), GCodeError> {
+        let Some(ref mut reader) = self.sdcard.reader else {
+            return Err(GCodeError::new("No virtual_sdcard file selected"));
+        };
+        let clamped = offset.min(self.sdcard.file_size);
+        reader.seek(SeekFrom::Start(clamped)).map_err(|e| {
+            GCodeError::new(format!("Unable to seek virtual_sdcard file: {}", e))
+        })?;
+        self.sdcard.file_position = clamped;
+        Ok(())
+    }
+
+    fn sdcard_start_print(&mut self) {
+        let Some(rel_name) = self.sdcard.selected_rel_path.clone() else {
+            return;
+        };
+        let now = monotonic_sec();
+        self.sdcard.is_active = true;
+        self.is_paused = false;
+        self.print_stats.note_start(&rel_name, now);
+
+        if let (Some(tid), Some(ref waker)) = (self.sdcard.timer_id, &self.waker) {
+            waker.send_async(move |reactor, _| {
+                reactor.update_timer(tid, NOW);
+            });
+        } else {
+            // Synchronous fallback when running unit tests without an attached Reactor loop.
+            while self.sdcard.is_active {
+                let next = self.step_virtual_sdcard();
+                if next >= NEVER * 0.5 {
+                    break;
+                }
+            }
+        }
+    }
+
+    fn sdcard_pause_print(&mut self) {
+        if self.sdcard.is_active {
+            self.sdcard.is_active = false;
+            self.print_stats.note_pause(monotonic_sec());
+        }
+    }
+
+    fn sdcard_reset_file(&mut self) {
+        let now = monotonic_sec();
+        if matches!(self.print_stats.state, "printing" | "paused") {
+            self.print_stats.note_cancel(now);
+        } else {
+            self.print_stats.reset();
+        }
+        self.sdcard.reset();
+    }
+
+    fn sdcard_list_files(&self) -> Vec<(String, u64)> {
+        let Some(ref root) = self.sdcard.root_dir else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        collect_gcode_files(root, root, &mut out);
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
+    /// Execute up to `SDCARD_LINES_PER_TICK` lines from the active SD G-code file and
+    /// return the next reactor waketime (`NOW` while streaming, `NEVER` when done/paused).
+    pub fn step_virtual_sdcard(&mut self) -> f64 {
+        if !self.sdcard.is_active || self.state != PrinterState::Ready {
+            return NEVER;
+        }
+
+        let mut line_buf = String::new();
+        for _ in 0..SDCARD_LINES_PER_TICK {
+            if !self.sdcard.is_active || self.state != PrinterState::Ready {
+                return NEVER;
+            }
+            line_buf.clear();
+            let read_res = match self.sdcard.reader.as_mut() {
+                Some(r) => r.read_line(&mut line_buf),
+                None => {
+                    self.sdcard.is_active = false;
+                    return NEVER;
+                }
+            };
+
+            match read_res {
+                Ok(0) => {
+                    // Reached EOF cleanly -> flush motion and transition print_stats to `"complete"`!
+                    self.flush_pending_motion();
+                    self.sdcard.file_position = self.sdcard.file_size;
+                    self.sdcard.is_active = false;
+                    self.sdcard.close_file();
+                    self.print_stats.note_complete(monotonic_sec());
+                    return NEVER;
+                }
+                Ok(n) => {
+                    self.sdcard.file_position = self
+                        .sdcard
+                        .file_position
+                        .saturating_add(n as u64)
+                        .min(self.sdcard.file_size);
+                    if self.sdcard.file_position.saturating_sub(self.sdcard.last_fadvise_offset)
+                        >= SDCARD_FADV_STRIDE_BYTES
+                    {
+                        self.sdcard.evict_page_cache(false);
+                    }
+
+                    self.sdcard.cmd_from_sd = true;
+                    let exec_res = match parse_gcode_line(&line_buf) {
+                        Ok(Some(gcmd)) => self.dispatch_command(&gcmd),
+                        Ok(None) => Ok(()),
+                        Err(e) => Err(e),
+                    };
+                    self.sdcard.cmd_from_sd = false;
+
+                    if let Err(err) = exec_res {
+                        self.sdcard.is_active = false;
+                        self.sdcard.close_file();
+                        self.print_stats.note_error(&err.0, monotonic_sec());
+                        self.respond_error(&err.0);
+                        return NEVER;
+                    }
+                    self.notify_suite_sdcard_line(&line_buf);
+                }
+                Err(io_err) => {
+                    let msg = format!("SD card read error: {}", io_err);
+                    self.sdcard.is_active = false;
+                    self.sdcard.close_file();
+                    self.print_stats.note_error(&msg, monotonic_sec());
+                    self.respond_error(&msg);
+                    return NEVER;
+                }
+            }
+        }
+
+        self.flush_pending_motion();
+        NOW
+    }
+}
+
+// ============================================================================
+// Wave 2B: Unified Hardware, Motion, K2Drivers & K2CfsHarkSuite Runtime
+// ============================================================================
+
+/// Complete K2 / K2 Plus GD32F303 (`gd32f303xe` / `gd32f303xb`) MCU dictionary JSON
+/// matching live harvested Creality firmware commands and negative-msgid responses.
+pub fn full_k2_gd32_dict_json(mcu_chip: &str) -> String {
+    let mut v: JsonValue =
+        serde_json::from_str(&default_simulated_dict_json()).expect("valid base simulated dict");
+    v["config"]["MCU"] = JsonValue::String(mcu_chip.to_string());
+    v["config"]["RESERVE_PINS_serial"] = JsonValue::String("PA2,PA3".to_string());
+    if mcu_chip == "gd32f303xb" {
+        if let Some(pin_map) = v["enumerations"]["pin"].as_object_mut() {
+            pin_map.remove("PD0");
+        }
+    }
+    if let Some(enums) = v["enumerations"].as_object_mut() {
+        enums.insert(
+            "static_string_id".to_string(),
+            json!({
+                "Stepper too far in past": 1,
+                "Rescheduled timer in the past": 2,
+                "ADC out of range": 3,
+                "Command request": 4,
+            }),
+        );
+    }
+
+    let cmds = v["commands"].as_object_mut().expect("commands object");
+    for (fmt_str, id) in [
+        ("query_finetuning oid=%c enable=%c speed=%u maxDist=%u filterCnt=%c", 13),
+        ("query_z_align oid=%c enable=%c quickSpeed=%u slowSpeed=%u risingDist=%u filterCnt=%c safeDist=%u", 14),
+        ("z_align_force_stop oid=%c", 15),
+        ("config_z_align_add oid=%c z_indx=%c zs_pin=%c zd_pin=%c zd_up=%c zes_pin=%c zes_untrig=%c", 16),
+        ("config_z_align oid=%c", 17),
+        ("query_fancheck oid=%c which_fan=%c", 18),
+        ("config_fancheck oid=%c fan_num=%c fan0_pin=%c pull_up0=%c fan1_pin=%c pull_up1=%c fan2_pin=%c pull_up2=%c fan3_pin=%c pull_up3=%c fan4_pin=%c pull_up4=%c", 19),
+        ("stop_prtouch_apax oid=%c", 38),
+        ("start_prtouch_apax oid=%c cfg_regs=%c acq_tick=%u", 39),
+        ("config_prtouch_apax oid=%c oid_estp=%c", 40),
+        ("cont_prtouch_step oid=%c", 41),
+        ("read_prtouch_step oid=%c idx=%c len=%c", 42),
+        ("stop_prtouch_step oid=%c", 43),
+        ("start_prtouch_step oid=%c aqc_tick=%u", 44),
+        ("config_prtouch_step oid=%c oid_xstp=%u oid_ystp=%u oid_zstp=%u swp_pin=%u", 45),
+        ("read_prtouch_pres oid=%c is_src=%c ch=%c idx=%c len=%c", 46),
+        ("stop_prtouch_pres oid=%c sta_swap=%c", 47),
+        ("start_prtouch_pres oid=%c cfg_regs=%c acq_tick=%u ned_tftr=%c ned_hftr=%c ned_lftr=%u min_hold=%i max_hold=%i add_hold=%i lmt_dead=%u", 48),
+        ("config_prtouch_pres oid=%c idx=%c swp_pin=%u clk_pin=%u sdo_pin=%u", 49),
+        ("config_spi_shutdown oid=%c spi_oid=%c shutdown_msg=%*s", 52),
+        ("spi_send oid=%c data=%*s", 53),
+        ("spi_transfer oid=%c data=%*s", 54),
+        ("spi_set_bus oid=%c spi_bus=%u mode=%u rate=%u", 55),
+        ("config_spi_without_cs oid=%c", 56),
+        ("config_spi oid=%c pin=%u cs_active_high=%c", 57),
+        ("spi_set_software_bus oid=%c miso_pin=%u mosi_pin=%u sclk_pin=%u mode=%u rate=%u", 60),
+        ("query_lis2dw_status oid=%c", 61),
+        ("query_lis2dw oid=%c clock=%u rest_ticks=%u", 62),
+        ("config_lis2dw oid=%c spi_oid=%c", 63),
+        ("transparent_send oid=%c write=%*s timeout_ms=%u", 73),
+        ("config_transparent oid=%c", 74),
+        ("query_gpio_status oid=%c gpio_pin=%c", 75),
+    ] {
+        cmds.insert(fmt_str.to_string(), JsonValue::from(id));
+    }
+
+    let resps = v["responses"].as_object_mut().expect("responses object");
+    for (fmt_str, id) in [
+        ("gpio_status oid=%c status=%c", -20),
+        ("transparent_response oid=%c read=%*s", -21),
+        ("lis2dw_data oid=%c sequence=%hu data=%*s", -25),
+        ("lis2dw_status oid=%c clock=%u query_ticks=%u next_sequence=%hu buffered=%c fifo=%c limit_count=%hu", -26),
+        ("spi_transfer_response oid=%c response=%*s", -28),
+        ("resault_prtouch_pres oid=%c tri_chxs=%c buf_len=%c ch=%c idx=%c len=%c ticks=%.*s datas=%.*s", -30),
+        ("resault_prtouch_step oid=%c buf_len=%c idx=%c len=%c ticks=%.*s datas=%.*s", -31),
+        ("resault_prtouch_step_cnt oid=%c cnt_x=%i cnt_y=%i cnt_z=%i", -32),
+        ("starting", 76),
+        ("is_shutdown static_string_id=%hu", 78),
+        ("stats count=%u sum=%u sumsq=%u", 81),
+        ("finetuning_status oid=%c flag=%i steps=%u", 88),
+        ("z_align_status oid=%c flag=%i deltaError1=%i", 89),
+        ("fan_status oid=%c fan0_speed=%u fan1_speed=%u fan2_speed=%u fan3_speed=%u fan4_speed=%u", 90),
+        ("resault_prtouch_apax oid=%c ch=%c len=%c ticks=%.*s datas=%.*s espds=%.*s", 94),
+        ("ack_prtouch oid=%c err=%c expar0=%u expar1=%u", 95),
+    ] {
+        resps.insert(fmt_str.to_string(), JsonValue::from(id));
+    }
+
+    let out = v["output"].as_object_mut().expect("output object");
+    out.insert("Timer too close".to_string(), JsonValue::from(80));
+    out.insert("allocMax=%u usedMax=%u".to_string(), JsonValue::from(85));
+
+    serde_json::to_string(&v).expect("serialize full_k2_gd32_dict_json")
+}
+
+#[derive(Clone)]
+struct HomingOverrideConfig {
+    axes: String,
+    template: CompiledTemplate,
+    in_override: bool,
+}
+
+#[derive(Clone)]
+struct HeaterPidSpec {
+    max_power: f64,
+    smooth_time: f64,
+    high_temp_value: f64,
+    high_gains: Option<(f64, f64, f64)>,
+}
+
+struct HardwareRuntime {
+    registry: McuRegistry,
+    _adc_pool: McuAdcPool,
+    adc_channels: BTreeMap<String, Arc<McuAdc>>,
+    heater_mgr: HeaterManager,
+    heater_pid_specs: FxHashMap<String, HeaterPidSpec>,
+    fans: FxHashMap<String, Arc<CoolingFan>>,
+    heater_fans: Vec<HeaterFan>,
+    output_pins: FxHashMap<String, OutputPin>,
+    filament_sensors: FxHashMap<String, Arc<FilamentSwitchSensor>>,
+    _buttons: Vec<Arc<McuButtons>>,
+    cutter_switch_state: Arc<Mutex<Option<bool>>>,
+    cutter_pin_query: Option<(Arc<Mcu>, String, bool, u32)>,
+    wake_pins: FxHashMap<(String, String), (Arc<Mcu>, u32, u32)>,
+
+    toolhead: Option<Toolhead>,
+    stepper_configs: FxHashMap<String, StepperConfig>,
+    endstops: FxHashMap<char, HomingEndstop>,
+    last_endstop_query: BTreeMap<String, bool>,
+    z_tilt: Option<ZTilt>,
+    screws_tilt: Option<ScrewsTiltAdjust>,
+    homing_override: Option<HomingOverrideConfig>,
+
+    prtouch: Option<PrtouchDriver>,
+    prtouch_pres_mcu: Option<Arc<Mcu>>,
+    prtouch_step_mcu: Option<Arc<Mcu>>,
+    z_align: Option<K2ZAlignDriver>,
+    z_align_mcu: Option<Arc<Mcu>>,
+    z_align_oid: u8,
+    z_align_active_flag: Arc<AtomicBool>,
+    z_align_abort_flag: Arc<AtomicBool>,
+    z_align_status_rx: Arc<Mutex<Option<(i32, i32)>>>,
+    z_tilt_saved: Option<ZTiltSavedStore>,
+    lis2dw: Option<Lis2dwK2Driver>,
+    lis2dw_mcu: Option<Arc<Mcu>>,
+    lis2dw_spi_oid: u32,
+    lis2dw_blocks: Arc<Mutex<Vec<Lis2dwRawBlock>>>,
+    pa_log: PaPressureLogDriver,
+    nozzle_cam: Option<K2NozzleCamDriver>,
+    nozzle_cam_by_id_dir: PathBuf,
+    belt_tension: Option<K2BeltTensionDriver>,
+}
+
+const K2_SUITE_COMMANDS: &[&str] = &[
+    "MOTOR_INIT",
+    "MOTOR_STALL_MODE",
+    "MOTOR_SYS_PARAM",
+    "MOTOR_PARAM_STATUS",
+    "MOTOR_CALIBRATE",
+    "MOTOR_FAULTS",
+    "MOTOR_FAULT_CHECK",
+    "MOTOR_CLEAR_FAULTS",
+    "MOTOR_TEMPS",
+    "MOTOR_E_ADDR",
+    "MOTOR_VALUES",
+    "MOTOR_BUS_SEND",
+    "CFS_SLOTS",
+    "CFS_SLOTS_CLOSE",
+    "CFS_SLOT_EDIT",
+    "CFS_SLOT_SET",
+    "CFS_SLOT_CLEAR",
+    "CFS_SLOT_APPLY",
+    "CFS_FILAMENT_SAVE",
+    "CFS_FILAMENT_DELETE",
+    "CFS_TOOL_MAP",
+    "PID_PROFILE",
+    "CFS_STATUS",
+    "CFS_QUERY",
+    "CFS_FEED_START",
+    "CFS_FEED_STOP",
+    "CFS_PRELOAD",
+    "CFS_RFID_READ",
+    "CFS_PURGE_POSITION",
+    "CFS_PURGE_RETURN",
+    "NOZZLE_WIPE",
+    "CFS_CUTTER_POSITION",
+    "CFS_CUTTER_RETURN",
+    "CFS_CUTTER_SENSOR",
+    "CFS_CUTTER_CALIBRATE",
+    "CFS_UNLOAD",
+    "CFS_CUT_UNLOAD",
+    "CFS_LOAD",
+    "CFS_PURGE",
+    "CFS_PRINT_START",
+    "CFS_CHANGE_SLOT",
+    "CFS_TOOLCHANGE",
+    "CFS_CHANGE_RETRY",
+    "CFS_SLOT_STATS",
+    "CFS_RUNOUT_REFILL",
+    "T0",
+    "T1",
+    "T2",
+    "T3",
+    "CHAMBER_HEAT",
+    "CHAMBER_STATUS",
+    "PLR_STATUS",
+    "PLR_DISCARD",
+    "PLR_RESUME",
+    "RESUME_INTERRUPTED_PRINT",
+    "SAFETY_STATUS",
+    "SAFETY_TEST",
+    "QUERY_FAN_CHECK",
+    "QUERY_PTC_FAN_CHECK",
+    "FAN_CHECK",
+    "FAN_HEALTH",
+    "FAN_MIN_CAL",
+    "BED_POWER_CALIBRATE",
+    "BED_POWER_STATUS",
+    "BED_POWER_SET",
+    "MAINTENANCE_STATUS",
+    "MAINTENANCE_DONE",
+    "FLOW_CAL_RUN",
+    "CALIBRATE_FLOW",
+    "CALIBRATE_RETRACTION",
+    "CALIB_PICK",
+    "CALIB_SET",
+    "CALIB_SKIP",
+    "BED_MESH_CHECK",
+];
+
+struct LiveHostAdapterView<'a>(&'a GCodeHost);
+
+impl<'a> HostAdapter for LiveHostAdapterView<'a> {
+    fn monotonic(&self) -> f64 {
+        monotonic_sec()
+    }
+    fn pause(&mut self, _seconds: f64) {}
+    fn respond_info(&mut self, msg: &str) {
+        self.0.respond_info(msg);
+    }
+    fn respond_raw(&mut self, line: &str) {
+        self.0.emit_output(line);
+    }
+    fn run_gcode(&mut self, _script: &str) -> Result<(), String> {
+        Err("read-only HostAdapter view cannot execute G-code".into())
+    }
+    fn print_state(&self) -> PrintStateSnapshot {
+        self.0.build_print_state_snapshot()
+    }
+    fn toolhead_state(&self) -> ToolheadSnapshot {
+        self.0.build_toolhead_snapshot()
+    }
+    fn fan_state(&self, name: &str) -> Option<FanReading> {
+        self.0.lookup_fan_reading(name)
+    }
+    fn nozzle_filament_detected(&self) -> Option<bool> {
+        self.0.lookup_nozzle_filament_detected()
+    }
+    fn cutter_switch_returned(&self) -> Option<bool> {
+        self.0.lookup_cutter_switch_returned(false)
+    }
+    fn set_chamber_heater(&mut self, _target: f64, _max_power: f64) {}
+    fn set_toolhead_z_position(&mut self, _new_z: f64) {}
+    fn past_extruder_position(&self) -> Option<f64> {
+        Some(self.0.live_toolhead_position()[3])
+    }
+    fn purge_fan_config(&self) -> (i64, BTreeMap<String, i64>) {
+        self.0.lookup_purge_fan_config()
+    }
+    fn chamber_fan_state(&self) -> Option<(f64, i64)> {
+        self.0.lookup_chamber_fan_state()
+    }
+    fn bed_mesh_state(&self) -> Option<JsonValue> {
+        self.0.lookup_bed_mesh_plr_state()
+    }
+    fn has_extruder_fan_pin(&self) -> bool {
+        self.0.config.has_section("output_pin extruder_fan")
+    }
+    fn z_frame_state(&self) -> (Option<PlrZFrame>, f64, Option<Vec<f64>>) {
+        self.0.lookup_z_frame_state()
+    }
+}
+
+struct LiveHostAdapterMut<'a>(&'a mut GCodeHost);
+
+impl<'a> HostAdapter for LiveHostAdapterMut<'a> {
+    fn monotonic(&self) -> f64 {
+        monotonic_sec()
+    }
+    fn wall_time(&self) -> f64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or_else(|_| monotonic_sec())
+    }
+    fn pause(&mut self, seconds: f64) {
+        if seconds > 0.0 {
+            let capped = if self.0.is_all_mcus_simulated() {
+                seconds.min(0.005)
+            } else {
+                seconds
+            };
+            std::thread::sleep(Duration::from_secs_f64(capped));
+        }
+    }
+    fn respond_info(&mut self, msg: &str) {
+        self.0.respond_info(msg);
+    }
+    fn respond_raw(&mut self, line: &str) {
+        self.0.emit_output(line);
+    }
+    fn run_gcode(&mut self, script: &str) -> Result<(), String> {
+        self.0.run_script(script).map_err(|e| e.0)
+    }
+    fn print_state(&self) -> PrintStateSnapshot {
+        self.0.build_print_state_snapshot()
+    }
+    fn toolhead_state(&self) -> ToolheadSnapshot {
+        self.0.build_toolhead_snapshot()
+    }
+    fn fan_state(&self, name: &str) -> Option<FanReading> {
+        self.0.lookup_fan_reading(name)
+    }
+    fn nozzle_filament_detected(&self) -> Option<bool> {
+        self.0.lookup_nozzle_filament_detected()
+    }
+    fn cutter_switch_returned(&self) -> Option<bool> {
+        self.0.lookup_cutter_switch_returned(true)
+    }
+    fn set_chamber_heater(&mut self, target: f64, max_power: f64) {
+        let clamped_mp = max_power.clamp(0.0, 1.0);
+        if let Some(ref mut hw) = self.0.hw {
+            if let Some(h) = hw.heater_mgr.heaters.get("heater_generic chamber_heater") {
+                let delta = self
+                    .0
+                    .config
+                    .get_f64_or("heater_generic chamber_heater", "max_delta", 2.0)
+                    .unwrap_or(2.0);
+                h.set_control(HeaterControl::Watermark(ControlBangBang::new(
+                    clamped_mp, delta,
+                )));
+                let _ = h.set_temp(target);
+                if h.pwm.as_ref().is_some_and(|p| p.mcu.is_fileoutput()) {
+                    let _ = h.handle_temperature_sample(monotonic_sec(), target.max(25.0));
+                }
+            }
+        } else if let Some(vh) = self.0.heaters.get_mut("heater_generic chamber_heater") {
+            vh.target = target;
+            vh.power = if target > 0.0 { clamped_mp } else { 0.0 };
+        }
+    }
+    fn set_heater_pid(
+        &mut self,
+        heater: &str,
+        kp: f64,
+        ki: f64,
+        kd: f64,
+        max_power: Option<f64>,
+    ) {
+        if let Some(ref mut hw) = self.0.hw {
+            let key = if hw.heater_mgr.heaters.contains_key(heater) {
+                heater.to_string()
+            } else {
+                format!("heater_generic {}", heater)
+            };
+            if let Some(h) = hw.heater_mgr.heaters.get(&key) {
+                let spec = hw.heater_pid_specs.get(&key).cloned().unwrap_or(HeaterPidSpec {
+                    max_power: h.max_power,
+                    smooth_time: h.smooth_time,
+                    high_temp_value: 280.0,
+                    high_gains: None,
+                });
+                let mp = max_power.unwrap_or(spec.max_power).clamp(0.0, 1.0);
+                h.set_control(HeaterControl::Pid(ControlPid::new(
+                    mp,
+                    spec.smooth_time,
+                    kp,
+                    ki,
+                    kd,
+                    spec.high_temp_value,
+                    spec.high_gains,
+                )));
+            }
+        }
+    }
+    fn run_pid_autotune(&mut self, heater: &str, target: f64) -> Result<(f64, f64, f64), String> {
+        self.0.calibrate_heater_pid(heater, target).map_err(|e| e.0)
+    }
+    fn set_toolhead_z_position(&mut self, new_z: f64) {
+        self.0.gcode_move.position[2] = new_z;
+        self.0.gcode_move.gcode_position[2] = new_z - self.0.gcode_move.homing_origin[2];
+        if !self.0.gcode_move.homed_axes.contains('z') {
+            self.0.gcode_move.homed_axes.push('z');
+        }
+        if let Some(ref mut hw) = self.0.hw {
+            if let Some(ref mut th) = hw.toolhead {
+                let mut p = th.position();
+                p[2] = new_z;
+                let _ = th.set_position(p, "z");
+            }
+        }
+    }
+    fn read_wake_pin(&mut self, chip: &str, pin: &str) -> Result<u8, String> {
+        self.0.query_wake_pin_gpio(chip, pin)
+    }
+    fn set_wake_pin(&mut self, chip: &str, pin: &str, level: u8) -> Result<(), String> {
+        self.0.write_wake_pin_gpio(chip, pin, level)
+    }
+    fn past_extruder_position(&self) -> Option<f64> {
+        Some(self.0.live_toolhead_position()[3])
+    }
+    fn purge_fan_config(&self) -> (i64, BTreeMap<String, i64>) {
+        self.0.lookup_purge_fan_config()
+    }
+    fn chamber_fan_state(&self) -> Option<(f64, i64)> {
+        self.0.lookup_chamber_fan_state()
+    }
+    fn bed_mesh_state(&self) -> Option<JsonValue> {
+        self.0.lookup_bed_mesh_plr_state()
+    }
+    fn restore_bed_mesh(&mut self, mesh: Option<&JsonValue>) -> Result<(), String> {
+        self.0.restore_bed_mesh_from_plr(mesh)
+    }
+    fn has_extruder_fan_pin(&self) -> bool {
+        self.0.config.has_section("output_pin extruder_fan")
+    }
+    fn z_frame_state(&self) -> (Option<PlrZFrame>, f64, Option<Vec<f64>>) {
+        self.0.lookup_z_frame_state()
+    }
+}
+
+fn query_mcu_gpio_pin(mcu: &Arc<Mcu>, chip_oid: u32, pin: &str) -> Result<u8, String> {
+    if mcu.is_fileoutput() {
+        return Ok(0);
+    }
+    let cmd = format!("query_gpio_status oid={} gpio_pin={}", chip_oid, pin);
+    let resp = mcu
+        .serial
+        .send_with_response(&cmd, "gpio_status", Some(chip_oid), mcu.command_timeout)
+        .map_err(|e| e.to_string())?;
+    Ok((resp.msg.get_u32("status").unwrap_or(0) & 1) as u8)
+}
+
+fn update_mcu_digital_pin(mcu: &Arc<Mcu>, oid: u32, level: u8) -> Result<(), String> {
+    let cmd = format!("update_digital_out oid={} value={}", oid, level & 1);
+    let bytes = mcu
+        .serial
+        .msgparser
+        .read()
+        .unwrap()
+        .create_command(&cmd)
+        .map_err(|e| e.to_string())?;
+    mcu.serial.raw_send(&bytes, 0, 0, None);
+    Ok(())
+}
+
+impl GCodeHost {
+    /// Whether any physical/simulated `[mcu]` section is present in the loaded config.
+    pub fn has_mcu_config(&self) -> bool {
+        self.config.has_section("mcu")
+            || !self.config.sections_with_prefix("mcu ").is_empty()
+    }
+
+    pub fn is_all_mcus_simulated(&self) -> bool {
+        match self.hw {
+            Some(ref hw) => hw.registry.iter().all(|(_, m)| m.is_fileoutput()),
+            None => true,
+        }
+    }
+
+    /// Cloneable lock-free handle for `webhooks` `force_stop_homing`.
+    pub fn homing_abort_controller(&self) -> Option<HomingAbortController> {
+        self.hw
+            .as_ref()
+            .and_then(|hw| hw.toolhead.as_ref())
+            .map(|th| th.homing_abort_controller())
+    }
+
+    /// Return a lock-free `zdown_force_stop` abort callback (`[k2_z_align]` webhook) returning
+    /// `was_active` and dispatching `z_align_force_stop` immediately to the MCU.
+    pub fn z_align_abort_handler(&self) -> Option<Arc<dyn Fn() -> bool + Send + Sync>> {
+        let hw = self.hw.as_ref()?;
+        hw.z_align.as_ref()?;
+        let active_flag = Arc::clone(&hw.z_align_active_flag);
+        let abort_flag = Arc::clone(&hw.z_align_abort_flag);
+        let mcu_opt = hw.z_align_mcu.clone();
+        let oid = hw.z_align_oid;
+        Some(Arc::new(move || {
+            let was_active = active_flag.swap(false, Ordering::AcqRel);
+            abort_flag.store(true, Ordering::Release);
+            if let Some(ref mcu) = mcu_opt {
+                if !mcu.is_fileoutput() {
+                    if let Ok(b) = mcu
+                        .serial
+                        .msgparser
+                        .read()
+                        .unwrap()
+                        .create_command(&format!("z_align_force_stop oid={}", oid))
+                    {
+                        mcu.serial.raw_send(&b, 0, 0, None);
+                    }
+                }
+            }
+            was_active
+        }))
+    }
+
+    /// Assemble and connect all MCUs, heaters, sensors, fans, output pins, steppers, `Toolhead`,
+    /// `K2Drivers`, and `K2CfsHarkSuite` from the active `KlipperConfig`.
+    ///
+    /// If MCU attach or `finalize_all` fails (e.g. an MCU booted in `is_shutdown=1`), connected
+    /// MCU handles are retained in `self.failed_registry` so `FIRMWARE_RESTART` can send `"reset"`!
+    pub fn assemble_hardware(&mut self) -> Result<(), String> {
+        self.failed_registry = None;
+        self.failed_toolhead = None;
+        if !self.has_mcu_config() {
+            return Ok(());
+        }
+        let mut registry = McuRegistry::new();
+        let mut hold_toolhead: Option<Toolhead> = None;
+        match self.assemble_hardware_with_registry(&mut registry, &mut hold_toolhead) {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                // Retain `hold_toolhead` alongside `registry` because `Toolhead::drop` calls
+                // `mcu.serial.disconnect()` — keeping it alive preserves open MCU serialqueues
+                // until `shutdown_hardware(true)` sends `"reset"` on `FIRMWARE_RESTART`!
+                self.failed_toolhead = hold_toolhead;
+                self.failed_registry = Some(registry);
+                Err(err)
+            }
+        }
+    }
+
+    fn assemble_hardware_with_registry(
+        &mut self,
+        registry: &mut McuRegistry,
+        hold_toolhead: &mut Option<Toolhead>,
+    ) -> Result<(), String> {
+        if self.config.has_section("duplicate_pin_override") {
+            if let Ok(pins_val) = self.config.get_str("duplicate_pin_override", "pins") {
+                registry
+                    .pins
+                    .apply_duplicate_pin_override(pins_val)
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        for sec in self.config.sections_with_prefix("multi_pin ") {
+            let mp_name = sec["multi_pin ".len()..].trim();
+            if let Ok(raw_pins) = self.config.get_str(sec, "pins") {
+                let list: Vec<String> = raw_pins
+                    .split([',', '\n'])
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .collect();
+                if !list.is_empty() {
+                    registry
+                        .pins
+                        .register_multi_pin(mp_name, list)
+                        .map_err(|e| e.to_string())?;
+                }
+            }
+        }
+
+        // 1. Register & identify MCUs (`mcu` first, then `mcu <subname>`).
+        let mut mcu_sections: Vec<(String, String)> = Vec::new();
+        if self.config.has_section("mcu") {
+            mcu_sections.push(("mcu".to_string(), "mcu".to_string()));
+        }
+        for sec in self.config.sections_with_prefix("mcu ") {
+            let sub = sec["mcu ".len()..].trim().to_string();
+            if !sub.is_empty() {
+                mcu_sections.push((sec.to_string(), sub));
+            }
+        }
+        for (sec, mcu_name) in &mcu_sections {
+            let serial = self.config.get_str_or(sec, "serial", "/dev/null");
+            let baud = self
+                .config
+                .get_int_or(sec, "baud", 230_400)
+                .map_err(|e| e.to_string())?
+                .max(1200) as u32;
+            let rm_str = self.config.get_str_or(sec, "restart_method", "command");
+            let restart_method = match rm_str.trim().to_ascii_lowercase().as_str() {
+                "cheetah" => RestartMethod::Cheetah,
+                "arduino" => RestartMethod::Arduino,
+                "rpi_usb" => RestartMethod::RpiUsb,
+                "none" => RestartMethod::None,
+                _ => RestartMethod::Command,
+            };
+            let transport = if serial == "/dev/null" {
+                let chip = if mcu_name == "nozzle_mcu" {
+                    "gd32f303xb"
+                } else {
+                    "gd32f303xe"
+                };
+                McuTransport::SimulatedNull {
+                    dict_json: Some(full_k2_gd32_dict_json(chip)),
+                    mcu_freq: 120_000_000.0,
+                }
+            } else if let Some(sock_p) = serial.strip_prefix("unix:") {
+                McuTransport::UnixSocket {
+                    path: sock_p.to_string(),
+                }
+            } else {
+                let meta = fs::metadata(serial).map_err(|e| {
+                    format!(
+                        "Unable to open MCU '{}' serial port '{}': {}",
+                        mcu_name, serial, e
+                    )
+                })?;
+                if meta.file_type().is_socket() {
+                    McuTransport::UnixSocket {
+                        path: serial.to_string(),
+                    }
+                } else {
+                    McuTransport::Uart {
+                        path: serial.to_string(),
+                        baud,
+                    }
+                }
+            };
+            registry
+                .register_mcu(mcu_name, transport, restart_method)
+                .map_err(|e| e.to_string())?;
+        }
+        registry
+            .connect_all_identify()
+            .map_err(|e| e.to_string())?;
+
+        // 2. Custom thermistors, `[adc_temperature *]`, ADCs, Heaters & Passive/Host Temperature Sensors.
+        let mut heater_mgr = HeaterManager::new();
+        let mut adc_pool = McuAdcPool::new();
+        let mut adc_channels: BTreeMap<String, Arc<McuAdc>> = BTreeMap::new();
+        let mut heater_pid_specs = FxHashMap::default();
+
+        for sec in self.config.sections_with_prefix("thermistor ") {
+            let t_name = sec["thermistor ".len()..].trim().to_string();
+            let t1 = self.config.get_f64(sec, "temperature1").map_err(|e| e.to_string())?;
+            let r1 = self.config.get_f64(sec, "resistance1").map_err(|e| e.to_string())?;
+            let th = if self.config.has_option(sec, "beta") {
+                let beta = self.config.get_f64(sec, "beta").map_err(|e| e.to_string())?;
+                SteinhartHartThermistor::from_beta(4700.0, 0.0, t1, r1, beta)
+                    .map_err(|e| e.to_string())?
+            } else {
+                let t2 = self.config.get_f64(sec, "temperature2").map_err(|e| e.to_string())?;
+                let r2 = self.config.get_f64(sec, "resistance2").map_err(|e| e.to_string())?;
+                let t3 = self.config.get_f64(sec, "temperature3").map_err(|e| e.to_string())?;
+                let r3 = self.config.get_f64(sec, "resistance3").map_err(|e| e.to_string())?;
+                SteinhartHartThermistor::from_three_points(4700.0, 0.0, t1, r1, t2, r2, t3, r3)
+                    .map_err(|e| e.to_string())?
+            };
+            heater_mgr.custom_thermistors.insert(t_name, th);
+        }
+
+        for sec in self.config.sections_with_prefix("adc_temperature ") {
+            let a_name = sec["adc_temperature ".len()..].trim().to_string();
+            let is_voltage = self.config.has_option(sec, "voltage1");
+            let mut table = Vec::new();
+            let mut idx = 1usize;
+            loop {
+                let t_key = format!("temperature{idx}");
+                if !self.config.has_option(sec, &t_key) {
+                    break;
+                }
+                let temp = self.config.get_f64(sec, &t_key).map_err(|e| e.to_string())?;
+                let val_key = if is_voltage {
+                    format!("voltage{idx}")
+                } else {
+                    format!("resistance{idx}")
+                };
+                let val = self.config.get_f64(sec, &val_key).map_err(|e| e.to_string())?;
+                table.push((temp, val));
+                idx += 1;
+            }
+            let lin = if is_voltage {
+                let adc_v = self.config.get_f64_or(sec, "adc_voltage", 5.0).map_err(|e| e.to_string())?;
+                let v_off = self
+                    .config
+                    .get_f64_or(sec, "voltage_offset", 0.0)
+                    .map_err(|e| e.to_string())?;
+                LinearAdcTemperature::from_voltage_table(adc_v, v_off, &table)
+                    .map_err(|e| e.to_string())?
+            } else {
+                let pullup = self
+                    .config
+                    .get_f64_or(sec, "pullup_resistor", 4700.0)
+                    .map_err(|e| e.to_string())?;
+                let inline_r = self
+                    .config
+                    .get_f64_or(sec, "inline_resistor", 0.0)
+                    .map_err(|e| e.to_string())?;
+                LinearAdcTemperature::from_resistance_table(pullup, inline_r, &table)
+                    .map_err(|e| e.to_string())?
+            };
+            heater_mgr.custom_adc_tables.insert(a_name, lin);
+        }
+
+        let mut heater_defs: Vec<(String, String, String)> = Vec::new();
+        if self.config.has_section("extruder")
+            && self.config.has_option("extruder", "heater_pin")
+            && self.config.has_option("extruder", "sensor_pin")
+        {
+            heater_defs.push(("extruder".into(), "extruder".into(), "T".into()));
+        }
+        if self.config.has_section("heater_bed")
+            && self.config.has_option("heater_bed", "heater_pin")
+            && self.config.has_option("heater_bed", "sensor_pin")
+        {
+            heater_defs.push(("heater_bed".into(), "heater_bed".into(), "B".into()));
+        }
+        for sec in self.config.sections_with_prefix("heater_generic ") {
+            if self.config.has_option(sec, "heater_pin")
+                && self.config.has_option(sec, "sensor_pin")
+            {
+                let short = sec["heater_generic ".len()..].trim().to_string();
+                let gid = self.config.get_str_or(sec, "gcode_id", "").to_string();
+                heater_defs.push((sec.to_string(), short, gid));
+            }
+        }
+
+        for (sec, short_name, gcode_id) in heater_defs {
+            let hpin_str = self.config.get_str(&sec, "heater_pin").map_err(|e| e.to_string())?;
+            let hpin_pp = registry
+                .pins
+                .lookup_pin(hpin_str, true, false, None)
+                .map_err(|e| e.to_string())?;
+            let hmcu = registry
+                .get(&hpin_pp.chip_name)
+                .cloned()
+                .ok_or_else(|| format!("Unknown MCU '{}' on {}", hpin_pp.chip_name, sec))?;
+
+            let pwm_cycle = self
+                .config
+                .get_f64_or(&sec, "pwm_cycle_time", 0.100)
+                .map_err(|e| e.to_string())?;
+            let max_power = self
+                .config
+                .get_f64_or(&sec, "max_power", 1.0)
+                .map_err(|e| e.to_string())?;
+            let smooth_time = self
+                .config
+                .get_f64_or(&sec, "smooth_time", 1.0)
+                .map_err(|e| e.to_string())?;
+            let min_temp = self
+                .config
+                .get_f64_or(&sec, "min_temp", -273.15)
+                .map_err(|e| e.to_string())?;
+            let max_temp = self
+                .config
+                .get_f64_or(&sec, "max_temp", 99_999_999.9)
+                .map_err(|e| e.to_string())?;
+            let min_extrude = self
+                .config
+                .get_f64_or(&sec, "min_extrude_temp", 170.0)
+                .map_err(|e| e.to_string())?;
+
+            let pwm = McuPwm::new(Arc::clone(&hmcu), &hpin_pp, pwm_cycle, 5.0, false, 0.0, 0.0);
+
+            let sensor_type = self.config.get_str(&sec, "sensor_type").map_err(|e| e.to_string())?;
+            let pullup = self
+                .config
+                .get_f64_or(&sec, "pullup_resistor", 4700.0)
+                .map_err(|e| e.to_string())?;
+            let inline_res = self
+                .config
+                .get_f64_or(&sec, "inline_resistor", 0.0)
+                .map_err(|e| e.to_string())?;
+            let spin_str = self.config.get_str(&sec, "sensor_pin").map_err(|e| e.to_string())?;
+            let spin_pp = registry
+                .pins
+                .lookup_pin(spin_str, false, false, Some("adc"))
+                .map_err(|e| e.to_string())?;
+            let smcu = registry
+                .get(&spin_pp.chip_name)
+                .cloned()
+                .ok_or_else(|| format!("Unknown sensor MCU '{}' on {}", spin_pp.chip_name, sec))?;
+            let mcu_chip = smcu.get_constant_str("MCU");
+            let converter = resolve_temperature_converter(
+                sensor_type,
+                pullup,
+                inline_res,
+                3.3,
+                0.0,
+                mcu_chip.as_deref(),
+                &heater_mgr.custom_thermistors,
+                &heater_mgr.custom_adc_tables,
+            )
+            .map_err(|e| e.to_string())?;
+
+            let ctrl_kind = self
+                .config
+                .get_str_or(&sec, "control", "pid")
+                .to_ascii_lowercase();
+            let high_val = self
+                .config
+                .get_f64_or(&sec, "high_temp_value", 280.0)
+                .map_err(|e| e.to_string())?;
+            let high_gains = if self.config.has_option(&sec, "pid_kp_high_temp") {
+                Some((
+                    self.config
+                        .get_f64(&sec, "pid_kp_high_temp")
+                        .map_err(|e| e.to_string())?,
+                    self.config
+                        .get_f64(&sec, "pid_ki_high_temp")
+                        .map_err(|e| e.to_string())?,
+                    self.config
+                        .get_f64(&sec, "pid_kd_high_temp")
+                        .map_err(|e| e.to_string())?,
+                ))
+            } else {
+                None
+            };
+            heater_pid_specs.insert(
+                sec.clone(),
+                HeaterPidSpec {
+                    max_power,
+                    smooth_time,
+                    high_temp_value: high_val,
+                    high_gains,
+                },
+            );
+
+            let control = if ctrl_kind == "watermark" {
+                let delta = self
+                    .config
+                    .get_f64_or(&sec, "max_delta", 2.0)
+                    .map_err(|e| e.to_string())?;
+                HeaterControl::Watermark(ControlBangBang::new(max_power, delta))
+            } else {
+                let kp = self
+                    .config
+                    .get_f64_or(&sec, "pid_kp", 15.0)
+                    .map_err(|e| e.to_string())?;
+                let ki = self
+                    .config
+                    .get_f64_or(&sec, "pid_ki", 1.0)
+                    .map_err(|e| e.to_string())?;
+                let kd = self
+                    .config
+                    .get_f64_or(&sec, "pid_kd", 50.0)
+                    .map_err(|e| e.to_string())?;
+                HeaterControl::Pid(ControlPid::new(
+                    max_power,
+                    smooth_time,
+                    kp,
+                    ki,
+                    kd,
+                    high_val,
+                    high_gains,
+                ))
+            };
+
+            let vh_sec = format!("verify_heater {}", short_name);
+            let verify = if self.config.has_section(&vh_sec) {
+                let def_err = 120.0;
+                let def_gt = if sec == "heater_bed" { 60.0 } else { 20.0 };
+                Some(VerifyHeater::new(
+                    &sec,
+                    self.config.get_f64_or(&vh_sec, "max_error", def_err).map_err(|e| e.to_string())?,
+                    self.config
+                        .get_f64_or(&vh_sec, "check_gain_time", def_gt)
+                        .map_err(|e| e.to_string())?,
+                    self.config.get_f64_or(&vh_sec, "hysteresis", 5.0).map_err(|e| e.to_string())?,
+                    self.config.get_f64_or(&vh_sec, "heating_gain", 2.0).map_err(|e| e.to_string())?,
+                ))
+            } else {
+                Some(VerifyHeater::for_extruder_default(&sec))
+            };
+
+            let heater = Heater::new(
+                &sec,
+                &gcode_id,
+                min_temp,
+                max_temp,
+                min_extrude,
+                max_power,
+                smooth_time,
+                pwm_cycle,
+                Some(pwm),
+                converter,
+                control,
+                verify,
+            );
+            let (min_adc, max_adc) = heater.adc_range();
+            let adc = adc_pool.get_or_create(&smcu, &spin_pp.pin, min_adc, max_adc);
+            adc_channels.insert(sec.clone(), Arc::clone(&adc));
+            heater.attach_adc(&adc);
+            heater_mgr.register_heater(heater);
+        }
+
+        for sec in self.config.sections_with_prefix("temperature_sensor ") {
+            if !self.config.has_option(sec, "sensor_type") {
+                continue;
+            }
+            let stype = self.config.get_str(sec, "sensor_type").map_err(|e| e.to_string())?;
+            let min_temp = self
+                .config
+                .get_f64_or(sec, "min_temp", -273.15)
+                .map_err(|e| e.to_string())?;
+            let max_temp = self
+                .config
+                .get_f64_or(sec, "max_temp", 99_999_999.9)
+                .map_err(|e| e.to_string())?;
+            let gid = self.config.get_str(sec, "gcode_id").ok().map(ToString::to_string);
+
+            if stype == "temperature_host" {
+                let hs = HostThermalSensor::new(
+                    sec,
+                    self.config.get_str(sec, "sensor_path").ok(),
+                    min_temp,
+                    max_temp,
+                );
+                let _ = hs.sample();
+                heater_mgr.host_sensors.insert(sec.to_string(), hs);
+            } else if stype == "temperature_mcu" {
+                let smcu_name = self.config.get_str_or(sec, "sensor_mcu", "mcu");
+                let smcu = registry
+                    .get(smcu_name)
+                    .cloned()
+                    .ok_or_else(|| format!("Unknown sensor_mcu '{}' on {}", smcu_name, sec))?;
+                let chip = smcu.get_constant_str("MCU");
+                let conv = resolve_temperature_converter(
+                    "temperature_mcu",
+                    4700.0,
+                    0.0,
+                    3.3,
+                    0.0,
+                    chip.as_deref(),
+                    &heater_mgr.custom_thermistors,
+                    &heater_mgr.custom_adc_tables,
+                )
+                .map_err(|e| e.to_string())?;
+                let a1 = conv.calc_adc(min_temp);
+                let a2 = conv.calc_adc(max_temp);
+                let sensor = PassiveTempSensor::new(sec, gid, min_temp, max_temp, conv);
+                let adc = adc_pool.get_or_create(&smcu, "ADC_TEMPERATURE", a1.min(a2), a1.max(a2));
+                adc_channels.insert(sec.to_string(), Arc::clone(&adc));
+                sensor.attach_adc(&adc);
+                heater_mgr.register_passive_sensor(sensor);
+            } else {
+                let pullup = self
+                    .config
+                    .get_f64_or(sec, "pullup_resistor", 4700.0)
+                    .map_err(|e| e.to_string())?;
+                let inline_res = self
+                    .config
+                    .get_f64_or(sec, "inline_resistor", 0.0)
+                    .map_err(|e| e.to_string())?;
+                let spin_str = self.config.get_str(sec, "sensor_pin").map_err(|e| e.to_string())?;
+                let spin_pp = registry
+                    .pins
+                    .lookup_pin(spin_str, false, false, Some("adc"))
+                    .map_err(|e| e.to_string())?;
+                let smcu = registry
+                    .get(&spin_pp.chip_name)
+                    .cloned()
+                    .ok_or_else(|| format!("Unknown MCU '{}' on {}", spin_pp.chip_name, sec))?;
+                let chip = smcu.get_constant_str("MCU");
+                let conv = resolve_temperature_converter(
+                    stype,
+                    pullup,
+                    inline_res,
+                    3.3,
+                    0.0,
+                    chip.as_deref(),
+                    &heater_mgr.custom_thermistors,
+                    &heater_mgr.custom_adc_tables,
+                )
+                .map_err(|e| e.to_string())?;
+                let a1 = conv.calc_adc(min_temp);
+                let a2 = conv.calc_adc(max_temp);
+                let sensor = PassiveTempSensor::new(sec, gid, min_temp, max_temp, conv);
+                let adc = adc_pool.get_or_create(&smcu, &spin_pp.pin, a1.min(a2), a1.max(a2));
+                adc_channels.insert(sec.to_string(), Arc::clone(&adc));
+                sensor.attach_adc(&adc);
+                heater_mgr.register_passive_sensor(sensor);
+            }
+        }
+
+        // 3. Fans (`[fan]`, `[fan_generic *]`, `[heater_fan *]`), `[output_pin *]`, `[filament_switch_sensor *]`.
+        let mut fans = FxHashMap::default();
+        let mut heater_fans = Vec::new();
+        let mut fan_sections: Vec<(String, bool)> = Vec::new();
+        if self.config.has_section("fan") && self.config.has_option("fan", "pin") {
+            fan_sections.push(("fan".to_string(), false));
+        }
+        for sec in self.config.sections_with_prefix("fan_generic ") {
+            if self.config.has_option(sec, "pin") {
+                fan_sections.push((sec.to_string(), false));
+            }
+        }
+        for sec in self.config.sections_with_prefix("heater_fan ") {
+            if self.config.has_option(sec, "pin") {
+                fan_sections.push((sec.to_string(), true));
+            }
+        }
+
+        for (sec, is_heater_fan) in fan_sections {
+            let pin_spec = self.config.get_str(&sec, "pin").map_err(|e| e.to_string())?;
+            let expanded = registry
+                .pins
+                .expand_pins(pin_spec, true, false)
+                .map_err(|e| e.to_string())?;
+            let cycle_time = self
+                .config
+                .get_f64_or(&sec, "cycle_time", 0.010)
+                .map_err(|e| e.to_string())?;
+            let hw_pwm = self
+                .config
+                .get_bool_or(&sec, "hardware_pwm", false)
+                .map_err(|e| e.to_string())?;
+            let shutdown_spd = self
+                .config
+                .get_f64_or(
+                    &sec,
+                    "shutdown_speed",
+                    if is_heater_fan { 1.0 } else { 0.0 },
+                )
+                .map_err(|e| e.to_string())?
+                .clamp(0.0, 1.0);
+            let mut pwms = Vec::with_capacity(expanded.len());
+            for pp in &expanded {
+                let claim_spec = format!(
+                    "{}{}:{}",
+                    if pp.invert { "!" } else { "" },
+                    pp.chip_name,
+                    pp.pin
+                );
+                let claimed = registry
+                    .pins
+                    .lookup_pin(&claim_spec, true, false, None)
+                    .map_err(|e| e.to_string())?;
+                let fmcu = registry
+                    .get(&claimed.chip_name)
+                    .cloned()
+                    .ok_or_else(|| format!("Unknown fan MCU '{}' on {}", claimed.chip_name, sec))?;
+                pwms.push(McuPwm::new(
+                    fmcu,
+                    &claimed,
+                    cycle_time,
+                    0.0,
+                    hw_pwm,
+                    0.0,
+                    if shutdown_spd >= 0.5 { 1.0 } else { 0.0 },
+                ));
+            }
+
+            let mut enable_pins = Vec::new();
+            if let Ok(en_spec) = self.config.get_str(&sec, "enable_pin") {
+                for pp in registry
+                    .pins
+                    .expand_pins(en_spec, true, false)
+                    .map_err(|e| e.to_string())?
+                {
+                    let claim_spec = format!(
+                        "{}{}:{}",
+                        if pp.invert { "!" } else { "" },
+                        pp.chip_name,
+                        pp.pin
+                    );
+                    let claimed = registry
+                        .pins
+                        .lookup_pin(&claim_spec, true, false, None)
+                        .map_err(|e| e.to_string())?;
+                    let emcu = registry
+                        .get(&claimed.chip_name)
+                        .cloned()
+                        .ok_or_else(|| format!("Unknown enable_pin MCU on {}", sec))?;
+                    enable_pins.push(McuDigitalOut::new(
+                        emcu,
+                        &claimed,
+                        false,
+                        shutdown_spd >= 0.5,
+                        false,
+                        0.0,
+                    ));
+                }
+            }
+
+            let tach = if let Ok(tach_spec) = self.config.get_str(&sec, "tachometer_pin") {
+                let tpp = registry
+                    .pins
+                    .lookup_pin(tach_spec, false, true, None)
+                    .map_err(|e| e.to_string())?;
+                let tmcu = registry
+                    .get(&tpp.chip_name)
+                    .cloned()
+                    .ok_or_else(|| format!("Unknown tachometer MCU on {}", sec))?;
+                let ppr = self
+                    .config
+                    .get_int_or(&sec, "tachometer_ppr", 2)
+                    .map_err(|e| e.to_string())?
+                    .max(1) as u32;
+                let poll = self
+                    .config
+                    .get_f64_or(&sec, "tachometer_poll_interval", 0.0015)
+                    .map_err(|e| e.to_string())?;
+                Some(McuPulseCounter::new(tmcu, &tpp, 1.0, poll, ppr))
+            } else {
+                None
+            };
+
+            let max_power = self
+                .config
+                .get_f64_or(&sec, "max_power", 1.0)
+                .map_err(|e| e.to_string())?;
+            let kick = self
+                .config
+                .get_f64_or(&sec, "kick_start_time", 0.1)
+                .map_err(|e| e.to_string())?;
+            let off_below = self
+                .config
+                .get_f64_or(&sec, "off_below", 0.0)
+                .map_err(|e| e.to_string())?;
+
+            let fan = CoolingFan::new(&sec, pwms, enable_pins, tach, max_power, kick, off_below);
+            fans.insert(sec.clone(), Arc::clone(&fan));
+
+            if is_heater_fan {
+                let heater_list_raw = self.config.get_str_or(&sec, "heater", "extruder");
+                let mut watch_heaters = Vec::new();
+                for h_tok in heater_list_raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    if let Some(h) = heater_mgr
+                        .heaters
+                        .get(h_tok)
+                        .or_else(|| heater_mgr.heaters.get(&format!("heater_generic {}", h_tok)))
+                    {
+                        watch_heaters.push(Arc::clone(h));
+                    }
+                }
+                let h_temp = self
+                    .config
+                    .get_f64_or(&sec, "heater_temp", 50.0)
+                    .map_err(|e| e.to_string())?;
+                let f_spd = self
+                    .config
+                    .get_f64_or(&sec, "fan_speed", 1.0)
+                    .map_err(|e| e.to_string())?;
+                heater_fans.push(HeaterFan::new(fan, watch_heaters, h_temp, f_spd));
+            }
+        }
+
+        let mut output_pins = FxHashMap::default();
+        for sec in self.config.sections_with_prefix("output_pin ") {
+            if !self.config.has_option(sec, "pin") {
+                continue;
+            }
+            let pin_spec = self.config.get_str(sec, "pin").map_err(|e| e.to_string())?;
+            let is_pwm = self
+                .config
+                .get_bool_or(sec, "pwm", false)
+                .map_err(|e| e.to_string())?;
+            let scale = self
+                .config
+                .get_f64_or(sec, "scale", 1.0)
+                .map_err(|e| e.to_string())?
+                .max(1.0e-6);
+            let init_val = self
+                .config
+                .get_f64_or(sec, "value", 0.0)
+                .map_err(|e| e.to_string())?;
+            let shut_val = self
+                .config
+                .get_f64_or(sec, "shutdown_value", 0.0)
+                .map_err(|e| e.to_string())?;
+            let expanded = registry
+                .pins
+                .expand_pins(pin_spec, true, false)
+                .map_err(|e| e.to_string())?;
+
+            let out_pin = if is_pwm {
+                let cycle_time = self
+                    .config
+                    .get_f64_or(sec, "cycle_time", 0.100)
+                    .map_err(|e| e.to_string())?;
+                let hw_pwm = self
+                    .config
+                    .get_bool_or(sec, "hardware_pwm", false)
+                    .map_err(|e| e.to_string())?;
+                let mut pwms = Vec::with_capacity(expanded.len());
+                for pp in &expanded {
+                    let claim_spec = format!(
+                        "{}{}:{}",
+                        if pp.invert { "!" } else { "" },
+                        pp.chip_name,
+                        pp.pin
+                    );
+                    let claimed = registry
+                        .pins
+                        .lookup_pin(&claim_spec, true, false, None)
+                        .map_err(|e| e.to_string())?;
+                    let pmcu = registry
+                        .get(&claimed.chip_name)
+                        .cloned()
+                        .ok_or_else(|| format!("Unknown output_pin MCU on {}", sec))?;
+                    let norm_init = (init_val / scale).clamp(0.0, 1.0);
+                    let norm_shut = if (shut_val / scale) >= 0.5 { 1.0 } else { 0.0 };
+                    pwms.push(McuPwm::new(
+                        pmcu,
+                        &claimed,
+                        cycle_time,
+                        0.0,
+                        hw_pwm,
+                        norm_init,
+                        norm_shut,
+                    ));
+                }
+                OutputPin::new_pwm(sec, pwms, scale, init_val, shut_val)
+            } else {
+                let b_init = (init_val / scale) >= 0.5;
+                let b_shut = (shut_val / scale) >= 0.5;
+                let mut digs = Vec::with_capacity(expanded.len());
+                for pp in &expanded {
+                    let claim_spec = format!(
+                        "{}{}:{}",
+                        if pp.invert { "!" } else { "" },
+                        pp.chip_name,
+                        pp.pin
+                    );
+                    let claimed = registry
+                        .pins
+                        .lookup_pin(&claim_spec, true, false, None)
+                        .map_err(|e| e.to_string())?;
+                    let dmcu = registry
+                        .get(&claimed.chip_name)
+                        .cloned()
+                        .ok_or_else(|| format!("Unknown output_pin MCU on {}", sec))?;
+                    digs.push(McuDigitalOut::new(dmcu, &claimed, b_init, b_shut, false, 0.0));
+                }
+                OutputPin::new_digital(sec, digs, b_init, b_shut)
+            };
+            output_pins.insert(sec.to_string(), out_pin);
+        }
+
+        let mut filament_sensors = FxHashMap::default();
+        let mut buttons = Vec::new();
+        for sec in self.config.sections_with_prefix("filament_switch_sensor ") {
+            if !self.config.has_option(sec, "switch_pin") {
+                continue;
+            }
+            let sw_spec = self.config.get_str(sec, "switch_pin").map_err(|e| e.to_string())?;
+            let pp = registry
+                .pins
+                .lookup_pin(sw_spec, true, true, None)
+                .map_err(|e| e.to_string())?;
+            let bmcu = registry
+                .get(&pp.chip_name)
+                .cloned()
+                .ok_or_else(|| format!("Unknown switch_pin MCU on {}", sec))?;
+            let pause_on_runout = self
+                .config
+                .get_bool_or(sec, "pause_on_runout", true)
+                .map_err(|e| e.to_string())?;
+            let runout_gcode = self
+                .config
+                .get_multiline(sec, "runout_gcode")
+                .ok()
+                .map(ToString::to_string);
+            let insert_gcode = self
+                .config
+                .get_multiline(sec, "insert_gcode")
+                .ok()
+                .map(ToString::to_string);
+            let fs_obj =
+                FilamentSwitchSensor::new(sec, pause_on_runout, runout_gcode, insert_gcode, false);
+            let fs_cb = Arc::clone(&fs_obj);
+            let btn = McuButtons::new(
+                bmcu,
+                vec![(
+                    pp,
+                    Arc::new(move |_pt, state| {
+                        fs_cb.note_filament_present(state);
+                    }),
+                )],
+            );
+            buttons.push(btn);
+            filament_sensors.insert(sec.to_string(), fs_obj);
+        }
+
+        let cutter_switch_state: Arc<Mutex<Option<bool>>> = Arc::new(Mutex::new(None));
+        let mut cutter_pin_query: Option<(Arc<Mcu>, String, bool, u32)> = None;
+        if self.config.has_section("k2_cfs") {
+            let c_spec = self
+                .config
+                .get_str_or("k2_cfs", "cutter_switch_pin", "!nozzle_mcu:PB9");
+            if let Ok(cpp) = registry.pins.lookup_pin(c_spec, true, true, None) {
+                if let Some(cmcu) = registry.get(&cpp.chip_name).cloned() {
+                    let q_oid = cmcu.create_oid();
+                    let pin_name = cpp.pin.clone();
+                    let inv = cpp.invert;
+                    let cs_arc = Arc::clone(&cutter_switch_state);
+                    let btn = McuButtons::new(
+                        Arc::clone(&cmcu),
+                        vec![(
+                            cpp,
+                            Arc::new(move |_pt, state| {
+                                *cs_arc.lock().unwrap() = Some(state);
+                            }),
+                        )],
+                    );
+                    buttons.push(btn);
+                    cutter_pin_query = Some((cmcu, pin_name, inv, q_oid));
+                }
+            }
+        }
+
+        // 4. Motion Engine (`Toolhead`), Steppers, Endstops, Shaper, BedMesh, ZTilt & ScrewsTilt.
+        let primary_mcu = registry
+            .primary_mcu()
+            .cloned()
+            .ok_or_else(|| "No primary [mcu] configured".to_string())?;
+
+        let kin_str = self
+            .config
+            .get_str_or("printer", "kinematics", "none")
+            .to_ascii_lowercase();
+        let mut stepper_configs = FxHashMap::default();
+        let mut endstops = FxHashMap::default();
+        let mut stepper_oid_by_name: FxHashMap<String, u32> = FxHashMap::default();
+
+        let toolhead = if kin_str != "none" && self.config.has_section("stepper_x") {
+            let kin_kind = if kin_str == "corexy" {
+                KinematicsKind::CoreXY
+            } else {
+                KinematicsKind::Cartesian
+            };
+            let min_x = self.config.get_f64_or("stepper_x", "position_min", 0.0).unwrap_or(0.0);
+            let max_x = self.config.get_f64_or("stepper_x", "position_max", 350.0).unwrap_or(350.0);
+            let min_y = self.config.get_f64_or("stepper_y", "position_min", 0.0).unwrap_or(0.0);
+            let max_y = self.config.get_f64_or("stepper_y", "position_max", 350.0).unwrap_or(350.0);
+            let min_z = self.config.get_f64_or("stepper_z", "position_min", 0.0).unwrap_or(0.0);
+            let max_z = self.config.get_f64_or("stepper_z", "position_max", 350.0).unwrap_or(350.0);
+
+            self.gcode_move.axis_minimum = [min_x, min_y, min_z, 0.0];
+            self.gcode_move.axis_maximum = [max_x, max_y, max_z, 0.0];
+
+            let th_cfg = ToolheadConfig {
+                kinematics: kin_kind,
+                max_velocity: self.gcode_move.max_velocity,
+                max_accel: self.gcode_move.max_accel,
+                max_jerk: self.gcode_move.max_jerk,
+                minimum_cruise_ratio: self.gcode_move.minimum_cruise_ratio,
+                square_corner_velocity: self.gcode_move.square_corner_velocity,
+                max_z_velocity: self
+                    .config
+                    .get_f64_or("printer", "max_z_velocity", self.gcode_move.max_velocity)
+                    .map_err(|e| e.to_string())?,
+                max_z_accel: self
+                    .config
+                    .get_f64_or("printer", "max_z_accel", self.gcode_move.max_accel)
+                    .map_err(|e| e.to_string())?,
+                buffer_headroom: self
+                    .config
+                    .get_f64_or("printer", "buffer_headroom", 0.0)
+                    .map_err(|e| e.to_string())?,
+                limits_min: [min_x, min_y, min_z],
+                limits_max: [max_x, max_y, max_z],
+            };
+
+            let mut th = Toolhead::new(Arc::clone(&primary_mcu), th_cfg).map_err(|e| e.to_string())?;
+
+            let mut rail_defs: Vec<(String, StepperKinSpec, &'static str)> = vec![
+                (
+                    "stepper_x".into(),
+                    if kin_kind == KinematicsKind::CoreXY {
+                        StepperKinSpec::CoreXY(b'+')
+                    } else {
+                        StepperKinSpec::Cartesian(b'x')
+                    },
+                    "stepper_x",
+                ),
+                (
+                    "stepper_y".into(),
+                    if kin_kind == KinematicsKind::CoreXY {
+                        StepperKinSpec::CoreXY(b'-')
+                    } else {
+                        StepperKinSpec::Cartesian(b'y')
+                    },
+                    "stepper_y",
+                ),
+            ];
+            if self.config.has_section("stepper_z") {
+                rail_defs.push(("stepper_z".into(), StepperKinSpec::Cartesian(b'z'), "stepper_z"));
+            }
+            for extra_z in ["stepper_z1", "stepper_z2", "stepper_z3"] {
+                if self.config.has_section(extra_z) {
+                    rail_defs.push((
+                        extra_z.into(),
+                        StepperKinSpec::Cartesian(b'z'),
+                        "stepper_z",
+                    ));
+                }
+            }
+
+            for (sec, kin_spec, primary_rail) in rail_defs {
+                let scfg = parse_stepper_section(&self.config, registry, &sec, primary_rail)?;
+                let st_mcu = registry
+                    .get(&scfg.step_pin.chip_name)
+                    .cloned()
+                    .ok_or_else(|| format!("Unknown stepper MCU on {}", sec))?;
+                let en_opt = if let Ok(en_str) = self.config.get_str(&sec, "enable_pin") {
+                    let epp = registry
+                        .pins
+                        .lookup_pin(en_str, true, false, Some("stepper_enable"))
+                        .map_err(|e| e.to_string())?;
+                    let emcu = registry
+                        .get(&epp.chip_name)
+                        .cloned()
+                        .ok_or_else(|| format!("Unknown enable_pin MCU on {}", sec))?;
+                    Some((emcu, epp))
+                } else {
+                    None
+                };
+                let idx = th
+                    .add_kinematic_stepper(&scfg, st_mcu, en_opt, kin_spec)
+                    .map_err(|e| e.to_string())?;
+                stepper_oid_by_name.insert(sec.clone(), th.steppers[idx].oid);
+                stepper_configs.insert(sec, scfg);
+            }
+
+            // Configure extruder stepper if present
+            if self.config.has_section("extruder")
+                && self.config.has_option("extruder", "step_pin")
+            {
+                let e_scfg =
+                    parse_stepper_section(&self.config, registry, "extruder", "extruder")?;
+                let e_mcu = registry
+                    .get(&e_scfg.step_pin.chip_name)
+                    .cloned()
+                    .ok_or_else(|| "Unknown extruder MCU".to_string())?;
+                let e_en = if let Ok(en_str) = self.config.get_str("extruder", "enable_pin") {
+                    let epp = registry
+                        .pins
+                        .lookup_pin(en_str, true, false, Some("stepper_enable"))
+                        .map_err(|e| e.to_string())?;
+                    let emcu = registry
+                        .get(&epp.chip_name)
+                        .cloned()
+                        .ok_or_else(|| "Unknown extruder enable_pin MCU".to_string())?;
+                    Some((emcu, epp))
+                } else {
+                    None
+                };
+                let noz_d = self
+                    .config
+                    .get_f64_or("extruder", "nozzle_diameter", 0.400)
+                    .map_err(|e| e.to_string())?;
+                let fil_d = self
+                    .config
+                    .get_f64_or("extruder", "filament_diameter", 1.750)
+                    .map_err(|e| e.to_string())?;
+                let ext_kin = ExtruderKinConfig {
+                    nozzle_diameter: noz_d,
+                    filament_diameter: fil_d,
+                    max_extrude_cross_section: self
+                        .config
+                        .get_f64_or("extruder", "max_extrude_cross_section", 4.0 * noz_d * noz_d)
+                        .map_err(|e| e.to_string())?,
+                    max_extrude_only_distance: self
+                        .config
+                        .get_f64_or("extruder", "max_extrude_only_distance", 50.0)
+                        .map_err(|e| e.to_string())?,
+                    max_e_velocity: self
+                        .config
+                        .get_f64_or(
+                            "extruder",
+                            "max_extrude_only_velocity",
+                            self.gcode_move.max_velocity,
+                        )
+                        .map_err(|e| e.to_string())?,
+                    max_e_accel: self
+                        .config
+                        .get_f64_or(
+                            "extruder",
+                            "max_extrude_only_accel",
+                            self.gcode_move.max_accel,
+                        )
+                        .map_err(|e| e.to_string())?,
+                    instant_corner_v: self
+                        .config
+                        .get_f64_or("extruder", "instantaneous_corner_velocity", 1.0)
+                        .map_err(|e| e.to_string())?,
+                    pressure_advance: self
+                        .config
+                        .get_f64_or("extruder", "pressure_advance", 0.0)
+                        .map_err(|e| e.to_string())?,
+                    pressure_advance_smooth_time: self
+                        .config
+                        .get_f64_or("extruder", "pressure_advance_smooth_time", 0.040)
+                        .map_err(|e| e.to_string())?,
+                    max_flow: 0.0,
+                };
+                th.setup_extruder(&e_scfg, ext_kin, e_mcu, e_en)
+                    .map_err(|e| e.to_string())?;
+                stepper_configs.insert("extruder".to_string(), e_scfg);
+            }
+
+            // Configure X/Y/Z HomingEndstops (mapping `probe:z_virtual_endstop` to `prtouch_mainline` `step_swap_pin` `!PC7`)
+            for (sec, axis_ch, axis_byte) in [
+                ("stepper_x", 'x', b'x'),
+                ("stepper_y", 'y', b'y'),
+                ("stepper_z", 'z', b'z'),
+            ] {
+                if !self.config.has_section(sec) {
+                    continue;
+                }
+                let Ok(raw_es) = self.config.get_str(sec, "endstop_pin") else {
+                    continue;
+                };
+                let resolved_es = if raw_es.trim() == "probe:z_virtual_endstop" {
+                    if self.config.has_section("prtouch_mainline") {
+                        self.config
+                            .get_str_or("prtouch_mainline", "step_swap_pin", "!PC7")
+                    } else if self.config.has_section("prtouch_v3") {
+                        self.config
+                            .get_str_or("prtouch_v3", "step_swap_pin", "!PC7")
+                    } else {
+                        continue;
+                    }
+                } else {
+                    raw_es
+                };
+                let es_pp = registry
+                    .pins
+                    .lookup_pin(resolved_es, true, true, Some("endstop"))
+                    .map_err(|e| e.to_string())?;
+                let es_mcu = registry
+                    .get(&es_pp.chip_name)
+                    .cloned()
+                    .ok_or_else(|| format!("Unknown endstop MCU '{}' on {}", es_pp.chip_name, sec))?;
+                let stepper_mcus: Vec<Arc<Mcu>> = th
+                    .steppers
+                    .iter()
+                    .filter(|s| s.is_active_axis(axis_byte))
+                    .map(|s| Arc::clone(&s.mcu))
+                    .collect();
+                let he = HomingEndstop::new(sec, es_mcu, &es_pp, &stepper_mcus)
+                    .map_err(|e| e.to_string())?;
+                endstops.insert(axis_ch, he);
+            }
+
+            // Configure GcodeArcs & FirmwareRetraction & BedMesh metadata
+            if self.config.has_section("gcode_arcs") {
+                th.arcs.mm_per_arc_segment = self
+                    .config
+                    .get_f64_or("gcode_arcs", "resolution", 1.0)
+                    .map_err(|e| e.to_string())?;
+            }
+            if self.config.has_section("firmware_retraction") {
+                th.firmware_retraction.set_params(
+                    Some(
+                        self.config
+                            .get_f64_or("firmware_retraction", "retract_length", 0.0)
+                            .map_err(|e| e.to_string())?,
+                    ),
+                    Some(
+                        self.config
+                            .get_f64_or("firmware_retraction", "retract_speed", 20.0)
+                            .map_err(|e| e.to_string())?,
+                    ),
+                    Some(
+                        self.config
+                            .get_f64_or("firmware_retraction", "unretract_extra_length", 0.0)
+                            .map_err(|e| e.to_string())?,
+                    ),
+                    Some(
+                        self.config
+                            .get_f64_or("firmware_retraction", "unretract_speed", 10.0)
+                            .map_err(|e| e.to_string())?,
+                    ),
+                );
+            }
+            if self.config.has_section("bed_mesh") {
+                th.bed_mesh.fade_start = self
+                    .config
+                    .get_f64_or("bed_mesh", "fade_start", 1.0)
+                    .map_err(|e| e.to_string())?;
+                th.bed_mesh.fade_end = self
+                    .config
+                    .get_f64_or("bed_mesh", "fade_end", 10.0)
+                    .map_err(|e| e.to_string())?;
+                th.bed_mesh.fade_target = self
+                    .config
+                    .get_f64_or("bed_mesh", "fade_target", 0.0)
+                    .map_err(|e| e.to_string())?;
+                th.bed_mesh.split_delta_z = self
+                    .config
+                    .get_f64_or("bed_mesh", "split_delta_z", 0.025)
+                    .map_err(|e| e.to_string())?;
+                th.bed_mesh.move_check_distance = self
+                    .config
+                    .get_f64_or("bed_mesh", "move_check_distance", 5.0)
+                    .map_err(|e| e.to_string())?;
+                th.sync_engine_config();
+            }
+
+            Some(th)
+        } else {
+            None
+        };
+
+        // 5. Leveling (`[z_tilt]`, `[screws_tilt_adjust]`, `[homing_override]`) & `K2Drivers` MCU OIDs.
+        let config_dir = resolve_config_dir(&self.config);
+        let z_tilt_json_path = config_dir.join("hark_z_tilt.json");
+
+        let z_tilt = if self.config.has_section("z_tilt") {
+            let z_positions = parse_xy_pair_lines(
+                self.config
+                    .get_multiline("z_tilt", "z_positions")
+                    .map_err(|e| e.to_string())?,
+            )?;
+            let probe_pts = parse_xy_pair_lines(
+                self.config
+                    .get_multiline("z_tilt", "points")
+                    .map_err(|e| e.to_string())?,
+            )?;
+            Some(
+                ZTilt::new(
+                    z_positions,
+                    probe_pts,
+                    self.config
+                        .get_f64_or("z_tilt", "speed", 50.0)
+                        .map_err(|e| e.to_string())?,
+                    self.config
+                        .get_f64_or("z_tilt", "horizontal_move_z", 5.0)
+                        .map_err(|e| e.to_string())?,
+                    self.config
+                        .get_int_or("z_tilt", "retries", 0)
+                        .map_err(|e| e.to_string())?
+                        .max(0) as u32,
+                    self.config
+                        .get_f64_or("z_tilt", "retry_tolerance", 0.0)
+                        .map_err(|e| e.to_string())?,
+                    &z_tilt_json_path,
+                )
+                .map_err(|e| e.to_string())?,
+            )
+        } else {
+            None
+        };
+
+        let z_tilt_saved = z_tilt
+            .as_ref()
+            .map(|zt| ZTiltSavedStore::new(&z_tilt_json_path, zt.z_positions.len()));
+
+        let screws_tilt = if self.config.has_section("screws_tilt_adjust") {
+            let mut screws = Vec::new();
+            for idx in 1..=16 {
+                let skey = format!("screw{}", idx);
+                if !self.config.has_option("screws_tilt_adjust", &skey) {
+                    break;
+                }
+                let coords = self
+                    .config
+                    .get_f64_list("screws_tilt_adjust", &skey)
+                    .map_err(|e| e.to_string())?;
+                if coords.len() >= 2 {
+                    let nkey = format!("screw{}_name", idx);
+                    let sname = self
+                        .config
+                        .get_str_or("screws_tilt_adjust", &nkey, &skey)
+                        .to_string();
+                    screws.push(([coords[0], coords[1]], sname));
+                }
+            }
+            let thread = ScrewThread::parse(self.config.get_str_or(
+                "screws_tilt_adjust",
+                "screw_thread",
+                "CW-M4",
+            ))
+            .map_err(|e| e.to_string())?;
+            Some(ScrewsTiltAdjust::new(screws, thread).map_err(|e| e.to_string())?)
+        } else {
+            None
+        };
+
+        let homing_override = if self.config.has_section("homing_override") {
+            let axes = self
+                .config
+                .get_str_or("homing_override", "axes", "xyz")
+                .to_ascii_lowercase();
+            let src = self
+                .config
+                .get_multiline("homing_override", "gcode")
+                .map_err(|e| e.to_string())?;
+            let template = CompiledTemplate::compile(src).map_err(|e| e.to_string())?;
+            Some(HomingOverrideConfig {
+                axes,
+                template,
+                in_override: false,
+            })
+        } else {
+            None
+        };
+
+        // PRTouch (`[prtouch_mainline]` or `[prtouch_v3]`)
+        let prt_sec = if self.config.has_section("prtouch_mainline") {
+            Some("prtouch_mainline")
+        } else if self.config.has_section("prtouch_v3") {
+            Some("prtouch_v3")
+        } else {
+            None
+        };
+        let mut prtouch_pres_mcu = None;
+        let mut prtouch_step_mcu = None;
+        let prtouch = if let Some(sec) = prt_sec {
+            let mut pcfg = PrtouchConfig::default();
+            pcfg.probe_speed = self
+                .config
+                .get_f64_or(sec, "speed", pcfg.probe_speed)
+                .map_err(|e| e.to_string())?;
+            pcfg.lift_speed = self
+                .config
+                .get_f64_or(sec, "lift_speed", pcfg.lift_speed)
+                .map_err(|e| e.to_string())?;
+            pcfg.sample_retract_dist = self
+                .config
+                .get_f64_or(sec, "sample_retract_dist", 2.0)
+                .map_err(|e| e.to_string())?;
+            pcfg.home_samples = self
+                .config
+                .get_int_or(sec, "home_samples", pcfg.home_samples as i64)
+                .map_err(|e| e.to_string())?
+                .max(1) as usize;
+            pcfg.home_start_z = self
+                .config
+                .get_f64_or(sec, "home_start_z", pcfg.home_start_z)
+                .map_err(|e| e.to_string())?;
+            pcfg.home_tolerance = self
+                .config
+                .get_f64_or(sec, "home_samples_tolerance", pcfg.home_tolerance)
+                .map_err(|e| e.to_string())?;
+            pcfg.home_settle_time = self
+                .config
+                .get_f64_or(sec, "home_settle_time", pcfg.home_settle_time)
+                .map_err(|e| e.to_string())?;
+            pcfg.home_followup_guard = self
+                .config
+                .get_f64_or(sec, "home_followup_guard", pcfg.home_followup_guard)
+                .map_err(|e| e.to_string())?;
+            pcfg.home_max_touches = self
+                .config
+                .get_int_or(sec, "home_max_touches", pcfg.home_max_touches as i64)
+                .map_err(|e| e.to_string())?
+                .max(0) as usize;
+            pcfg.home_allowed_noisy = self
+                .config
+                .get_int_or(sec, "home_allowed_noisy", pcfg.home_allowed_noisy as i64)
+                .map_err(|e| e.to_string())?
+                .max(0) as usize;
+            pcfg.probe_settle_time = self
+                .config
+                .get_f64_or(sec, "probe_settle_time", pcfg.probe_settle_time)
+                .map_err(|e| e.to_string())?;
+            pcfg.probe_arm_below_z = self
+                .config
+                .get_f64_or(sec, "probe_arm_below_z", pcfg.probe_arm_below_z)
+                .map_err(|e| e.to_string())?;
+            pcfg.probe_minimum_z = self
+                .config
+                .get_f64_or(sec, "probe_minimum_z", pcfg.probe_minimum_z)
+                .map_err(|e| e.to_string())?;
+            pcfg.probe_plane_check = self
+                .config
+                .get_bool_or(sec, "probe_plane_check", pcfg.probe_plane_check)
+                .map_err(|e| e.to_string())?;
+            pcfg.probe_plane_retries = self
+                .config
+                .get_int_or(sec, "probe_plane_retries", pcfg.probe_plane_retries as i64)
+                .map_err(|e| e.to_string())?
+                .max(0) as usize;
+            pcfg.probe_tap_samples = self
+                .config
+                .get_int_or(sec, "probe_tap_samples", pcfg.probe_tap_samples as i64)
+                .map_err(|e| e.to_string())?
+                .max(1) as usize;
+            pcfg.probe_tap_tolerance = self
+                .config
+                .get_f64_or(sec, "probe_tap_tolerance", pcfg.probe_tap_tolerance)
+                .map_err(|e| e.to_string())?;
+            pcfg.probe_tap_max_touches = self
+                .config
+                .get_int_or(
+                    sec,
+                    "probe_tap_max_touches",
+                    pcfg.probe_tap_max_touches as i64,
+                )
+                .map_err(|e| e.to_string())?
+                .max(0) as usize;
+            pcfg.probe_tap_allowed_noisy = self
+                .config
+                .get_int_or(
+                    sec,
+                    "probe_tap_allowed_noisy",
+                    pcfg.probe_tap_allowed_noisy as i64,
+                )
+                .map_err(|e| e.to_string())?
+                .max(0) as usize;
+            pcfg.no_trigger_retries = self
+                .config
+                .get_int_or(sec, "probe_no_trigger_retries", 0)
+                .map_err(|e| e.to_string())?
+                .max(0) as usize;
+            pcfg.no_trigger_retry_max_distance = self
+                .config
+                .get_f64_or(
+                    sec,
+                    "probe_no_trigger_retry_max_distance",
+                    pcfg.no_trigger_retry_max_distance,
+                )
+                .map_err(|e| e.to_string())?;
+            pcfg.pres_arm_checks = self
+                .config
+                .get_bool_or(sec, "pres_arm_checks", pcfg.pres_arm_checks)
+                .map_err(|e| e.to_string())?;
+            pcfg.pres_release_timeout = self
+                .config
+                .get_f64_or(sec, "pres_release_timeout", pcfg.pres_release_timeout)
+                .map_err(|e| e.to_string())?;
+            pcfg.probe_fail_dump = self
+                .config
+                .get_bool_or(sec, "probe_fail_dump", pcfg.probe_fail_dump)
+                .map_err(|e| e.to_string())?;
+            pcfg.prth_min_fans = self
+                .config
+                .get_f64_or(sec, "prth_min_fans", pcfg.prth_min_fans)
+                .map_err(|e| e.to_string())?;
+            pcfg.cfg_regs = self
+                .config
+                .get_int_or(sec, "pres_cfg_regs", pcfg.cfg_regs as i64)
+                .map_err(|e| e.to_string())? as u8;
+            if let Ok(holds) = self.config.get_f64_list(sec, "pres_tri_hold") {
+                if holds.len() >= 3 {
+                    pcfg.min_hold = holds[0] as i32;
+                    pcfg.max_hold = holds[1] as i32;
+                    pcfg.add_hold = holds[2] as i32;
+                }
+            }
+            pcfg.scrub_x_start = self
+                .config
+                .get_f64_or(sec, "scrub_x_start", pcfg.scrub_x_start)
+                .map_err(|e| e.to_string())?;
+            pcfg.scrub_x_end = self
+                .config
+                .get_f64_or(sec, "scrub_x_end", pcfg.scrub_x_end)
+                .map_err(|e| e.to_string())?;
+            pcfg.scrub_y_min = self
+                .config
+                .get_f64_or(sec, "scrub_y_min", pcfg.scrub_y_min)
+                .map_err(|e| e.to_string())?;
+            pcfg.scrub_y_max = self
+                .config
+                .get_f64_or(sec, "scrub_y_max", pcfg.scrub_y_max)
+                .map_err(|e| e.to_string())?;
+            if let Some(sc_z) = stepper_configs.get("stepper_z") {
+                pcfg.scrub_z_max = sc_z.position_max;
+            }
+
+            let pres_swp_raw = self.config.get_str_or(sec, "pres_swap_pin", "nozzle_mcu:PA15");
+            let pres_swp_pp = PinParams::parse(pres_swp_raw, true, true).map_err(|e| e.to_string())?;
+            let cs0_raw = self
+                .config
+                .get_str_or(sec, "pres_cs0_pin", "nozzle_mcu:PB13, nozzle_mcu:PB14");
+            let mut cs0_parts = cs0_raw.split(',').map(str::trim);
+            let clk_pp = PinParams::parse(cs0_parts.next().unwrap_or("nozzle_mcu:PB13"), true, true)
+                .map_err(|e| e.to_string())?;
+            let sdo_pp = PinParams::parse(cs0_parts.next().unwrap_or("nozzle_mcu:PB14"), true, true)
+                .map_err(|e| e.to_string())?;
+
+            if let Some(pmcu) = registry.get(&pres_swp_pp.chip_name).cloned() {
+                let has_prt = pmcu
+                    .serial
+                    .msgparser
+                    .read()
+                    .unwrap()
+                    .get_message_by_name("config_prtouch_pres")
+                    .is_some();
+                if has_prt {
+                    let p_oid = pmcu.create_oid();
+                    pcfg.pres_oid = p_oid as u8;
+                    let swp_p = pres_swp_pp.pin;
+                    let clk_p = clk_pp.pin;
+                    let sdo_p = sdo_pp.pin;
+                    pmcu.register_config_callback(move |m| {
+                        m.add_config_cmd(
+                            format!(
+                                "config_prtouch_pres oid={} idx=0 swp_pin={} clk_pin={} sdo_pin={}",
+                                p_oid, swp_p, clk_p, sdo_p
+                            ),
+                            false,
+                            false,
+                        );
+                        Ok(())
+                    });
+                    prtouch_pres_mcu = Some(pmcu);
+                }
+            }
+
+            let step_swp_raw = self.config.get_str_or(sec, "step_swap_pin", "!PC7");
+            let step_swp_pp = PinParams::parse(step_swp_raw, true, true).map_err(|e| e.to_string())?;
+            if let Some(smcu) = registry.get(&step_swp_pp.chip_name).cloned() {
+                let has_step = smcu
+                    .serial
+                    .msgparser
+                    .read()
+                    .unwrap()
+                    .get_message_by_name("config_prtouch_step")
+                    .is_some();
+                if has_step {
+                    let s_oid = smcu.create_oid();
+                    pcfg.step_oid = s_oid as u8;
+                    let x_oid = stepper_oid_by_name.get("stepper_x").copied().unwrap_or(0);
+                    let y_oid = stepper_oid_by_name.get("stepper_y").copied().unwrap_or(0);
+                    let z_oid = stepper_oid_by_name.get("stepper_z").copied().unwrap_or(0);
+                    let swp_p = step_swp_pp.pin;
+                    smcu.register_config_callback(move |m| {
+                        m.add_config_cmd(
+                            format!(
+                                "config_prtouch_step oid={} oid_xstp={} oid_ystp={} oid_zstp={} swp_pin={}",
+                                s_oid, x_oid, y_oid, z_oid, swp_p
+                            ),
+                            false,
+                            false,
+                        );
+                        Ok(())
+                    });
+                    prtouch_step_mcu = Some(smcu);
+                }
+            }
+
+            let mg_cfg = K2MeshGuardConfig {
+                enabled: self
+                    .config
+                    .get_bool_or(sec, "mesh_guard_enabled", true)
+                    .map_err(|e| e.to_string())?,
+                threshold: self
+                    .config
+                    .get_f64_or(sec, "mesh_guard_residual", 0.08)
+                    .map_err(|e| e.to_string())?,
+                repeat_count: self
+                    .config
+                    .get_int_or(sec, "mesh_guard_samples", 2)
+                    .map_err(|e| e.to_string())?
+                    .max(1) as usize,
+                max_points: self
+                    .config
+                    .get_int_or(sec, "mesh_guard_max_points", 6)
+                    .map_err(|e| e.to_string())?
+                    .max(1) as usize,
+            };
+            Some(PrtouchDriver::new(pcfg, mg_cfg))
+        } else {
+            None
+        };
+
+        // `[k2_z_align]`
+        let z_align_status_rx: Arc<Mutex<Option<(i32, i32)>>> = Arc::new(Mutex::new(None));
+        let z_align_active_flag = Arc::new(AtomicBool::new(false));
+        let z_align_abort_flag = Arc::new(AtomicBool::new(false));
+        let mut z_align_oid = 0u8;
+        let mut z_align_mcu = None;
+        let z_align = if self.config.has_section("k2_z_align") {
+            let mut zcfg = K2ZAlignConfig::default();
+            zcfg.allow_motion = self
+                .config
+                .get_bool_or("k2_z_align", "allow_motion", true)
+                .map_err(|e| e.to_string())?;
+            zcfg.position_endstop = self
+                .config
+                .get_f64_or("k2_z_align", "position_endstop", zcfg.position_endstop)
+                .map_err(|e| e.to_string())?;
+            zcfg.quick_speed = self
+                .config
+                .get_f64_or("k2_z_align", "quick_speed", zcfg.quick_speed)
+                .map_err(|e| e.to_string())?;
+            zcfg.slow_speed = self
+                .config
+                .get_f64_or("k2_z_align", "slow_speed", zcfg.slow_speed)
+                .map_err(|e| e.to_string())?;
+            zcfg.rising_dist = self
+                .config
+                .get_f64_or("k2_z_align", "rising_dist", zcfg.rising_dist)
+                .map_err(|e| e.to_string())?;
+            zcfg.safe_dist = self
+                .config
+                .get_f64_or("k2_z_align", "safe_dist", zcfg.safe_dist)
+                .map_err(|e| e.to_string())?;
+            zcfg.filter_count = self
+                .config
+                .get_int_or("k2_z_align", "filter_count", zcfg.filter_count as i64)
+                .map_err(|e| e.to_string())? as u8;
+            zcfg.timeout_sec = self
+                .config
+                .get_f64_or("k2_z_align", "timeout", zcfg.timeout_sec)
+                .map_err(|e| e.to_string())?;
+            zcfg.retries = self
+                .config
+                .get_int_or("k2_z_align", "retries", zcfg.retries as i64)
+                .map_err(|e| e.to_string())?
+                .clamp(1, 20) as usize;
+            zcfg.retry_tolerance = self
+                .config
+                .get_int_or("k2_z_align", "retry_tolerance", zcfg.retry_tolerance as i64)
+                .map_err(|e| e.to_string())?
+                .max(1) as i32;
+            zcfg.retract_dist = self
+                .config
+                .get_f64_or("k2_z_align", "retract_dist", zcfg.retract_dist)
+                .map_err(|e| e.to_string())?;
+            zcfg.retract_speed = self
+                .config
+                .get_f64_or("k2_z_align", "retract_speed", zcfg.retract_speed)
+                .map_err(|e| e.to_string())?;
+            zcfg.zd_up = self
+                .config
+                .get_int_or("k2_z_align", "zd_up", zcfg.zd_up as i64)
+                .map_err(|e| e.to_string())? as u8;
+            zcfg.zes_untrig = self
+                .config
+                .get_int_or("k2_z_align", "zes_untrig", zcfg.zes_untrig as i64)
+                .map_err(|e| e.to_string())? as u8;
+
+            if let Some(sc_z) = stepper_configs.get("stepper_z") {
+                zcfg.rotation_distance = sc_z.rotation_distance;
+                zcfg.microsteps = sc_z.microsteps;
+                zcfg.position_max = sc_z.position_max;
+            }
+
+            let es_raw = self.config.get_str_or("k2_z_align", "endstop_pin", "PA15, PA8");
+            let es_pins: Vec<PinParams> = es_raw
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| PinParams::parse(s, true, true))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?;
+
+            let mut motors = Vec::new();
+            for (idx, z_sec) in ["stepper_z", "stepper_z1", "stepper_z2", "stepper_z3"]
+                .iter()
+                .enumerate()
+            {
+                if let (Some(sc), Some(ep)) = (stepper_configs.get(*z_sec), es_pins.get(idx)) {
+                    motors.push(ZAlignMotorConfig {
+                        stepper_name: (*z_sec).to_string(),
+                        step_pin: sc.step_pin.pin.clone(),
+                        dir_pin: sc.dir_pin.pin.clone(),
+                        endstop_pin: ep.pin.clone(),
+                    });
+                }
+            }
+            if !motors.is_empty() {
+                zcfg.z_motors = motors;
+            }
+
+            let has_za = primary_mcu
+                .serial
+                .msgparser
+                .read()
+                .unwrap()
+                .get_message_by_name("config_z_align")
+                .is_some();
+            if has_za {
+                let za_oid = primary_mcu.create_oid();
+                zcfg.oid = za_oid as u8;
+                z_align_oid = zcfg.oid;
+                let motors_for_cfg = zcfg.z_motors.clone();
+                let zd_up = zcfg.zd_up;
+                let zes_untrig = zcfg.zes_untrig;
+                let rx_arc = Arc::clone(&z_align_status_rx);
+                primary_mcu.register_config_callback(move |m| {
+                    m.add_config_cmd(format!("config_z_align oid={}", za_oid), false, false);
+                    for (idx, zm) in motors_for_cfg.iter().enumerate() {
+                        m.add_config_cmd(
+                            format!(
+                                "config_z_align_add oid={} z_indx={} zs_pin={} zd_pin={} zd_up={} zes_pin={} zes_untrig={}",
+                                za_oid, idx, zm.step_pin, zm.dir_pin, zd_up, zm.endstop_pin, zes_untrig
+                            ),
+                            false,
+                            false,
+                        );
+                    }
+                    let rx_cb = Arc::clone(&rx_arc);
+                    m.serial
+                        .register_response("z_align_status", Some(za_oid), move |resp| {
+                            let flag = resp.msg.get_i32("flag").unwrap_or(0);
+                            let delta = resp.msg.get_i32("deltaError1").unwrap_or(0);
+                            // `flag == 0` is an in-progress status frame (`k2_z_align.py:148`);
+                            // only record completion on terminal `flag == 1` (ok) or `flag == 2` (fail).
+                            if flag == 1 || flag == 2 {
+                                *rx_cb.lock().unwrap() = Some((flag, delta));
+                            }
+                        });
+                    Ok(())
+                });
+                z_align_mcu = Some(Arc::clone(&primary_mcu));
+            }
+            Some(K2ZAlignDriver::new(zcfg))
+        } else {
+            None
+        };
+
+        // `[lis2dw_k2]`
+        let lis2dw_blocks: Arc<Mutex<Vec<Lis2dwRawBlock>>> = Arc::new(Mutex::new(Vec::new()));
+        let mut lis2dw_mcu = None;
+        let mut lis2dw_spi_oid = 0u32;
+        let lis2dw = if self.config.has_section("lis2dw_k2") {
+            let cs_raw = self.config.get_str_or("lis2dw_k2", "cs_pin", "nozzle_mcu:PA4");
+            let cs_pp = PinParams::parse(cs_raw, true, false).map_err(|e| e.to_string())?;
+            let axes_map = self.config.get_str_or("lis2dw_k2", "axes_map", "x,z,y");
+            let spi_speed = self
+                .config
+                .get_int_or("lis2dw_k2", "spi_speed", 5_000_000)
+                .map_err(|e| e.to_string())?
+                .max(10_000) as u32;
+            let sclk_pp = PinParams::parse(
+                self.config
+                    .get_str_or("lis2dw_k2", "spi_software_sclk_pin", "nozzle_mcu:PA5"),
+                false,
+                false,
+            )
+            .map_err(|e| e.to_string())?;
+            let mosi_pp = PinParams::parse(
+                self.config
+                    .get_str_or("lis2dw_k2", "spi_software_mosi_pin", "nozzle_mcu:PA7"),
+                false,
+                false,
+            )
+            .map_err(|e| e.to_string())?;
+            let miso_pp = PinParams::parse(
+                self.config
+                    .get_str_or("lis2dw_k2", "spi_software_miso_pin", "nozzle_mcu:PA6"),
+                false,
+                false,
+            )
+            .map_err(|e| e.to_string())?;
+
+            let mut lis_oid_u8 = 1u8;
+            let mut mcu_hz = 120_000_000.0;
+            if let Some(lmcu) = registry.get(&cs_pp.chip_name).cloned() {
+                mcu_hz = lmcu.mcu_freq();
+                let has_lis = lmcu
+                    .serial
+                    .msgparser
+                    .read()
+                    .unwrap()
+                    .get_message_by_name("config_lis2dw")
+                    .is_some();
+                if has_lis {
+                    let s_oid = lmcu.create_oid();
+                    let l_oid = lmcu.create_oid();
+                    lis2dw_spi_oid = s_oid;
+                    lis_oid_u8 = l_oid as u8;
+                    let cs_p = cs_pp.pin;
+                    let cs_hi = cs_pp.invert as u8;
+                    let miso_p = miso_pp.pin;
+                    let mosi_p = mosi_pp.pin;
+                    let sclk_p = sclk_pp.pin;
+                    let blk_arc = Arc::clone(&lis2dw_blocks);
+                    lmcu.register_config_callback(move |m| {
+                        m.add_config_cmd(
+                            format!(
+                                "config_spi oid={} pin={} cs_active_high={}",
+                                s_oid, cs_p, cs_hi
+                            ),
+                            false,
+                            false,
+                        );
+                        m.add_config_cmd(
+                            format!(
+                                "spi_set_software_bus oid={} miso_pin={} mosi_pin={} sclk_pin={} mode=3 rate={}",
+                                s_oid, miso_p, mosi_p, sclk_p, spi_speed
+                            ),
+                            false,
+                            false,
+                        );
+                        m.add_config_cmd(
+                            format!("config_lis2dw oid={} spi_oid={}", l_oid, s_oid),
+                            false,
+                            false,
+                        );
+                        let blk_cb = Arc::clone(&blk_arc);
+                        m.serial
+                            .register_response("lis2dw_data", Some(l_oid), move |resp| {
+                                let seq = resp.msg.get_u32("sequence").unwrap_or(0) as u16;
+                                let data = resp.msg.get_bytes("data").unwrap_or(&[]).to_vec();
+                                blk_cb.lock().unwrap().push(Lis2dwRawBlock {
+                                    sequence: seq,
+                                    data,
+                                });
+                            });
+                        Ok(())
+                    });
+                    lis2dw_mcu = Some(lmcu);
+                }
+            }
+            Some(Lis2dwK2Driver::new(lis_oid_u8, "lis2dw_k2", axes_map, mcu_hz)?)
+        } else {
+            None
+        };
+
+        // `[k2_nozzle_cam]` & `[k2_belt_tension]` & `[pa_pressure_log]`
+        let pa_out_dir = if self.config.has_section("pa_pressure_log") {
+            PathBuf::from(self.config.get_str_or(
+                "pa_pressure_log",
+                "output_dir",
+                "/tmp/pa_cal",
+            ))
+        } else {
+            PathBuf::from("/tmp/pa_cal")
+        };
+        let pa_log = PaPressureLogDriver::new(pa_out_dir);
+
+        let mut nozzle_cam_by_id_dir = PathBuf::from("/dev/v4l/by-id");
+        let nozzle_cam = if self.config.has_section("k2_nozzle_cam") {
+            let mut ncfg = K2NozzleCamConfig::default();
+            ncfg.gpio_value_path = PathBuf::from(self.config.get_str_or(
+                "k2_nozzle_cam",
+                "gpio_value",
+                "/sys/class/gpio/gpio162/value",
+            ));
+            nozzle_cam_by_id_dir = PathBuf::from(self.config.get_str_or(
+                "k2_nozzle_cam",
+                "by_id_dir",
+                "/dev/v4l/by-id",
+            ));
+            ncfg.output_dir = PathBuf::from(self.config.get_str_or(
+                "k2_nozzle_cam",
+                "output_dir",
+                "/mnt/UDISK/printer_data_mainline/config/nozzle_cam",
+            ));
+            ncfg.offset_x = self
+                .config
+                .get_f64_or("k2_nozzle_cam", "offset_x", ncfg.offset_x)
+                .map_err(|e| e.to_string())?;
+            ncfg.offset_y = self
+                .config
+                .get_f64_or("k2_nozzle_cam", "offset_y", ncfg.offset_y)
+                .map_err(|e| e.to_string())?;
+            ncfg.capture_z = self
+                .config
+                .get_f64_or("k2_nozzle_cam", "capture_z", ncfg.capture_z)
+                .map_err(|e| e.to_string())?;
+            ncfg.px_per_mm = self
+                .config
+                .get_f64_or("k2_nozzle_cam", "px_per_mm", ncfg.px_per_mm)
+                .map_err(|e| e.to_string())?;
+            ncfg.flip_x = self
+                .config
+                .get_bool_or("k2_nozzle_cam", "flip_x", ncfg.flip_x)
+                .map_err(|e| e.to_string())?;
+            ncfg.flip_y = self
+                .config
+                .get_bool_or("k2_nozzle_cam", "flip_y", ncfg.flip_y)
+                .map_err(|e| e.to_string())?;
+            ncfg.width = self
+                .config
+                .get_int_or("k2_nozzle_cam", "width", ncfg.width as i64)
+                .map_err(|e| e.to_string())?
+                .max(16) as u32;
+            ncfg.height = self
+                .config
+                .get_int_or("k2_nozzle_cam", "height", ncfg.height as i64)
+                .map_err(|e| e.to_string())?
+                .max(16) as u32;
+            ncfg.warmup_frames = self
+                .config
+                .get_int_or("k2_nozzle_cam", "warmup_frames", ncfg.warmup_frames as i64)
+                .map_err(|e| e.to_string())?
+                .max(0) as u32;
+            Some(K2NozzleCamDriver::new(ncfg))
+        } else {
+            None
+        };
+
+        let belt_tension = if self.config.has_section("k2_belt_tension") {
+            let mut bcfg = K2BeltTensionConfig::default();
+            bcfg.target_n = self
+                .config
+                .get_f64_or("k2_belt_tension", "target", bcfg.target_n)
+                .map_err(|e| e.to_string())?;
+            bcfg.tolerance = self
+                .config
+                .get_f64_or("k2_belt_tension", "tolerance", bcfg.tolerance)
+                .map_err(|e| e.to_string())?;
+            Some(K2BeltTensionDriver::new(bcfg))
+        } else {
+            None
+        };
+
+        // 6. `K2CfsHarkSuite` + `[k2_motor_bus]` MCU wake-pins & `nozzle_mcu` `transparent_send` OIDs.
+        let has_k2_suite = self.config.has_section("k2_motor_bus")
+            || self.config.has_section("k2_cfs")
+            || self.config.has_section("hark_cfs_slots")
+            || self.config.has_section("hark_chamber")
+            || self.config.has_section("hark_plr")
+            || self.config.has_section("hark_safety");
+
+        let mut wake_pins: FxHashMap<(String, String), (Arc<Mcu>, u32, u32)> = FxHashMap::default();
+        let mut bus_transport: Option<Box<dyn MotorBusTransport + Send>> = None;
+        let suite = if has_k2_suite {
+            let loaded_suite = K2CfsHarkSuite::from_klipper_config(&self.config)?;
+            let mut first_chip_oid: FxHashMap<String, u32> = FxHashMap::default();
+            for wp in &loaded_suite.motor_bus.cfg.wake_pins {
+                if wake_pins.contains_key(&(wp.chip.clone(), wp.pin.clone())) {
+                    continue;
+                }
+                if let Some(wmcu) = registry.get(&wp.chip).cloned() {
+                    let oid = wmcu.create_oid();
+                    let chip_oid = *first_chip_oid.entry(wp.chip.clone()).or_insert(oid);
+                    let pin_for_cfg = wp.pin.clone();
+                    wmcu.register_config_callback(move |m| {
+                        m.add_config_cmd(
+                            format!(
+                                "config_digital_out oid={} pin={} value=0 default_value=0 max_duration=0",
+                                oid, pin_for_cfg
+                            ),
+                            false,
+                            false,
+                        );
+                        Ok(())
+                    });
+                    wake_pins.insert((wp.chip.clone(), wp.pin.clone()), (wmcu, oid, chip_oid));
+                }
+            }
+
+            let bus_sock = self.config.get_str_or(
+                "k2_motor_bus",
+                "bus_socket",
+                "/var/run/k2busd.sock",
+            );
+            let mut transport = K2BusdSocketTransport::new(bus_sock);
+
+            let wp_for_read = wake_pins.clone();
+            let wp_for_write = wake_pins.clone();
+            transport = transport.with_wake_pin_bridge(
+                Box::new(move |chip, pin| {
+                    let Some((mcu, _oid, chip_oid)) =
+                        wp_for_read.get(&(chip.to_string(), pin.to_string()))
+                    else {
+                        return Err(format!("wake pin {}:{} not configured", chip, pin));
+                    };
+                    query_mcu_gpio_pin(mcu, *chip_oid, pin)
+                }),
+                Box::new(move |chip, pin, level| {
+                    let Some((mcu, oid, _chip_oid)) =
+                        wp_for_write.get(&(chip.to_string(), pin.to_string()))
+                    else {
+                        return Err(format!("wake pin {}:{} not configured", chip, pin));
+                    };
+                    update_mcu_digital_pin(mcu, *oid, level)
+                }),
+            );
+
+            if let Some(ref e_mcu_name) = loaded_suite.motor_bus.cfg.extruder_motor_mcu {
+                if let Some(emcu) = registry.get(e_mcu_name).cloned() {
+                    let has_trans = emcu
+                        .serial
+                        .msgparser
+                        .read()
+                        .unwrap()
+                        .get_message_by_name("config_transparent")
+                        .is_some();
+                    if has_trans {
+                        let e_oid = emcu.create_oid();
+                        let e_cq_addr = emcu.serial.alloc_command_queue() as usize;
+                        emcu.register_config_callback(move |m| {
+                            m.add_config_cmd(
+                                format!("config_transparent oid={}", e_oid),
+                                false,
+                                false,
+                            );
+                            Ok(())
+                        });
+                        transport = transport.with_e_bridge(Box::new(move |write, timeout_ms| {
+                            if emcu.is_fileoutput() {
+                                return Ok(Vec::new());
+                            }
+                            let cmd_bytes = emcu
+                                .serial
+                                .msgparser
+                                .read()
+                                .unwrap()
+                                .lookup_command(
+                                    "transparent_send oid=%c write=%*s timeout_ms=%u",
+                                )
+                                .map_err(|e| e.to_string())?
+                                .encode(&[
+                                    ParamValue::Int(e_oid as i64),
+                                    ParamValue::Bytes(write.to_vec()),
+                                    ParamValue::Int(timeout_ms as i64),
+                                ])
+                                .map_err(|e| e.to_string())?;
+                            let wait = Duration::from_millis((timeout_ms as u64).saturating_add(500))
+                                .max(emcu.command_timeout);
+                            let resp = emcu
+                                .serial
+                                .send_bytes_with_response_cq(
+                                    &cmd_bytes,
+                                    "transparent_response",
+                                    Some(e_oid),
+                                    Some(e_cq_addr as *mut k2chelper::CommandQueue),
+                                    wait,
+                                )
+                                .map_err(|e| e.to_string())?;
+                            Ok(resp.msg.get_bytes("read").unwrap_or(&[]).to_vec())
+                        }));
+                    }
+                }
+            }
+
+            bus_transport = Some(Box::new(transport));
+            Some(Box::new(loaded_suite))
+        } else {
+            None
+        };
+
+        // Park `toolhead` in `hold_toolhead` across `finalize_all` + `bind_mcu_queues` so an error
+        // does not drop `Toolhead` (which disconnects MCU serialqueues) before `FIRMWARE_RESTART`!
+        *hold_toolhead = toolhead;
+
+        // 7. Finalize ALL MCU configurations (`config_crc` check + `finalize_config` / auto-reset)!
+        registry
+            .finalize_all(true)
+            .map_err(|e| e.to_string())?;
+
+        // 8. Bind `Toolhead` `StepperSync` move queues, configure `InputShaper`, and load saved `bed_mesh`
+        //    BEFORE moving `registry` out, so any `bind_mcu_queues` failure still retains `registry`!
+        if let Some(ref mut th) = *hold_toolhead {
+            th.bind_mcu_queues().map_err(|e| e.to_string())?;
+            if self.config.has_section("input_shaper") {
+                let st_x = ShaperType::parse(self.config.get_str_or(
+                    "input_shaper",
+                    "shaper_type_x",
+                    self.config.get_str_or("input_shaper", "shaper_type", "mzv"),
+                ))
+                .map_err(|e| e.to_string())?;
+                let st_y = ShaperType::parse(self.config.get_str_or(
+                    "input_shaper",
+                    "shaper_type_y",
+                    self.config.get_str_or("input_shaper", "shaper_type", "mzv"),
+                ))
+                .map_err(|e| e.to_string())?;
+                let def_damp = self
+                    .config
+                    .get_f64_or("input_shaper", "damping_ratio", 0.1)
+                    .unwrap_or(0.1);
+                let is_cfg = InputShaperConfig {
+                    x: AxisShaperParams {
+                        shaper_type: st_x,
+                        freq: self
+                            .config
+                            .get_f64_or("input_shaper", "shaper_freq_x", 0.0)
+                            .map_err(|e| e.to_string())?,
+                        damping_ratio: self
+                            .config
+                            .get_f64_or("input_shaper", "damping_ratio_x", def_damp)
+                            .map_err(|e| e.to_string())?,
+                    },
+                    y: AxisShaperParams {
+                        shaper_type: st_y,
+                        freq: self
+                            .config
+                            .get_f64_or("input_shaper", "shaper_freq_y", 0.0)
+                            .map_err(|e| e.to_string())?,
+                        damping_ratio: self
+                            .config
+                            .get_f64_or("input_shaper", "damping_ratio_y", def_damp)
+                            .map_err(|e| e.to_string())?,
+                    },
+                };
+                th.set_input_shaper(is_cfg).map_err(|e| e.to_string())?;
+            }
+
+            let saved_mesh_profiles = parse_saved_bed_mesh_profiles(&self.config);
+            let mut default_profile = None;
+            for prof in saved_mesh_profiles {
+                if prof.name == "default" {
+                    default_profile = Some(prof.clone());
+                }
+                th.bed_mesh
+                    .profiles
+                    .insert(prof.name.clone(), prof);
+            }
+            if let Some(def_prof) = default_profile {
+                let _ = th.load_bed_mesh_profile(def_prof);
+            }
+        }
+
+        let toolhead = hold_toolhead.take();
+        let owned_registry = std::mem::replace(registry, McuRegistry::new());
+        let hw = Box::new(HardwareRuntime {
+            registry: owned_registry,
+            _adc_pool: adc_pool,
+            adc_channels,
+            heater_mgr,
+            heater_pid_specs,
+            fans,
+            heater_fans,
+            output_pins,
+            filament_sensors,
+            _buttons: buttons,
+            cutter_switch_state,
+            cutter_pin_query,
+            wake_pins,
+            toolhead,
+            stepper_configs,
+            endstops,
+            last_endstop_query: BTreeMap::new(),
+            z_tilt,
+            screws_tilt,
+            homing_override,
+            prtouch,
+            prtouch_pres_mcu,
+            prtouch_step_mcu,
+            z_align,
+            z_align_mcu,
+            z_align_oid,
+            z_align_active_flag,
+            z_align_abort_flag,
+            z_align_status_rx,
+            z_tilt_saved,
+            lis2dw,
+            lis2dw_mcu,
+            lis2dw_spi_oid,
+            lis2dw_blocks,
+            pa_log,
+            nozzle_cam,
+            nozzle_cam_by_id_dir,
+            belt_tension,
+        });
+
+        self.hw = Some(hw);
+        self.suite = suite;
+        self.bus_transport = bus_transport;
+        self.refresh_cached_suite_statuses();
+        self.register_hardware_and_k2_commands();
+        Ok(())
+    }
+
+    /// Run `K2CfsHarkSuite::on_ready` (motor wake + CFS auto-addressing + PLR startup prompt).
+    pub fn on_ready_suite(&mut self) {
+        // Warm-seed cutter switch state if `buttons_state` had no transition at boot.
+        let _ = self.lookup_cutter_switch_returned(true);
+        let (Some(mut suite), Some(mut transport)) =
+            (self.suite.take(), self.bus_transport.take())
+        else {
+            return;
+        };
+        let res = {
+            let mut adapter = LiveHostAdapterMut(self);
+            suite.on_ready(&mut adapter, &mut *transport)
+        };
+        if let Err(err) = res {
+            self.respond_info(&format!("k2_motor_bus startup warning: {}", err));
+        }
+        self.suite = Some(suite);
+        self.bus_transport = Some(transport);
+        self.refresh_cached_suite_statuses();
+    }
+
+    /// Scan all attached MCUs for firmware `is_shutdown` and transition `GCodeHost` to
+    /// `PrinterState::Shutdown` (turning off heaters, stopping SD print, and logging
+    /// `!! MCU '<name>' shutdown: <reason>`) if not already in `Shutdown`.
+    pub fn check_and_propagate_mcu_shutdown(&mut self) -> Option<String> {
+        let found = self.hw.as_ref().and_then(|hw| {
+            hw.registry.iter().find_map(|(name, mcu)| {
+                if mcu.is_shutdown() {
+                    let reason = mcu
+                        .shutdown_reason()
+                        .unwrap_or_else(|| "firmware reported is_shutdown=1".to_string());
+                    Some(format!("MCU '{}' shutdown: {}", name, reason))
+                } else {
+                    None
+                }
+            })
+        })?;
+
+        if self.state != PrinterState::Shutdown {
+            let now = monotonic_sec();
+            self.state = PrinterState::Shutdown;
+            self.state_message = found.clone();
+            if let Some(ref mut hw) = self.hw {
+                hw.heater_mgr.turn_off_all_heaters();
+            }
+            if self.sdcard.is_active {
+                self.sdcard.is_active = false;
+                self.print_stats.note_error(&self.state_message, now);
+            }
+            self.emit_output(&format!("!! {}", found));
+            if let Some(ref waker) = self.waker {
+                waker.wake();
+            }
+        }
+        Some(found)
+    }
+
+    /// Periodic `100 ms` hardware supervisor tick:
+    /// - propagates asynchronous MCU firmware `shutdown` / `is_shutdown` transitions immediately,
+    /// - updates `[heater_fan *]` speeds from live heater temperatures/targets,
+    /// - samples `[temperature_sensor]` `temperature_host` zones,
+    /// - checks `VerifyHeater` watchdogs (`thermal_fault` -> emergency shutdown),
+    /// - services `[filament_switch_sensor *]` runout triggers (`PAUSE` + `runout_gcode`),
+    /// - flushes background motion steps.
+    pub fn periodic_hardware_tick(&mut self, now: f64) {
+        if self.state != PrinterState::Ready {
+            return;
+        }
+        if self.check_and_propagate_mcu_shutdown().is_some() {
+            return;
+        }
+        let mut thermal_fault: Option<String> = None;
+        let mut runout_actions: Vec<(bool, Option<String>)> = Vec::new();
+
+        if let Some(ref mut hw) = self.hw {
+            let raw_now = k2chelper::get_monotonic();
+            let pt = hw
+                .registry
+                .primary_mcu()
+                .map(|m| m.estimated_print_time(raw_now) + 0.100)
+                .unwrap_or(raw_now);
+            for hf in &hw.heater_fans {
+                let _ = hf.update(pt);
+            }
+            for hs in hw.heater_mgr.host_sensors.values() {
+                let _ = hs.sample();
+            }
+            if !hw.registry.iter().all(|(_, m)| m.is_fileoutput()) {
+                if let Err(err) = hw.heater_mgr.check_all_verify_heaters(now) {
+                    thermal_fault = Some(err.to_string());
+                }
+            }
+            if self.print_stats.state == "printing" {
+                for fs_obj in hw.filament_sensors.values() {
+                    if fs_obj.runout_triggered.swap(false, Ordering::AcqRel) {
+                        runout_actions.push((fs_obj.pause_on_runout, fs_obj.runout_gcode.clone()));
+                    }
+                }
+            } else {
+                for fs_obj in hw.filament_sensors.values() {
+                    fs_obj.runout_triggered.store(false, Ordering::Release);
+                }
+            }
+            if let Some(ref mut th) = hw.toolhead {
+                if th.need_step_gen_time > th.last_step_gen_time {
+                    let _ = th.flush_step_generation();
+                    self.gcode_move.position = th.position();
+                }
+            }
+        }
+
+        if let Some(reason) = thermal_fault {
+            self.trigger_emergency_stop(&reason);
+            return;
+        }
+        for (do_pause, script_opt) in runout_actions {
+            if do_pause {
+                let _ = self.execute_pause();
+            }
+            if let Some(script) = script_opt {
+                let _ = self.run_script(&script);
+            }
+        }
+    }
+
+    /// Periodic `K2CfsHarkSuite::tick` (`0.5s`–`1.0s` cadence); returns delay until next tick.
+    pub fn periodic_suite_tick(&mut self, now: f64) -> f64 {
+        if self.state != PrinterState::Ready {
+            return 1.0;
+        }
+        let (Some(mut suite), Some(mut transport)) =
+            (self.suite.take(), self.bus_transport.take())
+        else {
+            return 1.0;
+        };
+        let next_delay = {
+            let mut adapter = LiveHostAdapterMut(self);
+            suite.tick(now, &mut adapter, &mut *transport)
+        };
+        self.suite = Some(suite);
+        self.bus_transport = Some(transport);
+        self.refresh_cached_suite_statuses();
+        next_delay.clamp(0.25, 2.0)
+    }
+
+    /// Cleanly disconnect MCUs (sending firmware `reset` / `clear_shutdown` on `firmware_restart`,
+    /// including MCUs retained in `failed_registry` after an `is_shutdown=1` boot error!).
+    pub fn shutdown_hardware(&mut self, firmware_restart: bool) {
+        let reset_and_disconnect = |reg: &McuRegistry| {
+            if firmware_restart {
+                reg.force_reset_all();
+            }
+            for (_, mcu) in reg.iter() {
+                mcu.serial.disconnect();
+            }
+        };
+
+        if let Some(ref mut hw) = self.hw {
+            hw.heater_mgr.turn_off_all_heaters();
+            reset_and_disconnect(&hw.registry);
+        }
+        if let Some(ref failed_reg) = self.failed_registry.take() {
+            reset_and_disconnect(failed_reg);
+        }
+        let _ = self.failed_toolhead.take();
+    }
+
+    fn refresh_cached_suite_statuses(&mut self) {
+        let Some(ref suite) = self.suite else {
+            return;
+        };
+        let map = {
+            let view = LiveHostAdapterView(self);
+            suite.all_statuses(&view)
+        };
+        self.cached_suite_statuses.clear();
+        for (k, v) in map {
+            self.cached_suite_statuses.insert(k, v);
+        }
+    }
+
+    fn notify_suite_sdcard_line(&mut self, line: &str) {
+        let Some(mut suite) = self.suite.take() else {
+            return;
+        };
+        {
+            let view = LiveHostAdapterView(self);
+            suite.on_sdcard_line(&view, line);
+        }
+        self.suite = Some(suite);
+    }
+
+    fn live_toolhead_position(&self) -> [f64; 4] {
+        if let Some(ref hw) = self.hw {
+            if let Some(ref th) = hw.toolhead {
+                return th.position();
+            }
+        }
+        self.gcode_move.position
+    }
+
+    fn live_toolhead_timing_and_pos(&self, now: f64) -> (f64, f64, [f64; 4], String) {
+        if let Some(ref hw) = self.hw {
+            if let Some(ref th) = hw.toolhead {
+                let mut homed = String::new();
+                if th.homed_axes[0] {
+                    homed.push('x');
+                }
+                if th.homed_axes[1] {
+                    homed.push('y');
+                }
+                if th.homed_axes[2] {
+                    homed.push('z');
+                }
+                return (
+                    th.print_time(),
+                    th.primary_mcu.estimated_print_time(k2chelper::get_monotonic()),
+                    th.position(),
+                    homed,
+                );
+            }
+        }
+        (
+            0.0,
+            now,
+            self.gcode_move.position,
+            self.gcode_move.homed_axes.clone(),
+        )
+    }
+
+    fn sync_toolhead_limits(&mut self) {
+        if let Some(ref mut hw) = self.hw {
+            if let Some(ref mut th) = hw.toolhead {
+                th.cfg.max_velocity = self.gcode_move.max_velocity;
+                th.cfg.max_accel = self.gcode_move.max_accel;
+                th.cfg.max_jerk = self.gcode_move.max_jerk;
+                th.cfg.minimum_cruise_ratio = self.gcode_move.minimum_cruise_ratio;
+                th.cfg.square_corner_velocity = self.gcode_move.square_corner_velocity;
+                th.sync_engine_config();
+            }
+        }
+    }
+
+    fn build_print_state_snapshot(&self) -> PrintStateSnapshot {
+        let now = monotonic_sec();
+        let (total_dur, print_dur) = self.print_stats.durations(now);
+        let (retracted, excluded) = if let Some(ref hw) = self.hw {
+            if let Some(ref th) = hw.toolhead {
+                (
+                    th.firmware_retraction.is_retracted,
+                    th.exclude_object
+                        .excluded_objects
+                        .iter()
+                        .cloned()
+                        .collect(),
+                )
+            } else {
+                (false, Vec::new())
+            }
+        } else {
+            (false, Vec::new())
+        };
+        PrintStateSnapshot {
+            state: self.print_stats.state.to_string(),
+            filename: self.print_stats.filename.clone(),
+            print_duration: print_dur,
+            total_duration: total_dur,
+            filament_used: self.print_stats.filament_used,
+            sdcard_root: self
+                .sdcard
+                .root_dir
+                .clone()
+                .unwrap_or_else(|| PathBuf::from("/mnt/UDISK/printer_data/gcodes")),
+            sdcard_file_path: self.sdcard.full_path.clone(),
+            sdcard_is_active: self.sdcard.is_active,
+            next_file_position: self.sdcard.file_position,
+            is_shutdown: self.state == PrinterState::Shutdown,
+            firmware_retracted: retracted,
+            excluded_objects: excluded,
+        }
+    }
+
+    fn build_toolhead_snapshot(&self) -> ToolheadSnapshot {
+        let now = monotonic_sec();
+        let (pt, est_pt, pos, homed) = self.live_toolhead_timing_and_pos(now);
+        let (
+            ext_temp,
+            ext_tgt,
+            ext_pwr,
+            ext_can,
+            fil_d,
+            pa,
+            pa_st,
+            bed_temp,
+            bed_tgt,
+            bed_pwr,
+            ch_temp,
+            ch_tgt,
+            ch_pwr,
+            ch_max_pwr,
+        ) = if let Some(ref hw) = self.hw {
+            let (et, etg, ep, ec) = hw
+                .heater_mgr
+                .heaters
+                .get("extruder")
+                .map(|h| {
+                    let (c, t) = h.get_temp();
+                    (c, t, h.last_pwm(), h.can_extrude() || h.pwm.as_ref().is_some_and(|p| p.mcu.is_fileoutput()))
+                })
+                .unwrap_or((25.0, 0.0, 0.0, true));
+            let (fd, pa_v, st_v) = hw
+                .toolhead
+                .as_ref()
+                .and_then(|th| th.extruder_cfg.as_ref())
+                .map(|ecfg| {
+                    (
+                        ecfg.filament_diameter,
+                        ecfg.pressure_advance,
+                        ecfg.pressure_advance_smooth_time,
+                    )
+                })
+                .unwrap_or((1.75, 0.038, 0.06));
+            let (bt, btg, bp) = hw
+                .heater_mgr
+                .heaters
+                .get("heater_bed")
+                .map(|h| {
+                    let (c, t) = h.get_temp();
+                    (c, t, h.last_pwm())
+                })
+                .unwrap_or((25.0, 0.0, 0.0));
+            let sensor_ch_temp = hw
+                .heater_mgr
+                .passive_sensors
+                .get("temperature_sensor chamber_temperature")
+                .map(|s| s.temperature());
+            let (ct, ctg, cp, cmp) = hw
+                .heater_mgr
+                .heaters
+                .get("heater_generic chamber_heater")
+                .map(|h| {
+                    let (c, t) = h.get_temp();
+                    (sensor_ch_temp.unwrap_or(c), t, h.last_pwm(), h.max_power)
+                })
+                .unwrap_or((sensor_ch_temp.unwrap_or(25.0), 0.0, 0.0, 1.0));
+            (et, etg, ep, ec, fd, pa_v, st_v, bt, btg, bp, ct, ctg, cp, cmp)
+        } else {
+            let ext = self.heaters.get("extruder");
+            let bed = self.heaters.get("heater_bed");
+            let ch = self.heaters.get("heater_generic chamber_heater");
+            (
+                ext.map(|h| h.temperature).unwrap_or(25.0),
+                ext.map(|h| h.target).unwrap_or(0.0),
+                ext.map(|h| h.power).unwrap_or(0.0),
+                true,
+                1.75,
+                0.04,
+                0.04,
+                bed.map(|h| h.temperature).unwrap_or(25.0),
+                bed.map(|h| h.target).unwrap_or(0.0),
+                bed.map(|h| h.power).unwrap_or(0.0),
+                ch.map(|h| h.temperature).unwrap_or(25.0),
+                ch.map(|h| h.target).unwrap_or(0.0),
+                ch.map(|h| h.power).unwrap_or(0.0),
+                1.0,
+            )
+        };
+
+        ToolheadSnapshot {
+            position: pos,
+            gcode_position: self.gcode_move.gcode_position,
+            base_position: self.gcode_move.homing_origin,
+            homing_position: self.gcode_move.homing_origin,
+            absolute_coord: self.gcode_move.absolute_coordinates,
+            absolute_extrude: self.gcode_move.absolute_extrude,
+            speed: self.gcode_move.speed / 60.0,
+            speed_factor: self.gcode_move.speed_factor,
+            extrude_factor: self.gcode_move.extrude_factor,
+            homed_axes: homed,
+            max_velocity: self.gcode_move.max_velocity,
+            max_accel: self.gcode_move.max_accel,
+            minimum_cruise_ratio: self.gcode_move.minimum_cruise_ratio,
+            square_corner_velocity: self.gcode_move.square_corner_velocity,
+            axis_maximum: [
+                self.gcode_move.axis_maximum[0],
+                self.gcode_move.axis_maximum[1],
+                self.gcode_move.axis_maximum[2],
+            ],
+            print_time: pt,
+            estimated_print_time: est_pt,
+            extruder_temp: ext_temp,
+            extruder_target: ext_tgt,
+            extruder_power: ext_pwr,
+            extruder_can_extrude: ext_can,
+            filament_diameter: fil_d,
+            pressure_advance: pa,
+            smooth_time: pa_st,
+            bed_temp,
+            bed_target: bed_tgt,
+            bed_power: bed_pwr,
+            chamber_temp: ch_temp,
+            chamber_target: ch_tgt,
+            chamber_power: ch_pwr,
+            chamber_full_power: ch_max_pwr,
+        }
+    }
+
+    fn lookup_fan_reading(&self, name: &str) -> Option<FanReading> {
+        if let Some(ref hw) = self.hw {
+            let fan = hw
+                .fans
+                .get(name)
+                .or_else(|| hw.fans.get(&format!("fan_generic {}", name)))
+                .or_else(|| hw.fans.get(&format!("heater_fan {}", name)))?;
+            Some(FanReading {
+                speed: fan.speed(),
+                rpm: fan.rpm(),
+            })
+        } else {
+            self.fans
+                .get(name)
+                .or_else(|| self.fans.get(&format!("fan_generic {}", name)))
+                .map(|&spd| FanReading {
+                    speed: spd,
+                    rpm: None,
+                })
+        }
+    }
+
+    fn lookup_nozzle_filament_detected(&self) -> Option<bool> {
+        let hw = self.hw.as_ref()?;
+        hw.filament_sensors
+            .get("filament_switch_sensor filament_sensor")
+            .or_else(|| hw.filament_sensors.values().next())
+            .map(|s| s.filament_detected.load(Ordering::Acquire))
+    }
+
+    fn lookup_cutter_switch_returned(&self, allow_live_query: bool) -> Option<bool> {
+        let hw = self.hw.as_ref()?;
+        if let Some(cached) = *hw.cutter_switch_state.lock().unwrap() {
+            return Some(cached);
+        }
+        if allow_live_query {
+            if let Some((ref mcu, ref pin, invert, q_oid)) = hw.cutter_pin_query {
+                if mcu.is_fileoutput() {
+                    return Some(true);
+                }
+                if let Ok(raw) = query_mcu_gpio_pin(mcu, q_oid, pin) {
+                    let logical = (raw != 0) ^ invert;
+                    *hw.cutter_switch_state.lock().unwrap() = Some(logical);
+                    return Some(logical);
+                }
+            }
+        }
+        None
+    }
+
+    fn query_wake_pin_gpio(&self, chip: &str, pin: &str) -> Result<u8, String> {
+        let hw = self
+            .hw
+            .as_ref()
+            .ok_or_else(|| "hardware runtime not initialized".to_string())?;
+        let Some((mcu, _oid, chip_oid)) =
+            hw.wake_pins.get(&(chip.to_string(), pin.to_string()))
+        else {
+            return Err(format!("wake pin {}:{} not configured", chip, pin));
+        };
+        query_mcu_gpio_pin(mcu, *chip_oid, pin)
+    }
+
+    fn write_wake_pin_gpio(&self, chip: &str, pin: &str, level: u8) -> Result<(), String> {
+        let hw = self
+            .hw
+            .as_ref()
+            .ok_or_else(|| "hardware runtime not initialized".to_string())?;
+        let Some((mcu, oid, _chip_oid)) =
+            hw.wake_pins.get(&(chip.to_string(), pin.to_string()))
+        else {
+            return Err(format!("wake pin {}:{} not configured", chip, pin));
+        };
+        update_mcu_digital_pin(mcu, *oid, level)
+    }
+
+    fn lookup_purge_fan_config(&self) -> (i64, BTreeMap<String, i64>) {
+        let mut def_val = 30i64;
+        let mut mats = BTreeMap::new();
+        for (k, v) in [("ABS", 0), ("ASA", 0), ("PC", 0), ("PCTG", 0), ("PETG", 0)] {
+            mats.insert(k.to_string(), v);
+        }
+        if let Some(m) = self.macros.get("_PURGE_FAN") {
+            let guard = m.variables.lock().unwrap();
+            for (k, v) in guard.iter() {
+                if k == "default" {
+                    if let Some(i) = template_val_as_i64(v) {
+                        def_val = i;
+                    }
+                } else if let Some(mat) = k.strip_prefix("fan_") {
+                    if let Some(i) = template_val_as_i64(v) {
+                        mats.insert(mat.to_ascii_uppercase(), i);
+                    }
+                }
+            }
+        }
+        (def_val, mats)
+    }
+
+    fn lookup_chamber_fan_state(&self) -> Option<(f64, i64)> {
+        let m = self.macros.get("_CHAMBER_FAN")?;
+        let guard = m.variables.lock().unwrap();
+        let mut target = 0.0;
+        let mut manual = 0i64;
+        for (k, v) in guard.iter() {
+            if k == "target" {
+                target = template_val_as_f64(v).unwrap_or(0.0);
+            } else if k == "manual" {
+                manual = template_val_as_i64(v).unwrap_or(0);
+            }
+        }
+        Some((target, manual))
+    }
+
+    fn lookup_bed_mesh_plr_state(&self) -> Option<JsonValue> {
+        let hw = self.hw.as_ref()?;
+        let th = hw.toolhead.as_ref()?;
+        let name = th.bed_mesh.active_profile.as_ref()?;
+        let prof = th.bed_mesh.profiles.get(name)?;
+        let rows = matrix_rows(&prof.probed_matrix, prof.x_count, prof.y_count);
+        Some(json!({
+            "name": name,
+            "params": {
+                "min_x": prof.mesh_x_min,
+                "max_x": prof.mesh_x_max,
+                "min_y": prof.mesh_y_min,
+                "max_y": prof.mesh_y_max,
+                "x_count": prof.x_count,
+                "y_count": prof.y_count,
+                "mesh_x_pps": prof.x_pps,
+                "mesh_y_pps": prof.y_pps,
+                "algo": match prof.algo {
+                    MeshAlgorithm::Lagrange => "lagrange",
+                    MeshAlgorithm::Bicubic => "bicubic",
+                },
+                "tension": prof.tension,
+            },
+            "matrix": rows,
+        }))
+    }
+
+    fn restore_bed_mesh_from_plr(&mut self, mesh: Option<&JsonValue>) -> Result<(), String> {
+        let Some(ref mut hw) = self.hw else {
+            return Ok(());
+        };
+        let Some(ref mut th) = hw.toolhead else {
+            return Ok(());
+        };
+        let Some(val) = mesh else {
+            th.bed_mesh.clear();
+            th.sync_engine_config();
+            return Ok(());
+        };
+        let name = val
+            .get("name")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("plr_restored")
+            .to_string();
+        let params = val.get("params").unwrap_or(&JsonValue::Null);
+        let rows = val
+            .get("matrix")
+            .and_then(JsonValue::as_array)
+            .ok_or_else(|| "PLR mesh missing matrix array".to_string())?;
+        let y_count = rows.len();
+        let x_count = rows
+            .first()
+            .and_then(JsonValue::as_array)
+            .map(Vec::len)
+            .unwrap_or(0);
+        if x_count < 2 || y_count < 2 {
+            return Err("PLR mesh matrix smaller than 2x2".into());
+        }
+        let mut flat = Vec::with_capacity(x_count * y_count);
+        for row in rows {
+            let arr = row
+                .as_array()
+                .ok_or_else(|| "PLR mesh row is not an array".to_string())?;
+            if arr.len() != x_count {
+                return Err("PLR mesh row width mismatch".into());
+            }
+            for cell in arr {
+                flat.push(cell.as_f64().unwrap_or(0.0));
+            }
+        }
+        let algo = match params
+            .get("algo")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("bicubic")
+        {
+            "lagrange" => MeshAlgorithm::Lagrange,
+            _ => MeshAlgorithm::Bicubic,
+        };
+        let prof = BedMeshProfile {
+            name,
+            probed_matrix: flat,
+            x_count,
+            y_count,
+            mesh_x_min: params.get("min_x").and_then(JsonValue::as_f64).unwrap_or(5.0),
+            mesh_x_max: params.get("max_x").and_then(JsonValue::as_f64).unwrap_or(345.0),
+            mesh_y_min: params.get("min_y").and_then(JsonValue::as_f64).unwrap_or(5.0),
+            mesh_y_max: params.get("max_y").and_then(JsonValue::as_f64).unwrap_or(345.0),
+            x_pps: params.get("mesh_x_pps").and_then(JsonValue::as_u64).unwrap_or(2) as usize,
+            y_pps: params.get("mesh_y_pps").and_then(JsonValue::as_u64).unwrap_or(2) as usize,
+            algo,
+            tension: params.get("tension").and_then(JsonValue::as_f64).unwrap_or(0.2),
+        };
+        th.load_bed_mesh_profile(prof).map_err(|e| e.to_string())
+    }
+
+    fn lookup_z_frame_state(&self) -> (Option<PlrZFrame>, f64, Option<Vec<f64>>) {
+        let Some(ref hw) = self.hw else {
+            return (None, std::f64::consts::PI * 0.875 * 0.875, None);
+        };
+        let area = hw
+            .toolhead
+            .as_ref()
+            .and_then(|th| th.extruder_cfg.as_ref())
+            .map(|ec| {
+                let r = 0.5 * ec.filament_diameter;
+                std::f64::consts::PI * r * r
+            })
+            .unwrap_or(std::f64::consts::PI * 0.875 * 0.875);
+        let saved_zt = hw.z_tilt.as_ref().and_then(|zt| {
+            if !zt.last_adjustments.is_empty() {
+                Some(zt.last_adjustments.clone())
+            } else {
+                zt.load_saved()
+            }
+        });
+        let z_frame = hw.z_align.as_ref().and_then(|za| {
+            let status = za.get_status();
+            let bm = status.get("bottom_mcu")?.as_object()?;
+            let mut motors = BTreeMap::new();
+            for (k, v) in bm {
+                if let Some(f) = v.as_f64() {
+                    motors.insert(k.clone(), f);
+                }
+            }
+            if motors.is_empty() {
+                return None;
+            }
+            Some(PlrZFrame {
+                motors,
+                position_endstop: za.cfg.position_endstop,
+                extra: BTreeMap::new(),
+            })
+        });
+        (z_frame, area, saved_zt)
+    }
+
+    fn active_loaded_z_mesh_data(&self) -> Option<ZMeshData> {
+        let hw = self.hw.as_ref()?;
+        let th = hw.toolhead.as_ref()?;
+        let name = th.bed_mesh.active_profile.as_ref()?;
+        let prof = th.bed_mesh.profiles.get(name)?;
+        Some(ZMeshData {
+            min_x: prof.mesh_x_min,
+            max_x: prof.mesh_x_max,
+            min_y: prof.mesh_y_min,
+            max_y: prof.mesh_y_max,
+            matrix: matrix_rows(&prof.probed_matrix, prof.x_count, prof.y_count),
+        })
+    }
+
+    fn query_hardware_or_suite_status(&self, object_name: &str) -> Option<JsonValue> {
+        if let Some(ref suite) = self.suite {
+            let view = LiveHostAdapterView(self);
+            let mut all = suite.all_statuses(&view);
+            if let Some(v) = all.remove(object_name) {
+                return Some(v);
+            }
+        } else if let Some(v) = self.cached_suite_statuses.get(object_name) {
+            return Some(v.clone());
+        }
+
+        let hw = self.hw.as_ref()?;
+
+        if object_name == "mcu" || object_name.starts_with("mcu ") {
+            let mcu_key = if object_name == "mcu" {
+                "mcu"
+            } else {
+                object_name["mcu ".len()..].trim()
+            };
+            let mcu = hw.registry.get(mcu_key)?;
+            return Some(json!({
+                "mcu_version": mcu.get_constant_str("version").unwrap_or_else(|| "v0.12.0-k2".into()),
+                "mcu_build_versions": mcu.get_constant_str("build_versions").unwrap_or_default(),
+                "mcu_constants": {
+                    "MCU": mcu.get_constant_str("MCU").unwrap_or_else(|| "gd32f303xe".into()),
+                    "CLOCK_FREQ": mcu.mcu_freq() as u64,
+                    "ADC_MAX": mcu.get_constant_i64("ADC_MAX").unwrap_or(4095),
+                },
+                "last_stats": parse_mcu_last_stats_json(mcu),
+            }));
+        }
+
+        if object_name == "heaters" {
+            let avail_heaters: Vec<String> = hw.heater_mgr.heaters.keys().cloned().collect();
+            let mut avail_sensors: Vec<String> = avail_heaters.clone();
+            avail_sensors.extend(hw.heater_mgr.passive_sensors.keys().cloned());
+            avail_sensors.extend(hw.heater_mgr.host_sensors.keys().cloned());
+            if let Some(ref suite) = self.suite {
+                for k in suite.motor_bus.get_temp_sensor_statuses().into_keys() {
+                    if !avail_sensors.contains(&k) {
+                        avail_sensors.push(k);
+                    }
+                }
+            } else {
+                for k in self.cached_suite_statuses.keys() {
+                    if k.starts_with("temperature_sensor ") && !avail_sensors.contains(k) {
+                        avail_sensors.push(k.clone());
+                    }
+                }
+            }
+            return Some(json!({
+                "available_heaters": avail_heaters,
+                "available_sensors": avail_sensors,
+                "available_monitors": [],
+            }));
+        }
+
+        if let Some(h) = hw.heater_mgr.heaters.get(object_name) {
+            let (cur, tgt) = h.get_temp();
+            let mut obj = json!({
+                "temperature": cur,
+                "target": tgt,
+                "power": h.last_pwm(),
+            });
+            if object_name == "extruder" {
+                let (pa, st) = hw
+                    .toolhead
+                    .as_ref()
+                    .and_then(|th| th.extruder_cfg.as_ref())
+                    .map(|ec| (ec.pressure_advance, ec.pressure_advance_smooth_time))
+                    .unwrap_or((0.038, 0.06));
+                obj["can_extrude"] = JsonValue::Bool(
+                    h.can_extrude() || h.pwm.as_ref().is_some_and(|p| p.mcu.is_fileoutput()),
+                );
+                obj["pressure_advance"] = json!(pa);
+                obj["smooth_time"] = json!(st);
+                obj["time_offset"] = json!(0.0);
+            }
+            return Some(obj);
+        }
+
+        if let Some(s) = hw.heater_mgr.passive_sensors.get(object_name) {
+            let t = s.temperature();
+            return Some(json!({
+                "temperature": t,
+                "measured_min_temp": t,
+                "measured_max_temp": t,
+            }));
+        }
+
+        if let Some(hs) = hw.heater_mgr.host_sensors.get(object_name) {
+            let t = hs.temperature();
+            return Some(json!({
+                "temperature": t,
+                "measured_min_temp": t,
+                "measured_max_temp": t,
+            }));
+        }
+
+        if let Some(fan) = hw.fans.get(object_name) {
+            return Some(json!({
+                "speed": fan.speed(),
+                "rpm": fan.rpm(),
+            }));
+        }
+
+        if let Some(pin) = hw.output_pins.get(object_name) {
+            return Some(json!({
+                "value": pin.value(),
+            }));
+        }
+
+        if let Some(fs_obj) = hw.filament_sensors.get(object_name) {
+            return Some(json!({
+                "filament_detected": fs_obj.filament_detected.load(Ordering::Acquire),
+                "enabled": fs_obj.enabled.load(Ordering::Acquire),
+            }));
+        }
+
+        match object_name {
+            "stepper_enable" => {
+                let map = hw
+                    .toolhead
+                    .as_ref()
+                    .map(|th| th.stepper_enable.status())
+                    .unwrap_or_default();
+                Some(json!({ "steppers": map }))
+            }
+            "query_endstops" => Some(json!({
+                "last_query": hw.last_endstop_query,
+            })),
+            "firmware_retraction" => {
+                let fr = hw.toolhead.as_ref()?.firmware_retraction;
+                Some(json!({
+                    "retract_length": fr.retract_length,
+                    "retract_speed": fr.retract_speed,
+                    "unretract_extra_length": fr.unretract_extra_length,
+                    "unretract_speed": fr.unretract_speed,
+                }))
+            }
+            "input_shaper" => {
+                let is = &hw.toolhead.as_ref()?.input_shaper;
+                Some(json!({
+                    "shaper_type_x": is.x.shaper_type.as_str(),
+                    "shaper_freq_x": is.x.freq,
+                    "damping_ratio_x": is.x.damping_ratio,
+                    "shaper_type_y": is.y.shaper_type.as_str(),
+                    "shaper_freq_y": is.y.freq,
+                    "damping_ratio_y": is.y.damping_ratio,
+                }))
+            }
+            "bed_mesh" => {
+                let bm = &hw.toolhead.as_ref()?.bed_mesh;
+                let mut profiles_json = JsonMap::new();
+                for (pname, prof) in &bm.profiles {
+                    profiles_json.insert(
+                        pname.clone(),
+                        json!({
+                            "points": matrix_rows(&prof.probed_matrix, prof.x_count, prof.y_count),
+                            "mesh_params": {
+                                "min_x": prof.mesh_x_min,
+                                "max_x": prof.mesh_x_max,
+                                "min_y": prof.mesh_y_min,
+                                "max_y": prof.mesh_y_max,
+                                "x_count": prof.x_count,
+                                "y_count": prof.y_count,
+                                "mesh_x_pps": prof.x_pps,
+                                "mesh_y_pps": prof.y_pps,
+                                "algo": match prof.algo {
+                                    MeshAlgorithm::Lagrange => "lagrange",
+                                    MeshAlgorithm::Bicubic => "bicubic",
+                                },
+                                "tension": prof.tension,
+                            }
+                        }),
+                    );
+                }
+                if let Some(ref active_name) = bm.active_profile {
+                    if let Some(prof) = bm.profiles.get(active_name) {
+                        return Some(json!({
+                            "profile_name": active_name,
+                            "mesh_min": [prof.mesh_x_min, prof.mesh_y_min],
+                            "mesh_max": [prof.mesh_x_max, prof.mesh_y_max],
+                            "probed_matrix": matrix_rows(&prof.probed_matrix, prof.x_count, prof.y_count),
+                            "mesh_matrix": matrix_rows(&bm.active_grid, bm.grid_x_cnt, bm.grid_y_cnt),
+                            "profiles": profiles_json,
+                        }));
+                    }
+                }
+                Some(json!({
+                    "profile_name": "",
+                    "mesh_min": [0.0, 0.0],
+                    "mesh_max": [0.0, 0.0],
+                    "probed_matrix": [[]],
+                    "mesh_matrix": [[]],
+                    "profiles": profiles_json,
+                }))
+            }
+            "exclude_object" => {
+                let eo = &hw.toolhead.as_ref()?.exclude_object;
+                let objs: Vec<JsonValue> = eo
+                    .objects
+                    .iter()
+                    .map(|o| {
+                        json!({
+                            "name": o.name,
+                            "center": o.center,
+                            "polygon": o.polygon,
+                        })
+                    })
+                    .collect();
+                let excl: Vec<String> = eo.excluded_objects.iter().cloned().collect();
+                Some(json!({
+                    "objects": objs,
+                    "excluded_objects": excl,
+                    "current_object": eo.current_object,
+                }))
+            }
+            "z_tilt" => {
+                let zt = hw.z_tilt.as_ref()?;
+                Some(json!({
+                    "applied": zt.applied,
+                    "saved": zt.load_saved().is_some(),
+                    "adjustments": zt.last_adjustments,
+                }))
+            }
+            "screws_tilt_adjust" => {
+                let st = hw.screws_tilt.as_ref()?;
+                let mut res_map = JsonMap::new();
+                for (k, adj) in &st.last_results {
+                    res_map.insert(
+                        k.clone(),
+                        json!({
+                            "z": adj.z,
+                            "sign": adj.sign,
+                            "adjust": adj.adjust,
+                            "is_base": adj.is_base,
+                        }),
+                    );
+                }
+                Some(json!({
+                    "error": st.max_diff_error,
+                    "max_deviation": null,
+                    "results": res_map,
+                }))
+            }
+            "probe" => {
+                let prt = hw.prtouch.as_ref()?;
+                Some(json!({
+                    "name": "prtouch_mainline",
+                    "last_query": false,
+                    "last_z_result": prt.get_status().get("last_z_result").cloned().unwrap_or(json!(0.0)),
+                }))
+            }
+            "prtouch_mainline" | "prtouch_v3" => Some(hw.prtouch.as_ref()?.get_status()),
+            "k2_z_align" => Some(hw.z_align.as_ref()?.get_status()),
+            "lis2dw_k2" => Some(json!({ "name": hw.lis2dw.as_ref()?.name })),
+            "pa_pressure_log" => Some(json!({ "last_result": hw.pa_log.last_result })),
+            "k2_nozzle_cam" => Some(hw.nozzle_cam.as_ref()?.get_status()),
+            "k2_belt_tension" => Some(hw.belt_tension.as_ref()?.get_status()),
+            "hark_update" => Some(json!({
+                "installed": "v0.12.0-k2klippy-rust",
+                "latest": null,
+                "update_available": false,
+                "notes": "",
+                "url": "",
+                "checked": false,
+                "error": "",
+                "updating": false,
+            })),
+            _ => None,
+        }
+    }
+
+    // ---- Built-in Motion / Thermal / Fan / Pin Execution -------------------
+
+    fn exec_linear_move(&mut self, gcmd: &GCodeCommand) -> Result<(), GCodeError> {
+        if let Some(f_str) = gcmd.get_opt_str("F") {
+            if !f_str.is_empty() {
+                let f = gcmd.get_f64("F")?;
+                if f > 0.0 {
+                    self.gcode_move.speed = f;
+                }
+            }
+        }
+        let mut new_gp = self.gcode_move.gcode_position;
+        let mut new_pos = self.live_toolhead_position();
+        for (idx, axis) in ["X", "Y", "Z"].iter().enumerate() {
+            if let Some(s) = gcmd.get_opt_str(axis) {
+                if !s.is_empty() {
+                    let v = gcmd.get_f64(axis)?;
+                    new_gp[idx] = if self.gcode_move.absolute_coordinates {
+                        v
+                    } else {
+                        new_gp[idx] + v
+                    };
+                    new_pos[idx] = new_gp[idx] + self.gcode_move.homing_origin[idx];
+                }
+            }
+        }
+        let mut delta_e = 0.0;
+        if let Some(s) = gcmd.get_opt_str("E") {
+            if !s.is_empty() {
+                let v = gcmd.get_f64("E")?;
+                let prev_e = new_gp[3];
+                let next_e = if self.gcode_move.absolute_extrude {
+                    v
+                } else {
+                    prev_e + v
+                };
+                delta_e = (next_e - prev_e) * self.gcode_move.extrude_factor;
+                new_gp[3] = next_e;
+                new_pos[3] += delta_e;
+            }
+        }
+
+        if let Some(ref mut hw) = self.hw {
+            if delta_e.abs() > 1.0e-12 {
+                if let Some(ext_h) = hw.heater_mgr.heaters.get("extruder") {
+                    let sim = ext_h.pwm.as_ref().is_some_and(|p| p.mcu.is_fileoutput());
+                    if !sim && !ext_h.can_extrude() {
+                        return Err(GCodeError::new(format!(
+                            "Extrude below minimum temp ({:.1}C < {:.1}C)",
+                            ext_h.get_temp().0,
+                            ext_h.min_extrude_temp
+                        )));
+                    }
+                }
+            }
+            if let Some(ref mut th) = hw.toolhead {
+                if let Some(ref curr_obj) = th.exclude_object.current_object {
+                    if th.exclude_object.excluded_objects.contains(curr_obj) {
+                        self.gcode_move.gcode_position = new_gp;
+                        return Ok(());
+                    }
+                }
+                let speed_mm_s =
+                    ((self.gcode_move.speed / 60.0) * self.gcode_move.speed_factor).max(0.1);
+                th.move_to(new_pos, speed_mm_s)
+                    .map_err(|e| GCodeError::new(e.to_string()))?;
+            }
+        }
+
+        self.gcode_move.gcode_position = new_gp;
+        self.gcode_move.position = new_pos;
+        if self.print_stats.state == "printing" && delta_e > 0.0 {
+            self.print_stats.filament_used += delta_e;
+        }
+        Ok(())
+    }
+
+    fn exec_arc_move(&mut self, gcmd: &GCodeCommand, clockwise: bool) -> Result<(), GCodeError> {
+        if let Some(f_str) = gcmd.get_opt_str("F") {
+            if !f_str.is_empty() {
+                let f = gcmd.get_f64("F")?;
+                if f > 0.0 {
+                    self.gcode_move.speed = f;
+                }
+            }
+        }
+        let cur_pos = self.live_toolhead_position();
+        let mut new_gp = self.gcode_move.gcode_position;
+        let mut target_xyz = [cur_pos[0], cur_pos[1], cur_pos[2]];
+        for (idx, axis) in ["X", "Y", "Z"].iter().enumerate() {
+            if let Some(s) = gcmd.get_opt_str(axis) {
+                if !s.is_empty() {
+                    let v = gcmd.get_f64(axis)?;
+                    new_gp[idx] = if self.gcode_move.absolute_coordinates {
+                        v
+                    } else {
+                        new_gp[idx] + v
+                    };
+                    target_xyz[idx] = new_gp[idx] + self.gcode_move.homing_origin[idx];
+                }
+            }
+        }
+
+        let mut e_arg = None;
+        let mut delta_e = 0.0;
+        if let Some(s) = gcmd.get_opt_str("E") {
+            if !s.is_empty() {
+                let v = gcmd.get_f64("E")?;
+                let prev_e = new_gp[3];
+                let next_e = if self.gcode_move.absolute_extrude {
+                    v
+                } else {
+                    prev_e + v
+                };
+                delta_e = (next_e - prev_e) * self.gcode_move.extrude_factor;
+                new_gp[3] = next_e;
+                e_arg = Some(if self.gcode_move.absolute_extrude {
+                    cur_pos[3] + delta_e
+                } else {
+                    delta_e
+                });
+            }
+        }
+
+        if let Some(ref mut hw) = self.hw {
+            if delta_e.abs() > 1.0e-12 {
+                if let Some(ext_h) = hw.heater_mgr.heaters.get("extruder") {
+                    let sim = ext_h.pwm.as_ref().is_some_and(|p| p.mcu.is_fileoutput());
+                    if !sim && !ext_h.can_extrude() {
+                        return Err(GCodeError::new("Extrude below minimum temp"));
+                    }
+                }
+            }
+            if let Some(ref mut th) = hw.toolhead {
+                let plane = th.arcs.plane;
+                let (ax0, ax1, off_k0, off_k1) = match plane {
+                    1 => (0usize, 2usize, "I", "K"),
+                    2 => (1usize, 2usize, "J", "K"),
+                    _ => (0usize, 1usize, "I", "J"),
+                };
+                let offset_2d = if gcmd.get_opt_str("R").is_some() {
+                    let r = gcmd.get_f64("R")?;
+                    arc_radius_to_offset(
+                        [cur_pos[ax0], cur_pos[ax1]],
+                        [target_xyz[ax0], target_xyz[ax1]],
+                        r,
+                        clockwise,
+                    )?
+                } else {
+                    [gcmd.get_f64_or(off_k0, 0.0)?, gcmd.get_f64_or(off_k1, 0.0)?]
+                };
+                let p_turns = gcmd.get_int_or("P", 1)?.max(1) as i32;
+                let waypoints = th
+                    .arcs
+                    .plan_arc(
+                        cur_pos,
+                        target_xyz,
+                        offset_2d,
+                        clockwise,
+                        p_turns,
+                        e_arg,
+                        self.gcode_move.absolute_extrude,
+                    )
+                    .map_err(|e| GCodeError::new(e.to_string()))?;
+                let speed_mm_s =
+                    ((self.gcode_move.speed / 60.0) * self.gcode_move.speed_factor).max(0.1);
+                let mut final_pos = cur_pos;
+                for wp in waypoints {
+                    th.move_to(wp, speed_mm_s)
+                        .map_err(|e| GCodeError::new(e.to_string()))?;
+                    final_pos = wp;
+                }
+                self.gcode_move.position = final_pos;
+                self.gcode_move.gcode_position = new_gp;
+                if self.print_stats.state == "printing" && delta_e > 0.0 {
+                    self.print_stats.filament_used += delta_e;
+                }
+                return Ok(());
+            }
+        }
+
+        self.gcode_move.gcode_position = new_gp;
+        self.gcode_move.position = [
+            target_xyz[0],
+            target_xyz[1],
+            target_xyz[2],
+            cur_pos[3] + delta_e,
+        ];
+        if self.print_stats.state == "printing" && delta_e > 0.0 {
+            self.print_stats.filament_used += delta_e;
+        }
+        Ok(())
+    }
+
+    fn exec_firmware_retract(&mut self, retract: bool) -> Result<(), GCodeError> {
+        if let Some(ref mut hw) = self.hw {
+            if let Some(ref mut th) = hw.toolhead {
+                th.execute_firmware_retract(retract)
+                    .map_err(|e| GCodeError::new(e.to_string()))?;
+                self.gcode_move.position = th.position();
+            }
+        }
+        Ok(())
+    }
+
+    fn exec_dwell(&mut self, gcmd: &GCodeCommand) -> Result<(), GCodeError> {
+        let delay_s = if gcmd.get_opt_str("P").is_some() {
+            (gcmd.get_f64("P")? / 1000.0).max(0.0)
+        } else if gcmd.get_opt_str("S").is_some() {
+            gcmd.get_f64("S")?.max(0.0)
+        } else {
+            0.0
+        };
+        if let Some(ref mut hw) = self.hw {
+            if let Some(ref mut th) = hw.toolhead {
+                th.dwell(delay_s)
+                    .map_err(|e| GCodeError::new(e.to_string()))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Best-effort RS485 homing-override error unwind: clears sensorless stall latch (`000c0b`)
+    /// on X (`129`) & Y (`130`), disarms stall mode back to print protection (`DATA=2`), and
+    /// restores Motor X position-loop `Kp` (`ID=70`) to its pre-homing baseline (`100`), even if
+    /// an MCU just transitioned `GCodeHost` to `PrinterState::Shutdown`!
+    fn unwind_homing_override_rs485_safety(&mut self, baseline_x_kp: f64) {
+        let (Some(mut suite), Some(mut transport)) =
+            (self.suite.take(), self.bus_transport.take())
+        else {
+            return;
+        };
+        {
+            let mut adapter = LiveHostAdapterMut(self);
+            let _ = suite.dispatch_gcode(
+                &mut adapter,
+                &mut *transport,
+                "MOTOR_BUS_SEND ADDR=129 PAYLOAD=000c0b",
+                None,
+                &[],
+                10.0,
+            );
+            let _ = suite.dispatch_gcode(
+                &mut adapter,
+                &mut *transport,
+                "MOTOR_BUS_SEND ADDR=130 PAYLOAD=000c0b",
+                None,
+                &[],
+                10.0,
+            );
+            let _ = suite.dispatch_gcode(
+                &mut adapter,
+                &mut *transport,
+                "MOTOR_STALL_MODE DATA=2",
+                None,
+                &[],
+                10.0,
+            );
+            let kp_cmd = format!(
+                "MOTOR_SYS_PARAM NUM=1 DATA=1 ID=70 PARAMS={} PARAMS_TYPE=float",
+                baseline_x_kp
+            );
+            let _ = suite.dispatch_gcode(
+                &mut adapter,
+                &mut *transport,
+                &kp_cmd,
+                None,
+                &[],
+                10.0,
+            );
+        }
+        self.suite = Some(suite);
+        self.bus_transport = Some(transport);
+        self.refresh_cached_suite_statuses();
+    }
+
+    fn exec_motor_off(&mut self) -> Result<(), GCodeError> {
+        self.gcode_move.homed_axes.clear();
+        if let Some(ref mut hw) = self.hw {
+            if let Some(ref mut zt) = hw.z_tilt {
+                zt.note_motor_off();
+            }
+            if let Some(ref mut th) = hw.toolhead {
+                th.flush_step_generation()
+                    .map_err(|e| GCodeError::new(e.to_string()))?;
+                let pt = th.get_last_move_time().map_err(|e| GCodeError::new(e.to_string()))?;
+                th.stepper_enable
+                    .motor_off(pt)
+                    .map_err(|e| GCodeError::new(e.to_string()))?;
+                th.clear_homing_state("xyz");
+            }
+        }
+        Ok(())
+    }
+
+    fn exec_g28(&mut self, gcmd: &GCodeCommand) -> Result<(), GCodeError> {
+        let req_x = gcmd.has_flag("X");
+        let req_y = gcmd.has_flag("Y");
+        let req_z = gcmd.has_flag("Z");
+        let home_all = !req_x && !req_y && !req_z;
+
+        // 1. Check `[homing_override]` if not already inside `[homing_override]`!
+        let override_tpl = if let Some(ref mut hw) = self.hw {
+            if let Some(ref mut ho) = hw.homing_override {
+                let matches_axis = home_all
+                    || (req_x && ho.axes.contains('x'))
+                    || (req_y && ho.axes.contains('y'))
+                    || (req_z && ho.axes.contains('z'));
+                if !ho.in_override && matches_axis {
+                    ho.in_override = true;
+                    Some(ho.template.clone())
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some(tpl) = override_tpl {
+            let saved_max_velocity = self.gcode_move.max_velocity;
+            let saved_max_accel = self.gcode_move.max_accel;
+            let saved_max_jerk = self.gcode_move.max_jerk;
+            let saved_mcr = self.gcode_move.minimum_cruise_ratio;
+            let saved_scv = self.gcode_move.square_corner_velocity;
+            let baseline_x_kp = self
+                .config
+                .get_f64("k2_motor_bus", "x_controller_pos_loop_pid_param_kp")
+                .unwrap_or(100.0);
+            let res = self.eval_and_run_template(&tpl, gcmd);
+            if let Some(ref mut hw) = self.hw {
+                if let Some(ref mut ho) = hw.homing_override {
+                    ho.in_override = false;
+                }
+            }
+            if res.is_err() {
+                let _ = self.check_and_propagate_mcu_shutdown();
+                self.gcode_move.max_velocity = saved_max_velocity;
+                self.gcode_move.max_accel = saved_max_accel;
+                self.gcode_move.max_jerk = saved_max_jerk;
+                self.gcode_move.minimum_cruise_ratio = saved_mcr;
+                self.gcode_move.square_corner_velocity = saved_scv;
+                self.sync_toolhead_limits();
+                self.unwind_homing_override_rs485_safety(baseline_x_kp);
+            }
+            return res;
+        }
+
+        // 2. Physical or simulated axis homing
+        if self
+            .hw
+            .as_ref()
+            .is_some_and(|hw| hw.toolhead.is_some())
+        {
+            let is_sim = self.is_all_mcus_simulated();
+            let z_uses_virtual_probe = self
+                .config
+                .get_str("stepper_z", "endstop_pin")
+                .map(|s| s.trim() == "probe:z_virtual_endstop")
+                .unwrap_or(false);
+
+            for (flag, ch, sec_name, ax_idx) in [
+                (home_all || req_x, 'x', "stepper_x", 0usize),
+                (home_all || req_y, 'y', "stepper_y", 1usize),
+                (home_all || req_z, 'z', "stepper_z", 2usize),
+            ] {
+                if !flag {
+                    continue;
+                }
+                let (scfg_opt, has_es) = {
+                    let hw = self.hw.as_ref().unwrap();
+                    (
+                        hw.stepper_configs.get(sec_name).cloned(),
+                        hw.endstops.contains_key(&ch),
+                    )
+                };
+                let Some(scfg) = scfg_opt else {
+                    continue;
+                };
+                let axis_s = ch.to_string();
+
+                if is_sim || !has_es {
+                    let th = self.hw.as_mut().unwrap().toolhead.as_mut().unwrap();
+                    let mut p = th.position();
+                    p[ax_idx] = scfg.position_endstop;
+                    th.set_position(p, &axis_s)
+                        .map_err(|e| GCodeError::new(e.to_string()))?;
+                    continue;
+                }
+
+                let arm_prtouch = ch == 'z' && z_uses_virtual_probe;
+                let span = (scfg.position_max - scfg.position_min).abs() + 10.0;
+                let dir_sign = if scfg.homing_positive_dir { 1.0 } else { -1.0 };
+
+                // Drain any prior queued motion (e.g. `G1 Y10` before `G28 X` or `!PA9` enable)
+                // so the closed-loop FOC servo is stationary before Pass 1 arms `endstop_home`.
+                self.wait_moves()?;
+
+                let target_p = {
+                    let th = self.hw.as_mut().unwrap().toolhead.as_mut().unwrap();
+                    let mut start_p = th.position();
+                    start_p[ax_idx] = scfg.position_endstop - dir_sign * span;
+                    th.set_position(start_p, &axis_s)
+                        .map_err(|e| GCodeError::new(e.to_string()))?;
+                    let mut tgt = start_p;
+                    tgt[ax_idx] = scfg.position_endstop;
+                    tgt
+                };
+
+                // Pass 1 homing move (with fail-closed PRTouch arming when homing Z via `probe:z_virtual_endstop`)
+                let mut prt_guard = if arm_prtouch {
+                    self.hw.as_mut().and_then(|h| h.prtouch.take())
+                } else {
+                    None
+                };
+                if let Some(ref mut prt) = prt_guard {
+                    let prep = {
+                        let mut backend = LivePrtouchBackend { host: self };
+                        prt.probe_prepare(&mut backend)
+                    };
+                    if let Err(e) = prep {
+                        if let Some(ref mut hw) = self.hw {
+                            hw.prtouch = prt_guard;
+                            if let Some(ref mut th) = hw.toolhead {
+                                th.clear_homing_state(&axis_s);
+                            }
+                        }
+                        return Err(GCodeError::new(e));
+                    }
+                }
+
+                let hres_res = {
+                    let hw = self.hw.as_mut().unwrap();
+                    let th = hw.toolhead.as_mut().unwrap();
+                    let es = hw.endstops.get(&ch).unwrap();
+                    es.home_move(
+                        th,
+                        target_p,
+                        scfg.homing_speed.max(1.0),
+                        0.000_015,
+                        4,
+                        0.0,
+                    )
+                };
+
+                if let Some(mut prt) = prt_guard.take() {
+                    {
+                        let mut backend = LivePrtouchBackend { host: self };
+                        prt.probe_finish(&mut backend);
+                    }
+                    if let Some(ref mut hw) = self.hw {
+                        hw.prtouch = Some(prt);
+                    }
+                }
+
+                let hres = hres_res.map_err(|e| GCodeError::new(e.to_string()))?;
+                {
+                    let th = self.hw.as_mut().unwrap().toolhead.as_mut().unwrap();
+                    if hres.forced_stop {
+                        th.clear_homing_state("xyz");
+                        return Err(GCodeError::new("Homing stopped by force_stop_homing"));
+                    }
+                    if !hres.triggered {
+                        th.clear_homing_state(&axis_s);
+                        return Err(GCodeError::new(format!(
+                            "No trigger on {} after full movement",
+                            ch
+                        )));
+                    }
+                    let mut settled = th.position();
+                    settled[ax_idx] = scfg.position_endstop;
+                    th.set_position(settled, &axis_s)
+                        .map_err(|e| GCodeError::new(e.to_string()))?;
+                }
+
+                // Pass 2 retract + physical settle (`self.wait_moves()?`) + fine re-tap
+                // (`klippy/extras/homing.py:199-228`):
+                // Drain the physical `homing_retract_dist` backoff move completely on the MCU so
+                // X/Y closed-loop FOC tracking error relaxes to `0.000 rad` off the hard stop
+                // BEFORE shifting kinematic start outward and arming Pass 2 `trsync` + `endstop_home`!
+                if scfg.homing_retract_dist > 0.0 && scfg.second_homing_speed > 0.0 {
+                    let ret_p = {
+                        let th = self.hw.as_mut().unwrap().toolhead.as_mut().unwrap();
+                        let mut rp = th.position();
+                        rp[ax_idx] -= dir_sign * scfg.homing_retract_dist;
+                        th.move_to(rp, scfg.homing_retract_speed.max(1.0))
+                            .map_err(|e| GCodeError::new(e.to_string()))?;
+                        rp
+                    };
+                    self.wait_moves()?;
+
+                    let (second_start, second_tgt) = {
+                        let th = self.hw.as_mut().unwrap().toolhead.as_mut().unwrap();
+                        let mut s_start = ret_p;
+                        s_start[ax_idx] = ret_p[ax_idx] - dir_sign * scfg.homing_retract_dist;
+                        th.set_position(s_start, "")
+                            .map_err(|e| GCodeError::new(e.to_string()))?;
+                        let mut s_tgt = s_start;
+                        s_tgt[ax_idx] = scfg.position_endstop;
+                        (s_start, s_tgt)
+                    };
+
+                    let mut prt_guard2 = if arm_prtouch {
+                        self.hw.as_mut().and_then(|h| h.prtouch.take())
+                    } else {
+                        None
+                    };
+                    if let Some(ref mut prt) = prt_guard2 {
+                        let prep = {
+                            let mut backend = LivePrtouchBackend { host: self };
+                            prt.probe_prepare(&mut backend)
+                        };
+                        if let Err(e) = prep {
+                            if let Some(ref mut hw) = self.hw {
+                                hw.prtouch = prt_guard2;
+                                if let Some(ref mut th) = hw.toolhead {
+                                    th.clear_homing_state(&axis_s);
+                                }
+                            }
+                            return Err(GCodeError::new(e));
+                        }
+                    }
+
+                    let hres2_res = {
+                        let hw = self.hw.as_mut().unwrap();
+                        let th = hw.toolhead.as_mut().unwrap();
+                        let es = hw.endstops.get(&ch).unwrap();
+                        es.home_move(
+                            th,
+                            second_tgt,
+                            scfg.second_homing_speed.max(0.5),
+                            0.000_015,
+                            4,
+                            0.0,
+                        )
+                    };
+
+                    if let Some(mut prt) = prt_guard2.take() {
+                        {
+                            let mut backend = LivePrtouchBackend { host: self };
+                            prt.probe_finish(&mut backend);
+                        }
+                        if let Some(ref mut hw) = self.hw {
+                            hw.prtouch = Some(prt);
+                        }
+                    }
+
+                    let hres2 = hres2_res.map_err(|e| GCodeError::new(e.to_string()))?;
+                    let th = self.hw.as_mut().unwrap().toolhead.as_mut().unwrap();
+                    if hres2.forced_stop {
+                        th.clear_homing_state("xyz");
+                        return Err(GCodeError::new("Homing stopped by force_stop_homing"));
+                    }
+                    if !hres2.triggered {
+                        th.clear_homing_state(&axis_s);
+                        return Err(GCodeError::new(format!(
+                            "No trigger on {} after full movement",
+                            ch
+                        )));
+                    }
+                    if (hres2.trigger_pos[ax_idx] - second_start[ax_idx]).abs() < 1e-6 {
+                        th.clear_homing_state(&axis_s);
+                        return Err(GCodeError::new(format!(
+                            "Endstop {} still triggered after retract",
+                            ch
+                        )));
+                    }
+                    let mut final_p = th.position();
+                    final_p[ax_idx] = scfg.position_endstop;
+                    th.set_position(final_p, &axis_s)
+                        .map_err(|e| GCodeError::new(e.to_string()))?;
+                }
+            }
+
+            let th = self.hw.as_ref().unwrap().toolhead.as_ref().unwrap();
+            self.gcode_move.position = th.position();
+            for i in 0..3 {
+                self.gcode_move.gcode_position[i] =
+                    self.gcode_move.position[i] - self.gcode_move.homing_origin[i];
+            }
+            let mut h_str = String::new();
+            if th.homed_axes[0] {
+                h_str.push('x');
+            }
+            if th.homed_axes[1] {
+                h_str.push('y');
+            }
+            if th.homed_axes[2] {
+                h_str.push('z');
+            }
+            self.gcode_move.homed_axes = h_str;
+            return Ok(());
+        }
+
+        // Virtual baseline fallback (`kinematics: none`)
+        let mut axes = String::new();
+        if home_all {
+            axes.push_str("xyz");
+        } else {
+            for (flag, ch) in [(req_x, 'x'), (req_y, 'y'), (req_z, 'z')] {
+                if flag || self.gcode_move.homed_axes.contains(ch) {
+                    axes.push(ch);
+                }
+            }
+        }
+        self.gcode_move.homed_axes = axes;
+        Ok(())
+    }
+
+    fn eval_and_run_template(
+        &mut self,
+        template: &CompiledTemplate,
+        gcmd: &GCodeCommand,
+    ) -> Result<(), GCodeError> {
+        let printer_val = self.build_template_printer_snapshot();
+        let params_entries: Vec<(String, TemplateValue)> = gcmd
+            .params
+            .iter()
+            .map(|(k, v)| (k.clone(), TemplateValue::Str(v.clone())))
+            .collect();
+        let params_val = TemplateValue::dict(params_entries);
+        let mut actions = HostActions::new();
+        let rendered_res = {
+            let mut ctx =
+                EvalContext::new(printer_val, params_val, gcmd.rawparams.clone(), &mut actions);
+            template.render(&mut ctx)
+        };
+        for line in &actions.outputs {
+            self.emit_output(line);
+        }
+        if let Some(ref hook) = self.remote_method_hook {
+            for (method, kwargs_json) in &actions.remote_calls {
+                hook(method, kwargs_json);
+            }
+        }
+        if let Some(estop_reason) = actions.estop_msg {
+            self.trigger_emergency_stop(&estop_reason);
+            return Ok(());
+        }
+        let script = rendered_res?;
+        self.run_script(&script)
+    }
+
+    fn format_m105_report(&self) -> String {
+        if let Some(ref hw) = self.hw {
+            if !hw.heater_mgr.heaters.is_empty() {
+                return hw.heater_mgr.format_m105();
+            }
+        }
+        let ext = self
+            .heaters
+            .get("extruder")
+            .map(|h| (h.temperature, h.target))
+            .unwrap_or((25.0, 0.0));
+        if let Some(bed) = self.heaters.get("heater_bed") {
+            format!(
+                "B:{:.1} /{:.1} T:{:.1} /{:.1}",
+                bed.temperature, bed.target, ext.0, ext.1
+            )
+        } else {
+            format!("T:{:.1} /{:.1}", ext.0, ext.1)
+        }
+    }
+
+    fn exec_set_heater_temp(
+        &mut self,
+        heater_name: &str,
+        target: f64,
+        wait: bool,
+    ) -> Result<(), GCodeError> {
+        let mut handled_hw = false;
+        let mut is_chamber = false;
+        if let Some(ref mut hw) = self.hw {
+            let key = if hw.heater_mgr.heaters.contains_key(heater_name) {
+                heater_name.to_string()
+            } else {
+                format!("heater_generic {}", heater_name)
+            };
+            if let Some(heater) = hw.heater_mgr.heaters.get(&key).cloned() {
+                is_chamber = key == "heater_generic chamber_heater";
+                heater
+                    .set_temp(target)
+                    .map_err(|e| GCodeError::new(e.to_string()))?;
+                let sim = heater.pwm.as_ref().is_some_and(|p| p.mcu.is_fileoutput());
+                if sim {
+                    let _ = heater.handle_temperature_sample(monotonic_sec(), target.max(25.0));
+                } else if wait && target > 0.0 {
+                    let deadline = monotonic_sec() + 600.0;
+                    while heater.is_busy() && monotonic_sec() < deadline {
+                        if self.state == PrinterState::Shutdown {
+                            return Err(GCodeError::new("Printer is shutdown"));
+                        }
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                }
+                handled_hw = true;
+            }
+        }
+        if !handled_hw {
+            let key = if self.heaters.contains_key(heater_name) {
+                heater_name.to_string()
+            } else {
+                format!("heater_generic {}", heater_name)
+            };
+            if self.hw.is_some()
+                && !self.is_all_mcus_simulated()
+                && !self.heaters.contains_key(&key)
+            {
+                return Err(GCodeError::new(format!("Unknown heater '{}'", heater_name)));
+            }
+            is_chamber = key == "heater_generic chamber_heater";
+            let entry = self.heaters.entry(key).or_insert(VirtualHeater {
+                temperature: 25.0,
+                target: 0.0,
+                power: 0.0,
+            });
+            entry.target = target;
+            entry.temperature = target.max(25.0);
+        }
+
+        if is_chamber {
+            if let Some(mut suite) = self.suite.take() {
+                {
+                    let mut adapter = LiveHostAdapterMut(self);
+                    suite.on_external_chamber_target(&mut adapter, target);
+                }
+                self.suite = Some(suite);
+            }
+        }
+        Ok(())
+    }
+
+    fn exec_turn_off_heaters(&mut self) {
+        if let Some(ref mut hw) = self.hw {
+            hw.heater_mgr.turn_off_all_heaters();
+        }
+        for h in self.heaters.values_mut() {
+            h.target = 0.0;
+            h.power = 0.0;
+        }
+        if let Some(mut suite) = self.suite.take() {
+            {
+                let mut adapter = LiveHostAdapterMut(self);
+                suite.on_external_chamber_target(&mut adapter, 0.0);
+            }
+            self.suite = Some(suite);
+        }
+    }
+
+    fn exec_temperature_wait(&mut self, gcmd: &GCodeCommand) -> Result<(), GCodeError> {
+        let sensor_name = gcmd.get_str("SENSOR")?;
+        let min_opt = if gcmd.get_opt_str("MINIMUM").is_some() {
+            Some(gcmd.get_f64("MINIMUM")?)
+        } else {
+            None
+        };
+        let max_opt = if gcmd.get_opt_str("MAXIMUM").is_some() {
+            Some(gcmd.get_f64("MAXIMUM")?)
+        } else {
+            None
+        };
+        if self.is_all_mcus_simulated() || (min_opt.is_none() && max_opt.is_none()) {
+            return Ok(());
+        }
+        let deadline = monotonic_sec() + 600.0;
+        while monotonic_sec() < deadline {
+            if self.state == PrinterState::Shutdown {
+                return Err(GCodeError::new("Printer is shutdown"));
+            }
+            let cur = self
+                .read_any_sensor_temp(sensor_name)
+                .ok_or_else(|| GCodeError::new(format!("Unknown sensor '{}'", sensor_name)))?;
+            let min_ok = min_opt.map(|m| cur >= m).unwrap_or(true);
+            let max_ok = max_opt.map(|m| cur <= m).unwrap_or(true);
+            if min_ok && max_ok {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Err(GCodeError::new(format!(
+            "TEMPERATURE_WAIT timed out on '{}'",
+            sensor_name
+        )))
+    }
+
+    fn read_any_sensor_temp(&self, name: &str) -> Option<f64> {
+        if let Some(ref hw) = self.hw {
+            if let Some(h) = hw
+                .heater_mgr
+                .heaters
+                .get(name)
+                .or_else(|| hw.heater_mgr.heaters.get(&format!("heater_generic {}", name)))
+            {
+                return Some(h.get_temp().0);
+            }
+            if let Some(s) = hw.heater_mgr.passive_sensors.get(name).or_else(|| {
+                hw.heater_mgr
+                    .passive_sensors
+                    .get(&format!("temperature_sensor {}", name))
+            }) {
+                return Some(s.temperature());
+            }
+            if let Some(hs) = hw.heater_mgr.host_sensors.get(name).or_else(|| {
+                hw.heater_mgr
+                    .host_sensors
+                    .get(&format!("temperature_sensor {}", name))
+            }) {
+                return Some(hs.temperature());
+            }
+        }
+        self.heaters.get(name).map(|h| h.temperature)
+    }
+
+    fn calibrate_heater_pid(
+        &mut self,
+        heater_name: &str,
+        target: f64,
+    ) -> Result<(f64, f64, f64), GCodeError> {
+        let Some(ref mut hw) = self.hw else {
+            return Ok((15.0, 1.0, 50.0));
+        };
+        let key = if hw.heater_mgr.heaters.contains_key(heater_name) {
+            heater_name.to_string()
+        } else {
+            format!("heater_generic {}", heater_name)
+        };
+        let heater = hw
+            .heater_mgr
+            .heaters
+            .get(&key)
+            .cloned()
+            .ok_or_else(|| GCodeError::new(format!("Unknown heater '{}'", heater_name)))?;
+
+        if heater.pwm.as_ref().is_some_and(|p| p.mcu.is_fileoutput()) {
+            return Ok((14.296, 1.271, 40.206));
+        }
+
+        let autotune = ControlAutoTune::new(heater.max_power, target);
+        let prev_ctrl = heater.set_control(HeaterControl::AutoTune(autotune));
+        heater
+            .set_temp(target)
+            .map_err(|e| GCodeError::new(e.to_string()))?;
+
+        let deadline = monotonic_sec() + 900.0;
+        while heater.is_busy() && monotonic_sec() < deadline {
+            if self.state == PrinterState::Shutdown {
+                let _ = heater.set_control(prev_ctrl);
+                return Err(GCodeError::new("PID_CALIBRATE aborted due to shutdown"));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = heater.set_temp(0.0);
+        let finished_ctrl = heater.set_control(prev_ctrl);
+        match finished_ctrl {
+            HeaterControl::AutoTune(at) => at
+                .calc_final_pid()
+                .map_err(|e| GCodeError::new(e.to_string())),
+            _ => Err(GCodeError::new("PID_CALIBRATE control state lost")),
+        }
+    }
+
+    fn exec_pid_calibrate(&mut self, gcmd: &GCodeCommand) -> Result<(), GCodeError> {
+        let heater_name = gcmd.get_str("HEATER")?.to_string();
+        let target = gcmd.get_f64("TARGET")?;
+        let (kp, ki, kd) = self.calibrate_heater_pid(&heater_name, target)?;
+        let sec = if self.config.has_section(&heater_name) {
+            heater_name.clone()
+        } else {
+            format!("heater_generic {}", heater_name)
+        };
+        let high_thresh = self.config.get_f64(&sec, "high_temp_value").ok();
+        let high_cfg = self.config.has_option(&sec, "pid_kp_high_temp");
+        let save_high =
+            ControlAutoTune::should_save_as_high_temp(&sec, target, high_thresh, high_cfg);
+        if save_high {
+            self.config
+                .set_save_config(&sec, "pid_Kp_high_temp", format!("{:.3}", kp));
+            self.config
+                .set_save_config(&sec, "pid_Ki_high_temp", format!("{:.3}", ki));
+            self.config
+                .set_save_config(&sec, "pid_Kd_high_temp", format!("{:.3}", kd));
+        } else {
+            self.config.set_save_config(&sec, "control", "pid");
+            self.config
+                .set_save_config(&sec, "pid_kp", format!("{:.3}", kp));
+            self.config
+                .set_save_config(&sec, "pid_ki", format!("{:.3}", ki));
+            self.config
+                .set_save_config(&sec, "pid_kd", format!("{:.3}", kd));
+        }
+        self.respond_info(&format!(
+            "PID parameters: pid_Kp={:.3} pid_Ki={:.3} pid_Kd={:.3}\n\
+             The SAVE_CONFIG command will update the printer config file\n\
+             with these parameters and restart the printer.",
+            kp, ki, kd
+        ));
+        let _ = PID_PARAM_BASE;
+        Ok(())
+    }
+
+    fn exec_set_fan_speed(&mut self, fan_name: &str, speed: f64) -> Result<(), GCodeError> {
+        let clamped = speed.clamp(0.0, 1.0);
+        if let Some(ref mut hw) = self.hw {
+            let key = if hw.fans.contains_key(fan_name) {
+                fan_name.to_string()
+            } else {
+                format!("fan_generic {}", fan_name)
+            };
+            if let Some(fan) = hw.fans.get(&key).cloned() {
+                let pt = if let Some(ref mut th) = hw.toolhead {
+                    th.get_last_move_time().unwrap_or(0.0)
+                } else {
+                    hw.registry
+                        .primary_mcu()
+                        .map(|m| m.estimated_print_time(k2chelper::get_monotonic()) + 0.1)
+                        .unwrap_or(0.1)
+                };
+                fan.set_speed(pt, clamped)
+                    .map_err(|e| GCodeError::new(e.to_string()))?;
+                return Ok(());
+            } else if !self.is_all_mcus_simulated()
+                && !self.fans.contains_key(fan_name)
+                && !self.fans.contains_key(&key)
+            {
+                return Err(GCodeError::new(format!("Unknown fan '{}'", fan_name)));
+            }
+        }
+        let key = if self.fans.contains_key(fan_name) {
+            fan_name.to_string()
+        } else {
+            format!("fan_generic {}", fan_name)
+        };
+        self.fans.insert(key, clamped);
+        Ok(())
+    }
+
+    fn exec_set_pin(&mut self, pin_name: &str, value: f64) -> Result<(), GCodeError> {
+        let key = if pin_name.starts_with("output_pin ") {
+            pin_name.to_string()
+        } else {
+            format!("output_pin {}", pin_name)
+        };
+        if let Some(ref mut hw) = self.hw {
+            if let Some(pin) = hw.output_pins.get(&key) {
+                let pt = if let Some(ref mut th) = hw.toolhead {
+                    th.get_last_move_time().unwrap_or(0.0)
+                } else {
+                    hw.registry
+                        .primary_mcu()
+                        .map(|m| m.estimated_print_time(k2chelper::get_monotonic()) + 0.1)
+                        .unwrap_or(0.1)
+                };
+                pin.set_value(pt, value)
+                    .map_err(|e| GCodeError::new(e.to_string()))?;
+                return Ok(());
+            } else if !self.is_all_mcus_simulated() && !self.pins.contains_key(&key) {
+                return Err(GCodeError::new(format!("Unknown output_pin '{}'", pin_name)));
+            }
+        }
+        self.pins.insert(key, value);
+        Ok(())
+    }
+
+    // ---- Extended Hardware, Leveling, K2Drivers & K2CfsHarkSuite Commands --
+
+    fn register_hardware_and_k2_commands(&mut self) {
+        // Motion / kinematics / sensor commands
+        self.register_command(
+            "QUERY_ENDSTOPS",
+            "Report on the status of each endstop",
+            |host, _| {
+                let Some(ref mut hw) = host.hw else {
+                    host.respond_info("x:open y:open z:open");
+                    return Ok(());
+                };
+                let mut parts = Vec::new();
+                for ch in ['x', 'y', 'z'] {
+                    if let Some(es) = hw.endstops.get(&ch) {
+                        let trig = es
+                            .query_state()
+                            .map_err(|e| GCodeError::new(e.to_string()))?;
+                        hw.last_endstop_query.insert(ch.to_string(), trig);
+                        parts.push(format!(
+                            "{}:{}",
+                            ch,
+                            if trig { "TRIGGERED" } else { "open" }
+                        ));
+                    }
+                }
+                host.respond_info(&parts.join(" "));
+                Ok(())
+            },
+        );
+
+        self.register_command(
+            "QUERY_ADC",
+            "Report the last value of an analog pin",
+            |host, gcmd| {
+                let Some(ref hw) = host.hw else {
+                    host.respond_info("Available ADC objects: none");
+                    return Ok(());
+                };
+                let Some(name) = gcmd.get_opt_str("NAME") else {
+                    let names: Vec<String> =
+                        hw.adc_channels.keys().map(|k| format!("\"{k}\"")).collect();
+                    host.respond_info(&format!("Available ADC objects: {}", names.join(", ")));
+                    return Ok(());
+                };
+                let Some(adc) = hw.adc_channels.get(name) else {
+                    let names: Vec<String> =
+                        hw.adc_channels.keys().map(|k| format!("\"{k}\"")).collect();
+                    host.respond_info(&format!(
+                        "ADC object \"{name}\" not found. Available ADC objects: {}",
+                        names.join(", ")
+                    ));
+                    return Ok(());
+                };
+                let (value, timestamp) = adc.last_value();
+                let mut msg = format!(
+                    "ADC object \"{name}\" has value {value:.6} (timestamp {timestamp:.3})"
+                );
+                let pullup = gcmd.get_f64_or("PULLUP", 0.0)?;
+                if pullup > 0.0 {
+                    let v = value.clamp(0.00001, 0.99999);
+                    let r = pullup * v / (1.0 - v);
+                    msg.push_str(&format!("\n resistance {r:.3} (with {pullup:.0} pullup)"));
+                }
+                host.respond_info(&msg);
+                Ok(())
+            },
+        );
+
+        self.register_command(
+            "SET_PRESSURE_ADVANCE",
+            "Set pressure advance parameters",
+            |host, gcmd| {
+                let Some(ref mut hw) = host.hw else {
+                    return Ok(());
+                };
+                let Some(ref mut th) = hw.toolhead else {
+                    return Ok(());
+                };
+                let (cur_pa, cur_st) = th
+                    .extruder_cfg
+                    .as_ref()
+                    .map(|ec| (ec.pressure_advance, ec.pressure_advance_smooth_time))
+                    .unwrap_or((0.0, 0.04));
+                let pa = gcmd.get_f64_or("ADVANCE", cur_pa)?;
+                let st = gcmd.get_f64_or("SMOOTH_TIME", cur_st)?;
+                th.set_pressure_advance(pa, st)
+                    .map_err(|e| GCodeError::new(e.to_string()))?;
+                host.respond_info(&format!(
+                    "pressure_advance: {:.6}\npressure_advance_smooth_time: {:.6}",
+                    pa, st
+                ));
+                Ok(())
+            },
+        );
+
+        self.register_command(
+            "SET_INPUT_SHAPER",
+            "Set cartesian parameters for input shaper",
+            |host, gcmd| {
+                let Some(ref mut hw) = host.hw else {
+                    return Ok(());
+                };
+                let Some(ref mut th) = hw.toolhead else {
+                    return Ok(());
+                };
+                let mut cfg = th.input_shaper.clone();
+                if let Some(st) = gcmd.get_opt_str("SHAPER_TYPE") {
+                    let parsed = ShaperType::parse(st).map_err(|e| GCodeError::new(e.to_string()))?;
+                    cfg.x.shaper_type = parsed;
+                    cfg.y.shaper_type = parsed;
+                }
+                if let Some(stx) = gcmd.get_opt_str("SHAPER_TYPE_X") {
+                    cfg.x.shaper_type =
+                        ShaperType::parse(stx).map_err(|e| GCodeError::new(e.to_string()))?;
+                }
+                if let Some(sty) = gcmd.get_opt_str("SHAPER_TYPE_Y") {
+                    cfg.y.shaper_type =
+                        ShaperType::parse(sty).map_err(|e| GCodeError::new(e.to_string()))?;
+                }
+                cfg.x.freq = gcmd.get_f64_or("SHAPER_FREQ_X", cfg.x.freq)?;
+                cfg.y.freq = gcmd.get_f64_or("SHAPER_FREQ_Y", cfg.y.freq)?;
+                cfg.x.damping_ratio = gcmd.get_f64_or("DAMPING_RATIO_X", cfg.x.damping_ratio)?;
+                cfg.y.damping_ratio = gcmd.get_f64_or("DAMPING_RATIO_Y", cfg.y.damping_ratio)?;
+                th.set_input_shaper(cfg.clone())
+                    .map_err(|e| GCodeError::new(e.to_string()))?;
+                host.respond_info(&format!(
+                    "shaper_type_x:{} shaper_freq_x:{:.3} damping_ratio_x:{:.6}\n\
+                     shaper_type_y:{} shaper_freq_y:{:.3} damping_ratio_y:{:.6}",
+                    cfg.x.shaper_type.as_str(),
+                    cfg.x.freq,
+                    cfg.x.damping_ratio,
+                    cfg.y.shaper_type.as_str(),
+                    cfg.y.freq,
+                    cfg.y.damping_ratio
+                ));
+                Ok(())
+            },
+        );
+
+        self.register_command(
+            "SET_RETRACTION",
+            "Set firmware retraction parameters",
+            |host, gcmd| {
+                let Some(ref mut hw) = host.hw else {
+                    return Ok(());
+                };
+                let Some(ref mut th) = hw.toolhead else {
+                    return Ok(());
+                };
+                let rl = gcmd
+                    .get_opt_str("RETRACT_LENGTH")
+                    .map(|_| gcmd.get_f64("RETRACT_LENGTH"))
+                    .transpose()?;
+                let rs = gcmd
+                    .get_opt_str("RETRACT_SPEED")
+                    .map(|_| gcmd.get_f64("RETRACT_SPEED"))
+                    .transpose()?;
+                let uel = gcmd
+                    .get_opt_str("UNRETRACT_EXTRA_LENGTH")
+                    .map(|_| gcmd.get_f64("UNRETRACT_EXTRA_LENGTH"))
+                    .transpose()?;
+                let us = gcmd
+                    .get_opt_str("UNRETRACT_SPEED")
+                    .map(|_| gcmd.get_f64("UNRETRACT_SPEED"))
+                    .transpose()?;
+                th.firmware_retraction.set_params(rl, rs, uel, us);
+                Ok(())
+            },
+        );
+
+        self.register_command(
+            "GET_RETRACTION",
+            "Report firmware retraction parameters",
+            |host, _| {
+                if let Some(ref hw) = host.hw {
+                    if let Some(ref th) = hw.toolhead {
+                        let fr = th.firmware_retraction;
+                        host.respond_info(&format!(
+                            "RETRACT_LENGTH={:.5} RETRACT_SPEED={:.5} UNRETRACT_EXTRA_LENGTH={:.5} UNRETRACT_SPEED={:.5}",
+                            fr.retract_length, fr.retract_speed, fr.unretract_extra_length, fr.unretract_speed
+                        ));
+                    }
+                }
+                Ok(())
+            },
+        );
+
+        self.register_command(
+            "SET_KINEMATIC_POSITION",
+            "Force a low-level kinematic position",
+            |host, gcmd| {
+                let mut pos = host.live_toolhead_position();
+                if gcmd.get_opt_str("X").is_some() {
+                    pos[0] = gcmd.get_f64("X")?;
+                }
+                if gcmd.get_opt_str("Y").is_some() {
+                    pos[1] = gcmd.get_f64("Y")?;
+                }
+                if gcmd.get_opt_str("Z").is_some() {
+                    pos[2] = gcmd.get_f64("Z")?;
+                }
+                let clear = gcmd.get_str_or("CLEAR", "").to_ascii_lowercase();
+                if let Some(ref mut hw) = host.hw {
+                    if let Some(ref mut th) = hw.toolhead {
+                        th.set_position(pos, "xyz")
+                            .map_err(|e| GCodeError::new(e.to_string()))?;
+                        if !clear.is_empty() {
+                            th.clear_homing_state(&clear);
+                        }
+                        let mut h_str = String::new();
+                        if th.homed_axes[0] {
+                            h_str.push('x');
+                        }
+                        if th.homed_axes[1] {
+                            h_str.push('y');
+                        }
+                        if th.homed_axes[2] {
+                            h_str.push('z');
+                        }
+                        host.gcode_move.homed_axes = h_str;
+                    }
+                } else {
+                    host.gcode_move.homed_axes = "xyz".to_string();
+                }
+                host.gcode_move.position = pos;
+                for i in 0..3 {
+                    host.gcode_move.gcode_position[i] = pos[i] - host.gcode_move.homing_origin[i];
+                }
+                Ok(())
+            },
+        );
+
+        self.register_command(
+            "FORCE_MOVE",
+            "Manually move a stepper; invalidates kinematics",
+            |host, gcmd| {
+                let stepper = gcmd.get_str("STEPPER")?.to_string();
+                let dist = gcmd.get_f64("DISTANCE")?;
+                let vel = gcmd.get_f64("VELOCITY")?;
+                let accel = gcmd.get_f64_or("ACCEL", 0.0)?;
+                if let Some(ref mut hw) = host.hw {
+                    if let Some(ref mut th) = hw.toolhead {
+                        th.force_manual_move(&stepper, dist, vel, accel)
+                            .map_err(|e| GCodeError::new(e.to_string()))?;
+                    }
+                }
+                Ok(())
+            },
+        );
+
+        self.register_command(
+            "SET_STEPPER_ENABLE",
+            "Enable/disable individual stepper by name",
+            |host, gcmd| {
+                let stepper = gcmd.get_str("STEPPER")?.to_string();
+                let enable = gcmd.get_int_or("ENABLE", 1)? != 0;
+                if let Some(ref mut hw) = host.hw {
+                    if let Some(ref mut th) = hw.toolhead {
+                        th.flush_step_generation()
+                            .map_err(|e| GCodeError::new(e.to_string()))?;
+                        let pt = th
+                            .get_last_move_time()
+                            .map_err(|e| GCodeError::new(e.to_string()))?;
+                        th.stepper_enable
+                            .set_motors_enable(&[stepper.clone()], pt, enable)
+                            .map_err(|e| GCodeError::new(e.to_string()))?;
+                        if !enable {
+                            if stepper.contains('x') || stepper.contains('y') {
+                                th.clear_homing_state("xy");
+                            } else if stepper.contains('z') {
+                                th.clear_homing_state("z");
+                            }
+                            let mut h_str = String::new();
+                            if th.homed_axes[0] {
+                                h_str.push('x');
+                            }
+                            if th.homed_axes[1] {
+                                h_str.push('y');
+                            }
+                            if th.homed_axes[2] {
+                                h_str.push('z');
+                            }
+                            host.gcode_move.homed_axes = h_str;
+                        }
+                    }
+                }
+                Ok(())
+            },
+        );
+
+        self.register_command(
+            "SET_FILAMENT_SENSOR",
+            "Sets the filament sensor on/off",
+            |host, gcmd| {
+                let sensor = gcmd.get_str("SENSOR")?;
+                let enable = gcmd.get_int_or("ENABLE", 1)? != 0;
+                if let Some(ref hw) = host.hw {
+                    let key = if hw.filament_sensors.contains_key(sensor) {
+                        sensor.to_string()
+                    } else {
+                        format!("filament_switch_sensor {}", sensor)
+                    };
+                    if let Some(fs_obj) = hw.filament_sensors.get(&key) {
+                        fs_obj.enabled.store(enable, Ordering::Release);
+                    }
+                }
+                Ok(())
+            },
+        );
+
+        self.register_command(
+            "QUERY_FILAMENT_SENSOR",
+            "Query the status of the Filament Sensor",
+            |host, gcmd| {
+                let sensor = gcmd.get_str("SENSOR")?;
+                if let Some(ref hw) = host.hw {
+                    let key = if hw.filament_sensors.contains_key(sensor) {
+                        sensor.to_string()
+                    } else {
+                        format!("filament_switch_sensor {}", sensor)
+                    };
+                    if let Some(fs_obj) = hw.filament_sensors.get(&key) {
+                        let det = fs_obj.filament_detected.load(Ordering::Acquire);
+                        host.respond_info(&format!(
+                            "Filament Sensor {}: filament {}",
+                            sensor,
+                            if det { "detected" } else { "not detected" }
+                        ));
+                    }
+                }
+                Ok(())
+            },
+        );
+
+        // Exclude object commands
+        self.register_command(
+            "EXCLUDE_OBJECT_DEFINE",
+            "Define an object for exclusion",
+            |host, gcmd| {
+                let Some(ref mut hw) = host.hw else {
+                    return Ok(());
+                };
+                let Some(ref mut th) = hw.toolhead else {
+                    return Ok(());
+                };
+                if gcmd.get_int_or("RESET", 0)? != 0 {
+                    th.exclude_object.clear();
+                    th.sync_engine_config();
+                    return Ok(());
+                }
+                if let Some(name) = gcmd.get_opt_str("NAME") {
+                    let center = gcmd.get_opt_str("CENTER").and_then(|c| {
+                        let mut it = c.split(',').filter_map(|v| v.trim().parse::<f64>().ok());
+                        Some([it.next()?, it.next()?])
+                    });
+                    let polygon = gcmd
+                        .get_opt_str("POLYGON")
+                        .and_then(|p| serde_json::from_str::<Vec<[f64; 2]>>(p).ok())
+                        .unwrap_or_default();
+                    th.exclude_object.define_object(ExcludeObjectDefinition {
+                        name: name.to_string(),
+                        center,
+                        polygon,
+                    });
+                    th.sync_engine_config();
+                }
+                Ok(())
+            },
+        );
+
+        self.register_command(
+            "EXCLUDE_OBJECT_START",
+            "Mark start of named object G-code",
+            |host, gcmd| {
+                let name = gcmd.get_str("NAME")?.to_string();
+                if let Some(ref mut hw) = host.hw {
+                    if let Some(ref mut th) = hw.toolhead {
+                        th.exclude_object.current_object = Some(name);
+                    }
+                }
+                Ok(())
+            },
+        );
+
+        self.register_command(
+            "EXCLUDE_OBJECT_END",
+            "Mark end of named object G-code",
+            |host, _| {
+                if let Some(ref mut hw) = host.hw {
+                    if let Some(ref mut th) = hw.toolhead {
+                        th.exclude_object.current_object = None;
+                    }
+                }
+                Ok(())
+            },
+        );
+
+        self.register_command(
+            "EXCLUDE_OBJECT",
+            "Cancel moves inside a specified object",
+            |host, gcmd| {
+                let Some(ref mut hw) = host.hw else {
+                    return Ok(());
+                };
+                let Some(ref mut th) = hw.toolhead else {
+                    return Ok(());
+                };
+                if gcmd.get_int_or("RESET", 0)? != 0 {
+                    th.exclude_object.excluded_objects.clear();
+                    th.exclude_object.current_object = None;
+                    th.sync_engine_config();
+                    return Ok(());
+                }
+                if let Some(name) = gcmd.get_opt_str("NAME") {
+                    th.exclude_object.exclude(name);
+                    th.sync_engine_config();
+                }
+                Ok(())
+            },
+        );
+
+        // Bed mesh commands (`BED_MESH_CLEAR`, `BED_MESH_PROFILE`, `BED_MESH_OUTPUT`, `BED_MESH_CALIBRATE`)
+        self.register_command("BED_MESH_CLEAR", "Clear the Mesh so no z-adjustment is made", |host, _| {
+            if let Some(ref mut hw) = host.hw {
+                if let Some(ref mut th) = hw.toolhead {
+                    th.bed_mesh.clear();
+                    th.sync_engine_config();
+                }
+            }
+            Ok(())
+        });
+
+        self.register_command("BED_MESH_PROFILE", "Bed Mesh Persistent Storage management", |host, gcmd| {
+            if let Some(load_name) = gcmd.get_opt_str("LOAD") {
+                if let Some(ref mut hw) = host.hw {
+                    if let Some(ref mut th) = hw.toolhead {
+                        let prof = th
+                            .bed_mesh
+                            .profiles
+                            .get(load_name)
+                            .cloned()
+                            .ok_or_else(|| {
+                                GCodeError::new(format!(
+                                    "bed_mesh: Unknown profile [{}]",
+                                    load_name
+                                ))
+                            })?;
+                        th.load_bed_mesh_profile(prof)
+                            .map_err(|e| GCodeError::new(e.to_string()))?;
+                    }
+                }
+            } else if let Some(rem_name) = gcmd.get_opt_str("REMOVE") {
+                if let Some(ref mut hw) = host.hw {
+                    if let Some(ref mut th) = hw.toolhead {
+                        th.bed_mesh.profiles.remove(rem_name);
+                    }
+                }
+                host.config
+                    .remove_save_section(&format!("bed_mesh {}", rem_name));
+            } else if let Some(save_name) = gcmd.get_opt_str("SAVE") {
+                host.save_active_bed_mesh_profile(save_name)?;
+            }
+            Ok(())
+        });
+
+        self.register_command("BED_MESH_OUTPUT", "Retrieve interpolated grid of probed z-points", |host, _| {
+            if let Some(val) = host.query_object_status("bed_mesh", monotonic_sec()) {
+                host.respond_info(&val.to_string());
+            }
+            Ok(())
+        });
+
+        self.register_command("BED_MESH_CALIBRATE", "Perform Mesh Bed Leveling", |host, gcmd| {
+            host.exec_bed_mesh_calibrate(gcmd)
+        });
+
+        // Leveling (`PROBE`, `PROBE_ACCURACY`, `Z_TILT_ADJUST`, `SCREWS_TILT_CALCULATE`)
+        self.register_command("PROBE", "Probe Z-height at current XY position", |host, gcmd| {
+            let probe_spd = if gcmd.get_opt_str("PROBE_SPEED").is_some() {
+                let s = gcmd.get_f64("PROBE_SPEED")?;
+                if s <= 0.0 {
+                    return Err(GCodeError::new("PROBE_SPEED must be > 0"));
+                }
+                Some(s)
+            } else {
+                None
+            };
+            let lift_spd = if gcmd.get_opt_str("LIFT_SPEED").is_some() {
+                let s = gcmd.get_f64("LIFT_SPEED")?;
+                if s <= 0.0 {
+                    return Err(GCodeError::new("LIFT_SPEED must be > 0"));
+                }
+                Some(s)
+            } else {
+                None
+            };
+            let z = host.probe_single_point_with_speeds(false, probe_spd, lift_spd)?;
+            host.respond_info(&format!("Result is z={:.6}", z));
+            Ok(())
+        });
+
+        self.register_command(
+            "PROBE_ACCURACY",
+            "Probe Z-height accuracy at current XY position",
+            |host, gcmd| host.exec_probe_accuracy(gcmd),
+        );
+
+        self.register_command("Z_TILT_ADJUST", "Adjust the Z tilt", |host, _| {
+            host.exec_z_tilt_adjust()
+        });
+
+        self.register_command(
+            "SCREWS_TILT_CALCULATE",
+            "Tool to help adjust bed leveling screws by calculating the number of turns to level it",
+            |host, gcmd| host.exec_screws_tilt_calculate(gcmd),
+        );
+
+        // Hark helper utilities (`SET_MAX_FLOW`, `FASTPATH_STATUS`, `RUN_SAFE`, `RELOAD_GCODE_MACROS`, `OKL_UPDATE*`)
+        self.register_command("SET_MAX_FLOW", "Set maximum volumetric flow cap (mm^3/s; 0 disables)", |host, gcmd| {
+            let flow = gcmd.get_f64_or("FLOW", 0.0)?.max(0.0);
+            if let Some(ref mut hw) = host.hw {
+                if let Some(ref mut th) = hw.toolhead {
+                    if let Some(ref mut ec) = th.extruder_cfg {
+                        ec.max_flow = flow;
+                    }
+                    th.sync_engine_config();
+                }
+            }
+            Ok(())
+        });
+
+        self.register_command("FASTPATH_STATUS", "Report native Rust motion engine status", |host, _| {
+            host.respond_info("k2_fastpath: native_loaded=True enabled=True direct_trapq=True lib=in-process-rust");
+            Ok(())
+        });
+
+        self.register_command(
+            "RUN_SAFE",
+            "Run a macro and always run a cleanup macro after it",
+            |host, gcmd| {
+                let run_macro = gcmd.get_str("RUN")?.to_string();
+                let finally_macro = gcmd.get_opt_str("FINALLY").map(ToString::to_string);
+                let on_error = gcmd.get_str_or("ON_ERROR", "raise").to_ascii_lowercase();
+                if on_error != "raise" && on_error != "report" {
+                    return Err(GCodeError::new("ON_ERROR must be raise or report"));
+                }
+                let forwarded = format_forwarded_params(gcmd, &["RUN", "FINALLY", "ON_ERROR"]);
+                let run_line = if forwarded.is_empty() {
+                    run_macro.clone()
+                } else {
+                    format!("{} {}", run_macro, forwarded)
+                };
+                let run_err = host.run_script(&run_line).err();
+                if let Some(cleanup) = finally_macro {
+                    let clean_line = if forwarded.is_empty() {
+                        cleanup
+                    } else {
+                        format!("{} {}", cleanup, forwarded)
+                    };
+                    host.run_script(&clean_line)?;
+                }
+                if let Some(err) = run_err {
+                    if on_error == "raise" {
+                        return Err(err);
+                    }
+                    host.respond_info(&format!("{} failed: {}", run_macro, err));
+                }
+                Ok(())
+            },
+        );
+
+        self.register_command(
+            "RELOAD_GCODE_MACROS",
+            "Reload macro G-code from the config files without a restart",
+            |host, _| {
+                if matches!(host.print_stats.state, "printing" | "paused") {
+                    return Err(GCodeError::new(format!(
+                        "RELOAD_GCODE_MACROS: not while a print is {}",
+                        host.print_stats.state
+                    )));
+                }
+                let Some(root_p) = host.config.root_path().map(Path::to_path_buf) else {
+                    return Err(GCodeError::new("RELOAD_GCODE_MACROS: config was loaded in-memory"));
+                };
+                let fresh = KlipperConfig::load(&root_p)?;
+                let mut updated = 0usize;
+                for entry in host.macros.values_mut() {
+                    if fresh.has_section(&entry.section_name) {
+                        if let Ok(src) = fresh.get_multiline(&entry.section_name, "gcode") {
+                            entry.template = CompiledTemplate::compile(src)?;
+                            updated += 1;
+                        }
+                    }
+                }
+                host.respond_info(&format!("RELOAD_GCODE_MACROS: reloaded {} macros", updated));
+                Ok(())
+            },
+        );
+
+        self.register_command("OKL_UPDATE_CHECK", "Check for K2-OpenKlipper OS updates", |host, _| {
+            host.respond_info("K2-OpenKlipper OS updates are managed declaratively via Nix (`nix run '.#deploy-os'`).");
+            Ok(())
+        });
+        self.register_command("OKL_UPDATE", "Report K2-OpenKlipper OS update command", |host, _| {
+            host.respond_info("Run `nix run '.#deploy-os'` from your workstation to deploy an atomic A/B OS image.");
+            Ok(())
+        });
+
+        // Register all `K2_DRIVER_GCODE_COMMANDS` (except `BED_MESH_CHECK` which `K2CfsHarkSuite` dispatches!)
+        for &cmd_name in K2_DRIVER_GCODE_COMMANDS {
+            if cmd_name == "BED_MESH_CHECK" {
+                continue;
+            }
+            let canonical = cmd_name.to_string();
+            self.register_command(cmd_name, format!("K2 hardware driver command {}", cmd_name), move |host, gcmd| {
+                host.dispatch_k2_driver_command(&canonical, gcmd)
+            });
+        }
+
+        // Register all 48+ `K2CfsHarkSuite` commands (preserving `rename_existing` for `T0..T3` -> `M8800..M8803`!)
+        for &cmd_name in K2_SUITE_COMMANDS {
+            let canonical = cmd_name.to_string();
+            self.register_command(cmd_name, format!("K2 CFS / Hark command {}", cmd_name), move |host, gcmd| {
+                host.dispatch_k2_suite_command(&canonical, gcmd)
+            });
+        }
+    }
+
+    fn dispatch_k2_suite_command(
+        &mut self,
+        canonical_cmd: &str,
+        gcmd: &GCodeCommand,
+    ) -> Result<(), GCodeError> {
+        let line = reconstruct_extended_line(canonical_cmd, gcmd);
+
+        // Special re-entrancy-safe handling for `PLR_RESUME` / `RESUME_INTERRUPTED_PRINT` and
+        // `CALIBRATE_FLOW` / `CALIBRATE_RETRACTION`, which run sub-G-code scripts that invoke
+        // other `K2CfsHarkSuite` commands (`MOTOR_STALL_MODE`, `CFS_TOOLCHANGE`, etc.)!
+        if matches!(canonical_cmd, "PLR_RESUME" | "RESUME_INTERRUPTED_PRINT") {
+            let Some(ref mut suite) = self.suite else {
+                return Err(GCodeError::new("K2 suite is not configured"));
+            };
+            let cfs_fitted = suite.cfs.fitted;
+            let purge_min_z = suite.cfs.cfg.purge_min_z;
+            let mut plr = std::mem::replace(
+                &mut suite.plr,
+                HarkPlr::open(HarkPlrConfig {
+                    enabled: false,
+                    ..HarkPlrConfig::default()
+                }),
+            );
+            let parsed = crate::k2_cfs_hark::GcodeParams::parse_line(&line);
+            let z_names_owned = self.z_motor_names_vec();
+            let z_refs: Vec<&str> = z_names_owned.iter().map(String::as_str).collect();
+            let z_ret = self
+                .hw
+                .as_ref()
+                .and_then(|hw| hw.z_align.as_ref())
+                .map(|za| za.cfg.retract_dist)
+                .unwrap_or(10.0);
+            let res = {
+                let mut adapter = LiveHostAdapterMut(self);
+                plr.cmd_plr_resume(
+                    &mut adapter,
+                    &parsed,
+                    cfs_fitted,
+                    purge_min_z,
+                    &z_refs,
+                    z_ret,
+                )
+            };
+            if let Some(ref mut suite_back) = self.suite {
+                suite_back.plr = plr;
+            }
+            self.refresh_cached_suite_statuses();
+            return res.map_err(GCodeError::new);
+        }
+
+        if matches!(canonical_cmd, "CALIBRATE_FLOW" | "CALIBRATE_RETRACTION") {
+            let Some(ref mut suite) = self.suite else {
+                return Err(GCodeError::new("K2 suite is not configured"));
+            };
+            let cfs_fitted = suite.cfs.fitted;
+            let cfg_dir = resolve_config_dir(&self.config);
+            let slots_taken = std::mem::replace(
+                &mut suite.cfs_slots,
+                HarkCfsSlots::from_klipper_config(&self.config, &cfg_dir),
+            );
+            let mut calib = std::mem::replace(&mut suite.calib, HarkCalib::new());
+            let parsed = crate::k2_cfs_hark::GcodeParams::parse_line(&line);
+            let res = {
+                let mut adapter = LiveHostAdapterMut(self);
+                if canonical_cmd == "CALIBRATE_FLOW" {
+                    calib.cmd_calibrate_flow(&mut adapter, &slots_taken, cfs_fitted, &parsed)
+                } else {
+                    calib.cmd_calibrate_retraction(&mut adapter, &slots_taken, cfs_fitted, &parsed)
+                }
+            };
+            if let Some(ref mut suite_back) = self.suite {
+                suite_back.cfs_slots = slots_taken;
+                suite_back.calib = calib;
+            }
+            self.refresh_cached_suite_statuses();
+            return res.map_err(GCodeError::new);
+        }
+
+        self.refresh_cached_suite_statuses();
+        let (Some(mut suite), Some(mut transport)) =
+            (self.suite.take(), self.bus_transport.take())
+        else {
+            return Err(GCodeError::new(format!(
+                "{} requires [k2_motor_bus] / [k2_cfs] suite",
+                canonical_cmd
+            )));
+        };
+        let loaded_mesh = self.active_loaded_z_mesh_data();
+        let z_names_owned = self.z_motor_names_vec();
+        let z_refs: Vec<&str> = z_names_owned.iter().map(String::as_str).collect();
+        let z_ret = self
+            .hw
+            .as_ref()
+            .and_then(|hw| hw.z_align.as_ref())
+            .map(|za| za.cfg.retract_dist)
+            .unwrap_or(10.0);
+
+        let res = {
+            let mut adapter = LiveHostAdapterMut(self);
+            suite.dispatch_gcode(
+                &mut adapter,
+                &mut *transport,
+                &line,
+                loaded_mesh.as_ref(),
+                &z_refs,
+                z_ret,
+            )
+        };
+        self.suite = Some(suite);
+        self.bus_transport = Some(transport);
+        self.refresh_cached_suite_statuses();
+
+        match res {
+            Ok(_) => Ok(()),
+            Err(msg) => Err(GCodeError::new(msg)),
+        }
+    }
+
+    fn z_motor_names_vec(&self) -> Vec<String> {
+        if let Some(ref hw) = self.hw {
+            if let Some(ref za) = hw.z_align {
+                return za
+                    .cfg
+                    .z_motors
+                    .iter()
+                    .map(|m| m.stepper_name.clone())
+                    .collect();
+            }
+        }
+        vec!["stepper_z".to_string(), "stepper_z1".to_string()]
+    }
+
+    fn probe_single_point(
+        &mut self,
+        enforce_plane: bool,
+        speed_override: Option<f64>,
+    ) -> Result<f64, GCodeError> {
+        self.probe_single_point_with_speeds(enforce_plane, speed_override, None)
+    }
+
+    fn probe_single_point_with_speeds(
+        &mut self,
+        enforce_plane: bool,
+        speed_override: Option<f64>,
+        lift_speed_override: Option<f64>,
+    ) -> Result<f64, GCodeError> {
+        if self.is_all_mcus_simulated() {
+            return Ok(0.0);
+        }
+        self.wait_moves()?;
+        let Some(mut prtouch) = self.hw.as_mut().and_then(|hw| hw.prtouch.take()) else {
+            return Err(GCodeError::new("No [prtouch_mainline] probe configured"));
+        };
+        let prev_speed = prtouch.cfg.probe_speed;
+        let prev_lift = prtouch.cfg.lift_speed;
+        if let Some(spd) = speed_override {
+            prtouch.cfg.probe_speed = spd.max(0.25);
+        }
+        if let Some(lspd) = lift_speed_override {
+            prtouch.cfg.lift_speed = lspd.max(0.5);
+        }
+        let res = {
+            let mut backend = LivePrtouchBackend { host: self };
+            prtouch.probe_bed_point(&mut backend, enforce_plane)
+        };
+        prtouch.cfg.probe_speed = prev_speed;
+        prtouch.cfg.lift_speed = prev_lift;
+        if let Some(ref mut hw) = self.hw {
+            hw.prtouch = Some(prtouch);
+        }
+        res.map_err(GCodeError::new)
+    }
+
+    fn exec_probe_accuracy(&mut self, gcmd: &GCodeCommand) -> Result<(), GCodeError> {
+        let sample_count = gcmd.get_int_or("SAMPLES", 10)?;
+        if sample_count < 1 {
+            return Err(GCodeError::new("SAMPLES must be >= 1"));
+        }
+        let sample_count = sample_count as usize;
+
+        let (cfg_probe_spd, cfg_lift_spd, cfg_retract) = self
+            .hw
+            .as_ref()
+            .and_then(|hw| hw.prtouch.as_ref())
+            .map(|p| {
+                (
+                    p.cfg.probe_speed,
+                    p.cfg.lift_speed,
+                    p.cfg.sample_retract_dist,
+                )
+            })
+            .unwrap_or((2.0, 5.0, 2.0));
+
+        let probe_spd = gcmd.get_f64_or("PROBE_SPEED", cfg_probe_spd)?;
+        if probe_spd <= 0.0 {
+            return Err(GCodeError::new("PROBE_SPEED must be > 0"));
+        }
+        let lift_spd = gcmd.get_f64_or("LIFT_SPEED", cfg_lift_spd)?;
+        if lift_spd <= 0.0 {
+            return Err(GCodeError::new("LIFT_SPEED must be > 0"));
+        }
+        let sample_retract_dist = gcmd.get_f64_or("SAMPLE_RETRACT_DIST", cfg_retract)?;
+        if sample_retract_dist <= 0.0 {
+            return Err(GCodeError::new("SAMPLE_RETRACT_DIST must be > 0"));
+        }
+
+        if !self.is_all_mcus_simulated()
+            && self
+                .hw
+                .as_ref()
+                .and_then(|hw| hw.prtouch.as_ref())
+                .is_none()
+        {
+            return Err(GCodeError::new("No [prtouch_mainline] probe configured"));
+        }
+
+        self.wait_moves()?;
+        let start_pos = self.live_toolhead_position();
+        self.respond_info(&format!(
+            "PROBE_ACCURACY at X:{:.3} Y:{:.3} Z:{:.3} (samples={} retract={:.3} speed={:.1} lift_speed={:.1})",
+            start_pos[0],
+            start_pos[1],
+            start_pos[2],
+            sample_count,
+            sample_retract_dist,
+            probe_spd,
+            lift_spd
+        ));
+
+        let z_min = self.gcode_move.axis_minimum[2];
+        let z_max = self.gcode_move.axis_maximum[2];
+        let mut positions = Vec::with_capacity(sample_count);
+
+        for _ in 0..sample_count {
+            let z = self.probe_single_point_with_speeds(false, Some(probe_spd), Some(lift_spd))?;
+            positions.push(z);
+
+            let retract_z = (z + sample_retract_dist).clamp(z_min, z_max);
+            let mut p = self.live_toolhead_position();
+            p[0] = start_pos[0];
+            p[1] = start_pos[1];
+            p[2] = retract_z;
+            if let Some(ref mut hw) = self.hw {
+                if let Some(ref mut th) = hw.toolhead {
+                    th.move_to(p, lift_spd.max(0.5))
+                        .map_err(|e| GCodeError::new(e.to_string()))?;
+                }
+            }
+            self.gcode_move.position = p;
+            for i in 0..3 {
+                self.gcode_move.gcode_position[i] = p[i] - self.gcode_move.homing_origin[i];
+            }
+            self.wait_moves()?;
+        }
+
+        let max_value = positions
+            .iter()
+            .copied()
+            .fold(f64::NEG_INFINITY, f64::max);
+        let min_value = positions.iter().copied().fold(f64::INFINITY, f64::min);
+        let range_value = max_value - min_value;
+        let avg_value = positions.iter().sum::<f64>() / (positions.len() as f64);
+
+        let mut sorted = positions.clone();
+        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let mid = sorted.len() / 2;
+        let median_value = if sorted.len() % 2 == 1 {
+            sorted[mid]
+        } else {
+            0.5 * (sorted[mid - 1] + sorted[mid])
+        };
+        let deviation_sum: f64 = positions
+            .iter()
+            .map(|&z| (z - avg_value) * (z - avg_value))
+            .sum();
+        let sigma = (deviation_sum / (positions.len() as f64)).sqrt();
+
+        self.respond_info(&format!(
+            "probe accuracy results: maximum {:.6}, minimum {:.6}, range {:.6}, average {:.6}, median {:.6}, standard deviation {:.6}",
+            max_value, min_value, range_value, avg_value, median_value, sigma
+        ));
+        Ok(())
+    }
+
+    fn exec_z_tilt_adjust(&mut self) -> Result<(), GCodeError> {
+        let (pts, spd, h_z, retries, tol) = {
+            let zt = self
+                .hw
+                .as_ref()
+                .and_then(|hw| hw.z_tilt.as_ref())
+                .ok_or_else(|| GCodeError::new("[z_tilt] is not configured"))?;
+            (
+                zt.probe_points.clone(),
+                zt.speed,
+                zt.horizontal_move_z,
+                zt.max_retries.max(1),
+                zt.retry_tolerance,
+            )
+        };
+
+        for attempt in 0..retries {
+            let mut probed = Vec::with_capacity(pts.len());
+            for &[px, py] in &pts {
+                self.move_xy_at_safe_z(px, py, h_z, spd)?;
+                let pz = self.probe_single_point(false, None)?;
+                probed.push([px, py, pz]);
+            }
+            self.lift_z_to(h_z, 5.0)?;
+
+            let span = probed
+                .iter()
+                .map(|p| p[2])
+                .fold(f64::NEG_INFINITY, f64::max)
+                - probed.iter().map(|p| p[2]).fold(f64::INFINITY, f64::min);
+
+            let adj = {
+                let Some(ref mut hw) = self.hw else {
+                    break;
+                };
+                let (Some(ref mut zt), Some(ref mut th)) = (&mut hw.z_tilt, &mut hw.toolhead)
+                else {
+                    break;
+                };
+                let adj = zt
+                    .solve_adjustments(&probed)
+                    .map_err(|e| GCodeError::new(e.to_string()))?;
+                zt.adjust_steppers(th, &adj, 5.0, true)
+                    .map_err(|e| GCodeError::new(e.to_string()))?;
+                self.gcode_move.position = th.position();
+                self.gcode_move.gcode_position[2] =
+                    self.gcode_move.position[2] - self.gcode_move.homing_origin[2];
+                adj
+            };
+            self.wait_moves()?;
+
+            if tol <= 0.0 || span <= tol || attempt + 1 == retries {
+                self.respond_info(&format!(
+                    "z_tilt: adjustments {:?} (span {:.4} mm)",
+                    adj, span
+                ));
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    fn exec_screws_tilt_calculate(&mut self, gcmd: &GCodeCommand) -> Result<(), GCodeError> {
+        let (screws, spd, h_z) = {
+            let st = self
+                .hw
+                .as_ref()
+                .and_then(|hw| hw.screws_tilt.as_ref())
+                .ok_or_else(|| GCodeError::new("[screws_tilt_adjust] is not configured"))?;
+            let s_spd = self
+                .config
+                .get_f64_or("screws_tilt_adjust", "speed", 50.0)
+                .unwrap_or(50.0);
+            let s_hz = self
+                .config
+                .get_f64_or("screws_tilt_adjust", "horizontal_move_z", 5.0)
+                .unwrap_or(5.0);
+            (st.screws.clone(), s_spd, s_hz)
+        };
+        let dir_opt = gcmd.get_opt_str("DIRECTION").map(ToString::to_string);
+        let max_dev = if gcmd.get_opt_str("MAX_DEVIATION").is_some() {
+            Some(gcmd.get_f64("MAX_DEVIATION")?)
+        } else {
+            None
+        };
+
+        let mut probed_z = Vec::with_capacity(screws.len());
+        for &([sx, sy], _) in &screws {
+            self.move_xy_at_safe_z(sx, sy, h_z, spd)?;
+            probed_z.push(self.probe_single_point(false, None)?);
+        }
+        self.lift_z_to(h_z, 5.0)?;
+
+        let adjustments = {
+            let st = self
+                .hw
+                .as_mut()
+                .and_then(|hw| hw.screws_tilt.as_mut())
+                .ok_or_else(|| GCodeError::new("[screws_tilt_adjust] lost"))?;
+            st.calculate(&probed_z, dir_opt.as_deref(), max_dev)
+                .map_err(|e| GCodeError::new(e.to_string()))?
+        };
+        let mut lines = Vec::with_capacity(adjustments.len());
+        for adj in adjustments {
+            if adj.is_base {
+                lines.push(format!("{} (base) : z={:.5}", adj.name, adj.z));
+            } else {
+                lines.push(format!(
+                    "{} : z={:.5}, adjust {} {}",
+                    adj.name, adj.z, adj.sign, adj.adjust
+                ));
+            }
+        }
+        self.respond_info(&lines.join("\n"));
+        Ok(())
+    }
+
+    fn exec_bed_mesh_calibrate(&mut self, gcmd: &GCodeCommand) -> Result<(), GCodeError> {
+        if !self.config.has_section("bed_mesh") {
+            return Err(GCodeError::new("[bed_mesh] is not configured"));
+        }
+        let profile_name = gcmd.get_str_or("PROFILE", "default").to_string();
+        let min_xy = self
+            .config
+            .get_f64_list("bed_mesh", "mesh_min")
+            .unwrap_or_else(|_| vec![5.0, 5.0]);
+        let max_xy = self
+            .config
+            .get_f64_list("bed_mesh", "mesh_max")
+            .unwrap_or_else(|_| vec![345.0, 345.0]);
+        let counts = self
+            .config
+            .get_f64_list("bed_mesh", "probe_count")
+            .unwrap_or_else(|_| vec![5.0, 5.0]);
+        let pps = self
+            .config
+            .get_f64_list("bed_mesh", "mesh_pps")
+            .unwrap_or_else(|_| vec![2.0, 2.0]);
+        let cfg_x_cnt = (counts.first().copied().unwrap_or(5.0) as usize).max(2);
+        let cfg_y_cnt = (counts.get(1).copied().unwrap_or(cfg_x_cnt as f64) as usize).max(2);
+        let spd = self.config.get_f64_or("bed_mesh", "speed", 150.0).unwrap_or(150.0);
+        let h_z = self
+            .config
+            .get_f64_or("bed_mesh", "horizontal_move_z", 1.5)
+            .unwrap_or(1.5);
+        let cfg_algo = match self
+            .config
+            .get_str_or("bed_mesh", "algorithm", "bicubic")
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "lagrange" => MeshAlgorithm::Lagrange,
+            _ => MeshAlgorithm::Bicubic,
+        };
+        let tension = self
+            .config
+            .get_f64_or("bed_mesh", "bicubic_tension", 0.2)
+            .unwrap_or(0.2);
+        let cfg_margin = self
+            .config
+            .get_f64_or("bed_mesh", "adaptive_margin", 0.0)
+            .unwrap_or(0.0);
+
+        let cfg_min_x = min_xy.first().copied().unwrap_or(5.0);
+        let cfg_min_y = min_xy.get(1).copied().unwrap_or(5.0);
+        let cfg_max_x = max_xy.first().copied().unwrap_or(345.0);
+        let cfg_max_y = max_xy.get(1).copied().unwrap_or(345.0);
+
+        let mut min_x = cfg_min_x;
+        let mut min_y = cfg_min_y;
+        let mut max_x = cfg_max_x;
+        let mut max_y = cfg_max_y;
+        let mut x_cnt = cfg_x_cnt;
+        let mut y_cnt = cfg_y_cnt;
+        let mut is_custom_or_adaptive = false;
+
+        let adaptive = gcmd.get_int_or("ADAPTIVE", 0)? != 0;
+        if adaptive {
+            is_custom_or_adaptive = true;
+            let margin = gcmd.get_f64_or("ADAPTIVE_MARGIN", cfg_margin)?.max(0.0);
+            let mut obj_pts: Vec<[f64; 2]> = Vec::new();
+            if let Some(ref hw) = self.hw {
+                if let Some(ref th) = hw.toolhead {
+                    for obj in &th.exclude_object.objects {
+                        if th.exclude_object.excluded_objects.contains(&obj.name) {
+                            continue;
+                        }
+                        if !obj.polygon.is_empty() {
+                            obj_pts.extend_from_slice(&obj.polygon);
+                        } else if let Some(c) = obj.center {
+                            obj_pts.push(c);
+                        }
+                    }
+                }
+            }
+            if !obj_pts.is_empty() {
+                let raw_x0 = obj_pts.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min) - margin;
+                let raw_y0 = obj_pts.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min) - margin;
+                let raw_x1 =
+                    obj_pts.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max) + margin;
+                let raw_y1 =
+                    obj_pts.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max) + margin;
+
+                let mut x0 = raw_x0.clamp(cfg_min_x, cfg_max_x);
+                let mut y0 = raw_y0.clamp(cfg_min_y, cfg_max_y);
+                let mut x1 = raw_x1.clamp(x0, cfg_max_x);
+                let mut y1 = raw_y1.clamp(y0, cfg_max_y);
+
+                // Guarantee non-degenerate (>= 5 mm) span within configured bounds.
+                if (x1 - x0) < 5.0 && (cfg_max_x - cfg_min_x) >= 5.0 {
+                    let mid = 0.5 * (x0 + x1);
+                    x0 = (mid - 2.5).max(cfg_min_x);
+                    x1 = (x0 + 5.0).min(cfg_max_x);
+                    x0 = (x1 - 5.0).max(cfg_min_x);
+                }
+                if (y1 - y0) < 5.0 && (cfg_max_y - cfg_min_y) >= 5.0 {
+                    let mid = 0.5 * (y0 + y1);
+                    y0 = (mid - 2.5).max(cfg_min_y);
+                    y1 = (y0 + 5.0).min(cfg_max_y);
+                    y0 = (y1 - 5.0).max(cfg_min_y);
+                }
+
+                let sx = ((cfg_max_x - cfg_min_x) / ((cfg_x_cnt - 1).max(1) as f64)).max(1.0);
+                let sy = ((cfg_max_y - cfg_min_y) / ((cfg_y_cnt - 1).max(1) as f64)).max(1.0);
+                let cx = (((x1 - x0) / sx).ceil() as usize + 1).clamp(3, cfg_x_cnt.max(3));
+                let cy = (((y1 - y0) / sy).ceil() as usize + 1).clamp(3, cfg_y_cnt.max(3));
+
+                min_x = x0;
+                min_y = y0;
+                max_x = x1;
+                max_y = y1;
+                x_cnt = cx;
+                y_cnt = cy;
+            }
+        }
+
+        let parse_pair_f64 = |raw: &str, param: &str| -> Result<(f64, f64), GCodeError> {
+            let mut it = raw.split(',').map(str::trim).filter(|s| !s.is_empty());
+            let a_str = it
+                .next()
+                .ok_or_else(|| GCodeError::new(format!("Invalid {}={:?}", param, raw)))?;
+            let b_str = it
+                .next()
+                .ok_or_else(|| GCodeError::new(format!("Invalid {}={:?}", param, raw)))?;
+            let a = a_str
+                .parse::<f64>()
+                .map_err(|_| GCodeError::new(format!("Invalid float in {}={:?}", param, raw)))?;
+            let b = b_str
+                .parse::<f64>()
+                .map_err(|_| GCodeError::new(format!("Invalid float in {}={:?}", param, raw)))?;
+            if !a.is_finite() || !b.is_finite() {
+                return Err(GCodeError::new(format!("Non-finite float in {}={:?}", param, raw)));
+            }
+            Ok((a, b))
+        };
+
+        if let Some(raw_min) = gcmd.get_opt_str("MESH_MIN") {
+            let (mx, my) = parse_pair_f64(raw_min, "MESH_MIN")?;
+            min_x = mx;
+            min_y = my;
+            is_custom_or_adaptive = true;
+        }
+        if let Some(raw_max) = gcmd.get_opt_str("MESH_MAX") {
+            let (mx, my) = parse_pair_f64(raw_max, "MESH_MAX")?;
+            max_x = mx;
+            max_y = my;
+            is_custom_or_adaptive = true;
+        }
+        if max_x <= min_x || max_y <= min_y {
+            return Err(GCodeError::new(format!(
+                "bed_mesh: invalid bounds min=({min_x:.2},{min_y:.2}) max=({max_x:.2},{max_y:.2})"
+            )));
+        }
+        if let Some(raw_cnt) = gcmd.get_opt_str("PROBE_COUNT") {
+            let parts: Vec<&str> = raw_cnt
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if parts.is_empty() || parts.len() > 2 {
+                return Err(GCodeError::new(format!("Invalid PROBE_COUNT={:?}", raw_cnt)));
+            }
+            let cx = parts[0]
+                .parse::<usize>()
+                .map_err(|_| GCodeError::new(format!("Invalid PROBE_COUNT={:?}", raw_cnt)))?;
+            let cy = if parts.len() == 2 {
+                parts[1]
+                    .parse::<usize>()
+                    .map_err(|_| GCodeError::new(format!("Invalid PROBE_COUNT={:?}", raw_cnt)))?
+            } else {
+                cx
+            };
+            if cx < 2 || cy < 2 {
+                return Err(GCodeError::new("PROBE_COUNT must be >= 2"));
+            }
+            x_cnt = cx;
+            y_cnt = cy;
+            is_custom_or_adaptive = true;
+        }
+
+        let probe_speed = if gcmd.get_opt_str("PROBE_SPEED").is_some() {
+            let ps = gcmd.get_f64("PROBE_SPEED")?;
+            if ps <= 0.0 {
+                return Err(GCodeError::new("PROBE_SPEED must be > 0"));
+            }
+            Some(ps)
+        } else {
+            None
+        };
+
+        let algo = if (x_cnt < 4 || y_cnt < 4) && cfg_algo == MeshAlgorithm::Bicubic {
+            MeshAlgorithm::Lagrange
+        } else {
+            cfg_algo
+        };
+
+        let mut flat = Vec::with_capacity(x_cnt * y_cnt);
+        for yi in 0..y_cnt {
+            let py = min_y + (max_y - min_y) * (yi as f64) / ((y_cnt - 1) as f64);
+            let mut row_vals = vec![0.0; x_cnt];
+            for step_i in 0..x_cnt {
+                let xi = if yi % 2 == 1 { x_cnt - 1 - step_i } else { step_i };
+                let px = min_x + (max_x - min_x) * (xi as f64) / ((x_cnt - 1) as f64);
+                self.move_xy_at_safe_z(px, py, h_z, spd)?;
+                row_vals[xi] = self.probe_single_point(true, probe_speed)?;
+            }
+            flat.extend_from_slice(&row_vals);
+        }
+        self.lift_z_to(h_z.max(5.0), 5.0)?;
+
+        let profile = BedMeshProfile {
+            name: profile_name.clone(),
+            probed_matrix: flat,
+            x_count: x_cnt,
+            y_count: y_cnt,
+            mesh_x_min: min_x,
+            mesh_x_max: max_x,
+            mesh_y_min: min_y,
+            mesh_y_max: max_y,
+            x_pps: pps.first().copied().unwrap_or(2.0) as usize,
+            y_pps: pps.get(1).copied().unwrap_or(2.0) as usize,
+            algo,
+            tension,
+        };
+
+        if let Some(ref mut hw) = self.hw {
+            if let Some(ref mut th) = hw.toolhead {
+                th.load_bed_mesh_profile(profile)
+                    .map_err(|e| GCodeError::new(e.to_string()))?;
+            }
+        }
+        if !is_custom_or_adaptive {
+            self.save_active_bed_mesh_profile(&profile_name)?;
+        }
+        self.respond_info(&format!("Mesh Bed Leveling Complete (profile '{}')", profile_name));
+        Ok(())
+    }
+
+    fn save_active_bed_mesh_profile(&mut self, save_name: &str) -> Result<(), GCodeError> {
+        let Some(ref hw) = self.hw else {
+            return Ok(());
+        };
+        let Some(ref th) = hw.toolhead else {
+            return Ok(());
+        };
+        let Some(ref active_name) = th.bed_mesh.active_profile else {
+            return Err(GCodeError::new("bed_mesh: No active mesh to save"));
+        };
+        let Some(prof) = th.bed_mesh.profiles.get(active_name).cloned() else {
+            return Err(GCodeError::new("bed_mesh: Active mesh profile missing"));
+        };
+        let sec = format!("bed_mesh {}", save_name);
+        let rows = matrix_rows(&prof.probed_matrix, prof.x_count, prof.y_count);
+        let mut pts_str = String::new();
+        for row in rows {
+            pts_str.push_str("\n  ");
+            let formatted: Vec<String> = row.iter().map(|v| format!("{:.6}", v)).collect();
+            pts_str.push_str(&formatted.join(", "));
+        }
+        self.config.set_save_config(&sec, "version", "1");
+        self.config.set_save_config(&sec, "points", pts_str);
+        self.config
+            .set_save_config(&sec, "x_count", prof.x_count.to_string());
+        self.config
+            .set_save_config(&sec, "y_count", prof.y_count.to_string());
+        self.config
+            .set_save_config(&sec, "mesh_x_pps", prof.x_pps.to_string());
+        self.config
+            .set_save_config(&sec, "mesh_y_pps", prof.y_pps.to_string());
+        self.config.set_save_config(
+            &sec,
+            "algo",
+            match prof.algo {
+                MeshAlgorithm::Lagrange => "lagrange",
+                MeshAlgorithm::Bicubic => "bicubic",
+            },
+        );
+        self.config
+            .set_save_config(&sec, "tension", format!("{:.2}", prof.tension));
+        self.config
+            .set_save_config(&sec, "min_x", format!("{:.2}", prof.mesh_x_min));
+        self.config
+            .set_save_config(&sec, "max_x", format!("{:.2}", prof.mesh_x_max));
+        self.config
+            .set_save_config(&sec, "min_y", format!("{:.2}", prof.mesh_y_min));
+        self.config
+            .set_save_config(&sec, "max_y", format!("{:.2}", prof.mesh_y_max));
+        Ok(())
+    }
+
+    fn lift_z_to(&mut self, z: f64, speed_mm_s: f64) -> Result<(), GCodeError> {
+        let mut p = self.live_toolhead_position();
+        if p[2] < z {
+            p[2] = z;
+            if let Some(ref mut hw) = self.hw {
+                if let Some(ref mut th) = hw.toolhead {
+                    th.move_to(p, speed_mm_s.max(1.0))
+                        .map_err(|e| GCodeError::new(e.to_string()))?;
+                }
+            }
+            self.gcode_move.position = p;
+            self.gcode_move.gcode_position[2] = p[2] - self.gcode_move.homing_origin[2];
+            self.wait_moves()?;
+        }
+        Ok(())
+    }
+
+    fn move_xy_at_safe_z(
+        &mut self,
+        x: f64,
+        y: f64,
+        safe_z: f64,
+        speed_mm_s: f64,
+    ) -> Result<(), GCodeError> {
+        self.lift_z_to(safe_z, 5.0)?;
+        let mut p = self.live_toolhead_position();
+        p[0] = x;
+        p[1] = y;
+        if let Some(ref mut hw) = self.hw {
+            if let Some(ref mut th) = hw.toolhead {
+                th.move_to(p, speed_mm_s.max(1.0))
+                    .map_err(|e| GCodeError::new(e.to_string()))?;
+            }
+        }
+        self.gcode_move.position = p;
+        self.gcode_move.gcode_position[0] = x - self.gcode_move.homing_origin[0];
+        self.gcode_move.gcode_position[1] = y - self.gcode_move.homing_origin[1];
+        self.wait_moves()?;
+        Ok(())
+    }
+
+    fn dispatch_k2_driver_command(
+        &mut self,
+        cmd: &str,
+        gcmd: &GCodeCommand,
+    ) -> Result<(), GCodeError> {
+        let bparams: BTreeMap<String, String> = gcmd
+            .params
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+
+        match cmd {
+            "PRTOUCH_HOME_Z" => {
+                let probe_spd = if gcmd.get_opt_str("PROBE_SPEED").is_some() {
+                    let s = gcmd.get_f64("PROBE_SPEED")?;
+                    if s <= 0.0 {
+                        return Err(GCodeError::new("PROBE_SPEED must be > 0"));
+                    }
+                    Some(s)
+                } else {
+                    None
+                };
+                let lift_spd = if gcmd.get_opt_str("LIFT_SPEED").is_some() {
+                    let s = gcmd.get_f64("LIFT_SPEED")?;
+                    if s <= 0.0 {
+                        return Err(GCodeError::new("LIFT_SPEED must be > 0"));
+                    }
+                    Some(s)
+                } else {
+                    None
+                };
+                if self.is_all_mcus_simulated() {
+                    let mut p = self.live_toolhead_position();
+                    p[2] = 0.0;
+                    if let Some(ref mut hw) = self.hw {
+                        if let Some(ref mut th) = hw.toolhead {
+                            th.set_position(p, "z")
+                                .map_err(|e| GCodeError::new(e.to_string()))?;
+                        }
+                    }
+                    self.gcode_move.position = p;
+                    self.gcode_move.gcode_position[2] = -self.gcode_move.homing_origin[2];
+                    if !self.gcode_move.homed_axes.contains('z') {
+                        self.gcode_move.homed_axes.push('z');
+                    }
+                    self.respond_info("PRTOUCH_HOME_Z: simulated contact plane Z=0.000");
+                    return Ok(());
+                }
+                self.wait_moves()?;
+                let Some(mut prtouch) = self.hw.as_mut().and_then(|hw| hw.prtouch.take()) else {
+                    return Err(GCodeError::new("[prtouch_mainline] is not configured"));
+                };
+                let samples = gcmd
+                    .get_opt_str("SAMPLES")
+                    .map(|_| gcmd.get_int("SAMPLES").map(|v| v.max(1) as usize))
+                    .transpose();
+                let start_z = gcmd
+                    .get_opt_str("START_Z")
+                    .map(|_| gcmd.get_f64("START_Z"))
+                    .transpose();
+                let tol = gcmd
+                    .get_opt_str("SAMPLES_TOLERANCE")
+                    .map(|_| gcmd.get_f64("SAMPLES_TOLERANCE"))
+                    .transpose();
+                let max_t = gcmd
+                    .get_opt_str("MAX_TOUCHES")
+                    .map(|_| gcmd.get_int("MAX_TOUCHES").map(|v| v.max(0) as usize))
+                    .transpose();
+                let noisy = gcmd
+                    .get_opt_str("ALLOWED_NOISY")
+                    .map(|_| gcmd.get_int("ALLOWED_NOISY").map(|v| v.max(0) as usize))
+                    .transpose();
+
+                let (samples, start_z, tol, max_t, noisy) =
+                    match (samples, start_z, tol, max_t, noisy) {
+                        (Ok(s), Ok(sz), Ok(t), Ok(mt), Ok(n)) => (s, sz, t, mt, n),
+                        (s, sz, t, mt, n) => {
+                            if let Some(ref mut hw) = self.hw {
+                                hw.prtouch = Some(prtouch);
+                            }
+                            return Err(s
+                                .err()
+                                .or_else(|| sz.err())
+                                .or_else(|| t.err())
+                                .or_else(|| mt.err())
+                                .or_else(|| n.err())
+                                .unwrap_or_else(|| GCodeError::new("Invalid PRTOUCH_HOME_Z parameter")));
+                        }
+                    };
+
+                let prev_probe_spd = prtouch.cfg.probe_speed;
+                let prev_lift_spd = prtouch.cfg.lift_speed;
+                if let Some(ps) = probe_spd {
+                    prtouch.cfg.probe_speed = ps.max(0.25);
+                }
+                if let Some(ls) = lift_spd {
+                    prtouch.cfg.lift_speed = ls.max(0.5);
+                }
+                let res = {
+                    let mut backend = LivePrtouchBackend { host: self };
+                    prtouch.home_z(&mut backend, samples, start_z, tol, max_t, noisy)
+                };
+                prtouch.cfg.probe_speed = prev_probe_spd;
+                prtouch.cfg.lift_speed = prev_lift_spd;
+                if let Some(ref mut hw) = self.hw {
+                    hw.prtouch = Some(prtouch);
+                }
+                let (_z, msgs) = res.map_err(GCodeError::new)?;
+                for m in msgs {
+                    self.respond_info(&m);
+                }
+                Ok(())
+            }
+            "PRTOUCH_SCRUB" => {
+                let Some(mut prtouch) = self.hw.as_mut().and_then(|hw| hw.prtouch.take()) else {
+                    return Err(GCodeError::new("[prtouch_mainline] is not configured"));
+                };
+                let min_t = gcmd
+                    .get_opt_str("MIN_TEMP")
+                    .map(|_| gcmd.get_f64("MIN_TEMP"))
+                    .transpose()?;
+                let passes = gcmd
+                    .get_opt_str("MAX_PASSES")
+                    .map(|_| gcmd.get_int("MAX_PASSES").map(|v| v.max(1) as usize))
+                    .transpose()?;
+                let y_ov = gcmd
+                    .get_opt_str("Y")
+                    .map(|_| gcmd.get_f64("Y"))
+                    .transpose()?;
+                let res = {
+                    let mut backend = LivePrtouchBackend { host: self };
+                    prtouch.scrub_nozzle(&mut backend, min_t, passes, y_ov)
+                };
+                if let Some(ref mut hw) = self.hw {
+                    hw.prtouch = Some(prtouch);
+                }
+                let (_st, msgs) = res.map_err(GCodeError::new)?;
+                for m in msgs {
+                    self.respond_info(&m);
+                }
+                Ok(())
+            }
+            "PRTOUCH_READY" | "PRTOUCH_TEST" | "PRTOUCH_OPEN_BASELINE" => {
+                let Some(ref hw) = self.hw else {
+                    return Ok(());
+                };
+                if let Some(ref prt) = hw.prtouch {
+                    self.respond_info(&format!("{}: {}", cmd, prt.get_status()));
+                }
+                Ok(())
+            }
+            "KZ_ALIGN_STATUS" => {
+                if let Some(ref hw) = self.hw {
+                    if let Some(ref za) = hw.z_align {
+                        self.respond_info(&za.status_line());
+                    }
+                }
+                Ok(())
+            }
+            "KZ_ALIGN_ABORT" => {
+                let Some(mut za) = self.hw.as_mut().and_then(|hw| hw.z_align.take()) else {
+                    return Err(GCodeError::new("[k2_z_align] is not configured"));
+                };
+                if let Some(ref hw) = self.hw {
+                    hw.z_align_active_flag.store(false, Ordering::Release);
+                    hw.z_align_abort_flag.store(true, Ordering::Release);
+                }
+                let res = {
+                    let mut backend = LiveZAlignBackend { host: self };
+                    za.abort(&mut backend)
+                };
+                if let Some(ref mut hw) = self.hw {
+                    hw.z_align = Some(za);
+                }
+                let stopped = res.map_err(GCodeError::new)?;
+                self.respond_info(if stopped {
+                    "KZ_ALIGN_ABORT: force stop sent"
+                } else {
+                    "KZ_ALIGN_ABORT: not active"
+                });
+                Ok(())
+            }
+            "KZ_ALIGN_BOTTOM" => {
+                let confirm = parse_confirm_flag(&bparams).map_err(GCodeError::new)?;
+                let retries = gcmd
+                    .get_opt_str("RETRIES")
+                    .map(|_| gcmd.get_int("RETRIES").map(|v| v.clamp(1, 20) as usize))
+                    .transpose()?;
+                let tol = if gcmd.get_opt_str("RETRY_TOLERANCE").is_some() {
+                    Some(gcmd.get_int("RETRY_TOLERANCE")?.max(1) as i32)
+                } else if gcmd.get_opt_str("TOLERANCE").is_some() {
+                    Some(gcmd.get_int("TOLERANCE")?.max(1) as i32)
+                } else {
+                    None
+                };
+                let Some(mut za) = self.hw.as_mut().and_then(|hw| hw.z_align.take()) else {
+                    return Err(GCodeError::new("[k2_z_align] is not configured"));
+                };
+                if let Some(ref hw) = self.hw {
+                    hw.z_align_abort_flag.store(false, Ordering::Release);
+                    hw.z_align_active_flag.store(true, Ordering::Release);
+                }
+                let res = {
+                    let mut backend = LiveZAlignBackend { host: self };
+                    za.align_bottom(&mut backend, confirm, retries, tol)
+                };
+                if let Some(ref mut hw) = self.hw {
+                    hw.z_align_active_flag.store(false, Ordering::Release);
+                    hw.z_align = Some(za);
+                }
+                let msgs = res.map_err(GCodeError::new)?;
+                for m in msgs {
+                    self.respond_info(&m);
+                }
+                Ok(())
+            }
+            "KZ_ALIGN_MEASURE" => {
+                let confirm = parse_confirm_flag(&bparams).map_err(GCodeError::new)?;
+                let start_z = gcmd
+                    .get_opt_str("START")
+                    .map(|_| gcmd.get_f64("START"))
+                    .transpose()?;
+                let speed = gcmd
+                    .get_opt_str("SPEED")
+                    .map(|_| gcmd.get_f64("SPEED"))
+                    .transpose()?;
+                let Some(mut za) = self.hw.as_mut().and_then(|hw| hw.z_align.take()) else {
+                    return Err(GCodeError::new("[k2_z_align] is not configured"));
+                };
+                let res = {
+                    let mut backend = LiveZAlignBackend { host: self };
+                    za.measure_switches(&mut backend, confirm, start_z, speed)
+                };
+                if let Some(ref mut hw) = self.hw {
+                    hw.z_align = Some(za);
+                }
+                let (_map, _endstop, summary) = res.map_err(GCodeError::new)?;
+                self.respond_info(&summary);
+                Ok(())
+            }
+            "Z_TILT_APPLY_SAVED" => {
+                let max_lim = gcmd.get_f64_or("MAX", 5.0)?;
+                let lift_spd = gcmd.get_f64_or("SPEED", 5.0)?;
+                let adj = {
+                    let Some(ref mut hw) = self.hw else {
+                        return Err(GCodeError::new("hardware runtime not active"));
+                    };
+                    let (Some(ref mut zt), Some(ref mut th)) = (&mut hw.z_tilt, &mut hw.toolhead)
+                    else {
+                        return Err(GCodeError::new("[z_tilt] is not configured"));
+                    };
+                    let _ = hw.z_tilt_saved.as_ref().map(|s| s.has_saved());
+                    let adj = zt
+                        .apply_saved(th, max_lim, lift_spd)
+                        .map_err(|e| GCodeError::new(e.to_string()))?;
+                    self.gcode_move.position = th.position();
+                    self.gcode_move.gcode_position[2] =
+                        self.gcode_move.position[2] - self.gcode_move.homing_origin[2];
+                    adj
+                };
+                self.wait_moves()?;
+                self.respond_info(&format!("Applied saved Z tilt adjustments: {:?}", adj));
+                Ok(())
+            }
+            "ACCELEROMETER_QUERY" => {
+                let Some(mut lis) = self.hw.as_mut().and_then(|hw| hw.lis2dw.take()) else {
+                    return Err(GCodeError::new("[lis2dw_k2] is not configured"));
+                };
+                let res = {
+                    let mut backend = LiveLis2dwBackend::new(self);
+                    lis.accelerometer_query(&mut backend)
+                };
+                if let Some(ref mut hw) = self.hw {
+                    hw.lis2dw = Some(lis);
+                }
+                let (_xyz, msg) = res.map_err(GCodeError::new)?;
+                self.respond_info(&msg);
+                Ok(())
+            }
+            "TEST_RESONANCES" | "SHAPER_CALIBRATE" | "INPUTSHAPER" => {
+                let axis = gcmd.get_str_or("AXIS", "X").to_ascii_uppercase();
+                let (vx, vy) = parse_resonance_axis_unit_vec(&axis)?;
+                let cfg_f_min = self
+                    .config
+                    .get_f64_or("resonance_tester", "min_freq", 5.0)
+                    .unwrap_or(5.0);
+                let cfg_f_max = self
+                    .config
+                    .get_f64_or("resonance_tester", "max_freq", 133.33)
+                    .unwrap_or(133.33);
+                let cfg_aph = self
+                    .config
+                    .get_f64_or("resonance_tester", "accel_per_hz", 75.0)
+                    .unwrap_or(75.0);
+                let cfg_hps = self
+                    .config
+                    .get_f64_or("resonance_tester", "hz_per_sec", 1.0)
+                    .unwrap_or(1.0);
+
+                let freq_start = gcmd.get_f64_or("FREQ_START", cfg_f_min)?.max(1.0);
+                let freq_end = gcmd.get_f64_or("FREQ_END", cfg_f_max)?;
+                if freq_end <= freq_start {
+                    return Err(GCodeError::new("FREQ_END must be > FREQ_START"));
+                }
+                let accel_per_hz = gcmd.get_f64_or("ACCEL_PER_HZ", cfg_aph)?.max(1.0);
+                let mut hz_per_sec = gcmd.get_f64_or("HZ_PER_SEC", cfg_hps)?.max(0.1);
+                if self.is_all_mcus_simulated() && gcmd.get_opt_str("HZ_PER_SEC").is_none() {
+                    hz_per_sec = hz_per_sec.max(25.0);
+                }
+                let probe_pt = self.resolve_resonance_probe_point(gcmd.get_opt_str("POINT"))?;
+
+                // 1. Move to probe point before starting accelerometer stream.
+                self.move_and_wait_resonance_point(probe_pt)?;
+
+                let Some(mut lis) = self.hw.as_mut().and_then(|hw| hw.lis2dw.take()) else {
+                    return Err(GCodeError::new("[lis2dw_k2] is not configured"));
+                };
+                let start_res = {
+                    let mut backend = LiveLis2dwBackend::new(self);
+                    lis.start_measurements(&mut backend)
+                };
+                if let Err(err) = start_res {
+                    if let Some(ref mut hw) = self.hw {
+                        hw.lis2dw = Some(lis);
+                    }
+                    return Err(GCodeError::new(err));
+                }
+
+                // 2. Execute `resonance_tester.py` frequency-sweep vibration strokes + M400 wait!
+                let sweep_res = self.run_resonance_vibration_sweep(
+                    probe_pt,
+                    vx,
+                    vy,
+                    freq_start,
+                    freq_end,
+                    accel_per_hz,
+                    hz_per_sec,
+                );
+
+                // 3. Always stop & collect accelerometer stream even if sweep was interrupted.
+                let finish_res = {
+                    let mut backend = LiveLis2dwBackend::new(self);
+                    lis.finish_measurements(&mut backend)
+                };
+                if let Some(ref mut hw) = self.hw {
+                    hw.lis2dw = Some(lis);
+                }
+                sweep_res?;
+                let samples = finish_res.map_err(GCodeError::new)?;
+
+                if cmd != "TEST_RESONANCES" && samples.len() >= 16 {
+                    let (fit, _, _) = calibrate_shaper_from_samples(
+                        &axis,
+                        &samples,
+                        self.gcode_move.square_corner_velocity,
+                        None,
+                        None,
+                        Some(0.1),
+                    )
+                    .map_err(GCodeError::new)?;
+                    self.apply_calibrated_axis_shaper(&axis, &fit.recommended_shaper, fit.recommended_freq_hz);
+                    self.respond_info(&format!(
+                        "Recommended shaper on {}: {} @ {:.1} Hz",
+                        axis, fit.recommended_shaper, fit.recommended_freq_hz
+                    ));
+                } else {
+                    self.respond_info(&format!(
+                        "{} completed on axis {} ({} samples)",
+                        cmd,
+                        axis,
+                        samples.len()
+                    ));
+                }
+                Ok(())
+            }
+            "PA_LOG_START" => {
+                if let Some(ref mut hw) = self.hw {
+                    hw.pa_log.clear();
+                }
+                self.respond_info("PA pressure logger started");
+                Ok(())
+            }
+            "PA_LOG_MARK" => {
+                let label = gcmd.get_str_or("LABEL", "mark").to_string();
+                let pt = self.live_toolhead_timing_and_pos(monotonic_sec()).0;
+                if let Some(ref mut hw) = self.hw {
+                    hw.pa_log.record_mark(pt, label);
+                }
+                Ok(())
+            }
+            "PA_LOG_STOP" => {
+                self.respond_info("PA pressure logger stopped");
+                Ok(())
+            }
+            "PA_CAL_ANALYZE" => {
+                let Some(ref mut hw) = self.hw else {
+                    return Err(GCodeError::new("hardware not initialized"));
+                };
+                let val = if let Some(dir_name) = gcmd.get_opt_str("NAME") {
+                    hw.pa_log
+                        .analyze_csv_dir(dir_name)
+                        .map_err(GCodeError::new)?
+                } else {
+                    hw.pa_log.analyze_in_memory().map_err(GCodeError::new)?
+                };
+                self.respond_info(&format!("PA_CAL_ANALYZE: {}", val));
+                Ok(())
+            }
+            "TEST_PRESSURE_ADVANCE" | "PA_CALIBRATE" | "PA_CAL_RUN" | "PA_CAL_STATIC"
+            | "PA_GAUGE_SETUP" => {
+                self.respond_info(&format!("{}: ready", cmd));
+                Ok(())
+            }
+            "NOZZLE_CAM_POWER_OFF" => {
+                if let Some(ref hw) = self.hw {
+                    if let Some(ref nc) = hw.nozzle_cam {
+                        nc.power_off().map_err(GCodeError::new)?;
+                    }
+                }
+                self.respond_info("Nozzle camera powered off");
+                Ok(())
+            }
+            "NOZZLE_CAM_SNAPSHOT" => {
+                let Some(mut nc) = self.hw.as_mut().and_then(|hw| hw.nozzle_cam.take()) else {
+                    return Err(GCodeError::new("[k2_nozzle_cam] is not configured"));
+                };
+                let cur = self.live_toolhead_position();
+                let bx = gcmd.get_f64_or("X", cur[0])?;
+                let by = gcmd.get_f64_or("Y", cur[1])?;
+                let bz = gcmd.get_f64_or("Z", nc.cfg.capture_z)?;
+                let name = gcmd.get_str_or("NAME", "snapshot");
+                let keep = gcmd.get_int_or("KEEP_ON", 0)? != 0;
+                let exp = gcmd
+                    .get_opt_str("EXPOSURE")
+                    .map(|_| gcmd.get_int("EXPOSURE").map(|v| v as i32))
+                    .transpose()?;
+                let by_id = self
+                    .hw
+                    .as_ref()
+                    .map(|h| h.nozzle_cam_by_id_dir.clone())
+                    .unwrap_or_else(|| PathBuf::from("/dev/v4l/by-id"));
+                let gpio_p = nc.cfg.gpio_value_path.clone();
+                let (cam_x, cam_y) = nc.camera_nozzle_xy(bx, by);
+                let _ = self.move_xy_at_safe_z(cam_x, cam_y, bz, 100.0);
+                let mut src = V4l2NozzleCamSource {
+                    gpio_value_path: gpio_p,
+                    v4l_by_id_dir: by_id,
+                    explicit_device: gcmd.get_opt_str("DEVICE").map(ToString::to_string),
+                };
+                let res = nc.snapshot(&mut src, bx, by, bz, name, keep, exp);
+                if let Some(ref mut hw) = self.hw {
+                    hw.nozzle_cam = Some(nc);
+                }
+                let (stats, path) = res.map_err(GCodeError::new)?;
+                self.respond_info(&format!(
+                    "Saved nozzle cam snapshot {} ({}x{})",
+                    path.display(),
+                    stats.width,
+                    stats.height
+                ));
+                Ok(())
+            }
+            "NOZZLE_CAM_FOCUS_SWEEP"
+            | "NOZZLE_CAM_CALIBRATE_OFFSET"
+            | "NOZZLE_CAM_PA_CAL"
+            | "NOZZLE_CAM_PA_FUSED"
+            | "NOZZLE_CAM_FLOW_CAL" => {
+                let Some(ref hw) = self.hw else {
+                    return Err(GCodeError::new("hardware not initialized"));
+                };
+                if hw.nozzle_cam.is_none() {
+                    return Err(GCodeError::new("[k2_nozzle_cam] is not configured"));
+                }
+                self.respond_info(&format!("{}: ready", cmd));
+                Ok(())
+            }
+            "BELT_TENSION_STATUS" | "BELT_MDL_INFO" => {
+                let Some(mut bt) = self.hw.as_mut().and_then(|hw| hw.belt_tension.take()) else {
+                    return Err(GCodeError::new("[k2_belt_tension] is not configured"));
+                };
+                let res = {
+                    let mut backend = LiveBeltTensionBackend { host: self };
+                    bt.cmd_belt_tension_status(&mut backend)
+                };
+                if let Some(ref mut hw) = self.hw {
+                    hw.belt_tension = Some(bt);
+                }
+                let lines = res.map_err(GCodeError::new)?;
+                for l in lines {
+                    self.respond_info(&l);
+                }
+                Ok(())
+            }
+            "BELT_TENSION" | "BELT_MDL_SET" => {
+                let confirm = parse_confirm_flag(&bparams).map_err(GCodeError::new)?;
+                let axes = parse_optional_axes(&bparams);
+                let target_n = gcmd
+                    .get_opt_str("TARGET")
+                    .map(|_| gcmd.get_f64("TARGET"))
+                    .transpose()?;
+                let Some(mut bt) = self.hw.as_mut().and_then(|hw| hw.belt_tension.take()) else {
+                    return Err(GCodeError::new("[k2_belt_tension] is not configured"));
+                };
+                let res = {
+                    let mut backend = LiveBeltTensionBackend { host: self };
+                    bt.auto_tension(&mut backend, &axes, target_n, confirm)
+                };
+                if let Some(ref mut hw) = self.hw {
+                    hw.belt_tension = Some(bt);
+                }
+                let results = res.map_err(GCodeError::new)?;
+                for (ax, t) in results {
+                    self.respond_info(&format!("{} belt tensioned to {:.1} N", ax.label(), t));
+                }
+                Ok(())
+            }
+            "BELT_TENSION_MOVE" | "BELT_MDL_MOVE" => {
+                let confirm = parse_confirm_flag(&bparams).map_err(GCodeError::new)?;
+                let ax = BeltAxis::parse(gcmd.get_str("AXIS")?).map_err(GCodeError::new)?;
+                let steps = gcmd.get_int("STEPS")?.max(0) as u32;
+                let tighten = gcmd.get_int_or("DIR", 1)? != 0;
+                let Some(mut bt) = self.hw.as_mut().and_then(|hw| hw.belt_tension.take()) else {
+                    return Err(GCodeError::new("[k2_belt_tension] is not configured"));
+                };
+                let res = {
+                    let mut backend = LiveBeltTensionBackend { host: self };
+                    bt.cmd_belt_tension_move(&mut backend, ax, steps, tighten, confirm)
+                };
+                if let Some(ref mut hw) = self.hw {
+                    hw.belt_tension = Some(bt);
+                }
+                let (_, _, msgs) = res.map_err(GCodeError::new)?;
+                for m in msgs {
+                    self.respond_info(&m);
+                }
+                Ok(())
+            }
+            "BELT_TENSION_CALIBRATE" | "BELT_MDL_CAL" => {
+                let confirm = parse_confirm_flag(&bparams).map_err(GCodeError::new)?;
+                let ax = BeltAxis::parse(gcmd.get_str("AXIS")?).map_err(GCodeError::new)?;
+                let step = gcmd.get_int("STEP")?.max(0) as u8;
+                let t_ov = gcmd
+                    .get_opt_str("TENSION")
+                    .map(|_| gcmd.get_f64("TENSION"))
+                    .transpose()?;
+                let Some(mut bt) = self.hw.as_mut().and_then(|hw| hw.belt_tension.take()) else {
+                    return Err(GCodeError::new("[k2_belt_tension] is not configured"));
+                };
+                let res = {
+                    let mut backend = LiveBeltTensionBackend { host: self };
+                    bt.cmd_belt_tension_calibrate(&mut backend, ax, step, t_ov, confirm)
+                };
+                if let Some(ref mut hw) = self.hw {
+                    hw.belt_tension = Some(bt);
+                }
+                let msg = res.map_err(GCodeError::new)?;
+                self.respond_info(&msg);
+                Ok(())
+            }
+            _ => Err(GCodeError::new(format!("Unhandled K2 driver command {}", cmd))),
+        }
+    }
+}
+
+// ============================================================================
+// Live Hardware Backends for `PrtouchDriver`, `K2ZAlignDriver`, `Lis2dwK2Driver`, `K2BeltTensionDriver`
+// ============================================================================
+
+struct LivePrtouchBackend<'a> {
+    host: &'a mut GCodeHost,
+}
+
+impl<'a> PrtouchBackend for LivePrtouchBackend<'a> {
+    fn pres_clock_freq(&self) -> f64 {
+        self.host
+            .hw
+            .as_ref()
+            .and_then(|h| h.prtouch_pres_mcu.as_ref())
+            .map(|m| m.mcu_freq())
+            .unwrap_or(120_000_000.0)
+    }
+    fn step_clock_freq(&self) -> f64 {
+        self.host
+            .hw
+            .as_ref()
+            .and_then(|h| h.prtouch_step_mcu.as_ref())
+            .map(|m| m.mcu_freq())
+            .unwrap_or(120_000_000.0)
+    }
+    fn start_prtouch_step(&mut self, oid: u8, acq_tick: u32) -> Result<PrtouchAck, String> {
+        let Some(mcu) = self
+            .host
+            .hw
+            .as_ref()
+            .and_then(|h| h.prtouch_step_mcu.clone())
+        else {
+            return Ok(PrtouchAck {
+                oid,
+                err: 0,
+                expar0: 0,
+                expar1: 0,
+            });
+        };
+        if mcu.is_fileoutput() {
+            return Ok(PrtouchAck {
+                oid,
+                err: 0,
+                expar0: 0,
+                expar1: 0,
+            });
+        }
+        let cmd = format!("start_prtouch_step oid={} aqc_tick={}", oid, acq_tick);
+        let resp = mcu
+            .serial
+            .send_with_response(&cmd, "ack_prtouch", Some(oid as u32), mcu.command_timeout)
+            .map_err(|e| e.to_string())?;
+        Ok(PrtouchAck {
+            oid,
+            err: resp.msg.get_u32("err").unwrap_or(0) as u8,
+            expar0: resp.msg.get_u32("expar0").unwrap_or(0),
+            expar1: resp.msg.get_u32("expar1").unwrap_or(0),
+        })
+    }
+    fn stop_prtouch_step(&mut self, oid: u8) -> Result<(), String> {
+        if let Some(mcu) = self
+            .host
+            .hw
+            .as_ref()
+            .and_then(|h| h.prtouch_step_mcu.as_ref())
+        {
+            if let Ok(b) = mcu
+                .serial
+                .msgparser
+                .read()
+                .unwrap()
+                .create_command(&format!("stop_prtouch_step oid={}", oid))
+            {
+                mcu.serial.raw_send(&b, 0, 0, None);
+            }
+        }
+        Ok(())
+    }
+    fn read_prtouch_step(
+        &mut self,
+        oid: u8,
+        idx: u8,
+        len: u8,
+    ) -> Result<PrtouchStepPacket, String> {
+        let Some(mcu) = self
+            .host
+            .hw
+            .as_ref()
+            .and_then(|h| h.prtouch_step_mcu.clone())
+        else {
+            return Ok(PrtouchStepPacket {
+                oid,
+                buf_len: 0,
+                idx,
+                len: 0,
+                ticks: Vec::new(),
+                datas: Vec::new(),
+            });
+        };
+        if mcu.is_fileoutput() {
+            return Ok(PrtouchStepPacket {
+                oid,
+                buf_len: 0,
+                idx,
+                len: 0,
+                ticks: Vec::new(),
+                datas: Vec::new(),
+            });
+        }
+        let cmd = format!("read_prtouch_step oid={} idx={} len={}", oid, idx, len);
+        let resp = mcu
+            .serial
+            .send_with_response(
+                &cmd,
+                "resault_prtouch_step",
+                Some(oid as u32),
+                mcu.command_timeout,
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(PrtouchStepPacket {
+            oid,
+            buf_len: resp.msg.get_u32("buf_len").unwrap_or(0) as u8,
+            idx: resp.msg.get_u32("idx").unwrap_or(idx as u32) as u8,
+            len: resp.msg.get_u32("len").unwrap_or(0) as u8,
+            ticks: resp.msg.get_bytes("ticks").unwrap_or(&[]).to_vec(),
+            datas: resp.msg.get_bytes("datas").unwrap_or(&[]).to_vec(),
+        })
+    }
+    fn start_prtouch_pres(&mut self, p: StartPresParams) -> Result<PrtouchAck, String> {
+        let Some(mcu) = self
+            .host
+            .hw
+            .as_ref()
+            .and_then(|h| h.prtouch_pres_mcu.clone())
+        else {
+            return Ok(PrtouchAck {
+                oid: p.oid,
+                err: 0,
+                expar0: 0,
+                expar1: 0,
+            });
+        };
+        if mcu.is_fileoutput() {
+            return Ok(PrtouchAck {
+                oid: p.oid,
+                err: 0,
+                expar0: 0,
+                expar1: 0,
+            });
+        }
+        let cmd = format!(
+            "start_prtouch_pres oid={} cfg_regs={} acq_tick={} ned_tftr={} ned_hftr={} ned_lftr={} min_hold={} max_hold={} add_hold={} lmt_dead={}",
+            p.oid, p.cfg_regs, p.acq_tick, p.ned_tftr, p.ned_hftr, p.ned_lftr, p.min_hold, p.max_hold, p.add_hold, p.lmt_dead
+        );
+        let resp = mcu
+            .serial
+            .send_with_response(&cmd, "ack_prtouch", Some(p.oid as u32), mcu.command_timeout)
+            .map_err(|e| e.to_string())?;
+        Ok(PrtouchAck {
+            oid: p.oid,
+            err: resp.msg.get_u32("err").unwrap_or(0) as u8,
+            expar0: resp.msg.get_u32("expar0").unwrap_or(0),
+            expar1: resp.msg.get_u32("expar1").unwrap_or(0),
+        })
+    }
+    fn stop_prtouch_pres(&mut self, oid: u8, sta_swap: u8) -> Result<(), String> {
+        if let Some(mcu) = self
+            .host
+            .hw
+            .as_ref()
+            .and_then(|h| h.prtouch_pres_mcu.as_ref())
+        {
+            if let Ok(b) = mcu.serial.msgparser.read().unwrap().create_command(&format!(
+                "stop_prtouch_pres oid={} sta_swap={}",
+                oid, sta_swap
+            )) {
+                mcu.serial.raw_send(&b, 0, 0, None);
+            }
+        }
+        Ok(())
+    }
+    fn read_prtouch_pres(
+        &mut self,
+        oid: u8,
+        is_src: u8,
+        ch: u8,
+        idx: u8,
+        len: u8,
+    ) -> Result<PrtouchPresPacket, String> {
+        let Some(mcu) = self
+            .host
+            .hw
+            .as_ref()
+            .and_then(|h| h.prtouch_pres_mcu.clone())
+        else {
+            return Ok(PrtouchPresPacket {
+                oid,
+                tri_chxs: 0,
+                buf_len: 0,
+                ch,
+                idx,
+                len: 0,
+                ticks: Vec::new(),
+                datas: Vec::new(),
+            });
+        };
+        if mcu.is_fileoutput() {
+            return Ok(PrtouchPresPacket {
+                oid,
+                tri_chxs: 0,
+                buf_len: 0,
+                ch,
+                idx,
+                len: 0,
+                ticks: Vec::new(),
+                datas: Vec::new(),
+            });
+        }
+        let cmd = format!(
+            "read_prtouch_pres oid={} is_src={} ch={} idx={} len={}",
+            oid, is_src, ch, idx, len
+        );
+        let resp = mcu
+            .serial
+            .send_with_response(
+                &cmd,
+                "resault_prtouch_pres",
+                Some(oid as u32),
+                mcu.command_timeout,
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(PrtouchPresPacket {
+            oid,
+            tri_chxs: resp.msg.get_u32("tri_chxs").unwrap_or(0) as u8,
+            buf_len: resp.msg.get_u32("buf_len").unwrap_or(0) as u8,
+            ch: resp.msg.get_u32("ch").unwrap_or(ch as u32) as u8,
+            idx: resp.msg.get_u32("idx").unwrap_or(idx as u32) as u8,
+            len: resp.msg.get_u32("len").unwrap_or(0) as u8,
+            ticks: resp.msg.get_bytes("ticks").unwrap_or(&[]).to_vec(),
+            datas: resp.msg.get_bytes("datas").unwrap_or(&[]).to_vec(),
+        })
+    }
+    fn swap_pin_triggered(&mut self) -> Result<bool, String> {
+        let Some(ref hw) = self.host.hw else {
+            return Ok(false);
+        };
+        let Some(es) = hw.endstops.get(&'z') else {
+            return Ok(false);
+        };
+        es.query_state().map_err(|e| e.to_string())
+    }
+    fn pause_seconds(&mut self, seconds: f64) {
+        if seconds > 0.0 && !self.host.is_all_mcus_simulated() {
+            std::thread::sleep(Duration::from_secs_f64(seconds));
+        }
+    }
+    fn get_position(&self) -> [f64; 3] {
+        let p = self.host.live_toolhead_position();
+        [p[0], p[1], p[2]]
+    }
+    fn set_z_position(&mut self, new_z: f64, mark_homed: bool) {
+        let mut p = self.host.live_toolhead_position();
+        p[2] = new_z;
+        if let Some(ref mut hw) = self.host.hw {
+            if let Some(ref mut th) = hw.toolhead {
+                let _ = th.set_position(p, if mark_homed { "z" } else { "" });
+            }
+        }
+        self.host.gcode_move.position = p;
+        self.host.gcode_move.gcode_position[2] = new_z - self.host.gcode_move.homing_origin[2];
+        if mark_homed && !self.host.gcode_move.homed_axes.contains('z') {
+            self.host.gcode_move.homed_axes.push('z');
+        }
+    }
+    fn clear_z_homing_state(&mut self) {
+        if let Some(ref mut hw) = self.host.hw {
+            if let Some(ref mut th) = hw.toolhead {
+                th.clear_homing_state("z");
+            }
+        }
+        self.host.gcode_move.homed_axes = self.host.gcode_move.homed_axes.replace('z', "");
+    }
+    fn manual_move(&mut self, target: [Option<f64>; 3], speed: f64) -> Result<(), String> {
+        let mut p = self.host.live_toolhead_position();
+        for i in 0..3 {
+            if let Some(v) = target[i] {
+                p[i] = v;
+            }
+        }
+        if let Some(ref mut hw) = self.host.hw {
+            if let Some(ref mut th) = hw.toolhead {
+                th.move_to(p, speed.max(0.5)).map_err(|e| e.to_string())?;
+            }
+        }
+        self.host.gcode_move.position = p;
+        for i in 0..3 {
+            self.host.gcode_move.gcode_position[i] = p[i] - self.host.gcode_move.homing_origin[i];
+        }
+        self.host.wait_moves().map_err(|e| e.0)
+    }
+    fn run_trsync_probing_z(&mut self, target_z: f64, speed: f64) -> Result<Option<f64>, String> {
+        let z_min = self.host.gcode_move.axis_minimum[2];
+        let z_max = self.host.gcode_move.axis_maximum[2];
+        let Some(ref mut hw) = self.host.hw else {
+            return Ok(None);
+        };
+        let (Some(ref mut th), Some(es)) = (&mut hw.toolhead, hw.endstops.get(&'z')) else {
+            return Ok(None);
+        };
+        let mut tgt = th.position();
+        tgt[2] = target_z.clamp(z_min, z_max);
+        let hres = es
+            .home_move(th, tgt, speed.max(0.25), 0.000_015, 4, 0.0)
+            .map_err(|e| e.to_string())?;
+        self.host.gcode_move.position = th.position();
+        self.host.gcode_move.gcode_position[2] =
+            self.host.gcode_move.position[2] - self.host.gcode_move.homing_origin[2];
+        if hres.forced_stop {
+            return Err("Probing stopped by force_stop_homing".into());
+        }
+        if hres.triggered {
+            Ok(Some(hres.trigger_pos[2]))
+        } else {
+            Ok(None)
+        }
+    }
+    fn extruder_temp(&self) -> f64 {
+        self.host.read_any_sensor_temp("extruder").unwrap_or(140.0)
+    }
+    fn homed_axes(&self) -> &str {
+        &self.host.gcode_move.homed_axes
+    }
+}
+
+struct LiveZAlignBackend<'a> {
+    host: &'a mut GCodeHost,
+}
+
+impl<'a> ZAlignBackend for LiveZAlignBackend<'a> {
+    fn clock_freq(&self) -> f64 {
+        self.host
+            .hw
+            .as_ref()
+            .and_then(|h| h.z_align_mcu.as_ref())
+            .map(|m| m.mcu_freq())
+            .unwrap_or(120_000_000.0)
+    }
+    fn print_state(&self) -> (&str, f64) {
+        let (_total_dur, print_dur) = self.host.print_stats.durations(monotonic_sec());
+        (self.host.print_stats.state, print_dur)
+    }
+    fn homed_axes(&self) -> &str {
+        &self.host.gcode_move.homed_axes
+    }
+    fn get_position(&self) -> [f64; 3] {
+        let p = self.host.live_toolhead_position();
+        [p[0], p[1], p[2]]
+    }
+    fn set_z_position(&mut self, z: f64, mark_homed: bool) {
+        let mut p = self.host.live_toolhead_position();
+        p[2] = z;
+        if let Some(ref mut hw) = self.host.hw {
+            if let Some(ref mut th) = hw.toolhead {
+                let _ = th.set_position(p, if mark_homed { "z" } else { "" });
+            }
+        }
+        self.host.gcode_move.position = p;
+        self.host.gcode_move.gcode_position[2] = z - self.host.gcode_move.homing_origin[2];
+        if mark_homed && !self.host.gcode_move.homed_axes.contains('z') {
+            self.host.gcode_move.homed_axes.push('z');
+        }
+    }
+    fn clear_z_homing_state(&mut self) {
+        if let Some(ref mut hw) = self.host.hw {
+            if let Some(ref mut th) = hw.toolhead {
+                th.clear_homing_state("z");
+            }
+        }
+        self.host.gcode_move.homed_axes = self.host.gcode_move.homed_axes.replace('z', "");
+    }
+    fn enable_z_stepper(&mut self, stepper_name: &str) -> Result<(), String> {
+        if let Some(ref mut hw) = self.host.hw {
+            if let Some(ref mut th) = hw.toolhead {
+                let pt = th.get_last_move_time().map_err(|e| e.to_string())?;
+                th.stepper_enable
+                    .set_motors_enable(&[stepper_name.to_string()], pt, true)
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    }
+    fn manual_move_z(&mut self, target_z: f64, speed: f64) -> Result<(), String> {
+        let mut p = self.host.live_toolhead_position();
+        p[2] = target_z;
+        if let Some(ref mut hw) = self.host.hw {
+            if let Some(ref mut th) = hw.toolhead {
+                th.move_to(p, speed.max(0.5)).map_err(|e| e.to_string())?;
+            }
+        }
+        self.host.gcode_move.position = p;
+        self.host.gcode_move.gcode_position[2] = target_z - self.host.gcode_move.homing_origin[2];
+        self.host.wait_moves().map_err(|e| e.0)
+    }
+    fn z_stepper_mcu_positions(&self) -> BTreeMap<String, i64> {
+        let mut out = BTreeMap::new();
+        if let Some(ref hw) = self.host.hw {
+            if let Some(ref th) = hw.toolhead {
+                for st in &th.steppers {
+                    if st.is_active_axis(b'z') {
+                        out.insert(st.name.clone(), st.get_mcu_position());
+                    }
+                }
+            }
+        }
+        out
+    }
+    fn read_optical_switches(&mut self) -> Vec<bool> {
+        let Some(ref hw) = self.host.hw else {
+            return vec![false, false];
+        };
+        let Some(ref mcu) = hw.z_align_mcu else {
+            return vec![false, false];
+        };
+        if mcu.is_fileoutput() {
+            return vec![false, false];
+        }
+        vec![
+            query_mcu_gpio_pin(mcu, 0, "PA15").map(|v| v == 0).unwrap_or(false),
+            query_mcu_gpio_pin(mcu, 0, "PA8").map(|v| v == 0).unwrap_or(false),
+        ]
+    }
+    fn run_query_z_align(
+        &mut self,
+        oid: u8,
+        timings: ZAlignTimings,
+        filter_cnt: u8,
+        timeout_sec: f64,
+    ) -> Result<ZAlignQueryOutcome, String> {
+        // Ensure prior toolhead moves & `!PA9` stepper-enable `queue_digital_out` have
+        // physically executed on the MCU before `query_z_align` drives Z step pins directly.
+        self.host.wait_moves().map_err(|e| e.0)?;
+        let Some(ref hw) = self.host.hw else {
+            return Ok(ZAlignQueryOutcome::Status {
+                flag: 0,
+                delta_error1: 0,
+            });
+        };
+        let Some(mcu) = hw.z_align_mcu.clone() else {
+            return Ok(ZAlignQueryOutcome::Status {
+                flag: 0,
+                delta_error1: 0,
+            });
+        };
+        if mcu.is_fileoutput() {
+            return Ok(ZAlignQueryOutcome::Status {
+                flag: 0,
+                delta_error1: 0,
+            });
+        }
+        if mcu.is_shutdown() {
+            let reason = self
+                .host
+                .check_and_propagate_mcu_shutdown()
+                .unwrap_or_else(|| format!("MCU '{}' is shutdown", mcu.name));
+            return Err(reason);
+        }
+        let rx_arc = Arc::clone(&hw.z_align_status_rx);
+        let abort_flag = Arc::clone(&hw.z_align_abort_flag);
+        *rx_arc.lock().unwrap() = None;
+        let cmd = format!(
+            "query_z_align oid={} enable=1 quickSpeed={} slowSpeed={} risingDist={} filterCnt={} safeDist={}",
+            oid,
+            timings.quick_speed_ticks,
+            timings.slow_speed_ticks,
+            timings.rising_dist_steps,
+            filter_cnt,
+            timings.safe_dist_steps
+        );
+        let bytes = mcu
+            .serial
+            .msgparser
+            .read()
+            .unwrap()
+            .create_command(&cmd)
+            .map_err(|e| e.to_string())?;
+        mcu.serial.raw_send(&bytes, 0, 0, None);
+
+        let deadline = monotonic_sec() + timeout_sec.max(0.5);
+        while monotonic_sec() < deadline {
+            if mcu.is_shutdown() {
+                let reason = self
+                    .host
+                    .check_and_propagate_mcu_shutdown()
+                    .unwrap_or_else(|| format!("MCU '{}' is shutdown", mcu.name));
+                return Err(reason);
+            }
+            if abort_flag.swap(false, Ordering::AcqRel) {
+                return Ok(ZAlignQueryOutcome::Aborted);
+            }
+            if let Some((flag, delta)) = rx_arc.lock().unwrap().take() {
+                return Ok(ZAlignQueryOutcome::Status {
+                    flag,
+                    delta_error1: delta,
+                });
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Ok(ZAlignQueryOutcome::Timeout)
+    }
+    fn send_z_align_force_stop(&mut self, oid: u8) -> Result<(), String> {
+        if let Some(mcu) = self.host.hw.as_ref().and_then(|h| h.z_align_mcu.as_ref()) {
+            if let Ok(b) = mcu
+                .serial
+                .msgparser
+                .read()
+                .unwrap()
+                .create_command(&format!("z_align_force_stop oid={}", oid))
+            {
+                mcu.serial.raw_send(&b, 0, 0, None);
+            }
+        }
+        Ok(())
+    }
+}
+
+struct LiveLis2dwBackend<'a> {
+    host: &'a mut GCodeHost,
+    sim_regs: [u8; 128],
+}
+
+impl<'a> LiveLis2dwBackend<'a> {
+    fn new(host: &'a mut GCodeHost) -> Self {
+        let mut sim_regs = [0u8; 128];
+        sim_regs[0x0f] = 0x44; // WHO_AM_I
+        Self { host, sim_regs }
+    }
+}
+
+impl<'a> Lis2dwBackend for LiveLis2dwBackend<'a> {
+    fn spi_read_reg(&mut self, reg: u8) -> Result<u8, String> {
+        let idx = (reg & 0x7f) as usize;
+        let Some(ref hw) = self.host.hw else {
+            return Ok(self.sim_regs[idx]);
+        };
+        let Some(ref mcu) = hw.lis2dw_mcu else {
+            return Ok(self.sim_regs[idx]);
+        };
+        if mcu.is_fileoutput() {
+            return Ok(self.sim_regs[idx]);
+        }
+        let spi_oid = hw.lis2dw_spi_oid;
+        let cmd_bytes = mcu
+            .serial
+            .msgparser
+            .read()
+            .unwrap()
+            .lookup_command("spi_transfer oid=%c data=%*s")
+            .map_err(|e| e.to_string())?
+            .encode(&[
+                ParamValue::Int(spi_oid as i64),
+                ParamValue::Bytes(vec![reg | 0x80, 0x00]),
+            ])
+            .map_err(|e| e.to_string())?;
+        let resp = mcu
+            .serial
+            .send_bytes_with_response(
+                &cmd_bytes,
+                "spi_transfer_response",
+                Some(spi_oid),
+                mcu.command_timeout,
+            )
+            .map_err(|e| e.to_string())?;
+        let bytes = resp.msg.get_bytes("response").unwrap_or(&[]);
+        Ok(bytes.get(1).copied().unwrap_or(0))
+    }
+    fn spi_write_reg(&mut self, reg: u8, val: u8) -> Result<(), String> {
+        self.sim_regs[(reg & 0x7f) as usize] = val;
+        let Some(ref hw) = self.host.hw else {
+            return Ok(());
+        };
+        let Some(ref mcu) = hw.lis2dw_mcu else {
+            return Ok(());
+        };
+        if mcu.is_fileoutput() {
+            return Ok(());
+        }
+        let spi_oid = hw.lis2dw_spi_oid;
+        let cmd_bytes = mcu
+            .serial
+            .msgparser
+            .read()
+            .unwrap()
+            .lookup_command("spi_send oid=%c data=%*s")
+            .map_err(|e| e.to_string())?
+            .encode(&[
+                ParamValue::Int(spi_oid as i64),
+                ParamValue::Bytes(vec![reg & 0x7f, val]),
+            ])
+            .map_err(|e| e.to_string())?;
+        mcu.serial.raw_send(&cmd_bytes, 0, 0, None);
+        Ok(())
+    }
+    fn send_query_lis2dw(&mut self, oid: u8, clock: u32, rest_ticks: u32) -> Result<(), String> {
+        if let Some(mcu) = self.host.hw.as_ref().and_then(|h| h.lis2dw_mcu.as_ref()) {
+            let cmd = format!(
+                "query_lis2dw oid={} clock={} rest_ticks={}",
+                oid, clock, rest_ticks
+            );
+            let b = mcu
+                .serial
+                .msgparser
+                .read()
+                .unwrap()
+                .create_command(&cmd)
+                .map_err(|e| e.to_string())?;
+            mcu.serial.raw_send(&b, 0, 0, None);
+        }
+        Ok(())
+    }
+    fn query_lis2dw_status(&mut self, oid: u8) -> Result<Lis2dwStatusReply, String> {
+        let Some(mcu) = self.host.hw.as_ref().and_then(|h| h.lis2dw_mcu.clone()) else {
+            return Ok(Lis2dwStatusReply {
+                clock: 0,
+                query_ticks: 75_000,
+                next_sequence: 1,
+                buffered: 0,
+                fifo: 0,
+                limit_count: 0,
+            });
+        };
+        if mcu.is_fileoutput() {
+            return Ok(Lis2dwStatusReply {
+                clock: 120_000_000,
+                query_ticks: 75_000,
+                next_sequence: 1,
+                buffered: 0,
+                fifo: 0,
+                limit_count: 0,
+            });
+        }
+        let cmd = format!("query_lis2dw_status oid={}", oid);
+        let resp = mcu
+            .serial
+            .send_with_response(&cmd, "lis2dw_status", Some(oid as u32), mcu.command_timeout)
+            .map_err(|e| e.to_string())?;
+        Ok(Lis2dwStatusReply {
+            clock: resp.msg.get_u32("clock").unwrap_or(0),
+            query_ticks: resp.msg.get_u32("query_ticks").unwrap_or(0),
+            next_sequence: resp.msg.get_u32("next_sequence").unwrap_or(0) as u16,
+            buffered: resp.msg.get_u32("buffered").unwrap_or(0) as u8,
+            fifo: resp.msg.get_u32("fifo").unwrap_or(0) as u8,
+            limit_count: resp.msg.get_u32("limit_count").unwrap_or(0) as u16,
+        })
+    }
+    fn drain_lis2dw_blocks(&mut self) -> Vec<Lis2dwRawBlock> {
+        let Some(ref hw) = self.host.hw else {
+            return Vec::new();
+        };
+        let mut g = hw.lis2dw_blocks.lock().unwrap();
+        if g.is_empty() && self.host.is_all_mcus_simulated() {
+            return vec![Lis2dwRawBlock {
+                sequence: 0,
+                data: vec![0u8; 6],
+            }];
+        }
+        std::mem::take(&mut *g)
+    }
+    fn clock32_to_print_time(&self, clock32: u32) -> f64 {
+        self.host
+            .hw
+            .as_ref()
+            .and_then(|h| h.lis2dw_mcu.as_ref())
+            .map(|m| m.clock_to_print_time(m.clock32_to_clock64(clock32)))
+            .unwrap_or(0.0)
+    }
+    fn estimated_print_time(&self) -> f64 {
+        let raw_now = k2chelper::get_monotonic();
+        self.host
+            .hw
+            .as_ref()
+            .and_then(|h| h.lis2dw_mcu.as_ref())
+            .map(|m| m.estimated_print_time(raw_now))
+            .unwrap_or(raw_now)
+    }
+    fn seconds_to_clock(&self, secs: f64) -> u32 {
+        self.host
+            .hw
+            .as_ref()
+            .and_then(|h| h.lis2dw_mcu.as_ref())
+            .map(|m| m.seconds_to_clock(secs) as u32)
+            .unwrap_or((secs * 120_000_000.0) as u32)
+    }
+    fn print_time_to_clock(&self, print_time: f64) -> u64 {
+        self.host
+            .hw
+            .as_ref()
+            .and_then(|h| h.lis2dw_mcu.as_ref())
+            .map(|m| m.print_time_to_clock(print_time))
+            .unwrap_or_else(|| self.seconds_to_clock(print_time) as u64)
+    }
+    fn dwell_for_samples(&mut self, duration_sec: f64) {
+        if duration_sec > 0.0 && !self.host.is_all_mcus_simulated() {
+            std::thread::sleep(Duration::from_secs_f64(duration_sec));
+        }
+    }
+}
+
+struct LiveBeltTensionBackend<'a> {
+    host: &'a mut GCodeHost,
+}
+
+impl<'a> BeltTensionBusBackend for LiveBeltTensionBackend<'a> {
+    fn xfer_frame(&mut self, addr: u8, tx_frame: &[u8], is_read: bool) -> Result<Vec<u8>, String> {
+        let Some(ref mut transport) = self.host.bus_transport else {
+            return Err("No [k2_motor_bus] transport configured for belt tensioners".into());
+        };
+        if tx_frame.len() < 5 {
+            return Err("belt tension frame too short".into());
+        }
+        let payload = &tx_frame[3..tx_frame.len() - 1];
+        let out = transport.rs485_xfer(
+            addr,
+            payload,
+            64,
+            500,
+            k2busd::bus::CheckMode::Strict,
+            Some(is_read),
+        )?;
+        Ok(out.resp)
+    }
+    fn pause_seconds(&mut self, seconds: f64) {
+        if seconds > 0.0 && !self.host.is_all_mcus_simulated() {
+            std::thread::sleep(Duration::from_secs_f64(seconds));
+        }
+    }
+    fn run_gcode_script(&mut self, script: &str) -> Result<(), String> {
+        self.host.run_script(script).map_err(|e| e.0)
+    }
+    fn homed_axes(&self) -> &str {
+        &self.host.gcode_move.homed_axes
+    }
+    fn toolhead_position(&self) -> [f64; 3] {
+        let p = self.host.live_toolhead_position();
+        [p[0], p[1], p[2]]
+    }
+    fn axis_limits(&self) -> ([f64; 3], [f64; 3]) {
+        (
+            [
+                self.host.gcode_move.axis_minimum[0],
+                self.host.gcode_move.axis_minimum[1],
+                self.host.gcode_move.axis_minimum[2],
+            ],
+            [
+                self.host.gcode_move.axis_maximum[0],
+                self.host.gcode_move.axis_maximum[1],
+                self.host.gcode_move.axis_maximum[2],
+            ],
+        )
+    }
+    fn cfs_purge_safe_y(&self) -> Option<f64> {
+        self.host.suite.as_ref().map(|s| s.cfs.cfg.purge_safe_y)
+    }
+    fn has_hark_maintenance(&self) -> bool {
+        self.host.config.has_section("hark_maintenance")
+    }
+}
+
+impl GCodeHost {
+    fn resolve_resonance_probe_point(&self, point_arg: Option<&str>) -> Result<[f64; 3], GCodeError> {
+        let raw = if let Some(p) = point_arg {
+            p.to_string()
+        } else if let Ok(cfg_pts) = self.config.get_multiline("resonance_tester", "probe_points") {
+            cfg_pts
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .unwrap_or("175, 175, 20")
+                .to_string()
+        } else {
+            let cur = self.live_toolhead_position();
+            return Ok([cur[0], cur[1], cur[2]]);
+        };
+        let vals: Vec<f64> = raw
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                s.parse::<f64>()
+                    .map_err(|_| GCodeError::new(format!("Invalid POINT={:?}", raw)))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if vals.len() != 3 || vals.iter().any(|v| !v.is_finite()) {
+            return Err(GCodeError::new(format!(
+                "POINT must have 3 finite coordinates, got {:?}",
+                raw
+            )));
+        }
+        Ok([vals[0], vals[1], vals[2]])
+    }
+
+    /// Flush all queued lookahead / step-generation moves and wait until the primary MCU
+    /// wall-clock `estimated_print_time` catches up (`klippy/toolhead.py:wait_moves`).
+    fn wait_moves(&mut self) -> Result<(), GCodeError> {
+        let mut end_pt = 0.0;
+        if let Some(ref mut hw) = self.hw {
+            if let Some(ref mut th) = hw.toolhead {
+                th.flush_lookahead(false)
+                    .map_err(|e| GCodeError::new(e.to_string()))?;
+                end_pt = th.print_time().max(th.need_step_gen_time);
+                th.flush_step_generation()
+                    .map_err(|e| GCodeError::new(e.to_string()))?;
+                self.gcode_move.position = th.position();
+            }
+        }
+        self.wait_until_print_time_reached(end_pt)
+    }
+
+    fn wait_until_print_time_reached(&mut self, target_pt: f64) -> Result<(), GCodeError> {
+        if self.is_all_mcus_simulated() || target_pt <= 0.0 {
+            return Ok(());
+        }
+        let Some(mcu) = self.hw.as_ref().and_then(|hw| hw.registry.primary_mcu().cloned()) else {
+            return Ok(());
+        };
+        let deadline = k2chelper::get_monotonic() + 300.0;
+        while k2chelper::get_monotonic() < deadline {
+            if let Some(shut_msg) = self.check_and_propagate_mcu_shutdown() {
+                return Err(GCodeError::new(shut_msg));
+            }
+            if self.state == PrinterState::Shutdown {
+                return Err(GCodeError::new("Printer is shutdown"));
+            }
+            if mcu.estimated_print_time(k2chelper::get_monotonic()) >= target_pt {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        Ok(())
+    }
+
+    fn move_and_wait_resonance_point(&mut self, pt_xyz: [f64; 3]) -> Result<(), GCodeError> {
+        let mut target = self.live_toolhead_position();
+        target[0] = pt_xyz[0];
+        target[1] = pt_xyz[1];
+        target[2] = pt_xyz[2];
+        let mut end_pt = 0.0;
+        if let Some(ref mut hw) = self.hw {
+            if let Some(ref mut th) = hw.toolhead {
+                th.move_to(target, 50.0)
+                    .map_err(|e| GCodeError::new(e.to_string()))?;
+                th.flush_step_generation()
+                    .map_err(|e| GCodeError::new(e.to_string()))?;
+                end_pt = th.get_last_move_time().unwrap_or(0.0);
+            }
+        }
+        self.gcode_move.position = target;
+        for i in 0..3 {
+            self.gcode_move.gcode_position[i] = target[i] - self.gcode_move.homing_origin[i];
+        }
+        self.wait_until_print_time_reached(end_pt)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_resonance_vibration_sweep(
+        &mut self,
+        center: [f64; 3],
+        vx: f64,
+        vy: f64,
+        freq_start: f64,
+        freq_end: f64,
+        accel_per_hz: f64,
+        hz_per_sec: f64,
+    ) -> Result<(), GCodeError> {
+        let cur_e = self.live_toolhead_position()[3];
+        let old_max_v = self.gcode_move.max_velocity;
+        let old_max_a = self.gcode_move.max_accel;
+        let old_mcr = self.gcode_move.minimum_cruise_ratio;
+
+        let mut old_shaper = None;
+        let mut end_pt = 0.0;
+        let sweep_res: Result<(), GCodeError> = (|| {
+            if let Some(ref mut hw) = self.hw {
+                if let Some(ref mut th) = hw.toolhead {
+                    let saved_shaper = th.input_shaper.clone();
+                    old_shaper = Some(saved_shaper);
+                    let _ = th.set_input_shaper(InputShaperConfig::default());
+
+                    let min_x = self.gcode_move.axis_minimum[0];
+                    let max_x = self.gcode_move.axis_maximum[0];
+                    let min_y = self.gcode_move.axis_minimum[1];
+                    let max_y = self.gcode_move.axis_maximum[1];
+
+                    let mut freq = freq_start;
+                    let mut sign = 1.0f64;
+                    let mut seg_count = 0usize;
+                    while freq <= freq_end + 1.0e-6 {
+                        let t_seg = 0.25 / freq;
+                        let accel = accel_per_hz * freq;
+                        let max_v = (accel * t_seg).max(0.5);
+                        let half_len = 0.5 * accel * t_seg * t_seg;
+
+                        th.cfg.max_velocity = old_max_v.max(max_v);
+                        th.cfg.max_accel = accel;
+                        th.cfg.minimum_cruise_ratio = 0.0;
+                        th.sync_engine_config();
+
+                        let nx = (center[0] + sign * vx * half_len).clamp(min_x, max_x);
+                        let ny = (center[1] + sign * vy * half_len).clamp(min_y, max_y);
+                        th.move_to([nx, ny, center[2], cur_e], max_v)
+                            .map_err(|e| GCodeError::new(e.to_string()))?;
+
+                        sign = -sign;
+                        freq += 2.0 * t_seg * hz_per_sec;
+                        seg_count += 1;
+                        if seg_count % 64 == 0 {
+                            th.flush_step_generation()
+                                .map_err(|e| GCodeError::new(e.to_string()))?;
+                        }
+                    }
+
+                    // Return to probe center and flush remaining steps.
+                    th.cfg.max_velocity = old_max_v;
+                    th.cfg.max_accel = old_max_a;
+                    th.cfg.minimum_cruise_ratio = old_mcr;
+                    th.sync_engine_config();
+                    th.move_to([center[0], center[1], center[2], cur_e], 50.0)
+                        .map_err(|e| GCodeError::new(e.to_string()))?;
+                    th.flush_step_generation()
+                        .map_err(|e| GCodeError::new(e.to_string()))?;
+                    end_pt = th.get_last_move_time().unwrap_or(0.0);
+                }
+            }
+            Ok(())
+        })();
+
+        // Always restore velocity limits & input shaper even on error.
+        if let Some(ref mut hw) = self.hw {
+            if let Some(ref mut th) = hw.toolhead {
+                th.cfg.max_velocity = old_max_v;
+                th.cfg.max_accel = old_max_a;
+                th.cfg.minimum_cruise_ratio = old_mcr;
+                th.sync_engine_config();
+                if let Some(sh) = old_shaper {
+                    let _ = th.set_input_shaper(sh);
+                }
+            }
+        }
+        let restored_pos = [center[0], center[1], center[2], cur_e];
+        self.gcode_move.position = restored_pos;
+        for i in 0..3 {
+            self.gcode_move.gcode_position[i] = restored_pos[i] - self.gcode_move.homing_origin[i];
+        }
+
+        sweep_res?;
+        self.wait_until_print_time_reached(end_pt + 0.05)
+    }
+
+    fn apply_calibrated_axis_shaper(&mut self, axis: &str, shaper_name: &str, freq_hz: f64) {
+        let Ok(st) = ShaperType::parse(shaper_name) else {
+            return;
+        };
+        if let Some(ref mut hw) = self.hw {
+            if let Some(ref mut th) = hw.toolhead {
+                let mut cfg = th.input_shaper.clone();
+                if axis == "X" {
+                    cfg.x.shaper_type = st;
+                    cfg.x.freq = freq_hz;
+                } else if axis == "Y" {
+                    cfg.y.shaper_type = st;
+                    cfg.y.freq = freq_hz;
+                }
+                let _ = th.set_input_shaper(cfg);
+            }
+        }
+        let s_lower = shaper_name.to_ascii_lowercase();
+        if axis == "X" {
+            self.config.set_save_config("input_shaper", "shaper_type_x", s_lower);
+            self.config
+                .set_save_config("input_shaper", "shaper_freq_x", format!("{:.1}", freq_hz));
+        } else if axis == "Y" {
+            self.config.set_save_config("input_shaper", "shaper_type_y", s_lower);
+            self.config
+                .set_save_config("input_shaper", "shaper_freq_y", format!("{:.1}", freq_hz));
+        }
+    }
+}
+
+fn parse_resonance_axis_unit_vec(axis_upper: &str) -> Result<(f64, f64), GCodeError> {
+    match axis_upper.trim() {
+        "X" => Ok((1.0, 0.0)),
+        "Y" => Ok((0.0, 1.0)),
+        custom => {
+            let parts: Vec<&str> = custom.split(',').map(str::trim).collect();
+            if parts.len() != 2 {
+                return Err(GCodeError::new(format!(
+                    "Invalid resonance AXIS={:?} (expected X, Y, or dx,dy)",
+                    axis_upper
+                )));
+            }
+            let dx: f64 = parts[0]
+                .parse()
+                .map_err(|_| GCodeError::new(format!("Invalid AXIS={:?}", axis_upper)))?;
+            let dy: f64 = parts[1]
+                .parse()
+                .map_err(|_| GCodeError::new(format!("Invalid AXIS={:?}", axis_upper)))?;
+            let len = dx.hypot(dy);
+            if !len.is_finite() || len <= 1.0e-9 {
+                return Err(GCodeError::new(format!("Zero-length AXIS={:?}", axis_upper)));
+            }
+            Ok((dx / len, dy / len))
+        }
+    }
+}
+
+fn parse_mcu_last_stats_json(mcu: &Mcu) -> JsonValue {
+    let mut map = JsonMap::new();
+    let raw = mcu.serial.stats_string();
+    for tok in raw.split_whitespace() {
+        let Some((k, v)) = tok.split_once('=') else {
+            continue;
+        };
+        if k.is_empty() || v.is_empty() {
+            continue;
+        }
+        if let Ok(iv) = v.parse::<i64>() {
+            map.insert(k.to_string(), JsonValue::from(iv));
+        } else if let Ok(fv) = v.parse::<f64>() {
+            if fv.is_finite() {
+                map.insert(k.to_string(), JsonValue::from(fv));
+            }
+        }
+    }
+    if !map.contains_key("freq") && !mcu.is_fileoutput() {
+        let f = mcu.mcu_freq();
+        if f.is_finite() && f > 0.0 {
+            map.insert("freq".to_string(), JsonValue::from(f));
+        }
+    }
+    JsonValue::Object(map)
+}
+
+fn read_live_system_stats() -> JsonValue {
+    let sysload = fs::read_to_string("/proc/loadavg")
+        .ok()
+        .and_then(|s| s.split_whitespace().next()?.parse::<f64>().ok())
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0);
+
+    let memavail: u64 = fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|s| {
+            for line in s.lines() {
+                if let Some(rest) = line.strip_prefix("MemAvailable:") {
+                    let kb = rest.split_whitespace().next()?.parse::<u64>().ok()?;
+                    return Some(kb.saturating_mul(1024));
+                }
+            }
+            None
+        })
+        .unwrap_or(67_108_864);
+
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: Queries POSIX `CLOCK_PROCESS_CPUTIME_ID` into valid stack `timespec`.
+    let cputime = unsafe {
+        if libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut ts) == 0 {
+            (ts.tv_sec as f64) + (ts.tv_nsec as f64) * 1e-9
+        } else {
+            0.0
+        }
+    };
+
+    json!({
+        "sysload": sysload,
+        "cputime": cputime,
+        "memavail": memavail,
+    })
+}
+
+// ============================================================================
+// Parsing & Formatting Helpers for Wave 2B Hardware Assembly
+// ============================================================================
+
+fn parse_stepper_section(
+    cfg: &KlipperConfig,
+    reg: &mut McuRegistry,
+    sec: &str,
+    primary_rail: &str,
+) -> Result<StepperConfig, String> {
+    let step_pin = reg
+        .pins
+        .lookup_pin(
+            cfg.get_str(sec, "step_pin").map_err(|e| e.to_string())?,
+            true,
+            false,
+            None,
+        )
+        .map_err(|e| e.to_string())?;
+    let dir_pin = reg
+        .pins
+        .lookup_pin(
+            cfg.get_str(sec, "dir_pin").map_err(|e| e.to_string())?,
+            true,
+            false,
+            None,
+        )
+        .map_err(|e| e.to_string())?;
+    let rotation_distance = cfg
+        .get_f64(sec, "rotation_distance")
+        .map_err(|e| e.to_string())?;
+    let microsteps = cfg
+        .get_int_or(sec, "microsteps", 16)
+        .map_err(|e| e.to_string())?
+        .max(1) as u32;
+    let full_steps_per_rotation = cfg
+        .get_int_or(sec, "full_steps_per_rotation", 200)
+        .map_err(|e| e.to_string())?
+        .max(1) as u32;
+    let gear_ratio = if let Ok(gr) = cfg.get_str(sec, "gear_ratio") {
+        let first_pair = gr.split(',').next().unwrap_or(gr).trim();
+        if let Some((a, b)) = first_pair.split_once(':') {
+            match (a.trim().parse::<f64>(), b.trim().parse::<f64>()) {
+                (Ok(num), Ok(den)) if num > 0.0 && den > 0.0 => Some((num, den)),
+                _ => None,
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let step_pulse_duration = cfg.get_f64(sec, "step_pulse_duration").ok();
+
+    let position_min = cfg
+        .get_f64(sec, "position_min")
+        .or_else(|_| cfg.get_f64(primary_rail, "position_min"))
+        .unwrap_or(0.0);
+    let position_max = cfg
+        .get_f64(sec, "position_max")
+        .or_else(|_| cfg.get_f64(primary_rail, "position_max"))
+        .unwrap_or(350.0);
+    let position_endstop = cfg
+        .get_f64(sec, "position_endstop")
+        .or_else(|_| cfg.get_f64(primary_rail, "position_endstop"))
+        .unwrap_or(0.0);
+    let homing_speed = cfg
+        .get_f64(sec, "homing_speed")
+        .or_else(|_| cfg.get_f64(primary_rail, "homing_speed"))
+        .unwrap_or(5.0);
+    let second_homing_speed = cfg
+        .get_f64(sec, "second_homing_speed")
+        .or_else(|_| cfg.get_f64(primary_rail, "second_homing_speed"))
+        .unwrap_or(homing_speed * 0.5);
+    let homing_retract_dist = cfg
+        .get_f64(sec, "homing_retract_dist")
+        .or_else(|_| cfg.get_f64(primary_rail, "homing_retract_dist"))
+        .unwrap_or(5.0);
+    let homing_retract_speed = cfg
+        .get_f64(sec, "homing_retract_speed")
+        .or_else(|_| cfg.get_f64(primary_rail, "homing_retract_speed"))
+        .unwrap_or(homing_speed);
+    let homing_positive_dir = cfg
+        .get_bool(sec, "homing_positive_dir")
+        .or_else(|_| cfg.get_bool(primary_rail, "homing_positive_dir"))
+        .unwrap_or_else(|_| {
+            (position_endstop - position_min).abs() > (position_max - position_endstop).abs()
+        });
+
+    let _ = (McuError::Io, BTreeSet::<String>::new);
+
+    Ok(StepperConfig {
+        name: sec.to_string(),
+        step_pin,
+        dir_pin,
+        rotation_distance,
+        microsteps,
+        full_steps_per_rotation,
+        gear_ratio,
+        step_pulse_duration,
+        position_min,
+        position_max,
+        position_endstop,
+        homing_speed,
+        second_homing_speed,
+        homing_retract_dist,
+        homing_retract_speed,
+        homing_positive_dir,
+        req_step_both_edge: false,
+    })
+}
+
+fn parse_xy_pair_lines(raw: &str) -> Result<Vec<[f64; 2]>, String> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut it = trimmed.split(',').map(str::trim);
+        let Some(xs) = it.next() else {
+            continue;
+        };
+        let Some(ys) = it.next() else {
+            return Err(format!("Expected 'x, y' coordinate pair, got {:?}", trimmed));
+        };
+        let x = xs
+            .parse::<f64>()
+            .map_err(|_| format!("Invalid X float in {:?}", trimmed))?;
+        let y = ys
+            .parse::<f64>()
+            .map_err(|_| format!("Invalid Y float in {:?}", trimmed))?;
+        out.push([x, y]);
+    }
+    Ok(out)
+}
+
+fn parse_saved_bed_mesh_profiles(cfg: &KlipperConfig) -> Vec<BedMeshProfile> {
+    let mut out = Vec::new();
+    for sec in cfg.sections_with_prefix("bed_mesh ") {
+        let pname = sec["bed_mesh ".len()..].trim().to_string();
+        if pname.is_empty() {
+            continue;
+        }
+        let Ok(x_count) = cfg.get_int(sec, "x_count").map(|v| v as usize) else {
+            continue;
+        };
+        let Ok(y_count) = cfg.get_int(sec, "y_count").map(|v| v as usize) else {
+            continue;
+        };
+        let Ok(pts_raw) = cfg.get_multiline(sec, "points") else {
+            continue;
+        };
+        let flat: Vec<f64> = pts_raw
+            .split([',', '\n'])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .filter_map(|s| s.parse::<f64>().ok())
+            .collect();
+        if x_count < 2 || y_count < 2 || flat.len() != x_count * y_count {
+            continue;
+        }
+        let algo = match cfg
+            .get_str_or(sec, "algo", "bicubic")
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "lagrange" => MeshAlgorithm::Lagrange,
+            _ => MeshAlgorithm::Bicubic,
+        };
+        out.push(BedMeshProfile {
+            name: pname,
+            probed_matrix: flat,
+            x_count,
+            y_count,
+            mesh_x_min: cfg.get_f64_or(sec, "min_x", 5.0).unwrap_or(5.0),
+            mesh_x_max: cfg.get_f64_or(sec, "max_x", 345.0).unwrap_or(345.0),
+            mesh_y_min: cfg.get_f64_or(sec, "min_y", 5.0).unwrap_or(5.0),
+            mesh_y_max: cfg.get_f64_or(sec, "max_y", 345.0).unwrap_or(345.0),
+            x_pps: cfg.get_int_or(sec, "mesh_x_pps", 2).unwrap_or(2).max(0) as usize,
+            y_pps: cfg.get_int_or(sec, "mesh_y_pps", 2).unwrap_or(2).max(0) as usize,
+            algo,
+            tension: cfg.get_f64_or(sec, "tension", 0.2).unwrap_or(0.2),
+        });
+    }
+    out
+}
+
+fn matrix_rows(flat: &[f64], x_cnt: usize, y_cnt: usize) -> Vec<Vec<f64>> {
+    if x_cnt == 0 || y_cnt == 0 || flat.len() < x_cnt * y_cnt {
+        return Vec::new();
+    }
+    let mut rows = Vec::with_capacity(y_cnt);
+    for r in 0..y_cnt {
+        rows.push(flat[r * x_cnt..(r + 1) * x_cnt].to_vec());
+    }
+    rows
+}
+
+fn arc_radius_to_offset(
+    start: [f64; 2],
+    end: [f64; 2],
+    radius: f64,
+    clockwise: bool,
+) -> Result<[f64; 2], GCodeError> {
+    if radius == 0.0 {
+        return Err(GCodeError::new("Arc R radius must be non-zero"));
+    }
+    let dx = end[0] - start[0];
+    let dy = end[1] - start[1];
+    let d2 = dx * dx + dy * dy;
+    if d2 <= 1.0e-12 {
+        return Err(GCodeError::new("Full-circle G2/G3 arcs require I/J offsets, not R"));
+    }
+    let mut h_x2_div_d = 4.0 * radius * radius - d2;
+    if h_x2_div_d < 0.0 {
+        if h_x2_div_d > -1.0e-6 {
+            h_x2_div_d = 0.0;
+        } else {
+            return Err(GCodeError::new("Arc endpoint further than 2*R"));
+        }
+    }
+    let mut h = h_x2_div_d.sqrt() / d2.sqrt();
+    if clockwise ^ (radius < 0.0) {
+        h = -h;
+    }
+    Ok([0.5 * (dx - dy * h), 0.5 * (dy + dx * h)])
+}
+
+fn reconstruct_extended_line(canonical_cmd: &str, gcmd: &GCodeCommand) -> String {
+    if gcmd.params.is_empty() {
+        return canonical_cmd.to_string();
+    }
+    let mut keys: Vec<&String> = gcmd.params.keys().collect();
+    keys.sort();
+    let mut out = String::from(canonical_cmd);
+    for k in keys {
+        if let Some(v) = gcmd.params.get(k) {
+            out.push(' ');
+            out.push_str(k);
+            out.push('=');
+            if v.is_empty() {
+                out.push_str("\"\"");
+            } else if v.contains(char::is_whitespace) || v.contains(';') || v.contains('"') {
+                out.push('"');
+                for ch in v.chars() {
+                    if ch != '"' {
+                        out.push(ch);
+                    }
+                }
+                out.push('"');
+            } else {
+                out.push_str(v);
+            }
+        }
+    }
+    out
+}
+
+fn template_val_as_i64(v: &TemplateValue) -> Option<i64> {
+    match v {
+        TemplateValue::Int(i) => Some(*i),
+        TemplateValue::Float(f) if f.is_finite() => Some(*f as i64),
+        TemplateValue::Bool(b) => Some(i64::from(*b)),
+        TemplateValue::Str(s) => s.trim().parse::<i64>().ok(),
+        _ => None,
+    }
+}
+
+fn template_val_as_f64(v: &TemplateValue) -> Option<f64> {
+    match v {
+        TemplateValue::Float(f) if f.is_finite() => Some(*f),
+        TemplateValue::Int(i) => Some(*i as f64),
+        TemplateValue::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
+        TemplateValue::Str(s) => s.trim().parse::<f64>().ok().filter(|f| f.is_finite()),
+        _ => None,
+    }
+}
+
+fn format_forwarded_params(gcmd: &GCodeCommand, skip_upper: &[&str]) -> String {
+    let mut keys: Vec<&String> = gcmd
+        .params
+        .keys()
+        .filter(|k| !skip_upper.iter().any(|s| k.eq_ignore_ascii_case(s)))
+        .collect();
+    keys.sort();
+    let mut parts = Vec::with_capacity(keys.len());
+    for k in keys {
+        if let Some(v) = gcmd.params.get(k) {
+            if v.contains(char::is_whitespace) || v.contains(';') {
+                parts.push(format!("{}=\"{}\"", k, v.replace('"', "")));
+            } else {
+                parts.push(format!("{}={}", k, v));
+            }
+        }
+    }
+    parts.join(" ")
+}
+
+fn expand_tilde(raw: &str) -> PathBuf {
+    if let Some(rest) = raw.strip_prefix("~/") {
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    PathBuf::from(raw)
+}
+
+fn collect_gcode_files(root: &Path, cur: &Path, out: &mut Vec<(String, u64)>) {
+    let Ok(entries) = fs::read_dir(cur) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            collect_gcode_files(root, &p, out);
+        } else if p.is_file() {
+            let is_gcode = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| {
+                    matches!(
+                        ext.to_ascii_lowercase().as_str(),
+                        "gcode" | "g" | "gco" | "ufp"
+                    )
+                });
+            if is_gcode {
+                if let (Ok(rel), Ok(meta)) = (p.strip_prefix(root), p.metadata()) {
+                    out.push((rel.display().to_string(), meta.len()));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let d = std::env::temp_dir().join(format!(
+            "k2klippy_gcode_test_{}_{}_{}",
+            label,
+            std::process::id(),
+            seq
+        ));
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn parses_traditional_and_extended_gcode_lines() {
+        let g1 = parse_gcode_line("N42 G01 X12.5 Y-3.25 E0.45 F6000*78 ; rapid move")
+            .unwrap()
+            .unwrap();
+        assert_eq!(g1.command, "G1");
+        assert!(g1.traditional);
+        assert_eq!(g1.get_f64("X").unwrap(), 12.5);
+        assert_eq!(g1.get_f64("Y").unwrap(), -3.25);
+        assert_eq!(g1.get_f64("E").unwrap(), 0.45);
+        assert_eq!(g1.get_f64("F").unwrap(), 6000.0);
+
+        let sub = parse_gcode_line("M107.1").unwrap().unwrap();
+        assert_eq!(sub.command, "M107.1");
+
+        let ext = parse_gcode_line(
+            r#"RESPOND TYPE=command MSG="action:prompt_begin Check; nozzle ready" ; trailing comment"#,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(ext.command, "RESPOND");
+        assert!(!ext.traditional);
+        assert_eq!(ext.get_str("TYPE").unwrap(), "command");
+        assert_eq!(
+            ext.get_str("MSG").unwrap(),
+            "action:prompt_begin Check; nozzle ready"
+        );
+
+        assert!(parse_gcode_line("   ; pure comment").unwrap().is_none());
+    }
+
+    #[test]
+    fn runs_macros_set_gcode_variable_recursion_guard_and_virtual_sdcard_print() {
+        let dir = temp_dir("host");
+        let gcodes_dir = dir.join("gcodes");
+        fs::create_dir_all(&gcodes_dir).unwrap();
+
+        let job_file = gcodes_dir.join("cube.gcode");
+        fs::write(
+            &job_file,
+            "; Test print\n\
+             G90\n\
+             M83\n\
+             G28\n\
+             M73 P25\n\
+             M117 Printing cube\n\
+             SET_PRINT_STATS_INFO TOTAL_LAYER=10 CURRENT_LAYER=1\n\
+             G1 X10 Y10 Z0.2 E1.25 F3000\n\
+             BUMP_COUNTER STEP=3\n\
+             G1 X20 Y20 E2.75 F3000\n\
+             M73 P100\n",
+        )
+        .unwrap();
+
+        let cfg_text = format!(
+            r#"[printer]
+kinematics: none
+max_velocity: 500
+max_accel: 10000
+
+[virtual_sdcard]
+path: {}
+
+[pause_resume]
+[display_status]
+[respond]
+
+[gcode_macro BUMP_COUNTER]
+variable_count: 10
+gcode:
+    {{% set step = params.STEP|default(1)|int %}}
+    {{% set next = count + step %}}
+    SET_GCODE_VARIABLE MACRO=BUMP_COUNTER VARIABLE=count VALUE={{next}}
+    RESPOND TYPE=command MSG="count={{next}}"
+
+[gcode_macro SELF_RECURSE]
+gcode:
+    SELF_RECURSE
+"#,
+            gcodes_dir.display()
+        );
+
+        let cfg = KlipperConfig::parse_str(&cfg_text, None).unwrap();
+        let mut host = GCodeHost::new(cfg).unwrap();
+        host.set_ready();
+
+        let outputs = Arc::new(Mutex::new(Vec::<String>::new()));
+        let outputs_cb = Arc::clone(&outputs);
+        host.add_output_listener(Arc::new(move |line| {
+            outputs_cb.lock().unwrap().push(line.to_string());
+        }));
+
+        // Recursion guard must reject infinite self-recursion cleanly.
+        let err = host.run_script("SELF_RECURSE").unwrap_err();
+        assert!(err.0.contains("recursively"), "unexpected err: {err}");
+
+        // Stream cube.gcode to completion!
+        host.run_script("SDCARD_PRINT_FILE FILENAME=cube.gcode")
+            .expect("run sdcard print");
+
+        let now = monotonic_sec();
+        let ps = host.query_object_status("print_stats", now).unwrap();
+        assert_eq!(ps["state"], "complete");
+        assert_eq!(ps["filename"], "cube.gcode");
+        assert!((ps["filament_used"].as_f64().unwrap() - 4.0).abs() < 1e-6);
+        assert_eq!(ps["info"]["total_layer"], 10);
+        assert_eq!(ps["info"]["current_layer"], 1);
+
+        let macro_status = host
+            .query_object_status("gcode_macro BUMP_COUNTER", now)
+            .unwrap();
+        assert_eq!(macro_status["count"], 13);
+
+        let disp = host.query_object_status("display_status", now).unwrap();
+        assert_eq!(disp["progress"], 1.0);
+        assert_eq!(disp["message"], "Printing cube");
+
+        assert!(outputs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|l| l == "// count=13"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preserves_semicolons_in_m117_m118_late_rename_existing_and_idle_timeout_gcode() {
+        // 1. M117 & M118 must preserve unquoted `;` in rawparams!
+        let m117 = parse_gcode_line("M117 Layer 2/10; ETA 14m").unwrap().unwrap();
+        assert_eq!(m117.command, "M117");
+        assert_eq!(m117.rawparams, "Layer 2/10; ETA 14m");
+
+        let m118 = parse_gcode_line("N7 M118 action:prompt_begin Nozzle; check*31")
+            .unwrap()
+            .unwrap();
+        assert_eq!(m118.command, "M118");
+        assert_eq!(m118.rawparams, "action:prompt_begin Nozzle; check");
+
+        // 2. Late `register_command` after `GCodeHost::new()` must install under `rename_existing`
+        //    without clobbering the `[gcode_macro]` wrapper, and `[idle_timeout] gcode:` must read
+        //    `printer.idle_timeout.idle_timeout` and execute on expiry!
+        let cfg = KlipperConfig::parse_str(
+            r#"[printer]
+kinematics: none
+max_velocity: 300
+max_accel: 3000
+
+[idle_timeout]
+timeout: 1800
+gcode:
+    {% set mins = (printer.idle_timeout.idle_timeout / 60)|round|int %}
+    TURN_OFF_HEATERS
+    M84
+    RESPOND MSG="Idle for {mins} minutes: heaters and motors off"
+
+[gcode_macro SCREWS_TILT_CALCULATE]
+rename_existing: _SCREWS_TILT_CALCULATE_BASE
+gcode:
+    RESPOND TYPE=command MSG="pre_screws_wrapper"
+    _SCREWS_TILT_CALCULATE_BASE
+
+[gcode_macro T0]
+rename_existing: M8800
+gcode:
+    M8800
+    RESPOND TYPE=command MSG="tool_0_macro_done"
+"#,
+            None,
+        )
+        .unwrap();
+
+        let mut host = GCodeHost::new(cfg).unwrap();
+        host.set_ready();
+
+        // Simulate Wave 2 driver/motion commands registered AFTER `GCodeHost::new()`!
+        host.register_command("SCREWS_TILT_CALCULATE", "Driver screws tilt", |h, _| {
+            h.respond_info("driver_screws_base_ran");
+            Ok(())
+        });
+        host.register_command("T0", "Select tool 0", |h, _| {
+            h.respond_info("driver_t0_base_ran");
+            Ok(())
+        });
+
+        let outputs = Arc::new(Mutex::new(Vec::<String>::new()));
+        let outputs_cb = Arc::clone(&outputs);
+        host.add_output_listener(Arc::new(move |line| {
+            outputs_cb.lock().unwrap().push(line.to_string());
+        }));
+
+        host.run_script("M117 Step 1; Warming\nM118 prompt; active\nSCREWS_TILT_CALCULATE\nT0\nG28\nM104 S210")
+            .unwrap();
+
+        let now = monotonic_sec();
+        assert_eq!(
+            host.query_object_status("display_status", now).unwrap()["message"],
+            "Step 1; Warming"
+        );
+        let idle_before = host.query_object_status("idle_timeout", now).unwrap();
+        assert_eq!(idle_before["idle_timeout"], 1800.0);
+        assert_eq!(idle_before["state"], "Ready");
+
+        // Trigger idle expiry at `now + 1805.0`!
+        host.check_idle_timeout(now + 1805.0);
+        let idle_after = host
+            .query_object_status("idle_timeout", now + 1805.0)
+            .unwrap();
+        assert_eq!(idle_after["state"], "Idle");
+        assert_eq!(
+            host.query_object_status("extruder", now + 1805.0).unwrap()["target"],
+            0.0
+        );
+        assert_eq!(
+            host.query_object_status("toolhead", now + 1805.0).unwrap()["homed_axes"],
+            ""
+        );
+
+        let captured = outputs.lock().unwrap().clone();
+        assert!(captured.contains(&"echo: prompt; active".to_string()));
+        assert!(captured.contains(&"// pre_screws_wrapper".to_string()));
+        assert!(captured.contains(&"// driver_screws_base_ran".to_string()));
+        assert!(captured.contains(&"// driver_t0_base_ran".to_string()));
+        assert!(captured.contains(&"// tool_0_macro_done".to_string()));
+        assert!(
+            captured
+                .iter()
+                .any(|l| l.contains("Idle for 30 minutes: heaters and motors off")),
+            "Expected idle_timeout gcode message, got: {:?}",
+            captured
+        );
+    }
+
+    #[test]
+    fn set_velocity_limit_jerk_accel_to_decel_and_m204_parity() {
+        // 1. Default `[printer] max_jerk` when omitted must be 0.0 (`0014:60`).
+        let default_cfg = KlipperConfig::parse_str(
+            r#"[printer]
+kinematics: none
+max_velocity: 400
+max_accel: 5000
+"#,
+            None,
+        )
+        .unwrap();
+        let mut default_host = GCodeHost::new(default_cfg).unwrap();
+        default_host.set_ready();
+        let now = monotonic_sec();
+        let th0 = default_host.query_object_status("toolhead", now).unwrap();
+        assert_eq!(th0["max_jerk"], 0.0);
+
+        let outputs0 = Arc::new(Mutex::new(Vec::<String>::new()));
+        let outputs0_cb = Arc::clone(&outputs0);
+        default_host.add_output_listener(Arc::new(move |line| {
+            outputs0_cb.lock().unwrap().push(line.to_string());
+        }));
+        default_host.run_script("SET_VELOCITY_LIMIT").unwrap();
+        let cap0 = outputs0.lock().unwrap().clone();
+        assert!(cap0.contains(&"// max_velocity: 400.000000".to_string()));
+        assert!(cap0.contains(&"// max_accel: 5000.000000".to_string()));
+        assert!(cap0.contains(&"// minimum_cruise_ratio: 0.500000".to_string()));
+        assert!(cap0.contains(&"// square_corner_velocity: 5.000000".to_string()));
+        assert!(!cap0.iter().any(|l| l.contains("max_jerk:")));
+
+        // 2. Explicit `[printer] max_jerk: 7500000` + `SET_VELOCITY_LIMIT` (`JERK`, `ACCEL_TO_DECEL`,
+        //    atomic validation, no-param query) + `M204` (`S`, `P`+`T`, `SILENT_MODE` `M204.1`).
+        let cfg = KlipperConfig::parse_str(
+            r#"[printer]
+kinematics: corexy
+max_velocity: 800
+max_accel: 30000
+minimum_cruise_ratio: 0.0
+square_corner_velocity: 5.0
+max_jerk: 7500000
+
+[gcode_macro REPORT_JERK]
+gcode:
+    RESPOND TYPE=command MSG="jerk={printer.toolhead.max_jerk|int}"
+
+[gcode_macro M204]
+rename_existing: M204.1
+variable_cap: 0
+gcode:
+    {% if cap|int > 0 %}
+        {% set s = params.S|default(params.P|default(params.T|default(0)))|float %}
+        M204.1 S{[s, cap]|min if s > 0 else cap}
+    {% else %}
+        M204.1 {rawparams}
+    {% endif %}
+"#,
+            None,
+        )
+        .unwrap();
+        let mut host = GCodeHost::new(cfg).unwrap();
+        host.set_ready();
+
+        let outputs = Arc::new(Mutex::new(Vec::<String>::new()));
+        let outputs_cb = Arc::clone(&outputs);
+        host.add_output_listener(Arc::new(move |line| {
+            outputs_cb.lock().unwrap().push(line.to_string());
+        }));
+
+        let th = host.query_object_status("toolhead", now).unwrap();
+        assert_eq!(th["max_jerk"], 7_500_000.0);
+        host.run_script("REPORT_JERK").unwrap();
+        assert!(outputs.lock().unwrap().contains(&"// jerk=7500000".to_string()));
+
+        // No-param `SET_VELOCITY_LIMIT` includes `max_jerk: 7500000.000000` when `max_jerk > 0`.
+        outputs.lock().unwrap().clear();
+        host.run_script("SET_VELOCITY_LIMIT").unwrap();
+        assert!(outputs
+            .lock()
+            .unwrap()
+            .contains(&"// max_jerk: 7500000.000000".to_string()));
+
+        // `SET_VELOCITY_LIMIT ACCEL=... ACCEL_TO_DECEL=... JERK=...` updates limits and ignores `ACCEL_TO_DECEL` quietly.
+        outputs.lock().unwrap().clear();
+        host.run_script("SET_VELOCITY_LIMIT ACCEL=1200 ACCEL_TO_DECEL=600 JERK=5000000")
+            .unwrap();
+        assert!(outputs.lock().unwrap().is_empty());
+        let th2 = host.query_object_status("toolhead", now).unwrap();
+        assert_eq!(th2["max_accel"], 1200.0);
+        assert_eq!(th2["max_jerk"], 5_000_000.0);
+
+        // Standalone `SET_VELOCITY_LIMIT ACCEL_TO_DECEL=600` (OrcaSlicer) validates > 0 without spamming info output.
+        host.run_script("SET_VELOCITY_LIMIT ACCEL_TO_DECEL=600").unwrap();
+        assert!(outputs.lock().unwrap().is_empty());
+        assert!(host.run_script("SET_VELOCITY_LIMIT ACCEL_TO_DECEL=0").is_err());
+
+        // Atomic validation: invalid `JERK=-1` must NOT partially mutate `ACCEL=9999`.
+        assert!(host
+            .run_script("SET_VELOCITY_LIMIT ACCEL=9999 JERK=-1")
+            .is_err());
+        let th3 = host.query_object_status("toolhead", now).unwrap();
+        assert_eq!(th3["max_accel"], 1200.0);
+        assert_eq!(th3["max_jerk"], 5_000_000.0);
+
+        // `M204` (`S`, `P`+`T`, `M204.1` macro cap, and bare `M204`).
+        host.run_script("M204 P4000 T2500").unwrap();
+        assert_eq!(
+            host.query_object_status("toolhead", now).unwrap()["max_accel"],
+            2500.0
+        );
+        host.run_script("SET_GCODE_VARIABLE MACRO=M204 VARIABLE=cap VALUE=1800\nM204 S9000")
+            .unwrap();
+        assert_eq!(
+            host.query_object_status("toolhead", now).unwrap()["max_accel"],
+            1800.0
+        );
+        outputs.lock().unwrap().clear();
+        host.run_script("SET_GCODE_VARIABLE MACRO=M204 VARIABLE=cap VALUE=0\nM204")
+            .unwrap();
+        assert!(outputs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|l| l.contains("Invalid M204 command")));
+    }
+}

@@ -283,7 +283,7 @@ if [ -e /sys/block/zram0/disksize ]; then
     fi
 fi
 
-# 6. Kernel sysctl & eMMC queue tuning
+# 6. Kernel sysctl, eMMC queue tuning, & CPU0 housekeeping / IRQ isolation
 if [ -f /etc/sysctl.d/99-k2-openklipper.conf ]; then
     sysctl -e -p /etc/sysctl.d/99-k2-openklipper.conf >/dev/null 2>&1 || true
 fi
@@ -291,6 +291,33 @@ if [ -w /sys/block/mmcblk0/queue/scheduler ] \
         && grep -qw none /sys/block/mmcblk0/queue/scheduler 2>/dev/null; then
     echo none > /sys/block/mmcblk0/queue/scheduler 2>/dev/null || true
 fi
+# Steer default IRQ affinity, unbound kernel workqueues, RCU nocb kthreads,
+# and non-MCU I/O interrupts to CPU0 (mask 1) so CPU1 stays isolated for
+# real-time Klipper / k2chelper step generation (k2chelper steers ttyS2/ttyS3 to CPU1).
+if [ -w /proc/irq/default_smp_affinity ]; then
+    echo 1 > /proc/irq/default_smp_affinity 2>/dev/null || true
+fi
+for _wq in /sys/devices/virtual/workqueue/*/cpumask; do
+    [ -w "$_wq" ] && echo 1 > "$_wq" 2>/dev/null || true
+done
+if [ -r /proc/interrupts ]; then
+    for _irq in $(awk '/(ehci_hcd|ohci_hcd|mmc|sunxi-mmc|display|eth|brcmf|uart5|ttyS5)/ { sub(/:$/, "", $1); if ($1 ~ /^[0-9]+$/) print $1 }' /proc/interrupts 2>/dev/null); do
+        if [ -w "/proc/irq/$_irq/smp_affinity" ]; then
+            echo 1 > "/proc/irq/$_irq/smp_affinity" 2>/dev/null || true
+        fi
+    done
+fi
+for _pcomm in /proc/[0-9]*/comm; do
+    [ -r "$_pcomm" ] || continue
+    read -r _cname < "$_pcomm" 2>/dev/null || continue
+    case "$_cname" in
+        rcuo*)
+            _rpid=${_pcomm#/proc/}
+            _rpid=${_rpid%/comm}
+            taskset -p 0x1 "$_rpid" >/dev/null 2>&1 || true
+            ;;
+    esac
+done
 
 # 7. Hostname & loopback networking (auto-derive k2/k2pro/k2plus from board model
 #    unless the user has customized /etc/hostname in /overlay/k2os/upper/hostname)

@@ -11,209 +11,310 @@ environment to authenticate via sshpass -e.
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 
+# Pure POSIX /bin/sh + BusyBox remote audit (zero remote Python required on K2OS).
 REMOTE_AUDIT = r"""
-python3 - <<'PY'
-import glob, json, os, re, subprocess, time, urllib.request
+PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+export PATH
+sec() { printf '\n<<<OKL_AUDIT:%s>>>\n' "$1"; }
 
-def sh(cmd):
-    try:
-        return subprocess.check_output(cmd, shell=True, stderr=subprocess.DEVNULL, text=True).strip()
-    except Exception:
-        return ""
-
-def read_text(path):
-    try:
-        with open(path) as f:
-            return f.read()
-    except Exception:
-        return ""
-
-out = {}
-
-# Detect Phase 3 (ID=k2os) vs Phase 1 (OpenWrt)
-os_rel = read_text("/etc/os-release")
-m_id = re.search(r'^ID="?([^"\n]+)"?', os_rel, re.M)
-m_pretty = re.search(r'^PRETTY_NAME="?([^"\n]+)"?', os_rel, re.M)
-out["os_id"] = m_id.group(1) if m_id else "openwrt"
-out["os_pretty"] = m_pretty.group(1) if m_pretty else "OpenWrt"
-out["is_phase3"] = (out["os_id"] == "k2os")
-out["pid1"] = read_text("/proc/1/comm").strip()
-
-cmdline = read_text("/proc/cmdline").strip()
-m_root = re.search(r"\broot=(/dev/mmcblk0p([67]))\b", cmdline)
-out["active_root_dev"] = m_root.group(1) if m_root else "unknown"
-out["active_slot"] = "A" if (m_root and m_root.group(2) == "6") else ("B" if (m_root and m_root.group(2) == "7") else "unknown")
-
-out["model"] = sh("get_sn_mac.sh model") or "unknown"
-out["board"] = sh("get_sn_mac.sh board") or "unknown"
-out["structure_version"] = sh("get_sn_mac.sh structure_version") or "unknown"
-out["firmware"] = sh("fw_printenv -n version") or "unknown"
-out["boot_normal"] = sh("fw_printenv -n boot_normal")
-out["boot_safe"] = sh("fw_printenv -n boot_safe")
-out["boot_partition"] = sh("fw_printenv -n boot_partition") or "unknown"
-out["root_partition"] = sh("fw_printenv -n root_partition") or "unknown"
-out["kernel"] = sh("uname -a")
-out["uptime"] = sh("uptime")
-
-rel_path = "/etc/k2-openklipper-image-release"
-if os.path.isfile(rel_path):
-    out["image_release"] = " ".join(l.strip() for l in read_text(rel_path).splitlines() if l.strip())
-else:
-    out["image_release"] = ""
-
-# Memory / swap / thermal / CPU / eMMC / fork-rate (2s sample)
-meminfo = {}
-for ln in read_text("/proc/meminfo").splitlines():
-    parts = ln.split()
-    if len(parts) >= 2:
-        meminfo[parts[0].rstrip(":")] = int(parts[1])
-out["mem_total_mb"] = meminfo.get("MemTotal", 0) // 1024
-out["mem_avail_mb"] = meminfo.get("MemAvailable", 0) // 1024
-out["swap_total_mb"] = meminfo.get("SwapTotal", 0) // 1024
-out["swap_used_mb"] = (meminfo.get("SwapTotal", 0) - meminfo.get("SwapFree", 0)) // 1024
-out["zram_algo"] = read_text("/sys/block/zram0/comp_algorithm").strip()
-
-soc_raw = read_text("/sys/class/thermal/thermal_zone0/temp").strip()
-out["soc_temp_c"] = round(int(soc_raw) / 1000.0, 1) if soc_raw.isdigit() else None
-freq_raw = read_text("/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq").strip()
-out["cpu_mhz"] = int(freq_raw) // 1000 if freq_raw.isdigit() else None
-mmcstat = read_text("/sys/block/mmcblk0/stat").split()
-out["emmc_writes"] = int(mmcstat[4]) if len(mmcstat) > 6 else None
-
-def read_procs():
-    for ln in read_text("/proc/stat").splitlines():
-        if ln.startswith("processes "):
-            return int(ln.split()[1])
-    return None
-
-p1 = read_procs()
-if p1 is not None:
-    time.sleep(2.0)
-    p2 = read_procs()
-    out["forks_per_sec"] = round((p2 - p1) / 2.0, 1) if p2 is not None else None
-else:
-    out["forks_per_sec"] = None
-
-# Free disk space
-st_udisk = os.statvfs("/mnt/UDISK") if os.path.exists("/mnt/UDISK") else None
-out["udisk_free_mb"] = int((st_udisk.f_bavail * st_udisk.f_frsize) / (1024 * 1024)) if st_udisk else -1
-st_ovl = os.statvfs("/overlay") if os.path.exists("/overlay") else None
-out["overlay_free_mb"] = int((st_ovl.f_bavail * st_ovl.f_frsize) / (1024 * 1024)) if st_ovl else -1
-
-# Print state & Moonraker health
-print_state = "unknown"
-mr_info = {}
-for port in (7126, 7125):
-    try:
-        u = f"http://127.0.0.1:{port}/printer/objects/query?print_stats"
-        data = json.load(urllib.request.urlopen(u, timeout=2))
-        print_state = data["result"]["status"]["print_stats"]["state"]
-        si = json.load(urllib.request.urlopen(f"http://127.0.0.1:{port}/server/info", timeout=2))["result"]
-        mr_info = {
-            "version": si.get("moonraker_version"),
-            "klippy_state": si.get("klippy_state"),
-            "ws_count": si.get("websocket_count"),
-            "warnings": si.get("warnings", []),
-            "failed_components": si.get("failed_components", []),
-        }
-        break
-    except Exception:
-        pass
-out["print_state"] = print_state
-out["moonraker"] = mr_info
-ui_4409_ok = False
-if out["is_phase3"]:
-    try:
-        with urllib.request.urlopen("http://127.0.0.1:4409/", timeout=2) as r_ui:
-            ui_4409_ok = (r_ui.status == 200)
-    except Exception:
-        pass
-out["ui_4409_ok"] = ui_4409_ok
-
-# Installed K2-OpenKlipper version
-for vp in ("/opt/k2-openklipper/VERSION", "/mnt/UDISK/k2-mainline-20260729-v62/VERSION"):
-    if os.path.isfile(vp):
-        out["okl_installed"] = read_text(vp).strip()
-        break
-else:
-    out["okl_installed"] = "none"
-
-# Bed mesh deviation from active SAVE_CONFIG
-mesh_range = None
-for p in ("/mnt/UDISK/printer_data_mainline/config/printer.cfg", "/mnt/UDISK/printer_data/config/printer.cfg"):
-    if not os.path.isfile(p):
-        continue
-    txt = read_text(p)
-    m = re.search(r"#\*# \[bed_mesh default\].*?#\*# points =\n((?:#\*#[ \t]+[-\d., \t]+\n)+)", txt, re.S)
-    if m:
-        vals = [float(x) for x in re.findall(r"[-+]?\d+\.\d+", m.group(1))]
-        if vals:
-            mesh_range = {"source": p, "min": round(min(vals), 3), "max": round(max(vals), 3), "span": round(max(vals) - min(vals), 3)}
-            break
-out["bed_mesh_range"] = mesh_range
-
-# Network & cameras (BusyBox ip + iproute2 compatible)
-out["net_brief"] = sh("ip -4 -o addr show | awk '$2 ~ /^(eth0|wlan0)$/ { print $2, $4 }'")
-out["wlan_ssid"] = ""
-m_ssid = re.search(r"SSID:\s*(.+)", sh("iw dev wlan0 link"))
-if m_ssid:
-    out["wlan_ssid"] = m_ssid.group(1).strip()
-out["cameras"] = sorted(os.listdir("/dev/v4l/by-id")) if os.path.isdir("/dev/v4l/by-id") else []
-
-# Phase 3 s6 services, k2busd, and IRQ affinity
-s6_services = {}
-if os.path.isdir("/run/service"):
-    for name in sorted(os.listdir("/run/service")):
-        if name.startswith("."):
-            continue
-        p = os.path.join("/run/service", name)
-        if os.path.isdir(p):
-            st = sh(f"s6-svstat {p}")
-            s6_services[name] = "up" if st.startswith("up ") else ("down" if st.startswith("down ") else st)
-out["s6_services"] = s6_services
-out["k2busd_ping"] = sh("/usr/bin/k2busd ctl --socket /var/run/k2busd.sock ping") if os.path.exists("/var/run/k2busd.sock") else ""
-
-irq_aff = {}
-for ln in read_text("/proc/interrupts").splitlines():
-    m = re.match(r"^\s*(\d+):.*\s(ttyS2|ttyS3|ttyS5|eth0|sunxi-mmc)\s*$", ln)
-    if m:
-        irq, name = m.group(1), m.group(2)
-        aff = read_text(f"/proc/irq/{irq}/smp_affinity").strip()
-        irq_aff[f"{name}(irq{irq})"] = aff
-out["irq_affinity"] = irq_aff
-
-# Creality daemons check
-ps_out = sh("ps w")
-daemons = []
-for name in ("app-server", "web-server", "wifi-server", "master-server", "upgrade-server", "Monitor", "display-server", "audio-server", "webrtc"):
-    for line in ps_out.splitlines():
-        if "webrtc_local" in line or "grep" in line:
-            continue
-        if re.search(r"(^|/)%s(\s|$)" % re.escape(name), line):
-            daemons.append(name)
-            break
-out["creality_daemons_running"] = daemons
-out["hosts_sinkhole"] = "BEGIN K2-OPENKLIPPER SINKHOLE" in read_text("/etc/hosts")
-
-# Dropbear SSH key state
-key_pat = re.compile(
-    r"^\s*(?:ssh-(?:ed25519|rsa|dss)|ecdsa-sha2-nistp(?:256|384|521)|"
-    r"sk-(?:ssh-ed25519|ecdsa-sha2-nistp256)@openssh\.com)\s+[A-Za-z0-9+/=]+"
-)
-ak_count = 0
-for line in read_text("/etc/dropbear/authorized_keys").splitlines():
-    s = line.strip()
-    if s and not s.startswith("#") and key_pat.match(s):
-        ak_count += 1
-out["ssh_authorized_keys"] = ak_count
-
-print(json.dumps(out, indent=2))
-PY
+sec OS_RELEASE
+cat /etc/os-release 2>/dev/null || true
+sec PID1
+cat /proc/1/comm 2>/dev/null || true
+sec CMDLINE
+cat /proc/cmdline 2>/dev/null || true
+sec IDENTITY
+printf 'model=%s\n' "$(get_sn_mac.sh model 2>/dev/null || true)"
+printf 'board=%s\n' "$(get_sn_mac.sh board 2>/dev/null || true)"
+printf 'structure_version=%s\n' "$(get_sn_mac.sh structure_version 2>/dev/null || true)"
+sec UBOOT
+printf 'firmware=%s\n' "$(fw_printenv -n version 2>/dev/null || true)"
+printf 'boot_normal=%s\n' "$(fw_printenv -n boot_normal 2>/dev/null || true)"
+printf 'boot_safe=%s\n' "$(fw_printenv -n boot_safe 2>/dev/null || true)"
+printf 'boot_partition=%s\n' "$(fw_printenv -n boot_partition 2>/dev/null || true)"
+printf 'root_partition=%s\n' "$(fw_printenv -n root_partition 2>/dev/null || true)"
+sec KERNEL
+uname -a 2>/dev/null || true
+sec UPTIME
+uptime 2>/dev/null || true
+sec IMAGE_RELEASE
+cat /etc/k2-openklipper-image-release 2>/dev/null || true
+sec MEMINFO
+cat /proc/meminfo 2>/dev/null || true
+sec ZRAM_ALGO
+cat /sys/block/zram0/comp_algorithm 2>/dev/null || true
+sec SOC_TEMP
+cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null || true
+sec CPU_FREQ
+cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq 2>/dev/null || true
+sec MMC_STAT
+cat /sys/block/mmcblk0/stat 2>/dev/null || true
+sec FORKS
+p1=$(awk '/^processes / {print $2}' /proc/stat 2>/dev/null || true)
+if [ -n "$p1" ]; then
+  sleep 2
+  p2=$(awk '/^processes / {print $2}' /proc/stat 2>/dev/null || true)
+  printf '%s %s\n' "$p1" "$p2"
+fi
+sec DF_SPACE
+if [ -d /mnt/UDISK ]; then
+  df -Pk /mnt/UDISK 2>/dev/null | awk 'NR==2 {print "udisk_kb=" $4}'
+fi
+if [ -d /overlay ]; then
+  df -Pk /overlay 2>/dev/null | awk 'NR==2 {print "overlay_kb=" $4}'
+fi
+sec MR_7126_PS
+wget -T 2 -qO- "http://127.0.0.1:7126/printer/objects/query?print_stats" 2>/dev/null || true
+sec MR_7126_INFO
+wget -T 2 -qO- "http://127.0.0.1:7126/server/info" 2>/dev/null || true
+sec MR_7125_PS
+wget -T 2 -qO- "http://127.0.0.1:7125/printer/objects/query?print_stats" 2>/dev/null || true
+sec MR_7125_INFO
+wget -T 2 -qO- "http://127.0.0.1:7125/server/info" 2>/dev/null || true
+sec UI_4409
+if wget -T 2 -qO /dev/null "http://127.0.0.1:4409/" 2>/dev/null; then
+  echo 1
+else
+  echo 0
+fi
+sec OKL_VERSION
+for vp in /opt/k2-openklipper/VERSION /mnt/UDISK/k2-mainline-20260729-v62/VERSION; do
+  if [ -f "$vp" ]; then
+    cat "$vp"
+    break
+  fi
+done
+sec BED_MESH
+for p in /mnt/UDISK/printer_data_mainline/config/printer.cfg /mnt/UDISK/printer_data/config/printer.cfg; do
+  if [ -f "$p" ]; then
+    printf 'SOURCE:%s\n' "$p"
+    grep '^#\*#' "$p" 2>/dev/null || true
+    break
+  fi
+done
+sec NET_BRIEF
+ip -4 -o addr show 2>/dev/null | awk '$2 ~ /^(eth0|wlan0)$/ { print $2, $4 }'
+sec WLAN_LINK
+iw dev wlan0 link 2>/dev/null || true
+sec CAMERAS
+if [ -d /dev/v4l/by-id ]; then
+  ls -1 /dev/v4l/by-id 2>/dev/null || true
+fi
+sec S6_SERVICES
+if [ -d /run/service ]; then
+  for p in /run/service/*; do
+    [ -d "$p" ] || continue
+    name=$(basename "$p")
+    case "$name" in .*) continue ;; esac
+    st=$(s6-svstat "$p" 2>/dev/null || echo "")
+    printf '%s:%s\n' "$name" "$st"
+  done
+fi
+sec K2BUSD_PING
+if [ -S /var/run/k2busd.sock ]; then
+  /usr/bin/k2busd ctl --socket /var/run/k2busd.sock ping 2>/dev/null || true
+fi
+sec IRQ_AFFINITY
+while IFS= read -r ln; do
+  case "$ln" in
+    *" ttyS2"|*" ttyS3"|*" ttyS5"|*" eth0"|*" sunxi-mmc")
+      irq=$(printf '%s\n' "$ln" | awk -F: '{gsub(/^[ \t]+/, "", $1); print $1}')
+      dev=$(printf '%s\n' "$ln" | awk '{print $NF}')
+      aff=$(cat "/proc/irq/$irq/smp_affinity" 2>/dev/null || true)
+      printf '%s(irq%s)=%s\n' "$dev" "$irq" "$aff"
+      ;;
+  esac
+done < /proc/interrupts 2>/dev/null || true
+sec PS_W
+ps w 2>/dev/null || true
+sec HOSTS_SINKHOLE
+if grep -q 'BEGIN K2-OPENKLIPPER SINKHOLE' /etc/hosts 2>/dev/null; then
+  echo 1
+else
+  echo 0
+fi
+sec SSH_KEYS
+if [ -r /etc/dropbear/authorized_keys ]; then
+  awk '/^[ \t]*(ssh-(ed25519|rsa|dss)|ecdsa-sha2-nistp(256|384|521)|sk-(ssh-ed25519|ecdsa-sha2-nistp256)@openssh\.com)[ \t]+[A-Za-z0-9+\/=]+/ {c++} END {print c+0}' /etc/dropbear/authorized_keys
+else
+  echo 0
+fi
+sec END
 """
+
+
+def parse_remote_audit(raw: str) -> dict:
+    sections: dict[str, str] = {}
+    parts = re.split(r"(?:^|\n)<<<OKL_AUDIT:([A-Z0-9_]+)>>>\n", raw)
+    for idx in range(1, len(parts) - 1, 2):
+        sections[parts[idx]] = parts[idx + 1]
+
+    out: dict = {}
+    os_rel = sections.get("OS_RELEASE", "")
+    m_id = re.search(r'^ID="?([^"\n]+)"?', os_rel, re.M)
+    m_pretty = re.search(r'^PRETTY_NAME="?([^"\n]+)"?', os_rel, re.M)
+    out["os_id"] = m_id.group(1) if m_id else "openwrt"
+    out["os_pretty"] = m_pretty.group(1) if m_pretty else "OpenWrt"
+    out["is_phase3"] = out["os_id"] == "k2os"
+    out["pid1"] = sections.get("PID1", "").strip()
+
+    cmdline = sections.get("CMDLINE", "").strip()
+    m_root = re.search(r"\broot=(/dev/mmcblk0p([67]))\b", cmdline)
+    out["active_root_dev"] = m_root.group(1) if m_root else "unknown"
+    out["active_slot"] = (
+        "A" if (m_root and m_root.group(2) == "6")
+        else ("B" if (m_root and m_root.group(2) == "7") else "unknown")
+    )
+
+    ident = {}
+    for ln in sections.get("IDENTITY", "").splitlines():
+        if "=" in ln:
+            k, v = ln.split("=", 1)
+            ident[k.strip()] = v.strip()
+    out["model"] = ident.get("model") or "unknown"
+    out["board"] = ident.get("board") or "unknown"
+    out["structure_version"] = ident.get("structure_version") or "unknown"
+
+    uboot = {}
+    for ln in sections.get("UBOOT", "").splitlines():
+        if "=" in ln:
+            k, v = ln.split("=", 1)
+            uboot[k.strip()] = v.strip()
+    out["firmware"] = uboot.get("firmware") or "unknown"
+    out["boot_normal"] = uboot.get("boot_normal", "")
+    out["boot_safe"] = uboot.get("boot_safe", "")
+    out["boot_partition"] = uboot.get("boot_partition") or "unknown"
+    out["root_partition"] = uboot.get("root_partition") or "unknown"
+    out["kernel"] = sections.get("KERNEL", "").strip()
+    out["uptime"] = sections.get("UPTIME", "").strip()
+    out["image_release"] = " ".join(
+        ln.strip() for ln in sections.get("IMAGE_RELEASE", "").splitlines() if ln.strip()
+    )
+
+    meminfo: dict[str, int] = {}
+    for ln in sections.get("MEMINFO", "").splitlines():
+        toks = ln.split()
+        if len(toks) >= 2 and toks[1].isdigit():
+            meminfo[toks[0].rstrip(":")] = int(toks[1])
+    out["mem_total_mb"] = meminfo.get("MemTotal", 0) // 1024
+    out["mem_avail_mb"] = meminfo.get("MemAvailable", 0) // 1024
+    out["swap_total_mb"] = meminfo.get("SwapTotal", 0) // 1024
+    out["swap_used_mb"] = (meminfo.get("SwapTotal", 0) - meminfo.get("SwapFree", 0)) // 1024
+    out["zram_algo"] = sections.get("ZRAM_ALGO", "").strip()
+
+    soc_raw = sections.get("SOC_TEMP", "").strip()
+    out["soc_temp_c"] = round(int(soc_raw) / 1000.0, 1) if soc_raw.isdigit() else None
+    freq_raw = sections.get("CPU_FREQ", "").strip()
+    out["cpu_mhz"] = int(freq_raw) // 1000 if freq_raw.isdigit() else None
+    mmcstat = sections.get("MMC_STAT", "").split()
+    out["emmc_writes"] = int(mmcstat[4]) if (len(mmcstat) > 6 and mmcstat[4].isdigit()) else None
+
+    forks_toks = sections.get("FORKS", "").split()
+    if len(forks_toks) == 2 and forks_toks[0].isdigit() and forks_toks[1].isdigit():
+        out["forks_per_sec"] = round((int(forks_toks[1]) - int(forks_toks[0])) / 2.0, 1)
+    else:
+        out["forks_per_sec"] = None
+
+    udisk_free_mb = -1
+    overlay_free_mb = -1
+    for ln in sections.get("DF_SPACE", "").splitlines():
+        if ln.startswith("udisk_kb=") and ln.split("=", 1)[1].strip().isdigit():
+            udisk_free_mb = int(ln.split("=", 1)[1].strip()) // 1024
+        elif ln.startswith("overlay_kb=") and ln.split("=", 1)[1].strip().isdigit():
+            overlay_free_mb = int(ln.split("=", 1)[1].strip()) // 1024
+    out["udisk_free_mb"] = udisk_free_mb
+    out["overlay_free_mb"] = overlay_free_mb
+
+    print_state = "unknown"
+    mr_info: dict = {}
+    for port in ("7126", "7125"):
+        ps_raw = sections.get(f"MR_{port}_PS", "").strip()
+        si_raw = sections.get(f"MR_{port}_INFO", "").strip()
+        if not ps_raw or not si_raw:
+            continue
+        try:
+            data = json.loads(ps_raw)
+            print_state = data["result"]["status"]["print_stats"]["state"]
+            si = json.loads(si_raw)["result"]
+            mr_info = {
+                "version": si.get("moonraker_version"),
+                "klippy_state": si.get("klippy_state"),
+                "ws_count": si.get("websocket_count"),
+                "warnings": si.get("warnings", []),
+                "failed_components": si.get("failed_components", []),
+            }
+            break
+        except Exception:
+            continue
+    out["print_state"] = print_state
+    out["moonraker"] = mr_info
+    out["ui_4409_ok"] = (sections.get("UI_4409", "").strip() == "1") if out["is_phase3"] else False
+    out["okl_installed"] = sections.get("OKL_VERSION", "").strip() or "none"
+
+    mesh_range = None
+    bm_lines = sections.get("BED_MESH", "").splitlines()
+    if bm_lines and bm_lines[0].startswith("SOURCE:"):
+        src_p = bm_lines[0].split(":", 1)[1].strip()
+        bm_txt = "\n".join(bm_lines[1:]) + "\n"
+        m = re.search(r"#\*# \[bed_mesh default\].*?#\*# points =\n((?:#\*#[ \t]+[-\d., \t]+\n)+)", bm_txt, re.S)
+        if m:
+            vals = [float(x) for x in re.findall(r"[-+]?\d+\.\d+", m.group(1))]
+            if vals:
+                mesh_range = {
+                    "source": src_p,
+                    "min": round(min(vals), 3),
+                    "max": round(max(vals), 3),
+                    "span": round(max(vals) - min(vals), 3),
+                }
+    out["bed_mesh_range"] = mesh_range
+
+    out["net_brief"] = sections.get("NET_BRIEF", "").strip()
+    m_ssid = re.search(r"SSID:\s*(.+)", sections.get("WLAN_LINK", ""))
+    out["wlan_ssid"] = m_ssid.group(1).strip() if m_ssid else ""
+    out["cameras"] = sorted(ln.strip() for ln in sections.get("CAMERAS", "").splitlines() if ln.strip())
+
+    s6_services: dict[str, str] = {}
+    for ln in sections.get("S6_SERVICES", "").splitlines():
+        if ":" in ln:
+            name, st = ln.split(":", 1)
+            st = st.strip()
+            s6_services[name.strip()] = "up" if st.startswith("up ") else ("down" if st.startswith("down ") else st)
+    out["s6_services"] = s6_services
+    out["k2busd_ping"] = sections.get("K2BUSD_PING", "").strip()
+
+    irq_aff: dict[str, str] = {}
+    for ln in sections.get("IRQ_AFFINITY", "").splitlines():
+        if "=" in ln:
+            k, v = ln.split("=", 1)
+            irq_aff[k.strip()] = v.strip()
+    out["irq_affinity"] = irq_aff
+
+    ps_out = sections.get("PS_W", "")
+    daemons = []
+    for name in (
+        "app-server", "web-server", "wifi-server", "master-server",
+        "upgrade-server", "Monitor", "display-server", "audio-server", "webrtc",
+    ):
+        for line in ps_out.splitlines():
+            if "webrtc_local" in line or "grep" in line:
+                continue
+            if re.search(r"(^|/)%s(\s|$)" % re.escape(name), line):
+                daemons.append(name)
+                break
+    out["creality_daemons_running"] = daemons
+    out["klipper_process"] = (
+        "k2klippy" if "k2klippy" in ps_out
+        else ("klippy.py" if "klippy.py" in ps_out else "none")
+    )
+    out["hosts_sinkhole"] = sections.get("HOSTS_SINKHOLE", "").strip() == "1"
+    ak_raw = sections.get("SSH_KEYS", "").strip()
+    out["ssh_authorized_keys"] = int(ak_raw) if ak_raw.isdigit() else 0
+    return out
 
 
 def ssh_base_cmd(host: str, user: str, port: int) -> list[str]:
@@ -256,10 +357,7 @@ def query_printer(host: str, user: str, port: int) -> dict:
             f"Hint: configure SSH key auth or export K2_PASSWORD=<root-password>.\n"
             f"{res.stderr.strip()}"
         )
-    try:
-        return json.loads(res.stdout)
-    except json.JSONDecodeError as e:
-        sys.exit(f"ERROR: failed to parse audit JSON: {e}\nRaw output:\n{res.stdout}")
+    return parse_remote_audit(res.stdout)
 
 
 def print_report(info: dict, host: str) -> None:

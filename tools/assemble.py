@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Assemble the K2-OpenKlipper runtime application tree (/opt/k2-openklipper).
 
-Combines upstream Klipper + patches/klipper + k2-extras + c_helper.so,
-Hark Mainsail, Klipper configs, the 6 static ARMv7 Rust binaries
-(k2busd, k2cam, k2gcode, k2pa, k2raker, k2vision), and the 2 ARMv7 Rust
-CFFI shared libraries (libk2fast.so, libk2prtouch.so). Works both locally
-and inside a read-only Nix sandbox.
+Combines Hark Mainsail, Klipper configs, the 8 static ARMv7 Rust applets
+dispatched through k2bin (k2busd, k2cam, k2gcode, k2init, k2klippy, k2pa,
+k2raker, k2vision), and — unless --no-python-klippy is passed — upstream
+Klipper + patches/klipper + k2-extras + c_helper.so + CFFI shared libraries
+(libk2fast.so, libk2prtouch.so) for host Python parity tests. Works both
+locally and inside a read-only Nix sandbox.
 """
 
 import argparse
@@ -23,7 +24,7 @@ ROOT_FILES = (
     "COPYING",
 )
 
-NATIVE_BINS = ("k2busd", "k2cam", "k2gcode", "k2pa", "k2raker", "k2vision")
+NATIVE_BINS = ("k2busd", "k2cam", "k2gcode", "k2init", "k2klippy", "k2pa", "k2raker", "k2vision")
 NATIVE_LIBS = (
     ("k2fast", "libk2fast.so"),
     ("k2prtouch", "libk2prtouch.so"),
@@ -235,6 +236,11 @@ def main() -> int:
         action="store_true",
         help="Retain chelper/*.c and *.h alongside prebuilt c_helper.so (for C-vs-Rust parity tests)",
     )
+    ap.add_argument(
+        "--no-python-klippy",
+        action="store_true",
+        help="Omit Python klippy/ and CFFI shared libraries (pure-Rust k2klippy runtime bundle)",
+    )
     args = ap.parse_args()
 
     src_root = Path(args.source_root).resolve()
@@ -287,27 +293,28 @@ def main() -> int:
         elif bins_dir and (bins_dir / bname).is_file():
             install_binary((bins_dir / bname).resolve(), dst)
 
-    libs_dir = Path(args.libs_dir).resolve() if args.libs_dir else None
-    for ldir, lname in NATIVE_LIBS:
-        explicit = getattr(args, f"{ldir}_lib")
-        resolved = (
-            Path(explicit).resolve()
-            if explicit
-            else ((libs_dir / lname).resolve() if libs_dir and (libs_dir / lname).is_file() else None)
-        )
-        install_binary(resolved, out_dir / ldir / lname)
-
-    k2_extras = Path(args.k2_extras).resolve() if args.k2_extras else (src_root / "k2-extras")
-    c_helper = Path(args.c_helper).resolve() if args.c_helper else None
     klipper_ver = args.klipper_version or detect_klipper_version(src_root)
-    assemble_klippy(
-        src_root,
-        out_dir,
-        k2_extras,
-        c_helper,
-        klipper_ver,
-        keep_chelper_c_sources=args.keep_chelper_c_sources,
-    )
+    if not args.no_python_klippy:
+        libs_dir = Path(args.libs_dir).resolve() if args.libs_dir else None
+        for ldir, lname in NATIVE_LIBS:
+            explicit = getattr(args, f"{ldir}_lib")
+            resolved = (
+                Path(explicit).resolve()
+                if explicit
+                else ((libs_dir / lname).resolve() if libs_dir and (libs_dir / lname).is_file() else None)
+            )
+            install_binary(resolved, out_dir / ldir / lname)
+
+        k2_extras = Path(args.k2_extras).resolve() if args.k2_extras else (src_root / "k2-extras")
+        c_helper = Path(args.c_helper).resolve() if args.c_helper else None
+        assemble_klippy(
+            src_root,
+            out_dir,
+            k2_extras,
+            c_helper,
+            klipper_ver,
+            keep_chelper_c_sources=args.keep_chelper_c_sources,
+        )
 
     if not args.skip_k2plus_regen:
         k2plus_gen = src_root / "tools" / "k2plus" / "make_k2plus_cfg.py"

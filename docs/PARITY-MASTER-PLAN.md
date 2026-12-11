@@ -9,7 +9,7 @@ against:
 - Live K2 Plus stock firmware `1.1.8.0` (`F008_CR0CN240319C13`)
 
 Baseline commit: `88fd1c7` (`0.4.25-alpha.1`).
-Current deployed state: Phase 3 K2OS (`47.9 MiB` `zstd` SquashFS / `60.6 MiB` USB OTA `.img`, 198 Cargo tests across 10 Rust crates + 592 Python/OS/kernel/OTA unit tests + 16 ARMv7 QEMU integration checks green).
+Current deployed state: **100% Zero-Python Pure-Rust K2OS** (**`29.8 MiB`** `zstd -19` SquashFS / `76 MiB` uncompressed / **`14` `/nix/store` paths** / **`42.5 MiB`** USB OTA `.img` — `0` Python, `0` Bash, `0` OpenSSL, `0` `s6`/`execline`, `0` `nginx`, `0` `iproute2`, `0` `sqlite`; single `~9.0 MiB` static ARMv7 musl `k2bin` across 12 Rust crates; **`293` Cargo tests + `593` Python/OS/kernel/OTA reference unit tests + `16` ARMv7 Linux `6.18.64` QEMU Zero-Python system integration checks + live K2 Plus multi-bus hardware verification green**).
 Verification printer: K2 Plus (`F008` / `CR0CN240319C13`, stock FW `1.1.8.0`).
 
 ### Progress Summary
@@ -287,40 +287,22 @@ of [`Jacob10383/k2-plus-custom-firmware`](https://github.com/Jacob10383/k2-plus-
 
 ---
 
-## Architecture Note: Rust Rewrite Assessment
+## Architecture Note: 100% Zero-Python Pure-Rust Firmware (`k2bin`)
 
-Measured on live K2 Plus (`192.168.1.146`, dual-core ARMv7, `483 MiB` usable DRAM, **`~410+ MiB`
-available**, `47.9 MiB` `zstd -19` SquashFS / `60.6 MiB` USB OTA `.img`):
+Measured on live K2 Plus (`192.168.1.146`, dual-core ARMv7 Cortex-A7 @ `1.2 GHz`, `483 MiB` usable DRAM, **`~399 MiB` (`82.5%`) free RAM** alongside **`~51.8 MiB` `mlockall`-pinned** real-time pages, `0` swap used, **`29.8 MiB`** `zstd -19` SquashFS / **`14` `/nix/store` paths** / **`42.5 MiB`** USB OTA `.img`):
 
-- **10-Crate Pure-Rust Workspace (`198` Cargo unit/integration tests):**
-  - **`k2bin` (`6.38 MiB` fat-LTO static ARMv7 musl multi-call binary):** Dispatches
-    `k2raker`, `k2cam`, `k2busd`, `k2gcode`, `k2pa`, and `k2vision` (plus
-    `preprocess-cancellation`) via `argv[0]` symlinks so all six daemons/CLIs share one
-    read-only `.text` image on SquashFS and in page cache.
-  - **`k2raker` (Moonraker `API 1.4.0` + Web UI + WHEP Proxy):** Replaces both Python
-    Moonraker (`~41.7 MiB` → **`~4.3 MiB` RSS**) and `nginx` (`~7.5 MiB` RSS + `pcre2`
-    closure), serving Moonraker HTTP/WebSocket JSON-RPC on `:7126`, Hark Mainsail on
-    `:4409`/`:4408` with zero-CPU pre-compressed `.gz` assets, `/webcam/*` WHEP signaling
-    proxy to `k2cam`, read-only `moonraker-sql.db` B-tree migration, direct `/tmp/klippy_uds`
-    `hark_cfs_slots.lanes` → `lane_data` sync, and zero-fork `/run/service/*/supervise/status`
-    `s6` supervision (**`0.00 forks/s`** idle service polling).
-  - **3 ARMv7 CFFI `.so` Real-Time Accelerators (loaded in-process by `klippy` on `CPU1`):**
-    `k2chelper` (pure-Rust `c_helper.so` drop-in replacement for Klipper's C kinematics,
-    `trapq`, `stepcompress`, and `serialqueue`), `k2fast` (`libk2fast.so` ABI v4 bulk
-    G-code/arc/exclude-object motion fastpath), and `k2prtouch` (`libk2prtouch.so` HX711
-    load-cell stream unpacker and IIR/HFT filter).
+- **Zero Runtime Interpreter / Daemon Bloat:** Eliminates **`100%`** of Python, Bash, OpenSSL (`wpa_supplicant` uses internal TLS), `s6`/`execline`/`skalibs`, `nginx`, `iproute2` (dual-NIC policy routing uses BusyBox `ip`), and `sqlite`, shrinking the compressed SquashFS OS from `78.65 MiB` (Phase 0) → `47.88 MiB` (Sprint 1) → **`29.8 MiB`** (`<10%` of the `300 MiB` A/B slot) and the USB OTA `.img` to **`42.5 MiB`** (`<1/3` of stock Creality's `138.9 MiB` `.img`).
+- **12-Crate Pure-Rust Workspace (`293` Cargo unit/integration tests, single `~9.0 MiB` fat-LTO static ARMv7 musl `k2bin` binary):**
+  - **`k2bin`:** Dispatches all 12 applets (`s6-svscan`, `s6-svc`, `s6-svstat`, `systemctl`, `k2init`, `k2klippy`, `k2raker`, `k2cam`, `k2busd`, `k2gcode`, `k2pa`, `k2vision`, plus `preprocess-cancellation`) via `argv[0]` symlinks from one shared SquashFS inode.
+  - **`k2init` (`PID 1`, `~72 KiB` `RssAnon`):** Static pure-Rust `s6-svscan` supervisor + binary-compatible `s6-svc`, `s6-svstat`, and `systemctl` control tools.
+  - **`k2klippy` (`CPU1`, `~40.6 MiB` `VmLck`):** Pure-Rust Klipper host + 7-tag/17-filter Jinja2 macro AST compiler & runtime + signed-VLQ MCU `msgproto` dictionary engine, linking **`k2chelper`** (`#![no_std]` kinematics, `trapq`, `stepcompress`, `serialqueue`), **`k2fast`** (7-segment S-curve jerk-limited motion planner & G-code/arc/exclude-object fastpath), **`k2prtouch`** (HX711 load-cell delta-zip decoder, IIR/triplet filter, 9-rule contact detector, & 1600 Hz `lis2dw` unpacker), **`k2pa`** (load-cell PA & Welch PSD/FFT shaper solver), **`k2vision`** (`PF2`-gated toolhead microscope CV & sensor fusion), and **`k2busd`** (closed-loop FOC servo & 4-slot CFS client) **natively in-process with zero CFFI and zero subprocess forks**.
+  - **`k2raker` (`CPU0`, `~3.0 MiB` `RssAnon`):** Moonraker `API 1.4.0` HTTP/WebSocket JSON-RPC on `:7126`, `.gz`-only zero-copy `sendfile(2)` Hark Mainsail on `:4409`/`:4408` with transparent `flate2` gunzip fallback, `/webcam/*` WHEP signaling proxy to `k2cam`, `POSIX_FADV_DONTNEED` upload/download page-cache hygiene, read-only `moonraker-sql.db` B-tree migration, direct `/tmp/klippy_uds` `hark_cfs_slots.lanes` → `lane_data` sync, and zero-fork `s6` supervision (**`0.00 forks/s`**).
+  - **`k2cam` (`236 KiB` `RssAnon`), `k2busd` (`~11.2 MiB` `VmLck`), & `k2gcode`:** V4L2 `mmap` hardware H.264 WebRTC WHEP streamer, single-owner `/dev/ttyS5` RS485 daemon with hardware TX safety guardrails, and streaming G-code object preprocessor + metadata/thumbnail extractor.
   - **`helix-screen` (`v1.1.2`, C++/LVGL)** runs natively on `/dev/fb0` on `CPU0`.
-- **Intentional Python Boundary (`CPU1`):** `klippy` + `k2-extras/*.py` run on trimmed
-  ARMv7 Python `3.12` (5 runtime packages: `cffi`, `pycparser`, `greenlet`, `jinja2`,
-  `markupsafe`, `pyserial`) pinned exclusively to isolated `CPU1` (`taskset 0x2`), with all
-  step-generation, G-code fastpath, shaper/PA math (`k2pa`), G-code preprocessing/thumbnails
-  (`k2gcode`), RS485 framing (`k2busd`), vision (`k2vision`), and control-plane I/O
-  (`k2raker`, `k2cam`) offloaded to static/CFFI Rust.
-- **Decision:** **Keep `klippy` reactor orchestration and `k2-extras` macro/state logic in
-  Python 3.12 on `CPU1`.** With `c_helper.so`, `libk2fast.so`, `libk2prtouch.so`, and the
-  entire `CPU0` daemon/UI stack in Rust (`~85%` RAM free, `0.00 forks/s` idle polling, `0`
-  MCU retransmits), rewriting Klipper's Python reactor/config layer would forfeit upstream
-  Klipper compatibility for zero print-quality or latency gain.
+- **Hard Real-Time Kernel & Scheduling Envelope (Live-Verified on `192.168.1.146`):**
+  - Mainline Linux `6.18.64-k2plus` compiled with `CONFIG_RCU_NOCB_CPU=y`, booted with `irqaffinity=0 rcu_nocbs=1` and `vm.swappiness=10` so `CPU1` handles **only** `k2klippy` and `ttyS2`/`ttyS3` `ASYNC_LOW_LATENCY` MCU UART interrupts (`0` Wi-Fi/MMC/USB/RCU interruptions on `CPU1`).
+  - `mlockall(MCL_CURRENT | MCL_FUTURE)` locks `~51.8 MiB` across `k2klippy` and `k2busd` with **`SCHED_FIFO 80`** (`mcu` & `nozzle_mcu` `serialqueue`), **`SCHED_FIFO 50`** (`k2klippy` `CPU1` motion/host reactor), and **`SCHED_FIFO 40`** (`k2busd` `CPU0` RS485).
+  - Verified across **`293` Cargo tests + `593` Python/OS/kernel/OTA reference unit tests + `16` ARMv7 QEMU Zero-Python system integration checks + live K2 Plus multi-bus hardware verification** (all 11 thermistors/MCU sensors, `ACCELEROMETER_QUERY` live toolhead `1.01 g` vector, 5 RS485 closed-loop servos `11/11` RAM params verified, `POST /printer/firmware_restart` across GD32F303 UART bootloaders, and `:4409`/`:4408` `.gz` `sendfile` + `k2cam` WHEP).
 
 ---
 

@@ -12,12 +12,12 @@
 //! Results are printed to stdout as JSON exactly as CPython's `json.dumps`
 //! would print them; errors go to stderr with a non-zero exit status.
 
-mod cal_run;
-mod pyfmt;
-mod search_overshoot;
-mod shaper;
-mod stats;
-mod step_response;
+pub mod cal_run;
+pub mod pyfmt;
+pub mod search_overshoot;
+pub mod shaper;
+pub mod stats;
+pub mod step_response;
 
 use std::io::{self, Read, Write};
 use std::path::Path;

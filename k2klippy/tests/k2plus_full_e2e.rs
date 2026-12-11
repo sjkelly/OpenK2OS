@@ -1,0 +1,2871 @@
+#![deny(warnings)]
+//! End-to-end integration test for the unified `k2klippy` K2 Plus host daemon:
+//! - Stages real `config/mainline_stage2_k2plus.cfg` + `config/k2plus-overrides.example.cfg`
+//! - Spawns dual fake-MCU `UnixListener` servers (`mcu` `gd32f303xe` + `nozzle_mcu` `gd32f303xb`)
+//!   using live harvested dictionaries when present on disk and `full_k2_gd32_dict_json` in the
+//!   Nix build sandbox (`nix build .#checks.x86_64-linux.rust-tests`)
+//! - Spawns a mock `k2busd` `UnixListener` answering closed-loop motor (`0x81..0x84`) wake,
+//!   handshake, RAM parameter read/write/apply/verify, fault protection, and MCU temp frames
+//!   while `nozzle_mcu`'s `transparent_send` bridge answers extruder motor (`0x85`)
+//! - Connects over `/tmp/klippy_uds` (`0x03`-framed JSON) and verifies `info` (`"ready"`),
+//!   `objects/list`, `objects/query`, `M104` / `M140` / `M141` (`CHAMBER_HEAT`), CoreXY + arc
+//!   `G1` + `G2` + `M400` compressed `queue_step` emission on BOTH `mcu` and `nozzle_mcu`, and
+//!   `SDCARD_PRINT_FILE` streaming to `print_stats.state == "complete"`.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use flate2::write::ZlibEncoder;
+use flate2::Compression;
+use k2busd::proto::{
+    self as bus_proto, ParamType, FUNC_GET, FUNC_SYS_PARAM, GET_MCU_TEMP, SYS_PARAM_APPLY,
+    SYS_PARAM_READ, SYS_PARAM_WRITE,
+};
+
+const FUNC_READ_ADDR: u8 = 0x0E;
+const FUNC_STALL_MODE: u8 = 0x11;
+use serde_json::{json, Value};
+
+use k2klippy::cli::{run_klippy, spawn_klippy_runtime, CliOptions};
+use k2klippy::gcode::full_k2_gd32_dict_json;
+use k2klippy::mcu::SteinhartHartThermistor;
+use k2klippy::mcu::TemperatureConverter;
+use k2klippy::msgproto::{
+    check_msgblock, compute_config_crc, encode_msgblock, parse_vlq, CompiledMessage, MessageParser,
+    ParamValue, MESSAGE_HEADER_SIZE, MESSAGE_MIN, MESSAGE_POS_SEQ, MESSAGE_SEQ_MASK,
+    MESSAGE_TRAILER_SIZE,
+};
+
+const ETX: u8 = 0x03;
+const OPTIONAL_HARVESTED_DICTS_PATH: &str =
+    "/home/sjkelly/.gemini/antigravity/brain/7432a673-ca6c-4aae-a16f-fd6924b3ebb6/scratch/k2plus_mcu_dicts.json";
+
+static E2E_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct TempDirGuard {
+    path: PathBuf,
+}
+
+impl TempDirGuard {
+    fn new(tag: &str) -> Self {
+        let id = E2E_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "k2plus_full_e2e_{}_{}_{}",
+            tag,
+            std::process::id(),
+            id
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("create temp e2e dir");
+        Self { path }
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn zlib_compress(data: &[u8]) -> Vec<u8> {
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(data).expect("zlib write");
+    enc.finish().expect("zlib finish")
+}
+
+fn load_or_generate_k2plus_dict_json(mcu_chip: &str) -> String {
+    let p = Path::new(OPTIONAL_HARVESTED_DICTS_PATH);
+    if p.exists() {
+        if let Ok(content) = fs::read_to_string(p) {
+            if let Ok(root) = serde_json::from_str::<Value>(&content) {
+                let key = if mcu_chip == "gd32f303xb" {
+                    "nozzle_mcu"
+                } else {
+                    "mcu"
+                };
+                if let Some(raw) = root["mcus"][key]["raw_json"].as_str() {
+                    return raw.to_string();
+                }
+            }
+        }
+    }
+    full_k2_gd32_dict_json(mcu_chip)
+}
+
+// ============================================================================
+// Shared Closed-Loop Motor State Emulator (for `k2busd.sock` & `transparent_send`)
+// ============================================================================
+
+struct EmulatedMotor {
+    params: BTreeMap<u8, f64>,
+    stall_mode: u8,
+    clear_stall_cmds: u32,
+    temp_c: f32,
+}
+
+impl EmulatedMotor {
+    fn new(temp_c: f32) -> Self {
+        let mut params = BTreeMap::new();
+        // Realistic calibrated K2 Plus motor defaults (`param 0x09 = 215.0` electrical offset)
+        params.insert(0x09, 215.0);
+        params.insert(0x19, 0.15);
+        params.insert(0x46, 300.0);
+        params.insert(0x4a, 0.05);
+        params.insert(0x4b, 1.5);
+        params.insert(0xbc, 0.01);
+        Self {
+            params,
+            stall_mode: 2,
+            clear_stall_cmds: 0,
+            temp_c,
+        }
+    }
+
+    fn handle_payload(&mut self, addr: u8, payload: &[u8]) -> Vec<u8> {
+        if addr == 0xff || payload.len() < 2 {
+            return Vec::new();
+        }
+        let func = payload[1];
+        match func {
+            FUNC_READ_ADDR => {
+                if payload.get(2) == Some(&0x02) {
+                    bus_proto::build_frame(addr, &[0x00, FUNC_READ_ADDR, addr]).unwrap()
+                } else {
+                    Vec::new()
+                }
+            }
+            0x0C => match payload.get(2).copied() {
+                Some(0x0B) => {
+                    self.clear_stall_cmds += 1;
+                    bus_proto::build_frame(addr, &[0x00, 0x0C, 0, 0, 0, 0, 0, 0, 0, 0]).unwrap()
+                }
+                Some(0x05) => bus_proto::build_frame(addr, &[0x00, 0x0C, 0x00]).unwrap(),
+                _ => Vec::new(),
+            },
+            FUNC_STALL_MODE => {
+                let mode = payload.get(2).copied().unwrap_or(2);
+                self.stall_mode = mode;
+                bus_proto::build_frame(addr, &[0x00, FUNC_STALL_MODE, mode]).unwrap()
+            }
+            FUNC_GET => {
+                if payload.get(2) == Some(&GET_MCU_TEMP) {
+                    let mut p = vec![0x00, FUNC_GET];
+                    p.extend_from_slice(&self.temp_c.to_le_bytes());
+                    bus_proto::build_frame(addr, &p).unwrap()
+                } else {
+                    let mut p = vec![0x00, FUNC_GET];
+                    p.extend_from_slice(&0.0f32.to_le_bytes());
+                    bus_proto::build_frame(addr, &p).unwrap()
+                }
+            }
+            FUNC_SYS_PARAM => match payload.get(2).copied() {
+                Some(SYS_PARAM_READ) => {
+                    let pid = payload.get(3).copied().unwrap_or(0);
+                    let val = self.params.get(&pid).copied().unwrap_or(1.0);
+                    let vtype = bus_proto::default_param_type(pid);
+                    let mut p = vec![0x00, FUNC_SYS_PARAM];
+                    match vtype {
+                        ParamType::Float => p.extend_from_slice(&(val as f32).to_le_bytes()),
+                        ParamType::Int16 => {
+                            p.extend_from_slice(&(val.round() as i16).to_le_bytes())
+                        }
+                        ParamType::Uint16 => {
+                            p.extend_from_slice(&(val.round() as u16).to_le_bytes())
+                        }
+                        ParamType::Int32 => {
+                            p.extend_from_slice(&(val.round() as i32).to_le_bytes())
+                        }
+                        ParamType::Uint32 => {
+                            p.extend_from_slice(&(val.round() as u32).to_le_bytes())
+                        }
+                    }
+                    bus_proto::build_frame(addr, &p).unwrap()
+                }
+                Some(SYS_PARAM_WRITE) => {
+                    if payload.len() >= 5 {
+                        let pid = payload[3];
+                        let vtype = bus_proto::default_param_type(pid);
+                        if let Ok(val) = bus_proto::decode_param_f64(&payload[4..], vtype) {
+                            self.params.insert(pid, val);
+                        }
+                    }
+                    bus_proto::build_frame(addr, &[0x00, FUNC_SYS_PARAM, 0x01]).unwrap()
+                }
+                Some(SYS_PARAM_APPLY) => {
+                    bus_proto::build_frame(addr, &[0x00, FUNC_SYS_PARAM, 0x03]).unwrap()
+                }
+                _ => Vec::new(),
+            },
+            _ => Vec::new(),
+        }
+    }
+}
+
+// ============================================================================
+// Mock `k2busd` Unix Domain Socket Daemon (`<dir>/k2busd.sock`)
+// ============================================================================
+
+struct MockK2BusdServer {
+    pub motors: Arc<Mutex<BTreeMap<u8, EmulatedMotor>>>,
+    stop: Arc<AtomicBool>,
+    sock_path: PathBuf,
+    join: Option<JoinHandle<()>>,
+}
+
+impl MockK2BusdServer {
+    fn spawn(sock_path: PathBuf) -> Self {
+        let _ = fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).expect("bind mock k2busd.sock");
+        listener
+            .set_nonblocking(true)
+            .expect("set_nonblocking mock k2busd");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_th = Arc::clone(&stop);
+
+        let motors: Arc<Mutex<BTreeMap<u8, EmulatedMotor>>> = Arc::new(Mutex::new({
+            let mut m = BTreeMap::new();
+            m.insert(0x81, EmulatedMotor::new(37.5));
+            m.insert(0x82, EmulatedMotor::new(38.0));
+            m.insert(0x83, EmulatedMotor::new(35.0));
+            m.insert(0x84, EmulatedMotor::new(35.5));
+            m
+        }));
+        let motors_th = Arc::clone(&motors);
+
+        let join = thread::spawn(move || {
+            let mut monitor_enabled = false;
+            while !stop_th.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                        let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                            continue;
+                        }
+                        let Ok(req) = serde_json::from_str::<Value>(&line) else {
+                            continue;
+                        };
+                        let op = req.get("op").and_then(Value::as_str).unwrap_or("");
+                        let resp_json = match op {
+                            "ping" => json!({"ok": true}),
+                            "set_quiet" => json!({"ok": true}),
+                            "configure_monitor" => {
+                                monitor_enabled = req
+                                    .get("enabled")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(true);
+                                json!({"ok": true, "enabled": monitor_enabled})
+                            }
+                            "get_monitor" => json!({
+                                "ok": true,
+                                "enabled": monitor_enabled,
+                                "motors": {},
+                            }),
+                            "xfer" => {
+                                let addr =
+                                    req.get("addr").and_then(Value::as_u64).unwrap_or(0) as u8;
+                                let payload_hex =
+                                    req.get("payload").and_then(Value::as_str).unwrap_or("");
+                                let payload =
+                                    bus_proto::decode_hex(payload_hex).unwrap_or_default();
+                                let reply_bytes = if addr == 0xff {
+                                    Vec::new()
+                                } else if let Some(motor) = motors_th.lock().unwrap().get_mut(&addr) {
+                                    motor.handle_payload(addr, &payload)
+                                } else {
+                                    Vec::new()
+                                };
+                                json!({
+                                    "ok": true,
+                                    "resp": bus_proto::encode_hex(&reply_bytes),
+                                    "rejects": [],
+                                    "retried": false,
+                                    "read_failed": reply_bytes.is_empty() && addr != 0xff,
+                                })
+                            }
+                            _ => json!({"ok": true}),
+                        };
+                        let mut out = serde_json::to_string(&resp_json).unwrap();
+                        out.push('\n');
+                        let _ = stream.write_all(out.as_bytes());
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Self {
+            motors,
+            stop,
+            sock_path,
+            join: Some(join),
+        }
+    }
+}
+
+impl Drop for MockK2BusdServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        let _ = UnixStream::connect(&self.sock_path);
+        if let Some(jh) = self.join.take() {
+            let _ = jh.join();
+        }
+    }
+}
+
+// ============================================================================
+// Fake GD32F303 MCU Unix Domain Socket Server (`mcu.sock` & `nozzle_mcu.sock`)
+// ============================================================================
+
+struct ArmedEndstop {
+    endstop_oid: u32,
+    trsync_oid: u32,
+    trigger_reason: u32,
+    rest_ticks: u32,
+    steps_since_arm: u32,
+}
+
+struct FakeMcuTelemetry {
+    received_cmds: Mutex<Vec<String>>,
+    queue_steps: Mutex<Vec<(u32, u32)>>,
+    queue_digital_outs: Mutex<Vec<(u32, u32)>>,
+    endstop_home_rest_ticks: Mutex<Vec<u32>>,
+    config_crc_verified: AtomicBool,
+    finalized_crc: AtomicU32,
+    is_shutdown: AtomicBool,
+    inject_shutdown_on_trsync: AtomicBool,
+    inject_shutdown_on_z_align: AtomicBool,
+    inject_async_shutdown: AtomicBool,
+    endstop_home_arms: AtomicU32,
+    endstop_home_pre_drain_underruns: Mutex<Vec<String>>,
+    stale_crc: AtomicU32,
+    reset_count: AtomicU32,
+}
+
+impl FakeMcuTelemetry {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            received_cmds: Mutex::new(Vec::new()),
+            queue_steps: Mutex::new(Vec::new()),
+            queue_digital_outs: Mutex::new(Vec::new()),
+            endstop_home_rest_ticks: Mutex::new(Vec::new()),
+            config_crc_verified: AtomicBool::new(false),
+            finalized_crc: AtomicU32::new(0),
+            is_shutdown: AtomicBool::new(false),
+            inject_shutdown_on_trsync: AtomicBool::new(false),
+            inject_shutdown_on_z_align: AtomicBool::new(false),
+            inject_async_shutdown: AtomicBool::new(false),
+            endstop_home_arms: AtomicU32::new(0),
+            endstop_home_pre_drain_underruns: Mutex::new(Vec::new()),
+            stale_crc: AtomicU32::new(0),
+            reset_count: AtomicU32::new(0),
+        })
+    }
+
+    fn total_steps(&self) -> u64 {
+        self.queue_steps
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|&(_, c)| c as u64)
+            .sum()
+    }
+}
+
+struct FakeMcuSocketServer {
+    pub telemetry: Arc<FakeMcuTelemetry>,
+    stop: Arc<AtomicBool>,
+    sock_path: PathBuf,
+    join: Option<JoinHandle<()>>,
+}
+
+fn adc_raw_value_for_pin(mcu_chip: &str, pin_enum_name: &str) -> u16 {
+    // 8 samples * 4095 max = 32760 full-scale counts (`ADC_SAMPLE_COUNT = 8`, `ADC_MAX = 4095`)
+    let full_scale = 4095.0 * 8.0;
+    let norm = if pin_enum_name == "ADC_TEMPERATURE" {
+        // GD32F303 internal temperature sensor at ~34 C (`V25=1.45V`, `-4.1mV/C` @ `3.3V`)
+        (1.45 - 0.0041 * (34.0 - 25.0)) / 3.3
+    } else if mcu_chip == "gd32f303xb" && pin_enum_name == "PA0" {
+        // `nozzle_mcu:PA0` -> `k2_nozzle_thermistor` at ~205 C (`>170 C` so `can_extrude == true`!)
+        let th = SteinhartHartThermistor::builtin("k2_nozzle_thermistor", 4700.0, 0.0).unwrap();
+        th.calc_adc(205.0)
+    } else if pin_enum_name == "PC4" {
+        // `PC4` -> `heater_bed` (`EPCOS 100K B57560G104F`) at ~60 C
+        let th = SteinhartHartThermistor::builtin("EPCOS 100K B57560G104F", 4700.0, 0.0).unwrap();
+        th.calc_adc(60.0)
+    } else if pin_enum_name == "PC5" {
+        // `PC5` -> `chamber_temperature` / `chamber_heater` (`EPCOS 100K B57560G104F`) at ~42 C
+        let th = SteinhartHartThermistor::builtin("EPCOS 100K B57560G104F", 4700.0, 0.0).unwrap();
+        th.calc_adc(42.0)
+    } else {
+        0.5
+    };
+    (norm.clamp(0.01, 0.99) * full_scale).round() as u16
+}
+
+impl FakeMcuSocketServer {
+    fn spawn(sock_path: PathBuf, mcu_chip: &'static str) -> Self {
+        let dict_json = load_or_generate_k2plus_dict_json(mcu_chip);
+        Self::spawn_with_dict(sock_path, mcu_chip, dict_json)
+    }
+
+    fn spawn_with_dict(sock_path: PathBuf, mcu_chip: &'static str, dict_json: String) -> Self {
+        let _ = fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).expect("bind fake mcu socket");
+        listener
+            .set_nonblocking(true)
+            .expect("set_nonblocking fake mcu listener");
+
+        let zlib_dict = zlib_compress(dict_json.as_bytes());
+        let mut mp = MessageParser::new(mcu_chip);
+        mp.process_identify(&zlib_dict, true)
+            .expect("parse k2plus dictionary");
+        let parser = Arc::new(mp);
+
+        let telemetry = FakeMcuTelemetry::new();
+        let tel_th = Arc::clone(&telemetry);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_th = Arc::clone(&stop);
+
+        let join = thread::spawn(move || {
+            let start_instant = Instant::now();
+            let freq = 120_000_000.0f64;
+            let base_clock = 2_400_000u64;
+            let mut is_config = false;
+            let mut finalized_crc = 0u32;
+            let mut cfg_accum: Vec<String> = Vec::new();
+            let mut stepper_pos: BTreeMap<u32, i32> = BTreeMap::new();
+            let mut stepper_dir: BTreeMap<u32, i32> = BTreeMap::new();
+            let mut stepper_clock: BTreeMap<u32, u32> = BTreeMap::new();
+            let mut endstop_oid_pin: BTreeMap<u32, String> = BTreeMap::new();
+            let mut endstop_last_next_clock: BTreeMap<u32, u32> = BTreeMap::new();
+            let mut trsync_latched: BTreeMap<u32, (u32, u32)> = BTreeMap::new();
+            let mut armed_endstop: Option<ArmedEndstop> = None;
+            let mut last_non_homing_step_clk: Option<u32> = None;
+            let mut pending_z_align_done: Option<(Instant, u32)> = None;
+            let mut pending_z_align_shutdown: Option<Instant> = None;
+            let mut gpio_oid_pin: BTreeMap<u32, String> = BTreeMap::new();
+            let mut gpio_pin_level: BTreeMap<String, u8> = BTreeMap::new();
+            let mut adc_oid_pin: BTreeMap<u32, String> = BTreeMap::new();
+            let mut e_motor = EmulatedMotor::new(39.5);
+            let mut e_pending_rx: Vec<u8> = Vec::new();
+
+            while !stop_th.load(Ordering::Acquire) {
+                let mut stream = match listener.accept() {
+                    Ok((s, _)) => s,
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(2));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(20)));
+                let mut rx_buf: Vec<u8> = Vec::with_capacity(4096);
+                let mut tmp = [0u8; 1024];
+                let mut expected_seq: u8 = 1;
+
+                while !stop_th.load(Ordering::Acquire) {
+                    match stream.read(&mut tmp) {
+                        Ok(0) => break,
+                        Ok(n) => rx_buf.extend_from_slice(&tmp[..n]),
+                        Err(ref e)
+                            if e.kind() == std::io::ErrorKind::WouldBlock
+                                || e.kind() == std::io::ErrorKind::TimedOut =>
+                        {
+                            if let Ok((new_s, _)) = listener.accept() {
+                                let _ = new_s.set_read_timeout(Some(Duration::from_millis(20)));
+                                stream = new_s;
+                                rx_buf.clear();
+                                expected_seq = 1;
+                            } else if tel_th.inject_async_shutdown.swap(false, Ordering::AcqRel) {
+                                tel_th.is_shutdown.store(true, Ordering::Release);
+                                let clk64 = base_clock
+                                    + ((start_instant.elapsed().as_secs_f64() * freq) as u64);
+                                let rf = parser.get_message_by_name("shutdown").unwrap();
+                                let rp = rf
+                                    .encode(&[
+                                        ParamValue::Int((clk64 & 0xffff_ffff) as i64),
+                                        ParamValue::Str("ADC out of range".to_string()),
+                                    ])
+                                    .unwrap();
+                                let out_frame = encode_msgblock(expected_seq, &rp).unwrap();
+                                let _ = stream.write_all(&out_frame);
+                            } else if pending_z_align_shutdown
+                                .is_some_and(|due| Instant::now() >= due)
+                            {
+                                pending_z_align_shutdown = None;
+                                tel_th.is_shutdown.store(true, Ordering::Release);
+                                let clk64 = base_clock
+                                    + ((start_instant.elapsed().as_secs_f64() * freq) as u64);
+                                let rf = parser.get_message_by_name("shutdown").unwrap();
+                                let rp = rf
+                                    .encode(&[
+                                        ParamValue::Int((clk64 & 0xffff_ffff) as i64),
+                                        ParamValue::Str(
+                                            "Rescheduled timer in the past".to_string(),
+                                        ),
+                                    ])
+                                    .unwrap();
+                                let out_frame = encode_msgblock(expected_seq, &rp).unwrap();
+                                let _ = stream.write_all(&out_frame);
+                            } else if let Some((due, za_oid)) = pending_z_align_done {
+                                if Instant::now() >= due {
+                                    pending_z_align_done = None;
+                                    if let Some(rf) = parser.get_message_by_name("z_align_status") {
+                                        let rp = rf
+                                            .encode(&[
+                                                ParamValue::Int(za_oid as i64),
+                                                ParamValue::Int(1),
+                                                ParamValue::Int(3),
+                                            ])
+                                            .unwrap();
+                                        let out_frame = encode_msgblock(expected_seq, &rp).unwrap();
+                                        let _ = stream.write_all(&out_frame);
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        Err(_) => break,
+                    }
+
+                    loop {
+                        let mut need_sync = 0u8;
+                        let flen = check_msgblock(&mut need_sync, &rx_buf);
+                        if flen == 0 {
+                            break;
+                        }
+                        if flen < 0 {
+                            rx_buf.drain(..(-flen as usize));
+                            continue;
+                        }
+                        let flen = flen as usize;
+                        let frame = rx_buf[..flen].to_vec();
+                        rx_buf.drain(..flen);
+
+                        let pkt_seq = frame[MESSAGE_POS_SEQ] & MESSAGE_SEQ_MASK;
+                        if pkt_seq != expected_seq {
+                            let ack = encode_msgblock(expected_seq, &[]).unwrap();
+                            let _ = stream.write_all(&ack);
+                            continue;
+                        }
+                        expected_seq = (expected_seq.wrapping_add(1)) & MESSAGE_SEQ_MASK;
+                        let ack = encode_msgblock(expected_seq, &[]).unwrap();
+                        let _ = stream.write_all(&ack);
+
+                        if flen == MESSAGE_MIN {
+                            continue;
+                        }
+
+                        let payload = &frame[MESSAGE_HEADER_SIZE..flen - MESSAGE_TRAILER_SIZE];
+                        let mut pos = 0usize;
+                        while pos < payload.len() {
+                            let Ok(msgid64) = parse_vlq(payload, &mut pos, true) else {
+                                break;
+                            };
+                            let msgid = msgid64 as i32;
+                            let Some(CompiledMessage::Message(mf)) =
+                                parser.messages_by_id.get(&msgid)
+                            else {
+                                break;
+                            };
+                            let Ok(params) = mf.parse_payload(payload, &mut pos) else {
+                                break;
+                            };
+                            let formatted = mf.format_params(&params);
+                            tel_th
+                                .received_cmds
+                                .lock()
+                                .unwrap()
+                                .push(formatted.clone());
+
+                            let clk64 = base_clock
+                                + ((start_instant.elapsed().as_secs_f64() * freq) as u64);
+
+                            let mut replies: Vec<Vec<u8>> = Vec::new();
+                            match mf.name.as_str() {
+                                "identify" => {
+                                    let off = params
+                                        .get("offset")
+                                        .and_then(ParamValue::as_u32)
+                                        .unwrap_or(0)
+                                        as usize;
+                                    let cnt = params
+                                        .get("count")
+                                        .and_then(ParamValue::as_u32)
+                                        .unwrap_or(40)
+                                        as usize;
+                                    let slice = if off < zlib_dict.len() {
+                                        &zlib_dict[off..(off + cnt).min(zlib_dict.len())]
+                                    } else {
+                                        &[][..]
+                                    };
+                                    let rf = parser.get_message_by_name("identify_response").unwrap();
+                                    replies.push(
+                                        rf.encode(&[
+                                            ParamValue::Int(off as i64),
+                                            ParamValue::Bytes(slice.to_vec()),
+                                        ])
+                                        .unwrap(),
+                                    );
+                                }
+                                "get_uptime" => {
+                                    let rf = parser.get_message_by_name("uptime").unwrap();
+                                    replies.push(
+                                        rf.encode(&[
+                                            ParamValue::Int((clk64 >> 32) as i64),
+                                            ParamValue::Int((clk64 & 0xffff_ffff) as i64),
+                                        ])
+                                        .unwrap(),
+                                    );
+                                }
+                                "get_clock" => {
+                                    let rf = parser.get_message_by_name("clock").unwrap();
+                                    replies.push(
+                                        rf.encode(&[ParamValue::Int((clk64 & 0xffff_ffff) as i64)])
+                                            .unwrap(),
+                                    );
+                                }
+                                "get_config" => {
+                                    let is_shut = tel_th.is_shutdown.load(Ordering::Acquire);
+                                    let stale = tel_th.stale_crc.load(Ordering::Acquire);
+                                    let eff_cfg = is_config || stale != 0;
+                                    let eff_crc = if stale != 0 { stale } else { finalized_crc };
+                                    let rf = parser.get_message_by_name("config").unwrap();
+                                    replies.push(
+                                        rf.encode(&[
+                                            ParamValue::Int(eff_cfg as i64),
+                                            ParamValue::Int(eff_crc as i64),
+                                            ParamValue::Int(is_shut as i64),
+                                            ParamValue::Int(if eff_cfg { 1024 } else { 0 }),
+                                        ])
+                                        .unwrap(),
+                                    );
+                                }
+                                "allocate_oids" => {
+                                    cfg_accum.clear();
+                                    cfg_accum.push(formatted);
+                                }
+                                "reset" | "clear_shutdown" | "config_reset" => {
+                                    tel_th.is_shutdown.store(false, Ordering::Release);
+                                    if mf.name == "reset" {
+                                        tel_th.reset_count.fetch_add(1, Ordering::AcqRel);
+                                    }
+                                    if mf.name != "clear_shutdown" {
+                                        tel_th.stale_crc.store(0, Ordering::Release);
+                                        is_config = false;
+                                        finalized_crc = 0;
+                                        cfg_accum.clear();
+                                    }
+                                }
+                                n if n.starts_with("config_")
+                                    || matches!(
+                                        n,
+                                        "set_digital_out_pwm_cycle"
+                                            | "buttons_add"
+                                            | "spi_set_software_bus"
+                                            | "spi_set_bus"
+                                    ) =>
+                                {
+                                    let oid =
+                                        params.get("oid").and_then(ParamValue::as_u32).unwrap_or(0);
+                                    if n == "config_stepper" {
+                                        stepper_pos.entry(oid).or_insert(0);
+                                        stepper_dir.insert(oid, -1);
+                                    } else if n == "config_digital_out" {
+                                        if let Some(pin_name) =
+                                            params.get("pin").and_then(ParamValue::as_str)
+                                        {
+                                            let val = params
+                                                .get("value")
+                                                .and_then(ParamValue::as_u32)
+                                                .unwrap_or(0)
+                                                as u8;
+                                            gpio_oid_pin.insert(oid, pin_name.to_string());
+                                            gpio_pin_level
+                                                .entry(pin_name.to_string())
+                                                .or_insert(val & 1);
+                                        }
+                                    } else if n == "config_analog_in" {
+                                        if let Some(pin_name) =
+                                            params.get("pin").and_then(ParamValue::as_str)
+                                        {
+                                            adc_oid_pin.insert(oid, pin_name.to_string());
+                                        }
+                                    } else if n == "config_endstop" {
+                                        if let Some(pin_name) =
+                                            params.get("pin").and_then(ParamValue::as_str)
+                                        {
+                                            endstop_oid_pin.insert(oid, pin_name.to_string());
+                                        }
+                                    }
+                                    if !is_config {
+                                        cfg_accum.push(formatted);
+                                    }
+                                }
+                                "finalize_config" => {
+                                    let host_crc = params
+                                        .get("crc")
+                                        .and_then(ParamValue::as_u32)
+                                        .unwrap_or(0);
+                                    let calc_crc = compute_config_crc(&cfg_accum);
+                                    tel_th
+                                        .config_crc_verified
+                                        .store(calc_crc == host_crc, Ordering::Release);
+                                    tel_th.finalized_crc.store(host_crc, Ordering::Release);
+                                    finalized_crc = host_crc;
+                                    is_config = true;
+                                }
+                                "update_digital_out" => {
+                                    let oid =
+                                        params.get("oid").and_then(ParamValue::as_u32).unwrap_or(0);
+                                    let val = params
+                                        .get("value")
+                                        .and_then(ParamValue::as_u32)
+                                        .unwrap_or(0)
+                                        as u8;
+                                    if let Some(pin_name) = gpio_oid_pin.get(&oid).cloned() {
+                                        gpio_pin_level.insert(pin_name, val & 1);
+                                    }
+                                }
+                                "queue_digital_out" => {
+                                    let oid =
+                                        params.get("oid").and_then(ParamValue::as_u32).unwrap_or(0);
+                                    let on_ticks = params
+                                        .get("on_ticks")
+                                        .and_then(ParamValue::as_u32)
+                                        .unwrap_or(0);
+                                    tel_th
+                                        .queue_digital_outs
+                                        .lock()
+                                        .unwrap()
+                                        .push((oid, on_ticks));
+                                }
+                                "query_gpio_status" => {
+                                    let oid =
+                                        params.get("oid").and_then(ParamValue::as_u32).unwrap_or(0);
+                                    let pin_str = params
+                                        .get("gpio_pin")
+                                        .and_then(ParamValue::as_str)
+                                        .unwrap_or("");
+                                    let level =
+                                        gpio_pin_level.get(pin_str).copied().unwrap_or(1) & 1;
+                                    let rf = parser.get_message_by_name("gpio_status").unwrap();
+                                    replies.push(
+                                        rf.encode(&[
+                                            ParamValue::Int(oid as i64),
+                                            ParamValue::Int(level as i64),
+                                        ])
+                                        .unwrap(),
+                                    );
+                                }
+                                "query_analog_in" => {
+                                    let oid =
+                                        params.get("oid").and_then(ParamValue::as_u32).unwrap_or(0);
+                                    let next_clk = params
+                                        .get("clock")
+                                        .and_then(ParamValue::as_u32)
+                                        .unwrap_or(clk64 as u32);
+                                    let pin_name = adc_oid_pin
+                                        .get(&oid)
+                                        .map(String::as_str)
+                                        .unwrap_or("PA0");
+                                    let sample_val = adc_raw_value_for_pin(mcu_chip, pin_name);
+                                    let rf = parser.get_message_by_name("analog_in_state").unwrap();
+                                    replies.push(
+                                        rf.encode(&[
+                                            ParamValue::Int(oid as i64),
+                                            ParamValue::Int(next_clk as i64),
+                                            ParamValue::Int(sample_val as i64),
+                                        ])
+                                        .unwrap(),
+                                    );
+                                }
+                                "transparent_send" => {
+                                    let oid =
+                                        params.get("oid").and_then(ParamValue::as_u32).unwrap_or(0);
+                                    let write_bytes = match params.get("write") {
+                                        Some(ParamValue::Bytes(b)) => b.as_slice(),
+                                        _ => &[][..],
+                                    };
+                                    let read_out = if write_bytes.is_empty() {
+                                        std::mem::take(&mut e_pending_rx)
+                                    } else if write_bytes.len() >= 5 && write_bytes[0] == 0xF7 {
+                                        let addr = write_bytes[1];
+                                        let inner_payload =
+                                            &write_bytes[3..write_bytes.len() - 1];
+                                        if addr == 0xff {
+                                            Vec::new()
+                                        } else {
+                                            e_motor.handle_payload(addr, inner_payload)
+                                        }
+                                    } else {
+                                        Vec::new()
+                                    };
+                                    let rf =
+                                        parser.get_message_by_name("transparent_response").unwrap();
+                                    replies.push(
+                                        rf.encode(&[
+                                            ParamValue::Int(oid as i64),
+                                            ParamValue::Bytes(read_out),
+                                        ])
+                                        .unwrap(),
+                                    );
+                                }
+                                "stepper_get_position" => {
+                                    let oid =
+                                        params.get("oid").and_then(ParamValue::as_u32).unwrap_or(0);
+                                    let cur = *stepper_pos.get(&oid).unwrap_or(&0);
+                                    let rf =
+                                        parser.get_message_by_name("stepper_position").unwrap();
+                                    replies.push(
+                                        rf.encode(&[
+                                            ParamValue::Int(oid as i64),
+                                            ParamValue::Int(cur as i64),
+                                        ])
+                                        .unwrap(),
+                                    );
+                                }
+                                "reset_step_clock" => {
+                                    let oid =
+                                        params.get("oid").and_then(ParamValue::as_u32).unwrap_or(0);
+                                    let clk = params
+                                        .get("clock")
+                                        .and_then(ParamValue::as_u32)
+                                        .unwrap_or(0);
+                                    stepper_clock.insert(oid, clk);
+                                    if clk == 0 {
+                                        // `reset_step_clock clock=0` marks the end of `reset_step_clock_after_homing`,
+                                        // wiping any post-`trsync_trigger` flushed drip-tail steps from Pass 1.
+                                        last_non_homing_step_clk = None;
+                                    }
+                                }
+                                "set_next_step_dir" => {
+                                    let oid =
+                                        params.get("oid").and_then(ParamValue::as_u32).unwrap_or(0);
+                                    let dir =
+                                        params.get("dir").and_then(ParamValue::as_u32).unwrap_or(0);
+                                    stepper_dir.insert(oid, if dir != 0 { 1 } else { -1 });
+                                }
+                                "queue_step" => {
+                                    let oid =
+                                        params.get("oid").and_then(ParamValue::as_u32).unwrap_or(0);
+                                    let interval = params
+                                        .get("interval")
+                                        .and_then(ParamValue::as_u32)
+                                        .unwrap_or(0);
+                                    let cnt = params
+                                        .get("count")
+                                        .and_then(ParamValue::as_u32)
+                                        .unwrap_or(0);
+                                    let add = params
+                                        .get("add")
+                                        .and_then(ParamValue::as_i32)
+                                        .unwrap_or(0);
+                                    tel_th.queue_steps.lock().unwrap().push((oid, cnt));
+                                    let delta = *stepper_dir.get(&oid).unwrap_or(&-1);
+                                    let entry = stepper_pos.entry(oid).or_insert(0);
+                                    *entry += delta * (cnt as i32);
+
+                                    // In Klipper `stepper.c`, `s->next_step_time` starts at `0` on `config_stepper`
+                                    // and resets to `0` on `reset_step_clock oid=%c clock=0`.
+                                    let mut cur_clk = *stepper_clock.get(&oid).unwrap_or(&0);
+                                    let mut cur_iv = interval;
+                                    for _ in 0..cnt {
+                                        cur_clk = cur_clk.wrapping_add(cur_iv);
+                                        cur_iv = ((cur_iv as i64) + (add as i64)) as u32;
+                                    }
+                                    stepper_clock.insert(oid, cur_clk);
+
+                                    let mut fire = None;
+                                    if let Some(ref mut armed) = armed_endstop {
+                                        armed.steps_since_arm =
+                                            armed.steps_since_arm.saturating_add(cnt);
+                                        if armed.steps_since_arm >= 32 {
+                                            fire = Some((
+                                                armed.endstop_oid,
+                                                armed.trsync_oid,
+                                                armed.trigger_reason,
+                                                armed.rest_ticks,
+                                                cur_clk,
+                                            ));
+                                            armed_endstop = None;
+                                        }
+                                    } else {
+                                        last_non_homing_step_clk = Some(match last_non_homing_step_clk {
+                                            Some(prev)
+                                                if (cur_clk.wrapping_sub(prev) as i32) <= 0 =>
+                                            {
+                                                prev
+                                            }
+                                            _ => cur_clk,
+                                        });
+                                    }
+                                    if let Some((e_oid, tr_oid, reason, rest_t, trig_clk)) = fire {
+                                        let next_clk = trig_clk.wrapping_add(rest_t);
+                                        endstop_last_next_clock.insert(e_oid, next_clk);
+                                        trsync_latched.insert(tr_oid, (reason, trig_clk));
+                                        let rf =
+                                            parser.get_message_by_name("trsync_state").unwrap();
+                                        replies.push(
+                                            rf.encode(&[
+                                                ParamValue::Int(tr_oid as i64),
+                                                ParamValue::Int(0),
+                                                ParamValue::Int(reason as i64),
+                                                ParamValue::Int(trig_clk as i64),
+                                            ])
+                                            .unwrap(),
+                                        );
+                                    }
+                                }
+                                "endstop_home" => {
+                                    let oid =
+                                        params.get("oid").and_then(ParamValue::as_u32).unwrap_or(0);
+                                    let clk = params
+                                        .get("clock")
+                                        .and_then(ParamValue::as_u32)
+                                        .unwrap_or(0);
+                                    if clk == 0 || tel_th.is_shutdown.load(Ordering::Acquire) {
+                                        armed_endstop = None;
+                                    } else {
+                                        let rest_ticks = params
+                                            .get("rest_ticks")
+                                            .and_then(ParamValue::as_u32)
+                                            .unwrap_or(1);
+                                        let trsync_oid = params
+                                            .get("trsync_oid")
+                                            .and_then(ParamValue::as_u32)
+                                            .unwrap_or(0);
+                                        let trigger_reason = params
+                                            .get("trigger_reason")
+                                            .and_then(ParamValue::as_u32)
+                                            .unwrap_or(1);
+                                        if let Some(prev_step_clk) = last_non_homing_step_clk.take()
+                                        {
+                                            let now_clk32 = (clk64 & 0xffff_ffff) as u32;
+                                            // Allow up to 30 ms (`3,600,000` ticks @ 120 MHz) for
+                                            // `FakeMcuSocketServer`'s 20 ms poll jitter on `ClockSync`,
+                                            // while catching any undrained retract (~300-640 ms = 36M-77M ticks)!
+                                            let diff = now_clk32.wrapping_sub(prev_step_clk) as i32;
+                                            if diff < -3_600_000 {
+                                                tel_th
+                                                    .endstop_home_pre_drain_underruns
+                                                    .lock()
+                                                    .unwrap()
+                                                    .push(format!(
+                                                        "arm#{} oid={} now={} prev_step={} diff_ms={:.2}",
+                                                        tel_th.endstop_home_arms.load(Ordering::Acquire) + 1,
+                                                        oid,
+                                                        now_clk32,
+                                                        prev_step_clk,
+                                                        (diff as f64) / 120_000.0
+                                                    ));
+                                            }
+                                        }
+                                        tel_th.endstop_home_arms.fetch_add(1, Ordering::AcqRel);
+                                        tel_th
+                                            .endstop_home_rest_ticks
+                                            .lock()
+                                            .unwrap()
+                                            .push(rest_ticks);
+                                        armed_endstop = Some(ArmedEndstop {
+                                            endstop_oid: oid,
+                                            trsync_oid,
+                                            trigger_reason,
+                                            rest_ticks,
+                                            steps_since_arm: 0,
+                                        });
+                                    }
+                                }
+                                "endstop_query_state" => {
+                                    let oid =
+                                        params.get("oid").and_then(ParamValue::as_u32).unwrap_or(0);
+                                    let pin_name = endstop_oid_pin
+                                        .get(&oid)
+                                        .map(String::as_str)
+                                        .unwrap_or("");
+                                    // `!PC7` (`step_swap_pin`) is active-low (`invert = true`), so open = `1`.
+                                    let open_pin_val = if pin_name == "PC7" { 1 } else { 0 };
+                                    let next_clk = endstop_last_next_clock
+                                        .get(&oid)
+                                        .copied()
+                                        .unwrap_or((clk64 & 0xffff_ffff) as u32);
+                                    let rf = parser.get_message_by_name("endstop_state").unwrap();
+                                    replies.push(
+                                        rf.encode(&[
+                                            ParamValue::Int(oid as i64),
+                                            ParamValue::Int(0),
+                                            ParamValue::Int(next_clk as i64),
+                                            ParamValue::Int(open_pin_val),
+                                        ])
+                                        .unwrap(),
+                                    );
+                                }
+                                "trsync_start" => {
+                                    let oid =
+                                        params.get("oid").and_then(ParamValue::as_u32).unwrap_or(0);
+                                    trsync_latched.remove(&oid);
+                                    if tel_th
+                                        .inject_shutdown_on_trsync
+                                        .swap(false, Ordering::AcqRel)
+                                    {
+                                        tel_th.is_shutdown.store(true, Ordering::Release);
+                                        armed_endstop = None;
+                                        let rf = parser.get_message_by_name("shutdown").unwrap();
+                                        replies.push(
+                                            rf.encode(&[
+                                                ParamValue::Int((clk64 & 0xffff_ffff) as i64),
+                                                ParamValue::Str(
+                                                    "Stepper too far in past".to_string(),
+                                                ),
+                                            ])
+                                            .unwrap(),
+                                        );
+                                    }
+                                }
+                                "trsync_trigger" => {
+                                    let oid =
+                                        params.get("oid").and_then(ParamValue::as_u32).unwrap_or(0);
+                                    let req_reason = params
+                                        .get("reason")
+                                        .and_then(ParamValue::as_u32)
+                                        .unwrap_or(3);
+                                    let (eff_reason, eff_clk) = trsync_latched
+                                        .remove(&oid)
+                                        .unwrap_or((req_reason, (clk64 & 0xffff_ffff) as u32));
+                                    let rf = parser.get_message_by_name("trsync_state").unwrap();
+                                    replies.push(
+                                        rf.encode(&[
+                                            ParamValue::Int(oid as i64),
+                                            ParamValue::Int(0),
+                                            ParamValue::Int(eff_reason as i64),
+                                            ParamValue::Int(eff_clk as i64),
+                                        ])
+                                        .unwrap(),
+                                    );
+                                }
+                                "start_prtouch_step" | "start_prtouch_pres" => {
+                                    let oid =
+                                        params.get("oid").and_then(ParamValue::as_u32).unwrap_or(0);
+                                    if let Some(rf) = parser.get_message_by_name("ack_prtouch") {
+                                        replies.push(
+                                            rf.encode(&[
+                                                ParamValue::Int(oid as i64),
+                                                ParamValue::Int(0),
+                                                ParamValue::Int(0),
+                                                ParamValue::Int(0),
+                                            ])
+                                            .unwrap(),
+                                        );
+                                    }
+                                }
+                                "read_prtouch_pres" => {
+                                    let oid =
+                                        params.get("oid").and_then(ParamValue::as_u32).unwrap_or(0);
+                                    let ch =
+                                        params.get("ch").and_then(ParamValue::as_u32).unwrap_or(0);
+                                    let idx =
+                                        params.get("idx").and_then(ParamValue::as_u32).unwrap_or(0);
+                                    if let Some(rf) =
+                                        parser.get_message_by_name("resault_prtouch_pres")
+                                    {
+                                        replies.push(
+                                            rf.encode(&[
+                                                ParamValue::Int(oid as i64),
+                                                ParamValue::Int(0),
+                                                ParamValue::Int(0),
+                                                ParamValue::Int(ch as i64),
+                                                ParamValue::Int(idx as i64),
+                                                ParamValue::Int(0),
+                                                ParamValue::Bytes(Vec::new()),
+                                                ParamValue::Bytes(Vec::new()),
+                                            ])
+                                            .unwrap(),
+                                        );
+                                    }
+                                }
+                                "read_prtouch_step" => {
+                                    let oid =
+                                        params.get("oid").and_then(ParamValue::as_u32).unwrap_or(0);
+                                    let idx =
+                                        params.get("idx").and_then(ParamValue::as_u32).unwrap_or(0);
+                                    if let Some(rf) =
+                                        parser.get_message_by_name("resault_prtouch_step")
+                                    {
+                                        replies.push(
+                                            rf.encode(&[
+                                                ParamValue::Int(oid as i64),
+                                                ParamValue::Int(0),
+                                                ParamValue::Int(idx as i64),
+                                                ParamValue::Int(0),
+                                                ParamValue::Bytes(Vec::new()),
+                                                ParamValue::Bytes(Vec::new()),
+                                            ])
+                                            .unwrap(),
+                                        );
+                                    }
+                                }
+                                "query_z_align" => {
+                                    let oid =
+                                        params.get("oid").and_then(ParamValue::as_u32).unwrap_or(0);
+                                    let en = params
+                                        .get("enable")
+                                        .and_then(ParamValue::as_u32)
+                                        .unwrap_or(0);
+                                    if en != 0 {
+                                        // Always emit an in-progress `flag == 0` packet FIRST to prove
+                                        // `BLKR-G2` does not wake/abort on `flag == 0`!
+                                        if let Some(rf) =
+                                            parser.get_message_by_name("z_align_status")
+                                        {
+                                            replies.push(
+                                                rf.encode(&[
+                                                    ParamValue::Int(oid as i64),
+                                                    ParamValue::Int(0),
+                                                    ParamValue::Int(42),
+                                                ])
+                                                .unwrap(),
+                                            );
+                                        }
+                                        if tel_th
+                                            .inject_shutdown_on_z_align
+                                            .swap(false, Ordering::AcqRel)
+                                        {
+                                            pending_z_align_shutdown =
+                                                Some(Instant::now() + Duration::from_millis(30));
+                                        } else {
+                                            pending_z_align_done = Some((
+                                                Instant::now() + Duration::from_millis(35),
+                                                oid,
+                                            ));
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+
+                            for rp in replies {
+                                let out_frame = encode_msgblock(expected_seq, &rp).unwrap();
+                                let _ = stream.write_all(&out_frame);
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        Self {
+            telemetry,
+            stop,
+            sock_path,
+            join: Some(join),
+        }
+    }
+}
+
+impl Drop for FakeMcuSocketServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        let _ = UnixStream::connect(&self.sock_path);
+        if let Some(jh) = self.join.take() {
+            let _ = jh.join();
+        }
+    }
+}
+
+// ============================================================================
+// Klippy UDS ETX (`0x03`) Client Helper
+// ============================================================================
+
+struct UdsClient {
+    stream: UnixStream,
+    buf: Vec<u8>,
+    next_id: i64,
+}
+
+impl UdsClient {
+    fn connect(path: &Path) -> Self {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match UnixStream::connect(path) {
+                Ok(stream) => {
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(10)))
+                        .expect("set_read_timeout");
+                    return Self {
+                        stream,
+                        buf: Vec::with_capacity(16 * 1024),
+                        next_id: 1,
+                    };
+                }
+                Err(err) => {
+                    if Instant::now() >= deadline {
+                        panic!("Timed out connecting to {}: {}", path.display(), err);
+                    }
+                    thread::sleep(Duration::from_millis(15));
+                }
+            }
+        }
+    }
+
+    fn read_frame(&mut self) -> Value {
+        let mut scratch = [0u8; 4096];
+        loop {
+            if let Some(pos) = self.buf.iter().position(|&b| b == ETX) {
+                let raw: Vec<u8> = self.buf.drain(..pos).collect();
+                self.buf.drain(..1);
+                return serde_json::from_slice(&raw).expect("valid JSON frame from k2klippy");
+            }
+            let n = self.stream.read(&mut scratch).expect("read UDS frame");
+            assert!(n > 0, "unexpected EOF on k2klippy UDS");
+            self.buf.extend_from_slice(&scratch[..n]);
+        }
+    }
+
+    fn call(&mut self, method: &str, params: Value) -> (Value, Vec<Value>) {
+        let id = self.next_id;
+        self.next_id += 1;
+        let req = json!({
+            "id": id,
+            "method": method,
+            "params": params,
+        });
+        let mut bytes = serde_json::to_vec(&req).expect("serialize req");
+        bytes.push(ETX);
+        self.stream.write_all(&bytes).expect("write UDS req");
+
+        let mut async_frames = Vec::new();
+        loop {
+            let msg = self.read_frame();
+            if msg.get("id").and_then(Value::as_i64) == Some(id) {
+                return (msg, async_frames);
+            }
+            async_frames.push(msg);
+        }
+    }
+}
+
+// ============================================================================
+// Full Real-Config K2 Plus End-to-End Integration Test
+// ============================================================================
+
+#[test]
+fn k2plus_full_real_config_dual_mcu_and_motor_bus_e2e() {
+    let dir = TempDirGuard::new("k2plus");
+    let cfg_dir = dir.path.join("config");
+    let gcodes_dir = dir.path.join("gcodes");
+    let uds_path = dir.path.join("klippy_uds");
+    let log_path = dir.path.join("klippy.log");
+    let mcu_sock = dir.path.join("mcu.sock");
+    let nozzle_sock = dir.path.join("nozzle_mcu.sock");
+    let busd_sock = dir.path.join("k2busd.sock");
+
+    fs::create_dir_all(&cfg_dir).expect("create config dir");
+    fs::create_dir_all(&gcodes_dir).expect("create gcodes dir");
+
+    // 1. Stage real `config/mainline_stage2_k2plus.cfg` + `config/k2plus-overrides.example.cfg`
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root");
+    let mainline_src = repo_root.join("config/mainline_stage2_k2plus.cfg");
+    let overrides_src = repo_root.join("config/k2plus-overrides.example.cfg");
+
+    fs::copy(&mainline_src, cfg_dir.join("mainline_stage2_k2plus.cfg"))
+        .expect("copy mainline_stage2_k2plus.cfg");
+
+    let overrides_tpl =
+        fs::read_to_string(&overrides_src).expect("read k2plus-overrides.example.cfg");
+    let rendered_overrides = overrides_tpl
+        .replace("__CUT_X__", "-7.0")
+        .replace("__PULL__", "10")
+        .replace("__CFS_FITTED__", "False")
+        .replace("__CFS_UNIID__", "");
+    let test_overrides = format!(
+        "{rendered_overrides}\n\
+         [mcu]\n\
+         serial: {}\n\
+         \n\
+         [mcu nozzle_mcu]\n\
+         serial: {}\n\
+         \n\
+         [virtual_sdcard]\n\
+         path: {}\n\
+         \n\
+         [k2_motor_bus]\n\
+         bus_socket: {}\n\
+         wake_delay: 0.02\n",
+        mcu_sock.display(),
+        nozzle_sock.display(),
+        gcodes_dir.display(),
+        busd_sock.display(),
+    );
+    fs::write(cfg_dir.join("printer-overrides.cfg"), test_overrides)
+        .expect("write printer-overrides.cfg");
+    fs::write(
+        cfg_dir.join("printer.cfg"),
+        "[include mainline_stage2_k2plus.cfg]\n[include printer-overrides.cfg]\n",
+    )
+    .expect("write printer.cfg");
+
+    // 2. Spawn dual fake GD32F303 MCUs (`mcu` + `nozzle_mcu`) and mock `k2busd`
+    let fake_mcu = FakeMcuSocketServer::spawn(mcu_sock.clone(), "gd32f303xe");
+    let fake_nozzle = FakeMcuSocketServer::spawn(nozzle_sock.clone(), "gd32f303xb");
+    let _mock_busd = MockK2BusdServer::spawn(busd_sock);
+
+    // 3. Boot full `k2klippy` daemon to `"ready"`
+    let runtime = spawn_klippy_runtime(CliOptions {
+        config_path: cfg_dir.join("printer.cfg"),
+        api_server_uds: Some(uds_path.clone()),
+        logfile: Some(log_path),
+        input_tty: None,
+        verbose: false,
+        realtime: false,
+    })
+    .expect("boot full K2 Plus k2klippy runtime");
+
+    assert!(
+        fake_mcu
+            .telemetry
+            .config_crc_verified
+            .load(Ordering::Acquire),
+        "primary mcu config CRC must match finalized configuration"
+    );
+    assert!(
+        fake_nozzle
+            .telemetry
+            .config_crc_verified
+            .load(Ordering::Acquire),
+        "nozzle_mcu config CRC must match finalized configuration"
+    );
+
+    let mut client = UdsClient::connect(&uds_path);
+
+    // 4. Verify `info` (`state == "ready"`)
+    let (info_resp, _) = client.call(
+        "info",
+        json!({"client_info": {"program": "k2raker-e2e", "version": "0.9.3"}}),
+    );
+    assert_eq!(info_resp["result"]["state"], json!("ready"));
+    assert_eq!(
+        info_resp["result"]["state_message"],
+        json!("Printer is ready")
+    );
+
+    // Subscribe to console output (`gcode/subscribe_output`)
+    let (sub_out_resp, _) = client.call(
+        "gcode/subscribe_output",
+        json!({"response_template": {"method": "gcode_out"}}),
+    );
+    assert_eq!(sub_out_resp["result"], json!({}));
+
+    // 5. Verify `objects/list` contains all K2 Plus hardware, motion, K2Drivers & K2CfsHarkSuite objects
+    let (list_resp, _) = client.call("objects/list", json!({}));
+    let objects: Vec<String> = list_resp["result"]["objects"]
+        .as_array()
+        .expect("objects array")
+        .iter()
+        .filter_map(|v| v.as_str().map(ToString::to_string))
+        .collect();
+    for required in [
+        "webhooks",
+        "configfile",
+        "mcu",
+        "mcu nozzle_mcu",
+        "toolhead",
+        "gcode_move",
+        "extruder",
+        "heater_bed",
+        "heater_generic chamber_heater",
+        "bed_mesh",
+        "z_tilt",
+        "screws_tilt_adjust",
+        "prtouch_mainline",
+        "prtouch_v3",
+        "k2_z_align",
+        "lis2dw_k2",
+        "pa_pressure_log",
+        "k2_nozzle_cam",
+        "k2_belt_tension",
+        "k2_motor_bus",
+        "k2_cfs",
+        "hark_cfs_slots",
+        "hark_chamber",
+        "hark_plr",
+        "hark_safety",
+        "hark_maintenance",
+        "temperature_sensor chamber_temperature",
+        "temperature_sensor mcu_temp",
+        "temperature_sensor nozzle_mcu_temp",
+        "temperature_sensor motor_x_mcu",
+        "temperature_sensor motor_y_mcu",
+        "temperature_sensor motor_z_mcu",
+        "temperature_sensor motor_z1_mcu",
+        "temperature_sensor motor_e_mcu",
+    ] {
+        assert!(
+            objects.iter().any(|o| o == required),
+            "missing required K2 Plus object '{required}' in objects/list"
+        );
+    }
+
+    // 6. Verify `k2_motor_bus` woke all 5 closed-loop motors (`x, y, z, z1, e`) and thermistor ADCs decoded!
+    let deadline_adc = Instant::now() + Duration::from_secs(3);
+    loop {
+        let (q_resp, _) = client.call(
+            "objects/query",
+            json!({
+                "objects": {
+                    "k2_motor_bus": null,
+                    "extruder": null,
+                    "heater_bed": null,
+                    "temperature_sensor chamber_temperature": null,
+                }
+            }),
+        );
+        let st = &q_resp["result"]["status"];
+        assert_eq!(
+            st["k2_motor_bus"]["motors_ready"],
+            json!(true),
+            "all 5 K2 Plus motors (x, y, z, z1 on k2busd + e on nozzle_mcu transparent_send) must wake to ready"
+        );
+        if st["extruder"]["can_extrude"] == json!(true) {
+            let ext_t = st["extruder"]["temperature"].as_f64().unwrap_or(0.0);
+            assert!(
+                (195.0..=215.0).contains(&ext_t),
+                "expected ~205C decoded from k2_nozzle_thermistor ADC, got {ext_t}"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline_adc,
+            "timed out waiting for nozzle_mcu analog_in_state to update extruder temperature"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    // 7. Set nozzle, bed, and chamber (`M141` macro -> `CHAMBER_HEAT`) targets
+    let (heat_resp, _) = client.call(
+        "gcode/script",
+        json!({"script": "M104 S205\nM140 S60\nM141 S45"}),
+    );
+    assert_eq!(heat_resp["result"], json!({}), "thermal script failed: {heat_resp}");
+
+    let (thermal_q, _) = client.call(
+        "objects/query",
+        json!({
+            "objects": {
+                "extruder": ["target"],
+                "heater_bed": ["target"],
+                "heater_generic chamber_heater": ["target"],
+                "hark_chamber": ["requested", "applied"],
+            }
+        }),
+    );
+    let tst = &thermal_q["result"]["status"];
+    assert_eq!(tst["extruder"]["target"], json!(205.0));
+    assert_eq!(tst["heater_bed"]["target"], json!(60.0));
+    assert_eq!(tst["heater_generic chamber_heater"]["target"], json!(45.0));
+    assert_eq!(tst["hark_chamber"]["requested"], json!(45.0));
+    assert_eq!(tst["hark_chamber"]["applied"], json!(45.0));
+
+    // 8. Execute CoreXY linear + arc extrusion (`G1` + `G2` + `M400`) and assert real compressed
+    //    `queue_step` packets arrive on BOTH primary `mcu` AND secondary `nozzle_mcu`!
+    let mcu_steps_before = fake_mcu.telemetry.total_steps();
+    let nozzle_steps_before = fake_nozzle.telemetry.total_steps();
+
+    let (move_resp, _) = client.call(
+        "gcode/script",
+        json!({
+            "script": "SET_KINEMATIC_POSITION X=175 Y=175 Z=10\n\
+                       M83\n\
+                       G1 X190 Y190 E1.0 F6000\n\
+                       G2 X200 Y190 I5 J0 E0.5 F6000\n\
+                       M400"
+        }),
+    );
+    assert_eq!(move_resp["result"], json!({}), "motion script failed: {move_resp}");
+
+    let deadline_steps = Instant::now() + Duration::from_secs(3);
+    while (fake_mcu.telemetry.total_steps().saturating_sub(mcu_steps_before) <= 100
+        || fake_nozzle.telemetry.total_steps().saturating_sub(nozzle_steps_before) <= 50)
+        && Instant::now() < deadline_steps
+    {
+        thread::sleep(Duration::from_millis(15));
+    }
+    let mcu_steps_delta = fake_mcu.telemetry.total_steps() - mcu_steps_before;
+    let nozzle_steps_delta = fake_nozzle.telemetry.total_steps() - nozzle_steps_before;
+    assert!(
+        mcu_steps_delta > 100,
+        "expected CoreXY queue_step pulses on primary mcu, got {mcu_steps_delta}"
+    );
+    assert!(
+        nozzle_steps_delta > 50,
+        "expected extruder queue_step pulses on nozzle_mcu, got {nozzle_steps_delta}"
+    );
+
+    // 9. Stream a `[virtual_sdcard]` print job (`SDCARD_PRINT_FILE`) to `"complete"`
+    fs::write(
+        gcodes_dir.join("k2plus_job.gcode"),
+        "SET_PRINT_STATS_INFO TOTAL_LAYER=2 CURRENT_LAYER=1\n\
+         G90\n\
+         M83\n\
+         G1 X180 Y180 Z0.20 E0.4 F3600\n\
+         M73 P50\n\
+         SET_PRINT_STATS_INFO CURRENT_LAYER=2\n\
+         G1 X195 Y180 E0.6 F3600\n\
+         M73 P100\n\
+         M400\n",
+    )
+    .expect("write k2plus_job.gcode");
+
+    let (sd_resp, _) = client.call(
+        "gcode/script",
+        json!({"script": "SDCARD_PRINT_FILE FILENAME=k2plus_job.gcode"}),
+    );
+    assert_eq!(sd_resp["result"], json!({}));
+
+    let deadline_sd = Instant::now() + Duration::from_secs(5);
+    loop {
+        let (q_sd, _) = client.call(
+            "objects/query",
+            json!({
+                "objects": {
+                    "print_stats": null,
+                    "virtual_sdcard": null,
+                    "display_status": null,
+                }
+            }),
+        );
+        let pst = &q_sd["result"]["status"]["print_stats"];
+        if pst["state"] == json!("complete") {
+            assert_eq!(pst["filename"], json!("k2plus_job.gcode"));
+            assert_eq!(pst["info"]["total_layer"], json!(2));
+            assert_eq!(pst["info"]["current_layer"], json!(2));
+            let fil_used = pst["filament_used"].as_f64().unwrap_or(0.0);
+            assert!(
+                (fil_used - 1.0).abs() < 1e-6,
+                "expected 1.0mm filament_used, got {fil_used}"
+            );
+            assert_eq!(
+                q_sd["result"]["status"]["virtual_sdcard"]["progress"],
+                json!(1.0)
+            );
+            assert_eq!(
+                q_sd["result"]["status"]["display_status"]["progress"],
+                json!(1.0)
+            );
+            break;
+        }
+        assert_ne!(
+            pst["state"],
+            json!("error"),
+            "SD print errored unexpectedly: {pst}"
+        );
+        assert!(
+            Instant::now() < deadline_sd,
+            "Timed out waiting for k2plus_job.gcode completion; last state: {pst}"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    drop(client);
+    runtime.shutdown().expect("clean k2klippy shutdown");
+}
+
+#[test]
+fn k2plus_sandbox_synthetic_gd32_dict_boot_query_adc_and_force_stop() {
+    let dir = TempDirGuard::new("k2plus_sandbox");
+    let cfg_dir = dir.path.join("config");
+    let gcodes_dir = dir.path.join("gcodes");
+    let uds_path = dir.path.join("klippy_uds");
+    let log_path = dir.path.join("klippy.log");
+    let mcu_sock = dir.path.join("mcu.sock");
+    let nozzle_sock = dir.path.join("nozzle_mcu.sock");
+    let busd_sock = dir.path.join("k2busd.sock");
+
+    fs::create_dir_all(&cfg_dir).expect("create config dir");
+    fs::create_dir_all(&gcodes_dir).expect("create gcodes dir");
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root");
+    fs::copy(
+        repo_root.join("config/mainline_stage2_k2plus.cfg"),
+        cfg_dir.join("mainline_stage2_k2plus.cfg"),
+    )
+    .expect("copy mainline_stage2_k2plus.cfg");
+    let overrides_tpl = fs::read_to_string(repo_root.join("config/k2plus-overrides.example.cfg"))
+        .expect("read k2plus-overrides.example.cfg");
+    let rendered = overrides_tpl
+        .replace("__CUT_X__", "-7.0")
+        .replace("__PULL__", "10")
+        .replace("__CFS_FITTED__", "False")
+        .replace("__CFS_UNIID__", "");
+    fs::write(
+        cfg_dir.join("printer-overrides.cfg"),
+        format!(
+            "{rendered}\n\
+             [mcu]\n\
+             serial: {}\n\
+             [mcu nozzle_mcu]\n\
+             serial: {}\n\
+             [virtual_sdcard]\n\
+             path: {}\n\
+             [k2_motor_bus]\n\
+             bus_socket: {}\n\
+             wake_delay: 0.01\n",
+            mcu_sock.display(),
+            nozzle_sock.display(),
+            gcodes_dir.display(),
+            busd_sock.display(),
+        ),
+    )
+    .expect("write printer-overrides.cfg");
+    fs::write(
+        cfg_dir.join("printer.cfg"),
+        "[include mainline_stage2_k2plus.cfg]\n[include printer-overrides.cfg]\n",
+    )
+    .expect("write printer.cfg");
+
+    // Explicitly force the built-in `full_k2_gd32_dict_json` path used inside Nix sandbox!
+    let fake_mcu = FakeMcuSocketServer::spawn_with_dict(
+        mcu_sock,
+        "gd32f303xe",
+        full_k2_gd32_dict_json("gd32f303xe"),
+    );
+    let fake_nozzle = FakeMcuSocketServer::spawn_with_dict(
+        nozzle_sock,
+        "gd32f303xb",
+        full_k2_gd32_dict_json("gd32f303xb"),
+    );
+    let _mock_busd = MockK2BusdServer::spawn(busd_sock);
+
+    let runtime = spawn_klippy_runtime(CliOptions {
+        config_path: cfg_dir.join("printer.cfg"),
+        api_server_uds: Some(uds_path.clone()),
+        logfile: Some(log_path),
+        input_tty: None,
+        verbose: false,
+        realtime: false,
+    })
+    .expect("boot sandbox synthetic dict K2 Plus k2klippy runtime");
+
+    assert!(fake_mcu.telemetry.config_crc_verified.load(Ordering::Acquire));
+    assert!(fake_nozzle.telemetry.config_crc_verified.load(Ordering::Acquire));
+
+    let mut client = UdsClient::connect(&uds_path);
+    let (info_resp, _) = client.call("info", json!({}));
+    assert_eq!(info_resp["result"]["state"], json!("ready"));
+
+    // Subscribe to gcode output, invoke `QUERY_ADC NAME=extruder`, and invoke `force_stop_homing`
+    let (sub_out, _) = client.call(
+        "gcode/subscribe_output",
+        json!({"response_template": {"method": "gcode_out"}}),
+    );
+    assert_eq!(sub_out["result"], json!({}));
+
+    let (adc_resp, adc_async) = client.call(
+        "gcode/script",
+        json!({"script": "QUERY_ADC NAME=extruder PULLUP=4700"}),
+    );
+    assert_eq!(adc_resp["result"], json!({}));
+    assert!(
+        adc_async.iter().any(|m| m["params"]["response"]
+            .as_str()
+            .unwrap_or("")
+            .contains("ADC object \"extruder\" has value")),
+        "expected QUERY_ADC output frame, got {adc_async:?}"
+    );
+
+    let (fs_resp, _) = client.call("force_stop_homing", json!({}));
+    assert_eq!(fs_resp["result"]["stopped"], json!(false));
+
+    // Verify `zdown_force_stop` is registered in `list_endpoints` and dispatches `z_align_force_stop`!
+    let (eps_resp, _) = client.call("list_endpoints", json!({}));
+    let eps = eps_resp["result"]["endpoints"]
+        .as_array()
+        .expect("endpoints array");
+    assert!(
+        eps.iter().any(|v| v == "zdown_force_stop"),
+        "expected zdown_force_stop in list_endpoints, got {eps:?}"
+    );
+    let (zd_resp, _) = client.call("zdown_force_stop", json!({}));
+    assert_eq!(zd_resp["result"]["result"], json!("success"));
+    assert_eq!(zd_resp["result"]["was_active"], json!(false));
+    let deadline_zd = Instant::now() + Duration::from_secs(1);
+    while !fake_mcu
+        .telemetry
+        .received_cmds
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|c| c.starts_with("z_align_force_stop "))
+        && Instant::now() < deadline_zd
+    {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        fake_mcu
+            .telemetry
+            .received_cmds
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.starts_with("z_align_force_stop ")),
+        "expected z_align_force_stop sent to primary mcu"
+    );
+
+    // Verify `PAUSE_BASE` -> park -> `RESUME_BASE VELOCITY=80` physically returns Toolhead (`MOVE=1`)
+    // and keeps `toolhead.position` & `gcode_move.gcode_position` synchronized, plus `RESTORE_GCODE_STATE`!
+    let (prep_resp, _) = client.call(
+        "gcode/script",
+        json!({
+            "script": "SET_KINEMATIC_POSITION X=120 Y=140 Z=4.0\n\
+                       G90\n\
+                       M83\n\
+                       G1 X120 Y140 Z4.0 F6000\n\
+                       PAUSE_BASE\n\
+                       G1 Z6.0 F600\n\
+                       G1 X225 Y345 F12000\n\
+                       M400"
+        }),
+    );
+    assert_eq!(prep_resp["result"], json!({}), "pause park failed: {prep_resp}");
+
+    let (park_q, _) = client.call(
+        "objects/query",
+        json!({"objects": {"toolhead": null, "gcode_move": null, "pause_resume": null}}),
+    );
+    assert_eq!(park_q["result"]["status"]["pause_resume"]["is_paused"], json!(true));
+    assert_eq!(park_q["result"]["status"]["toolhead"]["position"][0], json!(225.0));
+    assert_eq!(park_q["result"]["status"]["toolhead"]["position"][1], json!(345.0));
+    assert_eq!(park_q["result"]["status"]["toolhead"]["position"][2], json!(6.0));
+
+    let steps_before_resume = fake_mcu.telemetry.total_steps();
+    let (res_resp, _) = client.call(
+        "gcode/script",
+        json!({"script": "RESUME_BASE VELOCITY=80\nM400"}),
+    );
+    assert_eq!(res_resp["result"], json!({}), "resume failed: {res_resp}");
+
+    let deadline_res = Instant::now() + Duration::from_secs(3);
+    while fake_mcu.telemetry.total_steps().saturating_sub(steps_before_resume) <= 100
+        && Instant::now() < deadline_res
+    {
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        fake_mcu.telemetry.total_steps().saturating_sub(steps_before_resume) > 100,
+        "expected Toolhead return queue_step pulses on RESUME_BASE"
+    );
+
+    let (after_res, _) = client.call(
+        "objects/query",
+        json!({"objects": {"toolhead": null, "gcode_move": null, "pause_resume": null}}),
+    );
+    assert_eq!(after_res["result"]["status"]["pause_resume"]["is_paused"], json!(false));
+    for (idx, exp) in [120.0, 140.0, 4.0].into_iter().enumerate() {
+        let th_p = after_res["result"]["status"]["toolhead"]["position"][idx]
+            .as_f64()
+            .unwrap();
+        let gm_p = after_res["result"]["status"]["gcode_move"]["gcode_position"][idx]
+            .as_f64()
+            .unwrap();
+        assert!((th_p - exp).abs() < 1e-6, "axis {idx} toolhead pos={th_p} != {exp}");
+        assert!((gm_p - exp).abs() < 1e-6, "axis {idx} gcode_pos={gm_p} != {exp}");
+    }
+
+    // Also verify `SAVE_GCODE_STATE` + `RESTORE_GCODE_STATE MOVE=0` (no desync) and `MOVE=1 MOVE_SPEED=40`!
+    let (tc_resp, _) = client.call(
+        "gcode/script",
+        json!({
+            "script": "SAVE_GCODE_STATE NAME=TC_STATE\n\
+                       G1 X200 Y210 Z5.5 F6000\n\
+                       RESTORE_GCODE_STATE NAME=TC_STATE MOVE=0"
+        }),
+    );
+    assert_eq!(tc_resp["result"], json!({}));
+    let (m0_q, _) = client.call(
+        "objects/query",
+        json!({"objects": {"toolhead": null, "gcode_move": null}}),
+    );
+    assert_eq!(m0_q["result"]["status"]["toolhead"]["position"][0], json!(200.0));
+    assert_eq!(m0_q["result"]["status"]["gcode_move"]["gcode_position"][0], json!(200.0));
+    assert_eq!(m0_q["result"]["status"]["gcode_move"]["gcode_position"][1], json!(210.0));
+    assert_eq!(m0_q["result"]["status"]["gcode_move"]["gcode_position"][2], json!(5.5));
+
+    let (m1_resp, _) = client.call(
+        "gcode/script",
+        json!({"script": "RESTORE_GCODE_STATE NAME=TC_STATE MOVE=1 MOVE_SPEED=40\nM400"}),
+    );
+    assert_eq!(m1_resp["result"], json!({}));
+    let (m1_q, _) = client.call(
+        "objects/query",
+        json!({"objects": {"toolhead": null, "gcode_move": null}}),
+    );
+    assert_eq!(m1_q["result"]["status"]["toolhead"]["position"][0], json!(120.0));
+    assert_eq!(m1_q["result"]["status"]["toolhead"]["position"][1], json!(140.0));
+    assert_eq!(m1_q["result"]["status"]["toolhead"]["position"][2], json!(4.0));
+    assert_eq!(m1_q["result"]["status"]["gcode_move"]["gcode_position"][0], json!(120.0));
+
+    drop(client);
+    runtime.shutdown().expect("clean sandbox runtime shutdown");
+}
+
+#[test]
+fn k2plus_mcu_shutdown_boot_firmware_restart_recovery() {
+    let dir = TempDirGuard::new("k2plus_fw_restart");
+    let cfg_dir = dir.path.join("config");
+    let gcodes_dir = dir.path.join("gcodes");
+    let uds_path = dir.path.join("klippy_uds");
+    let log_path = dir.path.join("klippy.log");
+    let mcu_sock = dir.path.join("mcu.sock");
+    let nozzle_sock = dir.path.join("nozzle_mcu.sock");
+    let busd_sock = dir.path.join("k2busd.sock");
+
+    fs::create_dir_all(&cfg_dir).expect("create config dir");
+    fs::create_dir_all(&gcodes_dir).expect("create gcodes dir");
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root");
+    fs::copy(
+        repo_root.join("config/mainline_stage2_k2plus.cfg"),
+        cfg_dir.join("mainline_stage2_k2plus.cfg"),
+    )
+    .expect("copy mainline_stage2_k2plus.cfg");
+    let overrides_tpl = fs::read_to_string(repo_root.join("config/k2plus-overrides.example.cfg"))
+        .expect("read k2plus-overrides.example.cfg");
+    let rendered = overrides_tpl
+        .replace("__CUT_X__", "-7.0")
+        .replace("__PULL__", "10")
+        .replace("__CFS_FITTED__", "False")
+        .replace("__CFS_UNIID__", "");
+    fs::write(
+        cfg_dir.join("printer-overrides.cfg"),
+        format!(
+            "{rendered}\n\
+             [mcu]\n\
+             serial: {}\n\
+             [mcu nozzle_mcu]\n\
+             serial: {}\n\
+             [virtual_sdcard]\n\
+             path: {}\n\
+             [k2_motor_bus]\n\
+             bus_socket: {}\n\
+             wake_delay: 0.01\n",
+            mcu_sock.display(),
+            nozzle_sock.display(),
+            gcodes_dir.display(),
+            busd_sock.display(),
+        ),
+    )
+    .expect("write printer-overrides.cfg");
+    fs::write(
+        cfg_dir.join("printer.cfg"),
+        "[include mainline_stage2_k2plus.cfg]\n[include printer-overrides.cfg]\n",
+    )
+    .expect("write printer.cfg");
+
+    let fake_mcu = FakeMcuSocketServer::spawn_with_dict(
+        mcu_sock,
+        "gd32f303xe",
+        full_k2_gd32_dict_json("gd32f303xe"),
+    );
+    let fake_nozzle = FakeMcuSocketServer::spawn_with_dict(
+        nozzle_sock,
+        "gd32f303xb",
+        full_k2_gd32_dict_json("gd32f303xb"),
+    );
+    let _mock_busd = MockK2BusdServer::spawn(busd_sock);
+
+    // Simulate primary GD32F303 MCU booting in `is_shutdown=1`!
+    fake_mcu.telemetry.is_shutdown.store(true, Ordering::Release);
+
+    let runtime1 = spawn_klippy_runtime(CliOptions {
+        config_path: cfg_dir.join("printer.cfg"),
+        api_server_uds: Some(uds_path.clone()),
+        logfile: Some(log_path.clone()),
+        input_tty: None,
+        verbose: false,
+        realtime: false,
+    })
+    .expect("boot k2klippy in error state when MCU is_shutdown=1");
+
+    {
+        let mut client1 = UdsClient::connect(&uds_path);
+        let (info1, _) = client1.call("info", json!({}));
+        assert_eq!(info1["result"]["state"], json!("error"));
+        assert!(
+            info1["result"]["state_message"]
+                .as_str()
+                .unwrap_or("")
+                .to_ascii_lowercase()
+                .contains("shutdown"),
+            "expected shutdown state_message, got {info1}"
+        );
+
+        // Motion in Error state must fail cleanly, while `gcode/firmware_restart` must reset MCUs!
+        let (bad_move, _) = client1.call("gcode/script", json!({"script": "G1 X10"}));
+        assert!(bad_move.get("error").is_some(), "expected error in Error state: {bad_move}");
+
+        let (fw_rst, _) = client1.call("gcode/firmware_restart", json!({}));
+        assert_eq!(fw_rst["result"], json!({}));
+    }
+
+    let deadline_rst = Instant::now() + Duration::from_secs(2);
+    while fake_mcu.telemetry.reset_count.load(Ordering::Acquire) == 0
+        && Instant::now() < deadline_rst
+    {
+        thread::sleep(Duration::from_millis(15));
+    }
+    runtime1.shutdown().expect("clean exit on FIRMWARE_RESTART");
+    assert!(
+        fake_mcu.telemetry.reset_count.load(Ordering::Acquire) >= 1,
+        "expected FIRMWARE_RESTART to send reset to connected primary mcu; received_cmds={:?}",
+        fake_mcu.telemetry.received_cmds.lock().unwrap()
+    );
+    assert!(
+        !fake_mcu.telemetry.is_shutdown.load(Ordering::Acquire),
+        "expected reset to clear fake_mcu is_shutdown"
+    );
+    let _ = &fake_nozzle;
+
+    // Simulate `k2init` supervisor respawning `k2klippy` -> must now reach `"ready"` cleanly!
+    let runtime2 = spawn_klippy_runtime(CliOptions {
+        config_path: cfg_dir.join("printer.cfg"),
+        api_server_uds: Some(uds_path.clone()),
+        logfile: Some(log_path),
+        input_tty: None,
+        verbose: false,
+        realtime: false,
+    })
+    .expect("respawn k2klippy after FIRMWARE_RESTART");
+
+    let mut client2 = UdsClient::connect(&uds_path);
+    let (info2, _) = client2.call("info", json!({}));
+    assert_eq!(info2["result"]["state"], json!("ready"), "respawn info2={info2}");
+    drop(client2);
+    runtime2.shutdown().expect("clean respawned runtime shutdown");
+}
+
+#[test]
+fn k2plus_adaptive_bed_mesh_calibrate_does_not_dirty_save_config_pending() {
+    let dir = TempDirGuard::new("k2plus_adaptive_mesh");
+    let cfg_dir = dir.path.join("config");
+    let gcodes_dir = dir.path.join("gcodes");
+    let uds_path = dir.path.join("klippy_uds");
+    let log_path = dir.path.join("klippy.log");
+
+    fs::create_dir_all(&cfg_dir).expect("create config dir");
+    fs::create_dir_all(&gcodes_dir).expect("create gcodes dir");
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root");
+    fs::copy(
+        repo_root.join("config/mainline_stage2_k2plus.cfg"),
+        cfg_dir.join("mainline_stage2_k2plus.cfg"),
+    )
+    .expect("copy mainline_stage2_k2plus.cfg");
+    let overrides_tpl = fs::read_to_string(repo_root.join("config/k2plus-overrides.example.cfg"))
+        .expect("read k2plus-overrides.example.cfg");
+    let rendered = overrides_tpl
+        .replace("__CUT_X__", "-7.0")
+        .replace("__PULL__", "10")
+        .replace("__CFS_FITTED__", "False")
+        .replace("__CFS_UNIID__", "");
+    fs::write(
+        cfg_dir.join("printer-overrides.cfg"),
+        format!(
+            "{rendered}\n\
+             [mcu]\n\
+             serial: /dev/null\n\
+             [mcu nozzle_mcu]\n\
+             serial: /dev/null\n\
+             [virtual_sdcard]\n\
+             path: {}\n",
+            gcodes_dir.display(),
+        ),
+    )
+    .expect("write printer-overrides.cfg");
+    fs::write(
+        cfg_dir.join("printer.cfg"),
+        "[include mainline_stage2_k2plus.cfg]\n[include printer-overrides.cfg]\n",
+    )
+    .expect("write printer.cfg");
+
+    let runtime = spawn_klippy_runtime(CliOptions {
+        config_path: cfg_dir.join("printer.cfg"),
+        api_server_uds: Some(uds_path.clone()),
+        logfile: Some(log_path),
+        input_tty: None,
+        verbose: false,
+        realtime: false,
+    })
+    .expect("boot simulated K2 Plus runtime for adaptive mesh test");
+
+    let mut client = UdsClient::connect(&uds_path);
+
+    // 1. Define an object polygon `[160..190, 160..190]` and run `BED_MESH_CALIBRATE ADAPTIVE=1 ADAPTIVE_MARGIN=5 PROBE_SPEED=3`
+    let (cal_resp, _) = client.call(
+        "gcode/script",
+        json!({
+            "script": "SET_KINEMATIC_POSITION X=175 Y=175 Z=5\n\
+                       EXCLUDE_OBJECT_DEFINE NAME=cube CENTER=175,175 POLYGON=[[160,160],[190,160],[190,190],[160,190]]\n\
+                       BED_MESH_CALIBRATE ADAPTIVE=1 ADAPTIVE_MARGIN=5 PROBE_SPEED=3"
+        }),
+    );
+    assert_eq!(cal_resp["result"], json!({}), "adaptive mesh failed: {cal_resp}");
+
+    let (q1, _) = client.call(
+        "objects/query",
+        json!({
+            "objects": {
+                "bed_mesh": null,
+                "configfile": ["save_config_pending"],
+            }
+        }),
+    );
+    let bm1 = &q1["result"]["status"]["bed_mesh"];
+    assert_eq!(bm1["mesh_min"], json!([155.0, 155.0]));
+    assert_eq!(bm1["mesh_max"], json!([195.0, 195.0]));
+    let rows1 = bm1["probed_matrix"].as_array().expect("probed_matrix rows");
+    assert_eq!(rows1.len(), 3, "expected scaled 3x3 adaptive mesh, got {bm1}");
+    assert_eq!(rows1[0].as_array().unwrap().len(), 3);
+    assert_eq!(
+        q1["result"]["status"]["configfile"]["save_config_pending"],
+        json!(false),
+        "ADAPTIVE=1 BED_MESH_CALIBRATE must NOT dirty save_config_pending"
+    );
+
+    // 2. Explicit `MESH_MIN` / `MESH_MAX` / `PROBE_COUNT` (`START_PRINT` `_MESH_ATTEMPT`)
+    let (cal2_resp, _) = client.call(
+        "gcode/script",
+        json!({
+            "script": "BED_MESH_CALIBRATE MESH_MIN=100,110 MESH_MAX=200,220 PROBE_COUNT=4,3 PROBE_SPEED=3"
+        }),
+    );
+    assert_eq!(cal2_resp["result"], json!({}), "custom bounds mesh failed: {cal2_resp}");
+    let (q2, _) = client.call(
+        "objects/query",
+        json!({
+            "objects": {
+                "bed_mesh": null,
+                "configfile": ["save_config_pending"],
+            }
+        }),
+    );
+    let bm2 = &q2["result"]["status"]["bed_mesh"];
+    assert_eq!(bm2["mesh_min"], json!([100.0, 110.0]));
+    assert_eq!(bm2["mesh_max"], json!([200.0, 220.0]));
+    let rows2 = bm2["probed_matrix"].as_array().unwrap();
+    assert_eq!(rows2.len(), 3);
+    assert_eq!(rows2[0].as_array().unwrap().len(), 4);
+    assert_eq!(
+        q2["result"]["status"]["configfile"]["save_config_pending"],
+        json!(false),
+        "custom-bound BED_MESH_CALIBRATE must NOT dirty save_config_pending"
+    );
+
+    // 3. Explicit `BED_MESH_PROFILE SAVE=custom_saved` DOES mark `save_config_pending == true`
+    let (save_resp, _) = client.call(
+        "gcode/script",
+        json!({"script": "BED_MESH_PROFILE SAVE=custom_saved"}),
+    );
+    assert_eq!(save_resp["result"], json!({}));
+    let (q3, _) = client.call(
+        "objects/query",
+        json!({"objects": {"configfile": ["save_config_pending"]}}),
+    );
+    assert_eq!(
+        q3["result"]["status"]["configfile"]["save_config_pending"],
+        json!(true)
+    );
+
+    // 4. Verify `TEST_RESONANCES` executes frequency-sweep vibration moves cleanly!
+    let (res_sweep, _) = client.call(
+        "gcode/script",
+        json!({
+            "script": "TEST_RESONANCES AXIS=X FREQ_START=30 FREQ_END=50 HZ_PER_SEC=40 POINT=175,175,20"
+        }),
+    );
+    assert_eq!(res_sweep["result"], json!({}), "TEST_RESONANCES failed: {res_sweep}");
+
+    drop(client);
+    runtime.shutdown().expect("clean adaptive mesh runtime shutdown");
+}
+
+#[test]
+fn k2plus_warm_reboot_crc_mismatch_auto_restart_and_live_stats() {
+    let dir = TempDirGuard::new("k2plus_warm_crc");
+    let cfg_dir = dir.path.join("config");
+    let gcodes_dir = dir.path.join("gcodes");
+    let uds_path = dir.path.join("klippy_uds");
+    let log_path = dir.path.join("klippy.log");
+    let mcu_sock = dir.path.join("mcu.sock");
+    let nozzle_sock = dir.path.join("nozzle_mcu.sock");
+    let busd_sock = dir.path.join("k2busd.sock");
+
+    fs::create_dir_all(&cfg_dir).expect("create config dir");
+    fs::create_dir_all(&gcodes_dir).expect("create gcodes dir");
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root");
+    fs::copy(
+        repo_root.join("config/mainline_stage2_k2plus.cfg"),
+        cfg_dir.join("mainline_stage2_k2plus.cfg"),
+    )
+    .expect("copy mainline_stage2_k2plus.cfg");
+    let overrides_tpl = fs::read_to_string(repo_root.join("config/k2plus-overrides.example.cfg"))
+        .expect("read k2plus-overrides.example.cfg");
+    let rendered = overrides_tpl
+        .replace("__CUT_X__", "-7.0")
+        .replace("__PULL__", "10")
+        .replace("__CFS_FITTED__", "False")
+        .replace("__CFS_UNIID__", "");
+    fs::write(
+        cfg_dir.join("printer-overrides.cfg"),
+        format!(
+            "{rendered}\n\
+             [mcu]\n\
+             serial: {}\n\
+             [mcu nozzle_mcu]\n\
+             serial: {}\n\
+             [virtual_sdcard]\n\
+             path: {}\n\
+             [k2_motor_bus]\n\
+             bus_socket: {}\n\
+             wake_delay: 0.01\n",
+            mcu_sock.display(),
+            nozzle_sock.display(),
+            gcodes_dir.display(),
+            busd_sock.display(),
+        ),
+    )
+    .expect("write printer-overrides.cfg");
+    fs::write(
+        cfg_dir.join("printer.cfg"),
+        "[include mainline_stage2_k2plus.cfg]\n[include printer-overrides.cfg]\n",
+    )
+    .expect("write printer.cfg");
+
+    let fake_mcu = FakeMcuSocketServer::spawn_with_dict(
+        mcu_sock,
+        "gd32f303xe",
+        full_k2_gd32_dict_json("gd32f303xe"),
+    );
+    let fake_nozzle = FakeMcuSocketServer::spawn_with_dict(
+        nozzle_sock,
+        "gd32f303xb",
+        full_k2_gd32_dict_json("gd32f303xb"),
+    );
+    let _mock_busd = MockK2BusdServer::spawn(busd_sock);
+
+    // 1. Simulate warm reboot (`Slot B` -> `Slot A` or post-`SAVE_CONFIG`): BOTH MCUs hold stale CRCs!
+    //    `run_klippy` (`k2init` supervisor daemon path) must reset ALL MCUs (`mcu` AND `nozzle_mcu`)
+    //    and return `Ok(())` (`exit 0`) immediately!
+    fake_mcu.telemetry.stale_crc.store(0xDEAD_BEEF, Ordering::Release);
+    fake_nozzle.telemetry.stale_crc.store(0xBAAD_F00D, Ordering::Release);
+
+    run_klippy(CliOptions {
+        config_path: cfg_dir.join("printer.cfg"),
+        api_server_uds: Some(uds_path.clone()),
+        logfile: Some(log_path.clone()),
+        input_tty: None,
+        verbose: false,
+        realtime: false,
+    })
+    .expect("run_klippy must exit 0 cleanly on warm-boot ConfigCrcMismatch");
+
+    assert!(
+        fake_mcu.telemetry.reset_count.load(Ordering::Acquire) >= 1,
+        "expected primary mcu reset on ConfigCrcMismatch"
+    );
+    assert!(
+        fake_nozzle.telemetry.reset_count.load(Ordering::Acquire) >= 1,
+        "expected secondary nozzle_mcu reset on ConfigCrcMismatch"
+    );
+    assert_eq!(fake_mcu.telemetry.stale_crc.load(Ordering::Acquire), 0);
+    assert_eq!(fake_nozzle.telemetry.stale_crc.load(Ordering::Acquire), 0);
+
+    // 2. Also verify `spawn_klippy_runtime` self-heals a stale CRC to `"ready"` on boot #1,
+    //    and exposes live `mcu.last_stats` + `/proc` `system_stats` (`LOW-5`)!
+    fake_mcu.telemetry.stale_crc.store(0xCAFE_BABE, Ordering::Release);
+    let runtime = spawn_klippy_runtime(CliOptions {
+        config_path: cfg_dir.join("printer.cfg"),
+        api_server_uds: Some(uds_path.clone()),
+        logfile: Some(log_path),
+        input_tty: None,
+        verbose: false,
+        realtime: false,
+    })
+    .expect("spawn_klippy_runtime self-heals warm CRC mismatch");
+
+    let mut client = UdsClient::connect(&uds_path);
+    let (info_resp, _) = client.call("info", json!({}));
+    assert_eq!(info_resp["result"]["state"], json!("ready"));
+
+    let (stats_q, _) = client.call(
+        "objects/query",
+        json!({
+            "objects": {
+                "mcu": null,
+                "mcu nozzle_mcu": null,
+                "system_stats": null,
+            }
+        }),
+    );
+    let mcu_stats = &stats_q["result"]["status"]["mcu"]["last_stats"];
+    assert!(
+        mcu_stats["bytes_write"].as_i64().unwrap_or(0) > 0,
+        "expected live bytes_write in mcu.last_stats, got {mcu_stats}"
+    );
+    assert!(
+        mcu_stats["bytes_read"].as_i64().unwrap_or(0) > 0,
+        "expected live bytes_read in mcu.last_stats, got {mcu_stats}"
+    );
+    assert_eq!(mcu_stats["freq"], json!(120_000_000.0));
+
+    let nozzle_stats = &stats_q["result"]["status"]["mcu nozzle_mcu"]["last_stats"];
+    assert!(
+        nozzle_stats["bytes_write"].as_i64().unwrap_or(0) > 0,
+        "expected live bytes_write in nozzle_mcu.last_stats, got {nozzle_stats}"
+    );
+
+    let sys_stats = &stats_q["result"]["status"]["system_stats"];
+    assert!(
+        sys_stats["memavail"].as_u64().unwrap_or(0) > 1_000_000,
+        "expected live /proc/meminfo memavail in bytes, got {sys_stats}"
+    );
+    assert!(sys_stats["cputime"].as_f64().is_some());
+    assert!(sys_stats["sysload"].as_f64().is_some());
+
+    // 3. Also verify idle `periodic_hardware_tick` propagates an asynchronous unsolicited MCU
+    //    `shutdown("ADC out of range")` frame to `PrinterState::Shutdown` within `<500 ms`!
+    fake_mcu
+        .telemetry
+        .inject_async_shutdown
+        .store(true, Ordering::Release);
+    let async_deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let (inf, _) = client.call("info", json!({}));
+        if inf["result"]["state"] == json!("shutdown") {
+            assert!(
+                inf["result"]["state_message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("ADC out of range"),
+                "expected 'ADC out of range' in async shutdown state_message, got {inf}"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < async_deadline,
+            "Timed out waiting for periodic_hardware_tick async MCU shutdown propagation: {inf}"
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
+
+    drop(client);
+    runtime.shutdown().expect("clean warm-crc runtime shutdown");
+}
+
+#[test]
+fn k2plus_homing_override_error_unwind_restores_rs485_and_mcu_shutdown_propagates() {
+    let dir = TempDirGuard::new("k2plus_homing_unwind");
+    let cfg_dir = dir.path.join("config");
+    let gcodes_dir = dir.path.join("gcodes");
+    let uds_path = dir.path.join("klippy_uds");
+    let log_path = dir.path.join("klippy.log");
+    let mcu_sock = dir.path.join("mcu.sock");
+    let nozzle_sock = dir.path.join("nozzle_mcu.sock");
+    let busd_sock = dir.path.join("k2busd.sock");
+
+    fs::create_dir_all(&cfg_dir).expect("create config dir");
+    fs::create_dir_all(&gcodes_dir).expect("create gcodes dir");
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root");
+    fs::copy(
+        repo_root.join("config/mainline_stage2_k2plus.cfg"),
+        cfg_dir.join("mainline_stage2_k2plus.cfg"),
+    )
+    .expect("copy mainline_stage2_k2plus.cfg");
+    let overrides_tpl = fs::read_to_string(repo_root.join("config/k2plus-overrides.example.cfg"))
+        .expect("read k2plus-overrides.example.cfg");
+    let rendered = overrides_tpl
+        .replace("__CUT_X__", "-7.0")
+        .replace("__PULL__", "10")
+        .replace("__CFS_FITTED__", "False")
+        .replace("__CFS_UNIID__", "");
+    fs::write(
+        cfg_dir.join("printer-overrides.cfg"),
+        format!(
+            "{rendered}\n\
+             [mcu]\n\
+             serial: {}\n\
+             [mcu nozzle_mcu]\n\
+             serial: {}\n\
+             [virtual_sdcard]\n\
+             path: {}\n\
+             [k2_motor_bus]\n\
+             bus_socket: {}\n\
+             wake_delay: 0.01\n",
+            mcu_sock.display(),
+            nozzle_sock.display(),
+            gcodes_dir.display(),
+            busd_sock.display(),
+        ),
+    )
+    .expect("write printer-overrides.cfg");
+    fs::write(
+        cfg_dir.join("printer.cfg"),
+        "[include mainline_stage2_k2plus.cfg]\n[include printer-overrides.cfg]\n",
+    )
+    .expect("write printer.cfg");
+
+    let fake_mcu = FakeMcuSocketServer::spawn_with_dict(
+        mcu_sock,
+        "gd32f303xe",
+        full_k2_gd32_dict_json("gd32f303xe"),
+    );
+    let _fake_nozzle = FakeMcuSocketServer::spawn_with_dict(
+        nozzle_sock,
+        "gd32f303xb",
+        full_k2_gd32_dict_json("gd32f303xb"),
+    );
+    let mock_busd = MockK2BusdServer::spawn(busd_sock);
+
+    let runtime = spawn_klippy_runtime(CliOptions {
+        config_path: cfg_dir.join("printer.cfg"),
+        api_server_uds: Some(uds_path.clone()),
+        logfile: Some(log_path),
+        input_tty: None,
+        verbose: false,
+        realtime: false,
+    })
+    .expect("boot K2 Plus runtime for homing unwind test");
+
+    let mut client = UdsClient::connect(&uds_path);
+    let _ = client.call(
+        "gcode/subscribe_output",
+        json!({"response_template": {"method": "gcode_out"}}),
+    );
+
+    // 1. Confirm baseline Motor X (`0x81`) `Kp` (`0x46` / `ID=70`) == `100.0` after startup wake.
+    {
+        let m = mock_busd.motors.lock().unwrap();
+        assert_eq!(m[&0x81].params[&0x46], 100.0);
+        assert_eq!(m[&0x81].stall_mode, 2);
+        assert_eq!(m[&0x82].stall_mode, 2);
+    }
+
+    // 2. Arm `inject_shutdown_on_trsync` so `G28 X Y` stiffens Motor X `Kp=300` + `MOTOR_STALL_MODE DATA=1`,
+    //    hits firmware `shutdown("Stepper too far in past")` during `G28 Y`, and triggers unwind!
+    fake_mcu
+        .telemetry
+        .inject_shutdown_on_trsync
+        .store(true, Ordering::Release);
+
+    let (g28_resp, async_msgs) = client.call("gcode/script", json!({"script": "G28 X Y"}));
+    assert!(
+        g28_resp.get("error").is_some(),
+        "expected G28 X Y to fail on injected firmware shutdown: {g28_resp}"
+    );
+
+    // 3. Verify `[homing_override]` unwind restored RS485 Motor X `Kp` -> `100.0`,
+    //    sent `000c0b` clear-stall to BOTH X (`0x81`) & Y (`0x82`), and disarmed `stall_mode` -> `2`!
+    {
+        let m = mock_busd.motors.lock().unwrap();
+        assert!(
+            (m[&0x81].params[&0x46] - 100.0).abs() < 1e-3,
+            "Motor X Kp must be restored to 100.0 on homing error, got {}",
+            m[&0x81].params[&0x46]
+        );
+        assert_eq!(
+            m[&0x81].stall_mode, 2,
+            "Motor X stall_mode must be disarmed to 2 on homing error"
+        );
+        assert_eq!(
+            m[&0x82].stall_mode, 2,
+            "Motor Y stall_mode must be disarmed to 2 on homing error"
+        );
+        assert!(m[&0x81].clear_stall_cmds >= 1, "expected 000c0b sent to Motor X");
+        assert!(m[&0x82].clear_stall_cmds >= 1, "expected 000c0b sent to Motor Y");
+    }
+
+    // 4. Verify `GCodeHost` transitioned to `PrinterState::Shutdown` with the exact firmware reason,
+    //    logged `!! MCU 'mcu' shutdown: Stepper too far in past`, and restored `toolhead.max_accel`!
+    let (info_shut, _) = client.call("info", json!({}));
+    assert_eq!(info_shut["result"]["state"], json!("shutdown"));
+    assert!(
+        info_shut["result"]["state_message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Stepper too far in past"),
+        "expected exact firmware shutdown reason in info, got {info_shut}"
+    );
+    assert!(
+        async_msgs.iter().any(|m| {
+            let line = m["params"]["response"].as_str().unwrap_or("");
+            line.starts_with("!!") && line.contains("MCU 'mcu' shutdown: Stepper too far in past")
+        }),
+        "expected '!! MCU mcu shutdown: Stepper too far in past' gcode output, got {async_msgs:?}"
+    );
+
+    let (th_q, _) = client.call(
+        "objects/query",
+        json!({"objects": {"toolhead": ["max_accel", "max_jerk"], "k2_motor_bus": null}}),
+    );
+    assert_eq!(
+        th_q["result"]["status"]["toolhead"]["max_accel"],
+        json!(30000.0),
+        "expected max_accel restored from M204 S500 back to 30000.0"
+    );
+    assert_eq!(
+        th_q["result"]["status"]["toolhead"]["max_jerk"],
+        json!(7_500_000.0),
+        "expected max_jerk preserved at 7500000.0 across homing_override unwind"
+    );
+    assert_eq!(
+        th_q["result"]["status"]["k2_motor_bus"]["stall_armed"],
+        json!(false),
+        "expected k2_motor_bus.stall_armed == false after unwind"
+    );
+
+    drop(client);
+    runtime.shutdown().expect("clean shutdown after homing unwind test");
+}
+
+#[test]
+fn k2plus_live_two_pass_g28_xy_z_align_prtouch_home_z_and_probe_accuracy() {
+    let dir = TempDirGuard::new("k2plus_live_motion_gate");
+    let cfg_dir = dir.path.join("config");
+    let gcodes_dir = dir.path.join("gcodes");
+    let uds_path = dir.path.join("klippy_uds");
+    let log_path = dir.path.join("klippy.log");
+    let mcu_sock = dir.path.join("mcu.sock");
+    let nozzle_sock = dir.path.join("nozzle_mcu.sock");
+    let busd_sock = dir.path.join("k2busd.sock");
+
+    fs::create_dir_all(&cfg_dir).expect("create config dir");
+    fs::create_dir_all(&gcodes_dir).expect("create gcodes dir");
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root");
+    fs::copy(
+        repo_root.join("config/mainline_stage2_k2plus.cfg"),
+        cfg_dir.join("mainline_stage2_k2plus.cfg"),
+    )
+    .expect("copy mainline_stage2_k2plus.cfg");
+    let overrides_tpl = fs::read_to_string(repo_root.join("config/k2plus-overrides.example.cfg"))
+        .expect("read k2plus-overrides.example.cfg");
+    let rendered = overrides_tpl
+        .replace("__CUT_X__", "-7.0")
+        .replace("__PULL__", "10")
+        .replace("__CFS_FITTED__", "False")
+        .replace("__CFS_UNIID__", "");
+    // Keep real K2 Plus `[stepper_x]` (`position_endstop=352.5 == position_max`, `homing_retract_dist=10`),
+    // `[stepper_y]` (`position_endstop=-6.2 == position_min`, `homing_retract_dist=10`),
+    // `[k2_z_align]` (`position_endstop=349.5`, `retract_dist=10`), and `[prtouch_mainline]`
+    // (`home_samples=1`, `probe_arm_below_z=0.45`, `probe_minimum_z=-0.60`), trimming only settle
+    // sleeps + dead-sample warmup so full multi-pass E2E completes in ~2s!
+    fs::write(
+        cfg_dir.join("printer-overrides.cfg"),
+        format!(
+            "{rendered}\n\
+             [mcu]\n\
+             serial: {}\n\
+             [mcu nozzle_mcu]\n\
+             serial: {}\n\
+             [virtual_sdcard]\n\
+             path: {}\n\
+             [k2_motor_bus]\n\
+             bus_socket: {}\n\
+             wake_delay: 0.01\n\
+             [k2_z_align]\n\
+             retries: 4\n\
+             retry_tolerance: 12\n\
+             [prtouch_mainline]\n\
+             home_settle_time: 0.01\n\
+             probe_settle_time: 0.01\n\
+             pres_release_timeout: 0.01\n",
+            mcu_sock.display(),
+            nozzle_sock.display(),
+            gcodes_dir.display(),
+            busd_sock.display(),
+        ),
+    )
+    .expect("write printer-overrides.cfg");
+    fs::write(
+        cfg_dir.join("printer.cfg"),
+        "[include mainline_stage2_k2plus.cfg]\n[include printer-overrides.cfg]\n",
+    )
+    .expect("write printer.cfg");
+
+    let fake_mcu = FakeMcuSocketServer::spawn_with_dict(
+        mcu_sock,
+        "gd32f303xe",
+        full_k2_gd32_dict_json("gd32f303xe"),
+    );
+    let _fake_nozzle = FakeMcuSocketServer::spawn_with_dict(
+        nozzle_sock,
+        "gd32f303xb",
+        full_k2_gd32_dict_json("gd32f303xb"),
+    );
+    let mock_busd = MockK2BusdServer::spawn(busd_sock);
+
+    let runtime = spawn_klippy_runtime(CliOptions {
+        config_path: cfg_dir.join("printer.cfg"),
+        api_server_uds: Some(uds_path.clone()),
+        logfile: Some(log_path),
+        input_tty: None,
+        verbose: false,
+        realtime: false,
+    })
+    .expect("boot K2 Plus runtime for live motion/probing gate");
+
+    let mut client = UdsClient::connect(&uds_path);
+    let _ = client.call(
+        "gcode/subscribe_output",
+        json!({"response_template": {"method": "gcode_out"}}),
+    );
+
+    // 1. Verify `[k2_z_align]` config keys `retries` & `retry_tolerance` (`BLKR-G2`)
+    //    AND `[printer] max_jerk: 7500000` (`BLKR-I1` / `0014:60,88`) loaded at boot.
+    let (za_cfg_q, _) = client.call(
+        "objects/query",
+        json!({"objects": {"k2_z_align": null, "toolhead": null}}),
+    );
+    assert_eq!(za_cfg_q["result"]["status"]["k2_z_align"]["retries"], json!(4));
+    assert_eq!(
+        za_cfg_q["result"]["status"]["k2_z_align"]["retry_tolerance"],
+        json!(12)
+    );
+    assert_eq!(
+        za_cfg_q["result"]["status"]["toolhead"]["max_jerk"],
+        json!(7_500_000.0),
+        "expected toolhead.max_jerk == 7_500_000.0 from mainline_stage2_k2plus.cfg"
+    );
+    assert_eq!(
+        za_cfg_q["result"]["status"]["toolhead"]["max_accel"],
+        json!(30_000.0)
+    );
+
+    // 2. `BLKR-G1`: Run non-sim two-pass `G28 X Y` through `[homing_override]` + `k2fast` `check_move`
+    //    where Y `position_endstop == position_min == -6.2` and X `position_endstop == position_max == 352.5`
+    //    with `homing_retract_dist = 10.0`!
+    let (g28_xy_resp, _) = client.call("gcode/script", json!({"script": "G28 X Y"}));
+    assert_eq!(
+        g28_xy_resp["result"],
+        json!({}),
+        "two-pass G28 X Y failed bounds/homing check: {g28_xy_resp}"
+    );
+    assert_eq!(
+        fake_mcu.telemetry.endstop_home_arms.load(Ordering::Acquire),
+        4,
+        "expected 4 non-zero endstop_home arms (Pass 1 + Pass 2 on Y and X)"
+    );
+    {
+        let underruns = fake_mcu
+            .telemetry
+            .endstop_home_pre_drain_underruns
+            .lock()
+            .unwrap()
+            .clone();
+        assert!(
+            underruns.is_empty(),
+            "Pass-1 10mm retract & G1 Y10 must physically drain via wait_moves() before next endstop_home: {underruns:?}"
+        );
+    }
+    {
+        let rts = fake_mcu
+            .telemetry
+            .endstop_home_rest_ticks
+            .lock()
+            .unwrap()
+            .clone();
+        assert_eq!(rts.len(), 4);
+        // CoreXY `step_dist = 0.0125 mm` @ `120 MHz`:
+        // Pass 1 (`100 mm/s`) -> `125 us` (`~15,000` ticks); Pass 2 (`50 mm/s`) -> `250 us` (`~30,000` ticks).
+        for (pass_idx, (&got, exp)) in rts.iter().zip([15_000u32, 30_000, 15_000, 30_000]).enumerate() {
+            assert!(
+                got.abs_diff(exp) <= 500,
+                "G28 X Y arm #{pass_idx} expected ~{exp} rest_ticks, got {got} (all={rts:?})"
+            );
+        }
+    }
+    {
+        let m = mock_busd.motors.lock().unwrap();
+        assert!((m[&0x81].params[&0x46] - 100.0).abs() < 1e-3);
+        assert_eq!(m[&0x81].stall_mode, 2);
+        assert_eq!(m[&0x82].stall_mode, 2);
+    }
+    let (xy_q, _) = client.call(
+        "objects/query",
+        json!({"objects": {"toolhead": null, "gcode_move": null}}),
+    );
+    assert_eq!(xy_q["result"]["status"]["toolhead"]["homed_axes"], json!("xy"));
+    let x_after = xy_q["result"]["status"]["toolhead"]["position"][0]
+        .as_f64()
+        .unwrap();
+    let y_after = xy_q["result"]["status"]["toolhead"]["position"][1]
+        .as_f64()
+        .unwrap();
+    assert!((x_after - 342.5).abs() < 1e-4, "expected X=342.5, got {x_after}");
+    assert!((y_after - 3.8).abs() < 1e-4, "expected Y=3.8, got {y_after}");
+
+    // 3. `BLKR-G2`: Run `KZ_ALIGN_BOTTOM CONFIRM=1`; `FakeMcuSocketServer` emits `z_align_status(flag=0)`
+    //    first, then `z_align_status(flag=1, deltaError1=3)` 35 ms later!
+    let (kz_resp, kz_msgs) = client.call(
+        "gcode/script",
+        json!({"script": "KZ_ALIGN_BOTTOM CONFIRM=1 RETRY_TOLERANCE=15"}),
+    );
+    assert_eq!(
+        kz_resp["result"],
+        json!({}),
+        "KZ_ALIGN_BOTTOM failed (flag=0 filter regression?): {kz_resp}"
+    );
+    assert!(
+        kz_msgs.iter().any(|m| m["params"]["response"]
+            .as_str()
+            .unwrap_or("")
+            .contains("K2 Z bottom reference complete (1 pass): Z=349.500000, retracted to Z=339.500000, delta=3")),
+        "expected KZ_ALIGN_BOTTOM completion log, got {kz_msgs:?}"
+    );
+    let (kz_q, _) = client.call(
+        "objects/query",
+        json!({"objects": {"toolhead": null, "k2_z_align": null}}),
+    );
+    assert_eq!(kz_q["result"]["status"]["toolhead"]["homed_axes"], json!("xyz"));
+    assert_eq!(kz_q["result"]["status"]["k2_z_align"]["last_flag"], json!(1));
+    assert_eq!(kz_q["result"]["status"]["k2_z_align"]["last_delta"], json!(3));
+    let z_retracted = kz_q["result"]["status"]["toolhead"]["position"][2]
+        .as_f64()
+        .unwrap();
+    assert!(
+        (z_retracted - 339.5).abs() < 1e-4,
+        "expected Z retracted to 339.5, got {z_retracted}"
+    );
+
+    // 4. `HIGH-G3`: Move near bed, run `G1 Z5 F600` + `M400` (`wait_moves`), and invoke
+    //    `PRTOUCH_HOME_Z PROBE_SPEED=1 LIFT_SPEED=15` — verifying `[prtouch_mainline] home_samples: 1`
+    //    from `mainline_stage2_k2plus.cfg` (`tap 1/1`, NOT struct default `3`) and `PROBE_SPEED`/`LIFT_SPEED`!
+    let (prt_resp, prt_msgs) = client.call(
+        "gcode/script",
+        json!({
+            "script": "SET_KINEMATIC_POSITION Z=5.5\n\
+                       G90\n\
+                       G1 X175 Y175 F18000\n\
+                       G1 Z5.0 F600\n\
+                       M400\n\
+                       PRTOUCH_HOME_Z PROBE_SPEED=1 LIFT_SPEED=15"
+        }),
+    );
+    assert_eq!(
+        prt_resp["result"],
+        json!({}),
+        "PRTOUCH_HOME_Z PROBE_SPEED=1 failed: {prt_resp}"
+    );
+    assert!(
+        prt_msgs.iter().any(|m| m["params"]["response"]
+            .as_str()
+            .unwrap_or("")
+            .contains("PRTouch tap 1/1:")),
+        "expected PRTouch tap 1/1 (from mainline_stage2_k2plus.cfg home_samples: 1), got {prt_msgs:?}"
+    );
+    let (prt_q, _) = client.call(
+        "objects/query",
+        json!({"objects": {"prtouch_mainline": null, "toolhead": null}}),
+    );
+    assert_eq!(
+        prt_q["result"]["status"]["prtouch_mainline"]["contact_plane_valid"],
+        json!(true)
+    );
+
+    // 5. Item 5 Bounds & Sync Audit: Run `Z_TILT_ADJUST` across `(5, 175)` and `(345, 175)` and verify
+    //    `z_tilt.applied == true` and `toolhead.position[2] == gcode_move.gcode_position[2]`!
+    let (zt_resp, _) = client.call("gcode/script", json!({"script": "Z_TILT_ADJUST"}));
+    assert_eq!(zt_resp["result"], json!({}), "Z_TILT_ADJUST failed: {zt_resp}");
+    let (zt_q, _) = client.call(
+        "objects/query",
+        json!({"objects": {"z_tilt": null, "toolhead": null, "gcode_move": null}}),
+    );
+    assert_eq!(zt_q["result"]["status"]["z_tilt"]["applied"], json!(true));
+    let th_z = zt_q["result"]["status"]["toolhead"]["position"][2]
+        .as_f64()
+        .unwrap();
+    let gm_z = zt_q["result"]["status"]["gcode_move"]["gcode_position"][2]
+        .as_f64()
+        .unwrap();
+    assert!(
+        (th_z - gm_z).abs() < 1e-6,
+        "Z_TILT_ADJUST must keep toolhead.position[2] ({th_z}) == gcode_move.gcode_position[2] ({gm_z})"
+    );
+
+    // 6. `MED-G4`: Run `PROBE_ACCURACY SAMPLES=5 PROBE_SPEED=4 LIFT_SPEED=15 SAMPLE_RETRACT_DIST=1.5`
+    //    and assert standard Klipper `probe accuracy results:` output!
+    let (pa_resp, pa_msgs) = client.call(
+        "gcode/script",
+        json!({
+            "script": "G1 X175 Y175 Z2.0 F12000\n\
+                       PROBE_ACCURACY SAMPLES=5 PROBE_SPEED=4 LIFT_SPEED=15 SAMPLE_RETRACT_DIST=1.5"
+        }),
+    );
+    assert_eq!(pa_resp["result"], json!({}), "PROBE_ACCURACY failed: {pa_resp}");
+    assert!(
+        pa_msgs.iter().any(|m| {
+            let s = m["params"]["response"].as_str().unwrap_or("");
+            s.contains("probe accuracy results: maximum ")
+                && s.contains(", minimum ")
+                && s.contains(", range ")
+                && s.contains(", average ")
+                && s.contains(", median ")
+                && s.contains(", standard deviation ")
+        }),
+        "expected standard Klipper probe accuracy results line, got {pa_msgs:?}"
+    );
+
+    // 6b. `BLKR-I1` (Wave 3I): Verify `M204 S500` (via `[gcode_macro M204]` -> `M204.1`) and
+    //     `SET_VELOCITY_LIMIT JERK=... ACCEL_TO_DECEL=...` propagate live into `K2FastEngine`'s
+    //     active `K2FastSyncState` AFTER `bind_mcu_queues()`!
+    let (prep_resp, _) = client.call(
+        "gcode/script",
+        json!({"script": "G90\nG1 X165 Y175 Z5.0 F12000\nM400"}),
+    );
+    assert_eq!(prep_resp["result"], json!({}), "prep G1 failed: {prep_resp}");
+
+    let pt_before_s500 = client.call(
+        "objects/query",
+        json!({"objects": {"toolhead": ["print_time"]}}),
+    ).0["result"]["status"]["toolhead"]["print_time"]
+        .as_f64()
+        .unwrap();
+    let (s500_resp, _) = client.call(
+        "gcode/script",
+        json!({"script": "M204 S500\nG1 X185 Y175 F6000\nG1 X165 Y175 F6000\nM400"}),
+    );
+    assert_eq!(s500_resp["result"], json!({}), "M204 S500 G1 failed: {s500_resp}");
+    let (q_s500, _) = client.call(
+        "objects/query",
+        json!({"objects": {"toolhead": ["print_time", "max_accel", "max_jerk"]}}),
+    );
+    assert_eq!(q_s500["result"]["status"]["toolhead"]["max_accel"], json!(500.0));
+    let pt_after_s500 = q_s500["result"]["status"]["toolhead"]["print_time"]
+        .as_f64()
+        .unwrap();
+    let dt_s500 = pt_after_s500 - pt_before_s500;
+    // Two 20 mm 180-degree reversals at 100 mm/s (`F6000`) with `500 mm/s^2` take `~0.35s` prime
+    // + `2 * 0.403s = ~1.16s` (whereas pinned `30,000 mm/s^2` only takes `~0.76s`!).
+    assert!(
+        dt_s500 >= 1.05,
+        "M204 S500 must slow active K2FastEngine 2x20mm@100mm/s ramp to >=1.05s, got dt={dt_s500:.6}s"
+    );
+
+    let (s30k_resp, _) = client.call(
+        "gcode/script",
+        json!({"script": "M204 S30000\nG1 X185 Y175 F6000\nG1 X165 Y175 F6000\nM400"}),
+    );
+    assert_eq!(s30k_resp["result"], json!({}), "M204 S30000 G1 failed: {s30k_resp}");
+    let pt_after_s30k = client.call(
+        "objects/query",
+        json!({"objects": {"toolhead": ["print_time"]}}),
+    ).0["result"]["status"]["toolhead"]["print_time"]
+        .as_f64()
+        .unwrap();
+    let dt_s30k = pt_after_s30k - pt_after_s500;
+    assert!(
+        dt_s30k < 0.90 && (dt_s500 - dt_s30k) > 0.30,
+        "M204 S30000 must restore fast 2x20mm duration (~0.77s), got dt_s30k={dt_s30k:.6}s vs dt_s500={dt_s500:.6}s"
+    );
+
+    // Lower `JERK=50000` (with OrcaSlicer `ACCEL_TO_DECEL=600`) and verify `toolhead.max_jerk`,
+    // bare `SET_VELOCITY_LIMIT` response, AND active `K2FastEngine` S-curve duration increase!
+    let (svl_resp, svl_msgs) = client.call(
+        "gcode/script",
+        json!({
+            "script": "SET_VELOCITY_LIMIT JERK=50000 ACCEL_TO_DECEL=600\n\
+                       SET_VELOCITY_LIMIT\n\
+                       G1 X185 Y175 F6000\n\
+                       G1 X165 Y175 F6000\n\
+                       M400"
+        }),
+    );
+    assert_eq!(svl_resp["result"], json!({}), "SET_VELOCITY_LIMIT JERK=50000 failed: {svl_resp}");
+    assert!(
+        svl_msgs.iter().any(|m| m["params"]["response"]
+            .as_str()
+            .unwrap_or("")
+            .contains("max_jerk: 50000.000000")),
+        "expected bare SET_VELOCITY_LIMIT to emit max_jerk: 50000.000000, got {svl_msgs:?}"
+    );
+    let (q_low_jerk, _) = client.call(
+        "objects/query",
+        json!({"objects": {"toolhead": ["print_time", "max_jerk"]}}),
+    );
+    assert_eq!(
+        q_low_jerk["result"]["status"]["toolhead"]["max_jerk"],
+        json!(50_000.0)
+    );
+    let dt_low_jerk = q_low_jerk["result"]["status"]["toolhead"]["print_time"]
+        .as_f64()
+        .unwrap()
+        - pt_after_s30k;
+    assert!(
+        dt_low_jerk > dt_s30k + 0.10,
+        "SET_VELOCITY_LIMIT JERK=50000 must lengthen active K2FastEngine S-curve 2x20mm move (dt_low_jerk={dt_low_jerk:.6}s vs dt_s30k={dt_s30k:.6}s)"
+    );
+    let (svl_restore, _) = client.call(
+        "gcode/script",
+        json!({"script": "SET_VELOCITY_LIMIT JERK=7500000"}),
+    );
+    assert_eq!(svl_restore["result"], json!({}));
+
+    // 7. `BLKR-G2` Shutdown Abort: Inject MCU firmware shutdown mid-`query_z_align` and verify
+    //    `run_query_z_align` aborts immediately instead of waiting for the 90s timeout!
+    fake_mcu
+        .telemetry
+        .inject_shutdown_on_z_align
+        .store(true, Ordering::Release);
+    let t0 = Instant::now();
+    let (kz_shut_resp, _) = client.call(
+        "gcode/script",
+        json!({"script": "KZ_ALIGN_BOTTOM CONFIRM=1"}),
+    );
+    assert!(
+        kz_shut_resp.get("error").is_some(),
+        "expected KZ_ALIGN_BOTTOM to error on MCU shutdown: {kz_shut_resp}"
+    );
+    assert!(
+        t0.elapsed() < Duration::from_secs(5),
+        "KZ_ALIGN_BOTTOM must abort immediately on mcu.is_shutdown(), took {:?}",
+        t0.elapsed()
+    );
+    let (info_shut, _) = client.call("info", json!({}));
+    assert_eq!(info_shut["result"]["state"], json!("shutdown"));
+    assert!(
+        info_shut["result"]["state_message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Rescheduled timer in the past"),
+        "expected firmware shutdown reason in info: {info_shut}"
+    );
+
+    drop(client);
+    runtime.shutdown().expect("clean shutdown after live motion gate test");
+}

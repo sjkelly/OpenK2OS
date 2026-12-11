@@ -1,0 +1,5705 @@
+//! Creality K2 / K2 Plus native Rust hardware & calibration drivers (`Wave 1.5` Track 2 Phase D):
+//!
+//! 1. **PRTouch v3 Load-Cell Probing, Nozzle Scrub & `K2MeshGuard`**
+//!    (porting `k2-extras/prtouch_mainline.py`, `k2-extras/prtouch_open/*.py`,
+//!    `k2-extras/k2_mesh_guard.py`, and `k2-extras/hark_mesh_check.py` directly atop `k2prtouch`).
+//! 2. **Dual-Z Optical Bottom Switch Alignment & Saved Z-Tilt**
+//!    (porting `k2-extras/k2_z_align.py` and `patches/klipper/0005-z-tilt-save-apply.patch`).
+//! 3. **LIS2DW 1600 Hz Accelerometer, Resonance Tester & Load-Cell Pressure Advance**
+//!    (porting `k2-extras/lis2dw_k2.py`, `resonance_tester.py` / `shaper_calibrate.py`,
+//!    `k2-extras/pa_tester.py`, and `k2-extras/pa_pressure_log.py` directly atop `k2prtouch` & `k2pa`).
+//! 4. **Nozzle-Camera Vision Calibration & Strain-Gauge Belt Tensioners**
+//!    (porting `k2-extras/k2_nozzle_cam.py` and `k2-extras/k2_belt_tension.py` directly atop
+//!    `k2vision` and `k2busd::proto`, with active-low `PF2` / `gpio162` RAII power-gating).
+//!
+//! All math, DSP, image analysis, and HX711/LIS2DW codecs execute 100% in-process through
+//! linked Rust crates (`k2prtouch`, `k2pa`, `k2vision`, `k2busd`) with zero subprocess forks
+//! and zero CFFI overhead.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::f64::consts::PI;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value as JsonValue};
+
+use k2busd::proto::{
+    build_frame, find_reply, TENSIONER_ADDR_X, TENSIONER_ADDR_Y, TENSIONER_TURNAROUND_MS,
+};
+use k2pa::cal_run::{
+    analyse as cal_run_analyse, load as cal_run_load, recommend as cal_run_recommend,
+    ExtruderMove as CalRunExtruderMove,
+};
+use k2pa::pyfmt::Json as PaJson;
+use k2pa::search_overshoot::{
+    find_corrected_pa, run_overshoot_eval, OvershootEvalInput, PaPosterior,
+};
+use k2pa::shaper::{
+    calc_freq_response, find_best_shaper, fit_shaper, CalibrationData, CalibrationResult,
+    DatasetPsd, FindBestOutput, ShaperFreqsSpec, DEFAULT_DAMPING_RATIO,
+};
+use k2pa::step_response::{
+    detect_force_sign, run as run_step_response, MoveData as PaMoveData, StepResponseInput,
+};
+use k2prtouch::{filter as prt_filter, lis2dw as prt_lis2dw, pres as prt_pres, zip as prt_zip};
+use k2vision::calib::{
+    analyze_focus_samples, calibrate_offset_two_dots, FocusSweepResult, OffsetCalResult,
+};
+use k2vision::flow::{
+    analyze_flow_lines_single, analyze_flow_patch_single, analyze_flow_sweep, FlowMode,
+    FlowSweepResult, RasterAxis,
+};
+use k2vision::gpio::{
+    wait_for_sub_camera, NozzleCamPower, DEFAULT_GPIO_VALUE, DEFAULT_V4L_BY_ID_DIR,
+};
+use k2vision::img::{decode_jpeg, load_image, FrameStats, RgbImage};
+use k2vision::pa::{
+    analyze_pa_nested_single, analyze_pa_single, analyze_pa_sweep, ApexDir, PaMode, PaSweepResult,
+};
+use k2vision::v4l2::{CaptureOptions, MjpegCamera};
+
+// ============================================================================
+// Common numeric & JSON conversion helpers
+// ============================================================================
+
+#[inline]
+fn median_f64(values: &[f64]) -> f64 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    let mut sorted = values.to_vec();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let mid = sorted.len() / 2;
+    if sorted.len() % 2 == 1 {
+        sorted[mid]
+    } else {
+        0.5 * (sorted[mid - 1] + sorted[mid])
+    }
+}
+
+#[inline]
+fn round_n(v: f64, places: u32) -> f64 {
+    if !v.is_finite() {
+        return v;
+    }
+    let factor = 10f64.powi(places as i32);
+    (v * factor).round() / factor
+}
+
+/// Convert `k2pa::pyfmt::Json` directly into `serde_json::Value` without string round-tripping.
+pub fn pa_json_to_serde(j: &PaJson) -> JsonValue {
+    match j {
+        PaJson::Null => JsonValue::Null,
+        PaJson::Bool(b) => JsonValue::Bool(*b),
+        PaJson::Int(i) => json!(*i),
+        PaJson::Float(x) => serde_json::Number::from_f64(*x)
+            .map(JsonValue::Number)
+            .unwrap_or(JsonValue::Null),
+        PaJson::Str(s) => JsonValue::String(s.clone()),
+        PaJson::List(items) => JsonValue::Array(items.iter().map(pa_json_to_serde).collect()),
+        PaJson::Obj(pairs) => {
+            let mut map = serde_json::Map::with_capacity(pairs.len());
+            for (k, v) in pairs {
+                map.insert(k.clone(), pa_json_to_serde(v));
+            }
+            JsonValue::Object(map)
+        }
+    }
+}
+
+fn pa_json_field<'a>(j: &'a PaJson, key: &str) -> Option<&'a PaJson> {
+    if let PaJson::Obj(pairs) = j {
+        for (k, v) in pairs {
+            if k == key {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+fn pa_json_f64(j: &PaJson) -> Option<f64> {
+    match j {
+        PaJson::Float(x) if x.is_finite() => Some(*x),
+        PaJson::Int(i) => Some(*i as f64),
+        _ => None,
+    }
+}
+
+fn pa_json_str(j: &PaJson) -> Option<&str> {
+    match j {
+        PaJson::Str(s) => Some(s.as_str()),
+        _ => None,
+    }
+}
+
+fn pa_json_bool(j: &PaJson) -> Option<bool> {
+    match j {
+        PaJson::Bool(b) => Some(*b),
+        _ => None,
+    }
+}
+
+fn param_str<'a>(params: &'a BTreeMap<String, String>, key: &str) -> Option<&'a str> {
+    params
+        .get(key)
+        .or_else(|| {
+            params
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(key))
+                .map(|(_, v)| v)
+        })
+        .map(|s| s.as_str())
+}
+
+fn param_f64(params: &BTreeMap<String, String>, key: &str, default: f64) -> Result<f64, String> {
+    match param_str(params, key) {
+        Some(raw) => raw
+            .trim()
+            .parse::<f64>()
+            .map_err(|_| format!("Invalid float for {key}: '{raw}'")),
+        None => Ok(default),
+    }
+}
+
+fn param_opt_f64(params: &BTreeMap<String, String>, key: &str) -> Result<Option<f64>, String> {
+    match param_str(params, key) {
+        Some(raw) if !raw.trim().is_empty() => raw
+            .trim()
+            .parse::<f64>()
+            .map(Some)
+            .map_err(|_| format!("Invalid float for {key}: '{raw}'")),
+        _ => Ok(None),
+    }
+}
+
+fn param_i32(params: &BTreeMap<String, String>, key: &str, default: i32) -> Result<i32, String> {
+    match param_str(params, key) {
+        Some(raw) => raw
+            .trim()
+            .parse::<i32>()
+            .map_err(|_| format!("Invalid integer for {key}: '{raw}'")),
+        None => Ok(default),
+    }
+}
+
+fn param_opt_i32(params: &BTreeMap<String, String>, key: &str) -> Result<Option<i32>, String> {
+    match param_str(params, key) {
+        Some(raw) if !raw.trim().is_empty() => raw
+            .trim()
+            .parse::<i32>()
+            .map(Some)
+            .map_err(|_| format!("Invalid integer for {key}: '{raw}'")),
+        _ => Ok(None),
+    }
+}
+
+// ============================================================================
+// 1. PRTouch v3 Load-Cell Probing, Nozzle Scrub & K2MeshGuard
+// ============================================================================
+
+/// Verbatim K2 MCU `prtouch_v3` command and response format strings (verified against
+/// live harvested `gd32f303xe` / `gd32f303xb` dictionaries, preserving `resault_*` [sic]).
+pub mod prtouch_proto {
+    pub const CMD_CONFIG_PRES: &str =
+        "config_prtouch_pres oid=%c idx=%c swp_pin=%u clk_pin=%u sdo_pin=%u";
+    pub const CMD_START_PRES: &str =
+        "start_prtouch_pres oid=%c cfg_regs=%c acq_tick=%u ned_tftr=%c ned_hftr=%c ned_lftr=%u min_hold=%i max_hold=%i add_hold=%i lmt_dead=%u";
+    pub const CMD_STOP_PRES: &str = "stop_prtouch_pres oid=%c sta_swap=%c";
+    pub const CMD_READ_PRES: &str = "read_prtouch_pres oid=%c is_src=%c ch=%c idx=%c len=%c";
+
+    pub const CMD_CONFIG_STEP: &str =
+        "config_prtouch_step oid=%c oid_xstp=%u oid_ystp=%u oid_zstp=%u swp_pin=%u";
+    pub const CMD_START_STEP: &str = "start_prtouch_step oid=%c aqc_tick=%u";
+    pub const CMD_STOP_STEP: &str = "stop_prtouch_step oid=%c";
+    pub const CMD_READ_STEP: &str = "read_prtouch_step oid=%c idx=%c len=%c";
+    pub const CMD_CONT_STEP: &str = "cont_prtouch_step oid=%c";
+
+    pub const CMD_CONFIG_APAX: &str = "config_prtouch_apax oid=%c oid_estp=%c";
+    pub const CMD_START_APAX: &str = "start_prtouch_apax oid=%c cfg_regs=%c acq_tick=%u";
+    pub const CMD_STOP_APAX: &str = "stop_prtouch_apax oid=%c";
+
+    pub const RESP_ACK: &str = "ack_prtouch oid=%c err=%c expar0=%u expar1=%u";
+    pub const RESP_PRES: &str =
+        "resault_prtouch_pres oid=%c tri_chxs=%c buf_len=%c ch=%c idx=%c len=%c ticks=%.*s datas=%.*s";
+    pub const RESP_STEP: &str =
+        "resault_prtouch_step oid=%c buf_len=%c idx=%c len=%c ticks=%.*s datas=%.*s";
+    pub const RESP_STEP_CNT: &str = "resault_prtouch_step_cnt oid=%c cnt_x=%i cnt_y=%i cnt_z=%i";
+    pub const RESP_APAX: &str =
+        "resault_prtouch_apax oid=%c ch=%c len=%c ticks=%.*s datas=%.*s espds=%.*s";
+
+    /// Stock HX711 + step-capture sample period (`1 / 1280 Hz = 0.78125 ms`).
+    pub const ACQ_PERIOD_SEC: f64 = 0.000_781_25;
+    /// Nozzle MCU circular pressure buffer capacity (`64` samples = `50 ms`).
+    pub const PRES_BUF_LEN: usize = 64;
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrtouchAck {
+    pub oid: u8,
+    pub err: u8,
+    pub expar0: u32,
+    pub expar1: u32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PrtouchPresPacket {
+    pub oid: u8,
+    pub tri_chxs: u8,
+    pub buf_len: u8,
+    pub ch: u8,
+    pub idx: u8,
+    pub len: u8,
+    pub ticks: Vec<u8>,
+    pub datas: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PrtouchStepPacket {
+    pub oid: u8,
+    pub buf_len: u8,
+    pub idx: u8,
+    pub len: u8,
+    pub ticks: Vec<u8>,
+    pub datas: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrtouchStepSnapshot {
+    pub tick: u32,
+    pub step: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedPresWindow {
+    pub tri_chxs: u8,
+    pub buf_len: u8,
+    pub ticks: Vec<u32>,
+    pub values: Vec<i64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TriggerVerdict {
+    None,
+    OutMaxHold,
+    FitAllRules,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StartPresParams {
+    pub oid: u8,
+    pub cfg_regs: u8,
+    pub acq_tick: u32,
+    pub ned_tftr: u8,
+    pub ned_hftr: u8,
+    pub ned_lftr: u32,
+    pub min_hold: i32,
+    pub max_hold: i32,
+    pub add_hold: i32,
+    pub lmt_dead: u32,
+}
+
+/// Decoupled hardware / MCU interface for PRTouch v3 probing, scrub, and baseline reads.
+pub trait PrtouchBackend {
+    fn pres_clock_freq(&self) -> f64 {
+        120_000_000.0
+    }
+    fn step_clock_freq(&self) -> f64 {
+        120_000_000.0
+    }
+    fn start_prtouch_step(&mut self, oid: u8, acq_tick: u32) -> Result<PrtouchAck, String>;
+    fn stop_prtouch_step(&mut self, oid: u8) -> Result<(), String>;
+    fn read_prtouch_step(
+        &mut self,
+        oid: u8,
+        idx: u8,
+        len: u8,
+    ) -> Result<PrtouchStepPacket, String>;
+    fn cont_prtouch_step(&mut self, oid: u8) -> Result<(), String> {
+        let _ = oid;
+        Ok(())
+    }
+    fn start_prtouch_pres(&mut self, params: StartPresParams) -> Result<PrtouchAck, String>;
+    fn stop_prtouch_pres(&mut self, oid: u8, sta_swap: u8) -> Result<(), String>;
+    fn read_prtouch_pres(
+        &mut self,
+        oid: u8,
+        is_src: u8,
+        ch: u8,
+        idx: u8,
+        len: u8,
+    ) -> Result<PrtouchPresPacket, String>;
+    /// Whether the `PA15 -> !PC7` contact line is currently asserted.
+    fn swap_pin_triggered(&mut self) -> Result<bool, String>;
+    fn pause_seconds(&mut self, seconds: f64);
+    fn get_position(&self) -> [f64; 3];
+    fn set_z_position(&mut self, new_z: f64, mark_homed: bool);
+    fn clear_z_homing_state(&mut self);
+    fn manual_move(&mut self, target: [Option<f64>; 3], speed: f64) -> Result<(), String>;
+    /// Execute one hardware-armed Z probing move (`trsync` on `!PC7`), returning `Ok(Some(z))`
+    /// on contact edge or `Ok(None)` if full movement completed without trigger.
+    fn run_trsync_probing_z(&mut self, target_z: f64, speed: f64) -> Result<Option<f64>, String>;
+    fn extruder_temp(&self) -> f64 {
+        140.0
+    }
+    fn homed_axes(&self) -> &str {
+        "xyz"
+    }
+    fn set_fan_cap(&mut self, _cap: Option<f64>) {}
+}
+
+/// Decode a delta-zipped `resault_prtouch_pres` packet directly via `k2prtouch::zip`.
+pub fn decode_pres_packet(pkt: &PrtouchPresPacket) -> Result<DecodedPresWindow, String> {
+    let cap = (pkt.len as usize).max(prtouch_proto::PRES_BUF_LEN) + 4;
+    let mut raw_vals = vec![0i64; cap];
+    let mut raw_ticks = vec![0i64; cap];
+
+    let n_vals = if pkt.datas.is_empty() {
+        0
+    } else {
+        let rc = prt_zip::unzip_data_slice(&pkt.datas, true, &mut raw_vals);
+        if rc < 0 {
+            return Err(format!("PRTouch datas unzip failed (code {rc})"));
+        }
+        rc as usize
+    };
+    let n_ticks = if pkt.ticks.is_empty() {
+        0
+    } else {
+        let rc = prt_zip::unzip_data_slice(&pkt.ticks, false, &mut raw_ticks);
+        if rc < 0 {
+            return Err(format!("PRTouch ticks unzip failed (code {rc})"));
+        }
+        rc as usize
+    };
+    let n = if n_ticks > 0 && n_vals > 0 {
+        n_vals.min(n_ticks)
+    } else {
+        n_vals
+    };
+    let ticks = if n_ticks > 0 {
+        raw_ticks[..n]
+            .iter()
+            .map(|&t| (t as u64 & 0xffff_ffff) as u32)
+            .collect()
+    } else {
+        vec![0u32; n]
+    };
+    let values = raw_vals[..n].to_vec();
+    Ok(DecodedPresWindow {
+        tri_chxs: pkt.tri_chxs,
+        buf_len: pkt.buf_len,
+        ticks,
+        values,
+    })
+}
+
+/// Decode raw little-endian `step_buf` (`uint32_t` ticks + `int32_t` Z step counts)
+/// from `resault_prtouch_step`.
+pub fn decode_step_packet(pkt: &PrtouchStepPacket) -> Vec<PrtouchStepSnapshot> {
+    let n = (pkt.ticks.len() / 4).min(pkt.datas.len() / 4);
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let off = i * 4;
+        let tick = u32::from_le_bytes([
+            pkt.ticks[off],
+            pkt.ticks[off + 1],
+            pkt.ticks[off + 2],
+            pkt.ticks[off + 3],
+        ]);
+        let step = i32::from_le_bytes([
+            pkt.datas[off],
+            pkt.datas[off + 1],
+            pkt.datas[off + 2],
+            pkt.datas[off + 3],
+        ]);
+        out.push(PrtouchStepSnapshot { tick, step });
+    }
+    out
+}
+
+/// Run `k2prtouch::filter::apply_filter_chain` (high-pass IIR + low-pass IIR + triplet min)
+/// directly in-process over up to 4 HX711 channels.
+pub fn filter_pressure_channels(
+    channels: &[&[f64]],
+    hft_hz: Option<f64>,
+    lft_k1: f64,
+    cut_len: usize,
+) -> Result<(Vec<f64>, Vec<Vec<f64>>), String> {
+    if channels.is_empty() || channels.len() > 4 {
+        return Err(format!(
+            "PRTouch filter expects 1..=4 channels, got {}",
+            channels.len()
+        ));
+    }
+    let ch_lens: Vec<usize> = channels.iter().map(|c| c.len()).collect();
+    let total_in: usize = ch_lens.iter().sum();
+    let mut flat_in = Vec::with_capacity(total_in);
+    for ch in channels {
+        flat_in.extend_from_slice(ch);
+    }
+    let max_ch = ch_lens.iter().copied().max().unwrap_or(0);
+    let mut out_vals = vec![0.0f64; max_ch.max(cut_len) + 4];
+    let mut out_len = 0usize;
+    let mut flat_tmp = vec![0.0f64; total_in + 16];
+    let mut tmp_lens = [0usize; 4];
+
+    let rc = prt_filter::apply_filter_chain(
+        channels.len(),
+        &flat_in,
+        &ch_lens,
+        hft_hz,
+        lft_k1,
+        cut_len,
+        &mut out_vals,
+        &mut out_len,
+        &mut flat_tmp,
+        &mut tmp_lens,
+    );
+    if rc != 0 {
+        return Err(format!("k2prtouch filter failed (rc={rc})"));
+    }
+    out_vals.truncate(out_len);
+    let mut per_channel = Vec::with_capacity(channels.len());
+    let mut offset = 0usize;
+    for &len in &tmp_lens[..channels.len()] {
+        per_channel.push(flat_tmp[offset..offset + len].to_vec());
+        offset += len;
+    }
+    Ok((out_vals, per_channel))
+}
+
+/// Run the 9-rule PRTouch contact-detection cascade directly via `k2prtouch::pres`.
+pub fn evaluate_contact_trigger(
+    fit_vals: &[f64],
+    pi_count: usize,
+    lft_k1_oft: f64,
+    min_hold: f64,
+    max_hold: f64,
+) -> Result<TriggerVerdict, String> {
+    match prt_pres::check_trigger_slice(fit_vals, pi_count, lft_k1_oft, min_hold, max_hold) {
+        0 => Ok(TriggerVerdict::None),
+        1 => Ok(TriggerVerdict::OutMaxHold),
+        2 => Ok(TriggerVerdict::FitAllRules),
+        rc => Err(format!("degenerate PRTouch trigger parameters (rc={rc})")),
+    }
+}
+
+/// Schmitt-trigger contact hold counter (`endstop._contact_hysteresis_hold`).
+#[inline]
+pub fn contact_hysteresis_hold(
+    filtered_abs: f64,
+    entry_threshold: f64,
+    release_threshold: f64,
+    previous_hold: u32,
+) -> u32 {
+    let active_threshold = if previous_hold == 0 {
+        entry_threshold
+    } else {
+        release_threshold
+    };
+    if filtered_abs >= active_threshold {
+        previous_hold + 1
+    } else {
+        0
+    }
+}
+
+/// Interpolate the exact Z height (in mm) at `contact_tick` from `step_buf` snapshots
+/// (`step_dist_mm` = mm per Z microstep, `z_origin_mm` = Z coordinate at `step == 0`).
+pub fn interpolate_contact_z(
+    snapshots: &[PrtouchStepSnapshot],
+    contact_tick: u32,
+    step_dist_mm: f64,
+    z_origin_mm: f64,
+) -> Option<f64> {
+    if snapshots.is_empty() {
+        return None;
+    }
+    if snapshots.len() == 1 {
+        return Some(z_origin_mm + (snapshots[0].step as f64) * step_dist_mm);
+    }
+    let first = snapshots[0];
+    let last = snapshots[snapshots.len() - 1];
+    let dt_total = last.tick.wrapping_sub(first.tick) as f64;
+    if dt_total <= 0.0 {
+        return Some(z_origin_mm + (last.step as f64) * step_dist_mm);
+    }
+    let dt = (contact_tick.wrapping_sub(first.tick) as i32) as f64;
+    let frac = (dt / dt_total).clamp(0.0, 1.0);
+    let interp_steps = (first.step as f64) + frac * ((last.step - first.step) as f64);
+    Some(z_origin_mm + interp_steps * step_dist_mm)
+}
+
+// ---- Multi-tap selection (`tap_select.py`) ---------------------------------
+
+#[inline]
+pub fn sample_range(values: &[f64]) -> f64 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    let lo = values.iter().copied().fold(f64::INFINITY, f64::min);
+    let hi = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    hi - lo
+}
+
+/// Return the `size` values with the smallest spread (`max - min`), sorted ascending.
+pub fn best_subset(values: &[f64], size: usize) -> Option<Vec<f64>> {
+    if size < 1 || values.len() < size {
+        return None;
+    }
+    let mut sorted = values.to_vec();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let mut best_start = 0usize;
+    let mut best_span = f64::INFINITY;
+    for i in 0..=(sorted.len() - size) {
+        let span = sorted[i + size - 1] - sorted[i];
+        if span < best_span {
+            best_span = span;
+            best_start = i;
+        }
+    }
+    Some(sorted[best_start..best_start + size].to_vec())
+}
+
+#[derive(Debug, Clone)]
+pub struct TapSelectOutcome {
+    pub median_z: f64,
+    pub collected: Vec<f64>,
+    pub best: Vec<f64>,
+}
+
+/// Tap until `samples` values inside the trailing `samples + allowed_noisy` window
+/// agree within `tolerance`, or error after `max_touches` taps (`tap_select.collect_taps`).
+pub fn collect_taps<FTap, FBetween>(
+    mut tap: FTap,
+    samples: usize,
+    tolerance: f64,
+    max_touches: usize,
+    allowed_noisy: usize,
+    mut between: FBetween,
+) -> Result<TapSelectOutcome, String>
+where
+    FTap: FnMut(&[f64]) -> Result<f64, String>,
+    FBetween: FnMut() -> Result<(), String>,
+{
+    if samples < 1 {
+        return Err("tap samples must be at least 1".into());
+    }
+    if tolerance < 0.0 {
+        return Err("tap tolerance must not be negative".into());
+    }
+    if max_touches < samples {
+        return Err("tap max_touches must be at least samples".into());
+    }
+    let window_size = samples + allowed_noisy;
+    let mut collected = Vec::with_capacity(max_touches);
+    let mut last_best: Option<Vec<f64>> = None;
+
+    for attempt in 1..=max_touches {
+        let z = tap(&collected)?;
+        collected.push(z);
+        let win_start = collected.len().saturating_sub(window_size);
+        let window = &collected[win_start..];
+        last_best = best_subset(window, samples);
+        if let Some(ref b) = last_best {
+            if sample_range(b) <= tolerance {
+                return Ok(TapSelectOutcome {
+                    median_z: median_f64(b),
+                    collected,
+                    best: b.clone(),
+                });
+            }
+        }
+        if attempt < max_touches {
+            between()?;
+        }
+    }
+
+    let best = last_best
+        .or_else(|| best_subset(&collected, samples.min(collected.len())))
+        .unwrap_or_default();
+    let list_str = collected
+        .iter()
+        .map(|z| format!("{z:.6}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(format!(
+        "PRTouch could not find {} taps within {:.4}mm after {} touches (tightest {} spread {:.4}mm): {}",
+        samples,
+        tolerance,
+        collected.len(),
+        best.len(),
+        sample_range(&best),
+        list_str
+    ))
+}
+
+/// First-layer hot-nozzle Z compensation (`tap_select.hot_z_comp`).
+#[inline]
+pub fn hot_z_comp(base_comp: f64, rate_mm_c: f64, print_temp: f64, ref_temp: f64) -> f64 {
+    base_comp - rate_mm_c * (print_temp - ref_temp)
+}
+
+// ---- Strip-detecting nozzle scrub (`scrub.py`) -----------------------------
+
+pub const SCRUB_MIN_HOLD_LIMITS: (i32, i32) = (100, 50_000);
+pub const SCRUB_MAX_HOLD_LIMITS: (i32, i32) = (100, 100_000);
+pub const SCRUB_LINE_MAX_SPREAD: f64 = 0.5;
+
+pub fn scaled_holds(
+    min_hold: i32,
+    max_hold: i32,
+    add_hold: i32,
+    ratio: f64,
+) -> Result<(i32, i32, i32), String> {
+    if !(ratio > 0.0) {
+        return Err("hold ratio must be above 0".into());
+    }
+    if (ratio - 1.0).abs() < 1e-12 {
+        return Ok((min_hold, max_hold, add_hold));
+    }
+    let s_min = ((min_hold as f64 * ratio).round() as i32)
+        .clamp(SCRUB_MIN_HOLD_LIMITS.0, SCRUB_MIN_HOLD_LIMITS.1);
+    let s_max = ((max_hold as f64 * ratio).round() as i32)
+        .clamp(SCRUB_MAX_HOLD_LIMITS.0, SCRUB_MAX_HOLD_LIMITS.1)
+        .max(s_min);
+    Ok((s_min, s_max, add_hold))
+}
+
+pub fn scrub_deflection(normal_zs: &[f64], firm_zs: &[f64]) -> Result<f64, String> {
+    if normal_zs.is_empty() || normal_zs.len() != firm_zs.len() {
+        return Err("need matching, non-empty normal and firm taps".into());
+    }
+    let diffs: Vec<f64> = normal_zs
+        .iter()
+        .zip(firm_zs.iter())
+        .map(|(n, f)| (n - f).abs())
+        .collect();
+    Ok(round_n(median_f64(&diffs), 6))
+}
+
+#[inline]
+pub fn scrub_choose_depth(
+    defl: f64,
+    threshold: f64,
+    tab_depth: f64,
+    no_tab_depth: f64,
+) -> (bool, f64) {
+    let tab = defl > threshold;
+    (tab, if tab { tab_depth } else { no_tab_depth })
+}
+
+pub fn scrub_check_ends(z_start: f64, z_end: f64, max_spread: f64) -> Result<(), String> {
+    if (z_end - z_start).abs() > max_spread {
+        return Err(format!(
+            "scrub endpoints differ by more than {:.3} mm ({:.4} and {:.4})",
+            max_spread, z_start, z_end
+        ));
+    }
+    Ok(())
+}
+
+pub fn scrub_check_centre(
+    z_start: f64,
+    z_centre: f64,
+    z_end: f64,
+    max_spread: f64,
+) -> Result<(), String> {
+    if (z_centre - 0.5 * (z_start + z_end)).abs() > max_spread {
+        return Err(format!(
+            "scrub centre contact {:.4} is more than {:.3} mm from the ends ({:.4} and {:.4})",
+            z_centre, max_spread, z_start, z_end
+        ));
+    }
+    Ok(())
+}
+
+/// Slope-following scrub waypoints: `start -> centre -> end -> centre -> start`.
+pub fn scrub_round_trip(
+    start: (f64, f64),
+    end: (f64, f64),
+    z_start: f64,
+    z_centre: f64,
+    z_end: f64,
+    depth: f64,
+) -> [[f64; 3]; 5] {
+    let centre = (0.5 * (start.0 + end.0), 0.5 * (start.1 + end.1));
+    let a = [start.0, start.1, z_start - depth];
+    let c = [centre.0, centre.1, z_centre - depth];
+    let b = [end.0, end.1, z_end - depth];
+    [a, c, b, c, a]
+}
+
+#[inline]
+pub fn scrub_clear_z(z_start: f64, z_centre: f64, z_end: f64, retract: f64) -> f64 {
+    z_start.max(z_centre).max(z_end) + retract
+}
+
+pub fn scrub_run_passes<FPass, FMeasure>(
+    mut scrub_pass: FPass,
+    mut measure_ends: FMeasure,
+    mut z_start: f64,
+    mut z_centre: f64,
+    mut z_end: f64,
+    max_passes: usize,
+    shorten_done: f64,
+) -> Result<(usize, f64, f64, f64, f64), String>
+where
+    FPass: FnMut(f64, f64, f64) -> Result<(), String>,
+    FMeasure: FnMut() -> Result<(f64, f64), String>,
+{
+    if max_passes < 1 {
+        return Err("max_passes must be at least 1".into());
+    }
+    let centre_offset = z_centre - 0.5 * (z_start + z_end);
+    let mut passes = 0usize;
+    let mut shortened = 0.0f64;
+    for p in 1..=max_passes {
+        passes = p;
+        scrub_pass(z_start, z_centre, z_end)?;
+        let (next_start, next_end) = measure_ends()?;
+        shortened = 0.5 * (z_start + z_end) - 0.5 * (next_start + next_end);
+        z_start = next_start;
+        z_end = next_end;
+        z_centre = 0.5 * (z_start + z_end) + centre_offset;
+        if shortened < shorten_done {
+            break;
+        }
+    }
+    Ok((passes, shortened, z_start, z_centre, z_end))
+}
+
+// ---- K2MeshGuard & BED_MESH_CHECK (`k2_mesh_guard.py`, `hark_mesh_check.py`)
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct MeshPointResult {
+    pub x: f64,
+    pub y: f64,
+    pub bed_z: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MeshOutlier {
+    pub index: usize,
+    pub x: f64,
+    pub y: f64,
+    pub old_z: f64,
+    pub predicted_z: f64,
+    pub residual: f64,
+}
+
+#[inline]
+fn coord_key_i64(v: f64) -> i64 {
+    (v * 10_000.0).round() as i64
+}
+
+/// Identify mesh points whose `bed_z` differs from their orthogonal-neighbour median
+/// by more than `threshold` (`k2_mesh_guard.find_spatial_outliers`).
+pub fn find_spatial_outliers(
+    base_points: &[(f64, f64)],
+    positions: &[MeshPointResult],
+    threshold: f64,
+) -> Vec<MeshOutlier> {
+    if base_points.len() != positions.len() {
+        return Vec::new();
+    }
+    let mut xs_set = BTreeSet::new();
+    let mut ys_set = BTreeSet::new();
+    for &(x, y) in base_points {
+        xs_set.insert(coord_key_i64(x));
+        ys_set.insert(coord_key_i64(y));
+    }
+    let xs: Vec<i64> = xs_set.into_iter().collect();
+    let ys: Vec<i64> = ys_set.into_iter().collect();
+    let x_lookup: BTreeMap<i64, usize> = xs.iter().enumerate().map(|(i, &k)| (k, i)).collect();
+    let y_lookup: BTreeMap<i64, usize> = ys.iter().enumerate().map(|(i, &k)| (k, i)).collect();
+    let mut point_lookup: BTreeMap<(i64, i64), usize> = BTreeMap::new();
+    for (idx, &(x, y)) in base_points.iter().enumerate() {
+        point_lookup.insert((coord_key_i64(x), coord_key_i64(y)), idx);
+    }
+
+    let mut outliers = Vec::new();
+    for (idx, (&(px, py), res)) in base_points.iter().zip(positions.iter()).enumerate() {
+        let xk = coord_key_i64(px);
+        let yk = coord_key_i64(py);
+        let xi = x_lookup[&xk] as isize;
+        let yi = y_lookup[&yk] as isize;
+        let mut neigh_zs = Vec::with_capacity(4);
+        for (nxi, nyi) in [(xi - 1, yi), (xi + 1, yi), (xi, yi - 1), (xi, yi + 1)] {
+            if nxi < 0 || nyi < 0 || (nxi as usize) >= xs.len() || (nyi as usize) >= ys.len() {
+                continue;
+            }
+            if let Some(&n_idx) = point_lookup.get(&(xs[nxi as usize], ys[nyi as usize])) {
+                neigh_zs.push(positions[n_idx].bed_z);
+            }
+        }
+        if neigh_zs.len() < 2 {
+            continue;
+        }
+        let predicted_z = median_f64(&neigh_zs);
+        let residual = res.bed_z - predicted_z;
+        if residual.abs() > threshold {
+            outliers.push(MeshOutlier {
+                index: idx,
+                x: px,
+                y: py,
+                old_z: res.bed_z,
+                predicted_z,
+                residual,
+            });
+        }
+    }
+    outliers
+}
+
+/// Preserve true bed warpage while rejecting an isolated contaminated single tap
+/// (`k2_mesh_guard.choose_confirmed_z`).
+pub fn choose_confirmed_z(old_z: f64, repeat_zs: &[f64]) -> f64 {
+    let mut all = Vec::with_capacity(1 + repeat_zs.len());
+    all.push(old_z);
+    all.extend_from_slice(repeat_zs);
+    median_f64(&all)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct K2MeshGuardConfig {
+    pub enabled: bool,
+    pub threshold: f64,
+    pub repeat_count: usize,
+    pub max_points: usize,
+}
+
+impl Default for K2MeshGuardConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            threshold: 0.08,
+            repeat_count: 2,
+            max_points: 6,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct K2MeshGuard {
+    pub cfg: K2MeshGuardConfig,
+}
+
+impl K2MeshGuard {
+    pub fn new(cfg: K2MeshGuardConfig) -> Self {
+        Self { cfg }
+    }
+
+    /// Re-probe up to `max_points` worst abnormal points and replace isolated outliers
+    /// with `choose_confirmed_z`, preserving any trailing relative-reference point.
+    pub fn confirm_mesh_positions<FReprobe>(
+        &self,
+        base_points: &[(f64, f64)],
+        positions: &[MeshPointResult],
+        mut reprobe: FReprobe,
+    ) -> Result<(Vec<MeshPointResult>, Vec<String>), String>
+    where
+        FReprobe: FnMut(f64, f64, usize) -> Result<Vec<f64>, String>,
+    {
+        if !self.cfg.enabled {
+            return Ok((positions.to_vec(), Vec::new()));
+        }
+        let mut mesh_positions = positions.to_vec();
+        let mut trailing = Vec::new();
+        if mesh_positions.len() == base_points.len() + 1 {
+            if let Some(last) = mesh_positions.pop() {
+                trailing.push(last);
+            }
+        }
+        if mesh_positions.len() != base_points.len() {
+            return Ok((
+                positions.to_vec(),
+                vec![format!(
+                    "PRTouch mesh guard: skipped (generated={} probed={})",
+                    base_points.len(),
+                    mesh_positions.len()
+                )],
+            ));
+        }
+
+        let mut outliers = find_spatial_outliers(base_points, &mesh_positions, self.cfg.threshold);
+        let mut msgs = Vec::new();
+        if outliers.is_empty() {
+            msgs.push("PRTouch mesh guard: no abnormal points".to_string());
+            mesh_positions.extend(trailing);
+            return Ok((mesh_positions, msgs));
+        }
+
+        if outliers.len() > self.cfg.max_points {
+            let total = outliers.len();
+            outliers.sort_by(|a, b| b.residual.abs().total_cmp(&a.residual.abs()));
+            outliers.truncate(self.cfg.max_points);
+            msgs.push(format!(
+                "PRTouch mesh guard: {} points differ from their neighbours by more than {:.3} mm, so the bed may be warped or dirty. Re-checking the worst {} and carrying on.",
+                total,
+                self.cfg.threshold,
+                outliers.len()
+            ));
+        }
+
+        msgs.push(format!(
+            "PRTouch mesh guard: confirming {} abnormal point{}",
+            outliers.len(),
+            if outliers.len() == 1 { "" } else { "s" }
+        ));
+
+        for out in &outliers {
+            let (bx, by) = base_points[out.index];
+            let repeats = reprobe(bx, by, self.cfg.repeat_count)?;
+            let final_z = choose_confirmed_z(out.old_z, &repeats);
+            mesh_positions[out.index].bed_z = final_z;
+            let rep_str = repeats
+                .iter()
+                .map(|z| format!("{z:.6}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            msgs.push(format!(
+                "PRTouch mesh guard: X{:.2} Y{:.2} old={:.6} repeat={} final={:.6} residual={:+.6}",
+                bx, by, out.old_z, rep_str, final_z, out.residual
+            ));
+        }
+
+        mesh_positions.extend(trailing);
+        Ok((mesh_positions, msgs))
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MeshHealthReport {
+    pub ok: bool,
+    pub points: usize,
+    pub deviation: f64,
+    pub slope: f64,
+    pub slope_at: Option<((f64, f64), (f64, f64))>,
+    pub summary: String,
+}
+
+/// Evaluate probed bed-mesh matrix against `MAX_DEVIATION` (mm) and `MAX_SLOPE` (mm/mm)
+/// (`hark_mesh_check.py` `BED_MESH_CHECK`).
+pub fn check_bed_mesh_matrix(
+    matrix: &[Vec<f64>],
+    min_xy: (f64, f64),
+    max_xy: (f64, f64),
+    max_deviation: Option<f64>,
+    max_slope: Option<f64>,
+) -> Result<MeshHealthReport, String> {
+    let rows = matrix.len();
+    let cols = matrix.first().map(|r| r.len()).unwrap_or(0);
+    if rows == 0 || cols == 0 || matrix.iter().any(|r| r.len() != cols) {
+        return Err("The loaded mesh has no points".into());
+    }
+    let mut lo = f64::INFINITY;
+    let mut hi = f64::NEG_INFINITY;
+    for row in matrix {
+        for &z in row {
+            lo = lo.min(z);
+            hi = hi.max(z);
+        }
+    }
+    let deviation = hi - lo;
+    let x_step = if cols > 1 {
+        (max_xy.0 - min_xy.0) / ((cols - 1) as f64)
+    } else {
+        0.0
+    };
+    let y_step = if rows > 1 {
+        (max_xy.1 - min_xy.1) / ((rows - 1) as f64)
+    } else {
+        0.0
+    };
+
+    let mut steepest = 0.0f64;
+    let mut slope_at: Option<((f64, f64), (f64, f64))> = None;
+    if x_step > 0.0 {
+        for r in 0..rows {
+            for c in 0..(cols - 1) {
+                let s = (matrix[r][c + 1] - matrix[r][c]).abs() / x_step;
+                if s > steepest {
+                    steepest = s;
+                    let y = min_xy.1 + (r as f64) * y_step;
+                    slope_at = Some((
+                        (min_xy.0 + (c as f64) * x_step, y),
+                        (min_xy.0 + ((c + 1) as f64) * x_step, y),
+                    ));
+                }
+            }
+        }
+    }
+    if y_step > 0.0 {
+        for r in 0..(rows - 1) {
+            for c in 0..cols {
+                let s = (matrix[r + 1][c] - matrix[r][c]).abs() / y_step;
+                if s > steepest {
+                    steepest = s;
+                    let x = min_xy.0 + (c as f64) * x_step;
+                    slope_at = Some((
+                        (x, min_xy.1 + (r as f64) * y_step),
+                        (x, min_xy.1 + ((r + 1) as f64) * y_step),
+                    ));
+                }
+            }
+        }
+    }
+
+    let mut summary_parts = Vec::new();
+    if let Some(md) = max_deviation {
+        if deviation > md {
+            summary_parts.push(format!("deviation {deviation:.3}mm (max {md:.3})"));
+        }
+    }
+    if let Some(ms) = max_slope {
+        if steepest > ms {
+            let where_str = match slope_at {
+                Some(((x1, y1), (x2, y2))) => {
+                    format!(" between X{x1:.0} Y{y1:.0} and X{x2:.0} Y{y2:.0}")
+                }
+                None => String::new(),
+            };
+            summary_parts.push(format!("slope {steepest:.4} mm/mm (max {ms:.4}){where_str}"));
+        }
+    }
+
+    Ok(MeshHealthReport {
+        ok: summary_parts.is_empty(),
+        points: rows * cols,
+        deviation,
+        slope: steepest,
+        slope_at,
+        summary: summary_parts.join(", "),
+    })
+}
+
+// ---- PRTouch Mainline Driver (`prtouch_mainline.py` + `endstop.py`) --------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrtouchConfig {
+    pub pres_oid: u8,
+    pub step_oid: u8,
+    pub cfg_regs: u8,
+    pub pi_count: usize,
+    pub min_hold: i32,
+    pub max_hold: i32,
+    pub add_hold: i32,
+    pub ned_tftr: u8,
+    pub ned_hftr: u8,
+    pub ned_lftr: u32,
+    pub pres_dead_samples: u32,
+    pub hft_hz: f64,
+    pub lft_k1: f64,
+    pub lft_k1_oft: f64,
+    pub pres_arm_checks: bool,
+    pub pres_release_timeout: f64,
+    pub probe_fail_dump: bool,
+    pub prth_min_fans: f64,
+    pub probe_speed: f64,
+    pub lift_speed: f64,
+    pub sample_retract_dist: f64,
+    pub home_samples: usize,
+    pub home_start_z: f64,
+    pub home_tolerance: f64,
+    pub home_settle_time: f64,
+    pub home_followup_guard: f64,
+    pub home_max_touches: usize,
+    pub home_allowed_noisy: usize,
+    pub probe_settle_time: f64,
+    pub probe_arm_below_z: f64,
+    pub probe_minimum_z: f64,
+    pub probe_tap_samples: usize,
+    pub probe_tap_tolerance: f64,
+    pub probe_tap_max_touches: usize,
+    pub probe_tap_allowed_noisy: usize,
+    pub probe_plane_check: bool,
+    pub probe_plane_retries: usize,
+    pub no_trigger_retries: usize,
+    pub no_trigger_retry_max_distance: f64,
+    pub scrub_x_start: f64,
+    pub scrub_x_end: f64,
+    pub scrub_y_min: f64,
+    pub scrub_y_max: f64,
+    pub scrub_detect_hold_ratio: f64,
+    pub scrub_detect_deflection: f64,
+    pub scrub_tab_depth: f64,
+    pub scrub_no_tab_depth: f64,
+    pub scrub_speed: f64,
+    pub scrub_max_passes: usize,
+    pub scrub_shorten_done: f64,
+    pub scrub_start_z: f64,
+    pub scrub_travel_speed: f64,
+    pub scrub_min_temp: f64,
+    pub scrub_z_max: f64,
+}
+
+impl Default for PrtouchConfig {
+    fn default() -> Self {
+        Self {
+            pres_oid: 1,
+            step_oid: 2,
+            cfg_regs: 60,
+            pi_count: 32,
+            min_hold: 3000,
+            max_hold: 50_000,
+            add_hold: 0,
+            ned_tftr: 5,
+            ned_hftr: 1,
+            ned_lftr: 800,
+            pres_dead_samples: 128,
+            hft_hz: 5.0,
+            lft_k1: 0.8,
+            lft_k1_oft: 0.8,
+            pres_arm_checks: true,
+            pres_release_timeout: 0.25,
+            probe_fail_dump: true,
+            prth_min_fans: 0.5,
+            probe_speed: 2.0,
+            lift_speed: 5.0,
+            sample_retract_dist: 1.5,
+            home_samples: 3,
+            home_start_z: 2.0,
+            home_tolerance: 0.1,
+            home_settle_time: 0.5,
+            home_followup_guard: 0.5,
+            home_max_touches: 0,
+            home_allowed_noisy: 0,
+            probe_settle_time: 0.75,
+            probe_arm_below_z: 0.75,
+            probe_minimum_z: -0.60,
+            probe_tap_samples: 1,
+            probe_tap_tolerance: 0.1,
+            probe_tap_max_touches: 0,
+            probe_tap_allowed_noisy: 0,
+            probe_plane_check: true,
+            probe_plane_retries: 1,
+            no_trigger_retries: 1,
+            no_trigger_retry_max_distance: 2.0,
+            scrub_x_start: 173.0,
+            scrub_x_end: 223.0,
+            scrub_y_min: 353.0,
+            scrub_y_max: 356.0,
+            scrub_detect_hold_ratio: 1.5,
+            scrub_detect_deflection: 0.035,
+            scrub_tab_depth: 0.15,
+            scrub_no_tab_depth: 0.05,
+            scrub_speed: 10.0,
+            scrub_max_passes: 3,
+            scrub_shorten_done: 0.01,
+            scrub_start_z: 5.0,
+            scrub_travel_speed: 100.0,
+            scrub_min_temp: 130.0,
+            scrub_z_max: 350.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScrubStatus {
+    pub state: String,
+    pub y: f64,
+    pub tab: Option<bool>,
+    pub deflection: Option<f64>,
+    pub depth: Option<f64>,
+    pub passes: Option<usize>,
+    pub shorten: Option<f64>,
+    pub clean: Option<bool>,
+    pub error: Option<String>,
+}
+
+impl Default for ScrubStatus {
+    fn default() -> Self {
+        Self {
+            state: "none".into(),
+            y: 0.0,
+            tab: None,
+            deflection: None,
+            depth: None,
+            passes: None,
+            shorten: None,
+            clean: None,
+            error: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PrtouchDriver {
+    pub cfg: PrtouchConfig,
+    pub mesh_guard: K2MeshGuard,
+    pub hold_ratio: f64,
+    pub probe_active: bool,
+    pub last_no_trigger: bool,
+    pub last_cleanup_ok: bool,
+    pub contact_plane_valid: bool,
+    pub last_z_result: Option<f64>,
+    pub last_scrub: ScrubStatus,
+    pub last_dump_summary: Option<String>,
+}
+
+impl PrtouchDriver {
+    pub fn new(cfg: PrtouchConfig, mesh_guard_cfg: K2MeshGuardConfig) -> Self {
+        Self {
+            cfg,
+            mesh_guard: K2MeshGuard::new(mesh_guard_cfg),
+            hold_ratio: 1.0,
+            probe_active: false,
+            last_no_trigger: false,
+            last_cleanup_ok: false,
+            contact_plane_valid: false,
+            last_z_result: None,
+            last_scrub: ScrubStatus::default(),
+            last_dump_summary: None,
+        }
+    }
+
+    pub fn get_status(&self) -> JsonValue {
+        json!({
+            "last_z_result": self.last_z_result.unwrap_or(0.0),
+            "contact_plane_valid": self.contact_plane_valid,
+            "last_scrub": self.last_scrub,
+        })
+    }
+
+    fn check_ack(&self, label: &str, ack: PrtouchAck) -> Result<(), String> {
+        if self.cfg.pres_arm_checks && ack.err != 0 {
+            return Err(format!(
+                "K2-PRTouch: {} refused by the MCU (ack err={} expar0={} expar1={}); not probing",
+                label, ack.err, ack.expar0, ack.expar1
+            ));
+        }
+        Ok(())
+    }
+
+    /// Arm step capture + HX711 pressure streaming with fail-closed `ack_prtouch` and
+    /// `PA15 -> !PC7` pre-trigger checks (`endstop.probe_prepare`).
+    pub fn probe_prepare(&mut self, backend: &mut dyn PrtouchBackend) -> Result<(), String> {
+        if self.probe_active {
+            return Err("K2-PRTouch pressure session already active".into());
+        }
+        self.last_no_trigger = false;
+        self.last_cleanup_ok = false;
+
+        if self.cfg.prth_min_fans > 0.0 && self.cfg.prth_min_fans < 1.0 {
+            backend.set_fan_cap(Some(self.cfg.prth_min_fans));
+        }
+        let (min_hold, max_hold, add_hold) = scaled_holds(
+            self.cfg.min_hold,
+            self.cfg.max_hold,
+            self.cfg.add_hold,
+            self.hold_ratio,
+        )?;
+        let step_acq = (backend.step_clock_freq() * prtouch_proto::ACQ_PERIOD_SEC) as u32;
+        let pres_acq = (backend.pres_clock_freq() * prtouch_proto::ACQ_PERIOD_SEC) as u32;
+
+        let step_ack = backend.start_prtouch_step(self.cfg.step_oid, step_acq)?;
+        if let Err(e) = self.check_ack("start_prtouch_step", step_ack) {
+            let _ = backend.stop_prtouch_step(self.cfg.step_oid);
+            backend.set_fan_cap(None);
+            return Err(e);
+        }
+
+        let pres_res = backend.start_prtouch_pres(StartPresParams {
+            oid: self.cfg.pres_oid,
+            cfg_regs: self.cfg.cfg_regs,
+            acq_tick: pres_acq,
+            ned_tftr: self.cfg.ned_tftr,
+            ned_hftr: self.cfg.ned_hftr,
+            ned_lftr: self.cfg.ned_lftr,
+            min_hold,
+            max_hold,
+            add_hold,
+            lmt_dead: self.cfg.pres_dead_samples,
+        });
+        match pres_res {
+            Ok(ack) => {
+                if let Err(e) = self.check_ack("start_prtouch_pres", ack) {
+                    let _ = backend.stop_prtouch_pres(self.cfg.pres_oid, 1);
+                    let _ = backend.stop_prtouch_step(self.cfg.step_oid);
+                    backend.set_fan_cap(None);
+                    return Err(e);
+                }
+            }
+            Err(e) => {
+                let _ = backend.stop_prtouch_pres(self.cfg.pres_oid, 1);
+                let _ = backend.stop_prtouch_step(self.cfg.step_oid);
+                backend.set_fan_cap(None);
+                return Err(e);
+            }
+        }
+
+        self.probe_active = true;
+        let warmup = ((self.cfg.pres_dead_samples + 8) as f64) * prtouch_proto::ACQ_PERIOD_SEC;
+        backend.pause_seconds(warmup);
+
+        if self.cfg.pres_arm_checks && backend.swap_pin_triggered()? {
+            self.probe_finish(backend);
+            return Err(
+                "K2-PRTouch: contact line PA15->PC7 is already triggered after arming, before any movement; refusing to probe. Lift the nozzle clear of the bed, clean it, and retry."
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Disarm pressure streaming (`sta_swap=1` to release `PA15 -> !PC7`) and step capture.
+    pub fn probe_finish(&mut self, backend: &mut dyn PrtouchBackend) {
+        if !self.probe_active {
+            return;
+        }
+        let _ = backend.stop_prtouch_pres(self.cfg.pres_oid, 1);
+        let _ = backend.stop_prtouch_step(self.cfg.step_oid);
+        self.probe_active = false;
+        backend.set_fan_cap(None);
+        self.last_cleanup_ok = true;
+
+        if !self.cfg.pres_arm_checks {
+            return;
+        }
+        let mut waited = 0.0f64;
+        while waited < self.cfg.pres_release_timeout {
+            match backend.swap_pin_triggered() {
+                Ok(false) => return,
+                Ok(true) => {
+                    backend.pause_seconds(0.005);
+                    waited += 0.005;
+                }
+                Err(_) => {
+                    self.last_cleanup_ok = false;
+                    return;
+                }
+            }
+        }
+        if backend.swap_pin_triggered().unwrap_or(true) {
+            self.last_cleanup_ok = false;
+        }
+    }
+
+    /// Read and decode the full 64-sample HX711 circular buffer while streaming.
+    pub fn read_pressure_window(
+        &self,
+        backend: &mut dyn PrtouchBackend,
+        is_src: u8,
+        ch: u8,
+    ) -> Result<DecodedPresWindow, String> {
+        let mut idx = 0usize;
+        let mut tri_chxs = 0u8;
+        let mut buf_len = 0u8;
+        let mut all_ticks = Vec::with_capacity(prtouch_proto::PRES_BUF_LEN);
+        let mut all_vals = Vec::with_capacity(prtouch_proto::PRES_BUF_LEN);
+
+        for _page in 0..16 {
+            if idx >= prtouch_proto::PRES_BUF_LEN {
+                break;
+            }
+            let rem = (prtouch_proto::PRES_BUF_LEN - idx) as u8;
+            let pkt = backend.read_prtouch_pres(self.cfg.pres_oid, is_src, ch, idx as u8, rem)?;
+            if idx == 0 {
+                tri_chxs = pkt.tri_chxs;
+                buf_len = pkt.buf_len;
+            }
+            if pkt.len == 0 {
+                break;
+            }
+            let dec = decode_pres_packet(&pkt)?;
+            all_ticks.extend_from_slice(&dec.ticks);
+            all_vals.extend_from_slice(&dec.values);
+            idx += pkt.len as usize;
+        }
+
+        Ok(DecodedPresWindow {
+            tri_chxs,
+            buf_len,
+            ticks: all_ticks,
+            values: all_vals,
+        })
+    }
+
+    /// Host-side contact solve over a decoded HX711 window + step-capture buffer:
+    /// runs `k2prtouch::filter` + `k2prtouch::pres` 9-rule cascade and interpolates
+    /// contact Z from `step_buf`.
+    pub fn solve_host_contact_tap(
+        &self,
+        pres_win: &DecodedPresWindow,
+        step_snaps: &[PrtouchStepSnapshot],
+        step_dist_mm: f64,
+        z_origin_mm: f64,
+    ) -> Result<Option<(TriggerVerdict, f64)>, String> {
+        if pres_win.values.is_empty() {
+            return Ok(None);
+        }
+        let raw_f64: Vec<f64> = pres_win.values.iter().map(|&v| v as f64).collect();
+        let (fit_vals, _) = filter_pressure_channels(
+            &[&raw_f64],
+            Some(self.cfg.hft_hz),
+            self.cfg.lft_k1,
+            self.cfg.pi_count,
+        )?;
+        let (min_hold, max_hold, _) = scaled_holds(
+            self.cfg.min_hold,
+            self.cfg.max_hold,
+            self.cfg.add_hold,
+            self.hold_ratio,
+        )?;
+        let verdict = evaluate_contact_trigger(
+            &fit_vals,
+            self.cfg.pi_count,
+            self.cfg.lft_k1_oft,
+            min_hold as f64,
+            max_hold as f64,
+        )?;
+        if verdict == TriggerVerdict::None {
+            return Ok(None);
+        }
+        let contact_tick = pres_win.ticks.last().copied().unwrap_or(0);
+        let z = interpolate_contact_z(step_snaps, contact_tick, step_dist_mm, z_origin_mm)
+            .ok_or_else(|| "no step snapshots available to interpolate contact Z".to_string())?;
+        Ok(Some((verdict, z)))
+    }
+
+    /// Execute one hardware-armed probing descent from `start_z` to `target_z` with
+    /// optional no-trigger pressure dump and bounded retry (`prtouch_mainline.probing_move`).
+    pub fn probing_move(
+        &mut self,
+        backend: &mut dyn PrtouchBackend,
+        target_z: f64,
+        speed: f64,
+        start_z: f64,
+    ) -> Result<f64, String> {
+        let distance = (start_z - target_z).abs();
+        let mut retry = 0usize;
+        loop {
+            self.probe_prepare(backend)?;
+            let res = backend.run_trsync_probing_z(target_z, speed);
+            match res {
+                Ok(Some(trigger_z)) => {
+                    self.probe_finish(backend);
+                    return Ok(trigger_z);
+                }
+                Ok(None) => {
+                    self.last_no_trigger = true;
+                    if self.cfg.probe_fail_dump {
+                        if let Ok(win) = self.read_pressure_window(backend, 0, 0) {
+                            if let (Some(&lo), Some(&hi)) =
+                                (win.values.iter().min(), win.values.iter().max())
+                            {
+                                self.last_dump_summary = Some(format!(
+                                    "samples={} min={} max={} range={}",
+                                    win.values.len(),
+                                    lo,
+                                    hi,
+                                    hi - lo
+                                ));
+                            }
+                        }
+                    }
+                    self.probe_finish(backend);
+                    if !self.last_cleanup_ok
+                        || distance > self.cfg.no_trigger_retry_max_distance
+                        || retry >= self.cfg.no_trigger_retries
+                    {
+                        return Err("No trigger on probe after full movement".into());
+                    }
+                    retry += 1;
+                    backend.manual_move([None, None, Some(start_z)], self.cfg.lift_speed)?;
+                }
+                Err(e) => {
+                    self.probe_finish(backend);
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    /// `PRTOUCH_HOME_Z`: multi-tap nozzle contact Z homing defining median contact as `Z = 0`.
+    pub fn home_z(
+        &mut self,
+        backend: &mut dyn PrtouchBackend,
+        samples_override: Option<usize>,
+        start_z_override: Option<f64>,
+        tolerance_override: Option<f64>,
+        max_touches_override: Option<usize>,
+        allowed_noisy_override: Option<usize>,
+    ) -> Result<(f64, Vec<String>), String> {
+        let sample_count = samples_override.unwrap_or(self.cfg.home_samples);
+        let start_z = start_z_override.unwrap_or(self.cfg.home_start_z);
+        let tolerance = tolerance_override.unwrap_or(self.cfg.home_tolerance);
+        let max_touches = max_touches_override
+            .unwrap_or(self.cfg.home_max_touches)
+            .max(sample_count);
+        let allowed_noisy = allowed_noisy_override.unwrap_or(self.cfg.home_allowed_noisy);
+        let speed = self.cfg.probe_speed;
+        let lift_speed = self.cfg.lift_speed;
+        let settle = self.cfg.home_settle_time;
+        let followup_guard = self.cfg.home_followup_guard;
+        let min_z = self.cfg.probe_minimum_z;
+
+        self.contact_plane_valid = false;
+        let mut logs = Vec::new();
+
+        let outcome = collect_taps(
+            |prev| {
+                backend.manual_move([None, None, Some(start_z)], lift_speed)?;
+                if settle > 0.0 {
+                    backend.pause_seconds(settle);
+                }
+                let target_z = if prev.is_empty() {
+                    min_z
+                } else {
+                    (median_f64(prev) - followup_guard).max(min_z)
+                };
+                match self.probing_move(backend, target_z, speed, start_z) {
+                    Ok(tz) => {
+                        logs.push(format!(
+                            "PRTouch tap {}/{}: contact Z={:.6}",
+                            prev.len() + 1,
+                            sample_count,
+                            tz
+                        ));
+                        backend.manual_move([None, None, Some(start_z)], lift_speed)?;
+                        Ok(tz)
+                    }
+                    Err(e) => {
+                        if backend.get_position()[2] < start_z {
+                            let _ = backend.manual_move([None, None, Some(start_z)], lift_speed);
+                        }
+                        backend.clear_z_homing_state();
+                        Err(e)
+                    }
+                }
+            },
+            sample_count,
+            tolerance,
+            max_touches,
+            allowed_noisy,
+            || Ok(()),
+        );
+
+        let outcome = match outcome {
+            Ok(o) => o,
+            Err(e) => {
+                backend.clear_z_homing_state();
+                return Err(e);
+            }
+        };
+
+        let spread = sample_range(&outcome.best);
+        let cur_z = backend.get_position()[2];
+        let retracted_z = cur_z - outcome.median_z;
+        backend.set_z_position(retracted_z, true);
+        self.contact_plane_valid = true;
+        self.last_z_result = Some(outcome.median_z);
+        logs.push(format!(
+            "PRTouch Z home: median {:.6} spread {:.6}, retracted Z {:.6}",
+            outcome.median_z, spread, retracted_z
+        ));
+        Ok((outcome.median_z, logs))
+    }
+
+    /// Probe a single `(x, y)` bed-mesh point with optional contact-plane blob rejection
+    /// and multi-tap outlier filtering (`_PRTouchHardwareSession.run_probe`).
+    pub fn probe_bed_point(
+        &mut self,
+        backend: &mut dyn PrtouchBackend,
+        enforce_plane_check: bool,
+    ) -> Result<f64, String> {
+        if self.cfg.probe_settle_time > 0.0 {
+            backend.pause_seconds(self.cfg.probe_settle_time);
+        }
+        let start_z = backend.get_position()[2];
+        let samples = self.cfg.probe_tap_samples;
+        let tolerance = self.cfg.probe_tap_tolerance;
+        let max_touches = self.cfg.probe_tap_max_touches.max(samples);
+        let noisy = self.cfg.probe_tap_allowed_noisy;
+        let plane_limit = if enforce_plane_check
+            && self.cfg.probe_plane_check
+            && self.contact_plane_valid
+        {
+            Some(self.cfg.probe_arm_below_z)
+        } else {
+            None
+        };
+        let speed = self.cfg.probe_speed;
+        let lift_speed = self.cfg.lift_speed;
+        let settle = self.cfg.home_settle_time;
+        let min_z = self.cfg.probe_minimum_z;
+        let guard = self.cfg.home_followup_guard;
+        let plane_retries = self.cfg.probe_plane_retries;
+
+        let outcome = collect_taps(
+            |collected| {
+                let target_z = if collected.is_empty() {
+                    min_z
+                } else {
+                    (median_f64(collected) - guard).max(min_z)
+                };
+                let mut last_tz = 0.0;
+                for _attempt in 0..=plane_retries {
+                    let tz = self.probing_move(backend, target_z, speed, start_z)?;
+                    last_tz = tz;
+                    if plane_limit.map_or(true, |lim| tz <= lim) {
+                        return Ok(tz);
+                    }
+                    if backend.get_position()[2] < start_z {
+                        backend.manual_move([None, None, Some(start_z)], lift_speed)?;
+                    }
+                    if settle > 0.0 {
+                        backend.pause_seconds(settle);
+                    }
+                }
+                let pos = backend.get_position();
+                Err(format!(
+                    "PRTouch probe at X{:.2} Y{:.2} triggered above the contact plane limit Z={:.4} on {} tries (last Z={:.4}).",
+                    pos[0],
+                    pos[1],
+                    plane_limit.unwrap_or(0.0),
+                    plane_retries + 1,
+                    last_tz
+                ))
+            },
+            samples,
+            tolerance,
+            max_touches,
+            noisy,
+            || Ok(()),
+        )?;
+
+        if backend.get_position()[2] < start_z {
+            backend.manual_move([None, None, Some(start_z)], lift_speed)?;
+        }
+        self.last_z_result = Some(outcome.median_z);
+        Ok(outcome.median_z)
+    }
+
+    fn scrub_tap(
+        &mut self,
+        backend: &mut dyn PrtouchBackend,
+        point: (f64, f64),
+        ref_z: Option<f64>,
+        hold_ratio: f64,
+    ) -> Result<f64, String> {
+        let (start_z, target_z, z_speed) = match ref_z {
+            None => (self.cfg.scrub_start_z, self.cfg.probe_minimum_z, 10.0),
+            Some(rz) => (
+                rz + self.cfg.sample_retract_dist,
+                (rz - self.cfg.home_followup_guard).max(self.cfg.probe_minimum_z),
+                self.cfg.lift_speed,
+            ),
+        };
+        if (backend.get_position()[2] - start_z).abs() > 1e-6 {
+            backend.manual_move([None, None, Some(start_z)], z_speed)?;
+        }
+        backend.manual_move(
+            [Some(point.0), Some(point.1), None],
+            self.cfg.scrub_travel_speed,
+        )?;
+        if self.cfg.probe_settle_time > 0.0 {
+            backend.pause_seconds(self.cfg.probe_settle_time);
+        }
+        let prev_ratio = self.hold_ratio;
+        self.hold_ratio = hold_ratio;
+        let res = self.probing_move(backend, target_z, self.cfg.probe_speed, start_z);
+        self.hold_ratio = prev_ratio;
+        if backend.get_position()[2] < start_z {
+            let _ = backend.manual_move([None, None, Some(start_z)], self.cfg.lift_speed);
+        }
+        res
+    }
+
+    /// `PRTOUCH_SCRUB`: rear-strip flexible-tab deflection detection + slope-following
+    /// multi-pass hot nozzle scrub (`prtouch_mainline.cmd_PRTOUCH_SCRUB`).
+    pub fn scrub_nozzle(
+        &mut self,
+        backend: &mut dyn PrtouchBackend,
+        min_temp_override: Option<f64>,
+        max_passes_override: Option<usize>,
+        y_override: Option<f64>,
+    ) -> Result<(ScrubStatus, Vec<String>), String> {
+        let homed = backend.homed_axes();
+        if !["x", "y", "z"].iter().all(|a| homed.contains(a)) {
+            return Err("PRTOUCH_SCRUB needs X, Y and Z homed".into());
+        }
+        let min_temp = min_temp_override.unwrap_or(self.cfg.scrub_min_temp);
+        let cur_temp = backend.extruder_temp();
+        if cur_temp < min_temp {
+            return Err(format!(
+                "PRTOUCH_SCRUB needs the nozzle at {min_temp:.0}C or more (it is {cur_temp:.1}C)."
+            ));
+        }
+        let max_passes = max_passes_override.unwrap_or(self.cfg.scrub_max_passes);
+        let y = y_override
+            .unwrap_or_else(|| 0.5 * (self.cfg.scrub_y_min + self.cfg.scrub_y_max))
+            .clamp(self.cfg.scrub_y_min, self.cfg.scrub_y_max);
+        let start = (self.cfg.scrub_x_start, y);
+        let end = (self.cfg.scrub_x_end, y);
+        let centre = (0.5 * (start.0 + end.0), y);
+
+        self.last_scrub = ScrubStatus {
+            state: "running".into(),
+            y: round_n(y, 3),
+            ..ScrubStatus::default()
+        };
+
+        let lift_z = self.cfg.scrub_start_z.min(self.cfg.scrub_z_max);
+        if backend.get_position()[2] < lift_z {
+            backend.manual_move([None, None, Some(lift_z)], 10.0)?;
+        }
+
+        let mut normal_zs = Vec::with_capacity(3);
+        let mut firm_zs = Vec::with_capacity(3);
+        let mut ref_z = None;
+        let ratio = self.cfg.scrub_detect_hold_ratio;
+        for _ in 0..3 {
+            let nz = self.scrub_tap(backend, centre, ref_z, 1.0)?;
+            ref_z = Some(nz);
+            normal_zs.push(nz);
+            let fz = self.scrub_tap(backend, centre, ref_z, ratio)?;
+            firm_zs.push(fz);
+        }
+        let defl = scrub_deflection(&normal_zs, &firm_zs)?;
+        let (tab, depth) = scrub_choose_depth(
+            defl,
+            self.cfg.scrub_detect_deflection,
+            self.cfg.scrub_tab_depth,
+            self.cfg.scrub_no_tab_depth,
+        );
+
+        let z_centre = median_f64(&normal_zs);
+        let z_start = self.scrub_tap(backend, start, Some(z_centre), 1.0)?;
+        let z_end = self.scrub_tap(backend, end, Some(z_start), 1.0)?;
+        scrub_check_ends(z_start, z_end, SCRUB_LINE_MAX_SPREAD)?;
+        scrub_check_centre(z_start, z_centre, z_end, SCRUB_LINE_MAX_SPREAD)?;
+
+        let retract = self.cfg.sample_retract_dist;
+        let travel_speed = self.cfg.scrub_travel_speed;
+        let scrub_speed = self.cfg.scrub_speed;
+        let lift_speed = self.cfg.lift_speed;
+        let shorten_done = self.cfg.scrub_shorten_done;
+
+        // Run scrub passes iteratively without borrow conflicts on `self` & `backend`.
+        let centre_offset = z_centre - 0.5 * (z_start + z_end);
+        let mut cur_zs = z_start;
+        let mut cur_zc = z_centre;
+        let mut cur_ze = z_end;
+        let mut passes = 0usize;
+        let mut shortened = 0.0f64;
+
+        for p in 1..=max_passes {
+            passes = p;
+            let cz = scrub_clear_z(cur_zs, cur_zc, cur_ze, retract);
+            let path = scrub_round_trip(start, end, cur_zs, cur_zc, cur_ze, depth);
+            backend.manual_move([None, None, Some(cz)], lift_speed)?;
+            backend.manual_move([Some(path[0][0]), Some(path[0][1]), None], travel_speed)?;
+            backend.manual_move([None, None, Some(path[0][2])], lift_speed)?;
+            for &[wx, wy, wz] in &path[1..] {
+                backend.manual_move([Some(wx), Some(wy), Some(wz)], scrub_speed)?;
+            }
+            backend.manual_move([None, None, Some(cz)], lift_speed)?;
+
+            let next_start = self.scrub_tap(backend, start, Some(z_centre), 1.0)?;
+            let next_end = self.scrub_tap(backend, end, Some(next_start), 1.0)?;
+            scrub_check_ends(next_start, next_end, SCRUB_LINE_MAX_SPREAD)?;
+            shortened = 0.5 * (cur_zs + cur_ze) - 0.5 * (next_start + next_end);
+            cur_zs = next_start;
+            cur_ze = next_end;
+            cur_zc = 0.5 * (cur_zs + cur_ze) + centre_offset;
+            if shortened < shorten_done {
+                break;
+            }
+        }
+
+        if backend.get_position()[2] < lift_z {
+            let _ = backend.manual_move([None, None, Some(lift_z)], 10.0);
+        }
+
+        let clean = shortened < shorten_done;
+        let status = ScrubStatus {
+            state: "done".into(),
+            y: round_n(y, 3),
+            tab: Some(tab),
+            deflection: Some(defl),
+            depth: Some(depth),
+            passes: Some(passes),
+            shorten: Some(round_n(shortened, 6)),
+            clean: Some(clean),
+            error: None,
+        };
+        self.last_scrub = status.clone();
+        let mut logs = vec![format!(
+            "PRTouch scrub tab={} deflection={:.4} depth={:.3} passes={} shorten={:.4}",
+            tab, defl, depth, passes, shortened
+        )];
+        if !clean {
+            logs.push(format!(
+                "PRTouch scrub: the strip contact was still dropping after {passes} passes; check the nozzle"
+            ));
+        }
+        Ok((status, logs))
+    }
+}
+
+// ============================================================================
+// 2. Dual-Z Optical Bottom Switch Alignment & Saved Z-Tilt
+// ============================================================================
+
+pub mod z_align_proto {
+    pub const CMD_CONFIG_Z_ALIGN: &str = "config_z_align oid=%c";
+    pub const CMD_CONFIG_Z_ALIGN_ADD: &str =
+        "config_z_align_add oid=%c z_indx=%c zs_pin=%c zd_pin=%c zd_up=%c zes_pin=%c zes_untrig=%c";
+    pub const CMD_QUERY_Z_ALIGN: &str =
+        "query_z_align oid=%c enable=%c quickSpeed=%u slowSpeed=%u risingDist=%u filterCnt=%c safeDist=%u";
+    pub const CMD_Z_ALIGN_FORCE_STOP: &str = "z_align_force_stop oid=%c";
+    pub const RESP_Z_ALIGN_STATUS: &str = "z_align_status oid=%c flag=%i deltaError1=%i";
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZAlignTimings {
+    pub quick_speed_ticks: u32,
+    pub slow_speed_ticks: u32,
+    pub rising_dist_steps: u32,
+    pub safe_dist_steps: u32,
+}
+
+/// Exact K2 main-MCU two-edge step timing calculation (`k2_z_align._timings`).
+pub fn compute_z_align_timings(
+    clock_freq: f64,
+    rotation_distance: f64,
+    microsteps: u32,
+    quick_speed: f64,
+    slow_speed: f64,
+    rising_dist: f64,
+    safe_dist: f64,
+) -> ZAlignTimings {
+    let step_distance = rotation_distance / (200.0 * (microsteps as f64));
+    let speed_ticks = |spd: f64| -> u32 { (clock_freq * step_distance / spd / 2.0) as u32 };
+    let dist_steps = |dist: f64| -> u32 { ((dist / step_distance) as u32) * 2 };
+    ZAlignTimings {
+        quick_speed_ticks: speed_ticks(quick_speed),
+        slow_speed_ticks: speed_ticks(slow_speed),
+        rising_dist_steps: dist_steps(rising_dist),
+        safe_dist_steps: dist_steps(safe_dist),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZAlignMotorConfig {
+    pub stepper_name: String,
+    pub step_pin: String,
+    pub dir_pin: String,
+    pub endstop_pin: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct K2ZAlignConfig {
+    pub oid: u8,
+    pub allow_motion: bool,
+    pub quick_speed: f64,
+    pub slow_speed: f64,
+    pub rising_dist: f64,
+    pub safe_dist: f64,
+    pub filter_count: u8,
+    pub timeout_sec: f64,
+    pub retries: usize,
+    pub retry_tolerance: i32,
+    pub position_endstop: f64,
+    pub retract_dist: f64,
+    pub retract_speed: f64,
+    pub zd_up: u8,
+    pub zes_untrig: u8,
+    pub rotation_distance: f64,
+    pub microsteps: u32,
+    pub position_max: f64,
+    pub z_motors: Vec<ZAlignMotorConfig>,
+}
+
+impl Default for K2ZAlignConfig {
+    fn default() -> Self {
+        Self {
+            oid: 3,
+            allow_motion: true,
+            quick_speed: 10.0,
+            slow_speed: 10.0,
+            rising_dist: 10.0,
+            safe_dist: 40.0,
+            filter_count: 10,
+            timeout_sec: 60.0,
+            retries: 5,
+            retry_tolerance: 10,
+            position_endstop: 353.0,
+            retract_dist: 10.0,
+            retract_speed: 10.0,
+            zd_up: 1,
+            zes_untrig: 1,
+            rotation_distance: 8.0,
+            microsteps: 16,
+            position_max: 355.0,
+            z_motors: vec![
+                ZAlignMotorConfig {
+                    stepper_name: "stepper_z".into(),
+                    step_pin: "PB5".into(),
+                    dir_pin: "PB4".into(),
+                    endstop_pin: "PA15".into(),
+                },
+                ZAlignMotorConfig {
+                    stepper_name: "stepper_z1".into(),
+                    step_pin: "PB7".into(),
+                    dir_pin: "PB6".into(),
+                    endstop_pin: "PA8".into(),
+                },
+            ],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ZAlignQueryOutcome {
+    Status { flag: i32, delta_error1: i32 },
+    Timeout,
+    Aborted,
+}
+
+pub trait ZAlignBackend {
+    fn clock_freq(&self) -> f64 {
+        120_000_000.0
+    }
+    fn print_state(&self) -> (&str, f64) {
+        ("standby", 0.0)
+    }
+    fn homed_axes(&self) -> &str {
+        ""
+    }
+    fn get_position(&self) -> [f64; 3];
+    fn set_z_position(&mut self, z: f64, mark_homed: bool);
+    fn clear_z_homing_state(&mut self);
+    fn enable_z_stepper(&mut self, stepper_name: &str) -> Result<(), String>;
+    fn manual_move_z(&mut self, target_z: f64, speed: f64) -> Result<(), String>;
+    /// Snapshot current `(stepper_name, mcu_step_position)` for `hark_plr` bottom reference.
+    fn z_stepper_mcu_positions(&self) -> BTreeMap<String, i64>;
+    /// Read current optical bottom switch triggered flags (`PA15`, `PA8`).
+    fn read_optical_switches(&mut self) -> Vec<bool>;
+    fn run_query_z_align(
+        &mut self,
+        oid: u8,
+        timings: ZAlignTimings,
+        filter_cnt: u8,
+        timeout_sec: f64,
+    ) -> Result<ZAlignQueryOutcome, String>;
+    fn send_z_align_force_stop(&mut self, oid: u8) -> Result<(), String>;
+}
+
+#[derive(Debug, Clone)]
+pub struct K2ZAlignDriver {
+    pub cfg: K2ZAlignConfig,
+    pub switches: Vec<bool>,
+    pub active: bool,
+    pub force_stop: bool,
+    pub last_flag: Option<i32>,
+    pub last_delta: Option<i32>,
+    pub last_passes: usize,
+    pub bottom_mcu: Option<BTreeMap<String, i64>>,
+}
+
+impl K2ZAlignDriver {
+    pub fn new(cfg: K2ZAlignConfig) -> Self {
+        let n = cfg.z_motors.len();
+        let initial_trig = cfg.zes_untrig != 0;
+        Self {
+            cfg,
+            switches: vec![initial_trig; n],
+            active: false,
+            force_stop: false,
+            last_flag: None,
+            last_delta: None,
+            last_passes: 0,
+            bottom_mcu: None,
+        }
+    }
+
+    /// Update switch array from raw GPIO bitmask (`zes_untrig=1` -> low pin means triggered).
+    pub fn update_switch_bitmask(&mut self, raw_mask: u32) {
+        let untrig = self.cfg.zes_untrig != 0;
+        for i in 0..self.switches.len() {
+            let pin_high = ((raw_mask >> i) & 1) != 0;
+            self.switches[i] = pin_high != untrig;
+        }
+    }
+
+    pub fn any_switch_triggered(&self) -> bool {
+        self.switches.iter().any(|&s| s)
+    }
+
+    pub fn describe_switches(&self) -> String {
+        self.cfg
+            .z_motors
+            .iter()
+            .zip(self.switches.iter())
+            .map(|(m, &trig)| {
+                format!(
+                    "{} {}",
+                    m.endstop_pin,
+                    if trig { "TRIGGERED" } else { "open" }
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    pub fn get_status(&self) -> JsonValue {
+        json!({
+            "active": self.active,
+            "endstop_triggered": self.any_switch_triggered(),
+            "switches": self.switches,
+            "last_flag": self.last_flag,
+            "last_delta": self.last_delta,
+            "last_passes": self.last_passes,
+            "retries": self.cfg.retries,
+            "retry_tolerance": self.cfg.retry_tolerance,
+        })
+    }
+
+    pub fn status_line(&self) -> String {
+        format!(
+            "K2 Z bottom switch: {}; active={}; last_flag={:?}; last_delta={:?}",
+            self.describe_switches(),
+            self.active,
+            self.last_flag,
+            self.last_delta
+        )
+    }
+
+    pub fn abort(&mut self, backend: &mut dyn ZAlignBackend) -> Result<bool, String> {
+        let was_active = self.active;
+        self.force_stop = true;
+        backend.send_z_align_force_stop(self.cfg.oid)?;
+        self.active = false;
+        Ok(was_active)
+    }
+
+    /// `KZ_ALIGN_BOTTOM`: supervised dual-Z (`stepper_z` / `stepper_z1`) MCU bottom reference
+    /// against `PA15` & `PA8` optical switches (`k2_z_align.cmd_KZ_ALIGN_BOTTOM`).
+    pub fn align_bottom(
+        &mut self,
+        backend: &mut dyn ZAlignBackend,
+        confirm: bool,
+        retries_override: Option<usize>,
+        tolerance_override: Option<i32>,
+    ) -> Result<Vec<String>, String> {
+        if !self.cfg.allow_motion {
+            return Err("K2 Z bottom-reference motion is disabled in the config".into());
+        }
+        if !confirm {
+            return Err("KZ_ALIGN_BOTTOM requires CONFIRM=1".into());
+        }
+        if self.active {
+            return Err("K2 Z bottom-reference motion is already active".into());
+        }
+
+        let (state, print_duration) = backend.print_state();
+        if state == "paused" || (state == "printing" && print_duration > 0.0) {
+            return Err(format!(
+                "K2 Z bottom reference refused while print state is {state} (print={print_duration:.3}s)"
+            ));
+        }
+
+        backend.clear_z_homing_state();
+        for motor in &self.cfg.z_motors {
+            backend.enable_z_stepper(&motor.stepper_name)?;
+        }
+
+        let timings = compute_z_align_timings(
+            backend.clock_freq(),
+            self.cfg.rotation_distance,
+            self.cfg.microsteps,
+            self.cfg.quick_speed,
+            self.cfg.slow_speed,
+            self.cfg.rising_dist,
+            self.cfg.safe_dist,
+        );
+        let dual_z = self.cfg.z_motors.len() > 1;
+        let max_passes = retries_override
+            .unwrap_or(if dual_z { self.cfg.retries } else { 1 })
+            .clamp(1, 20);
+        let tolerance = tolerance_override
+            .unwrap_or(self.cfg.retry_tolerance)
+            .max(1);
+
+        self.last_flag = Some(0);
+        self.last_delta = Some(0);
+        self.last_passes = 0;
+        self.force_stop = false;
+        self.active = true;
+
+        let mut logs = Vec::new();
+        let mut final_delta = 0i32;
+
+        for attempt in 1..=max_passes {
+            if self.force_stop {
+                self.active = false;
+                let _ = backend.send_z_align_force_stop(self.cfg.oid);
+                return Err("K2 Z bottom reference aborted".into());
+            }
+            let outcome = backend.run_query_z_align(
+                self.cfg.oid,
+                timings,
+                self.cfg.filter_count,
+                self.cfg.timeout_sec,
+            )?;
+            self.last_passes = attempt;
+
+            match outcome {
+                ZAlignQueryOutcome::Timeout => {
+                    self.active = false;
+                    let _ = backend.send_z_align_force_stop(self.cfg.oid);
+                    return Err(format!(
+                        "K2 Z bottom reference timed out after {:.1}s; abort sent",
+                        self.cfg.timeout_sec
+                    ));
+                }
+                ZAlignQueryOutcome::Aborted => {
+                    self.active = false;
+                    let _ = backend.send_z_align_force_stop(self.cfg.oid);
+                    return Err("K2 Z bottom reference aborted".into());
+                }
+                ZAlignQueryOutcome::Status { flag, delta_error1 } => {
+                    self.last_flag = Some(flag);
+                    self.last_delta = Some(delta_error1);
+                    final_delta = delta_error1;
+                    if flag != 1 {
+                        self.active = false;
+                        let _ = backend.send_z_align_force_stop(self.cfg.oid);
+                        return Err(format!(
+                            "K2 Z bottom reference failed: flag={flag} delta={delta_error1}"
+                        ));
+                    }
+                    if !dual_z || delta_error1.abs() < tolerance {
+                        break;
+                    }
+                    if attempt < max_passes {
+                        logs.push(format!(
+                            "K2 Z bottom reference pass {attempt}/{max_passes}: delta={delta_error1} >= {tolerance}, retrying"
+                        ));
+                    } else {
+                        self.active = false;
+                        let _ = backend.send_z_align_force_stop(self.cfg.oid);
+                        return Err(format!(
+                            "K2 Z bottom reference did not converge after {max_passes} passes: delta={delta_error1} (tolerance={tolerance})"
+                        ));
+                    }
+                }
+            }
+        }
+
+        self.active = false;
+        self.force_stop = false;
+
+        backend.set_z_position(self.cfg.position_endstop, true);
+        self.bottom_mcu = Some(backend.z_stepper_mcu_positions());
+        let mut retracted_to = self.cfg.position_endstop;
+        if self.cfg.retract_dist > 0.0 {
+            retracted_to = self.cfg.position_endstop - self.cfg.retract_dist;
+            backend.manual_move_z(retracted_to, self.cfg.retract_speed)?;
+        }
+        logs.push(format!(
+            "K2 Z bottom reference complete ({} {}): Z={:.6}, retracted to Z={:.6}, delta={}",
+            self.last_passes,
+            if self.last_passes == 1 {
+                "pass"
+            } else {
+                "passes"
+            },
+            self.cfg.position_endstop,
+            retracted_to,
+            final_delta
+        ));
+        Ok(logs)
+    }
+
+    /// `KZ_ALIGN_MEASURE`: 1.0 mm coarse descent + 1.5 mm backoff + 0.05 mm fine creep
+    /// locating exact trigger heights for `PA15` and `PA8` (`k2_z_align.cmd_KZ_ALIGN_MEASURE`).
+    pub fn measure_switches(
+        &mut self,
+        backend: &mut dyn ZAlignBackend,
+        confirm: bool,
+        start_override: Option<f64>,
+        speed_override: Option<f64>,
+    ) -> Result<(BTreeMap<usize, f64>, Option<f64>, String), String> {
+        if !confirm {
+            return Err("KZ_ALIGN_MEASURE requires CONFIRM=1".into());
+        }
+        if !backend.homed_axes().contains('z') {
+            return Err("Home Z with the nozzle tap first (G28)".into());
+        }
+        let (state, _) = backend.print_state();
+        if state == "printing" || state == "paused" {
+            return Err("KZ_ALIGN_MEASURE refused while printing".into());
+        }
+        self.switches = backend.read_optical_switches();
+        if self.any_switch_triggered() {
+            return Err(format!(
+                "A bottom switch already reads triggered ({}); raise the bed and try again",
+                self.describe_switches()
+            ));
+        }
+
+        let start = start_override
+            .unwrap_or(self.cfg.position_max * 0.8)
+            .clamp(0.1, self.cfg.position_max);
+        let speed = speed_override.unwrap_or(10.0).clamp(0.5, 20.0);
+        let mut z = backend.get_position()[2].max(0.0);
+        if start > z {
+            backend.manual_move_z(start, speed)?;
+            z = start;
+        }
+        self.switches = backend.read_optical_switches();
+        if self.any_switch_triggered() {
+            return Err(format!(
+                "A switch triggered before Z={start:.1} ({}); run again with a lower START",
+                self.describe_switches()
+            ));
+        }
+
+        let mut found: BTreeMap<usize, f64> = BTreeMap::new();
+        let mut remaining: Vec<usize> = (0..self.cfg.z_motors.len()).collect();
+
+        while !remaining.is_empty() {
+            // Coarse 1.0 mm steps
+            let mut coarse: Option<f64> = None;
+            let mut cz = z + 1.0;
+            while cz <= self.cfg.position_max + 1e-9 {
+                let target = cz.min(self.cfg.position_max);
+                backend.manual_move_z(target, speed)?;
+                self.switches = backend.read_optical_switches();
+                if remaining
+                    .iter()
+                    .any(|&i| self.switches.get(i).copied().unwrap_or(false))
+                {
+                    coarse = Some(target);
+                    break;
+                }
+                if target >= self.cfg.position_max {
+                    break;
+                }
+                cz += 1.0;
+            }
+            let Some(coarse_z) = coarse else {
+                break;
+            };
+
+            // Back off 1.5 mm and creep in 0.05 mm steps
+            let backoff_z = (coarse_z - 1.5).max(0.0);
+            backend.manual_move_z(backoff_z, speed)?;
+            let fine_end = (coarse_z + 0.5).min(self.cfg.position_max);
+            let mut fine: Option<f64> = None;
+            let mut fz = backoff_z;
+            while fz <= fine_end + 1e-9 {
+                let target = fz.min(self.cfg.position_max);
+                backend.manual_move_z(target, 2.0)?;
+                self.switches = backend.read_optical_switches();
+                if remaining
+                    .iter()
+                    .any(|&i| self.switches.get(i).copied().unwrap_or(false))
+                {
+                    fine = Some(target);
+                    break;
+                }
+                fz += 0.05;
+            }
+            let hit_z = fine.unwrap_or(coarse_z);
+            self.switches = backend.read_optical_switches();
+            let mut still_rem = Vec::new();
+            for idx in remaining {
+                if self.switches.get(idx).copied().unwrap_or(false) {
+                    found.insert(idx, hit_z);
+                } else {
+                    still_rem.push(idx);
+                }
+            }
+            remaining = still_rem;
+            z = hit_z;
+        }
+
+        backend.manual_move_z((z - 10.0).max(0.0), speed)?;
+
+        let mut lines = Vec::new();
+        for (&idx, &trig_z) in &found {
+            lines.push(format!(
+                "{} triggers at Z={:.2}",
+                self.cfg.z_motors[idx].endstop_pin, trig_z
+            ));
+        }
+        for idx in &remaining {
+            lines.push(format!(
+                "{} did not trigger before Z={:.1} (position_max)",
+                self.cfg.z_motors[*idx].endstop_pin, self.cfg.position_max
+            ));
+        }
+        let suggested = found
+            .values()
+            .copied()
+            .reduce(f64::min)
+            .map(|m| round_n(m, 2));
+        if let Some(s) = suggested {
+            lines.push(format!(
+                "Suggested [k2_z_align] position_endstop: {s:.2} (the lowest; too low is safe, too high is not)"
+            ));
+        }
+        Ok((found, suggested, format!("KZ_ALIGN_MEASURE:\n{}", lines.join("\n"))))
+    }
+}
+
+/// Persistent `Z_TILT_ADJUST` / `Z_TILT_APPLY_SAVED` store (`0005-z-tilt-save-apply.patch`).
+#[derive(Debug, Clone)]
+pub struct ZTiltSavedStore {
+    pub saved_path: PathBuf,
+    pub num_steppers: usize,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct SavedZTiltFile {
+    adjustments: Vec<f64>,
+}
+
+impl ZTiltSavedStore {
+    pub fn new(saved_path: impl Into<PathBuf>, num_steppers: usize) -> Self {
+        Self {
+            saved_path: saved_path.into(),
+            num_steppers,
+        }
+    }
+
+    pub fn save_adjustments(&self, adjustments: &[f64]) -> Result<(), String> {
+        if adjustments.len() != self.num_steppers {
+            return Err(format!(
+                "expected {} Z adjustments, got {}",
+                self.num_steppers,
+                adjustments.len()
+            ));
+        }
+        if let Some(parent) = self.saved_path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("create {}: {e}", parent.display()))?;
+        }
+        let rounded: Vec<f64> = adjustments.iter().map(|&a| round_n(a, 5)).collect();
+        let payload = serde_json::to_vec(&SavedZTiltFile {
+            adjustments: rounded,
+        })
+        .map_err(|e| e.to_string())?;
+        let tmp = self.saved_path.with_extension("json.tmp");
+        fs::write(&tmp, payload).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+        fs::rename(&tmp, &self.saved_path)
+            .map_err(|e| format!("rename {}: {e}", self.saved_path.display()))?;
+        Ok(())
+    }
+
+    pub fn load_saved(&self) -> Option<Vec<f64>> {
+        let bytes = fs::read(&self.saved_path).ok()?;
+        let parsed: SavedZTiltFile = serde_json::from_slice(&bytes).ok()?;
+        if parsed.adjustments.len() == self.num_steppers
+            && parsed.adjustments.iter().all(|a| a.is_finite())
+        {
+            Some(parsed.adjustments)
+        } else {
+            None
+        }
+    }
+
+    pub fn has_saved(&self) -> bool {
+        self.load_saved().is_some()
+    }
+
+    /// `Z_TILT_APPLY_SAVED [MAX=2.0]`: validate saved dual-Z offsets and apply independently
+    /// to `stepper_z` / `stepper_z1` without re-probing.
+    pub fn apply_saved<FApply>(
+        &self,
+        max_limit_mm: f64,
+        mut apply_steppers: FApply,
+    ) -> Result<(Vec<f64>, String), String>
+    where
+        FApply: FnMut(&[f64]) -> Result<(), String>,
+    {
+        let adj = self
+            .load_saved()
+            .ok_or_else(|| "No saved Z tilt (run Z_TILT_ADJUST first)".to_string())?;
+        if !(max_limit_mm > 0.0) {
+            return Err("MAX must be positive".into());
+        }
+        let max_abs = adj.iter().map(|a| a.abs()).fold(0.0f64, f64::max);
+        if max_abs > max_limit_mm {
+            return Err(format!(
+                "Saved Z tilt {adj:?} is over {max_limit_mm:.2} mm: run Z_TILT_ADJUST instead"
+            ));
+        }
+        apply_steppers(&adj)?;
+        let formatted = adj
+            .iter()
+            .map(|a| format!("{a:.4}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        Ok((
+            adj,
+            format!("Z tilt from the last Z_TILT_ADJUST applied: {formatted}"),
+        ))
+    }
+}
+
+// ============================================================================
+// 3. LIS2DW 1600 Hz Accelerometer, Resonance Tester & Load-Cell Pressure Advance
+// ============================================================================
+
+pub mod lis2dw_proto {
+    pub const CMD_CONFIG_LIS2DW: &str = "config_lis2dw oid=%c spi_oid=%c";
+    pub const CMD_QUERY_LIS2DW: &str = "query_lis2dw oid=%c clock=%u rest_ticks=%u";
+    pub const CMD_QUERY_LIS2DW_STATUS: &str = "query_lis2dw_status oid=%c";
+    pub const RESP_LIS2DW_DATA: &str = "lis2dw_data oid=%c sequence=%hu data=%*s";
+    pub const RESP_LIS2DW_STATUS: &str =
+        "lis2dw_status oid=%c clock=%u query_ticks=%u next_sequence=%hu buffered=%c fifo=%c limit_count=%hu";
+
+    pub const REG_WHO_AM_I: u8 = 0x0F;
+    pub const REG_CTRL1: u8 = 0x20;
+    pub const REG_CTRL6: u8 = 0x25;
+    pub const REG_FIFO_CTRL: u8 = 0x2E;
+    pub const REG_MOD_READ: u8 = 0x80;
+    pub const LIS2DW_DEV_ID: u8 = 0x44;
+
+    pub const FREEFALL_ACCEL: f64 = 9.80665;
+    /// `9.80665 * 1.952 / 4.0` mm/s^2 per 14-bit LSB at `+-16g`.
+    pub const LIS2DW_SCALE: f64 = FREEFALL_ACCEL * 1.952 / 4.0;
+    pub const DATA_RATE_HZ: f64 = 1600.0;
+    pub const BYTES_PER_SAMPLE: usize = 6;
+    pub const SAMPLES_PER_BLOCK: i64 = 8;
+}
+
+/// Parse Klipper `axes_map` (e.g. `"x, y, z"` or `"-y, x, -z"`) into `(axes_pos, axes_scale)`.
+pub fn parse_axes_map(spec: &str, base_scale: f64) -> Result<([i32; 3], [f64; 3]), String> {
+    let parts: Vec<&str> = spec.split(',').map(|s| s.trim()).collect();
+    if parts.len() != 3 {
+        return Err(format!("axes_map must have 3 comma-separated axes, got '{spec}'"));
+    }
+    let mut pos = [0i32; 3];
+    let mut scale = [base_scale; 3];
+    let mut used = [false; 3];
+    for (out_idx, raw) in parts.iter().enumerate() {
+        let (sign, axis) = if let Some(rest) = raw.strip_prefix('-') {
+            (-1.0, rest.trim())
+        } else if let Some(rest) = raw.strip_prefix('+') {
+            (1.0, rest.trim())
+        } else {
+            (1.0, *raw)
+        };
+        let src_idx = match axis.to_ascii_lowercase().as_str() {
+            "x" => 0usize,
+            "y" => 1usize,
+            "z" => 2usize,
+            _ => return Err(format!("invalid axis '{raw}' in axes_map '{spec}'")),
+        };
+        if used[src_idx] {
+            return Err(format!("duplicate axis '{axis}' in axes_map '{spec}'"));
+        }
+        used[src_idx] = true;
+        pos[out_idx] = src_idx as i32;
+        scale[out_idx] = sign * base_scale;
+    }
+    Ok((pos, scale))
+}
+
+#[derive(Debug, Clone)]
+pub struct Lis2dwRawBlock {
+    pub sequence: u16,
+    pub data: Vec<u8>,
+}
+
+/// Linear regression translating 1600 Hz LIS2DW chip sample indices into Klipper `print_time`
+/// (`bulk_sensor.ClockSyncRegression`).
+#[derive(Debug, Clone)]
+pub struct Lis2dwClockSync {
+    pub mcu_clock_hz: f64,
+    pub nominal_chip_hz: f64,
+    pub last_chip_clock: i64,
+    samples: Vec<(f64, f64)>, // (print_time, chip_clock)
+}
+
+impl Lis2dwClockSync {
+    pub fn new(mcu_clock_hz: f64, nominal_chip_hz: f64) -> Self {
+        Self {
+            mcu_clock_hz,
+            nominal_chip_hz,
+            last_chip_clock: 0,
+            samples: Vec::new(),
+        }
+    }
+
+    pub fn reset(&mut self, start_print_time: f64, start_chip_clock: i64) {
+        self.samples.clear();
+        self.last_chip_clock = start_chip_clock;
+        self.samples
+            .push((start_print_time, start_chip_clock as f64));
+    }
+
+    pub fn update(&mut self, print_time: f64, chip_clock: i64) {
+        self.samples.push((print_time, chip_clock as f64));
+        if self.samples.len() > 24 {
+            self.samples.remove(0);
+        }
+    }
+
+    /// Return `(time_base, chip_base, inv_freq)` for `k2prtouch::lis2dw::extract_lis2dw_slices`.
+    pub fn time_translation(&self) -> (f64, f64, f64) {
+        if self.samples.is_empty() {
+            return (0.0, 0.0, 1.0 / self.nominal_chip_hz);
+        }
+        if self.samples.len() == 1 {
+            return (
+                self.samples[0].0,
+                self.samples[0].1,
+                1.0 / self.nominal_chip_hz,
+            );
+        }
+        let n = self.samples.len() as f64;
+        let mean_t = self.samples.iter().map(|s| s.0).sum::<f64>() / n;
+        let mean_c = self.samples.iter().map(|s| s.1).sum::<f64>() / n;
+        let mut scc = 0.0;
+        let mut sct = 0.0;
+        for &(t, c) in &self.samples {
+            let dc = c - mean_c;
+            scc += dc * dc;
+            sct += dc * (t - mean_t);
+        }
+        let inv_freq = if scc > 1.0 && sct > 0.0 {
+            (sct / scc).clamp(
+                0.5 / self.nominal_chip_hz,
+                2.0 / self.nominal_chip_hz,
+            )
+        } else {
+            1.0 / self.nominal_chip_hz
+        };
+        (mean_t, mean_c, inv_freq)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Lis2dwStatusReply {
+    pub clock: u32,
+    pub query_ticks: u32,
+    pub next_sequence: u16,
+    pub buffered: u8,
+    pub fifo: u8,
+    pub limit_count: u16,
+}
+
+pub trait Lis2dwBackend {
+    fn spi_read_reg(&mut self, reg: u8) -> Result<u8, String>;
+    fn spi_write_reg(&mut self, reg: u8, val: u8) -> Result<(), String>;
+    fn send_query_lis2dw(&mut self, oid: u8, clock: u32, rest_ticks: u32) -> Result<(), String>;
+    fn query_lis2dw_status(&mut self, oid: u8) -> Result<Lis2dwStatusReply, String>;
+    fn drain_lis2dw_blocks(&mut self) -> Vec<Lis2dwRawBlock>;
+    fn clock32_to_print_time(&self, clock32: u32) -> f64;
+    fn estimated_print_time(&self) -> f64;
+    fn seconds_to_clock(&self, secs: f64) -> u32;
+    fn print_time_to_clock(&self, print_time: f64) -> u64 {
+        self.seconds_to_clock(print_time) as u64
+    }
+    fn dwell_for_samples(&mut self, duration_sec: f64) {
+        if duration_sec > 0.0 {
+            std::thread::sleep(std::time::Duration::from_secs_f64(duration_sec));
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Lis2dwK2Driver {
+    pub oid: u8,
+    pub name: String,
+    pub axes_pos: [i32; 3],
+    pub axes_scale: [f64; 3],
+    pub last_sequence: i64,
+    pub last_limit_count: i64,
+    pub clock_sync: Lis2dwClockSync,
+}
+
+impl Lis2dwK2Driver {
+    pub fn new(oid: u8, name: impl Into<String>, axes_map_spec: &str, mcu_clock_hz: f64) -> Result<Self, String> {
+        let (axes_pos, axes_scale) = parse_axes_map(axes_map_spec, lis2dw_proto::LIS2DW_SCALE)?;
+        Ok(Self {
+            oid,
+            name: name.into(),
+            axes_pos,
+            axes_scale,
+            last_sequence: 0,
+            last_limit_count: 0,
+            clock_sync: Lis2dwClockSync::new(mcu_clock_hz, lis2dw_proto::DATA_RATE_HZ),
+        })
+    }
+
+    /// Unpack raw `lis2dw_data` blocks directly via `k2prtouch::lis2dw::extract_lis2dw_slices`.
+    pub fn unpack_blocks(&mut self, blocks: &[Lis2dwRawBlock]) -> Result<Vec<[f64; 4]>, String> {
+        if blocks.is_empty() {
+            return Ok(Vec::new());
+        }
+        let total_bytes: usize = blocks.iter().map(|b| b.data.len()).sum();
+        let mut concat = Vec::with_capacity(total_bytes);
+        let mut lens = Vec::with_capacity(blocks.len());
+        let mut seqs = Vec::with_capacity(blocks.len());
+        let mut max_samples = 0usize;
+        for b in blocks {
+            concat.extend_from_slice(&b.data);
+            lens.push(b.data.len());
+            seqs.push(b.sequence);
+            max_samples += b.data.len() / lis2dw_proto::BYTES_PER_SAMPLE + 1;
+        }
+        let (time_base, chip_base, inv_freq) = self.clock_sync.time_translation();
+        let mut out_flat = vec![0.0f64; max_samples * 4];
+        let mut last_chip_clk = 0i64;
+
+        let n = prt_lis2dw::extract_lis2dw_slices(
+            &concat,
+            &lens,
+            &seqs,
+            self.last_sequence,
+            &self.axes_pos,
+            &self.axes_scale,
+            time_base,
+            chip_base,
+            inv_freq,
+            &mut out_flat,
+            &mut last_chip_clk,
+        );
+        if n < 0 {
+            return Err(format!("k2prtouch LIS2DW unpack failed (rc={n})"));
+        }
+        self.clock_sync.last_chip_clock = last_chip_clk;
+        let count = n as usize;
+        let mut samples = Vec::with_capacity(count);
+        for i in 0..count {
+            let base = i * 4;
+            samples.push([
+                out_flat[base],
+                out_flat[base + 1],
+                out_flat[base + 2],
+                out_flat[base + 3],
+            ]);
+        }
+        Ok(samples)
+    }
+
+    pub fn start_measurements(&mut self, backend: &mut dyn Lis2dwBackend) -> Result<(), String> {
+        let who = backend.spi_read_reg(lis2dw_proto::REG_WHO_AM_I)?;
+        if who != lis2dw_proto::LIS2DW_DEV_ID {
+            return Err(format!(
+                "Invalid lis2dw id (got 0x{who:02x} vs 0x{:02x})",
+                lis2dw_proto::LIS2DW_DEV_ID
+            ));
+        }
+        for (reg, val) in [
+            (lis2dw_proto::REG_CTRL6, 0x34u8),
+            (lis2dw_proto::REG_FIFO_CTRL, 0xC0u8),
+            (lis2dw_proto::REG_CTRL1, 0x94u8),
+        ] {
+            backend.spi_write_reg(reg, val)?;
+            let readback = backend.spi_read_reg(reg)?;
+            if readback != val {
+                return Err(format!(
+                    "Failed to set LIS2DW register [0x{reg:02x}] to 0x{val:02x}: got 0x{readback:02x}"
+                ));
+            }
+        }
+        let _ = backend.drain_lis2dw_blocks();
+        let start_pt = backend.estimated_print_time() + 0.100;
+        let reqclock = (backend.print_time_to_clock(start_pt) & 0xffff_ffff) as u32;
+        let rest_ticks = backend.seconds_to_clock(4.0 / lis2dw_proto::DATA_RATE_HZ);
+        backend.send_query_lis2dw(self.oid, reqclock, rest_ticks)?;
+        self.last_sequence = 0;
+        self.last_limit_count = 0;
+        self.clock_sync.reset(start_pt, 0);
+        self.poll_status(backend)?;
+        Ok(())
+    }
+
+    pub fn poll_status(&mut self, backend: &mut dyn Lis2dwBackend) -> Result<(), String> {
+        let st = backend.query_lis2dw_status(self.oid)?;
+        let fifo = st.fifo & 0x1f;
+        if fifo > 32 {
+            return Err("Unable to query lis2dw fifo".into());
+        }
+        let mut seq = (self.last_sequence & !0xffff) | (st.next_sequence as i64);
+        if seq < self.last_sequence {
+            seq += 0x10000;
+        }
+        self.last_sequence = seq;
+
+        let mut lim = (self.last_limit_count & !0xffff) | (st.limit_count as i64);
+        if lim < self.last_limit_count {
+            lim += 0x10000;
+        }
+        self.last_limit_count = lim;
+
+        let msg_count = seq * lis2dw_proto::SAMPLES_PER_BLOCK
+            + ((st.buffered as usize / lis2dw_proto::BYTES_PER_SAMPLE) as i64)
+            + (fifo as i64);
+        let chip_clock = msg_count + 1;
+        let pt = backend.clock32_to_print_time(st.clock.wrapping_add(st.query_ticks / 2));
+        if self.clock_sync.samples.first().map_or(true, |&(t0, _)| pt >= t0) {
+            self.clock_sync.update(pt, chip_clock);
+        }
+        Ok(())
+    }
+
+    pub fn finish_measurements(
+        &mut self,
+        backend: &mut dyn Lis2dwBackend,
+    ) -> Result<Vec<[f64; 4]>, String> {
+        self.poll_status(backend)?;
+        let stop_res = backend.send_query_lis2dw(self.oid, 0, 0);
+        let _ = backend.spi_write_reg(lis2dw_proto::REG_FIFO_CTRL, 0x00);
+        let blocks = backend.drain_lis2dw_blocks();
+        let samples = self.unpack_blocks(&blocks)?;
+        stop_res?;
+        Ok(samples)
+    }
+
+    /// `ACCELEROMETER_QUERY`: start 1600 Hz stream on `nozzle_mcu`, dwell `0.20s` so samples
+    /// arrive past `reqclock = now + 0.10s`, stop stream, and report `[ax, ay, az]`.
+    pub fn accelerometer_query(
+        &mut self,
+        backend: &mut dyn Lis2dwBackend,
+    ) -> Result<([f64; 3], String), String> {
+        self.start_measurements(backend)?;
+        backend.dwell_for_samples(0.20);
+        let samples = self.finish_measurements(backend)?;
+        let Some(&last) = samples.last() else {
+            return Err("Invalid lis2dw measurements (no samples collected)".into());
+        };
+        let xyz = [last[1], last[2], last[3]];
+        let msg = format!(
+            "accelerometer values (x, y, z): {:.6}, {:.6}, {:.6}",
+            xyz[0], xyz[1], xyz[2]
+        );
+        Ok((xyz, msg))
+    }
+}
+
+// ---- Resonance Tester & In-Process `k2pa` Input Shaper Auto-Tuner ----------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShaperAxisFit {
+    pub axis: String,
+    pub recommended_shaper: String,
+    pub recommended_freq_hz: f64,
+    pub max_accel: f64,
+    pub vibrations: f64,
+    pub smoothing: f64,
+    pub logs: Vec<String>,
+}
+
+/// Compute normalized Welch PSD directly in-process via `k2pa::shaper::calc_freq_response`.
+pub fn compute_normalized_psd(
+    axis_name: &str,
+    samples: &[[f64; 4]],
+) -> Result<CalibrationData, String> {
+    let mut cd = calc_freq_response(Some(axis_name.to_string()), samples).ok_or_else(|| {
+        format!("insufficient accelerometer samples ({}) for Welch PSD", samples.len())
+    })?;
+    cd.normalize_to_frequencies();
+    Ok(cd)
+}
+
+/// Auto-tune the optimal Klipper input shaper (`zv`, `mzv`, `ei`, `2hump_ei`, `3hump_ei`)
+/// for an axis directly in-process via `k2pa::shaper::find_best_shaper`!
+pub fn calibrate_shaper_from_samples(
+    axis: &str,
+    samples: &[[f64; 4]],
+    scv: f64,
+    max_smoothing: Option<f64>,
+    shapers: Option<&[String]>,
+    damping_ratio: Option<f64>,
+) -> Result<(ShaperAxisFit, CalibrationData, FindBestOutput), String> {
+    let cd = compute_normalized_psd(axis, samples)?;
+    let axis_psd = match axis.to_ascii_lowercase().as_str() {
+        "x" => cd.psd_x.clone(),
+        "y" => cd.psd_y.clone(),
+        _ => cd.psd_sum.clone(),
+    };
+    let dataset = DatasetPsd {
+        name: Some(axis.to_string()),
+        freq_bins: cd.freq_bins.clone(),
+        psd_sum: axis_psd,
+    };
+    let out = find_best_shaper(
+        &[dataset],
+        shapers,
+        Some(damping_ratio.unwrap_or(DEFAULT_DAMPING_RATIO)),
+        scv,
+        &ShaperFreqsSpec::default(),
+        max_smoothing,
+        None,
+        None,
+        None,
+    )?;
+    let best_idx = out
+        .best_index
+        .ok_or_else(|| format!("k2pa::shaper found no valid shaper candidate for axis {axis}"))?;
+    let best: &CalibrationResult = &out.all_shapers[best_idx];
+    let fit = ShaperAxisFit {
+        axis: axis.to_ascii_lowercase(),
+        recommended_shaper: best.name.clone(),
+        recommended_freq_hz: round_n(best.freq, 1),
+        max_accel: (best.max_accel / 100.0).round() * 100.0,
+        vibrations: best.vibrs,
+        smoothing: best.smoothing,
+        logs: out.logs.clone(),
+    };
+    Ok((fit, cd, out))
+}
+
+/// Fit a single named shaper directly via `k2pa::shaper::fit_shaper`.
+pub fn fit_single_shaper_in_process(
+    shaper_name: &str,
+    freq_bins: Vec<f64>,
+    psd: Vec<f64>,
+    scv: f64,
+    max_smoothing: Option<f64>,
+) -> Result<CalibrationResult, String> {
+    let ds = DatasetPsd {
+        name: Some(shaper_name.to_string()),
+        freq_bins,
+        psd_sum: psd,
+    };
+    let (selected, _) = fit_shaper(
+        shaper_name,
+        &[ds],
+        &ShaperFreqsSpec::default(),
+        Some(DEFAULT_DAMPING_RATIO),
+        scv,
+        max_smoothing,
+        None,
+        None,
+        None,
+    )?;
+    Ok(selected)
+}
+
+/// Generate `TEST_RESONANCES` oscillating waypoints (`freq_start..=freq_end` at `hz_per_sec`
+/// and `accel_per_hz`) around `center_xy` along `axis_vec`.
+pub fn generate_resonance_sweep_moves(
+    center_xy: (f64, f64),
+    axis_vec: (f64, f64),
+    freq_start: f64,
+    freq_end: f64,
+    accel_per_hz: f64,
+    hz_per_sec: f64,
+) -> Vec<(f64, f64, f64, f64)> {
+    // Returns Vec<(target_x, target_y, velocity_mm_s, accel_mm_s2)>
+    let norm = (axis_vec.0 * axis_vec.0 + axis_vec.1 * axis_vec.1).sqrt().max(1e-9);
+    let ux = axis_vec.0 / norm;
+    let uy = axis_vec.1 / norm;
+    let mut freq = freq_start.max(5.0);
+    let mut sign = 1.0f64;
+    let mut out = Vec::new();
+    while freq <= freq_end + 1e-9 {
+        let t_seg = 0.25 / freq;
+        let accel = accel_per_hz * freq;
+        let max_v = accel * t_seg;
+        let l = 0.5 * accel * t_seg * t_seg;
+        let dx = sign * l * ux;
+        let dy = sign * l * uy;
+        out.push((center_xy.0 + dx, center_xy.1 + dy, max_v, accel));
+        sign = -sign;
+        freq += 2.0 * t_seg * hz_per_sec;
+    }
+    out
+}
+
+// ---- Load-Cell Pressure Advance (`pa_tester.py` + `pa_pressure_log.py`) ----
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PaStepResponseResult {
+    pub status: String,
+    pub force_sign: Option<i32>,
+    pub overall_tau: Option<f64>,
+    pub velocity_taus: Vec<(f64, f64)>,
+    pub phase1_report: Vec<String>,
+    pub phase2_report: Vec<String>,
+}
+
+/// Generate `TEST_PRESSURE_ADVANCE` extrude-only `(distance_mm, velocity_mm_s)` test moves,
+/// including golden-ratio `segment_jitter` for K2's 50 ms burst-sampled strain gauge.
+pub fn gen_pa_extruder_moves(
+    slow_flow_mm3s: f64,
+    high_flow_mm3s: f64,
+    filament_diameter: f64,
+    purge_length: f64,
+    segment_time: f64,
+    repetitions: usize,
+    segment_jitter: f64,
+    full_purge: bool,
+    gen_force_sign_tail: bool,
+) -> Result<Vec<(f64, f64)>, String> {
+    if !(high_flow_mm3s > slow_flow_mm3s && slow_flow_mm3s > 0.0) {
+        return Err("high_flow must be greater than slow_flow".into());
+    }
+    let area = PI * (filament_diameter * 0.5).powi(2);
+    let slow_v = slow_flow_mm3s / area;
+    let fast_v = high_flow_mm3s / area;
+    let slow_d = slow_v * segment_time;
+    let fast_d = fast_v * segment_time;
+
+    let mut moves = Vec::with_capacity(repetitions * 2 + 4);
+    if full_purge {
+        moves.push((purge_length, fast_v));
+    } else {
+        moves.push((fast_d, fast_v));
+    }
+    if segment_jitter <= 0.0 {
+        for _ in 0..repetitions {
+            moves.push((slow_d, slow_v));
+            moves.push((fast_d, fast_v));
+        }
+    } else {
+        const PHI_CONJ: f64 = 0.618_033_988_7;
+        for i in 0..repetitions {
+            let js = segment_jitter * (((2 * i) as f64 * PHI_CONJ) % 1.0);
+            let jf = segment_jitter * (((2 * i + 1) as f64 * PHI_CONJ) % 1.0);
+            moves.push((slow_v * (segment_time + js), slow_v));
+            moves.push((fast_v * (segment_time + jf), fast_v));
+        }
+    }
+    if gen_force_sign_tail {
+        let med_v = 0.5 * (slow_v + fast_v);
+        moves.push((med_v * segment_time, med_v));
+        moves.push((slow_d, slow_v));
+    }
+    Ok(moves)
+}
+
+/// Execute `pa_tester` `METHOD=step_response` directly in-process via `k2pa::step_response::run`!
+pub fn solve_pa_step_response_in_process(
+    samples: Vec<[f64; 2]>,
+    moves: Vec<[f64; 4]>,
+    filter_window: f64,
+    max_fit_mse: f64,
+    max_start_gap: f64,
+    force_sign: i32,
+    skip_bookend_moves: bool,
+    use_scipy: bool,
+) -> Result<PaStepResponseResult, String> {
+    let raw = run_step_response(StepResponseInput {
+        samples,
+        moves,
+        filter_window,
+        max_fit_mse,
+        max_start_gap,
+        start_time_span: 0.04,
+        force_sign,
+        skip_bookend_moves,
+        use_scipy,
+    })?;
+    let status = pa_json_field(&raw, "status")
+        .and_then(pa_json_str)
+        .unwrap_or("error")
+        .to_string();
+    let fsign = pa_json_field(&raw, "force_sign").and_then(|v| match v {
+        PaJson::Int(i) => Some(*i as i32),
+        _ => None,
+    });
+    let overall_tau = pa_json_field(&raw, "overall_tau").and_then(pa_json_f64);
+    let mut velocity_taus = Vec::new();
+    if let Some(PaJson::List(pairs)) = pa_json_field(&raw, "velocity_taus") {
+        for item in pairs {
+            if let PaJson::List(ab) = item {
+                if ab.len() == 2 {
+                    if let (Some(v), Some(tau)) = (pa_json_f64(&ab[0]), pa_json_f64(&ab[1])) {
+                        velocity_taus.push((v, tau));
+                    }
+                }
+            }
+        }
+    }
+    let extract_lines = |key: &str| -> Vec<String> {
+        match pa_json_field(&raw, key) {
+            Some(PaJson::List(lines)) => lines
+                .iter()
+                .filter_map(|l| pa_json_str(l).map(|s| s.to_string()))
+                .collect(),
+            _ => Vec::new(),
+        }
+    };
+    Ok(PaStepResponseResult {
+        status,
+        force_sign: fsign,
+        overall_tau,
+        velocity_taus,
+        phase1_report: extract_lines("phase1_report"),
+        phase2_report: extract_lines("phase2_report"),
+    })
+}
+
+/// Evaluate one `METHOD=search_overshoot` trial directly via `k2pa::search_overshoot::run_overshoot_eval`.
+pub fn evaluate_pa_overshoot_trial_in_process(
+    samples: Vec<[f64; 2]>,
+    moves: Vec<[f64; 4]>,
+    smooth_time: f64,
+    filter_window: f64,
+    force_sign: f64,
+) -> Result<bool, String> {
+    let res = run_overshoot_eval(OvershootEvalInput {
+        samples,
+        moves,
+        smooth_time,
+        filter_window,
+        force_sign,
+    });
+    let status = pa_json_field(&res, "status")
+        .and_then(pa_json_str)
+        .unwrap_or("error");
+    if status != "ok" {
+        return Err(format!("overshoot evaluation failed: {status}"));
+    }
+    Ok(pa_json_field(&res, "overshoot")
+        .and_then(pa_json_bool)
+        .unwrap_or(false))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PaOvershootSearchResult {
+    pub detected_pa: f64,
+    pub corrected_pa: f64,
+    pub ci90: (f64, f64),
+    pub trials: usize,
+}
+
+/// Bayesian `PaPosterior` + simulation-corrected PA solver calling `k2pa::search_overshoot` directly.
+pub fn finalize_pa_overshoot_search(
+    pa_min: f64,
+    pa_max: f64,
+    observations: &[(f64, bool)],
+    smooth_time: f64,
+    filter_window: f64,
+    slow_velocity: f64,
+    fast_velocity: f64,
+    accel: f64,
+    use_scipy: bool,
+) -> Result<PaOvershootSearchResult, String> {
+    let mut post = PaPosterior::new(pa_min, pa_max);
+    if post.pa_grid.is_empty() {
+        return Err("empty PA grid (pa_min >= pa_max)".into());
+    }
+    for &(pa, ov) in observations {
+        post.update(pa, ov);
+    }
+    let detected = post.median();
+    let ci90 = post.ci(0.90);
+    let corrected = find_corrected_pa(
+        detected,
+        smooth_time,
+        filter_window,
+        slow_velocity,
+        fast_velocity,
+        accel,
+        use_scipy,
+    );
+    Ok(PaOvershootSearchResult {
+        detected_pa: detected,
+        corrected_pa: corrected,
+        ci90,
+        trials: observations.len(),
+    })
+}
+
+/// Detect load-cell force sign from two trailing constant-velocity moves (`k2pa::step_response`).
+pub fn detect_pa_force_sign_in_process(samples: &[(f64, f64)], moves: &[[f64; 4]]) -> Option<i32> {
+    let mv: Vec<PaMoveData> = moves.iter().copied().map(PaMoveData::from).collect();
+    detect_force_sign(samples, &mv)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StaticPaSaveEvaluation {
+    pub plausible: bool,
+    pub raw_pa: f64,
+    pub spread: f64,
+    pub scale: f64,
+    pub scaled_pa: f64,
+    pub reason: Option<String>,
+}
+
+/// Port of `_PA_STATIC_SAVE` (`PA_CAL_STATIC`): checks `min_pa..=max_pa` and step `max_spread`
+/// and applies per-material / nozzle-diameter chute-to-bed scaling (`PLA=1.34`, `PETG=1.13`, `>0.48mm=1.00`).
+pub fn evaluate_pa_cal_static_result(
+    raw_pa: f64,
+    per_velocity_taus: &[f64],
+    material: &str,
+    nozzle_diameter: f64,
+    min_pa: f64,
+    max_pa: f64,
+    max_spread: f64,
+) -> StaticPaSaveEvaluation {
+    let spread = if per_velocity_taus.len() > 1 {
+        sample_range(per_velocity_taus)
+    } else {
+        0.0
+    };
+    let scale = prior_pa_scale(material, nozzle_diameter, None);
+    let scaled_pa = round_n(raw_pa * scale, 4);
+    if !(min_pa..=max_pa).contains(&raw_pa) {
+        return StaticPaSaveEvaluation {
+            plausible: false,
+            raw_pa,
+            spread,
+            scale,
+            scaled_pa,
+            reason: Some(format!(
+                "measured PA {raw_pa:.4} outside plausible [{min_pa:.3}, {max_pa:.3}]"
+            )),
+        };
+    }
+    if spread > max_spread {
+        return StaticPaSaveEvaluation {
+            plausible: false,
+            raw_pa,
+            spread,
+            scale,
+            scaled_pa,
+            reason: Some(format!(
+                "step spread {spread:.4} exceeds max_spread {max_spread:.4}"
+            )),
+        };
+    }
+    StaticPaSaveEvaluation {
+        plausible: true,
+        raw_pa,
+        spread,
+        scale,
+        scaled_pa,
+        reason: None,
+    }
+}
+
+/// In-memory & CSV `PA_CAL_RUN` / `PA_CAL_ANALYZE` strain-gauge logger calling `k2pa::cal_run`
+/// directly in-process!
+#[derive(Debug, Clone, Default)]
+pub struct PaPressureLogDriver {
+    pub out_dir: PathBuf,
+    pub samples: Vec<(f64, f64)>,
+    pub moves: Vec<CalRunExtruderMove>,
+    pub marks: Vec<(f64, String)>,
+    pub last_result: JsonValue,
+}
+
+impl PaPressureLogDriver {
+    pub fn new(out_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            out_dir: out_dir.into(),
+            samples: Vec::new(),
+            moves: Vec::new(),
+            marks: Vec::new(),
+            last_result: json!({}),
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.samples.clear();
+        self.moves.clear();
+        self.marks.clear();
+    }
+
+    pub fn record_mark(&mut self, print_time: f64, label: impl Into<String>) {
+        self.marks.push((print_time, label.into()));
+    }
+
+    pub fn analyze_in_memory(&mut self) -> Result<JsonValue, String> {
+        let (blocks, dry) = cal_run_analyse(&self.samples, &self.moves, &self.marks)?;
+        let res = cal_run_recommend(blocks, dry)?;
+        let val = pa_json_to_serde(&res);
+        self.last_result = val.clone();
+        Ok(val)
+    }
+
+    pub fn analyze_csv_dir(&mut self, name: &str) -> Result<JsonValue, String> {
+        let (p, m, mk) = cal_run_load(&self.out_dir, name)?;
+        let (blocks, dry) = cal_run_analyse(&p, &m, &mk)?;
+        let res = cal_run_recommend(blocks, dry)?;
+        let val = pa_json_to_serde(&res);
+        self.last_result = val.clone();
+        Ok(val)
+    }
+}
+
+// ============================================================================
+// 4. Nozzle-Camera Vision Calibration (`k2vision` In-Process) & Belt Tensioners
+// ============================================================================
+
+pub const FILAMENT_AREA_175: f64 = PI * (1.75 * 0.5) * (1.75 * 0.5);
+
+/// OrcaSlicer stadium bead cross-section area for line `width` and layer `height`.
+#[inline]
+pub fn extrusion_area(width: f64, height: f64) -> f64 {
+    (width - height) * height + PI * (height * 0.5).powi(2)
+}
+
+#[inline]
+pub fn line_e_per_mm(width: f64, height: f64, flow_ratio: f64) -> f64 {
+    extrusion_area(width, height) / FILAMENT_AREA_175 * flow_ratio
+}
+
+/// Chute-to-bed PA scale prior (`k2_nozzle_cam._prior_pa_scale`).
+pub fn prior_pa_scale(
+    material: &str,
+    nozzle_d: f64,
+    custom_material_scales: Option<&BTreeMap<String, f64>>,
+) -> f64 {
+    if nozzle_d > 0.48 {
+        return 1.00;
+    }
+    let upper = material.trim().to_ascii_uppercase();
+    if let Some(map) = custom_material_scales {
+        if let Some(&s) = map.get(&upper) {
+            return s;
+        }
+    }
+    match upper.as_str() {
+        "PLA" => 1.34,
+        "PETG" => 1.13,
+        _ => 1.00,
+    }
+}
+
+/// Auto-select nested PA hairpin print speed from load-cell volumetric flow cap (`mm^3/s`).
+#[inline]
+pub fn auto_nested_pa_speed(bead_area_mm2: f64, flow_cap_mm3s: Option<f64>) -> f64 {
+    let q_budget = match flow_cap_mm3s {
+        Some(cap) if cap > 4.0 => (0.85 * cap).min(22.0),
+        _ => 18.0,
+    };
+    round_n((q_budget / bead_area_mm2.max(0.02)).clamp(45.0, 95.0), 1)
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FusedPaSweepPlan {
+    pub pas: Vec<f64>,
+    pub step: f64,
+    pub start: f64,
+    pub prior_pa: Option<f64>,
+    pub prior_scale: Option<f64>,
+    pub print_speed_mm_s: f64,
+    pub print_flow_mm3s: f64,
+}
+
+/// Plan the optical PA sweep `[START .. START + (COUNT-1)*STEP]` and print speed by fusing
+/// load-cell volumetric flow cap + load-cell `step_response` raw PA prior (`NOZZLE_CAM_PA_FUSED`).
+pub fn plan_fused_pa_sweep(
+    mode: PaMode,
+    nozzle_d: f64,
+    material: &str,
+    count: usize,
+    loadcell_pa_raw: Option<f64>,
+    loadcell_flow_cap: Option<f64>,
+    explicit_start: Option<f64>,
+    explicit_step: Option<f64>,
+    explicit_speed: Option<f64>,
+    slot_default_pa: Option<f64>,
+) -> FusedPaSweepPlan {
+    let count = count.clamp(3, 11);
+    let w_line = round_n((1.15 * nozzle_d).max(0.48), 2);
+    let e_h = round_n(
+        (if nozzle_d <= 0.45 {
+            0.50 * nozzle_d
+        } else {
+            0.45 * nozzle_d
+        })
+        .clamp(0.16, 0.44),
+        2,
+    );
+    let bead_area = extrusion_area(w_line, e_h);
+    let print_speed = match explicit_speed {
+        Some(v) => v,
+        None => match mode {
+            PaMode::Nested => auto_nested_pa_speed(bead_area, loadcell_flow_cap),
+            PaMode::Chevron => 120.0,
+        },
+    };
+
+    let (prior_pa, prior_scale, step, start) = if let Some(pa_raw) = loadcell_pa_raw {
+        let scale = prior_pa_scale(material, nozzle_d, None);
+        let prior = (pa_raw * scale).clamp(0.008, 0.16);
+        let stp = explicit_step.unwrap_or_else(|| round_n(prior * 0.25, 4).clamp(0.006, 0.015));
+        let strt = explicit_start
+            .unwrap_or_else(|| round_n(prior - stp * ((count / 2) as f64), 4).max(0.0));
+        (Some(prior), Some(scale), stp, strt)
+    } else {
+        let default_step = if nozzle_d >= 0.6 { 0.008 } else { 0.015 };
+        let stp = explicit_step.unwrap_or(default_step);
+        let centre = slot_default_pa.unwrap_or(if nozzle_d >= 0.6 { 0.025 } else { 0.044 });
+        let strt = explicit_start
+            .unwrap_or_else(|| round_n(centre - stp * ((count / 2) as f64), 4).max(0.0));
+        (None, None, stp, strt)
+    };
+
+    let pas: Vec<f64> = (0..count)
+        .map(|i| round_n(start + (i as f64) * step, 4))
+        .collect();
+    FusedPaSweepPlan {
+        pas,
+        step,
+        start,
+        prior_pa,
+        prior_scale,
+        print_speed_mm_s: print_speed,
+        print_flow_mm3s: round_n(print_speed * bead_area, 1),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PaFusionDiagnostics {
+    pub measured_width_mm: Option<f64>,
+    pub squish_ratio: Option<f64>,
+    pub est_z_error_mm: Option<f64>,
+    pub empirical_scale: Option<f64>,
+    pub sensor_agreement: Option<String>,
+}
+
+/// Evaluate self-calibrated optical bead-width Z-squish diagnostics and load-cell/optical
+/// sensor-fusion agreement (`k2_nozzle_cam._run_pa_cal`).
+pub fn evaluate_optical_squish_and_fusion(
+    res: &PaSweepResult,
+    nozzle_d: f64,
+    flow_ratio: f64,
+    loadcell_pa_raw: Option<f64>,
+) -> PaFusionDiagnostics {
+    let w_line = round_n((1.15 * nozzle_d).max(0.48), 2);
+    let e_h = round_n(
+        (if nozzle_d <= 0.45 {
+            0.50 * nozzle_d
+        } else {
+            0.45 * nozzle_d
+        })
+        .clamp(0.16, 0.44),
+        2,
+    );
+    let lz = round_n(
+        (e_h - if nozzle_d <= 0.45 { 0.01 } else { 0.0 }).max(0.14),
+        2,
+    );
+
+    let mut widths_mm: Vec<f64> = res
+        .candidates
+        .iter()
+        .filter(|c| c.valid && c.steady_width_px > 2.0)
+        .filter_map(|c| {
+            c.px_per_mm
+                .filter(|&ppm| ppm > 5.0)
+                .map(|ppm| c.steady_width_px / ppm)
+        })
+        .collect();
+    widths_mm.sort_by(|a, b| a.total_cmp(b));
+
+    let (measured_width_mm, squish_ratio, est_z_error_mm) = if !widths_mm.is_empty() {
+        let mw = median_f64(&widths_mm);
+        let sq = mw / w_line;
+        let eff_flow = if nozzle_d <= 0.45 {
+            flow_ratio.max(1.00)
+        } else {
+            flow_ratio
+        };
+        let est_z_actual = (e_h * eff_flow) * (w_line / mw);
+        (
+            Some(round_n(mw, 3)),
+            Some(round_n(sq, 3)),
+            Some(round_n(est_z_actual - lz, 3)),
+        )
+    } else {
+        (None, None, None)
+    };
+
+    let (empirical_scale, sensor_agreement) = match (loadcell_pa_raw, res.ok) {
+        (Some(raw), true) if raw > 1e-6 => {
+            let emp = res.best_pa / raw;
+            let agr = if (0.65..=1.65).contains(&emp) {
+                "strong"
+            } else if (0.45..=2.25).contains(&emp) {
+                "moderate"
+            } else {
+                "divergent"
+            };
+            (Some(round_n(emp, 3)), Some(agr.to_string()))
+        }
+        _ => (None, None),
+    };
+
+    PaFusionDiagnostics {
+        measured_width_mm,
+        squish_ratio,
+        est_z_error_mm,
+        empirical_scale,
+        sensor_agreement,
+    }
+}
+
+/// Injectable frame acquisition trait so `K2NozzleCamDriver` uses `k2vision::v4l2::MjpegCamera`
+/// + `NozzleCamPower` (`PF2` / `gpio162`) on real hardware and synthetic `RgbImage`s in tests.
+pub trait NozzleCamFrameSource {
+    fn capture_rgb_at(
+        &mut self,
+        bed_x: f64,
+        bed_y: f64,
+        z_mm: f64,
+        opts: &CaptureOptions,
+        out_jpeg_path: Option<&Path>,
+    ) -> Result<RgbImage, String>;
+}
+
+/// Real V4L2 MJPEG nozzle-camera source backed directly by `k2vision::{gpio, v4l2, img}`.
+#[derive(Debug, Clone)]
+pub struct V4l2NozzleCamSource {
+    pub gpio_value_path: PathBuf,
+    pub v4l_by_id_dir: PathBuf,
+    pub explicit_device: Option<String>,
+}
+
+impl Default for V4l2NozzleCamSource {
+    fn default() -> Self {
+        Self {
+            gpio_value_path: PathBuf::from(DEFAULT_GPIO_VALUE),
+            v4l_by_id_dir: PathBuf::from(DEFAULT_V4L_BY_ID_DIR),
+            explicit_device: None,
+        }
+    }
+}
+
+impl NozzleCamFrameSource for V4l2NozzleCamSource {
+    fn capture_rgb_at(
+        &mut self,
+        _bed_x: f64,
+        _bed_y: f64,
+        _z_mm: f64,
+        opts: &CaptureOptions,
+        out_jpeg_path: Option<&Path>,
+    ) -> Result<RgbImage, String> {
+        let dev = match &self.explicit_device {
+            Some(d) => d.clone(),
+            None => wait_for_sub_camera(
+                &self.v4l_by_id_dir,
+                Duration::from_millis(opts.timeout_ms.max(500) as u64),
+            )
+            .map_err(|e| format!("nozzle camera did not enumerate: {e}"))?
+            .to_string_lossy()
+            .into_owned(),
+        };
+        let mut cam = MjpegCamera::open(&dev, opts).map_err(|e| format!("open {dev}: {e}"))?;
+        let frame = cam
+            .grab_mjpeg(opts.warmup_frames, opts.timeout_ms)
+            .map_err(|e| format!("grab frame from {dev}: {e}"))?;
+        drop(cam);
+        if let Some(out_p) = out_jpeg_path {
+            if let Some(parent) = out_p.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            fs::write(out_p, &frame.mjpeg)
+                .map_err(|e| format!("write {}: {e}", out_p.display()))?;
+        }
+        decode_jpeg(&frame.mjpeg).map_err(|e| format!("decode captured MJPEG: {e}"))
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct K2NozzleCamConfig {
+    pub gpio_value_path: PathBuf,
+    pub output_dir: PathBuf,
+    pub offset_x: f64,
+    pub offset_y: f64,
+    pub capture_z: f64,
+    pub px_per_mm: f64,
+    pub flip_x: bool,
+    pub flip_y: bool,
+    pub width: u32,
+    pub height: u32,
+    pub warmup_frames: u32,
+    pub bed_min_x: f64,
+    pub bed_max_x: f64,
+    pub bed_min_y: f64,
+    pub bed_max_y: f64,
+}
+
+impl Default for K2NozzleCamConfig {
+    fn default() -> Self {
+        Self {
+            gpio_value_path: PathBuf::from(DEFAULT_GPIO_VALUE),
+            output_dir: PathBuf::from("/mnt/UDISK/printer_data_mainline/config/nozzle_cam"),
+            offset_x: -0.25,
+            offset_y: -20.80,
+            capture_z: 12.0,
+            px_per_mm: 48.5,
+            flip_x: false,
+            flip_y: false,
+            width: 1600,
+            height: 1200,
+            warmup_frames: 10,
+            bed_min_x: 5.0,
+            bed_max_x: 345.0,
+            bed_min_y: 5.0,
+            bed_max_y: 345.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct K2NozzleCamDriver {
+    pub cfg: K2NozzleCamConfig,
+    pub last_snapshot: Option<FrameStats>,
+    pub last_focus: Option<FocusSweepResult>,
+    pub last_offset: Option<OffsetCalResult>,
+    pub last_pa: Option<PaSweepResult>,
+    pub last_flow: Option<FlowSweepResult>,
+}
+
+impl K2NozzleCamDriver {
+    pub fn new(cfg: K2NozzleCamConfig) -> Self {
+        Self {
+            cfg,
+            last_snapshot: None,
+            last_focus: None,
+            last_offset: None,
+            last_pa: None,
+            last_flow: None,
+        }
+    }
+
+    pub fn get_status(&self) -> JsonValue {
+        json!({
+            "offset_x": self.cfg.offset_x,
+            "offset_y": self.cfg.offset_y,
+            "capture_z": self.cfg.capture_z,
+            "px_per_mm": self.cfg.px_per_mm,
+            "last_snapshot": self.last_snapshot,
+            "last_focus": self.last_focus,
+            "last_offset": self.last_offset,
+            "last_pa": self.last_pa,
+            "last_flow": self.last_flow,
+        })
+    }
+
+    /// Nozzle XY coordinates placing the camera optical axis directly over `(bed_x, bed_y)`.
+    #[inline]
+    pub fn camera_nozzle_xy(&self, bed_x: f64, bed_y: f64) -> (f64, f64) {
+        (
+            (bed_x + self.cfg.offset_x).clamp(self.cfg.bed_min_x, self.cfg.bed_max_x),
+            (bed_y + self.cfg.offset_y).clamp(self.cfg.bed_min_y, self.cfg.bed_max_y),
+        )
+    }
+
+    /// `NOZZLE_CAM_POWER_OFF`: drive active-low `PF2` (`gpio162`) high (`1\n`) if present.
+    pub fn power_off(&self) -> Result<(), String> {
+        if self.cfg.gpio_value_path.exists() {
+            NozzleCamPower::turn_off_path(&self.cfg.gpio_value_path).map_err(|e| {
+                format!(
+                    "failed to power off nozzle camera {}: {e}",
+                    self.cfg.gpio_value_path.display()
+                )
+            })?;
+        }
+        Ok(())
+    }
+
+    fn acquire_power_guard(&self, keep_on: bool) -> Result<Option<NozzleCamPower>, String> {
+        if self.cfg.gpio_value_path.exists() {
+            let guard = NozzleCamPower::turn_on(&self.cfg.gpio_value_path, keep_on).map_err(|e| {
+                format!(
+                    "failed to power on nozzle camera {}: {e}",
+                    self.cfg.gpio_value_path.display()
+                )
+            })?;
+            Ok(Some(guard))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn capture_opts(&self, warmup: Option<u32>, exposure: Option<i32>) -> CaptureOptions {
+        CaptureOptions {
+            width: self.cfg.width,
+            height: self.cfg.height,
+            warmup_frames: warmup.unwrap_or(self.cfg.warmup_frames),
+            exposure,
+            ..CaptureOptions::default()
+        }
+    }
+
+    /// `NOZZLE_CAM_SNAPSHOT`: RAII power-gate `PF2`, capture frame, and compute `FrameStats`.
+    pub fn snapshot(
+        &mut self,
+        source: &mut dyn NozzleCamFrameSource,
+        bed_x: f64,
+        bed_y: f64,
+        z_mm: f64,
+        name: &str,
+        keep_power: bool,
+        exposure: Option<i32>,
+    ) -> Result<(FrameStats, PathBuf), String> {
+        if name.is_empty() || name.contains('/') || name.contains("..") {
+            return Err(format!("Invalid NAME '{name}'"));
+        }
+        let _power = self.acquire_power_guard(keep_power)?;
+        let out_path = self.cfg.output_dir.join(format!("{name}.jpg"));
+        let opts = self.capture_opts(None, exposure);
+        let img = source.capture_rgb_at(bed_x, bed_y, z_mm, &opts, Some(&out_path))?;
+        let stats = img.to_luma().frame_stats();
+        self.last_snapshot = Some(stats.clone());
+        Ok((stats, out_path))
+    }
+
+    /// `NOZZLE_CAM_FOCUS_SWEEP`: sweep `zs`, capture frames with single `PF2` power session,
+    /// and score sharpness directly via `k2vision::calib::analyze_focus_samples`!
+    pub fn focus_sweep(
+        &mut self,
+        source: &mut dyn NozzleCamFrameSource,
+        bed_x: f64,
+        bed_y: f64,
+        zs: &[f64],
+        exposure: Option<i32>,
+    ) -> Result<FocusSweepResult, String> {
+        if zs.is_empty() {
+            return Err("ZS must list at least one Z height".into());
+        }
+        let _power = self.acquire_power_guard(false)?;
+        let mut captured: Vec<(f64, String, RgbImage)> = Vec::with_capacity(zs.len());
+        for (idx, &z) in zs.iter().enumerate() {
+            let out_p = self.cfg.output_dir.join(format!("focus_z{z:.1}.jpg"));
+            let opts = self.capture_opts(
+                Some(if idx == 0 {
+                    self.cfg.warmup_frames
+                } else {
+                    3
+                }),
+                exposure,
+            );
+            let img = source.capture_rgb_at(bed_x, bed_y, z, &opts, Some(&out_p))?;
+            captured.push((z, out_p.to_string_lossy().into_owned(), img));
+        }
+        let refs: Vec<(f64, String, &RgbImage)> = captured
+            .iter()
+            .map(|(z, p, im)| (*z, p.clone(), im))
+            .collect();
+        let res = analyze_focus_samples(&refs);
+        self.last_focus = Some(res.clone());
+        Ok(res)
+    }
+
+    /// `NOZZLE_CAM_CALIBRATE_OFFSET`: detect 2 fiducial dots directly in-process via
+    /// `k2vision::calib::calibrate_offset_two_dots` and update session `(offset_x, offset_y, px_per_mm)`.
+    pub fn calibrate_offset(
+        &mut self,
+        source: &mut dyn NozzleCamFrameSource,
+        center_xy: (f64, f64),
+        spacing_mm: f64,
+        z_mm: Option<f64>,
+        exposure: Option<i32>,
+    ) -> Result<OffsetCalResult, String> {
+        if !(1.5..=14.0).contains(&spacing_mm) {
+            return Err("SPACING must be within 1.5..=14.0 mm".into());
+        }
+        let z_cap = z_mm.unwrap_or(self.cfg.capture_z);
+        let dot1 = (center_xy.0 - 0.5 * spacing_mm, center_xy.1);
+        let dot2 = (center_xy.0 + 0.5 * spacing_mm, center_xy.1);
+        let cam_nozzle_pos = self.camera_nozzle_xy(center_xy.0, center_xy.1);
+
+        let _power = self.acquire_power_guard(false)?;
+        let img_p = self.cfg.output_dir.join("offset_dots.jpg");
+        let opts = self.capture_opts(None, exposure);
+        let img =
+            source.capture_rgb_at(center_xy.0, center_xy.1, z_cap, &opts, Some(&img_p))?;
+        let res = calibrate_offset_two_dots(
+            &img,
+            dot1,
+            dot2,
+            cam_nozzle_pos,
+            self.cfg.flip_x,
+            self.cfg.flip_y,
+            None,
+        );
+        if res.ok
+            && res.offset_x_mm.abs() <= 35.0
+            && res.offset_y_mm.abs() <= 35.0
+            && (15.0..=200.0).contains(&res.px_per_mm)
+        {
+            self.cfg.offset_x = res.offset_x_mm;
+            self.cfg.offset_y = res.offset_y_mm;
+            self.cfg.px_per_mm = res.px_per_mm;
+        }
+        self.last_offset = Some(res.clone());
+        Ok(res)
+    }
+
+    /// `NOZZLE_CAM_PA_CAL` / `NOZZLE_CAM_PA_FUSED`: capture each PA station under RAII `PF2`
+    /// power guard and run `k2vision::pa::{analyze_pa_nested_single, analyze_pa_single, analyze_pa_sweep}`
+    /// directly in-process!
+    pub fn analyze_pa_stations(
+        &mut self,
+        source: &mut dyn NozzleCamFrameSource,
+        mode: PaMode,
+        apex_dir: ApexDir,
+        nozzle_d: f64,
+        flow_ratio: f64,
+        stations: &[(f64, (f64, f64))],
+        z_mm: Option<f64>,
+        exposure: Option<i32>,
+        loadcell_pa_raw: Option<f64>,
+    ) -> Result<(PaSweepResult, PaFusionDiagnostics), String> {
+        if stations.len() < 3 {
+            return Err("PA sweep requires at least 3 stations".into());
+        }
+        let z_cap = z_mm.unwrap_or(self.cfg.capture_z);
+        let pair_dy = round_n(4.0 * nozzle_d, 1).max(2.6);
+        let fast_len = 10.0;
+
+        let _power = self.acquire_power_guard(false)?;
+        let mut cands = Vec::with_capacity(stations.len());
+        for (idx, &(pa_val, (cx, cy))) in stations.iter().enumerate() {
+            let img_p = self.cfg.output_dir.join(format!("pa_{pa_val:.4}.jpg"));
+            let opts = self.capture_opts(
+                Some(if idx == 0 {
+                    self.cfg.warmup_frames
+                } else {
+                    3
+                }),
+                exposure,
+            );
+            let img = source.capture_rgb_at(cx, cy, z_cap, &opts, Some(&img_p))?;
+            let path_str = img_p.to_string_lossy().into_owned();
+            let metrics = match mode {
+                PaMode::Chevron => analyze_pa_single(pa_val, &path_str, &img, apex_dir, None),
+                PaMode::Nested => analyze_pa_nested_single(
+                    pa_val,
+                    &path_str,
+                    &img,
+                    pair_dy,
+                    fast_len,
+                    self.cfg.flip_y,
+                    None,
+                ),
+            };
+            cands.push(metrics);
+        }
+        let sweep = analyze_pa_sweep(cands);
+        let diag = evaluate_optical_squish_and_fusion(&sweep, nozzle_d, flow_ratio, loadcell_pa_raw);
+        self.last_pa = Some(sweep.clone());
+        Ok((sweep, diag))
+    }
+
+    /// `NOZZLE_CAM_FLOW_CAL`: capture each flow station under RAII `PF2` power guard and run
+    /// `k2vision::flow::{analyze_flow_lines_single, analyze_flow_patch_single, analyze_flow_sweep}`
+    /// directly in-process!
+    pub fn analyze_flow_stations(
+        &mut self,
+        source: &mut dyn NozzleCamFrameSource,
+        mode: FlowMode,
+        nozzle_d: f64,
+        stations: &[(f64, (f64, f64))],
+        z_mm: Option<f64>,
+        exposure: Option<i32>,
+    ) -> Result<FlowSweepResult, String> {
+        if stations.len() < 3 {
+            return Err("Flow sweep requires at least 3 stations".into());
+        }
+        let z_cap = z_mm.unwrap_or(self.cfg.capture_z);
+        let pitch_mm = round_n(4.5 * nozzle_d, 1).max(2.0);
+        let target_w = round_n((1.12 * nozzle_d).max(0.45), 2);
+        let line_spacing = round_n((0.98 * nozzle_d).max(0.40), 2);
+
+        let _power = self.acquire_power_guard(false)?;
+        let mut cands = Vec::with_capacity(stations.len());
+        for (idx, &(flow_val, (sx, sy))) in stations.iter().enumerate() {
+            let img_p = self
+                .cfg
+                .output_dir
+                .join(format!("flow_{flow_val:.3}.jpg"));
+            let opts = self.capture_opts(
+                Some(if idx == 0 {
+                    self.cfg.warmup_frames
+                } else {
+                    3
+                }),
+                exposure,
+            );
+            let img = source.capture_rgb_at(sx, sy, z_cap, &opts, Some(&img_p))?;
+            let path_str = img_p.to_string_lossy().into_owned();
+            let metrics = match mode {
+                FlowMode::Lines => analyze_flow_lines_single(
+                    flow_val,
+                    &path_str,
+                    &img,
+                    pitch_mm,
+                    target_w,
+                    RasterAxis::Auto,
+                ),
+                FlowMode::Patch => analyze_flow_patch_single(
+                    flow_val,
+                    &path_str,
+                    &img,
+                    line_spacing,
+                    self.cfg.px_per_mm,
+                    RasterAxis::Auto,
+                ),
+            };
+            cands.push(metrics);
+        }
+        let res = analyze_flow_sweep(mode, cands);
+        self.last_flow = Some(res.clone());
+        Ok(res)
+    }
+
+    /// Analyze pre-existing image files on disk (e.g. `PRINT=0` re-analysis).
+    pub fn analyze_saved_pa_files(
+        &mut self,
+        mode: PaMode,
+        apex_dir: ApexDir,
+        nozzle_d: f64,
+        samples: &[(f64, PathBuf)],
+    ) -> Result<PaSweepResult, String> {
+        let pair_dy = round_n(4.0 * nozzle_d, 1).max(2.6);
+        let mut cands = Vec::with_capacity(samples.len());
+        for (pa_val, path) in samples {
+            let img = load_image(path).map_err(|e| format!("load {}: {e}", path.display()))?;
+            let p_str = path.to_string_lossy().into_owned();
+            let m = match mode {
+                PaMode::Chevron => analyze_pa_single(*pa_val, &p_str, &img, apex_dir, None),
+                PaMode::Nested => analyze_pa_nested_single(
+                    *pa_val,
+                    &p_str,
+                    &img,
+                    pair_dy,
+                    10.0,
+                    self.cfg.flip_y,
+                    None,
+                ),
+            };
+            cands.push(m);
+        }
+        let res = analyze_pa_sweep(cands);
+        self.last_pa = Some(res.clone());
+        Ok(res)
+    }
+}
+
+// ---- K2 Plus Automatic Strain-Gauge Belt Tensioners (`k2_belt_tension.py`) -
+
+pub mod belt_tension_proto {
+    pub const FUNC_VERSION: u8 = 0;
+    pub const FUNC_READ_FLASH: u8 = 2;
+    pub const FUNC_WRITE_FLASH: u8 = 4;
+    pub const FUNC_READ_ADC: u8 = 6;
+    pub const FUNC_MOVE: u8 = 8;
+
+    pub const UNSET_U32: u32 = 0xffff_ffff;
+    pub const STEP_TIME_SEC: f64 = 0.0132;
+    pub const TENSION_MIN_N: f64 = -300.0;
+    pub const TENSION_MAX_N: f64 = 600.0;
+
+    /// MCU `query_finetuning` command & response from harvested K2 GD32 dictionaries.
+    pub const CMD_QUERY_FINETUNING: &str =
+        "query_finetuning oid=%c enable=%c speed=%u maxDist=%u filterCnt=%c";
+    pub const RESP_FINETUNING_STATUS: &str = "finetuning_status oid=%c flag=%i steps=%u";
+}
+
+#[inline]
+pub fn belt_parse_flash(data: &[u8]) -> Option<(u32, u32, u32)> {
+    if data.len() < 13 {
+        return None;
+    }
+    let place = u32::from_be_bytes([data[1], data[2], data[3], data[4]]);
+    let idle_adc = u32::from_be_bytes([data[5], data[6], data[7], data[8]]);
+    let full_adc = u32::from_be_bytes([data[9], data[10], data[11], data[12]]);
+    Some((place, idle_adc, full_adc))
+}
+
+#[inline]
+pub fn belt_tension_fit(idle_adc: u32, full_adc: u32, t1: f64, t2: f64) -> Option<(f64, f64)> {
+    if idle_adc == belt_tension_proto::UNSET_U32
+        || full_adc == belt_tension_proto::UNSET_U32
+        || idle_adc == 0
+        || full_adc == 0
+        || idle_adc == full_adc
+    {
+        return None;
+    }
+    let slope = (t2 - t1) / ((full_adc as f64) - (idle_adc as f64));
+    Some((slope, t1 - slope * (idle_adc as f64)))
+}
+
+#[inline]
+pub fn belt_tension_from_adc(adc: u32, fit: (f64, f64)) -> f64 {
+    (adc as f64) * fit.0 + fit.1
+}
+
+/// Stock K2 Plus nonlinear screw tightening schedule (`k2_belt_tension.next_move`).
+/// Returns `Some(0)` when within `mistake` of `target` (never loosens), `None` if >200 attempts.
+pub fn belt_next_move(target: f64, current: f64, attempt: usize, mistake: f64) -> Option<u32> {
+    if attempt > 200 {
+        return None;
+    }
+    if current >= target * (1.0 - mistake) {
+        return Some(0);
+    }
+    let gap = (target - current).abs().min(10.0);
+    let mut mv = (gap as isize) + 2;
+    let att = attempt as isize;
+    if mv > att {
+        mv -= att;
+    } else if attempt > 110 {
+        mv = 1;
+    } else if attempt > 70 {
+        mv = 2;
+    } else if attempt > 50 {
+        mv = 3;
+    } else if attempt > 40 {
+        mv = 4;
+    } else if attempt > 20 && mv > att - 20 {
+        mv = mv + 20 - att;
+    }
+    Some(mv.max(1) as u32)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum BeltAxis {
+    X,
+    Y,
+}
+
+impl BeltAxis {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "x" | "mdlx" | "0" => Ok(BeltAxis::X),
+            "y" | "mdly" | "1" => Ok(BeltAxis::Y),
+            other => Err(format!("AXIS must be X or Y (got '{other}')")),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            BeltAxis::X => "X",
+            BeltAxis::Y => "Y",
+        }
+    }
+}
+
+pub trait BeltTensionBusBackend {
+    /// Exchange an RS485 `0xF7` frame (`payload = [status=0, func, data...]`) with `addr`
+    /// (`0x21` X or `0x22` Y) and return the raw reply frame bytes.
+    fn xfer_frame(&mut self, addr: u8, tx_frame: &[u8], is_read: bool) -> Result<Vec<u8>, String>;
+    fn pause_seconds(&mut self, seconds: f64);
+    fn run_gcode_script(&mut self, script: &str) -> Result<(), String> {
+        let _ = script;
+        Ok(())
+    }
+    /// Current homed axes string (e.g. `"xyz"`, `"z"`, `""`).
+    fn homed_axes(&self) -> &str {
+        "xyz"
+    }
+    /// Current toolhead `[x, y, z]` position in mm.
+    fn toolhead_position(&self) -> [f64; 3] {
+        [175.0, 175.0, 10.0]
+    }
+    /// Kinematic `([min_x, min_y, min_z], [max_x, max_y, max_z])` envelope in mm.
+    fn axis_limits(&self) -> ([f64; 3], [f64; 3]) {
+        ([0.0, 0.0, -5.0], [350.0, 350.0, 350.0])
+    }
+    /// Optional `[k2_cfs]` `purge_safe_y` rear boundary so parking never enters the chute/brush.
+    fn cfs_purge_safe_y(&self) -> Option<f64> {
+        None
+    }
+    /// Whether `[hark_maintenance]` is loaded (`MAINTENANCE_DONE ITEM=belt_tensioning`).
+    fn has_hark_maintenance(&self) -> bool {
+        true
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BeltTensionReading {
+    pub hw: String,
+    pub sw: String,
+    pub place: u32,
+    pub idle_adc: u32,
+    pub full_adc: u32,
+    pub adc: u32,
+    pub tension: Option<f64>,
+    pub calibrated: bool,
+    pub ok: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct K2BeltTensionConfig {
+    pub x_addr: u8,
+    pub y_addr: u8,
+    pub target_n: f64,
+    pub tolerance: f64,
+    pub settle_mistake: f64,
+    pub cal_tension_1: f64,
+    pub cal_tension_2: f64,
+    pub park_y_margin: f64,
+}
+
+impl Default for K2BeltTensionConfig {
+    fn default() -> Self {
+        Self {
+            x_addr: TENSIONER_ADDR_X,
+            y_addr: TENSIONER_ADDR_Y,
+            target_n: 140.0,
+            tolerance: 0.15,
+            settle_mistake: 0.02,
+            cal_tension_1: 140.0,
+            cal_tension_2: 160.0,
+            park_y_margin: 20.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct K2BeltTensionDriver {
+    pub cfg: K2BeltTensionConfig,
+    pub last_x: Option<BeltTensionReading>,
+    pub last_y: Option<BeltTensionReading>,
+    last_axis: Option<BeltAxis>,
+}
+
+impl K2BeltTensionDriver {
+    pub fn new(cfg: K2BeltTensionConfig) -> Self {
+        Self {
+            cfg,
+            last_x: None,
+            last_y: None,
+            last_axis: None,
+        }
+    }
+
+    pub fn get_status(&self) -> JsonValue {
+        json!({
+            "x": self.last_x,
+            "y": self.last_y,
+        })
+    }
+
+    fn addr_for(&self, axis: BeltAxis) -> u8 {
+        match axis {
+            BeltAxis::X => self.cfg.x_addr,
+            BeltAxis::Y => self.cfg.y_addr,
+        }
+    }
+
+    /// Build, transmit, and validate a tensioner RS485 frame using `k2busd::proto`.
+    pub fn request(
+        &mut self,
+        bus: &mut dyn BeltTensionBusBackend,
+        axis: BeltAxis,
+        func: u8,
+        data: &[u8],
+    ) -> Result<Vec<u8>, String> {
+        if self.last_axis.map_or(false, |prev| prev != axis) {
+            bus.pause_seconds((TENSIONER_TURNAROUND_MS as f64) / 1000.0);
+        }
+        self.last_axis = Some(axis);
+        let addr = self.addr_for(axis);
+        let mut payload = Vec::with_capacity(2 + data.len());
+        payload.push(0x00);
+        payload.push(func);
+        payload.extend_from_slice(data);
+        let tx = build_frame(addr, &payload)?;
+        let is_read = matches!(
+            func,
+            belt_tension_proto::FUNC_VERSION
+                | belt_tension_proto::FUNC_READ_FLASH
+                | belt_tension_proto::FUNC_READ_ADC
+        );
+        let raw_rx = bus.xfer_frame(addr, &tx, is_read)?;
+        let (matched, _, _) = find_reply(&raw_rx, addr, Some(func), Some(64));
+        let Some(reply) = matched else {
+            return Err(format!(
+                "Belt tensioner {} (0x{:02x}) did not answer valid reply for func {}",
+                axis.label(),
+                addr,
+                func
+            ));
+        };
+        // Frame: [0xF7, addr, len, status, func, data..., crc]
+        Ok(reply[5..reply.len() - 1].to_vec())
+    }
+
+    pub fn read_version(
+        &mut self,
+        bus: &mut dyn BeltTensionBusBackend,
+        axis: BeltAxis,
+    ) -> Result<(String, String), String> {
+        let d = self.request(bus, axis, belt_tension_proto::FUNC_VERSION, &[])?;
+        if d.len() >= 4 {
+            Ok((
+                format!("{:02x}{:02x}", d[0], d[1]),
+                format!("{:02x}{:02x}", d[2], d[3]),
+            ))
+        } else {
+            Ok(("?".into(), "?".into()))
+        }
+    }
+
+    pub fn read_flash(
+        &mut self,
+        bus: &mut dyn BeltTensionBusBackend,
+        axis: BeltAxis,
+    ) -> Result<(u32, u32, u32), String> {
+        let d = self.request(bus, axis, belt_tension_proto::FUNC_READ_FLASH, &[3])?;
+        belt_parse_flash(&d)
+            .ok_or_else(|| format!("Belt tensioner {}: short flash reply", axis.label()))
+    }
+
+    pub fn write_flash(
+        &mut self,
+        bus: &mut dyn BeltTensionBusBackend,
+        axis: BeltAxis,
+        place: u32,
+        idle_adc: u32,
+        full_adc: u32,
+    ) -> Result<(), String> {
+        let mut data = Vec::with_capacity(13);
+        data.push(3);
+        data.extend_from_slice(&place.to_be_bytes());
+        data.extend_from_slice(&idle_adc.to_be_bytes());
+        data.extend_from_slice(&full_adc.to_be_bytes());
+        let d = self.request(bus, axis, belt_tension_proto::FUNC_WRITE_FLASH, &data)?;
+        let back = belt_parse_flash(&d);
+        if back != Some((place, idle_adc, full_adc)) {
+            return Err(format!(
+                "Belt tensioner {}: flash write read back {:?}",
+                axis.label(),
+                back
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn read_adc(
+        &mut self,
+        bus: &mut dyn BeltTensionBusBackend,
+        axis: BeltAxis,
+    ) -> Result<u32, String> {
+        let d = self.request(bus, axis, belt_tension_proto::FUNC_READ_ADC, &[])?;
+        if d.len() < 4 {
+            return Err(format!("Belt tensioner {}: short ADC reply", axis.label()));
+        }
+        Ok(u32::from_be_bytes([d[0], d[1], d[2], d[3]]))
+    }
+
+    pub fn move_slider(
+        &mut self,
+        bus: &mut dyn BeltTensionBusBackend,
+        axis: BeltAxis,
+        tighten: bool,
+        steps: u32,
+    ) -> Result<Option<u32>, String> {
+        if steps >= 0xffff {
+            return Err("steps must be 0..65534".into());
+        }
+        let mut data = Vec::with_capacity(5);
+        data.push(if tighten { 1 } else { 0 });
+        data.extend_from_slice(&steps.to_be_bytes());
+        let d = self.request(bus, axis, belt_tension_proto::FUNC_MOVE, &data)?;
+        bus.pause_seconds((steps as f64) * belt_tension_proto::STEP_TIME_SEC);
+        if d.len() >= 5 {
+            Ok(Some(u32::from_be_bytes([d[1], d[2], d[3], d[4]])))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn read_axis(
+        &mut self,
+        bus: &mut dyn BeltTensionBusBackend,
+        axis: BeltAxis,
+    ) -> Result<BeltTensionReading, String> {
+        let (hw, sw) = self.read_version(bus, axis)?;
+        let (place, idle_adc, full_adc) = self.read_flash(bus, axis)?;
+        let fit = belt_tension_fit(
+            idle_adc,
+            full_adc,
+            self.cfg.cal_tension_1,
+            self.cfg.cal_tension_2,
+        );
+        let adc = self.read_adc(bus, axis)?;
+        let raw_tension = fit.map(|f| belt_tension_from_adc(adc, f));
+        let ok = raw_tension
+            .map(|t| (t - self.cfg.target_n).abs() <= self.cfg.target_n * self.cfg.tolerance)
+            .unwrap_or(false);
+        let reading = BeltTensionReading {
+            hw,
+            sw,
+            place,
+            idle_adc,
+            full_adc,
+            adc,
+            tension: raw_tension.map(|t| round_n(t, 1)),
+            calibrated: fit.is_some(),
+            ok,
+        };
+        match axis {
+            BeltAxis::X => self.last_x = Some(reading.clone()),
+            BeltAxis::Y => self.last_y = Some(reading.clone()),
+        }
+        if let Some(t) = raw_tension {
+            if !(belt_tension_proto::TENSION_MIN_N < t && t < belt_tension_proto::TENSION_MAX_N) {
+                return Err(format!(
+                    "Belt tensioner {} reads {:.0} N: strain gauge or calibration out of bounds",
+                    axis.label(),
+                    t
+                ));
+            }
+        }
+        Ok(reading)
+    }
+
+    /// Tighten `axis` iteratively until within `settle_mistake` of `target_n` and persist `place`.
+    pub fn tighten_axis(
+        &mut self,
+        bus: &mut dyn BeltTensionBusBackend,
+        axis: BeltAxis,
+        target_n: f64,
+    ) -> Result<f64, String> {
+        let info = self.read_axis(bus, axis)?;
+        let fit = belt_tension_fit(
+            info.idle_adc,
+            info.full_adc,
+            self.cfg.cal_tension_1,
+            self.cfg.cal_tension_2,
+        )
+        .ok_or_else(|| format!("Belt tensioner {} is not calibrated", axis.label()))?;
+        let mut place = info.place;
+        let mut tension = belt_tension_from_adc(info.adc, fit);
+
+        for attempt in 1..=201 {
+            let Some(steps) = belt_next_move(target_n, tension, attempt, self.cfg.settle_mistake)
+            else {
+                return Err(format!(
+                    "Belt {}: not at {:.0} N after 200 moves ({:.0} N now)",
+                    axis.label(),
+                    target_n,
+                    tension
+                ));
+            };
+            if steps == 0 {
+                break;
+            }
+            self.move_slider(bus, axis, true, steps)?;
+            place = place.saturating_add(steps);
+            let adc = self.read_adc(bus, axis)?;
+            tension = belt_tension_from_adc(adc, fit);
+            if !(belt_tension_proto::TENSION_MIN_N < tension
+                && tension < belt_tension_proto::TENSION_MAX_N)
+            {
+                return Err(format!(
+                    "Belt {} reads {:.0} N while tightening: stopped",
+                    axis.label(),
+                    tension
+                ));
+            }
+        }
+        self.write_flash(bus, axis, place, info.idle_adc, info.full_adc)?;
+        Ok(tension)
+    }
+
+    pub fn describe_reading(&self, axis: BeltAxis, info: &BeltTensionReading) -> String {
+        if !info.calibrated {
+            return format!(
+                "{} belt: tensioner not calibrated (flash place {}, ADC {}/{}), firmware {}/{}",
+                axis.label(),
+                info.place,
+                info.idle_adc,
+                info.full_adc,
+                info.hw,
+                info.sw
+            );
+        }
+        let t = info.tension.unwrap_or(0.0);
+        format!(
+            "{} belt: {:.0} N ({}; target {:.0} +-{:.0}%), slider at {} steps, ADC {}, firmware {}/{}",
+            axis.label(),
+            t,
+            if info.ok { "ok" } else { "out of range" },
+            self.cfg.target_n,
+            self.cfg.tolerance * 100.0,
+            info.place,
+            info.adc,
+            info.hw,
+            info.sw
+        )
+    }
+
+    /// `BELT_TENSION_STATUS` / `BELT_MDL_INFO`: read both X and Y strain-gauge belt tensioners.
+    pub fn cmd_belt_tension_status(
+        &mut self,
+        bus: &mut dyn BeltTensionBusBackend,
+    ) -> Result<Vec<String>, String> {
+        let mut lines = Vec::with_capacity(2);
+        for axis in [BeltAxis::X, BeltAxis::Y] {
+            let info = self.read_axis(bus, axis)?;
+            lines.push(self.describe_reading(axis, &info));
+        }
+        Ok(lines)
+    }
+
+    #[inline]
+    pub fn park_y(&self, amax_y: f64, cfs_purge_safe_y: Option<f64>) -> f64 {
+        let y = amax_y - self.cfg.park_y_margin;
+        match cfs_purge_safe_y {
+            Some(safe_y) => y.min(safe_y),
+            None => y,
+        }
+    }
+
+    fn disable_xy(bus: &mut dyn BeltTensionBusBackend) -> Result<(), String> {
+        bus.run_gcode_script(
+            "SET_STEPPER_ENABLE STEPPER=stepper_x ENABLE=0\nSET_STEPPER_ENABLE STEPPER=stepper_y ENABLE=0",
+        )
+    }
+
+    fn work_axes(bus: &mut dyn BeltTensionBusBackend) -> Result<(), String> {
+        bus.run_gcode_script("MOTOR_STALL_MODE DATA=2")?;
+        bus.pause_seconds(0.3);
+        bus.run_gcode_script(
+            "FORCE_MOVE STEPPER=stepper_x DISTANCE=-200 VELOCITY=60\n\
+             FORCE_MOVE STEPPER=stepper_y DISTANCE=200 VELOCITY=60\n\
+             M400\n\
+             FORCE_MOVE STEPPER=stepper_x DISTANCE=200 VELOCITY=60\n\
+             FORCE_MOVE STEPPER=stepper_y DISTANCE=-200 VELOCITY=60\n\
+             M400",
+        )?;
+        Self::disable_xy(bus)
+    }
+
+    /// `BELT_TENSION` / `BELT_MDL_SET`: home XY if needed, lift Z >= 10 mm, park at rear-center
+    /// (bounded by `cfs_purge_safe_y` so `-200/+200` CoreXY `-Y` settle moves have full 200 mm
+    /// front clearance), run 2 tighten + settle passes + final tighten, disable XY, and record
+    /// `MAINTENANCE_DONE ITEM=belt_tensioning` when both X & Y are tensioned.
+    pub fn auto_tension(
+        &mut self,
+        bus: &mut dyn BeltTensionBusBackend,
+        axes: &[BeltAxis],
+        target_n: Option<f64>,
+        confirm: bool,
+    ) -> Result<Vec<(BeltAxis, f64)>, String> {
+        if !confirm {
+            return Err(
+                "BELT_TENSION moves the belt tensioners and the head: BELT_TENSION CONFIRM=1 (AXES=X, Y or XY, TARGET=N)"
+                    .into(),
+            );
+        }
+        let mut unique_axes = Vec::with_capacity(2);
+        for &ax in axes {
+            if !unique_axes.contains(&ax) {
+                unique_axes.push(ax);
+            }
+        }
+        if unique_axes.is_empty() {
+            return Err("AXES must include X and/or Y".into());
+        }
+        let target = target_n.unwrap_or(self.cfg.target_n);
+        if !(0.0 < target && target <= 300.0) {
+            return Err("TARGET must be in (0, 300] N".into());
+        }
+
+        let homed_before = bus.homed_axes().to_ascii_lowercase();
+        if !homed_before.contains('x') || !homed_before.contains('y') {
+            bus.run_gcode_script("G28 X Y")?;
+        }
+        let homed_now = bus.homed_axes().to_ascii_lowercase();
+        let pos = bus.toolhead_position();
+        let (amin, amax) = bus.axis_limits();
+        let park_x = 0.5 * (amin[0] + amax[0]);
+        let park_y = self.park_y(amax[1], bus.cfs_purge_safe_y());
+
+        bus.run_gcode_script("G90")?;
+        if homed_now.contains('z') && pos[2] < 10.0 {
+            bus.run_gcode_script("G1 Z10 F600")?;
+        }
+        bus.run_gcode_script(&format!("G1 X{park_x:.1} Y{park_y:.1} F6000\nM400"))?;
+        Self::disable_xy(bus)?;
+
+        let mut results = Vec::with_capacity(unique_axes.len());
+        for &ax in &unique_axes {
+            for _pass in 0..2 {
+                self.tighten_axis(bus, ax, target)?;
+                Self::work_axes(bus)?;
+            }
+            let final_t = self.tighten_axis(bus, ax, target)?;
+            results.push((ax, round_n(final_t, 1)));
+        }
+
+        Self::disable_xy(bus)?;
+        for &ax in &unique_axes {
+            let _ = self.read_axis(bus, ax)?;
+        }
+        if unique_axes.contains(&BeltAxis::X)
+            && unique_axes.contains(&BeltAxis::Y)
+            && bus.has_hark_maintenance()
+        {
+            bus.run_gcode_script("MAINTENANCE_DONE ITEM=belt_tensioning")?;
+        }
+        Ok(results)
+    }
+
+    /// `BELT_TENSION_MOVE` / `BELT_MDL_MOVE`: manual service slider step (`STEPS=1..=2000`, `DIR=0|1`)
+    /// with flash `place` update clamped at `0` (`k2_belt_tension.cmd_BELT_TENSION_MOVE`).
+    pub fn cmd_belt_tension_move(
+        &mut self,
+        bus: &mut dyn BeltTensionBusBackend,
+        axis: BeltAxis,
+        steps: u32,
+        tighten: bool,
+        confirm: bool,
+    ) -> Result<(Option<u32>, BeltTensionReading, Vec<String>), String> {
+        if !confirm {
+            return Err(
+                "BELT_TENSION_MOVE AXIS=X|Y STEPS=n DIR=0|1 CONFIRM=1 (1 tightens)".into(),
+            );
+        }
+        if !(1..=2000).contains(&steps) {
+            return Err("STEPS must be within 1..=2000".into());
+        }
+        let info = self.read_axis(bus, axis)?;
+        let moved = self.move_slider(bus, axis, tighten, steps)?;
+        let new_place = if tighten {
+            info.place.saturating_add(steps)
+        } else {
+            info.place.saturating_sub(steps)
+        };
+        self.write_flash(bus, axis, new_place, info.idle_adc, info.full_adc)?;
+        let updated = self.read_axis(bus, axis)?;
+        let dir_word = if tighten { "tighter" } else { "looser" };
+        let moved_str = moved
+            .map(|m| m.to_string())
+            .unwrap_or_else(|| "None".to_string());
+        let msgs = vec![
+            format!(
+                "{} tensioner moved {} steps {} (module says {})",
+                axis.label(),
+                steps,
+                dir_word,
+                moved_str
+            ),
+            self.describe_reading(axis, &updated),
+        ];
+        Ok((moved, updated, msgs))
+    }
+
+    /// `BELT_TENSION_CALIBRATE` / `BELT_MDL_CAL`: factory two-point strain-gauge calibration
+    /// (`STEP=0` zeroes slider `place`; `STEP=1` records `idle_adc`; `STEP=2` records `full_adc`).
+    pub fn cmd_belt_tension_calibrate(
+        &mut self,
+        bus: &mut dyn BeltTensionBusBackend,
+        axis: BeltAxis,
+        step: u8,
+        tension_override: Option<f64>,
+        confirm: bool,
+    ) -> Result<String, String> {
+        if !confirm {
+            return Err(
+                "BELT_TENSION_CALIBRATE AXIS=X|Y STEP=0|1|2 [TENSION=N] CONFIRM=1".into(),
+            );
+        }
+        if step > 2 {
+            return Err("STEP must be 0, 1, or 2".into());
+        }
+        let (place, idle_adc, full_adc) = self.read_flash(bus, axis)?;
+        if step == 0 {
+            self.write_flash(bus, axis, 0, idle_adc, full_adc)?;
+            return Ok(format!("{} tensioner: slider position zeroed", axis.label()));
+        }
+        let default_t = if step == 1 {
+            self.cfg.cal_tension_1
+        } else {
+            self.cfg.cal_tension_2
+        };
+        let tension = tension_override.unwrap_or(default_t);
+        if !(tension > 0.0) {
+            return Err("TENSION must be above 0".into());
+        }
+        let adc = self.read_adc(bus, axis)?;
+        if step == 1 {
+            self.write_flash(bus, axis, place, adc, full_adc)?;
+        } else {
+            self.write_flash(bus, axis, place, idle_adc, adc)?;
+        }
+        Ok(format!(
+            "{} tensioner: ADC {} recorded for {:.0} N (point {}; cal_tension_{} in the config must say {:.0})",
+            axis.label(),
+            adc,
+            tension,
+            step,
+            step,
+            tension
+        ))
+    }
+}
+
+// ============================================================================
+// Unified G-Code Command Registry Surface for Wave 2 Host Wiring
+// ============================================================================
+
+/// Canonical list of G-code commands provided by `k2_drivers`.
+pub const K2_DRIVER_GCODE_COMMANDS: &[&str] = &[
+    "PRTOUCH_HOME_Z",
+    "PRTOUCH_SCRUB",
+    "PRTOUCH_TEST",
+    "PRTOUCH_READY",
+    "PRTOUCH_OPEN_BASELINE",
+    "BED_MESH_CHECK",
+    "KZ_ALIGN_STATUS",
+    "KZ_ALIGN_BOTTOM",
+    "KZ_ALIGN_ABORT",
+    "KZ_ALIGN_MEASURE",
+    "Z_TILT_APPLY_SAVED",
+    "ACCELEROMETER_QUERY",
+    "TEST_RESONANCES",
+    "SHAPER_CALIBRATE",
+    "INPUTSHAPER",
+    "TEST_PRESSURE_ADVANCE",
+    "PA_CALIBRATE",
+    "PA_CAL_RUN",
+    "PA_CAL_STATIC",
+    "PA_LOG_START",
+    "PA_LOG_MARK",
+    "PA_LOG_STOP",
+    "PA_CAL_ANALYZE",
+    "PA_GAUGE_SETUP",
+    "NOZZLE_CAM_POWER_OFF",
+    "NOZZLE_CAM_SNAPSHOT",
+    "NOZZLE_CAM_FOCUS_SWEEP",
+    "NOZZLE_CAM_CALIBRATE_OFFSET",
+    "NOZZLE_CAM_PA_CAL",
+    "NOZZLE_CAM_PA_FUSED",
+    "NOZZLE_CAM_FLOW_CAL",
+    "BELT_TENSION_STATUS",
+    "BELT_TENSION",
+    "BELT_TENSION_MOVE",
+    "BELT_TENSION_CALIBRATE",
+    "BELT_MDL_INFO",
+    "BELT_MDL_MOVE",
+    "BELT_MDL_SET",
+    "BELT_MDL_CAL",
+];
+
+/// Parse G-code parameter helpers exposed for command handlers.
+pub fn parse_confirm_flag(params: &BTreeMap<String, String>) -> Result<bool, String> {
+    Ok(param_i32(params, "CONFIRM", 0)? == 1)
+}
+
+pub fn parse_optional_axes(params: &BTreeMap<String, String>) -> Vec<BeltAxis> {
+    let raw = param_str(params, "AXES").unwrap_or("XY");
+    let mut out = Vec::new();
+    for ch in raw.chars() {
+        match ch.to_ascii_lowercase() {
+            'x' if !out.contains(&BeltAxis::X) => out.push(BeltAxis::X),
+            'y' if !out.contains(&BeltAxis::Y) => out.push(BeltAxis::Y),
+            _ => {}
+        }
+    }
+    if out.is_empty() {
+        if let Some(ax_str) = param_str(params, "AXIS") {
+            if let Ok(ax) = BeltAxis::parse(ax_str) {
+                out.push(ax);
+            }
+        }
+    }
+    let _ = (param_f64, param_opt_f64, param_opt_i32);
+    out
+}
+
+// ============================================================================
+// Comprehensive Unit Tests (`#[cfg(test)]`)
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+
+    fn temp_test_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "k2klippy_k2_drivers_{}_{}",
+            tag,
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    // ---- 1. PRTouch tap contact solve, scrub & K2MeshGuard -----------------
+
+    struct MockPrtouchBackend {
+        pos: [f64; 3],
+        homed: String,
+        temp: f64,
+        swap_trig: bool,
+        scripted_triggers: VecDeque<Option<f64>>,
+        pres_packets: VecDeque<PrtouchPresPacket>,
+        fan_caps: Vec<Option<f64>>,
+    }
+
+    impl MockPrtouchBackend {
+        fn new(triggers: impl IntoIterator<Item = Option<f64>>) -> Self {
+            Self {
+                pos: [175.0, 175.0, 5.0],
+                homed: "xyz".into(),
+                temp: 145.0,
+                swap_trig: false,
+                scripted_triggers: triggers.into_iter().collect(),
+                pres_packets: VecDeque::new(),
+                fan_caps: Vec::new(),
+            }
+        }
+    }
+
+    impl PrtouchBackend for MockPrtouchBackend {
+        fn start_prtouch_step(&mut self, oid: u8, _acq_tick: u32) -> Result<PrtouchAck, String> {
+            Ok(PrtouchAck {
+                oid,
+                err: 0,
+                expar0: 0,
+                expar1: 0,
+            })
+        }
+        fn stop_prtouch_step(&mut self, _oid: u8) -> Result<(), String> {
+            Ok(())
+        }
+        fn read_prtouch_step(
+            &mut self,
+            oid: u8,
+            idx: u8,
+            len: u8,
+        ) -> Result<PrtouchStepPacket, String> {
+            Ok(PrtouchStepPacket {
+                oid,
+                buf_len: 0,
+                idx,
+                len,
+                ticks: Vec::new(),
+                datas: Vec::new(),
+            })
+        }
+        fn start_prtouch_pres(&mut self, params: StartPresParams) -> Result<PrtouchAck, String> {
+            Ok(PrtouchAck {
+                oid: params.oid,
+                err: 0,
+                expar0: 0,
+                expar1: 0,
+            })
+        }
+        fn stop_prtouch_pres(&mut self, _oid: u8, _sta_swap: u8) -> Result<(), String> {
+            Ok(())
+        }
+        fn read_prtouch_pres(
+            &mut self,
+            oid: u8,
+            _is_src: u8,
+            ch: u8,
+            idx: u8,
+            _len: u8,
+        ) -> Result<PrtouchPresPacket, String> {
+            Ok(self.pres_packets.pop_front().unwrap_or(PrtouchPresPacket {
+                oid,
+                tri_chxs: 0,
+                buf_len: 0,
+                ch,
+                idx,
+                len: 0,
+                ticks: Vec::new(),
+                datas: Vec::new(),
+            }))
+        }
+        fn swap_pin_triggered(&mut self) -> Result<bool, String> {
+            Ok(self.swap_trig)
+        }
+        fn pause_seconds(&mut self, _seconds: f64) {}
+        fn get_position(&self) -> [f64; 3] {
+            self.pos
+        }
+        fn set_z_position(&mut self, new_z: f64, mark_homed: bool) {
+            self.pos[2] = new_z;
+            if mark_homed && !self.homed.contains('z') {
+                self.homed.push('z');
+            }
+        }
+        fn clear_z_homing_state(&mut self) {
+            self.homed = self.homed.replace('z', "");
+        }
+        fn manual_move(&mut self, target: [Option<f64>; 3], _speed: f64) -> Result<(), String> {
+            for i in 0..3 {
+                if let Some(v) = target[i] {
+                    self.pos[i] = v;
+                }
+            }
+            Ok(())
+        }
+        fn run_trsync_probing_z(
+            &mut self,
+            target_z: f64,
+            _speed: f64,
+        ) -> Result<Option<f64>, String> {
+            match self.scripted_triggers.pop_front().flatten() {
+                Some(tz) => {
+                    self.pos[2] = tz;
+                    Ok(Some(tz))
+                }
+                None => {
+                    self.pos[2] = target_z;
+                    Ok(None)
+                }
+            }
+        }
+        fn extruder_temp(&self) -> f64 {
+            self.temp
+        }
+        fn homed_axes(&self) -> &str {
+            &self.homed
+        }
+        fn set_fan_cap(&mut self, cap: Option<f64>) {
+            self.fan_caps.push(cap);
+        }
+    }
+
+    #[test]
+    fn prtouch_delta_zip_filter_9rule_trigger_and_step_interpolation() {
+        // 1. Verify delta-zip decode on a real multi-width compressed packet
+        let datas_blob: Vec<u8> = vec![
+            5, 0x00, 0xe4, 0xfe, 0x00, 0x80, 0x00, 0x00, 0x80, 0xff, 0xff, 0xff, 0x7f, 0x05,
+        ];
+        let ticks_blob: Vec<u8> = vec![
+            5, 0x00, 0x00, 10, 20, 20, 20, 20, // 5 x 1-byte unsigned tick deltas
+        ];
+        let pkt = PrtouchPresPacket {
+            oid: 1,
+            tri_chxs: 1,
+            buf_len: 64,
+            ch: 0,
+            idx: 0,
+            len: 5,
+            ticks: ticks_blob,
+            datas: datas_blob,
+        };
+        let dec = decode_pres_packet(&pkt).unwrap();
+        assert_eq!(dec.values, vec![-2, -32770, -8421378, 2139062269, 2139062274]);
+        assert_eq!(dec.ticks, vec![10, 30, 50, 70, 90]);
+
+        // 2. Verify 9-rule contact trigger + step-buffer interpolation
+        let mut ramp = vec![100.0f64; 32];
+        ramp[10] = 75_000.0; // isolated ADC glitch suppressed by Rule 4
+        ramp[29] = 2_000.0;
+        ramp[30] = 3_500.0;
+        ramp[31] = 6_000.0;
+        let verdict = evaluate_contact_trigger(&ramp, 32, 0.8, 4_000.0, 50_000.0).unwrap();
+        assert_eq!(verdict, TriggerVerdict::FitAllRules);
+
+        let mut step_ticks = Vec::new();
+        let mut step_datas = Vec::new();
+        for (tk, st) in [(1_000u32, 800i32), (2_000u32, 400i32)] {
+            step_ticks.extend_from_slice(&tk.to_le_bytes());
+            step_datas.extend_from_slice(&st.to_le_bytes());
+        }
+        let snaps = decode_step_packet(&PrtouchStepPacket {
+            oid: 2,
+            buf_len: 64,
+            idx: 0,
+            len: 2,
+            ticks: step_ticks,
+            datas: step_datas,
+        });
+        // step_dist = 0.0025 mm/step (8mm / 3200), contact_tick = 1500 -> 600 steps -> 1.500 mm
+        let z_hit = interpolate_contact_z(&snaps, 1_500, 0.0025, 0.0).unwrap();
+        assert!((z_hit - 1.500).abs() < 1e-9);
+
+        // 3. Full host tap solver over steady baseline + crisp contact impulse
+        let mut raw_stream = vec![10_000i64; 44];
+        raw_stream[41] = 14_000;
+        raw_stream[42] = 22_000;
+        raw_stream[43] = 38_000;
+        let win = DecodedPresWindow {
+            tri_chxs: 1,
+            buf_len: 44,
+            ticks: (0..44).map(|i| 1_000 + i * 20).collect(),
+            values: raw_stream,
+        };
+        let drv = PrtouchDriver::new(PrtouchConfig::default(), K2MeshGuardConfig::default());
+        let solved = drv
+            .solve_host_contact_tap(&win, &snaps, 0.0025, 0.0)
+            .unwrap();
+        assert!(solved.is_some());
+    }
+
+    #[test]
+    fn prtouch_home_z_outlier_rejection_retry_and_nozzle_scrub() {
+        // Tap 1 is noisy (+0.35), followed by a clean miss (retried!), then 3 tight taps around -0.040
+        let mut cfg = PrtouchConfig::default();
+        cfg.home_samples = 3;
+        cfg.home_max_touches = 5;
+        cfg.home_allowed_noisy = 1;
+        cfg.home_tolerance = 0.02;
+        cfg.no_trigger_retries = 1;
+        cfg.no_trigger_retry_max_distance = 5.0;
+
+        let mut drv = PrtouchDriver::new(cfg, K2MeshGuardConfig::default());
+        let mut backend = MockPrtouchBackend::new([
+            Some(0.350),  // noisy blob tap
+            None,         // missed tap -> auto-retried once
+            Some(-0.042), // retry succeeds
+            Some(-0.040),
+            Some(-0.038),
+        ]);
+        let (median_z, _logs) = drv.home_z(&mut backend, None, None, None, None, None).unwrap();
+        assert!((median_z - (-0.040)).abs() < 1e-6);
+        assert!((backend.get_position()[2] - (2.0 - (-0.040))).abs() < 1e-6);
+        assert!(drv.contact_plane_valid);
+
+        // PRTOUCH_SCRUB: 3 normal/firm centre pairs (deflection = 0.060 > 0.035 -> tab=true, depth=0.15),
+        // initial ends (0.120, 0.140), pass 1 drops ends by 0.030, pass 2 drops by 0.004 (< 0.01 -> clean!)
+        let mut scrub_backend = MockPrtouchBackend::new([
+            Some(0.130),
+            Some(0.070), // pair 1: defl 0.060
+            Some(0.131),
+            Some(0.071), // pair 2: defl 0.060
+            Some(0.129),
+            Some(0.069), // pair 3: defl 0.060
+            Some(0.120),
+            Some(0.140), // initial ends (avg 0.130)
+            Some(0.090),
+            Some(0.110), // after pass 1 (avg 0.100, shortened = 0.030 >= 0.01)
+            Some(0.086),
+            Some(0.106), // after pass 2 (avg 0.096, shortened = 0.004 < 0.01 -> done!)
+        ]);
+        let (status, _) = drv
+            .scrub_nozzle(&mut scrub_backend, None, None, Some(354.5))
+            .unwrap();
+        assert_eq!(status.state, "done");
+        assert_eq!(status.tab, Some(true));
+        assert_eq!(status.depth, Some(0.15));
+        assert_eq!(status.passes, Some(2));
+        assert_eq!(status.clean, Some(true));
+    }
+
+    #[test]
+    fn mesh_contamination_guard_confirms_outliers_and_checks_deviation_slope() {
+        // 3x3 mesh where center (1, 1) has a +0.25 mm debris speck while true surface is flat 0.01
+        let mut base = Vec::new();
+        let mut probed = Vec::new();
+        for iy in 0..3 {
+            for ix in 0..3 {
+                let x = 25.0 + (ix as f64) * 150.0;
+                let y = 25.0 + (iy as f64) * 150.0;
+                let z = if ix == 1 && iy == 1 { 0.260 } else { 0.010 };
+                base.push((x, y));
+                probed.push(MeshPointResult { x, y, bed_z: z });
+            }
+        }
+        let guard = K2MeshGuard::new(K2MeshGuardConfig::default());
+        let mut reprobed_coords = Vec::new();
+        let (cleaned, msgs) = guard
+            .confirm_mesh_positions(&base, &probed, |x, y, count| {
+                reprobed_coords.push((x, y, count));
+                Ok(vec![0.012, 0.010])
+            })
+            .unwrap();
+        assert_eq!(reprobed_coords, vec![(175.0, 175.0, 2)]);
+        // Median of [old=0.260, 0.012, 0.010] == 0.012 -> isolated bad reading rejected!
+        assert!((cleaned[4].bed_z - 0.012).abs() < 1e-9);
+        assert!(msgs.iter().any(|m| m.contains("confirming 1 abnormal point")));
+
+        // BED_MESH_CHECK: clean matrix passes; contaminated matrix fails slope & deviation
+        let clean_mat = vec![
+            vec![0.010, 0.015, 0.012],
+            vec![0.011, 0.012, 0.014],
+            vec![0.009, 0.013, 0.011],
+        ];
+        let rep_ok =
+            check_bed_mesh_matrix(&clean_mat, (25.0, 25.0), (325.0, 325.0), Some(1.0), Some(0.02))
+                .unwrap();
+        assert!(rep_ok.ok);
+
+        let dirty_mat = vec![
+            vec![0.0, 0.0, 0.0],
+            vec![0.0, 4.5, 0.0],
+            vec![0.0, 0.0, 0.0],
+        ];
+        let rep_bad =
+            check_bed_mesh_matrix(&dirty_mat, (25.0, 25.0), (325.0, 325.0), Some(2.0), Some(0.02))
+                .unwrap();
+        assert!(!rep_bad.ok);
+        assert!(rep_bad.summary.contains("deviation") && rep_bad.summary.contains("slope"));
+    }
+
+    // ---- 2. KZ_ALIGN_BOTTOM offset/timing math & Z_TILT_APPLY_SAVED --------
+
+    struct MockZAlignBackend {
+        z: f64,
+        homed: String,
+        outcomes: VecDeque<ZAlignQueryOutcome>,
+        trigger_heights: Vec<f64>,
+        force_stops: usize,
+    }
+
+    impl ZAlignBackend for MockZAlignBackend {
+        fn homed_axes(&self) -> &str {
+            &self.homed
+        }
+        fn get_position(&self) -> [f64; 3] {
+            [175.0, 175.0, self.z]
+        }
+        fn set_z_position(&mut self, z: f64, mark_homed: bool) {
+            self.z = z;
+            if mark_homed && !self.homed.contains('z') {
+                self.homed.push('z');
+            }
+        }
+        fn clear_z_homing_state(&mut self) {
+            self.homed = self.homed.replace('z', "");
+        }
+        fn enable_z_stepper(&mut self, _stepper_name: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn manual_move_z(&mut self, target_z: f64, _speed: f64) -> Result<(), String> {
+            self.z = target_z;
+            Ok(())
+        }
+        fn z_stepper_mcu_positions(&self) -> BTreeMap<String, i64> {
+            let mut m = BTreeMap::new();
+            m.insert("stepper_z".into(), 141_200);
+            m.insert("stepper_z1".into(), 141_204);
+            m
+        }
+        fn read_optical_switches(&mut self) -> Vec<bool> {
+            self.trigger_heights.iter().map(|&th| self.z >= th).collect()
+        }
+        fn run_query_z_align(
+            &mut self,
+            _oid: u8,
+            _timings: ZAlignTimings,
+            _filter_cnt: u8,
+            _timeout_sec: f64,
+        ) -> Result<ZAlignQueryOutcome, String> {
+            Ok(self.outcomes.pop_front().unwrap_or(ZAlignQueryOutcome::Timeout))
+        }
+        fn send_z_align_force_stop(&mut self, _oid: u8) -> Result<(), String> {
+            self.force_stops += 1;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn kz_align_bottom_timings_dual_z_convergence_measure_and_z_tilt_saved() {
+        // 120 MHz, 8 mm lead, 16 microsteps -> step_distance = 0.0025 mm
+        // speed 10 mm/s -> 120e6 * 0.0025 / 10 / 2 = 15_000 ticks
+        // rising 10 mm -> (10 / 0.0025) * 2 = 8_000 two-edge steps
+        // safe 40 mm -> (40 / 0.0025) * 2 = 32_000 two-edge steps
+        let t = compute_z_align_timings(120_000_000.0, 8.0, 16, 10.0, 5.0, 10.0, 40.0);
+        assert_eq!(t.quick_speed_ticks, 15_000);
+        assert_eq!(t.slow_speed_ticks, 30_000);
+        assert_eq!(t.rising_dist_steps, 8_000);
+        assert_eq!(t.safe_dist_steps, 32_000);
+
+        let mut drv = K2ZAlignDriver::new(K2ZAlignConfig::default());
+        let mut backend = MockZAlignBackend {
+            z: 50.0,
+            homed: String::new(),
+            outcomes: VecDeque::from([
+                ZAlignQueryOutcome::Status {
+                    flag: 1,
+                    delta_error1: 28, // > tolerance 10 -> retry!
+                },
+                ZAlignQueryOutcome::Status {
+                    flag: 1,
+                    delta_error1: -3, // < tolerance 10 -> converged!
+                },
+            ]),
+            trigger_heights: vec![352.65, 353.10],
+            force_stops: 0,
+        };
+        let logs = drv.align_bottom(&mut backend, true, None, None).unwrap();
+        assert_eq!(drv.last_passes, 2);
+        // Position set to 353.0 then retracted by 10.0 -> 343.0
+        assert!((backend.z - 343.0).abs() < 1e-9);
+        assert!(backend.homed.contains('z'));
+        assert!(drv.bottom_mcu.as_ref().unwrap().contains_key("stepper_z1"));
+        assert!(logs.iter().any(|l| l.contains("retrying")));
+
+        // KZ_ALIGN_MEASURE finds PA15 @ ~352.65 and PA8 @ ~353.10 and suggests min (352.65)
+        backend.z = 340.0;
+        let (found, suggested, report) = drv
+            .measure_switches(&mut backend, true, Some(350.0), Some(10.0))
+            .unwrap();
+        assert_eq!(found.len(), 2);
+        assert!((found[&0] - 352.65).abs() < 0.06);
+        assert!((found[&1] - 353.10).abs() < 0.06);
+        assert_eq!(suggested, Some(round_n(found[&0], 2)));
+        assert!(report.contains("PA15 triggers") && report.contains("PA8 triggers"));
+
+        // Z_TILT_APPLY_SAVED roundtrip + MAX safety limit
+        let dir = temp_test_dir("ztilt");
+        let store = ZTiltSavedStore::new(dir.join("hark_z_tilt.json"), 2);
+        assert!(!store.has_saved());
+        store.save_adjustments(&[-0.14231, 0.14231]).unwrap();
+        assert!(store.has_saved());
+        let mut applied = Vec::new();
+        let (_, msg) = store
+            .apply_saved(2.0, |adj| {
+                applied = adj.to_vec();
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(applied, vec![-0.14231, 0.14231]);
+        assert!(msg.contains("-0.1423, 0.1423"));
+        assert!(store.apply_saved(0.05, |_| Ok(())).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ---- 3. LIS2DW + In-Process `k2pa` Shaper & Load-Cell PA Calibration ---
+
+    #[test]
+    fn in_process_lis2dw_unpack_and_k2pa_shaper_calibration() {
+        // Synthesize 4.0 seconds of 1600 Hz (6400 samples = 800 blocks of 8 samples)
+        // resonant X-axis response around 54 Hz packed into real 14-bit LIS2DW blocks!
+        let mut drv = Lis2dwK2Driver::new(4, "lis2dw", "x, y, z", 120_000_000.0).unwrap();
+        drv.clock_sync.reset(0.0, 0);
+        drv.clock_sync.update(4.0, 6400);
+        drv.last_sequence = 799;
+
+        let f0 = 54.0;
+        let zeta = 0.08;
+        let mut blocks = Vec::with_capacity(800);
+        for seq in 0..800u16 {
+            let mut payload = Vec::with_capacity(48);
+            for s in 0..8usize {
+                let idx = (seq as usize) * 8 + s;
+                let t = (idx as f64) / 1600.0;
+                // Chirp instantaneous frequency f(t) = 15 + 30*t Hz -> phase = 2*pi*(15*t + 0.5*30*t^2)
+                let f = 15.0 + 30.0 * t;
+                let phase = 2.0 * PI * (15.0 * t + 15.0 * t * t);
+                let r = f / f0;
+                let mag = (f * f) / ((1.0 - r * r).powi(2) + (2.0 * zeta * r).powi(2)).sqrt();
+                let ax_mms2 = mag * phase.sin();
+                let raw_i16 = ((ax_mms2 / lis2dw_proto::LIS2DW_SCALE).round() as i32)
+                    .clamp(-32_000, 32_000) as i16;
+                payload.extend_from_slice(&raw_i16.to_le_bytes());
+                payload.extend_from_slice(&0i16.to_le_bytes());
+                payload.extend_from_slice(&0i16.to_le_bytes());
+            }
+            blocks.push(Lis2dwRawBlock {
+                sequence: seq,
+                data: payload,
+            });
+        }
+
+        let unpacked = drv.unpack_blocks(&blocks).unwrap();
+        assert_eq!(unpacked.len(), 6400);
+
+        let (fit, _psd, _all) =
+            calibrate_shaper_from_samples("x", &unpacked, 5.0, None, None, None).unwrap();
+        assert!(
+            ["zv", "mzv", "ei", "2hump_ei", "3hump_ei"]
+                .contains(&fit.recommended_shaper.as_str()),
+            "unexpected shaper: {}",
+            fit.recommended_shaper
+        );
+        assert!(
+            (35.0..=80.0).contains(&fit.recommended_freq_hz),
+            "expected shaper freq near 54 Hz resonance, got {:.1} Hz",
+            fit.recommended_freq_hz
+        );
+        assert!(fit.max_accel >= 2000.0);
+    }
+
+    struct MockSecondaryLis2dwBackend {
+        regs: BTreeMap<u8, u8>,
+        mcu_hz: f64,
+        /// Non-zero >2^32 SecondarySync offset distinguishing `print_time_to_clock` from `seconds_to_clock`.
+        secondary_offset_ticks: u64,
+        now_pt: f64,
+        active_reqclock: Option<u32>,
+        rest_ticks: u32,
+        queries: Vec<(u8, u32, u32)>,
+        dwells: Vec<f64>,
+        blocks: Vec<Lis2dwRawBlock>,
+        next_seq: u16,
+    }
+
+    impl MockSecondaryLis2dwBackend {
+        fn new() -> Self {
+            let mut regs = BTreeMap::new();
+            regs.insert(lis2dw_proto::REG_WHO_AM_I, lis2dw_proto::LIS2DW_DEV_ID);
+            Self {
+                regs,
+                mcu_hz: 72_000_000.0,
+                secondary_offset_ticks: 5_123_456_789,
+                now_pt: 42.500,
+                active_reqclock: None,
+                rest_ticks: 0,
+                queries: Vec::new(),
+                dwells: Vec::new(),
+                blocks: Vec::new(),
+                next_seq: 0,
+            }
+        }
+
+        fn pt_to_clk64(&self, pt: f64) -> u64 {
+            self.secondary_offset_ticks + (pt * self.mcu_hz).round() as u64
+        }
+    }
+
+    impl Lis2dwBackend for MockSecondaryLis2dwBackend {
+        fn spi_read_reg(&mut self, reg: u8) -> Result<u8, String> {
+            Ok(*self.regs.get(&reg).unwrap_or(&0))
+        }
+        fn spi_write_reg(&mut self, reg: u8, val: u8) -> Result<(), String> {
+            self.regs.insert(reg, val);
+            Ok(())
+        }
+        fn send_query_lis2dw(&mut self, oid: u8, clock: u32, rest_ticks: u32) -> Result<(), String> {
+            self.queries.push((oid, clock, rest_ticks));
+            if clock == 0 && rest_ticks == 0 {
+                self.active_reqclock = None;
+            } else {
+                self.active_reqclock = Some(clock);
+                self.rest_ticks = rest_ticks;
+                self.next_seq = 0;
+            }
+            Ok(())
+        }
+        fn query_lis2dw_status(&mut self, _oid: u8) -> Result<Lis2dwStatusReply, String> {
+            let clk32 = (self.pt_to_clk64(self.now_pt) & 0xffff_ffff) as u32;
+            Ok(Lis2dwStatusReply {
+                clock: clk32,
+                query_ticks: 3_600,
+                next_sequence: self.next_seq,
+                buffered: 0,
+                fifo: 2,
+                limit_count: 0,
+            })
+        }
+        fn drain_lis2dw_blocks(&mut self) -> Vec<Lis2dwRawBlock> {
+            std::mem::take(&mut self.blocks)
+        }
+        fn clock32_to_print_time(&self, clock32: u32) -> f64 {
+            let cur64 = self.pt_to_clk64(self.now_pt);
+            let diff32 = clock32.wrapping_sub((cur64 & 0xffff_ffff) as u32) as i32;
+            let clk64 = (cur64 as i64 + diff32 as i64) as u64;
+            ((clk64 - self.secondary_offset_ticks) as f64) / self.mcu_hz
+        }
+        fn estimated_print_time(&self) -> f64 {
+            self.now_pt
+        }
+        fn seconds_to_clock(&self, secs: f64) -> u32 {
+            (secs * self.mcu_hz).round() as u32
+        }
+        fn print_time_to_clock(&self, print_time: f64) -> u64 {
+            self.pt_to_clk64(print_time)
+        }
+        fn dwell_for_samples(&mut self, duration_sec: f64) {
+            self.dwells.push(duration_sec);
+            let start_pt = self.now_pt + 0.100;
+            let expected_reqclock = (self.pt_to_clk64(start_pt) & 0xffff_ffff) as u32;
+            self.now_pt += duration_sec;
+            // Only stream blocks if reqclock included SecondarySync offset AND dwell >= 0.10s past reqclock!
+            if self.active_reqclock == Some(expected_reqclock) && self.now_pt > start_pt {
+                let active_sec = self.now_pt - start_pt;
+                let total_samples = (active_sec * lis2dw_proto::DATA_RATE_HZ).floor() as usize;
+                let n_blocks = total_samples / (lis2dw_proto::SAMPLES_PER_BLOCK as usize);
+                let z_1g_raw = ((9806.65 / lis2dw_proto::LIS2DW_SCALE).round() as i32) as i16;
+                for seq in 0..(n_blocks as u16) {
+                    let mut data = Vec::with_capacity(48);
+                    for _ in 0..8 {
+                        data.extend_from_slice(&12i16.to_le_bytes());
+                        data.extend_from_slice(&(-8i16).to_le_bytes());
+                        data.extend_from_slice(&z_1g_raw.to_le_bytes());
+                    }
+                    self.blocks.push(Lis2dwRawBlock { sequence: seq, data });
+                }
+                self.next_seq = n_blocks as u16;
+            }
+        }
+    }
+
+    #[test]
+    fn lis2dw_accelerometer_query_secondary_mcu_clock_offset_and_dwell() {
+        let mut backend = MockSecondaryLis2dwBackend::new();
+        let start_pt = backend.now_pt + 0.100;
+        let expected_reqclock = (backend.pt_to_clk64(start_pt) & 0xffff_ffff) as u32;
+        assert_ne!(
+            expected_reqclock,
+            backend.seconds_to_clock(start_pt),
+            "secondary MCU offset must distinguish print_time_to_clock from seconds_to_clock"
+        );
+
+        let mut drv = Lis2dwK2Driver::new(7, "lis2dw", "x, y, z", 72_000_000.0).unwrap();
+        let (xyz, msg) = drv.accelerometer_query(&mut backend).unwrap();
+
+        // 1. Verified reqclock used print_time_to_clock(start_pt) and stop sent (0, 0) + FIFO_CTRL=0x00
+        assert_eq!(backend.queries.len(), 2);
+        assert_eq!(backend.queries[0].0, 7);
+        assert_eq!(backend.queries[0].1, expected_reqclock);
+        assert_eq!(backend.queries[1], (7, 0, 0));
+        assert_eq!(backend.regs.get(&lis2dw_proto::REG_FIFO_CTRL), Some(&0x00));
+
+        // 2. Verified 0.20s dwell occurred (~160 samples = 20 blocks streamed) and clock_sync stayed ~1600 Hz
+        assert_eq!(backend.dwells, vec![0.20]);
+        let (_, _, inv_freq) = drv.clock_sync.time_translation();
+        let est_hz = 1.0 / inv_freq;
+        assert!(
+            (1500.0..=1700.0).contains(&est_hz),
+            "expected ~1600 Hz time translation, got {est_hz:.1} Hz"
+        );
+
+        // 3. Verified 1g Z acceleration unpacked cleanly
+        assert!(xyz[0].abs() < 150.0 && xyz[1].abs() < 150.0);
+        assert!((xyz[2] - 9806.65).abs() < 20.0, "got z={} ({msg})", xyz[2]);
+        assert!(msg.starts_with("accelerometer values (x, y, z):"));
+    }
+
+    #[test]
+    fn in_process_k2pa_step_response_overshoot_and_cal_run_pa_solvers() {
+        // 1. Step-response first-order nozzle simulation (tau = 0.048 s)
+        let true_tau = 0.048;
+        let (slow, fast, med) = (1.0, 5.0, 3.0);
+        let (seg, acc_t, dt) = (0.5, 0.04, 0.001);
+        let mut moves: Vec<[f64; 4]> = vec![[0.0, 0.5, fast, 0.0]];
+        let mut t = 0.5;
+        let mut cur = fast;
+        let mut plan = Vec::new();
+        for _ in 0..4 {
+            plan.push(slow);
+            plan.push(fast);
+        }
+        plan.push(med);
+        plan.push(slow);
+        for v in plan {
+            moves.push([t, acc_t, cur, (v - cur) / acc_t]);
+            t += acc_t;
+            moves.push([t, seg, v, 0.0]);
+            t += seg;
+            cur = v;
+        }
+        let n = (t / dt) as usize;
+        let mut q = fast;
+        let mut samples = Vec::with_capacity(n);
+        for i in 0..n {
+            let ti = (i as f64) * dt;
+            let m = moves
+                .iter()
+                .find(|m| ti >= m[0] && ti < m[0] + m[1])
+                .unwrap();
+            let v = m[2] + m[3] * (ti - m[0]);
+            q += (dt / true_tau) * (v - q);
+            samples.push([ti, -1000.0 * q]); // negative strain-gauge polarity!
+        }
+
+        let sr = solve_pa_step_response_in_process(
+            samples, moves, 0.01, 0.002, 0.015, 0, true, false,
+        )
+        .unwrap();
+        assert_eq!(sr.status, "ok");
+        assert_eq!(sr.force_sign, Some(-1));
+        let tau = sr.overall_tau.unwrap();
+        assert!(
+            (tau - true_tau).abs() < 0.005,
+            "expected tau ~{true_tau}, got {tau}"
+        );
+
+        // Verify PA_CAL_STATIC per-material scaling (PLA 0.4 mm -> x1.34; 0.8 mm -> x1.00)
+        let eval_pla = evaluate_pa_cal_static_result(tau, &[tau, tau + 0.004], "PLA", 0.4, 0.01, 0.15, 0.05);
+        assert!(eval_pla.plausible);
+        assert!((eval_pla.scale - 1.34).abs() < 1e-9);
+        assert!((eval_pla.scaled_pa - round_n(tau * 1.34, 4)).abs() < 1e-9);
+        let eval_08 = evaluate_pa_cal_static_result(tau, &[tau], "PLA", 0.8, 0.01, 0.15, 0.05);
+        assert!((eval_08.scale - 1.00).abs() < 1e-9);
+
+        // 2. Bayesian search_overshoot + simulation correction
+        let obs: Vec<(f64, bool)> = [0.03, 0.08, 0.05, 0.06, 0.052, 0.056, 0.054]
+            .iter()
+            .map(|&pa| (pa, pa > 0.055))
+            .collect();
+        let ov_res = finalize_pa_overshoot_search(
+            0.0,
+            1.0,
+            &obs,
+            0.04,
+            0.01,
+            2.0 / FILAMENT_AREA_175,
+            10.0 / FILAMENT_AREA_175,
+            80.0,
+            false,
+        )
+        .unwrap();
+        assert!((ov_res.detected_pa - 0.055).abs() < 0.008);
+        assert!(ov_res.corrected_pa <= ov_res.detected_pa);
+    }
+
+    // ---- 4. Nozzle-Cam Vision Calibration, Fused PA Math & Belt Tensioners -
+
+    struct SyntheticCamSource {
+        frames: VecDeque<RgbImage>,
+    }
+
+    impl NozzleCamFrameSource for SyntheticCamSource {
+        fn capture_rgb_at(
+            &mut self,
+            _bed_x: f64,
+            _bed_y: f64,
+            _z_mm: f64,
+            _opts: &CaptureOptions,
+            _out_jpeg_path: Option<&Path>,
+        ) -> Result<RgbImage, String> {
+            self.frames
+                .pop_front()
+                .ok_or_else(|| "no synthetic frame queued".into())
+        }
+    }
+
+    fn paint_disc(img: &mut RgbImage, cx: f64, cy: f64, r: f64, rgb: [u8; 3]) {
+        let x0 = ((cx - r - 1.0).max(0.0)) as usize;
+        let x1 = ((cx + r + 1.0).min((img.width - 1) as f64)) as usize;
+        let y0 = ((cy - r - 1.0).max(0.0)) as usize;
+        let y1 = ((cy + r + 1.0).min((img.height - 1) as f64)) as usize;
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                let dx = (x as f64) - cx;
+                let dy = (y as f64) - cy;
+                if dx * dx + dy * dy <= r * r {
+                    let idx = (y * img.width + x) * 3;
+                    img.data[idx..idx + 3].copy_from_slice(&rgb);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nozzle_cam_fused_pa_planning_pf2_gpio_power_gate_and_offset_cal() {
+        // 1. Sensor-fusion PA sweep planning (0.4 mm PLA, load-cell flow cap = 24 mm^3/s,
+        //    load-cell PA raw = 0.033 -> prior = 0.033 * 1.34 = 0.04422)
+        let plan = plan_fused_pa_sweep(
+            PaMode::Nested,
+            0.4,
+            "PLA",
+            7,
+            Some(0.033),
+            Some(24.0),
+            None,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(plan.pas.len(), 7);
+        assert!((plan.prior_scale.unwrap() - 1.34).abs() < 1e-9);
+        let mid_pa = plan.pas[3];
+        assert!((mid_pa - 0.0442).abs() < 0.002);
+        assert!((45.0..=95.0).contains(&plan.print_speed_mm_s));
+
+        // 2. Verify PF2 (gpio162) RAII power-off + in-process 2-dot offset calibration!
+        let dir = temp_test_dir("nozzlecam");
+        let gpio_file = dir.join("gpio162_value");
+        fs::write(&gpio_file, b"1\n").unwrap();
+
+        let mut cfg = K2NozzleCamConfig::default();
+        cfg.gpio_value_path = gpio_file.clone();
+        cfg.output_dir = dir.join("out");
+        cfg.offset_x = 0.0;
+        cfg.offset_y = -20.0;
+        let mut cam_drv = K2NozzleCamDriver::new(cfg);
+
+        // Render two bright white 6.0 mm spaced dots at 50 px/mm (300 px apart) shifted by
+        // (+25 px, -40 px) -> true offset from initial (0, -20) is (+0.50 mm, -20.80 mm)!
+        let mut dot_img = RgbImage::new(640, 480, [32, 30, 28]);
+        // Center is (320, 240); place midpoint at (320 + 25, 240 + 40) = (345, 280)
+        paint_disc(&mut dot_img, 345.0 - 150.0, 280.0, 32.0, [235, 232, 226]);
+        paint_disc(&mut dot_img, 345.0 + 150.0, 280.0, 32.0, [235, 232, 226]);
+
+        let mut src = SyntheticCamSource {
+            frames: VecDeque::from([dot_img]),
+        };
+        let off_res = cam_drv
+            .calibrate_offset(&mut src, (175.0, 175.0), 6.0, Some(12.0), None)
+            .unwrap();
+        assert!(off_res.ok, "offset cal failed: {:?}", off_res.reason);
+        assert!((off_res.px_per_mm - 50.0).abs() < 1.0);
+        // PF2 GPIO must automatically return to "1" (OFF) after calibrate_offset drops guard!
+        assert_eq!(fs::read_to_string(&gpio_file).unwrap().trim(), "1");
+
+        // 3. Verify NOZZLE_CAM_FOCUS_SWEEP picks sharpest focal Z height directly via k2vision::calib
+        let mut sharp_frame = RgbImage::new(240, 180, [36, 34, 32]);
+        paint_disc(&mut sharp_frame, 120.0, 90.0, 42.0, [235, 232, 224]);
+        let blur_frame = |src: &RgbImage, rad: usize| -> RgbImage {
+            let l = src.to_luma().box_blur(rad);
+            let mut data = Vec::with_capacity(src.width * src.height * 3);
+            for &v in &l.data {
+                let u = v.clamp(0.0, 255.0) as u8;
+                data.extend_from_slice(&[u, u, u]);
+            }
+            RgbImage {
+                width: src.width,
+                height: src.height,
+                data,
+            }
+        };
+        let mut focus_src = SyntheticCamSource {
+            frames: VecDeque::from([
+                blur_frame(&sharp_frame, 4),
+                sharp_frame.clone(),
+                blur_frame(&sharp_frame, 6),
+            ]),
+        };
+        let focus_res = cam_drv
+            .focus_sweep(&mut focus_src, 175.0, 175.0, &[8.0, 12.0, 16.0], None)
+            .unwrap();
+        assert!(focus_res.ok);
+        assert_eq!(focus_res.best_z_mm, 12.0);
+        assert_eq!(fs::read_to_string(&gpio_file).unwrap().trim(), "1");
+
+        // 4. Verify sensor-fusion agreement classification ("strong" vs "divergent")
+        let dummy_sweep = PaSweepResult {
+            ok: true,
+            reason: None,
+            best_pa: 0.0442,
+            zero_crossing_pa: Some(0.0442),
+            min_score_pa: Some(0.0440),
+            confidence: 0.92,
+            bulge_correlation: -0.96,
+            candidates: Vec::new(),
+        };
+        let diag_strong =
+            evaluate_optical_squish_and_fusion(&dummy_sweep, 0.4, 1.0, Some(0.033));
+        assert_eq!(diag_strong.sensor_agreement.as_deref(), Some("strong"));
+        assert!((diag_strong.empirical_scale.unwrap() - 1.339).abs() < 0.01);
+
+        let diag_div = evaluate_optical_squish_and_fusion(&dummy_sweep, 0.4, 1.0, Some(0.012));
+        assert_eq!(diag_div.sensor_agreement.as_deref(), Some("divergent"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[derive(Clone, Copy)]
+    struct AxisMockState {
+        place: u32,
+        adc: u32,
+        idle_adc: u32,
+        full_adc: u32,
+    }
+
+    struct MockBeltBus {
+        x: AxisMockState,
+        y: AxisMockState,
+        homed: String,
+        pos: [f64; 3],
+        purge_safe_y: Option<f64>,
+        has_maint: bool,
+        scripts: Vec<String>,
+        pauses: Vec<f64>,
+    }
+
+    impl MockBeltBus {
+        fn new() -> Self {
+            Self {
+                x: AxisMockState {
+                    place: 100,
+                    adc: 1120,
+                    idle_adc: 1400,
+                    full_adc: 1600,
+                },
+                y: AxisMockState {
+                    place: 80,
+                    adc: 1200,
+                    idle_adc: 1400,
+                    full_adc: 1600,
+                },
+                homed: "z".into(), // XY intentionally unhomed, Z homed at low Z=2.0
+                pos: [10.0, 15.0, 2.0],
+                purge_safe_y: Some(325.0),
+                has_maint: true,
+                scripts: Vec::new(),
+                pauses: Vec::new(),
+            }
+        }
+
+        fn state_mut(&mut self, addr: u8) -> &mut AxisMockState {
+            if addr == TENSIONER_ADDR_Y {
+                &mut self.y
+            } else {
+                &mut self.x
+            }
+        }
+    }
+
+    impl BeltTensionBusBackend for MockBeltBus {
+        fn xfer_frame(
+            &mut self,
+            addr: u8,
+            tx_frame: &[u8],
+            _is_read: bool,
+        ) -> Result<Vec<u8>, String> {
+            let func = tx_frame[4];
+            let mut reply_payload = vec![0x00, func];
+            let st = self.state_mut(addr);
+            match func {
+                belt_tension_proto::FUNC_VERSION => {
+                    reply_payload.extend_from_slice(&[0x01, 0x02, 0x01, 0x05]);
+                }
+                belt_tension_proto::FUNC_READ_FLASH => {
+                    reply_payload.push(3);
+                    reply_payload.extend_from_slice(&st.place.to_be_bytes());
+                    reply_payload.extend_from_slice(&st.idle_adc.to_be_bytes());
+                    reply_payload.extend_from_slice(&st.full_adc.to_be_bytes());
+                }
+                belt_tension_proto::FUNC_WRITE_FLASH => {
+                    st.place = u32::from_be_bytes([
+                        tx_frame[6],
+                        tx_frame[7],
+                        tx_frame[8],
+                        tx_frame[9],
+                    ]);
+                    st.idle_adc = u32::from_be_bytes([
+                        tx_frame[10],
+                        tx_frame[11],
+                        tx_frame[12],
+                        tx_frame[13],
+                    ]);
+                    st.full_adc = u32::from_be_bytes([
+                        tx_frame[14],
+                        tx_frame[15],
+                        tx_frame[16],
+                        tx_frame[17],
+                    ]);
+                    reply_payload.extend_from_slice(&tx_frame[5..18]);
+                }
+                belt_tension_proto::FUNC_READ_ADC => {
+                    reply_payload.extend_from_slice(&st.adc.to_be_bytes());
+                }
+                belt_tension_proto::FUNC_MOVE => {
+                    let tighten = tx_frame[5] != 0;
+                    let steps = u32::from_be_bytes([
+                        tx_frame[6],
+                        tx_frame[7],
+                        tx_frame[8],
+                        tx_frame[9],
+                    ]);
+                    if tighten {
+                        st.adc = st.adc.saturating_add(steps * 25);
+                    } else {
+                        st.adc = st.adc.saturating_sub(steps * 25);
+                    }
+                    reply_payload.push(tx_frame[5]);
+                    reply_payload.extend_from_slice(&steps.to_be_bytes());
+                }
+                _ => {}
+            }
+            build_frame(addr, &reply_payload)
+        }
+        fn pause_seconds(&mut self, seconds: f64) {
+            self.pauses.push(seconds);
+        }
+        fn run_gcode_script(&mut self, script: &str) -> Result<(), String> {
+            if script == "G28 X Y" {
+                self.homed = "xyz".into();
+            } else if script == "G1 Z10 F600" {
+                self.pos[2] = 10.0;
+            }
+            self.scripts.push(script.to_string());
+            Ok(())
+        }
+        fn homed_axes(&self) -> &str {
+            &self.homed
+        }
+        fn toolhead_position(&self) -> [f64; 3] {
+            self.pos
+        }
+        fn cfs_purge_safe_y(&self) -> Option<f64> {
+            self.purge_safe_y
+        }
+        fn has_hark_maintenance(&self) -> bool {
+            self.has_maint
+        }
+    }
+
+    #[test]
+    fn belt_tension_rs485_fit_safety_park_move_and_calibrate() {
+        // idle_adc=1400 -> 140 N, full_adc=1600 -> 160 N (10 ADC counts/N)
+        let fit = belt_tension_fit(1400, 1600, 140.0, 160.0).unwrap();
+        assert!((belt_tension_from_adc(1100, fit) - 110.0).abs() < 1e-9);
+        assert_eq!(belt_next_move(140.0, 139.0, 1, 0.02), Some(0)); // within 2% -> 0 steps
+        assert_eq!(belt_next_move(140.0, 100.0, 201, 0.02), None); // >200 attempts -> None
+
+        // 1. Verify safety sequence in auto_tension: G28 X Y -> G90 -> G1 Z10 -> rear-center park
+        //    bounded by cfs_purge_safe_y (min(350-20=330, 325) = 325.0) BEFORE any FORCE_MOVE,
+        //    0.3s pause after MOTOR_STALL_MODE DATA=2, final XY disable, and MAINTENANCE_DONE!
+        let mut bus = MockBeltBus::new();
+        let mut drv = K2BeltTensionDriver::new(K2BeltTensionConfig::default());
+        assert!(drv.auto_tension(&mut bus, &[BeltAxis::X], None, false).is_err());
+
+        let out = drv
+            .auto_tension(&mut bus, &[BeltAxis::X, BeltAxis::Y], Some(140.0), true)
+            .unwrap();
+        assert_eq!(out.len(), 2);
+        assert!(out[0].1 >= 140.0 * 0.98 && out[1].1 >= 140.0 * 0.98);
+        assert_eq!(bus.scripts[0], "G28 X Y");
+        assert_eq!(bus.scripts[1], "G90");
+        assert_eq!(bus.scripts[2], "G1 Z10 F600");
+        assert_eq!(bus.scripts[3], "G1 X175.0 Y325.0 F6000\nM400");
+        assert!(bus.scripts[4].contains("SET_STEPPER_ENABLE STEPPER=stepper_x ENABLE=0"));
+        // Verify 0.3s settle pauses occurred after MOTOR_STALL_MODE DATA=2 (4 settle cycles for X+Y)
+        let stall_pauses = bus
+            .pauses
+            .iter()
+            .filter(|&&p| (p - 0.3).abs() < 1e-9)
+            .count();
+        assert_eq!(stall_pauses, 4);
+        // Verify final scripts include post-tighten XY disable + MAINTENANCE_DONE
+        let n_sc = bus.scripts.len();
+        assert!(bus.scripts[n_sc - 2].contains("SET_STEPPER_ENABLE STEPPER=stepper_y ENABLE=0"));
+        assert_eq!(bus.scripts[n_sc - 1], "MAINTENANCE_DONE ITEM=belt_tensioning");
+
+        // 2. Verify cmd_belt_tension_move (tighten + loosen clamping place >= 0 without underflow)
+        assert!(drv
+            .cmd_belt_tension_move(&mut bus, BeltAxis::X, 10, true, false)
+            .is_err());
+        assert!(drv
+            .cmd_belt_tension_move(&mut bus, BeltAxis::X, 2500, true, true)
+            .is_err());
+        let (moved, upd, msgs) = drv
+            .cmd_belt_tension_move(&mut bus, BeltAxis::X, 4, true, true)
+            .unwrap();
+        assert_eq!(moved, Some(4));
+        assert!(msgs[0].contains("moved 4 steps tighter"));
+        assert!(upd.place > 100);
+        // Loosening by more than current place clamps cleanly to 0
+        bus.x.place = 3;
+        let (_, upd_zero, _) = drv
+            .cmd_belt_tension_move(&mut bus, BeltAxis::X, 10, false, true)
+            .unwrap();
+        assert_eq!(upd_zero.place, 0);
+
+        // 3. Verify cmd_belt_tension_calibrate (STEP=0 zero place, STEP=1 idle_adc, STEP=2 full_adc)
+        bus.y.place = 55;
+        let m0 = drv
+            .cmd_belt_tension_calibrate(&mut bus, BeltAxis::Y, 0, None, true)
+            .unwrap();
+        assert!(m0.contains("slider position zeroed"));
+        assert_eq!(bus.y.place, 0);
+
+        bus.y.adc = 1412;
+        let m1 = drv
+            .cmd_belt_tension_calibrate(&mut bus, BeltAxis::Y, 1, Some(140.0), true)
+            .unwrap();
+        assert!(m1.contains("ADC 1412 recorded for 140 N (point 1"));
+        assert_eq!(bus.y.idle_adc, 1412);
+
+        bus.y.adc = 1618;
+        let m2 = drv
+            .cmd_belt_tension_calibrate(&mut bus, BeltAxis::Y, 2, Some(160.0), true)
+            .unwrap();
+        assert!(m2.contains("ADC 1618 recorded for 160 N (point 2"));
+        assert_eq!(bus.y.full_adc, 1618);
+
+        let status_lines = drv.cmd_belt_tension_status(&mut bus).unwrap();
+        assert_eq!(status_lines.len(), 2);
+        assert!(status_lines[1].contains("Y belt:"));
+    }
+}

@@ -21,7 +21,9 @@
 
       # Workspace crates cross-compiled into a single static ARMv7 Cortex-A7 musl
       # multi-call binary (k2bin) and ARMv7 glibc CFFI shared libraries:
-      #   k2bin     -> Multi-call static ARMv7 musl binary dispatching all 6 tools via argv[0]
+      #   k2bin     -> Multi-call static ARMv7 musl binary dispatching all tools via argv[0]
+      #   k2init    -> Pure-Rust PID-1 supervisor & service control (s6-svscan, s6-svc, s6-svstat, systemctl)
+      #   k2klippy  -> Pure-Rust Klipper host daemon
       #   k2busd    -> RS485 motor/CFS daemon & background poller (/dev/ttyS5)
       #   k2cam     -> V4L2 H.264 -> WebRTC WHEP camera daemon
       #   k2gcode   -> Streaming G-code object preprocessor & metadata/thumbnail extractor
@@ -31,7 +33,7 @@
       #   k2chelper -> Pure-Rust replacement for Klipper chelper/c_helper.so (.so)
       #   k2fast    -> CPU1 CFFI motion, arc, bed-mesh & lookahead accelerator (.so)
       #   k2prtouch -> CPU1 CFFI PRTouch strain-gauge & LIS2DW accelerator (.so)
-      k2RustBinCrates = [ "k2busd" "k2cam" "k2gcode" "k2pa" "k2raker" "k2vision" ];
+      k2RustBinCrates = [ "k2busd" "k2cam" "k2gcode" "k2init" "k2klippy" "k2pa" "k2raker" "k2vision" ];
       k2RustLibCrates = [ "k2chelper" "k2fast" "k2prtouch" ];
       k2RustCrates = [ "k2bin" ] ++ k2RustBinCrates ++ k2RustLibCrates;
       workspaceVersion = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).workspace.package.version;
@@ -107,6 +109,12 @@
                 [
                   ./Cargo.toml
                   ./Cargo.lock
+                  ./k2-extras/hark_orca_ids.json
+                ]
+                ++ pkgs.lib.optionals includeTests [
+                  (noBytecode ./config)
+                  ./tools/pa/pa_cal.cfg
+                  (noBytecode ./os/etc/helixscreen)
                 ]
                 ++ pkgs.lib.concatMap
                   (name:
@@ -275,14 +283,16 @@
               runHook preInstall
               mkdir -p "$out"
               cp -r dist/. "$out/"
-              cp ${./os/etc/mainsail-meta/.version} "$out/.version"
-              cp ${./os/etc/mainsail-meta/release_info.json} "$out/release_info.json"
               chmod -R u+w "$out"
               find "$out" -type f \( \
                 -name "*.html" -o -name "*.js" -o -name "*.mjs" -o -name "*.css" \
                 -o -name "*.json" -o -name "*.svg" -o -name "*.wasm" -o -name "*.txt" \
                 -o -name "*.xml" -o -name "*.webmanifest" \
-              \) -exec gzip -9 -k -n {} +
+              \) -exec gzip -9 -f -n {} +
+              cp ${./os/etc/mainsail-meta/.version} "$out/.version"
+              cp ${./os/etc/mainsail-meta/release_info.json} "$out/release_info.json"
+              chmod u+w "$out/.version" "$out/release_info.json"
+              gzip -9 -f -k -n "$out/release_info.json"
               runHook postInstall
             '';
           };
@@ -311,33 +321,31 @@
               python3 tools/assemble.py \
                 --source-root "$PWD" \
                 --out "$out" \
-                --c-helper "${c-helper}/lib/c_helper.so" \
+                --no-python-klippy \
                 --bins-dir "${k2-bins}/bin" \
-                --libs-dir "${k2-bins}/lib" \
                 --mainsail "${mainsail}"
 
               for f in \
                 k2bin/k2bin \
-                k2busd/k2busd \
+                k2klippy/k2klippy \
+                k2init/k2init \
+                k2raker/k2raker \
                 k2cam/k2cam \
+                k2busd/k2busd \
                 k2gcode/k2gcode \
                 k2pa/k2pa \
-                k2raker/k2raker \
-                k2vision/k2vision \
-                k2fast/libk2fast.so \
-                k2prtouch/libk2prtouch.so \
-                klippy/chelper/c_helper.so; do
+                k2vision/k2vision; do
                 if [ ! -x "$out/$f" ]; then
                   echo "FAIL: bundle/$f missing or not executable" >&2
                   exit 1
                 fi
               done
-              if [ ! -f "$out/mainsail/index.html" ] || [ ! -f "$out/mainsail/index.html.gz" ]; then
-                echo "FAIL: bundle/mainsail/index.html(.gz) missing" >&2
+              if [ ! -f "$out/mainsail/index.html.gz" ] || [ -f "$out/mainsail/index.html" ]; then
+                echo "FAIL: bundle/mainsail/index.html.gz missing or uncompressed duplicate remained" >&2
                 exit 1
               fi
-              if compgen -G "$out/klippy/chelper/*.[ch]" >/dev/null; then
-                echo "FAIL: dead chelper C sources remained in runtime bundle" >&2
+              if [ -e "$out/klippy" ] || [ -e "$out/k2fast" ] || [ -e "$out/k2prtouch" ]; then
+                echo "FAIL: Python klippy or CFFI .so directories remained in zero-Python runtime bundle" >&2
                 exit 1
               fi
               runHook postInstall
@@ -356,7 +364,7 @@
           };
 
           # Declarative Nix-built ARMv7 zstd SquashFS OS
-          # (BusyBox + s6-svscan + Dropbear + k2raker + Python 3.12 + HelixScreen + K2-OpenKlipper).
+          # (BusyBox + pure-Rust k2init/k2klippy/k2raker/k2cam/k2busd + Dropbear + HelixScreen; zero Python).
           rootfs-k2plus = import ./nix/rootfs-k2plus.nix {
             inherit pkgs bundle helixscreen;
           };
@@ -417,6 +425,7 @@
 
             installPhase = ''
               runHook preInstall
+              install -Dm755 "target/debug/k2bin" "$out/bin/k2bin"
               for bin in ${pkgs.lib.concatStringsSep " " k2RustBinCrates}; do
                 install -Dm755 "target/debug/$bin" "$out/bin/$bin"
               done
@@ -475,9 +484,8 @@
             cp -r ${helpers.cleanTree ./docs} "$TMPDIR/tree/docs"
             chmod -R u+w "$TMPDIR/tree"
 
-            cc -O2 -Wall -Wextra -Werror \
-              -o "$TMPDIR/tree/os/bin/systemctl" \
-              "$TMPDIR/tree/os/src/systemctl.c"
+            mkdir -p "$TMPDIR/tree/os/bin"
+            ln -sfn "${rust-tests}/bin/k2bin" "$TMPDIR/tree/os/bin/systemctl"
 
             cd "$TMPDIR/tree"
             python3 -m unittest discover -s tests -v
@@ -506,8 +514,7 @@
               ${./os/s6/services/moonraker/run} \
               ${./os/s6/services/net-eth0/run} \
               ${./os/s6/services/net-wlan0/run} \
-              ${./os/s6/services/ntpd/run} \
-              ${./os/s6/services/tune-irq/run}
+              ${./os/s6/services/ntpd/run}
             touch "$out"
           '';
         }

@@ -7,6 +7,8 @@ members = [
   "k2chelper",
   "k2fast",
   "k2gcode",
+  "k2init",
+  "k2klippy",
   "k2pa",
   "k2prtouch",
   "k2raker",

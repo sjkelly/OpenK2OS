@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, UNIX_EPOCH};
 
+use flate2::read::GzDecoder;
 use memchr::memmem;
 use serde_json::{json, Value};
 
@@ -22,8 +23,12 @@ use crate::{RpcError, RpcResult};
 const MAX_HEADER_BYTES: usize = 32 * 1024;
 /// Maximum buffered JSON / form request body size for non-streaming REST calls (4 MiB).
 const MAX_JSON_BODY_BYTES: u64 = 4 * 1024 * 1024;
-/// Streaming I/O chunk size for multipart uploads and Range downloads (64 KiB).
+/// Streaming I/O chunk size for multipart uploads and fallback reads (64 KiB).
 const STREAM_CHUNK_BYTES: usize = 64 * 1024;
+/// Threshold (`256 KiB`) at which downloaded files drop cold page-cache pages via `POSIX_FADV_DONTNEED`.
+const DONTNEED_THRESHOLD_BYTES: u64 = 256 * 1024;
+/// Maximum decompressed payload size for transparent `.gz`-only UI gunzip fallback (32 MiB).
+const MAX_GUNZIP_UI_BYTES: u64 = 32 * 1024 * 1024;
 /// Maximum concurrent HTTP/WS TCP client threads.
 const MAX_HTTP_CLIENTS: usize = 96;
 /// Stack size for HTTP client worker threads (256 KiB).
@@ -1969,6 +1974,7 @@ fn handle_streaming_upload(
         let _ = send_json_error(fd, stop_fd, &err, cors, true);
         return true;
     }
+    advise_dontneed(tf.as_raw_fd());
     drop(tf);
 
     let filename = multipart_filename
@@ -2256,10 +2262,104 @@ fn handle_streaming_download(
         return Ok(());
     }
 
-    if start > 0 {
-        file.seek(SeekFrom::Start(start))?;
+    let stream_res = sendfile_range_blocking(fd, stop_fd, &mut file, start, send_len);
+    if total_size >= DONTNEED_THRESHOLD_BYTES {
+        advise_dontneed(file.as_raw_fd());
     }
-    let mut rem = send_len;
+    stream_res
+}
+
+/// Best-effort `posix_fadvise(..., POSIX_FADV_DONTNEED)` so large streaming file uploads
+/// and downloads never evict resident `k2bin` / `helix-screen` pages on 512 MiB ARMv7.
+#[inline]
+fn advise_dontneed(fd: RawFd) {
+    unsafe {
+        let _ = libc::posix_fadvise(fd, 0, 0, libc::POSIX_FADV_DONTNEED);
+    }
+}
+
+/// Zero-copy `sendfile(2)` byte-range streamer onto non-blocking TCP socket `out_fd`
+/// with `EINTR` retry, `poll(POLLOUT)` backpressure handling, 32-bit `size_t`/`off_t` safety,
+/// and seamless userspace `read`+`write` fallback if `sendfile` returns `EINVAL`/`ENOSYS`.
+fn sendfile_range_blocking(
+    out_fd: RawFd,
+    stop_fd: RawFd,
+    file: &mut File,
+    start: u64,
+    len: u64,
+) -> io::Result<()> {
+    if len == 0 {
+        return Ok(());
+    }
+    let in_fd = file.as_raw_fd();
+    let mut cur_off = start;
+    let mut rem = len;
+
+    while rem > 0 {
+        let Ok(mut off_arg) = libc::off_t::try_from(cur_off) else {
+            return pread_fallback_blocking(out_fd, stop_fd, file, cur_off, rem);
+        };
+        let chunk = rem.min(16 * 1024 * 1024) as libc::size_t;
+        let n = unsafe { libc::sendfile(out_fd, in_fd, &mut off_arg, chunk) };
+        if n > 0 {
+            let sent = n as u64;
+            cur_off = cur_off.saturating_add(sent);
+            rem = rem.saturating_sub(sent);
+            continue;
+        }
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "file shrunk during sendfile streaming",
+            ));
+        }
+        let err = io::Error::last_os_error();
+        let raw = err.raw_os_error().unwrap_or(0);
+        if raw == libc::EINTR {
+            continue;
+        }
+        if raw == libc::EINVAL || raw == libc::ENOSYS || raw == libc::EOPNOTSUPP {
+            return pread_fallback_blocking(out_fd, stop_fd, file, cur_off, rem);
+        }
+        if raw == libc::EAGAIN || raw == libc::EWOULDBLOCK {
+            let mut pfds = [
+                libc::pollfd {
+                    fd: out_fd,
+                    events: libc::POLLOUT,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: stop_fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            let nfds: libc::nfds_t = if stop_fd >= 0 { 2 } else { 1 };
+            let rc = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, 30_000) };
+            if rc <= 0 {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "sendfile timeout"));
+            }
+            if stop_fd >= 0 && (pfds[1].revents & libc::POLLIN) != 0 {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "shutting down"));
+            }
+            if (pfds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "peer closed"));
+            }
+            continue;
+        }
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn pread_fallback_blocking(
+    out_fd: RawFd,
+    stop_fd: RawFd,
+    file: &mut File,
+    start: u64,
+    mut rem: u64,
+) -> io::Result<()> {
+    file.seek(SeekFrom::Start(start))?;
     let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
     while rem > 0 {
         let want = (buf.len() as u64).min(rem) as usize;
@@ -2270,7 +2370,7 @@ fn handle_streaming_download(
                 "file shrunk during streaming download",
             ));
         }
-        write_all_blocking(fd, stop_fd, &buf[..n])?;
+        write_all_blocking(out_fd, stop_fd, &buf[..n])?;
         rem -= n as u64;
     }
     Ok(())
@@ -2423,10 +2523,66 @@ pub fn accepts_gzip(accept_enc: Option<&str>) -> bool {
     false
 }
 
+struct ResolvedUiAsset {
+    /// Logical (uncompressed) path used for MIME type & Cache-Control rules.
+    logical_path: PathBuf,
+    /// Relative logical path inside `ui_dir` (e.g. `"index.html"`, `"assets/app.js"`).
+    rel_path: String,
+    /// Canonicalized uncompressed file path when `<logical_path>` exists on disk.
+    raw_file: Option<PathBuf>,
+    /// Canonicalized `.gz` file path when `<logical_path>.gz` exists on disk.
+    gz_file: Option<PathBuf>,
+}
+
 enum UiResolveOutcome {
     Forbidden,
     NotFound,
-    Found { path: PathBuf, rel_path: String },
+    Found(ResolvedUiAsset),
+}
+
+fn probe_ui_asset(
+    canon_root: &Path,
+    logical_cand: &Path,
+    rel_path: String,
+) -> Result<Option<ResolvedUiAsset>, UiResolveOutcome> {
+    let mut raw_file = None;
+    if logical_cand.is_file() {
+        let canon = fs::canonicalize(logical_cand).map_err(|_| UiResolveOutcome::NotFound)?;
+        if !canon.starts_with(canon_root) {
+            return Err(UiResolveOutcome::Forbidden);
+        }
+        raw_file = Some(canon);
+    }
+
+    let mut gz_file = None;
+    let already_gz = logical_cand
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("gz"))
+        .unwrap_or(false);
+    if !already_gz {
+        let mut gz_os = logical_cand.as_os_str().to_os_string();
+        gz_os.push(".gz");
+        let gz_cand = PathBuf::from(gz_os);
+        if gz_cand.is_file() {
+            let canon_gz = fs::canonicalize(&gz_cand).map_err(|_| UiResolveOutcome::NotFound)?;
+            if !canon_gz.starts_with(canon_root) {
+                return Err(UiResolveOutcome::Forbidden);
+            }
+            gz_file = Some(canon_gz);
+        }
+    }
+
+    if raw_file.is_none() && gz_file.is_none() {
+        Ok(None)
+    } else {
+        Ok(Some(ResolvedUiAsset {
+            logical_path: logical_cand.to_path_buf(),
+            rel_path,
+            raw_file,
+            gz_file,
+        }))
+    }
 }
 
 fn resolve_static_ui_target(ui_dir: &Path, raw_path: &str) -> UiResolveOutcome {
@@ -2455,24 +2611,12 @@ fn resolve_static_ui_target(ui_dir: &Path, raw_path: &str) -> UiResolveOutcome {
     }
 
     let canon_root = fs::canonicalize(ui_dir).unwrap_or_else(|_| ui_dir.to_path_buf());
-    let check_inside_root = |cand: &Path| -> Result<PathBuf, UiResolveOutcome> {
-        let canon = fs::canonicalize(cand).map_err(|_| UiResolveOutcome::NotFound)?;
-        if !canon.starts_with(&canon_root) {
-            return Err(UiResolveOutcome::Forbidden);
-        }
-        Ok(canon)
-    };
 
     if clean_segs.is_empty() {
         let idx = ui_dir.join("index.html");
-        if !idx.is_file() {
-            return UiResolveOutcome::NotFound;
-        }
-        return match check_inside_root(&idx) {
-            Ok(p) => UiResolveOutcome::Found {
-                path: p,
-                rel_path: "index.html".to_string(),
-            },
+        return match probe_ui_asset(&canon_root, &idx, "index.html".to_string()) {
+            Ok(Some(asset)) => UiResolveOutcome::Found(asset),
+            Ok(None) => UiResolveOutcome::NotFound,
             Err(out) => out,
         };
     }
@@ -2480,42 +2624,32 @@ fn resolve_static_ui_target(ui_dir: &Path, raw_path: &str) -> UiResolveOutcome {
     let candidate = clean_segs
         .iter()
         .fold(ui_dir.to_path_buf(), |acc, s| acc.join(s));
-    if candidate.is_file() {
-        return match check_inside_root(&candidate) {
-            Ok(p) => UiResolveOutcome::Found {
-                path: p,
-                rel_path: clean_segs.join("/"),
-            },
-            Err(out) => out,
-        };
+    let joined_rel = clean_segs.join("/");
+    match probe_ui_asset(&canon_root, &candidate, joined_rel.clone()) {
+        Ok(Some(asset)) => return UiResolveOutcome::Found(asset),
+        Ok(None) => {}
+        Err(out) => return out,
     }
+
     if candidate.is_dir() {
         let dir_idx = candidate.join("index.html");
-        if dir_idx.is_file() {
-            return match check_inside_root(&dir_idx) {
-                Ok(p) => UiResolveOutcome::Found {
-                    path: p,
-                    rel_path: format!("{}/index.html", clean_segs.join("/")),
-                },
-                Err(out) => out,
-            };
+        match probe_ui_asset(&canon_root, &dir_idx, format!("{joined_rel}/index.html")) {
+            Ok(Some(asset)) => return UiResolveOutcome::Found(asset),
+            Ok(None) => {}
+            Err(out) => return out,
         }
     }
 
     // SPA fallback: routes whose last segment has no `.ext` (e.g. `/files`, `/history`, `/settings`)
-    // fall back to `index.html`; missing assets with an extension (e.g. `/assets/missing.js`) -> 404.
+    // fall back to `index.html` (or `index.html.gz`); missing `.ext` assets -> 404.
     let last_seg = clean_segs.last().map(String::as_str).unwrap_or("");
     if !last_seg.contains('.') {
         let idx = ui_dir.join("index.html");
-        if idx.is_file() {
-            return match check_inside_root(&idx) {
-                Ok(p) => UiResolveOutcome::Found {
-                    path: p,
-                    rel_path: "index.html".to_string(),
-                },
-                Err(out) => out,
-            };
-        }
+        return match probe_ui_asset(&canon_root, &idx, "index.html".to_string()) {
+            Ok(Some(asset)) => UiResolveOutcome::Found(asset),
+            Ok(None) => UiResolveOutcome::NotFound,
+            Err(out) => out,
+        };
     }
 
     UiResolveOutcome::NotFound
@@ -2529,7 +2663,7 @@ fn handle_static_ui(
     cors: &CorsHeaders,
 ) -> io::Result<()> {
     let is_head = hdrs.method == "HEAD";
-    let (resolved_path, rel_path) = match resolve_static_ui_target(ui_dir, &hdrs.path) {
+    let asset = match resolve_static_ui_target(ui_dir, &hdrs.path) {
         UiResolveOutcome::Forbidden => {
             return send_http_response(
                 fd,
@@ -2556,11 +2690,12 @@ fn handle_static_ui(
                 b"Not Found",
             );
         }
-        UiResolveOutcome::Found { path, rel_path } => (path, rel_path),
+        UiResolveOutcome::Found(a) => a,
     };
 
-    let content_type = guess_ui_content_type(&resolved_path);
-    let fname = resolved_path
+    let content_type = guess_ui_content_type(&asset.logical_path);
+    let fname = asset
+        .logical_path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("");
@@ -2569,21 +2704,186 @@ fn handle_static_ui(
         "index.html" | "config.json" | ".version" | "release_info.json"
     ) {
         "no-store, no-cache, must-revalidate"
-    } else if rel_path.starts_with("assets/") || rel_path.starts_with("fonts/") {
+    } else if asset.rel_path.starts_with("assets/") || asset.rel_path.starts_with("fonts/") {
         "public, max-age=31536000, immutable"
     } else {
         "public, max-age=3600"
     };
 
-    let mut gz_os = resolved_path.as_os_str().to_os_string();
-    gz_os.push(".gz");
-    let gz_path = PathBuf::from(gz_os);
-    let gz_exists = gz_path.is_file();
-    let use_gzip =
-        gz_exists && hdrs.header("range").is_none() && accepts_gzip(hdrs.header("accept-encoding"));
+    let gz_exists = asset.gz_file.is_some();
+    let client_wants_gzip =
+        hdrs.header("range").is_none() && accepts_gzip(hdrs.header("accept-encoding"));
 
-    let serve_path = if use_gzip { &gz_path } else { &resolved_path };
-    let mut file = match File::open(serve_path) {
+    // Mode 1 (zero-copy `sendfile` of `.gz`) or Mode 2 (zero-copy `sendfile` of raw file)
+    let direct_target: Option<(&Path, bool)> = if client_wants_gzip {
+        if let Some(ref gz_p) = asset.gz_file {
+            Some((gz_p.as_path(), true))
+        } else {
+            asset.raw_file.as_deref().map(|p| (p, false))
+        }
+    } else {
+        asset.raw_file.as_deref().map(|p| (p, false))
+    };
+
+    if let Some((serve_path, use_gzip)) = direct_target {
+        let mut file = match File::open(serve_path) {
+            Ok(f) => f,
+            Err(_) => {
+                return send_http_response(
+                    fd,
+                    stop_fd,
+                    404,
+                    Some("text/plain; charset=UTF-8"),
+                    &[],
+                    cors,
+                    hdrs.keep_alive,
+                    is_head,
+                    b"Not Found",
+                );
+            }
+        };
+        let meta = match file.metadata() {
+            Ok(m) if m.is_file() => m,
+            _ => {
+                return send_http_response(
+                    fd,
+                    stop_fd,
+                    404,
+                    Some("text/plain; charset=UTF-8"),
+                    &[],
+                    cors,
+                    hdrs.keep_alive,
+                    is_head,
+                    b"Not Found",
+                );
+            }
+        };
+
+        let total_size: u64 = meta.len();
+        let mtime_ns: u128 = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let etag = if use_gzip {
+            format!("\"{mtime_ns:x}-{total_size:x}-gz\"")
+        } else {
+            format!("\"{mtime_ns:x}-{total_size:x}\"")
+        };
+
+        if hdrs.header("range").is_none() {
+            if let Some(inm) = hdrs.header("if-none-match") {
+                if inm.split(',').any(|t| t.trim() == etag || t.trim() == "*") {
+                    let mut extra = vec![
+                        ("ETag".to_string(), etag),
+                        ("Cache-Control".to_string(), cache_control.to_string()),
+                    ];
+                    if gz_exists {
+                        extra.push(("Vary".to_string(), "Accept-Encoding".to_string()));
+                    }
+                    return send_http_response(
+                        fd,
+                        stop_fd,
+                        304,
+                        None,
+                        &extra,
+                        cors,
+                        hdrs.keep_alive,
+                        true,
+                        &[],
+                    );
+                }
+            }
+        }
+
+        let range_outcome = if use_gzip {
+            ByteRangeOutcome::Full
+        } else {
+            match hdrs.header("range") {
+                Some(r) => parse_byte_range(r, total_size),
+                None => ByteRangeOutcome::Full,
+            }
+        };
+
+        let (status, start, send_len, content_range) = match range_outcome {
+            ByteRangeOutcome::NotSatisfiable => {
+                let extra = [(
+                    "Content-Range".to_string(),
+                    format!("bytes */{total_size}"),
+                )];
+                return send_http_response(
+                    fd,
+                    stop_fd,
+                    416,
+                    Some("text/plain; charset=UTF-8"),
+                    &extra,
+                    cors,
+                    hdrs.keep_alive,
+                    is_head,
+                    b"Requested Range Not Satisfiable",
+                );
+            }
+            ByteRangeOutcome::Full => (200u16, 0u64, total_size, None),
+            ByteRangeOutcome::Partial { start, end } => (
+                206u16,
+                start,
+                end - start + 1,
+                Some(format!("bytes {start}-{end}/{total_size}")),
+            ),
+        };
+
+        let conn_val = if hdrs.keep_alive { "keep-alive" } else { "close" };
+        let mut head = format!(
+            "HTTP/1.1 {status} {}\r\n\
+             Connection: {conn_val}\r\n\
+             Content-Type: {content_type}\r\n\
+             Cache-Control: {cache_control}\r\n\
+             ETag: {etag}\r\n\
+             Content-Length: {send_len}\r\n",
+            http_status_reason(status)
+        );
+        if use_gzip {
+            head.push_str("Content-Encoding: gzip\r\n");
+        } else {
+            head.push_str("Accept-Ranges: bytes\r\n");
+        }
+        if gz_exists {
+            head.push_str("Vary: Accept-Encoding\r\n");
+        }
+        if let Some(cr) = content_range {
+            head.push_str(&format!("Content-Range: {cr}\r\n"));
+        }
+        append_cors_headers(&mut head, cors, false);
+        head.push_str("\r\n");
+
+        write_all_blocking(fd, stop_fd, head.as_bytes())?;
+        if is_head || send_len == 0 {
+            return Ok(());
+        }
+        let res = sendfile_range_blocking(fd, stop_fd, &mut file, start, send_len);
+        if total_size >= DONTNEED_THRESHOLD_BYTES {
+            advise_dontneed(file.as_raw_fd());
+        }
+        return res;
+    }
+
+    // Mode 3: `.gz`-only asset requested by a client without `Accept-Encoding: gzip`
+    // (or with a `Range` header) -> transparent `flate2::read::GzDecoder` gunzip fallback!
+    let Some(ref gz_only_path) = asset.gz_file else {
+        return send_http_response(
+            fd,
+            stop_fd,
+            404,
+            Some("text/plain; charset=UTF-8"),
+            &[],
+            cors,
+            hdrs.keep_alive,
+            is_head,
+            b"Not Found",
+        );
+    };
+    let mut gz_file = match File::open(gz_only_path) {
         Ok(f) => f,
         Err(_) => {
             return send_http_response(
@@ -2599,7 +2899,7 @@ fn handle_static_ui(
             );
         }
     };
-    let meta = match file.metadata() {
+    let gz_meta = match gz_file.metadata() {
         Ok(m) if m.is_file() => m,
         _ => {
             return send_http_response(
@@ -2615,30 +2915,26 @@ fn handle_static_ui(
             );
         }
     };
-
-    let total_size: u64 = meta.len();
-    let mtime_ns: u128 = meta
+    let gz_size: u64 = gz_meta.len();
+    let gz_mtime_ns: u128 = gz_meta
         .modified()
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let etag = if use_gzip {
-        format!("\"{mtime_ns:x}-{total_size:x}-gz\"")
-    } else {
-        format!("\"{mtime_ns:x}-{total_size:x}\"")
-    };
+    let raw_etag = format!("\"{gz_mtime_ns:x}-{gz_size:x}-raw\"");
 
     if hdrs.header("range").is_none() {
         if let Some(inm) = hdrs.header("if-none-match") {
-            if inm.split(',').any(|t| t.trim() == etag || t.trim() == "*") {
-                let mut extra = vec![
-                    ("ETag".to_string(), etag),
+            if inm
+                .split(',')
+                .any(|t| t.trim() == raw_etag || t.trim() == "*")
+            {
+                let extra = [
+                    ("ETag".to_string(), raw_etag),
                     ("Cache-Control".to_string(), cache_control.to_string()),
+                    ("Vary".to_string(), "Accept-Encoding".to_string()),
                 ];
-                if gz_exists {
-                    extra.push(("Vary".to_string(), "Accept-Encoding".to_string()));
-                }
                 return send_http_response(
                     fd,
                     stop_fd,
@@ -2654,20 +2950,56 @@ fn handle_static_ui(
         }
     }
 
-    let range_outcome = if use_gzip {
-        ByteRangeOutcome::Full
-    } else {
-        match hdrs.header("range") {
-            Some(r) => parse_byte_range(r, total_size),
-            None => ByteRangeOutcome::Full,
+    let mut decoder = GzDecoder::new(&mut gz_file);
+    let mut plain_bytes: Vec<u8> = Vec::with_capacity((gz_size.min(512 * 1024) as usize) * 2);
+    let mut chunk = [0u8; 16 * 1024];
+    loop {
+        let n = match decoder.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(_) => {
+                return send_http_response(
+                    fd,
+                    stop_fd,
+                    500,
+                    Some("text/plain; charset=UTF-8"),
+                    &[],
+                    cors,
+                    false,
+                    is_head,
+                    b"Corrupt gzip static asset",
+                );
+            }
+        };
+        if (plain_bytes.len() as u64) + (n as u64) > MAX_GUNZIP_UI_BYTES {
+            return send_http_response(
+                fd,
+                stop_fd,
+                413,
+                Some("text/plain; charset=UTF-8"),
+                &[],
+                cors,
+                false,
+                is_head,
+                b"Decompressed UI asset exceeds limit",
+            );
         }
-    };
+        plain_bytes.extend_from_slice(&chunk[..n]);
+    }
+    if gz_size >= DONTNEED_THRESHOLD_BYTES {
+        advise_dontneed(gz_file.as_raw_fd());
+    }
 
-    let (status, start, send_len, content_range) = match range_outcome {
+    let total_plain = plain_bytes.len() as u64;
+    let range_outcome = match hdrs.header("range") {
+        Some(r) => parse_byte_range(r, total_plain),
+        None => ByteRangeOutcome::Full,
+    };
+    let (status, slice_start, slice_end, content_range) = match range_outcome {
         ByteRangeOutcome::NotSatisfiable => {
             let extra = [(
                 "Content-Range".to_string(),
-                format!("bytes */{total_size}"),
+                format!("bytes */{total_plain}"),
             )];
             return send_http_response(
                 fd,
@@ -2681,61 +3013,35 @@ fn handle_static_ui(
                 b"Requested Range Not Satisfiable",
             );
         }
-        ByteRangeOutcome::Full => (200u16, 0u64, total_size, None),
+        ByteRangeOutcome::Full => (200u16, 0usize, plain_bytes.len(), None),
         ByteRangeOutcome::Partial { start, end } => (
             206u16,
-            start,
-            end - start + 1,
-            Some(format!("bytes {start}-{end}/{total_size}")),
+            start as usize,
+            (end + 1) as usize,
+            Some(format!("bytes {start}-{end}/{total_plain}")),
         ),
     };
 
-    let conn_val = if hdrs.keep_alive { "keep-alive" } else { "close" };
-    let mut head = format!(
-        "HTTP/1.1 {status} {}\r\n\
-         Connection: {conn_val}\r\n\
-         Content-Type: {content_type}\r\n\
-         Cache-Control: {cache_control}\r\n\
-         ETag: {etag}\r\n\
-         Content-Length: {send_len}\r\n",
-        http_status_reason(status)
-    );
-    if use_gzip {
-        head.push_str("Content-Encoding: gzip\r\n");
-    } else {
-        head.push_str("Accept-Ranges: bytes\r\n");
-    }
-    if gz_exists {
-        head.push_str("Vary: Accept-Encoding\r\n");
-    }
+    let mut extra = vec![
+        ("Cache-Control".to_string(), cache_control.to_string()),
+        ("ETag".to_string(), raw_etag),
+        ("Vary".to_string(), "Accept-Encoding".to_string()),
+        ("Accept-Ranges".to_string(), "bytes".to_string()),
+    ];
     if let Some(cr) = content_range {
-        head.push_str(&format!("Content-Range: {cr}\r\n"));
+        extra.push(("Content-Range".to_string(), cr));
     }
-    append_cors_headers(&mut head, cors, false);
-    head.push_str("\r\n");
-
-    write_all_blocking(fd, stop_fd, head.as_bytes())?;
-    if is_head || send_len == 0 {
-        return Ok(());
-    }
-    if start > 0 {
-        file.seek(SeekFrom::Start(start))?;
-    }
-    let mut rem = send_len;
-    let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
-    while rem > 0 {
-        let want = (buf.len() as u64).min(rem) as usize;
-        let n = file.read(&mut buf[..want])?;
-        if n == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "static asset shrunk during streaming",
-            ));
-        }
-        write_all_blocking(fd, stop_fd, &buf[..n])?;
-        rem -= n as u64;
-    }
-    Ok(())
+    send_http_response(
+        fd,
+        stop_fd,
+        status,
+        Some(content_type),
+        &extra,
+        cors,
+        hdrs.keep_alive,
+        is_head,
+        &plain_bytes[slice_start..slice_end],
+    )
 }
 
 /// Reverse proxy `/webcam` & `/webcam/*` -> `k2cam` (`127.0.0.1:8080`), stripping `/webcam`.

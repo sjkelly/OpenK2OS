@@ -3,7 +3,7 @@
 //! HX711 delta-zip decoding, IIR/triplet filtering, 9-rule contact-detection
 //! cascade, and 1600 Hz LIS2DW accelerometer sample unpacking.
 
-#![cfg_attr(all(not(test), panic = "abort"), no_std)]
+#![cfg_attr(all(not(test), not(feature = "std"), panic = "abort"), no_std)]
 #![allow(clippy::missing_safety_doc)]
 
 extern crate alloc;
@@ -16,7 +16,7 @@ pub mod math;
 pub mod pres;
 pub mod zip;
 
-#[cfg(all(not(test), panic = "abort"))]
+#[cfg(all(not(test), not(feature = "std"), panic = "abort"))]
 mod runtime {
     use core::alloc::{GlobalAlloc, Layout};
     use core::panic::PanicInfo;

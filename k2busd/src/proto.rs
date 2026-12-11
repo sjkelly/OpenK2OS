@@ -265,7 +265,7 @@ pub fn find_raw_frame(buf: &[u8], read_len: usize) -> (Option<Vec<u8>>, Vec<u8>)
 /// - Opcode `0x06` sub-command `0x01` (RAM write) targeting factory calibration
 ///   IDs (`0x09`, `0x0A`, `0x19`) or FAL enables (`0x5E`, `0x6E`).
 pub fn validate_motor_tx_safety(addr: u8, payload: &[u8]) -> Result<(), String> {
-    if !(is_motor_addr(addr) || addr == 0xFF) || payload.len() < 2 {
+    if !(is_motor_addr(addr) || is_broadcast(addr)) || payload.len() < 2 {
         return Ok(());
     }
     let func = payload[1];
@@ -691,9 +691,10 @@ mod tests {
 
     #[test]
     fn safety_guardrails_block_flash_and_dangerous_ram_writes() {
-        // Flash opcode 0x07 always blocked on motor & broadcast addresses
+        // Flash opcode 0x07 always blocked on motor & broadcast addresses (0xFE & 0xFF)
         assert!(validate_motor_tx_safety(0x81, &[0x00, 0x07, 0x06, 0x46]).is_err());
         assert!(validate_motor_tx_safety(0x84, &[0x00, 0x07, 0x03]).is_err());
+        assert!(validate_motor_tx_safety(0xFE, &[0x00, 0x07, 0x05, 0x46, 0, 0, 0, 0]).is_err());
         assert!(validate_motor_tx_safety(0xFF, &[0x00, 0x07, 0x05, 0x46, 0, 0, 0, 0]).is_err());
 
         // Blocked calibration & FAL RAM writes rejected

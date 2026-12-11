@@ -600,7 +600,31 @@ impl KlippyBridge {
             "objects": subscription_map_to_json(&map),
         });
         let raw = self.send_rpc_raw("objects/query", params, DEFAULT_RPC_TIMEOUT)?;
-        if raw.get("status").is_some() {
+        if let Some(status_obj) = raw.get("status").and_then(Value::as_object) {
+            // Preserve read-after-query causality when a client polls `printer.objects.query`
+            // between Klippy's 250 ms subscription ticks (e.g. seeing `print_stats.state == "complete"`
+            // and immediately issuing `DELETE /server/files/gcodes/<file>`).
+            if let Some(ps_delta) = status_obj.get("print_stats").and_then(Value::as_object) {
+                let filtered_delta = filter_cache_exclusions("print_stats", ps_delta);
+                let ps_snapshot = {
+                    let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
+                    match st.subscription_cache.get_mut("print_stats") {
+                        Some(Value::Object(existing)) => {
+                            for (k, v) in filtered_delta {
+                                existing.insert(k, v);
+                            }
+                        }
+                        _ => {
+                            st.subscription_cache
+                                .insert("print_stats".to_string(), Value::Object(filtered_delta));
+                        }
+                    }
+                    st.subscription_cache.get("print_stats").cloned()
+                };
+                if let Some(ps) = ps_snapshot {
+                    self.invoke_print_stats_hook(&ps);
+                }
+            }
             Ok(raw)
         } else {
             Err(RpcError::internal(
@@ -2147,5 +2171,236 @@ mod tests {
 
         bridge.stop();
         let _ = fs::remove_dir_all(&sock_dir);
+    }
+
+    #[test]
+    fn objects_query_syncs_print_stats_cache_and_hook_before_returning() {
+        use crate::database::Database;
+        use crate::files::{FileManager, FileManagerOptions};
+        use crate::history::HistoryManager;
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "k2raker_klippy_causality_{}_{}",
+            std::process::id(),
+            fastrand::u64(..)
+        ));
+        fs::create_dir_all(tmp_dir.join("gcodes")).unwrap();
+        let gcode_path = tmp_dir.join("gcodes").join("qemu_multi.gcode");
+        fs::write(&gcode_path, b"G28\nM117 PRINT_FINISHED_OK\n").unwrap();
+        let uds_path = tmp_dir.join("klippy_uds");
+
+        let broadcasts: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+        let b_clone = Arc::clone(&broadcasts);
+        let notify: NotifyFn = Arc::new(move |m, p| {
+            b_clone.lock().unwrap().push((m.to_string(), p));
+        });
+        let client_notify: ClientNotifyFn = Arc::new(|_, _, _| {});
+
+        let db = Database::open(&tmp_dir).unwrap();
+        let history = HistoryManager::new(&tmp_dir, db.clone(), Arc::clone(&notify));
+        let files = FileManager::new(
+            &tmp_dir,
+            db,
+            Arc::clone(&notify),
+            FileManagerOptions {
+                enable_object_processing: false,
+                queue_gcode_uploads: false,
+                enable_config_write_access: true,
+                enable_inotify: false,
+            },
+        )
+        .unwrap();
+        files.attach_history(&history);
+
+        let listener = UnixListener::bind(&uds_path).unwrap();
+        let mock_thread = thread::spawn(move || {
+            let (mut raw_stream, _) = listener.accept().unwrap();
+            let writer = Arc::new(Mutex::new(raw_stream.try_clone().unwrap()));
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+
+            loop {
+                let n = match raw_stream.read(&mut tmp) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                };
+                buf.extend_from_slice(&tmp[..n]);
+
+                while let Some(pos) = memchr(KLIPPY_ETX, &buf) {
+                    let frame: Vec<u8> = buf.drain(..=pos).collect();
+                    let req: Value = serde_json::from_slice(&frame[..frame.len() - 1]).unwrap();
+                    let id = req["id"].as_u64().unwrap();
+                    let method = req["method"].as_str().unwrap();
+
+                    match method {
+                        "info" => {
+                            send_etx_json(
+                                &writer,
+                                &json!({
+                                    "id": id,
+                                    "result": {
+                                        "state": "ready",
+                                        "state_message": "Printer is ready",
+                                        "hostname": "k2plus"
+                                    }
+                                }),
+                            );
+                        }
+                        "gcode/subscribe_output" => {
+                            send_etx_json(&writer, &json!({ "id": id, "result": {} }));
+                        }
+                        "objects/list" => {
+                            send_etx_json(
+                                &writer,
+                                &json!({
+                                    "id": id,
+                                    "result": {
+                                        "objects": ["webhooks", "print_stats", "virtual_sdcard"]
+                                    }
+                                }),
+                            );
+                        }
+                        "objects/subscribe" => {
+                            send_etx_json(
+                                &writer,
+                                &json!({
+                                    "id": id,
+                                    "result": {
+                                        "eventtime": 1.0,
+                                        "status": {
+                                            "webhooks": { "state": "ready", "state_message": "Printer is ready" },
+                                            "print_stats": {
+                                                "state": "printing",
+                                                "filename": "qemu_multi.gcode",
+                                                "total_duration": 0.1,
+                                                "print_duration": 0.1,
+                                                "filament_used": 1.5
+                                            },
+                                            "virtual_sdcard": { "is_active": true, "progress": 0.5 }
+                                        }
+                                    }
+                                }),
+                            );
+                        }
+                        "objects/query" => {
+                            // Simulates `virtual_sdcard` completing inside `<5 ms` BEFORE the 250 ms
+                            // `process_status_update` UDS timer fires!
+                            send_etx_json(
+                                &writer,
+                                &json!({
+                                    "id": id,
+                                    "result": {
+                                        "eventtime": 1.05,
+                                        "status": {
+                                            "print_stats": {
+                                                "state": "complete",
+                                                "total_duration": 0.15,
+                                                "print_duration": 0.14,
+                                                "filament_used": 2.0
+                                            },
+                                            "virtual_sdcard": { "is_active": false, "progress": 1.0 }
+                                        }
+                                    }
+                                }),
+                            );
+                        }
+                        "push_delayed_complete_diff" => {
+                            // Subsequent 250 ms subscription refresh arriving after `objects/query`.
+                            send_etx_json(
+                                &writer,
+                                &json!({
+                                    "method": "process_status_update",
+                                    "params": {
+                                        "eventtime": 1.25,
+                                        "status": {
+                                            "print_stats": {
+                                                "state": "complete",
+                                                "filename": "qemu_multi.gcode",
+                                                "total_duration": 0.15,
+                                                "print_duration": 0.14,
+                                                "filament_used": 2.0
+                                            }
+                                        }
+                                    }
+                                }),
+                            );
+                            send_etx_json(&writer, &json!({ "id": id, "result": {} }));
+                        }
+                        "close_socket" => {
+                            let _ = raw_stream.shutdown(Shutdown::Both);
+                            return;
+                        }
+                        _ => {
+                            send_etx_json(&writer, &json!({ "id": id, "result": {} }));
+                        }
+                    }
+                }
+            }
+        });
+
+        let data_store = Arc::new(DataStore::new(60, 100));
+        let bridge = KlippyBridge::new(
+            uds_path,
+            data_store,
+            notify,
+            client_notify,
+            Some(history.make_print_stats_hook()),
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while bridge.klippy_state() != KlippyState::Ready {
+            assert!(Instant::now() < deadline, "bridge did not reach Ready");
+            thread::sleep(Duration::from_millis(15));
+        }
+
+        // While `state == "printing"`, `DELETE /server/files/gcodes/qemu_multi.gcode` MUST return 403!
+        assert_eq!(
+            history.active_printing_filename().as_deref(),
+            Some("qemu_multi.gcode")
+        );
+        let err = files
+            .delete_file_by_path("gcodes/qemu_multi.gcode")
+            .expect_err("active print delete must be rejected");
+        assert_eq!(err.http_status, 403);
+
+        // Client polls `GET /printer/objects/query?print_stats&virtual_sdcard` and observes `"complete"`
+        // BEFORE any `process_status_update` frame arrives on the UDS!
+        let qres = bridge
+            .objects_query(parse_objects_query_string("?print_stats&virtual_sdcard"))
+            .unwrap();
+        assert_eq!(qres["status"]["print_stats"]["state"], json!("complete"));
+
+        // Read-after-query causality: cache and HistoryManager MUST already be updated synchronously!
+        let cached_ps = bridge.cached_object("print_stats").unwrap();
+        assert_eq!(cached_ps["state"], json!("complete"));
+        assert_eq!(cached_ps["filename"], json!("qemu_multi.gcode"));
+        assert_eq!(history.active_printing_filename(), None);
+
+        // Immediate `DELETE /server/files/gcodes/qemu_multi.gcode` MUST succeed (no stale 403)!
+        let del_res = files
+            .delete_file_by_path("gcodes/qemu_multi.gcode")
+            .expect("delete immediately after objects_query complete must succeed");
+        assert_eq!(del_res["action"], json!("delete_file"));
+        assert!(!gcode_path.exists());
+
+        // When the 250 ms `process_status_update` tick later arrives with `state == "complete"`,
+        // `HistoryManager` MUST remain idempotent (exactly 1 completed job, 1 finished broadcast).
+        let _ = bridge
+            .call_raw_klippy("push_delayed_complete_diff", json!({}))
+            .unwrap();
+        thread::sleep(Duration::from_millis(30));
+
+        let finished_notifications = broadcasts
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, p)| m == "notify_history_changed" && p["action"] == "finished")
+            .count();
+        assert_eq!(finished_notifications, 1);
+
+        let _ = bridge.call_raw_klippy("close_socket", json!({}));
+        mock_thread.join().unwrap();
+        bridge.stop();
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

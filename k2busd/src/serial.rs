@@ -2,9 +2,166 @@
 //! and `flock` exclusive locking matching pyserial's `exclusive=True`.
 
 use std::ffi::CString;
-use std::io;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
 use std::os::fd::RawFd;
 use std::time::{Duration, Instant};
+
+/// Real-time `SCHED_FIFO` priority for `k2busd` RS485 bus worker threads on `CPU0`
+/// (strictly below `k2chelper` MCU `serialqueue` priority `80` on `CPU1`).
+pub const RS485_FIFO_PRIORITY: i32 = 40;
+
+const TIOCGSERIAL_REQ: libc::c_ulong = 0x541E;
+const TIOCSSERIAL_REQ: libc::c_ulong = 0x541F;
+const ASYNC_LOW_LATENCY: libc::c_int = 0x2000;
+
+/// Linux `<linux/serial.h>` `struct serial_struct` (60 B on 32-bit ARMv7, 72 B on 64-bit `x86_64`).
+#[repr(C)]
+struct LinuxSerialStruct {
+    port_type: libc::c_int,
+    line: libc::c_int,
+    port: libc::c_uint,
+    irq: libc::c_int,
+    flags: libc::c_int,
+    xmit_fifo_size: libc::c_int,
+    custom_divisor: libc::c_int,
+    baud_base: libc::c_int,
+    close_delay: libc::c_ushort,
+    io_type: libc::c_char,
+    reserved_char: [libc::c_char; 1],
+    hub6: libc::c_int,
+    closing_wait: libc::c_ushort,
+    closing_wait2: libc::c_ushort,
+    iomem_base: *mut libc::c_uchar,
+    iomem_reg_shift: libc::c_ushort,
+    port_high: libc::c_uint,
+    iomap_base: libc::c_ulong,
+}
+
+/// Best-effort lock current and future process pages in RAM (`MCL_CURRENT | MCL_FUTURE`).
+/// Silently returns `false` when unprivileged (`EPERM` / `ENOMEM`).
+pub fn try_mlockall() -> bool {
+    unsafe { libc::mlockall(libc::MCL_CURRENT | libc::MCL_FUTURE) == 0 }
+}
+
+/// Best-effort elevate the calling thread to `SCHED_FIFO` at `fifo_prio` (`1..=99`).
+/// Silently returns `false` (keeping `SCHED_OTHER`) when unprivileged (`EPERM`).
+pub fn try_set_current_thread_fifo(fifo_prio: i32) -> bool {
+    if !(1..=99).contains(&fifo_prio) {
+        return false;
+    }
+    let mut param: libc::sched_param = unsafe { std::mem::zeroed() };
+    param.sched_priority = fifo_prio;
+    unsafe { libc::pthread_setschedparam(libc::pthread_self(), libc::SCHED_FIFO, &param) == 0 }
+}
+
+/// Best-effort enable `ASYNC_LOW_LATENCY` (`0x2000`) via `TIOCGSERIAL`/`TIOCSSERIAL` when `fd` is a TTY.
+pub fn try_enable_tty_low_latency(fd: RawFd) -> bool {
+    if fd < 0 {
+        return false;
+    }
+    unsafe {
+        if libc::isatty(fd) != 1 {
+            return false;
+        }
+        let mut ser: LinuxSerialStruct = std::mem::zeroed();
+        if libc::ioctl(fd, TIOCGSERIAL_REQ as _, &mut ser as *mut LinuxSerialStruct) != 0 {
+            return false;
+        }
+        if (ser.flags & ASYNC_LOW_LATENCY) != 0 {
+            return true;
+        }
+        ser.flags |= ASYNC_LOW_LATENCY;
+        libc::ioctl(fd, TIOCSSERIAL_REQ as _, &ser as *const LinuxSerialStruct) == 0
+    }
+}
+
+/// Return `true` if `path` refers to `/dev/ttyS5` (the K2 RS485 closed-loop motor & CFS UART).
+pub fn is_tty_s5_path(path: &str) -> bool {
+    let trimmed = path.strip_suffix(" (deleted)").unwrap_or(path);
+    trimmed == "/dev/ttyS5" || trimmed.ends_with("/ttyS5")
+}
+
+fn contains_irq_label_token(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false;
+    }
+    let mut pos = 0usize;
+    while pos + needle.len() <= haystack.len() {
+        if &haystack[pos..pos + needle.len()] == needle {
+            let left_ok = pos == 0
+                || matches!(
+                    haystack[pos - 1],
+                    b' ' | b'\t' | b':' | b'.' | b'/' | b','
+                );
+            let right_idx = pos + needle.len();
+            let right_ok = right_idx == haystack.len()
+                || matches!(
+                    haystack[right_idx],
+                    b' ' | b'\t' | b'\r' | b'\n' | b','
+                );
+            if left_ok && right_ok {
+                return true;
+            }
+        }
+        pos += 1;
+    }
+    false
+}
+
+/// Parse `/proc/interrupts` text and return all IRQ numbers matching `uart5` or `ttyS5`.
+pub fn find_uart5_irqs(proc_interrupts: &str) -> Vec<u32> {
+    let mut out = Vec::new();
+    for line in proc_interrupts.lines() {
+        let s = line.trim_start_matches([' ', '\t']);
+        let Some((irq_str, rest)) = s.split_once(':') else {
+            continue;
+        };
+        if irq_str.is_empty() || !irq_str.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(irq) = irq_str.parse::<u32>() else {
+            continue;
+        };
+        let rest_bytes = rest.as_bytes();
+        if contains_irq_label_token(rest_bytes, b"uart5")
+            || contains_irq_label_token(rest_bytes, b"ttyS5")
+        {
+            if !out.contains(&irq) {
+                out.push(irq);
+            }
+        }
+    }
+    out
+}
+
+/// Best-effort steer any registered `uart5` / `ttyS5` IRQ(s) in `/proc/interrupts`
+/// to `CPU0` (`"1\n"` -> `/proc/irq/<irq>/smp_affinity`), returning how many IRQs were updated.
+pub fn try_steer_uart5_irq_cpu0() -> usize {
+    let Ok(proc_int) = fs::read_to_string("/proc/interrupts") else {
+        return 0;
+    };
+    let mut steered = 0usize;
+    for irq in find_uart5_irqs(&proc_int) {
+        let affinity_path = format!("/proc/irq/{irq}/smp_affinity");
+        if let Ok(mut f) = OpenOptions::new().write(true).open(&affinity_path) {
+            if f.write_all(b"1\n").is_ok() {
+                steered += 1;
+            }
+        }
+    }
+    steered
+}
+
+fn fd_resolves_to_tty_s5(fd: RawFd) -> bool {
+    if fd < 0 {
+        return false;
+    }
+    fs::read_link(format!("/proc/self/fd/{fd}"))
+        .ok()
+        .and_then(|p| p.to_str().map(is_tty_s5_path))
+        .unwrap_or(false)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PollRead {
@@ -98,6 +255,10 @@ impl SerialPort {
         }
 
         port.configure_raw(speed)?;
+        let _ = try_enable_tty_low_latency(port.fd);
+        if is_tty_s5_path(path) || fd_resolves_to_tty_s5(port.fd) {
+            let _ = try_steer_uart5_irq_cpu0();
+        }
         let _ = unsafe { libc::tcflush(port.fd, libc::TCIFLUSH) };
         Ok(port)
     }
@@ -439,5 +600,57 @@ mod tests {
     fn lazy_serial_does_not_open_on_construction() {
         let s = LazySerial::new("/dev/nonexistent-k2busd-test-tty", 230400);
         assert!(!s.is_open());
+    }
+
+    #[test]
+    fn linux_serial_struct_matches_kernel_abi_size() {
+        let expected = if std::mem::size_of::<usize>() == 8 {
+            72
+        } else {
+            60
+        };
+        assert_eq!(std::mem::size_of::<LinuxSerialStruct>(), expected);
+    }
+
+    #[test]
+    fn tty_s5_path_and_uart5_proc_interrupts_parsing() {
+        assert!(is_tty_s5_path("/dev/ttyS5"));
+        assert!(is_tty_s5_path("/dev/ttyS5 (deleted)"));
+        assert!(!is_tty_s5_path("/dev/ttyS50"));
+        assert!(!is_tty_s5_path("/dev/ttyS2"));
+        assert!(!is_tty_s5_path("/dev/ttyS3"));
+        assert!(!is_tty_s5_path("/dev/pts/5"));
+
+        let sample = "\
+           CPU0       CPU1
+ 18:      14210        312     GICv2  29 Level     arch_timer
+ 52:       8421          0     GICv2  50 Level     ttyS2
+ 53:       4192          0     GICv2  51 Level     2500c00.serial:uart3
+ 55:       1290          0     GICv2  53 Level     ttyS5
+ 56:         11          0     GICv2  54 Level     ttyS50
+ 57:        904          0     GICv2  55 Level     2501400.serial:uart5
+ERR:          0
+";
+        assert_eq!(find_uart5_irqs(sample), vec![55, 57]);
+    }
+
+    #[test]
+    fn unprivileged_realtime_and_low_latency_helpers_degrade_gracefully() {
+        let _ = try_mlockall();
+        assert!(!try_set_current_thread_fifo(0));
+        assert!(!try_set_current_thread_fifo(100));
+        let _ = try_set_current_thread_fifo(RS485_FIFO_PRIORITY);
+        assert!(!try_enable_tty_low_latency(-1));
+
+        let mut fds = [-1 as libc::c_int; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        assert!(!try_enable_tty_low_latency(fds[0]));
+        assert!(!fd_resolves_to_tty_s5(fds[0]));
+        unsafe {
+            libc::close(fds[0]);
+            libc::close(fds[1]);
+        }
+
+        let _ = try_steer_uart5_irq_cpu0();
     }
 }

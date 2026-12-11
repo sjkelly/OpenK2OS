@@ -28,40 +28,25 @@ platform_wait_for_services() {
     _timeout_sec="${HELIX_MOONRAKER_WAIT_TIMEOUT:-120}"
     _ready_url="${HELIX_MOONRAKER_READY_URL:-http://127.0.0.1:7126/server/info}"
     _status_file="${HELIX_SPLASH_STATUS_FILE:-/tmp/helix-splash-status}"
-    python3 - "$_timeout_sec" "$_status_file" "$_ready_url" <<'PY'
-import sys, time, urllib.request
-
-timeout = int(sys.argv[1])
-status_file = sys.argv[2]
-ready_url = sys.argv[3]
-start = time.monotonic()
-
-def write_status(msg):
-    try:
-        with open(status_file, "w") as f:
-            f.write(msg + "\n")
-    except OSError:
-        pass
-
-while True:
-    elapsed = int(time.monotonic() - start)
-    if elapsed >= timeout:
-        write_status("Starting without printer...")
-        print("[hooks-k2-openklipper] Warning: Moonraker not ready after %ds" % timeout, flush=True)
-        sys.exit(1)
-    try:
-        urllib.request.urlopen(ready_url, timeout=2).read()
-        print("[hooks-k2-openklipper] Moonraker ready after %ds" % elapsed, flush=True)
-        write_status("Starting HelixScreen...")
-        sys.exit(0)
-    except Exception:
-        pass
-    if elapsed % 10 == 0:
-        print("[hooks-k2-openklipper] Waiting for Moonraker on %s (%ds)" % (ready_url, elapsed), flush=True)
-    write_status("Starting Klipper...")
-    time.sleep(1)
-PY
-    return $?
+    _elapsed=0
+    while :; do
+        if [ "$_elapsed" -ge "$_timeout_sec" ]; then
+            printf 'Starting without printer...\n' > "$_status_file" 2>/dev/null || true
+            printf '[hooks-k2-openklipper] Warning: Moonraker not ready after %ss\n' "$_timeout_sec"
+            return 1
+        fi
+        if wget -T 2 -qO /dev/null "$_ready_url" 2>/dev/null; then
+            printf '[hooks-k2-openklipper] Moonraker ready after %ss\n' "$_elapsed"
+            printf 'Starting HelixScreen...\n' > "$_status_file" 2>/dev/null || true
+            return 0
+        fi
+        if [ $((_elapsed % 10)) -eq 0 ]; then
+            printf '[hooks-k2-openklipper] Waiting for Moonraker on %s (%ss)\n' "$_ready_url" "$_elapsed"
+        fi
+        printf 'Starting Klipper...\n' > "$_status_file" 2>/dev/null || true
+        sleep 1
+        _elapsed=$((_elapsed + 1))
+    done
 }
 
 platform_pre_start() {

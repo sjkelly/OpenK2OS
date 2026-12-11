@@ -1,0 +1,9 @@
+[package]
+name = "k2init"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-Rust PID 1 supervisor and service control CLI for Creality K2 OS (k2init, s6-svscan, s6-svc, s6-svstat, systemctl)"
+
+[dependencies]
+libc = "0.2"
