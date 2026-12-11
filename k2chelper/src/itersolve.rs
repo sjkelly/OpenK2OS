@@ -160,7 +160,7 @@ impl<const AXIS: usize, const CUBIC: bool> PositionEval for ShapedCartesianEval<
 }
 
 struct ShapedCoreXYEval<const PLUS: bool, const CUBIC: bool>;
-impl<const PLUS: bool> PositionEval for ShapedCoreXYEval<PLUS, false> {
+impl<const PLUS: bool, const CUBIC: bool> PositionEval for ShapedCoreXYEval<PLUS, CUBIC> {
     type State = ShaperCoreXYPlan;
 
     #[inline(always)]
@@ -177,7 +177,7 @@ impl<const PLUS: bool> PositionEval for ShapedCoreXYEval<PLUS, false> {
         end: f64,
         state: &mut ShaperCoreXYPlan,
     ) {
-        state.prepare::<PLUS>(sk, cursor, start, end);
+        state.prepare::<PLUS, CUBIC>(sk, cursor, start, end);
     }
 
     #[inline(always)]
@@ -188,60 +188,12 @@ impl<const PLUS: bool> PositionEval for ShapedCoreXYEval<PLUS, false> {
         move_time: f64,
         state: &ShaperCoreXYPlan,
     ) -> f64 {
-        state.eval::<PLUS>(sk, cursor, move_time)
-    }
-}
-
-impl<const PLUS: bool> PositionEval for ShapedCoreXYEval<PLUS, true> {
-    type State = ();
-
-    #[inline(always)]
-    fn uninit_state(&self) {}
-
-    #[inline(always)]
-    fn eval(
-        &self,
-        sk: &StepperKinematics,
-        cursor: MoveCursor<'_>,
-        move_time: f64,
-        _state: &(),
-    ) -> f64 {
-        if let KinKind::InputShaper(ref is) = sk.kind {
-            let m = cursor.m;
-            let nx = is.sp[0].num_pulses;
-            let ny = is.sp[1].num_pulses;
-            if nx > 0 && ny > 0 {
-                let x = shaper_calc_axis_fast::<0, true>(cursor, move_time, &is.sp[0]);
-                let y = shaper_calc_axis_fast::<1, true>(cursor, move_time, &is.sp[1]);
-                return if PLUS { x + y } else { x - y };
-            }
-            if nx == 0 && ny == 0 && is.sp[2].num_pulses == 0 {
-                let c = m.get_coord(move_time);
-                return if PLUS { c.x + c.y } else { c.x - c.y };
-            }
-            let x = if nx > 0 {
-                shaper_calc_axis_fast::<0, true>(cursor, move_time, &is.sp[0])
-            } else {
-                m.get_axis_const::<0, true>(move_time)
-            };
-            let y = if ny > 0 {
-                shaper_calc_axis_fast::<1, true>(cursor, move_time, &is.sp[1])
-            } else {
-                m.get_axis_const::<1, true>(move_time)
-            };
-            if PLUS {
-                x + y
-            } else {
-                x - y
-            }
-        } else {
-            0.0
-        }
+        state.eval::<PLUS, CUBIC>(sk, cursor, move_time)
     }
 }
 
 struct ExtruderEval<const CUBIC: bool>;
-impl PositionEval for ExtruderEval<false> {
+impl<const CUBIC: bool> PositionEval for ExtruderEval<CUBIC> {
     type State = PaMovePlan;
 
     #[inline(always)]
@@ -258,7 +210,7 @@ impl PositionEval for ExtruderEval<false> {
         end: f64,
         state: &mut PaMovePlan,
     ) {
-        state.prepare(sk, cursor, start, end);
+        state.prepare::<CUBIC>(sk, cursor, start, end);
     }
 
     #[inline(always)]
@@ -269,29 +221,7 @@ impl PositionEval for ExtruderEval<false> {
         move_time: f64,
         state: &PaMovePlan,
     ) -> f64 {
-        state.eval(sk, cursor, move_time)
-    }
-}
-
-impl PositionEval for ExtruderEval<true> {
-    type State = ();
-
-    #[inline(always)]
-    fn uninit_state(&self) {}
-
-    #[inline(always)]
-    fn eval(
-        &self,
-        sk: &StepperKinematics,
-        cursor: MoveCursor<'_>,
-        move_time: f64,
-        _state: &(),
-    ) -> f64 {
-        if let KinKind::Extruder(ref es) = sk.kind {
-            extruder_calc_position_fast::<true>(es, cursor, move_time)
-        } else {
-            0.0
-        }
+        state.eval::<CUBIC>(sk, cursor, move_time)
     }
 }
 
@@ -1728,5 +1658,201 @@ mod tests {
             trapq_free(tq);
             trapq_free(etq);
         }
+    }
+
+    #[test]
+    fn test_cubic_scurve_window_0ulp_parity() {
+        use crate::kinematics::{
+            corexy_stepper_alloc, extruder_calc_position_inline, extruder_set_pressure_advance,
+            extruder_stepper_alloc, extruder_stepper_free, input_shaper_alloc,
+            input_shaper_set_shaper_params, input_shaper_set_sk, shaper_calc_axis_fast,
+        };
+        use crate::trapq::{trapq_alloc, trapq_free};
+
+        unsafe {
+            let tq = trapq_alloc();
+            let etq = trapq_alloc();
+            let tq_ref = &mut *tq;
+            let etq_ref = &mut *etq;
+
+            // Populate 30 seven-segment cubic S-curve moves (210 segments, mixing c3 != 0 and c3 == 0,
+            // plus interior long segments > 0.060s and short micro-segments < 0.002s).
+            let mut pt = 1.0;
+            let (mut x, mut y, z, mut e) = (100.0, 100.0, 5.0, 0.0);
+            for mv in 0..30 {
+                let ang = (mv as f64) * 0.43;
+                let rx = libm_cos_approx(ang);
+                let ry = libm_sin_approx(ang);
+                let norm = (rx * rx + ry * ry).sqrt();
+                let (ux, uy) = (rx / norm, ry / norm);
+                let jerk = 400_000.0;
+                let tj = 0.0025; // a_max = 1000 * 10 = 1000 mm/s^2 ramp
+                let ta = 0.0030;
+                let tc = if mv % 7 == 0 { 0.065 } else { 0.006 };
+                let a_peak = jerk * tj;
+
+                // Build symmetric 7-segment S-curve starting and ending at v0 = 20 mm/s
+                let seg_specs: [(f64, f64); 7] = [
+                    (tj, jerk),
+                    (ta, 0.0),
+                    (tj, -jerk),
+                    (tc, 0.0),
+                    (tj, -jerk),
+                    (ta, 0.0),
+                    (tj, jerk),
+                ];
+                let mut v = 20.0;
+                let mut a = 0.0;
+                for (dt, j) in seg_specs {
+                    let seg_xyz = MoveSeg {
+                        print_time: pt,
+                        move_t: dt,
+                        c1: v,
+                        c2: 0.5 * a,
+                        c3: (1.0 / 6.0) * j,
+                        start_pos: Coord::new(x, y, z),
+                        axes_r: Coord::new(ux, uy, 0.0),
+                    };
+                    let er = 0.045;
+                    let seg_e = MoveSeg {
+                        print_time: pt,
+                        move_t: dt,
+                        c1: v * er,
+                        c2: 0.5 * a * er,
+                        c3: (1.0 / 6.0) * j * er,
+                        start_pos: Coord::new(e, 0.0, 0.0),
+                        axes_r: Coord::new(1.0, if mv % 9 == 4 { 0.0 } else { 1.0 }, 0.0),
+                    };
+                    let d_xyz = seg_xyz.get_distance(dt);
+                    let d_e = seg_e.get_distance(dt);
+                    tq_ref.add_move(seg_xyz);
+                    etq_ref.add_move(seg_e);
+                    x += ux * d_xyz;
+                    y += uy * d_xyz;
+                    e += d_e;
+                    v += a * dt + 0.5 * j * dt * dt;
+                    a += j * dt;
+                    pt += dt;
+                }
+                let _ = a_peak;
+            }
+            tq_ref.check_sentinels();
+            etq_ref.check_sentinels();
+            assert!(tq_ref.has_cubic());
+            assert!(etq_ref.has_cubic());
+
+            // Configure ShapedCoreXY+ and ExtruderPA
+            let ox = corexy_stepper_alloc(b'+' as c_char);
+            let ix = input_shaper_alloc();
+            input_shaper_set_sk(ix, ox);
+            let ax = [0.25, 0.50, 0.25];
+            let tx = [-0.011, 0.0, 0.011];
+            let ay = [0.06, 0.24, 0.40, 0.24, 0.06];
+            let ty = [-0.018, -0.009, 0.0, 0.009, 0.018];
+            input_shaper_set_shaper_params(ix, b'x' as c_char, 3, ax.as_ptr(), tx.as_ptr());
+            input_shaper_set_shaper_params(ix, b'y' as c_char, 5, ay.as_ptr(), ty.as_ptr());
+            itersolve_set_trapq(ix, tq, 0.0125);
+
+            let ex = extruder_stepper_alloc();
+            extruder_set_pressure_advance(ex, 0.0, 0.045, 0.040);
+            extruder_set_pressure_advance(ex, 1.35, 0.065, 0.040);
+            itersolve_set_trapq(ex, etq, 0.002);
+
+            // Verify 0-ULP pointwise evaluation parity across every segment in both queues
+            let mut shaper_plan = ShaperCoreXYPlan::uninit();
+            for pos in 1..(tq_ref.moves_len() - 1) {
+                let cursor = MoveCursor::from_trapq(tq_ref, pos);
+                let mt = cursor.m.move_t;
+                shaper_plan.prepare::<true, true>(&*ix, cursor, 0.0, mt);
+                for k in 0..=8 {
+                    let t = mt * (k as f64 / 8.0);
+                    let got = shaper_plan.eval::<true, true>(&*ix, cursor, t);
+                    let exp = if let KinKind::InputShaper(ref is) = (*ix).kind {
+                        shaper_calc_axis_fast::<0, true>(cursor, t, &is.sp[0])
+                            + shaper_calc_axis_fast::<1, true>(cursor, t, &is.sp[1])
+                    } else {
+                        unreachable!()
+                    };
+                    assert_eq!(
+                        got.to_bits(),
+                        exp.to_bits(),
+                        "ShaperCoreXYPlan cubic mismatch at seg={} t={}: got={} exp={}",
+                        pos,
+                        t,
+                        got,
+                        exp
+                    );
+                }
+            }
+
+            let mut pa_plan = PaMovePlan::uninit();
+            for pos in 1..(etq_ref.moves_len() - 1) {
+                let cursor = MoveCursor::from_trapq(etq_ref, pos);
+                let mt = cursor.m.move_t;
+                pa_plan.prepare::<true>(&*ex, cursor, 0.0, mt);
+                for k in 0..=8 {
+                    let t = mt * (k as f64 / 8.0);
+                    let got = pa_plan.eval::<true>(&*ex, cursor, t);
+                    let exp = if let KinKind::Extruder(ref es) = (*ex).kind {
+                        extruder_calc_position_inline(es, cursor, t)
+                    } else {
+                        unreachable!()
+                    };
+                    assert_eq!(
+                        got.to_bits(),
+                        exp.to_bits(),
+                        "PaMovePlan cubic mismatch at seg={} t={}: got={} exp={}",
+                        pos,
+                        t,
+                        got,
+                        exp
+                    );
+                }
+            }
+
+            // Also run full step generation via cubic fast path vs GeneralEval on identical clones
+            itersolve_set_position(ix, 100.0, 100.0, 5.0);
+            itersolve_set_position(ex, 0.0, 0.0, 0.0);
+            let mut sc_ix = StepCompress::new(0);
+            let mut sc_ex = StepCompress::new(0);
+            assert_eq!(itersolve_generate_steps(ix, &mut sc_ix, pt + 0.2), 0);
+            assert_eq!(itersolve_generate_steps(ex, &mut sc_ex, pt + 0.2), 0);
+            assert!(sc_ix.steps.len() > 1000);
+            assert!(sc_ex.steps.len() > 500);
+
+            itersolve_set_position(ix, 100.0, 100.0, 5.0);
+            (*ix).last_flush_time = 0.0;
+            (*ix).last_move_time = 0.0;
+            let mut sc_ix_gen = StepCompress::new(0);
+            assert_eq!(
+                generate_steps_with(&mut *ix, &mut sc_ix_gen, tq_ref, 0.0, pt + 0.2, GeneralEval),
+                0
+            );
+            assert_eq!(sc_ix.steps, sc_ix_gen.steps);
+
+            itersolve_set_position(ex, 0.0, 0.0, 0.0);
+            (*ex).last_flush_time = 0.0;
+            (*ex).last_move_time = 0.0;
+            let mut sc_ex_gen = StepCompress::new(0);
+            assert_eq!(
+                generate_steps_with(&mut *ex, &mut sc_ex_gen, etq_ref, 0.0, pt + 0.2, GeneralEval),
+                0
+            );
+            assert_eq!(sc_ex.steps, sc_ex_gen.steps);
+
+            extruder_stepper_free(ex);
+            free(ix as *mut core::ffi::c_void);
+            free(ox as *mut core::ffi::c_void);
+            trapq_free(tq);
+            trapq_free(etq);
+        }
+    }
+
+    fn libm_cos_approx(x: f64) -> f64 {
+        x.cos()
+    }
+
+    fn libm_sin_approx(x: f64) -> f64 {
+        x.sin()
     }
 }

@@ -47,6 +47,7 @@ REQUIRED_SYMBOLS = (
     "steppersyncmgr_alloc",
     "itersolve_set_position",
     "trapq_alloc",
+    "trapq_append_segs",
     "trapq_extract_old",
     "serialqueue_alloc",
     "trdispatch_alloc",
@@ -670,6 +671,131 @@ class TestChelperAbiAndLifecycle(unittest.TestCase):
         self.assertEqual(need_sync[0], 0)
         tail = bytearray(resync_stream[3:])
         self.assertEqual(ext_lib.msgblock_check(need_sync, ext_ffi.from_buffer("uint8_t[]", tail), len(tail)), 5)
+
+    def test_batch_trapq_append_segs_cubic_scurve_and_prebuilt_guard(self):
+        """Verify bulk trapq_append_segs (trapezoidal + 7-seg cubic S-curve), prebuilt chelper guard, and ToolHead max_jerk."""
+        ffi, lib = self.active.ffi, self.active.lib
+
+        # 1. Prebuilt c_helper.so guard: check_build_c_library() must return existing c_helper.so
+        # without invoking GCC even if __init__.py has a newer mtime than c_helper.so!
+        klippy_dir = _ensure_assembled_klippy()
+        chelper_init = (klippy_dir / "chelper" / "__init__.py").read_text(encoding="utf-8")
+        self.assertIn("KLIPPER_REBUILD_CHELPER", chelper_init)
+        th_src = (klippy_dir / "toolhead.py").read_text(encoding="utf-8")
+        self.assertIn("max_jerk", th_src)
+        self.assertIn("move.is_drip = True", th_src)
+
+        # 2. Bulk trapq_append_segs with a 7-segment constant-jerk cubic S-curve move
+        # through ShapedCoreXY+ and ExtruderPA!
+        tq_xyz = ffi.gc(lib.trapq_alloc(), lib.trapq_free)
+        tq_e = ffi.gc(lib.trapq_alloc(), lib.trapq_free)
+
+        segs_xyz = ffi.new("struct trapq_seg[7]")
+        segs_e = ffi.new("struct trapq_seg[7]")
+        jerk = 400_000.0
+        tj = 0.0025
+        ta = 0.0030
+        tc = 0.0100
+        specs = [(tj, jerk), (ta, 0.0), (tj, -jerk), (tc, 0.0), (tj, -jerk), (ta, 0.0), (tj, jerk)]
+
+        pt = 1.0
+        x, y, e = 50.0, 50.0, 0.0
+        ux, uy = 0.8, 0.6
+        v = 10.0
+        a = 0.0
+        er = 0.05
+        for idx, (dt, j) in enumerate(specs):
+            c1 = v
+            c2 = 0.5 * a
+            c3 = (1.0 / 6.0) * j
+            s = segs_xyz[idx]
+            s.print_time = pt
+            s.move_t = dt
+            s.c1 = c1
+            s.c2 = c2
+            s.c3 = c3
+            s.start_x = x
+            s.start_y = y
+            s.start_z = 0.2
+            s.axes_r_x = ux
+            s.axes_r_y = uy
+            s.axes_r_z = 0.0
+
+            se = segs_e[idx]
+            se.print_time = pt
+            se.move_t = dt
+            se.c1 = c1 * er
+            se.c2 = c2 * er
+            se.c3 = c3 * er
+            se.start_x = e
+            se.start_y = 0.0
+            se.start_z = 0.0
+            se.axes_r_x = 1.0
+            se.axes_r_y = 1.0
+            se.axes_r_z = 0.0
+
+            dist = (c1 + (c2 + c3 * dt) * dt) * dt
+            x += ux * dist
+            y += uy * dist
+            e += dist * er
+            v += a * dt + 0.5 * j * dt * dt
+            a += j * dt
+            pt += dt
+
+        lib.trapq_append_segs(tq_xyz, segs_xyz, 7)
+        lib.trapq_append_segs(tq_e, segs_e, 7)
+
+        # Generate real step pulses from the 7-segment cubic trajectory via ShapedCoreXY + ExtruderPA
+        orig_x = ffi.gc(lib.corexy_stepper_alloc(b"+"), lib.free)
+        sk_x = ffi.gc(lib.input_shaper_alloc(), lib.free)
+        self.assertEqual(lib.input_shaper_set_sk(sk_x, orig_x), 0)
+        c_ax = ffi.new("double[]", [0.25, 0.50, 0.25])
+        c_tx = ffi.new("double[]", [-0.009, 0.0, 0.009])
+        self.assertEqual(lib.input_shaper_set_shaper_params(sk_x, b"x", 3, c_ax, c_tx), 0)
+        self.assertEqual(lib.input_shaper_set_shaper_params(sk_x, b"y", 3, c_ax, c_tx), 0)
+        lib.itersolve_set_trapq(sk_x, tq_xyz, 0.0125)
+        lib.itersolve_set_position(sk_x, 50.0, 50.0, 0.2)
+
+        sk_e = ffi.gc(lib.extruder_stepper_alloc(), lib.extruder_stepper_free)
+        lib.extruder_set_pressure_advance(sk_e, 0.0, 0.040, 0.040)
+        lib.itersolve_set_trapq(sk_e, tq_e, 0.002)
+        lib.itersolve_set_position(sk_e, 0.0, 0.0, 0.0)
+
+        with open(os.devnull, "wb") as devnull_fh:
+            sq = lib.serialqueue_alloc(devnull_fh.fileno(), b"f", 0, b"cubic_mcu")
+            lib.serialqueue_set_clock_est(sq, 1e12, 0.0, 1 << 50)
+            try:
+                ssm = ffi.gc(lib.steppersyncmgr_alloc(), lib.steppersyncmgr_free)
+                ss = lib.steppersyncmgr_alloc_steppersync(ssm)
+                se_x = lib.steppersync_alloc_syncemitter(ss, b"sx", 1)
+                sc_x = lib.syncemitter_get_stepcompress(se_x)
+                lib.stepcompress_fill(sc_x, 1, 1800, TAG_QUEUE_STEP, TAG_SET_NEXT_STEP_DIR)
+                lib.syncemitter_set_stepper_kinematics(se_x, sk_x)
+
+                se_e = lib.steppersync_alloc_syncemitter(ss, b"se", 1)
+                sc_e = lib.syncemitter_get_stepcompress(se_e)
+                lib.stepcompress_fill(sc_e, 2, 1800, TAG_QUEUE_STEP, TAG_SET_NEXT_STEP_DIR)
+                lib.syncemitter_set_stepper_kinematics(se_e, sk_e)
+
+                lib.steppersync_setup_movequeue(ss, sq, 256)
+                lib.steppersync_set_time(ss, 0.0, MCU_FREQ)
+                self.assertEqual(lib.stepcompress_reset(sc_x, 0), 0)
+                self.assertEqual(lib.stepcompress_reset(sc_e, 0), 0)
+
+                end_t = pt + 0.150
+                failed = lib.steppersyncmgr_gen_steps(ssm, end_t, end_t, 0.0)
+                self.assertEqual(failed, ffi.NULL)
+                _wait_sq_drained(self.active, sq)
+
+                hx = _extract_history_steps(self.active, sc_x, 0, int((end_t + 1.0) * MCU_FREQ))
+                he = _extract_history_steps(self.active, sc_e, 0, int((end_t + 1.0) * MCU_FREQ))
+                expected_xy_steps = round(((x - 50.0) + (y - 50.0)) / 0.0125)
+                expected_e_steps = round(e / 0.002)
+                self.assertEqual(sum(item[3] for item in hx), expected_xy_steps)
+                self.assertEqual(sum(item[3] for item in he), expected_e_steps)
+            finally:
+                lib.serialqueue_exit(sq)
+                lib.serialqueue_free(sq)
 
     def test_ffi_gc_free_lifecycle_on_all_allocators(self):
         """Verify ffi.gc(..., lib.free) never crashes/corrupts across all Klipper CFFI allocators."""

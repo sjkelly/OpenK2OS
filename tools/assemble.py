@@ -137,11 +137,17 @@ def detect_klipper_version(src_root: Path) -> str:
     return "d7cea5b"
 
 
-def install_c_helper(c_helper_path: Path, klippy_dir: Path) -> None:
+def install_c_helper(
+    c_helper_path: Path, klippy_dir: Path, keep_c_sources: bool = False
+) -> None:
     chelper = klippy_dir / "chelper"
     dst = chelper / "c_helper.so"
     shutil.copy2(c_helper_path, dst)
     dst.chmod(0o755)
+    if not keep_c_sources:
+        for p in list(chelper.iterdir()):
+            if p.name.endswith((".c", ".h")):
+                p.unlink()
     newest = 0.0
     for p in chelper.iterdir():
         if p.name.endswith((".c", ".h")) or p.name == "__init__.py":
@@ -156,6 +162,7 @@ def assemble_klippy(
     k2_extras_dir: Path | None,
     c_helper: Path | None,
     klipper_version: str,
+    keep_chelper_c_sources: bool = False,
 ) -> None:
     upstream_klippy = src_root / "upstream" / "klipper" / "klippy"
     if not (upstream_klippy / "klippy.py").is_file():
@@ -177,7 +184,7 @@ def assemble_klippy(
     (out_klippy / ".version").write_text(f"{klipper_version}\n", encoding="utf-8")
 
     if c_helper is not None:
-        install_c_helper(c_helper, out_klippy)
+        install_c_helper(c_helper, out_klippy, keep_c_sources=keep_chelper_c_sources)
 
 
 def install_binary(bin_path: Path | None, dst: Path) -> None:
@@ -223,6 +230,11 @@ def main() -> int:
         "--skip-k2plus-regen",
         action="store_true",
         help="Do not rerun tools/k2plus/make_k2plus_cfg.py on output config/",
+    )
+    ap.add_argument(
+        "--keep-chelper-c-sources",
+        action="store_true",
+        help="Retain chelper/*.c and *.h alongside prebuilt c_helper.so (for C-vs-Rust parity tests)",
     )
     args = ap.parse_args()
 
@@ -281,7 +293,14 @@ def main() -> int:
     k2_extras = Path(args.k2_extras).resolve() if args.k2_extras else (src_root / "k2-extras")
     c_helper = Path(args.c_helper).resolve() if args.c_helper else None
     klipper_ver = args.klipper_version or detect_klipper_version(src_root)
-    assemble_klippy(src_root, out_dir, k2_extras, c_helper, klipper_ver)
+    assemble_klippy(
+        src_root,
+        out_dir,
+        k2_extras,
+        c_helper,
+        klipper_ver,
+        keep_chelper_c_sources=args.keep_chelper_c_sources,
+    )
 
     if not args.skip_k2plus_regen:
         k2plus_gen = src_root / "tools" / "k2plus" / "make_k2plus_cfg.py"

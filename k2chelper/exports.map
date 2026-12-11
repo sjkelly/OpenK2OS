@@ -74,6 +74,7 @@
     syncemitter_set_stepper_kinematics;
     trapq_alloc;
     trapq_append;
+    trapq_append_segs;
     trapq_extract_old;
     trapq_finalize_moves;
     trapq_free;

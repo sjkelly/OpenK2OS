@@ -14,7 +14,7 @@ try:
 except ImportError:
     cffi = None
 
-K2FAST_ABI_EXPECTED = 3
+K2FAST_ABI_EXPECTED = 4
 
 K2FAST_CMD_G0 = 0
 K2FAST_CMD_G1 = 1
@@ -51,6 +51,7 @@ K2FAST_MODAL_ALL = 0x3FF
 
 K2FAST_VEL_UPDATED_M204 = 1 << 0
 K2FAST_VEL_UPDATED_SVL = 1 << 1
+K2FAST_VEL_UPDATED_JERK = 1 << 2
 
 K2FAST_MAX_EMITTED_CBS = 32
 _SD_BLOCK_BYTES = 32768
@@ -111,11 +112,13 @@ typedef struct K2FastEngine K2FastEngine;
 
 typedef struct {
     uint64_t trapq_append_fn;
+    uint64_t trapq_append_segs_fn;
     uint64_t xyz_trapq;
     uint64_t ext_trapq;
 
     double max_velocity;
     double max_accel;
+    double max_jerk;
     double junction_deviation;
     double mcr_pseudo_accel;
     double max_z_velocity;
@@ -178,6 +181,7 @@ typedef struct {
     double th_max_accel;
     double th_square_corner_velocity;
     double th_min_cruise_ratio;
+    double th_max_jerk;
     double th_junction_deviation;
     double th_mcr_pseudo_accel;
 
@@ -1238,6 +1242,10 @@ class K2FastPath:
             import chelper
             ffi_main, ffi_lib = chelper.get_ffi()
             trapq_fn_addr = int(ffi_main.cast("uintptr_t", ffi_lib.trapq_append))
+            segs_sym = getattr(ffi_lib, "trapq_append_segs", None)
+            trapq_segs_addr = (
+                int(ffi_main.cast("uintptr_t", segs_sym)) if segs_sym is not None else 0
+            )
             xyz_tq_addr = int(ffi_main.cast("uintptr_t", th.trapq))
         except Exception as exc:
             logging.warning("k2_fastpath: chelper trapq binding unavailable (%s)", exc)
@@ -1256,6 +1264,7 @@ class K2FastPath:
 
         self._chelper_ffi = ffi_main
         self._trapq_append_addr = trapq_fn_addr
+        self._trapq_append_segs_addr = trapq_segs_addr
         self._xyz_trapq_addr = xyz_tq_addr
         self._engine = eng
         self._cfg_c = self.ffi.new("K2FastEngineConfig *")
@@ -1473,6 +1482,7 @@ class K2FastPath:
         cfg = self._cfg_c
 
         cfg.trapq_append_fn = self._trapq_append_addr
+        cfg.trapq_append_segs_fn = getattr(self, "_trapq_append_segs_addr", 0)
         cfg.xyz_trapq = self._xyz_trapq_addr
 
         if ea0.__class__.__name__ == "PrinterExtruder":
@@ -1506,6 +1516,7 @@ class K2FastPath:
 
         cfg.max_velocity = th.max_velocity
         cfg.max_accel = th.max_accel
+        cfg.max_jerk = float(getattr(th, "max_jerk", 0.0))
         cfg.junction_deviation = th.junction_deviation
         cfg.mcr_pseudo_accel = th.mcr_pseudo_accel
         cfg.max_z_velocity = kin.max_z_velocity
@@ -1620,6 +1631,7 @@ class K2FastPath:
         st.th_max_accel = th.max_accel
         st.th_square_corner_velocity = th.square_corner_velocity
         st.th_min_cruise_ratio = th.min_cruise_ratio
+        st.th_max_jerk = float(getattr(th, "max_jerk", 0.0))
         st.th_junction_deviation = th.junction_deviation
         st.th_mcr_pseudo_accel = th.mcr_pseudo_accel
 
@@ -1769,12 +1781,28 @@ class K2FastPath:
 
             vel_upd = int(st_out.did_update_velocity_limits)
             if vel_upd:
-                mv, ma, scv, mcr = th.set_max_velocities(
-                    float(st_out.th_max_velocity),
-                    float(st_out.th_max_accel),
-                    float(st_out.th_square_corner_velocity),
-                    float(st_out.th_min_cruise_ratio),
+                new_jerk = (
+                    float(st_out.th_max_jerk)
+                    if (vel_upd & K2FAST_VEL_UPDATED_JERK)
+                    else None
                 )
+                try:
+                    mv, ma, scv, mcr = th.set_max_velocities(
+                        float(st_out.th_max_velocity),
+                        float(st_out.th_max_accel),
+                        float(st_out.th_square_corner_velocity),
+                        float(st_out.th_min_cruise_ratio),
+                        new_jerk,
+                    )
+                except TypeError:
+                    mv, ma, scv, mcr = th.set_max_velocities(
+                        float(st_out.th_max_velocity),
+                        float(st_out.th_max_accel),
+                        float(st_out.th_square_corner_velocity),
+                        float(st_out.th_min_cruise_ratio),
+                    )
+                    if new_jerk is not None and hasattr(th, "max_jerk"):
+                        th.max_jerk = new_jerk
                 if vel_upd & K2FAST_VEL_UPDATED_SVL:
                     msg = (
                         "max_velocity: %.6f\n"
@@ -1782,6 +1810,9 @@ class K2FastPath:
                         "minimum_cruise_ratio: %.6f\n"
                         "square_corner_velocity: %.6f" % (mv, ma, mcr, scv)
                     )
+                    cur_jerk = float(getattr(th, "max_jerk", 0.0))
+                    if cur_jerk > 0.0 or (vel_upd & K2FAST_VEL_UPDATED_JERK):
+                        msg += "\nmax_jerk: %.6f" % (cur_jerk,)
                     self.printer.set_rollover_info("toolhead", "toolhead: %s" % (msg,))
 
         cp = th.commanded_pos

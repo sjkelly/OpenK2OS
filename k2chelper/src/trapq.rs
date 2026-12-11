@@ -76,6 +76,8 @@ pub struct MoveSeg {
     pub axes_r: Coord,
 }
 
+const _: () = assert!(core::mem::size_of::<MoveSeg>() == 11 * 8);
+
 impl MoveSeg {
     pub const HEAD_SENTINEL: Self = Self {
         print_time: -1.0,
@@ -534,6 +536,64 @@ impl TrapQ {
         self.moves.push_back(tail_sentinel);
     }
 
+    /// Bulk-append `segs` (skipping zero-duration entries) with a single ring capacity
+    /// reservation and a single `tail_sentinel` update, producing bit-for-bit identical
+    /// `moves` ring state to calling `add_move` on each segment individually.
+    #[inline]
+    pub fn append_segs(&mut self, segs: &[MoveSeg]) {
+        if segs.is_empty() {
+            return;
+        }
+        self.moves.reserve(segs.len() * 2 + 1);
+        let tail_idx = self.moves.len() - 1;
+        let mut tail_sentinel = *self.moves.get(tail_idx);
+        let mut prev = *self.moves.get(tail_idx - 1);
+        let mut did_append = false;
+
+        for &m in segs {
+            if m.move_t == 0.0 {
+                continue;
+            }
+            if m.c3 != 0.0 {
+                self.has_cubic = true;
+            }
+            if prev.print_time + prev.move_t < m.print_time {
+                let null_pt = if prev.print_time <= 0.0 && m.print_time > MAX_NULL_MOVE {
+                    m.print_time - MAX_NULL_MOVE
+                } else {
+                    prev.print_time + prev.move_t
+                };
+                let null_move = MoveSeg {
+                    print_time: null_pt,
+                    move_t: m.print_time - null_pt,
+                    c1: 0.0,
+                    c2: 0.0,
+                    c3: 0.0,
+                    start_pos: m.start_pos,
+                    axes_r: Coord::new(0.0, 0.0, 0.0),
+                };
+                if did_append {
+                    self.moves.push_back(null_move);
+                } else {
+                    *self.moves.get_mut(tail_idx) = null_move;
+                    did_append = true;
+                }
+            }
+            if did_append {
+                self.moves.push_back(m);
+            } else {
+                *self.moves.get_mut(tail_idx) = m;
+                did_append = true;
+            }
+            prev = m;
+        }
+
+        if did_append {
+            tail_sentinel.print_time = 0.0;
+            self.moves.push_back(tail_sentinel);
+        }
+    }
+
     /// Mirrors `trapq_append` in `trapq.c`.
     #[allow(clippy::too_many_arguments)]
     pub fn append(
@@ -554,6 +614,8 @@ impl TrapQ {
     ) {
         let mut start_pos = Coord::new(start_pos_x, start_pos_y, start_pos_z);
         let axes_r = Coord::new(axes_r_x, axes_r_y, axes_r_z);
+        let mut segs = [MoveSeg::default(); 3];
+        let mut n = 0usize;
 
         if accel_t != 0.0 {
             let m = MoveSeg {
@@ -565,9 +627,10 @@ impl TrapQ {
                 start_pos,
                 axes_r,
             };
-            self.add_move(m);
+            segs[n] = m;
+            n += 1;
             print_time += accel_t;
-            start_pos = m.get_coord(accel_t);
+            start_pos = m.get_coord_trap(accel_t);
         }
         if cruise_t != 0.0 {
             let m = MoveSeg {
@@ -579,9 +642,10 @@ impl TrapQ {
                 start_pos,
                 axes_r,
             };
-            self.add_move(m);
+            segs[n] = m;
+            n += 1;
             print_time += cruise_t;
-            start_pos = m.get_coord(cruise_t);
+            start_pos = m.get_coord_trap(cruise_t);
         }
         if decel_t != 0.0 {
             let m = MoveSeg {
@@ -593,7 +657,11 @@ impl TrapQ {
                 start_pos,
                 axes_r,
             };
-            self.add_move(m);
+            segs[n] = m;
+            n += 1;
+        }
+        if n != 0 {
+            self.append_segs(&segs[..n]);
         }
     }
 
@@ -763,6 +831,18 @@ pub unsafe extern "C" fn trapq_append(
             cruise_v,
             accel,
         );
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn trapq_append_segs(
+    tq: *mut TrapQ,
+    segs: *const MoveSeg,
+    count: c_int,
+) {
+    if !tq.is_null() && !segs.is_null() && count > 0 {
+        let slice = core::slice::from_raw_parts(segs, count as usize);
+        (*tq).append_segs(slice);
     }
 }
 
@@ -977,5 +1057,46 @@ mod tests {
         // Assert zero steady-state reallocations!
         assert_eq!(tq.moves.buf.capacity(), moves_cap_steady);
         assert_eq!(tq.history.buf.capacity(), hist_cap_steady);
+    }
+
+    #[test]
+    fn test_trapq_append_segs_exact_ring_parity_and_cubic_flag() {
+        unsafe {
+            let tq_single = trapq_alloc();
+            let tq_batch = trapq_alloc();
+
+            let mut batch = [MoveSeg::default(); 7];
+            let mut pt = 1.5;
+            let mut x = 10.0;
+            for (k, slot) in batch.iter_mut().enumerate() {
+                let dt = if k == 2 { 0.0 } else { 0.004 + (k as f64) * 0.001 };
+                let c3 = if k % 2 == 0 { 1200.0 } else { 0.0 };
+                let seg = MoveSeg {
+                    print_time: if k == 4 { pt + 0.025 } else { pt },
+                    move_t: dt,
+                    c1: 40.0 + (k as f64) * 5.0,
+                    c2: 250.0,
+                    c3,
+                    start_pos: Coord::new(x, 20.0, 1.0),
+                    axes_r: Coord::new(1.0, 0.0, 0.0),
+                };
+                *slot = seg;
+                if dt != 0.0 {
+                    (*tq_single).add_move(seg);
+                    pt = seg.print_time + dt;
+                    x += seg.get_distance(dt);
+                }
+            }
+            trapq_append_segs(tq_batch, batch.as_ptr(), batch.len() as c_int);
+
+            assert!((*tq_batch).has_cubic());
+            assert_eq!((*tq_single).moves_len(), (*tq_batch).moves_len());
+            for i in 0..(*tq_single).moves_len() {
+                assert_eq!((*tq_single).move_at(i), (*tq_batch).move_at(i));
+            }
+
+            trapq_free(tq_single);
+            trapq_free(tq_batch);
+        }
     }
 }

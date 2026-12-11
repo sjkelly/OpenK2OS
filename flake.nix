@@ -463,6 +463,10 @@
                 echo "FAIL: bundle/mainsail/index.html missing" >&2
                 exit 1
               fi
+              if compgen -G "$out/klippy/chelper/*.[ch]" >/dev/null; then
+                echo "FAIL: dead chelper C sources remained in runtime bundle" >&2
+                exit 1
+              fi
               runHook postInstall
             '';
           };
@@ -586,6 +590,7 @@
               --source-root "${helpers.appSource}" \
               --out "$TMPDIR/tree" \
               --c-helper "$K2CHELPER_LIB" \
+              --keep-chelper-c-sources \
               --moonraker "${packages.moonraker}" \
               --skip-k2plus-regen
 

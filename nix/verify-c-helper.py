@@ -19,6 +19,7 @@ REQUIRED_SYMBOLS = (
     "steppersyncmgr_alloc",
     "itersolve_set_position",
     "trapq_alloc",
+    "trapq_append_segs",
     "trapq_extract_old",
     "serialqueue_alloc",
     "trdispatch_alloc",

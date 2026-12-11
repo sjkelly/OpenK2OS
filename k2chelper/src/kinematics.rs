@@ -489,11 +489,12 @@ pub fn shaper_calc_axis_fast<const AXIS: usize, const CUBIC: bool>(
 
     // Register-only interior fast path when all pulses land inside `m`
     // (0 TrapQ memory loads, 0 `while` branches, 0-ULP identical `t += pt; ...; t -= pt`!).
-    if !CUBIC && move_time + sp.t_min >= 0.0 && move_time + sp.t_max <= m.move_t {
+    if move_time + sp.t_min >= 0.0 && move_time + sp.t_max <= m.move_t {
         let start_pos = m.start_pos.axis_const::<AXIS>();
         let axis_r = m.axes_r.axis_const::<AXIS>();
         let c1 = m.c1;
         let c2 = m.c2;
+        let c3 = m.c3;
         let mut res = 0.0;
         let mut t = move_time;
         let mut i = p_ind;
@@ -501,7 +502,7 @@ pub fn shaper_calc_axis_fast<const AXIS: usize, const CUBIC: bool>(
             i -= 1;
             let pulse = unsafe { *sp.pulses.get_unchecked(i) };
             t += pulse.t;
-            let dist = (c1 + c2 * t) * t;
+            let dist = eval_shaper_dist::<CUBIC>(c1, c2, c3, t);
             res += pulse.a * (start_pos + axis_r * dist);
             t -= pulse.t;
         }
@@ -511,7 +512,7 @@ pub fn shaper_calc_axis_fast<const AXIS: usize, const CUBIC: bool>(
             let pulse = unsafe { *sp.pulses.get_unchecked(j) };
             j += 1;
             t += pulse.t;
-            let dist = (c1 + c2 * t) * t;
+            let dist = eval_shaper_dist::<CUBIC>(c1, c2, c3, t);
             res += pulse.a * (start_pos + axis_r * dist);
             t -= pulse.t;
         }
@@ -1014,7 +1015,16 @@ pub fn extruder_calc_position_inline(
 // Per-Move Pre-Staged Contiguous Windows (0-ULP Exact Cortex-A7 L1 Accelerators)
 // ============================================================================
 
-const SHAPER_WIN_RADIUS: usize = 12;
+#[inline(always)]
+fn eval_shaper_dist<const CUBIC: bool>(c1: f64, c2: f64, c3: f64, t: f64) -> f64 {
+    if !CUBIC || c3 == 0.0 {
+        (c1 + c2 * t) * t
+    } else {
+        (c1 + (c2 + c3 * t) * t) * t
+    }
+}
+
+const SHAPER_WIN_RADIUS: usize = 24;
 const SHAPER_WIN_CAP: usize = SHAPER_WIN_RADIUS * 2 + 1;
 
 #[derive(Clone, Copy)]
@@ -1022,6 +1032,7 @@ struct ShaperXYSeg {
     move_t: f64,
     c1: f64,
     c2: f64,
+    c3: f64,
     sx: f64,
     rx: f64,
     sy: f64,
@@ -1031,17 +1042,13 @@ struct ShaperXYSeg {
 #[derive(Clone, Copy)]
 enum ShaperXYMode {
     Fallback,
-    Unshaped {
-        c1: f64,
-        c2: f64,
-        s_comb: f64,
-        r_comb: f64,
-    },
+    Unshaped,
     Interior {
         sp_x: *const ShaperPulses,
         sp_y: *const ShaperPulses,
         c1: f64,
         c2: f64,
+        c3: f64,
         sx: f64,
         rx: f64,
         sy: f64,
@@ -1055,8 +1062,9 @@ enum ShaperXYMode {
     },
 }
 
-/// Per-`MoveSeg` pre-staged stack window for `ShapedCoreXYEval::<PLUS, false>`.
-/// Uses `MaybeUninit` so only the `3..10` neighbor segments actually touched by
+/// Per-`MoveSeg` pre-staged stack window for `ShapedCoreXYEval::<PLUS, CUBIC>`.
+/// Sized for both 3-segment trapezoidal and 7-segment cubic S-curve trajectories (`+/-24` segments).
+/// Uses `MaybeUninit` so only the neighbor segments actually overlapped by
 /// `[range_start + t_min, range_end + t_max]` are written (zero `memset`/`memcpy`).
 pub struct ShaperCoreXYPlan {
     mode: ShaperXYMode,
@@ -1073,7 +1081,7 @@ impl ShaperCoreXYPlan {
         }
     }
 
-    pub fn prepare<const PLUS: bool>(
+    pub fn prepare<const PLUS: bool, const CUBIC: bool>(
         &mut self,
         sk: &StepperKinematics,
         cursor: MoveCursor<'_>,
@@ -1094,17 +1102,7 @@ impl ShaperCoreXYPlan {
         let nx = sp_x.num_pulses;
         let ny = sp_y.num_pulses;
         if nx == 0 && ny == 0 && is.sp[2].num_pulses == 0 {
-            let (s_comb, r_comb) = if PLUS {
-                (m.start_pos.x + m.start_pos.y, m.axes_r.x + m.axes_r.y)
-            } else {
-                (m.start_pos.x - m.start_pos.y, m.axes_r.x - m.axes_r.y)
-            };
-            self.mode = ShaperXYMode::Unshaped {
-                c1: m.c1,
-                c2: m.c2,
-                s_comb,
-                r_comb,
-            };
+            self.mode = ShaperXYMode::Unshaped;
             return;
         }
         if nx == 0 || ny == 0 {
@@ -1120,6 +1118,7 @@ impl ShaperCoreXYPlan {
                 sp_y: sp_y as *const ShaperPulses,
                 c1: m.c1,
                 c2: m.c2,
+                c3: if CUBIC { m.c3 } else { 0.0 },
                 sx: m.start_pos.x,
                 rx: m.axes_r.x,
                 sy: m.start_pos.y,
@@ -1139,6 +1138,7 @@ impl ShaperCoreXYPlan {
             move_t: m.move_t,
             c1: m.c1,
             c2: m.c2,
+            c3: if CUBIC { m.c3 } else { 0.0 },
             sx: m.start_pos.x,
             rx: m.axes_r.x,
             sy: m.start_pos.y,
@@ -1160,6 +1160,7 @@ impl ShaperCoreXYPlan {
                 move_t: seg.move_t,
                 c1: seg.c1,
                 c2: seg.c2,
+                c3: if CUBIC { seg.c3 } else { 0.0 },
                 sx: seg.start_pos.x,
                 rx: seg.axes_r.x,
                 sy: seg.start_pos.y,
@@ -1184,6 +1185,7 @@ impl ShaperCoreXYPlan {
                 move_t: cur_mt,
                 c1: seg.c1,
                 c2: seg.c2,
+                c3: if CUBIC { seg.c3 } else { 0.0 },
                 sx: seg.start_pos.x,
                 rx: seg.axes_r.x,
                 sy: seg.start_pos.y,
@@ -1200,7 +1202,7 @@ impl ShaperCoreXYPlan {
     }
 
     #[inline(always)]
-    unsafe fn eval_window_axis<const IS_Y: bool>(
+    unsafe fn eval_window_axis<const IS_Y: bool, const CUBIC: bool>(
         base_ptr: *const ShaperXYSeg,
         min_idx: usize,
         max_idx: usize,
@@ -1227,7 +1229,7 @@ impl ShaperCoreXYPlan {
                 seg = &*base_ptr.add(idx);
                 t += seg.move_t;
             }
-            let dist = (seg.c1 + seg.c2 * t) * t;
+            let dist = eval_shaper_dist::<CUBIC>(seg.c1, seg.c2, seg.c3, t);
             let pos = if IS_Y {
                 seg.sy + seg.ry * dist
             } else {
@@ -1253,7 +1255,7 @@ impl ShaperCoreXYPlan {
                 idx += 1;
                 seg = &*base_ptr.add(idx);
             }
-            let dist = (seg.c1 + seg.c2 * t) * t;
+            let dist = eval_shaper_dist::<CUBIC>(seg.c1, seg.c2, seg.c3, t);
             let pos = if IS_Y {
                 seg.sy + seg.ry * dist
             } else {
@@ -1267,20 +1269,23 @@ impl ShaperCoreXYPlan {
     }
 
     #[inline(always)]
-    pub fn eval<const PLUS: bool>(
+    pub fn eval<const PLUS: bool, const CUBIC: bool>(
         &self,
         sk: &StepperKinematics,
         cursor: MoveCursor<'_>,
         move_time: f64,
     ) -> f64 {
         match self.mode {
-            ShaperXYMode::Unshaped { c1, c2, s_comb, r_comb } => {
+            ShaperXYMode::Unshaped => {
                 // Keep exact `(sx + rx * d) +/- (sy + ry * d)` 0-ULP rounding via cursor.m
-                let _ = (c1, c2, s_comb, r_comb);
-                let c = cursor.m.get_coord_trap(move_time);
+                let c = if CUBIC {
+                    cursor.m.get_coord(move_time)
+                } else {
+                    cursor.m.get_coord_trap(move_time)
+                };
                 if PLUS { c.x + c.y } else { c.x - c.y }
             }
-            ShaperXYMode::Interior { sp_x, sp_y, c1, c2, sx, rx, sy, ry } => unsafe {
+            ShaperXYMode::Interior { sp_x, sp_y, c1, c2, c3, sx, rx, sy, ry } => unsafe {
                 let spx = &*sp_x;
                 let mut rx_acc = 0.0;
                 let mut t = move_time;
@@ -1289,7 +1294,7 @@ impl ShaperCoreXYPlan {
                     i -= 1;
                     let pulse = *spx.pulses.get_unchecked(i);
                     t += pulse.t;
-                    let dist = (c1 + c2 * t) * t;
+                    let dist = eval_shaper_dist::<CUBIC>(c1, c2, c3, t);
                     rx_acc += pulse.a * (sx + rx * dist);
                     t -= pulse.t;
                 }
@@ -1299,7 +1304,7 @@ impl ShaperCoreXYPlan {
                     let pulse = *spx.pulses.get_unchecked(j);
                     j += 1;
                     t += pulse.t;
-                    let dist = (c1 + c2 * t) * t;
+                    let dist = eval_shaper_dist::<CUBIC>(c1, c2, c3, t);
                     rx_acc += pulse.a * (sx + rx * dist);
                     t -= pulse.t;
                 }
@@ -1312,7 +1317,7 @@ impl ShaperCoreXYPlan {
                     iy -= 1;
                     let pulse = *spy.pulses.get_unchecked(iy);
                     t += pulse.t;
-                    let dist = (c1 + c2 * t) * t;
+                    let dist = eval_shaper_dist::<CUBIC>(c1, c2, c3, t);
                     ry_acc += pulse.a * (sy + ry * dist);
                     t -= pulse.t;
                 }
@@ -1322,7 +1327,7 @@ impl ShaperCoreXYPlan {
                     let pulse = *spy.pulses.get_unchecked(jy);
                     jy += 1;
                     t += pulse.t;
-                    let dist = (c1 + c2 * t) * t;
+                    let dist = eval_shaper_dist::<CUBIC>(c1, c2, c3, t);
                     ry_acc += pulse.a * (sy + ry * dist);
                     t -= pulse.t;
                 }
@@ -1331,20 +1336,20 @@ impl ShaperCoreXYPlan {
             },
             ShaperXYMode::Window { sp_x, sp_y, min_idx, max_idx } => unsafe {
                 let base_ptr = self.segs.as_ptr() as *const ShaperXYSeg;
-                if let Some(x) = Self::eval_window_axis::<false>(base_ptr, min_idx, max_idx, &*sp_x, move_time) {
-                    if let Some(y) = Self::eval_window_axis::<true>(base_ptr, min_idx, max_idx, &*sp_y, move_time) {
+                if let Some(x) = Self::eval_window_axis::<false, CUBIC>(base_ptr, min_idx, max_idx, &*sp_x, move_time) {
+                    if let Some(y) = Self::eval_window_axis::<true, CUBIC>(base_ptr, min_idx, max_idx, &*sp_y, move_time) {
                         return if PLUS { x + y } else { x - y };
                     }
                 }
-                Self::eval_fallback::<PLUS>(sk, cursor, move_time)
+                Self::eval_fallback::<PLUS, CUBIC>(sk, cursor, move_time)
             },
-            ShaperXYMode::Fallback => Self::eval_fallback::<PLUS>(sk, cursor, move_time),
+            ShaperXYMode::Fallback => Self::eval_fallback::<PLUS, CUBIC>(sk, cursor, move_time),
         }
     }
 
     #[cold]
     #[inline(never)]
-    fn eval_fallback<const PLUS: bool>(
+    fn eval_fallback<const PLUS: bool, const CUBIC: bool>(
         sk: &StepperKinematics,
         cursor: MoveCursor<'_>,
         move_time: f64,
@@ -1354,14 +1359,14 @@ impl ShaperCoreXYPlan {
             let nx = is.sp[0].num_pulses;
             let ny = is.sp[1].num_pulses;
             let x = if nx > 0 {
-                shaper_calc_axis_fast::<0, false>(cursor, move_time, &is.sp[0])
+                shaper_calc_axis_fast::<0, CUBIC>(cursor, move_time, &is.sp[0])
             } else {
-                m.get_axis_const::<0, false>(move_time)
+                m.get_axis_const::<0, CUBIC>(move_time)
             };
             let y = if ny > 0 {
-                shaper_calc_axis_fast::<1, false>(cursor, move_time, &is.sp[1])
+                shaper_calc_axis_fast::<1, CUBIC>(cursor, move_time, &is.sp[1])
             } else {
-                m.get_axis_const::<1, false>(move_time)
+                m.get_axis_const::<1, CUBIC>(move_time)
             };
             if PLUS { x + y } else { x - y }
         } else {
@@ -1370,7 +1375,7 @@ impl ShaperCoreXYPlan {
     }
 }
 
-const MAX_PA_WIN: usize = 32;
+const MAX_PA_WIN: usize = 64;
 
 #[derive(Clone, Copy)]
 struct PaSegHot {
@@ -1384,38 +1389,61 @@ struct PaSegPoly {
     base: f64,
     half_v: f64,
     sixth_a: f64,
+    fourth_j: f64,
     half_b: f64,
     third_v: f64,
     eighth_a: f64,
+    fifth_j: f64,
+    has_c3: bool,
 }
 
 #[inline(always)]
-fn build_pa_seg(seg: &MoveSeg, pa: f64, base_off: f64) -> (PaSegHot, PaSegPoly) {
+fn eval_pa_antideriv<const CUBIC: bool>(p: &PaSegPoly, t: f64) -> (f64, f64) {
+    if CUBIC && p.has_c3 {
+        let i = t * (p.base + t * (p.half_v + t * (p.sixth_a + t * p.fourth_j)));
+        let w = t * t * (p.half_b + t * (p.third_v + t * (p.eighth_a + t * p.fifth_j)));
+        (i, w)
+    } else {
+        let i = t * (p.base + t * (p.half_v + t * p.sixth_a));
+        let w = t * t * (p.half_b + t * (p.third_v + t * p.eighth_a));
+        (i, w)
+    }
+}
+
+#[inline(always)]
+fn build_pa_seg<const CUBIC: bool>(seg: &MoveSeg, pa: f64, base_off: f64) -> (PaSegHot, PaSegPoly) {
     let base = base_off + pa * seg.c1;
     let start_v = seg.c1 + pa * 2.0 * seg.c2;
-    let ha = seg.c2;
+    let has_c3 = CUBIC && seg.c3 != 0.0;
+    let (ha, fourth_j, fifth_j) = if has_c3 {
+        (seg.c2 + pa * 3.0 * seg.c3, 0.25 * seg.c3, 0.2 * seg.c3)
+    } else {
+        (seg.c2, 0.0, 0.0)
+    };
     let half_v = 0.5 * start_v;
     let sixth_a = (1.0 / 3.0) * ha;
     let half_b = 0.5 * base;
     let third_v = (1.0 / 3.0) * start_v;
     let eighth_a = 0.25 * ha;
-    let mt = seg.move_t;
-    let i_full = mt * (base + mt * (half_v + mt * sixth_a));
-    let w_full = mt * mt * (half_b + mt * (third_v + mt * eighth_a));
+    let poly = PaSegPoly {
+        base,
+        half_v,
+        sixth_a,
+        fourth_j,
+        half_b,
+        third_v,
+        eighth_a,
+        fifth_j,
+        has_c3,
+    };
+    let (i_full, w_full) = eval_pa_antideriv::<CUBIC>(&poly, seg.move_t);
     (
         PaSegHot {
-            move_t: mt,
+            move_t: seg.move_t,
             i_full,
             w_full,
         },
-        PaSegPoly {
-            base,
-            half_v,
-            sixth_a,
-            half_b,
-            third_v,
-            eighth_a,
-        },
+        poly,
     )
 }
 
@@ -1426,6 +1454,7 @@ enum PaPlanMode {
         start_x: f64,
         c1: f64,
         c2: f64,
+        c3: f64,
     },
     Window {
         hst: f64,
@@ -1438,9 +1467,10 @@ enum PaPlanMode {
     },
 }
 
-/// Per-`MoveSeg` pre-staged PA integration window for `ExtruderEval::<false>`.
-/// Reduces every completely-covered neighbor segment in `[move_time - hst, move_time + hst]`
-/// from ~28 FP ops + `TrapQ` ring dereference + `pa_lookup` down to **2 FP ops**
+/// Per-`MoveSeg` pre-staged PA integration window for `ExtruderEval::<CUBIC>`.
+/// Sized for both 3-segment trapezoidal and 7-segment cubic S-curve trajectories (`64` segments
+/// per side). Reduces every completely-covered neighbor segment in `[move_time - hst, move_time + hst]`
+/// from ~28–36 FP ops + `TrapQ` ring dereference + `pa_lookup` down to **2 FP ops**
 /// (`w_full - offset * i_full`) while preserving exact 0-ULP IEEE-754 parity with `kin_extruder.c`.
 pub struct PaMovePlan {
     mode: PaPlanMode,
@@ -1463,7 +1493,7 @@ impl PaMovePlan {
         }
     }
 
-    pub fn prepare(
+    pub fn prepare<const CUBIC: bool>(
         &mut self,
         sk: &StepperKinematics,
         cursor: MoveCursor<'_>,
@@ -1485,6 +1515,7 @@ impl PaMovePlan {
                 start_x: m.start_pos.x,
                 c1: m.c1,
                 c2: m.c2,
+                c3: if CUBIC { m.c3 } else { 0.0 },
             };
             return;
         }
@@ -1502,7 +1533,7 @@ impl PaMovePlan {
 
         let start_base = m.start_pos.x;
         let pa_m = pa_lookup_val(m, pa_slice, single_pa);
-        let (m_hot, m_poly) = build_pa_seg(m, pa_m, 0.0);
+        let (m_hot, m_poly) = build_pa_seg::<CUBIC>(m, pa_m, 0.0);
 
         let (buf_ptr, head, mask, moves_len) = tq.moves_raw_ring();
         let max_pos = moves_len - 1;
@@ -1518,7 +1549,7 @@ impl PaMovePlan {
             let seg = unsafe { &*buf_ptr.add((head.wrapping_add(back_pos)) & mask) };
             sim_start += seg.move_t;
             let pa_b = pa_lookup_val(seg, pa_slice, single_pa);
-            let (hot, poly) = build_pa_seg(seg, pa_b, seg.start_pos.x - start_base);
+            let (hot, poly) = build_pa_seg::<CUBIC>(seg, pa_b, seg.start_pos.x - start_base);
             self.back_hot[back_len].write(hot);
             self.back_poly[back_len].write(poly);
             back_len += 1;
@@ -1537,7 +1568,7 @@ impl PaMovePlan {
             let seg = unsafe { &*buf_ptr.add((head.wrapping_add(fwd_pos)) & mask) };
             cur_mt = seg.move_t;
             let pa_f = pa_lookup_val(seg, pa_slice, single_pa);
-            let (hot, poly) = build_pa_seg(seg, pa_f, seg.start_pos.x - start_base);
+            let (hot, poly) = build_pa_seg::<CUBIC>(seg, pa_f, seg.start_pos.x - start_base);
             self.fwd_hot[fwd_len].write(hot);
             self.fwd_poly[fwd_len].write(poly);
             fwd_len += 1;
@@ -1555,14 +1586,16 @@ impl PaMovePlan {
     }
 
     #[inline(always)]
-    pub fn eval(
+    pub fn eval<const CUBIC: bool>(
         &self,
         sk: &StepperKinematics,
         cursor: MoveCursor<'_>,
         move_time: f64,
     ) -> f64 {
         match self.mode {
-            PaPlanMode::Unshaped { start_x, c1, c2 } => start_x + (c1 + c2 * move_time) * move_time,
+            PaPlanMode::Unshaped { start_x, c1, c2, c3 } => {
+                start_x + eval_shaper_dist::<CUBIC>(c1, c2, c3, move_time)
+            }
             PaPlanMode::Window {
                 hst,
                 inv_hst2,
@@ -1573,32 +1606,24 @@ impl PaMovePlan {
                 fwd_len,
             } => {
                 if !(move_time >= 0.0 && move_time <= m_hot.move_t) {
-                    return Self::eval_fallback(sk, cursor, move_time);
+                    return Self::eval_fallback::<CUBIC>(sk, cursor, move_time);
                 }
                 let mut start = move_time - hst;
                 let mut end = move_time + hst;
 
-                let i_mt = move_time * (m_poly.base + move_time * (m_poly.half_v + move_time * m_poly.sixth_a));
-                let w_mt = move_time
-                    * move_time
-                    * (m_poly.half_b + move_time * (m_poly.third_v + move_time * m_poly.eighth_a));
+                let (i_mt, w_mt) = eval_pa_antideriv::<CUBIC>(m_poly, move_time);
 
                 let term1 = if start <= 0.0 {
                     w_mt - start * i_mt
                 } else {
-                    let i_s1 = start * (m_poly.base + start * (m_poly.half_v + start * m_poly.sixth_a));
-                    let w_s1 = start
-                        * start
-                        * (m_poly.half_b + start * (m_poly.third_v + start * m_poly.eighth_a));
+                    let (i_s1, w_s1) = eval_pa_antideriv::<CUBIC>(m_poly, start);
                     (w_mt - w_s1) - start * (i_mt - i_s1)
                 };
 
                 let term2 = if end >= m_hot.move_t {
                     (m_hot.w_full - w_mt) - end * (m_hot.i_full - i_mt)
                 } else {
-                    let i_e2 = end * (m_poly.base + end * (m_poly.half_v + end * m_poly.sixth_a));
-                    let w_e2 =
-                        end * end * (m_poly.half_b + end * (m_poly.third_v + end * m_poly.eighth_a));
+                    let (i_e2, w_e2) = eval_pa_antideriv::<CUBIC>(m_poly, end);
                     (w_e2 - w_mt) - end * (i_e2 - i_mt)
                 };
 
@@ -1609,7 +1634,7 @@ impl PaMovePlan {
                 let mut b_idx = 0usize;
                 while start < 0.0 {
                     if b_idx >= back_len {
-                        return Self::eval_fallback(sk, cursor, move_time);
+                        return Self::eval_fallback::<CUBIC>(sk, cursor, move_time);
                     }
                     let bh = unsafe { *back_hot_ptr.add(b_idx) };
                     start += bh.move_t;
@@ -1618,8 +1643,7 @@ impl PaMovePlan {
                         b_idx += 1;
                     } else {
                         let bp = unsafe { &*back_poly_ptr.add(b_idx) };
-                        let si = start * (bp.base + start * (bp.half_v + start * bp.sixth_a));
-                        let sw = start * start * (bp.half_b + start * (bp.third_v + start * bp.eighth_a));
+                        let (si, sw) = eval_pa_antideriv::<CUBIC>(bp, start);
                         let iext = bh.i_full - si;
                         let wgt_ext = bh.w_full - sw;
                         res += wgt_ext - start * iext;
@@ -1633,7 +1657,7 @@ impl PaMovePlan {
                 let mut f_idx = 0usize;
                 while end > cur_mt {
                     if f_idx >= fwd_len {
-                        return Self::eval_fallback(sk, cursor, move_time);
+                        return Self::eval_fallback::<CUBIC>(sk, cursor, move_time);
                     }
                     end -= cur_mt;
                     let fh = unsafe { *fwd_hot_ptr.add(f_idx) };
@@ -1643,8 +1667,7 @@ impl PaMovePlan {
                         f_idx += 1;
                     } else {
                         let fp = unsafe { &*fwd_poly_ptr.add(f_idx) };
-                        let ei = end * (fp.base + end * (fp.half_v + end * fp.sixth_a));
-                        let ew = end * end * (fp.half_b + end * (fp.third_v + end * fp.eighth_a));
+                        let (ei, ew) = eval_pa_antideriv::<CUBIC>(fp, end);
                         res -= ew - end * ei;
                         break;
                     }
@@ -1652,15 +1675,19 @@ impl PaMovePlan {
 
                 start_base + res * inv_hst2
             }
-            PaPlanMode::Fallback => Self::eval_fallback(sk, cursor, move_time),
+            PaPlanMode::Fallback => Self::eval_fallback::<CUBIC>(sk, cursor, move_time),
         }
     }
 
     #[cold]
     #[inline(never)]
-    fn eval_fallback(sk: &StepperKinematics, cursor: MoveCursor<'_>, move_time: f64) -> f64 {
+    fn eval_fallback<const CUBIC: bool>(
+        sk: &StepperKinematics,
+        cursor: MoveCursor<'_>,
+        move_time: f64,
+    ) -> f64 {
         if let KinKind::Extruder(ref es) = sk.kind {
-            extruder_calc_position_fast::<false>(es, cursor, move_time)
+            extruder_calc_position_fast::<CUBIC>(es, cursor, move_time)
         } else {
             0.0
         }

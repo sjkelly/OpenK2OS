@@ -49,10 +49,32 @@ pub const K2FAST_MODAL_ALL: u32 = 0x3ff;
 
 pub const K2FAST_VEL_UPDATED_M204: u32 = 1 << 0;
 pub const K2FAST_VEL_UPDATED_SVL: u32 = 1 << 1;
+pub const K2FAST_VEL_UPDATED_JERK: u32 = 1 << 2;
 
 const MASK_XYZEF: u32 =
     K2FAST_MASK_X | K2FAST_MASK_Y | K2FAST_MASK_Z | K2FAST_MASK_E | K2FAST_MASK_F;
 const MASK_ARC_ALLOWED: u32 = MASK_XYZEF | K2FAST_MASK_I | K2FAST_MASK_J | K2FAST_MASK_K;
+
+/// Exact C ABI layout of `MoveSeg` / `struct trapq_seg` in `k2chelper` (`11 * f64 = 88` bytes),
+/// supporting both Stage-1 trapezoidal (`c3 == 0.0`) and Stage-2 7-segment cubic S-curve
+/// (`d(t) = (c1 + (c2 + c3 * t) * t) * t`) segments in a single bulk `trapq_append_segs` call.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct K2TrapqSeg {
+    pub print_time: f64,
+    pub move_t: f64,
+    pub c1: f64,
+    pub c2: f64,
+    pub c3: f64,
+    pub start_x: f64,
+    pub start_y: f64,
+    pub start_z: f64,
+    pub axes_r_x: f64,
+    pub axes_r_y: f64,
+    pub axes_r_z: f64,
+}
+
+const _: () = assert!(mem::size_of::<K2TrapqSeg>() == 11 * 8);
 
 /// Exact C ABI signature of `trapq_append` in Klipper's `chelper/trapq.c`.
 pub type TrapqAppendFn = unsafe extern "C" fn(
@@ -72,6 +94,13 @@ pub type TrapqAppendFn = unsafe extern "C" fn(
     accel: f64,
 );
 
+/// Bulk C ABI signature of `trapq_append_segs` in `k2chelper`.
+pub type TrapqAppendSegsFn = unsafe extern "C" fn(
+    tq: *mut c_void,
+    segs: *const K2TrapqSeg,
+    count: i32,
+);
+
 /// Configuration and kinematic limits pushed from Python whenever limits,
 /// active extruder parameters, `ExcludeObject`, or `bed_mesh` metadata change.
 ///
@@ -81,11 +110,13 @@ pub type TrapqAppendFn = unsafe extern "C" fn(
 #[derive(Clone, Copy, Debug, Default)]
 pub struct K2FastEngineConfig {
     pub trapq_append_fn: u64,
+    pub trapq_append_segs_fn: u64,
     pub xyz_trapq: u64,
     pub ext_trapq: u64,
 
     pub max_velocity: f64,
     pub max_accel: f64,
+    pub max_jerk: f64,
     pub junction_deviation: f64,
     pub mcr_pseudo_accel: f64,
     pub max_z_velocity: f64,
@@ -152,6 +183,7 @@ pub struct K2FastSyncState {
     pub th_max_accel: f64,
     pub th_square_corner_velocity: f64,
     pub th_min_cruise_ratio: f64,
+    pub th_max_jerk: f64,
     pub th_junction_deviation: f64,
     pub th_mcr_pseudo_accel: f64,
 
@@ -470,6 +502,88 @@ fn solve_trapezoid(m: &mut EngineMove, start_v2: f64, cruise_v2: f64, end_v2: f6
     m.s_accel_t = accel_d / ((start_v + cruise_v) * 0.5);
     m.s_cruise_t = cruise_d / cruise_v;
     m.s_decel_t = decel_d / ((end_v + cruise_v) * 0.5);
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn build_trapezoid_segs(
+    mut print_time: f64,
+    accel_t: f64,
+    cruise_t: f64,
+    decel_t: f64,
+    mut sx: f64,
+    mut sy: f64,
+    mut sz: f64,
+    rx: f64,
+    ry: f64,
+    rz: f64,
+    start_v: f64,
+    cruise_v: f64,
+    accel: f64,
+) -> ([K2TrapqSeg; 3], usize) {
+    let mut segs = [K2TrapqSeg::default(); 3];
+    let mut n = 0usize;
+    if accel_t != 0.0 {
+        let c1 = start_v;
+        let c2 = 0.5 * accel;
+        segs[n] = K2TrapqSeg {
+            print_time,
+            move_t: accel_t,
+            c1,
+            c2,
+            c3: 0.0,
+            start_x: sx,
+            start_y: sy,
+            start_z: sz,
+            axes_r_x: rx,
+            axes_r_y: ry,
+            axes_r_z: rz,
+        };
+        n += 1;
+        print_time += accel_t;
+        let d = (c1 + c2 * accel_t) * accel_t;
+        sx += rx * d;
+        sy += ry * d;
+        sz += rz * d;
+    }
+    if cruise_t != 0.0 {
+        segs[n] = K2TrapqSeg {
+            print_time,
+            move_t: cruise_t,
+            c1: cruise_v,
+            c2: 0.0,
+            c3: 0.0,
+            start_x: sx,
+            start_y: sy,
+            start_z: sz,
+            axes_r_x: rx,
+            axes_r_y: ry,
+            axes_r_z: rz,
+        };
+        n += 1;
+        print_time += cruise_t;
+        let d = (cruise_v + 0.0 * cruise_t) * cruise_t;
+        sx += rx * d;
+        sy += ry * d;
+        sz += rz * d;
+    }
+    if decel_t != 0.0 {
+        segs[n] = K2TrapqSeg {
+            print_time,
+            move_t: decel_t,
+            c1: cruise_v,
+            c2: -0.5 * accel,
+            c3: 0.0,
+            start_x: sx,
+            start_y: sy,
+            start_z: sz,
+            axes_r_x: rx,
+            axes_r_y: ry,
+            axes_r_z: rz,
+        };
+        n += 1;
+    }
+    (segs, n)
 }
 
 #[inline(always)]
@@ -828,6 +942,13 @@ impl K2FastEngine {
             }
         }
 
+        let trapq_segs_fn: Option<TrapqAppendSegsFn> = if self.cfg.trapq_append_segs_fn != 0 {
+            Some(unsafe {
+                mem::transmute::<usize, TrapqAppendSegsFn>(self.cfg.trapq_append_segs_fn as usize)
+            })
+        } else {
+            None
+        };
         let trapq_fn: Option<TrapqAppendFn> = if self.cfg.trapq_append_fn != 0 {
             Some(unsafe {
                 mem::transmute::<usize, TrapqAppendFn>(self.cfg.trapq_append_fn as usize)
@@ -839,7 +960,8 @@ impl K2FastEngine {
         let ext_tq = (self.cfg.ext_trapq as usize) as *mut c_void;
         let pa_extrude_only = self.cfg.enable_pa_extrude_only != 0;
 
-        // Forward pass: solve trapezoids and emit directly into `c_helper.so`'s `trapq_append`!
+        // Forward pass: solve profiles and emit directly into `k2chelper` via bulk `trapq_append_segs`
+        // (with automatic fallback to legacy `trapq_append` when testing against reference C).
         let mut prev_cruise_v2 = 0.0f64;
         let mut next_move_time = self.state.print_time;
 
@@ -860,7 +982,66 @@ impl K2FastEngine {
             );
             prev_cruise_v2 = cruise_v2;
 
-            if let Some(append) = trapq_fn {
+            if let Some(append_segs) = trapq_segs_fn {
+                if m.is_kinematic && !xyz_tq.is_null() {
+                    let (segs, n) = build_trapezoid_segs(
+                        next_move_time,
+                        m.s_accel_t,
+                        m.s_cruise_t,
+                        m.s_decel_t,
+                        m.start_pos[0],
+                        m.start_pos[1],
+                        m.start_pos[2],
+                        m.axes_r[0],
+                        m.axes_r[1],
+                        m.axes_r[2],
+                        m.s_start_v,
+                        m.s_cruise_v,
+                        m.accel,
+                    );
+                    if n != 0 {
+                        unsafe {
+                            append_segs(xyz_tq, segs.as_ptr(), n as i32);
+                        }
+                    }
+                }
+                if m.axes_d[3] != 0.0 && self.cfg.has_extruder != 0 {
+                    let axis_r = m.axes_r[3];
+                    let e_accel = m.accel * axis_r;
+                    let e_start_v = m.s_start_v * axis_r;
+                    let e_cruise_v = m.s_cruise_v * axis_r;
+                    let can_pa = if axis_r > 0.0
+                        && (m.axes_d[0] != 0.0 || m.axes_d[1] != 0.0 || pa_extrude_only)
+                    {
+                        1.0
+                    } else {
+                        0.0
+                    };
+                    if !ext_tq.is_null() {
+                        let (esegs, en) = build_trapezoid_segs(
+                            next_move_time,
+                            m.s_accel_t,
+                            m.s_cruise_t,
+                            m.s_decel_t,
+                            m.start_pos[3],
+                            0.0,
+                            0.0,
+                            1.0,
+                            can_pa,
+                            0.0,
+                            e_start_v,
+                            e_cruise_v,
+                            e_accel,
+                        );
+                        if en != 0 {
+                            unsafe {
+                                append_segs(ext_tq, esegs.as_ptr(), en as i32);
+                            }
+                        }
+                    }
+                    self.state.ext_last_pos = m.end_pos[3];
+                }
+            } else if let Some(append) = trapq_fn {
                 if m.is_kinematic && !xyz_tq.is_null() {
                     unsafe {
                         append(
@@ -1167,6 +1348,7 @@ impl K2FastEngine {
                 let mut new_acc: Option<f64> = None;
                 let mut new_scv: Option<f64> = None;
                 let mut new_mcr: Option<f64> = None;
+                let mut new_jerk: Option<f64> = None;
                 let mut any_param = false;
 
                 while cursor < len {
@@ -1216,6 +1398,11 @@ impl K2FastEngine {
                             return false;
                         }
                         new_mcr = Some(v);
+                    } else if eq_ignore_ascii_case(key, b"JERK") {
+                        if !(v >= 0.0) {
+                            return false;
+                        }
+                        new_jerk = Some(v);
                     } else {
                         return false;
                     }
@@ -1236,6 +1423,10 @@ impl K2FastEngine {
                 }
                 if let Some(m) = new_mcr {
                     self.state.th_min_cruise_ratio = m;
+                }
+                if let Some(j) = new_jerk {
+                    self.state.th_max_jerk = j;
+                    self.state.did_update_velocity_limits |= K2FAST_VEL_UPDATED_JERK;
                 }
                 recalc_junction_deviation(&mut self.state);
                 self.state.did_update_velocity_limits |= K2FAST_VEL_UPDATED_SVL;
@@ -2369,10 +2560,12 @@ mod tests {
     fn base_test_config() -> K2FastEngineConfig {
         K2FastEngineConfig {
             trapq_append_fn: (mock_trapq_append as *const () as usize) as u64,
+            trapq_append_segs_fn: 0,
             xyz_trapq: 0x1111,
             ext_trapq: 0x2222,
             max_velocity: 800.0,
             max_accel: 20000.0,
+            max_jerk: 0.0,
             junction_deviation: 0.001,
             mcr_pseudo_accel: 10000.0,
             max_z_velocity: 30.0,
@@ -2417,10 +2610,11 @@ mod tests {
 
     #[test]
     fn test_fixed_cross_arch_abi_sizes() {
-        assert_eq!(size_of::<K2FastEngineConfig>(), 352);
-        assert_eq!(offset_of!(K2FastEngineConfig, has_extruder), 320);
-        assert_eq!(size_of::<K2FastSyncState>(), 456);
-        assert_eq!(offset_of!(K2FastSyncState, gm_absolute_coord), 392);
+        assert_eq!(size_of::<K2TrapqSeg>(), 88);
+        assert_eq!(size_of::<K2FastEngineConfig>(), 368);
+        assert_eq!(offset_of!(K2FastEngineConfig, has_extruder), 336);
+        assert_eq!(size_of::<K2FastSyncState>(), 464);
+        assert_eq!(offset_of!(K2FastSyncState, gm_absolute_coord), 400);
         assert_eq!(size_of::<K2FastBlockResult>(), 448);
         assert_eq!(offset_of!(K2FastBlockResult, stop_reason), 392);
     }

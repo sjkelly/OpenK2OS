@@ -76,7 +76,7 @@ pub use gcode::*;
 pub use lookahead::*;
 pub use mesh::*;
 
-pub const K2FAST_ABI_VERSION: u32 = 3;
+pub const K2FAST_ABI_VERSION: u32 = 4;
 
 #[no_mangle]
 pub extern "C" fn k2fast_abi_version() -> u32 {
