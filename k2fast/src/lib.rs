@@ -69,12 +69,15 @@ pub mod gcode;
 pub mod lookahead;
 pub mod math;
 pub mod mesh;
+pub mod scurve;
 
 pub use arcs::*;
 pub use engine::*;
 pub use gcode::*;
 pub use lookahead::*;
+pub use math::*;
 pub use mesh::*;
+pub use scurve::*;
 
 pub const K2FAST_ABI_VERSION: u32 = 4;
 

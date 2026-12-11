@@ -584,7 +584,7 @@ def run_suite(args: argparse.Namespace) -> int:
                     "cfg.trapq_append_segs_fn = int(c_ffi.cast('uintptr_t', c_lib.trapq_append_segs))\n"
                     "cfg.xyz_trapq = int(c_ffi.cast('uintptr_t', xyz_tq))\n"
                     "cfg.ext_trapq = int(c_ffi.cast('uintptr_t', ext_tq))\n"
-                    "cfg.max_velocity = 800.0; cfg.max_accel = 20000.0; cfg.junction_deviation = 0.002; cfg.mcr_pseudo_accel = 20000.0\n"
+                    "cfg.max_velocity = 800.0; cfg.max_accel = 20000.0; cfg.max_jerk = 7500000.0; cfg.junction_deviation = 0.002; cfg.mcr_pseudo_accel = 20000.0\n"
                     "cfg.max_z_velocity = 20.0; cfg.max_z_accel = 500.0; cfg.limits_max = [350.0, 350.0, 350.0]\n"
                     "cfg.max_e_velocity = 120.0; cfg.max_e_accel = 5000.0; cfg.max_e_dist = 100.0; cfg.max_extrude_ratio = 20.0\n"
                     "cfg.nozzle_diameter = 0.8; cfg.filament_area = 2.405; cfg.instant_corner_v = 1.0\n"

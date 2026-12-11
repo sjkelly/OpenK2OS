@@ -60,6 +60,22 @@ def _ensure_host_c_helper(klippy_dir: Path) -> None:
             return
         except Exception:
             so.unlink()
+    for cand in (
+        os.environ.get("K2CHELPER_LIB"),
+        str(ROOT / "k2chelper" / "libk2chelper.so"),
+        str(ROOT / "target" / "release" / "libk2chelper.so"),
+        str(ROOT / "target" / "debug" / "libk2chelper.so"),
+    ):
+        if cand and os.path.isfile(cand):
+            try:
+                import cffi
+
+                cffi.FFI().dlopen(cand)
+                shutil.copy2(cand, so)
+                so.chmod(0o755)
+                return
+            except Exception:
+                continue
     cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
     if not cc:
         raise unittest.SkipTest("No host C compiler available to build c_helper.so for simulator")
@@ -164,13 +180,14 @@ MCU_DICT = {
 }
 
 
-def _build_sim_cfg(sd_dir: Path | None = None) -> str:
+def _build_sim_cfg(sd_dir: Path | None = None, max_jerk: float = 0.0) -> str:
     points_lines = []
     for y in range(9):
         row = [f"{0.06 * math.sin(x * 0.45) * math.cos(y * 0.45):.6f}" for x in range(9)]
         points_lines.append("#*# \t" + ", ".join(row))
     points_str = "\n".join(points_lines)
     sd_section = f"\n[virtual_sdcard]\npath: {sd_dir}\n" if sd_dir is not None else ""
+    jerk_line = f"\nmax_jerk: {max_jerk}" if max_jerk > 0.0 else ""
 
     return f"""
 [mcu]
@@ -184,7 +201,7 @@ max_z_velocity: 30
 max_z_accel: 1000
 square_corner_velocity: 5.0
 minimum_cruise_ratio: 0.5
-buffer_headroom: 0
+buffer_headroom: 0{jerk_line}
 
 [stepper_x]
 step_pin: PA0
@@ -721,6 +738,198 @@ class TestKlippyCoreXYSimulatorE2E(unittest.TestCase):
             self.assertEqual(noid_py, noid_rs, msg)
             self.assertEqual(st_py, st_rs, msg)
             self.assertEqual(oid_py, oid_rs, msg)
+
+    def test_scurve_virtual_sdcard_32k_and_python_toolhead_bit_identical_mcu_steps(self):
+        """Verify 7-segment constant-jerk S-curves produce 100% bit-identical MCU queue_step
+        clocks between Python ToolHead and direct virtual_sdcard -> libk2fast.so -> k2chelper
+        across G1, G2/G3 arcs, 9x9->57x57 bed_mesh Z-splits, ExcludeObject, and live JERK updates."""
+        k2fast_lib = _find_k2fast_lib()
+        if not k2fast_lib:
+            self.skipTest("libk2fast.so not built yet")
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            klippy_dir = _find_or_assemble_klippy(td_path)
+            _ensure_host_c_helper(klippy_dir)
+
+            # Confirm active c_helper.so in klippy_dir exports bulk trapq_append_segs (k2chelper)
+            import cffi
+
+            probe_ffi = cffi.FFI()
+            probe_ffi.cdef("void trapq_append_segs(void *, const void *, int);")
+            probe_lib = probe_ffi.dlopen(str(klippy_dir / "chelper" / "c_helper.so"))
+            if getattr(probe_lib, "trapq_append_segs", None) is None:
+                self.skipTest("k2chelper trapq_append_segs not loaded")
+
+            dict_path = td_path / "mcu.dict"
+            dict_path.write_text(json.dumps(MCU_DICT), encoding="utf-8")
+
+            sd_dir = td_path / "sdcard"
+            sd_dir.mkdir()
+            cfg_scurve = td_path / "sim_scurve.cfg"
+            cfg_scurve.write_text(_build_sim_cfg(sd_dir=sd_dir, max_jerk=7_500_000.0), encoding="utf-8")
+            cfg_trap = td_path / "sim_trap.cfg"
+            cfg_trap.write_text(_build_sim_cfg(sd_dir=sd_dir, max_jerk=0.0), encoding="utf-8")
+
+            sd_job = sd_dir / "scurve800.gcode"
+            lines = [
+                "SET_KINEMATIC_POSITION X=100 Y=100 Z=0.20\n",
+                "BED_MESH_PROFILE LOAD=default\n",
+                "EXCLUDE_OBJECT_DEFINE NAME=part_a CENTER=120,120 POLYGON=[[90,90],[150,90],[150,150],[90,150]]\n",
+                "EXCLUDE_OBJECT_DEFINE NAME=part_b CENTER=230,230 POLYGON=[[200,200],[260,200],[260,260],[200,260]]\n",
+                "EXCLUDE_OBJECT NAME=part_b\n",
+                "G90\n",
+                "M83\n",
+                "G92 E0\n",
+                "SET_MAX_FLOW FLOW=36.0\n",
+                # Long multi-cell bed_mesh diagonal travel + extrusion (exercises super-move coalescing!)
+                "G0 X30 Y30 Z0.20 F48000\n",
+                "G1 X310 Y310 Z0.20 E9.5000 F24000\n",
+                "G1 X30 Y310 Z0.20 E7.2000 F24000\n",
+                "G2 X175 Y175 I72.5 J-67.5 E5.4000 F18000\n",
+            ]
+            for i in range(1, 901):
+                if i % 90 == 1:
+                    blk_idx = (i - 1) // 90
+                    oname = "part_b" if (blk_idx % 2 == 1) else "part_a"
+                    lines.append(f"EXCLUDE_OBJECT_START NAME={oname}\n")
+                ang = i * 0.14
+                r = 35.0 + (i % 60) * 1.4
+                x = 175.0 + r * math.cos(ang)
+                y = 175.0 + r * math.sin(ang)
+                lines.append(f"G1 X{x:.4f} Y{y:.4f} E0.04500 F48000 ; sc {i:04d}\n")
+                if i % 90 == 0:
+                    blk_idx = (i - 1) // 90
+                    oname = "part_b" if (blk_idx % 2 == 1) else "part_a"
+                    lines.append("G1 E-0.4500 F3600\n")
+                    lines.append(
+                        f"G3 X{x - 6.0:.4f} Y{y + 6.0:.4f} I-3.0000 J3.0000 E0.25000 F30000\n"
+                    )
+                    lines.append("G1 E0.4500 F3600\n")
+                    lines.append(f"EXCLUDE_OBJECT_END NAME={oname}\n")
+                    jerk_val = 5_000_000 + (blk_idx % 4) * 1_500_000
+                    lines.append(
+                        f"SET_VELOCITY_LIMIT ACCEL={16000 + (blk_idx % 5) * 2000} "
+                        f"JERK={jerk_val}\n"
+                    )
+                    lines.append("G91\nG1 Z0.050 F1800\nG90\n")
+            lines.append("FASTPATH_STATUS\n")
+            lines.append("G4 P2000\n")
+            lines.append("M400\n")
+            sd_payload = "".join(lines)
+            sd_job.write_text(sd_payload, encoding="utf-8")
+            self.assertGreater(sd_job.stat().st_size, 40000)
+
+            trap_job = sd_dir / "trap800.gcode"
+            trap_payload = "\n".join(
+                (ln.split(" JERK=")[0] if ln.startswith("SET_VELOCITY_LIMIT ") else ln)
+                for ln in sd_payload.splitlines()
+            ) + "\n"
+            trap_job.write_text(trap_payload, encoding="utf-8")
+
+            def run_job(tag: str, cfg_path: Path, k2fast_so: str, gname: str = "scurve800.gcode") -> tuple[bytes, str]:
+                fifo_path = td_path / f"cmd_sc_{tag}.fifo"
+                os.mkfifo(fifo_path)
+                out_bin = td_path / f"mcu_sc_{tag}.bin"
+                log_file = td_path / f"klippy_sc_{tag}.log"
+                env = os.environ.copy()
+                env["K2FAST_LIB"] = k2fast_so
+                proc = subprocess.Popen(
+                    [
+                        sys.executable,
+                        str(klippy_dir / "klippy.py"),
+                        str(cfg_path),
+                        "-i",
+                        str(fifo_path),
+                        "-d",
+                        str(dict_path),
+                        "-o",
+                        str(out_bin),
+                        "-l",
+                        str(log_file),
+                    ],
+                    env=env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                try:
+                    with open(fifo_path, "w", encoding="utf-8") as wf:
+                        wf.write(f"M23 {gname}\nM24\n")
+                        wf.flush()
+                        deadline = time.monotonic() + 45.0
+                        done = False
+                        while time.monotonic() < deadline:
+                            if proc.poll() is not None:
+                                break
+                            if log_file.is_file():
+                                txt = log_file.read_text(encoding="utf-8", errors="replace")
+                                if "Exiting SD card print" in txt:
+                                    done = True
+                                    break
+                            time.sleep(0.02)
+                        self.assertTrue(done, f"S-curve run ({tag}) did not finish")
+                        wf.write("M400\nSET_IDLE_TIMEOUT TIMEOUT=601\n")
+                        wf.flush()
+                        sync_ok = False
+                        while time.monotonic() < deadline:
+                            if proc.poll() is not None:
+                                break
+                            txt = log_file.read_text(encoding="utf-8", errors="replace")
+                            if "idle_timeout: Timeout set to 601.00 s" in txt:
+                                sync_ok = True
+                                break
+                            time.sleep(0.01)
+                        self.assertTrue(sync_ok, f"Post-SD M400 drain failed ({tag})")
+                    _, stderr_txt = proc.communicate(timeout=15.0)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait()
+                log_txt = log_file.read_text(encoding="utf-8", errors="replace")
+                self.assertEqual(proc.returncode, 0, f"{tag} failed:\n{stderr_txt}\n{log_txt[-2000:]}")
+                return out_bin.read_bytes(), log_txt
+
+            raw_py, _log_py = run_job("py_scurve", cfg_scurve, "/nonexistent/disabled.so")
+            raw_rs, log_rs = run_job("rs_scurve", cfg_scurve, k2fast_lib)
+            raw_trap, _log_trap = run_job("rs_trap", cfg_trap, k2fast_lib, gname="trap800.gcode")
+
+            self.assertIn("Starting SD card print (position 0) [k2fast direct trapq]", log_rs)
+            cmds_py = _decode_mcu_stream(klippy_dir, dict_path, raw_py)
+            cmds_rs = _decode_mcu_stream(klippy_dir, dict_path, raw_rs)
+            cmds_trap = _decode_mcu_stream(klippy_dir, dict_path, raw_trap)
+
+            st_py, noid_py, oid_py = _partition_mcu_stream(cmds_py)
+            st_rs, noid_rs, oid_rs = _partition_mcu_stream(cmds_rs)
+            st_tr, _noid_tr, _oid_tr = _partition_mcu_stream(cmds_trap)
+
+            # 1. 100% bit-for-bit identical MCU step clocks between Python ToolHead S-curves
+            #    and zero-Python libk2fast.so -> k2chelper S-curves!
+            self.assertEqual(len(cmds_py), len(cmds_rs))
+            self.assertEqual(noid_py, noid_rs)
+            self.assertEqual(st_py, st_rs)
+            self.assertEqual(oid_py, oid_rs)
+
+            # 2. Confirm S-curves genuinely alter step timing vs JERK=0 trapezoidal while
+            #    landing on the EXACT SAME final net microstep count on every single stepper!
+            self.assertNotEqual(st_rs, st_tr)
+
+            def net_steps_by_oid(stepper_cmds: list[str]) -> dict[str, int]:
+                dirs: dict[str, int] = {}
+                pos: dict[str, int] = {}
+                for ln in stepper_cmds:
+                    if ln.startswith("set_next_step_dir "):
+                        kv = dict(tok.split("=", 1) for tok in ln.split()[1:])
+                        dirs[kv["oid"]] = 1 if kv["dir"] == "1" else -1
+                    elif ln.startswith("queue_step "):
+                        kv = dict(tok.split("=", 1) for tok in ln.split()[1:])
+                        oid = kv["oid"]
+                        pos[oid] = pos.get(oid, 0) + dirs.get(oid, 1) * int(kv["count"])
+                return pos
+
+            # Note: final `SET_VELOCITY_LIMIT JERK=...` lines in `scurve800.gcode` keep S-curves active;
+            # net displaced step counts on X, Y, Z, and E must match JERK=0 trapezoidal to 0 microsteps!
+            self.assertEqual(net_steps_by_oid(st_rs), net_steps_by_oid(st_tr))
 
 
 if __name__ == "__main__":
