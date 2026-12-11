@@ -181,9 +181,18 @@ for port in (7126, 7125):
     except Exception:
         pass
 
+ui_4409_ok = True
+if os_id == "k2os":
+    ui_4409_ok = False
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:4409/", timeout=2) as r_ui:
+            ui_4409_ok = (r_ui.status == 200)
+    except Exception:
+        pass
+
 s6_down = []
 if os.path.isdir("/run/service"):
-    for name in ("klipper", "moonraker", "k2cam", "k2busd", "helixscreen", "nginx", "dropbear", "net-eth0", "net-wlan0", "ntpd"):
+    for name in ("klipper", "moonraker", "k2cam", "k2busd", "helixscreen", "dropbear", "net-eth0", "net-wlan0", "ntpd"):
         p = f"/run/service/{name}"
         if os.path.isdir(p):
             st = sh(f"s6-svstat {p}")
@@ -200,6 +209,7 @@ out = {
     "klippy_state": klippy_state,
     "mr_warnings": mr_warnings,
     "mr_failed": mr_failed,
+    "ui_4409_ok": ui_4409_ok,
     "s6_down": s6_down,
     "boot_normal": sh("fw_printenv -n boot_normal"),
     "boot_safe": sh("fw_printenv -n boot_safe"),
@@ -393,12 +403,14 @@ def wait_for_post_reboot(host: str, user: str, port: int, target: SlotSpec, time
                 and not info["s6_down"]
                 and not info["mr_failed"]
                 and not info["mr_warnings"]
+                and info.get("ui_4409_ok", True)
             ):
                 return info
             last_err = (
                 f"os={info['os_id']} slot={active} pid1={info['pid1']} "
                 f"klippy={info['klippy_state']} s6_down={info['s6_down']} "
-                f"mr_warnings={info['mr_warnings']} mr_failed={info['mr_failed']}"
+                f"mr_warnings={info['mr_warnings']} mr_failed={info['mr_failed']} "
+                f"ui_4409={info.get('ui_4409_ok')}"
             )
         except Exception as exc:
             last_err = str(exc)

@@ -690,6 +690,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "k2bin"
+version = "0.1.0"
+dependencies = [
+ "k2busd",
+ "k2cam",
+ "k2gcode",
+ "k2pa",
+ "k2raker",
+ "k2vision",
+ "libc",
+]
+
+[[package]]
 name = "k2busd"
 version = "0.1.0"
 dependencies = [

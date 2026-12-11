@@ -3,14 +3,14 @@
 //! file streamer for `k2raker`.
 
 use std::fs::{self, File};
-use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream, ToSocketAddrs};
 use std::os::fd::{AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, UNIX_EPOCH};
 
 use memchr::memmem;
 use serde_json::{json, Value};
@@ -409,6 +409,16 @@ pub trait HttpApp: Send + Sync + 'static {
     /// Maximum allowed upload body size in bytes (`cfg.server.max_upload_size_mb * 1024 * 1024`).
     fn max_upload_bytes(&self) -> u64;
 
+    /// Optional static Mainsail SPA root directory (e.g. `/opt/k2-openklipper/mainsail`).
+    fn ui_root(&self) -> Option<&Path> {
+        None
+    }
+
+    /// Upstream `k2cam` WHEP HTTP address (`host:port`) for `/webcam` & `/webcam/*` proxy.
+    fn k2cam_upstream(&self) -> &str {
+        "127.0.0.1:8080"
+    }
+
     /// Check whether `req_auth` is authorized to access protected endpoints.
     fn is_authorized(&self, req_auth: &RequestAuth<'_>) -> bool;
 
@@ -453,6 +463,12 @@ impl Drop for ClientCounterGuard {
     }
 }
 
+/// Bind a `TcpListener` on `(host, port)` with `SO_REUSEADDR` (set by Rust `TcpListener::bind`
+/// prior to `bind()`) and `FD_CLOEXEC`.
+pub fn bind_reuseaddr_listener(host: &str, port: u16) -> io::Result<TcpListener> {
+    TcpListener::bind((host, port))
+}
+
 /// Serve HTTP/1.1 & WebSocket connections on an already-bound `TcpListener` until
 /// `stop_flag` or `stop_fd` signals shutdown.
 pub fn serve_http(
@@ -461,26 +477,48 @@ pub fn serve_http(
     stop_fd: RawFd,
     stop_flag: Arc<AtomicBool>,
 ) -> io::Result<()> {
-    listener.set_nonblocking(true)?;
-    let listen_fd = listener.as_raw_fd();
+    serve_http_multi(vec![listener], app, stop_fd, stop_flag)
+}
+
+/// Serve HTTP/1.1 & WebSocket connections across multiple pre-bound `TcpListener`s
+/// (e.g. `:7126` + `:4409` + `:4408`) sharing a single `poll()` loop and `HttpApp`.
+pub fn serve_http_multi(
+    listeners: Vec<TcpListener>,
+    app: Arc<dyn HttpApp>,
+    stop_fd: RawFd,
+    stop_flag: Arc<AtomicBool>,
+) -> io::Result<()> {
+    if listeners.is_empty() {
+        return Ok(());
+    }
+    for l in &listeners {
+        l.set_nonblocking(true)?;
+    }
     let active = Arc::new(AtomicUsize::new(0));
     let mut handles: Vec<thread::JoinHandle<()>> = Vec::new();
 
     while !stop_flag.load(Ordering::Acquire) {
-        let mut pfds = [
-            libc::pollfd {
-                fd: listen_fd,
+        let mut pfds: Vec<libc::pollfd> = Vec::with_capacity(listeners.len() + 1);
+        for l in &listeners {
+            pfds.push(libc::pollfd {
+                fd: l.as_raw_fd(),
                 events: libc::POLLIN,
                 revents: 0,
-            },
-            libc::pollfd {
+            });
+        }
+        let stop_idx = if stop_fd >= 0 {
+            let idx = pfds.len();
+            pfds.push(libc::pollfd {
                 fd: stop_fd,
                 events: libc::POLLIN,
                 revents: 0,
-            },
-        ];
-        let nfds: libc::nfds_t = if stop_fd >= 0 { 2 } else { 1 };
-        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, -1) };
+            });
+            Some(idx)
+        } else {
+            None
+        };
+
+        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, -1) };
         if rc < 0 {
             let err = io::Error::last_os_error();
             if err.raw_os_error() == Some(libc::EINTR) {
@@ -488,13 +526,19 @@ pub fn serve_http(
             }
             return Err(err);
         }
-        if (stop_fd >= 0 && (pfds[1].revents & libc::POLLIN) != 0)
+        if stop_idx
+            .map(|i| (pfds[i].revents & libc::POLLIN) != 0)
+            .unwrap_or(false)
             || stop_flag.load(Ordering::Acquire)
         {
             stop_flag.store(true, Ordering::SeqCst);
             break;
         }
-        if (pfds[0].revents & libc::POLLIN) != 0 {
+
+        for (idx, listener) in listeners.iter().enumerate() {
+            if (pfds[idx].revents & libc::POLLIN) == 0 {
+                continue;
+            }
             loop {
                 match listener.accept() {
                     Ok((mut stream, peer_addr)) => {
@@ -536,7 +580,7 @@ pub fn serve_http(
     }
 
     stop_flag.store(true, Ordering::SeqCst);
-    drop(listener);
+    drop(listeners);
     for h in handles {
         let _ = h.join();
     }
@@ -1180,6 +1224,31 @@ fn handle_connection(
         let cors = compute_cors(&*app, hdrs.header("origin"), client_ip);
         let _ = hdrs.http_10;
 
+        // 0a. Public `/webcam` & `/webcam/*` reverse proxy to `k2cam` (`127.0.0.1:8080`)
+        if is_webcam_proxy_path(&hdrs.path) {
+            let body_bytes = match read_bounded_body(&mut conn, &hdrs, fd, stop_fd, &cors) {
+                Some(b) => b,
+                None => break,
+            };
+            let peer_norm = normalize_ip(tcp_peer_ip);
+            if handle_webcam_proxy(
+                fd,
+                stop_fd,
+                &hdrs,
+                &body_bytes,
+                client_ip,
+                peer_norm,
+                app.k2cam_upstream(),
+                &cors,
+            )
+            .is_err()
+                || !hdrs.keep_alive
+            {
+                break;
+            }
+            continue;
+        }
+
         // 1. OPTIONS CORS preflight
         if hdrs.method == "OPTIONS" {
             if send_http_response(fd, stop_fd, 204, None, &[], &cors, hdrs.keep_alive, false, &[])
@@ -1189,6 +1258,21 @@ fn handle_connection(
                 break;
             }
             continue;
+        }
+
+        // 0b. Public static Mainsail SPA + pre-compressed `.gz` asset serving
+        if let Some(ui_dir) = app.ui_root() {
+            if (hdrs.method == "GET" || hdrs.method == "HEAD") && !is_api_or_ws_path(&hdrs.path) {
+                if read_bounded_body(&mut conn, &hdrs, fd, stop_fd, &cors).is_none() {
+                    break;
+                }
+                if handle_static_ui(fd, stop_fd, &hdrs, ui_dir, &cors).is_err()
+                    || !hdrs.keep_alive
+                {
+                    break;
+                }
+                continue;
+            }
         }
 
         // Extract query auth tokens if present
@@ -2188,6 +2272,737 @@ fn handle_streaming_download(
         }
         write_all_blocking(fd, stop_fd, &buf[..n])?;
         rem -= n as u64;
+    }
+    Ok(())
+}
+
+fn is_webcam_proxy_path(path: &str) -> bool {
+    path == "/webcam" || path.starts_with("/webcam/")
+}
+
+fn is_api_or_ws_path(path: &str) -> bool {
+    path == "/websocket"
+        || path.starts_with("/websocket/")
+        || path == "/server"
+        || path.starts_with("/server/")
+        || path == "/printer"
+        || path.starts_with("/printer/")
+        || path == "/api"
+        || path.starts_with("/api/")
+        || path == "/access"
+        || path.starts_with("/access/")
+        || path == "/machine"
+        || path.starts_with("/machine/")
+}
+
+fn read_bounded_body(
+    conn: &mut ConnReader,
+    hdrs: &ParsedHeaders,
+    fd: RawFd,
+    stop_fd: RawFd,
+    cors: &CorsHeaders,
+) -> Option<Vec<u8>> {
+    let mut body_bytes = Vec::new();
+    if hdrs.is_chunked {
+        let mut br = BodyReader::Chunked {
+            conn,
+            chunk_rem: 0,
+            need_crlf: false,
+            done: false,
+        };
+        let mut chunk = [0u8; 8192];
+        let mut too_big = false;
+        loop {
+            match br.read_chunk(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if (body_bytes.len() as u64) + (n as u64) > MAX_JSON_BODY_BYTES {
+                        too_big = true;
+                        break;
+                    }
+                    body_bytes.extend_from_slice(&chunk[..n]);
+                }
+                Err(_) => return None,
+            }
+        }
+        if too_big {
+            let err = RpcError::payload_too_large("Request body exceeds 4 MiB limit");
+            let _ = send_json_error(fd, stop_fd, &err, cors, false);
+            return None;
+        }
+    } else if let Some(clen) = hdrs.content_length {
+        if clen > MAX_JSON_BODY_BYTES {
+            let err = RpcError::payload_too_large("Request body exceeds 4 MiB limit");
+            let _ = send_json_error(fd, stop_fd, &err, cors, false);
+            return None;
+        }
+        if clen > 0 {
+            body_bytes.reserve(clen as usize);
+            let mut br = BodyReader::Fixed {
+                conn,
+                remaining: clen,
+            };
+            let mut chunk = [0u8; 8192];
+            loop {
+                match br.read_chunk(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => body_bytes.extend_from_slice(&chunk[..n]),
+                    Err(_) => return None,
+                }
+            }
+        }
+    }
+    Some(body_bytes)
+}
+
+/// Full Mainsail static asset MIME table.
+pub fn guess_ui_content_type(path: &Path) -> &'static str {
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    if fname.eq_ignore_ascii_case(".version") {
+        return "text/plain; charset=utf-8";
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "html" | "htm" => "text/html; charset=utf-8",
+        "js" | "mjs" => "application/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "json" => "application/json; charset=utf-8",
+        "webmanifest" => "application/manifest+json; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "wasm" => "application/wasm",
+        "woff2" => "font/woff2",
+        "woff" => "font/woff",
+        "ttf" => "font/ttf",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "ico" => "image/x-icon",
+        "txt" => "text/plain; charset=utf-8",
+        "xml" => "application/xml; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Check whether `Accept-Encoding` permits `gzip` (`q > 0`).
+pub fn accepts_gzip(accept_enc: Option<&str>) -> bool {
+    let Some(raw) = accept_enc else {
+        return false;
+    };
+    for item in raw.split(',') {
+        let mut parts = item.trim().split(';');
+        let Some(coding) = parts.next() else {
+            continue;
+        };
+        if !coding.trim().eq_ignore_ascii_case("gzip") {
+            continue;
+        }
+        let mut allowed = true;
+        for param in parts {
+            if let Some((k, v)) = param.trim().split_once('=') {
+                if k.trim().eq_ignore_ascii_case("q") {
+                    if let Ok(q) = v.trim().parse::<f32>() {
+                        if q <= 0.0 {
+                            allowed = false;
+                        }
+                    }
+                }
+            }
+        }
+        if allowed {
+            return true;
+        }
+    }
+    false
+}
+
+enum UiResolveOutcome {
+    Forbidden,
+    NotFound,
+    Found { path: PathBuf, rel_path: String },
+}
+
+fn resolve_static_ui_target(ui_dir: &Path, raw_path: &str) -> UiResolveOutcome {
+    if raw_path.contains('\0') || raw_path.contains('\\') {
+        return UiResolveOutcome::Forbidden;
+    }
+    let mut clean_segs: Vec<String> = Vec::new();
+    for raw_seg in raw_path.split('/') {
+        if raw_seg.is_empty() {
+            continue;
+        }
+        if raw_seg == "." || raw_seg == ".." {
+            return UiResolveOutcome::Forbidden;
+        }
+        let dec = percent_decode(raw_seg, false);
+        if dec.is_empty()
+            || dec == "."
+            || dec == ".."
+            || dec.contains('/')
+            || dec.contains('\\')
+            || dec.contains('\0')
+        {
+            return UiResolveOutcome::Forbidden;
+        }
+        clean_segs.push(dec);
+    }
+
+    let canon_root = fs::canonicalize(ui_dir).unwrap_or_else(|_| ui_dir.to_path_buf());
+    let check_inside_root = |cand: &Path| -> Result<PathBuf, UiResolveOutcome> {
+        let canon = fs::canonicalize(cand).map_err(|_| UiResolveOutcome::NotFound)?;
+        if !canon.starts_with(&canon_root) {
+            return Err(UiResolveOutcome::Forbidden);
+        }
+        Ok(canon)
+    };
+
+    if clean_segs.is_empty() {
+        let idx = ui_dir.join("index.html");
+        if !idx.is_file() {
+            return UiResolveOutcome::NotFound;
+        }
+        return match check_inside_root(&idx) {
+            Ok(p) => UiResolveOutcome::Found {
+                path: p,
+                rel_path: "index.html".to_string(),
+            },
+            Err(out) => out,
+        };
+    }
+
+    let candidate = clean_segs
+        .iter()
+        .fold(ui_dir.to_path_buf(), |acc, s| acc.join(s));
+    if candidate.is_file() {
+        return match check_inside_root(&candidate) {
+            Ok(p) => UiResolveOutcome::Found {
+                path: p,
+                rel_path: clean_segs.join("/"),
+            },
+            Err(out) => out,
+        };
+    }
+    if candidate.is_dir() {
+        let dir_idx = candidate.join("index.html");
+        if dir_idx.is_file() {
+            return match check_inside_root(&dir_idx) {
+                Ok(p) => UiResolveOutcome::Found {
+                    path: p,
+                    rel_path: format!("{}/index.html", clean_segs.join("/")),
+                },
+                Err(out) => out,
+            };
+        }
+    }
+
+    // SPA fallback: routes whose last segment has no `.ext` (e.g. `/files`, `/history`, `/settings`)
+    // fall back to `index.html`; missing assets with an extension (e.g. `/assets/missing.js`) -> 404.
+    let last_seg = clean_segs.last().map(String::as_str).unwrap_or("");
+    if !last_seg.contains('.') {
+        let idx = ui_dir.join("index.html");
+        if idx.is_file() {
+            return match check_inside_root(&idx) {
+                Ok(p) => UiResolveOutcome::Found {
+                    path: p,
+                    rel_path: "index.html".to_string(),
+                },
+                Err(out) => out,
+            };
+        }
+    }
+
+    UiResolveOutcome::NotFound
+}
+
+fn handle_static_ui(
+    fd: RawFd,
+    stop_fd: RawFd,
+    hdrs: &ParsedHeaders,
+    ui_dir: &Path,
+    cors: &CorsHeaders,
+) -> io::Result<()> {
+    let is_head = hdrs.method == "HEAD";
+    let (resolved_path, rel_path) = match resolve_static_ui_target(ui_dir, &hdrs.path) {
+        UiResolveOutcome::Forbidden => {
+            return send_http_response(
+                fd,
+                stop_fd,
+                403,
+                Some("text/plain; charset=UTF-8"),
+                &[],
+                cors,
+                hdrs.keep_alive,
+                is_head,
+                b"Forbidden",
+            );
+        }
+        UiResolveOutcome::NotFound => {
+            return send_http_response(
+                fd,
+                stop_fd,
+                404,
+                Some("text/plain; charset=UTF-8"),
+                &[],
+                cors,
+                hdrs.keep_alive,
+                is_head,
+                b"Not Found",
+            );
+        }
+        UiResolveOutcome::Found { path, rel_path } => (path, rel_path),
+    };
+
+    let content_type = guess_ui_content_type(&resolved_path);
+    let fname = resolved_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    let cache_control = if matches!(
+        fname,
+        "index.html" | "config.json" | ".version" | "release_info.json"
+    ) {
+        "no-store, no-cache, must-revalidate"
+    } else if rel_path.starts_with("assets/") || rel_path.starts_with("fonts/") {
+        "public, max-age=31536000, immutable"
+    } else {
+        "public, max-age=3600"
+    };
+
+    let mut gz_os = resolved_path.as_os_str().to_os_string();
+    gz_os.push(".gz");
+    let gz_path = PathBuf::from(gz_os);
+    let gz_exists = gz_path.is_file();
+    let use_gzip =
+        gz_exists && hdrs.header("range").is_none() && accepts_gzip(hdrs.header("accept-encoding"));
+
+    let serve_path = if use_gzip { &gz_path } else { &resolved_path };
+    let mut file = match File::open(serve_path) {
+        Ok(f) => f,
+        Err(_) => {
+            return send_http_response(
+                fd,
+                stop_fd,
+                404,
+                Some("text/plain; charset=UTF-8"),
+                &[],
+                cors,
+                hdrs.keep_alive,
+                is_head,
+                b"Not Found",
+            );
+        }
+    };
+    let meta = match file.metadata() {
+        Ok(m) if m.is_file() => m,
+        _ => {
+            return send_http_response(
+                fd,
+                stop_fd,
+                404,
+                Some("text/plain; charset=UTF-8"),
+                &[],
+                cors,
+                hdrs.keep_alive,
+                is_head,
+                b"Not Found",
+            );
+        }
+    };
+
+    let total_size: u64 = meta.len();
+    let mtime_ns: u128 = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let etag = if use_gzip {
+        format!("\"{mtime_ns:x}-{total_size:x}-gz\"")
+    } else {
+        format!("\"{mtime_ns:x}-{total_size:x}\"")
+    };
+
+    if hdrs.header("range").is_none() {
+        if let Some(inm) = hdrs.header("if-none-match") {
+            if inm.split(',').any(|t| t.trim() == etag || t.trim() == "*") {
+                let mut extra = vec![
+                    ("ETag".to_string(), etag),
+                    ("Cache-Control".to_string(), cache_control.to_string()),
+                ];
+                if gz_exists {
+                    extra.push(("Vary".to_string(), "Accept-Encoding".to_string()));
+                }
+                return send_http_response(
+                    fd,
+                    stop_fd,
+                    304,
+                    None,
+                    &extra,
+                    cors,
+                    hdrs.keep_alive,
+                    true,
+                    &[],
+                );
+            }
+        }
+    }
+
+    let range_outcome = if use_gzip {
+        ByteRangeOutcome::Full
+    } else {
+        match hdrs.header("range") {
+            Some(r) => parse_byte_range(r, total_size),
+            None => ByteRangeOutcome::Full,
+        }
+    };
+
+    let (status, start, send_len, content_range) = match range_outcome {
+        ByteRangeOutcome::NotSatisfiable => {
+            let extra = [(
+                "Content-Range".to_string(),
+                format!("bytes */{total_size}"),
+            )];
+            return send_http_response(
+                fd,
+                stop_fd,
+                416,
+                Some("text/plain; charset=UTF-8"),
+                &extra,
+                cors,
+                hdrs.keep_alive,
+                is_head,
+                b"Requested Range Not Satisfiable",
+            );
+        }
+        ByteRangeOutcome::Full => (200u16, 0u64, total_size, None),
+        ByteRangeOutcome::Partial { start, end } => (
+            206u16,
+            start,
+            end - start + 1,
+            Some(format!("bytes {start}-{end}/{total_size}")),
+        ),
+    };
+
+    let conn_val = if hdrs.keep_alive { "keep-alive" } else { "close" };
+    let mut head = format!(
+        "HTTP/1.1 {status} {}\r\n\
+         Connection: {conn_val}\r\n\
+         Content-Type: {content_type}\r\n\
+         Cache-Control: {cache_control}\r\n\
+         ETag: {etag}\r\n\
+         Content-Length: {send_len}\r\n",
+        http_status_reason(status)
+    );
+    if use_gzip {
+        head.push_str("Content-Encoding: gzip\r\n");
+    } else {
+        head.push_str("Accept-Ranges: bytes\r\n");
+    }
+    if gz_exists {
+        head.push_str("Vary: Accept-Encoding\r\n");
+    }
+    if let Some(cr) = content_range {
+        head.push_str(&format!("Content-Range: {cr}\r\n"));
+    }
+    append_cors_headers(&mut head, cors, false);
+    head.push_str("\r\n");
+
+    write_all_blocking(fd, stop_fd, head.as_bytes())?;
+    if is_head || send_len == 0 {
+        return Ok(());
+    }
+    if start > 0 {
+        file.seek(SeekFrom::Start(start))?;
+    }
+    let mut rem = send_len;
+    let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
+    while rem > 0 {
+        let want = (buf.len() as u64).min(rem) as usize;
+        let n = file.read(&mut buf[..want])?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "static asset shrunk during streaming",
+            ));
+        }
+        write_all_blocking(fd, stop_fd, &buf[..n])?;
+        rem -= n as u64;
+    }
+    Ok(())
+}
+
+/// Reverse proxy `/webcam` & `/webcam/*` -> `k2cam` (`127.0.0.1:8080`), stripping `/webcam`.
+#[allow(clippy::too_many_arguments)]
+fn handle_webcam_proxy(
+    fd: RawFd,
+    stop_fd: RawFd,
+    hdrs: &ParsedHeaders,
+    body_bytes: &[u8],
+    client_ip: IpAddr,
+    peer_ip: IpAddr,
+    upstream_addr_str: &str,
+    cors: &CorsHeaders,
+) -> io::Result<()> {
+    let is_head = hdrs.method == "HEAD";
+    if !matches!(
+        hdrs.method.as_str(),
+        "GET" | "HEAD" | "OPTIONS" | "POST" | "PATCH" | "DELETE"
+    ) {
+        return send_http_response(
+            fd,
+            stop_fd,
+            405,
+            Some("text/plain; charset=UTF-8"),
+            &[],
+            cors,
+            hdrs.keep_alive,
+            is_head,
+            b"Method Not Allowed",
+        );
+    }
+
+    let stripped = match hdrs.path.strip_prefix("/webcam") {
+        Some("") | None => "/",
+        Some(rest) if rest.starts_with('/') => rest,
+        Some(_) => "/",
+    };
+    let upstream_target = if hdrs.raw_query.is_empty() {
+        stripped.to_string()
+    } else {
+        format!("{stripped}?{}", hdrs.raw_query)
+    };
+
+    let send_502 = || {
+        send_http_response(
+            fd,
+            stop_fd,
+            502,
+            Some("text/plain; charset=UTF-8"),
+            &[],
+            cors,
+            hdrs.keep_alive,
+            is_head,
+            b"Bad Gateway: k2cam upstream unavailable",
+        )
+    };
+
+    let Ok(mut addrs) = upstream_addr_str.to_socket_addrs() else {
+        return send_502();
+    };
+    let Some(sock_addr) = addrs.next() else {
+        return send_502();
+    };
+    let Ok(mut upstream) = TcpStream::connect_timeout(&sock_addr, Duration::from_secs(3)) else {
+        return send_502();
+    };
+    let _ = upstream.set_nodelay(true);
+    let _ = upstream.set_read_timeout(Some(Duration::from_secs(15)));
+    let _ = upstream.set_write_timeout(Some(Duration::from_secs(15)));
+
+    let host_val = hdrs.header("host").unwrap_or(upstream_addr_str);
+    let mut req_head = format!(
+        "{} {} HTTP/1.1\r\n\
+         Host: {host_val}\r\n\
+         Connection: close\r\n\
+         X-Real-IP: {client_ip}\r\n",
+        hdrs.method, upstream_target
+    );
+    let xff = match hdrs.header("x-forwarded-for") {
+        Some(prev) if !prev.is_empty() => format!("{prev}, {peer_ip}"),
+        _ => client_ip.to_string(),
+    };
+    req_head.push_str(&format!("X-Forwarded-For: {xff}\r\n"));
+
+    for &(lower_name, canon_name) in &[
+        ("content-type", "Content-Type"),
+        ("accept", "Accept"),
+        ("if-match", "If-Match"),
+        ("origin", "Origin"),
+        ("authorization", "Authorization"),
+    ] {
+        if let Some(val) = hdrs.header(lower_name) {
+            req_head.push_str(&format!("{canon_name}: {val}\r\n"));
+        }
+    }
+    if !body_bytes.is_empty() || matches!(hdrs.method.as_str(), "POST" | "PATCH") {
+        req_head.push_str(&format!("Content-Length: {}\r\n", body_bytes.len()));
+    }
+    req_head.push_str("\r\n");
+
+    if upstream.write_all(req_head.as_bytes()).is_err() {
+        return send_502();
+    }
+    if !body_bytes.is_empty() && upstream.write_all(body_bytes).is_err() {
+        return send_502();
+    }
+    let _ = upstream.flush();
+
+    // Parse upstream HTTP/1.x status line & headers
+    let mut reader = BufReader::new(upstream);
+    let mut status_line = String::new();
+    if reader.read_line(&mut status_line).unwrap_or(0) == 0 {
+        return send_502();
+    }
+    let trimmed_sl = status_line.trim_end_matches(&['\r', '\n'][..]);
+    let mut sl_parts = trimmed_sl.splitn(3, ' ');
+    let _http_ver = sl_parts.next().unwrap_or("HTTP/1.1");
+    let Some(status_code) = sl_parts.next().and_then(|s| s.parse::<u16>().ok()) else {
+        return send_502();
+    };
+    let status_reason = sl_parts
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| http_status_reason(status_code));
+
+    let mut up_content_type: Option<String> = None;
+    let mut up_content_len: Option<usize> = None;
+    let mut up_chunked = false;
+    let mut has_up_cors_origin = false;
+    let mut relayed_headers: Vec<(String, String)> = Vec::new();
+    let mut hdr_bytes_seen: usize = 0;
+
+    loop {
+        let mut line = String::new();
+        let Ok(n) = reader.read_line(&mut line) else {
+            return send_502();
+        };
+        if n == 0 {
+            break;
+        }
+        hdr_bytes_seen += n;
+        if hdr_bytes_seen > MAX_HEADER_BYTES {
+            return send_502();
+        }
+        let t = line.trim_end_matches(&['\r', '\n'][..]);
+        if t.is_empty() {
+            break;
+        }
+        let Some((raw_k, raw_v)) = t.split_once(':') else {
+            continue;
+        };
+        let orig_k = raw_k.trim();
+        let lower_k = orig_k.to_ascii_lowercase();
+        let v = raw_v.trim().to_string();
+        match lower_k.as_str() {
+            "content-type" => up_content_type = Some(v),
+            "content-length" => {
+                if let Ok(len) = v.parse::<u64>() {
+                    if len > 16 * 1024 * 1024 {
+                        return send_502();
+                    }
+                    up_content_len = Some(len as usize);
+                }
+            }
+            "transfer-encoding" => {
+                if v.split(',').any(|tok| tok.trim().eq_ignore_ascii_case("chunked")) {
+                    up_chunked = true;
+                }
+            }
+            "location" => relayed_headers.push(("Location".to_string(), v)),
+            "etag" => relayed_headers.push(("ETag".to_string(), v)),
+            "link" => relayed_headers.push(("Link".to_string(), v)),
+            "cache-control" => relayed_headers.push(("Cache-Control".to_string(), v)),
+            k if k.starts_with("access-control-") => {
+                if k == "access-control-allow-origin" {
+                    has_up_cors_origin = true;
+                }
+                relayed_headers.push((orig_k.to_string(), v));
+            }
+            _ => {}
+        }
+    }
+
+    const MAX_PROXY_RESP_BYTES: usize = 16 * 1024 * 1024;
+    let mut resp_body: Vec<u8> = Vec::new();
+    let no_body_status =
+        is_head || status_code == 204 || status_code == 304 || (100..200).contains(&status_code);
+    if !no_body_status {
+        if up_chunked {
+            loop {
+                let mut sz_line = String::new();
+                if reader.read_line(&mut sz_line).is_err() {
+                    return send_502();
+                }
+                let hex_part = sz_line
+                    .trim_end_matches(&['\r', '\n'][..])
+                    .split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim();
+                let Ok(chunk_sz) = usize::from_str_radix(hex_part, 16) else {
+                    return send_502();
+                };
+                if chunk_sz == 0 {
+                    break;
+                }
+                if resp_body.len().saturating_add(chunk_sz) > MAX_PROXY_RESP_BYTES {
+                    return send_502();
+                }
+                let start_off = resp_body.len();
+                resp_body.resize(start_off + chunk_sz, 0);
+                if reader.read_exact(&mut resp_body[start_off..]).is_err() {
+                    return send_502();
+                }
+                let mut crlf = String::new();
+                let _ = reader.read_line(&mut crlf);
+            }
+        } else if let Some(clen) = up_content_len {
+            resp_body.resize(clen, 0);
+            if clen > 0 && reader.read_exact(&mut resp_body).is_err() {
+                return send_502();
+            }
+        } else {
+            let mut tmp = [0u8; 8192];
+            loop {
+                match reader.read(&mut tmp) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if resp_body.len() + n > MAX_PROXY_RESP_BYTES {
+                            return send_502();
+                        }
+                        resp_body.extend_from_slice(&tmp[..n]);
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => return send_502(),
+                }
+            }
+        }
+    }
+
+    let conn_val = if hdrs.keep_alive { "keep-alive" } else { "close" };
+    let mut out_head = format!(
+        "HTTP/1.1 {status_code} {status_reason}\r\n\
+         Connection: {conn_val}\r\n"
+    );
+    if !has_up_cors_origin {
+        append_cors_headers(&mut out_head, cors, hdrs.method == "OPTIONS" && status_code == 204);
+    }
+    if let Some(ct) = up_content_type {
+        out_head.push_str(&format!("Content-Type: {ct}\r\n"));
+    }
+    for (k, v) in relayed_headers {
+        out_head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    if status_code != 204 && status_code != 304 {
+        let len_hdr = if is_head {
+            up_content_len.unwrap_or(0)
+        } else {
+            resp_body.len()
+        };
+        out_head.push_str(&format!("Content-Length: {len_hdr}\r\n"));
+    }
+    out_head.push_str("\r\n");
+
+    write_all_blocking(fd, stop_fd, out_head.as_bytes())?;
+    if !is_head && status_code != 204 && status_code != 304 && !resp_body.is_empty() {
+        write_all_blocking(fd, stop_fd, &resp_body)?;
     }
     Ok(())
 }

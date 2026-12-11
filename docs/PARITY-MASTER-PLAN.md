@@ -9,7 +9,7 @@ against:
 - Live K2 Plus stock firmware `1.1.8.0` (`F008_CR0CN240319C13`)
 
 Baseline commit: `88fd1c7` (`0.4.25-alpha.1`).
-Current deployed commit: `4059e49`+ (550+ Python unit tests + 20 `k2busd` Rust tests + 19 `k2vision` Rust tests + all 16 `nix flake check` checks green).
+Current deployed state: Phase 3 K2OS (`47.9 MiB` `zstd` SquashFS / `60.6 MiB` USB OTA `.img`, 198 Cargo tests across 10 Rust crates + 592 Python/OS/kernel/OTA unit tests + 16 ARMv7 QEMU integration checks green).
 Verification printer: K2 Plus (`F008` / `CR0CN240319C13`, stock FW `1.1.8.0`).
 
 ### Progress Summary
@@ -18,7 +18,7 @@ Verification printer: K2 Plus (`F008` / `CR0CN240319C13`, stock FW `1.1.8.0`).
 | --- | --- | --- |
 | High-Impact (`H1`–`H6`) | **6 / 6** (`H1`–`H6`) | — |
 | Medium-Impact (`M1`–`M9`) | **9 / 9** (`M1`–`M9`) | — |
-| Deferred / Post-Sprint (`D5`, `D6-cam`, `G1`–`G6`) | **6 / 8** (`D5`, `D6-cam`, `G1`–`G4`) | `G5` (remaining supervised physical tests), `G6` (minor polish) |
+| Deferred / Post-Sprint (`D5`, `D6-cam`, `G1`–`G6`) | **7 / 8** (`D5`, `D6-cam`, `G1`–`G4`, `G6`) | `G5` (remaining supervised physical tests) |
 | Hardware-Gated / Omitted (`D1`–`D4`, `D6-other`) | — | `D1` (multi-CFS), `D2` (F012 / rev1), `D3` (Cartographer), `D4` (bed shimming script), `D6` (Creality closed AI/cloud omitted) |
 
 ---
@@ -283,31 +283,44 @@ of [`Jacob10383/k2-plus-custom-firmware`](https://github.com/Jacob10383/k2-plus-
 | **G3** | **Done** (`1b4e5d2`) | Low-Medium | **Motor MCU native `temperature_sensor` objects & extruder build-default check** | Added `mcu_temperature_sensors` registering native `temperature_sensor motor_<axis>_mcu` objects in `heaters.available_sensors` (`x, y, e` on K2; `x, y, z, z1, e` on K2 Plus, 15 s idle poll deferred while `stall_armed`), plus read-only wake check of `0x29`/`0x2b` (`R=2.00 ohm, Ke=0.0463 (ok)` on live printer). |
 | **G4** | **Done** (`53d0561`) | Low-Medium | **`k2busd` (Rust) protocol guardrails & CLI parity** | Enforced motor TX safety guardrails inside `BusController::xfer` (blocking opcode `0x07` flash and `0x09`/`0x0a`/`0x19`/`0x5e`/`0x6e` writes before hitting `/dev/ttyS5`) and added `k2busd ctl faults|temps|param read|param write` (560.9 KiB static ARMv7 musl binary). |
 | **G5** | **In Progress** (`27bdebf`) | High (Ops) | **Supervised physical-hardware validation backlog (`192.168.1.146`)** | **Verified live (`27bdebf`):** `G28` with D5 `0x46` `300 → 100` toggle under motion, `KZ_ALIGN_BOTTOM` (`H3`), `Z_TILT_ADJUST` (`0.0025 mm`) + follow-up `G28 Z` keeping tilt, `SCREWS_TILT_CALCULATE` (`M1`, 0.20 mm corner spread), `INPUTSHAPER` (`3hump_ei @ 83.6 Hz` X, `mzv @ 40.8 Hz` Y; verified `0011-shaper-calibrate-wait-moves.patch`), `FAN_MIN_CAL` (`8%` min), `M141 S45 → S0` chamber PTC/fan/M4 exhaust interlock, 60 °C 9×9 `BED_MESH_CALIBRATE` (`0.565 mm` range, saved `default`), and PLA `PA_CAL_STATIC` (`0.0579 × 1.34 = 0.0775` saved to Slot `E`). **Remaining:** high-temp extruder PID `>280 °C` (`H5`), full `M191` chamber soak (`M4`), live test print + `PAUSE`/`RESUME` (`M6`) + PLR (`M5`), and optional `--ssh-key` Dropbear hardening (`H6`). |
-| **G6** | **Open** | Low | **Self-healing `x` Kp restore after aborted homing & MCU deprecation watch** | If XY homing aborts mid-move, `x` (`0x81`) remains at safe factory `kp=300` until the next `G28` or `MOTOR_INIT`; restoring configured `x` Kp on `MOTOR_STALL_MODE DATA=2` or `START_PRINT` would make recovery automatic. Also track upstream Klipper deprecation of stock MCU features (`STEPPER_BOTH_EDGE`, `spi_set_sw_bus`). |
+| **G6** | **Done** | Low | **Self-healing `x` Kp restore after aborted homing & MCU deprecation watch** | `k2_motor_bus` tracks verified RAM `0x46` parameters (`_verified_sys_params`) and `_temp_x_kp`, exposes `x_kp_unrestored` (alongside `stall_armed`) in `get_status()`, and automatically self-heals un-restored `x` (`0x81`) `Kp` (`0x46`) on `MOTOR_STALL_MODE DATA=2` and `START_PRINT` with idempotent single-write skip when already restored and verified. Continues tracking upstream Klipper deprecation notice for stock MCU features (`STEPPER_BOTH_EDGE`, `spi_set_sw_bus`). |
 
 ---
 
 ## Architecture Note: Rust Rewrite Assessment
 
-Measured on live K2 Plus (`192.168.1.146`, dual-core ARMv7, 488 MB RAM, **393 MB
-available**, load average `0.09`):
+Measured on live K2 Plus (`192.168.1.146`, dual-core ARMv7, `483 MiB` usable DRAM, **`~410+ MiB`
+available**, `47.9 MiB` `zstd -19` SquashFS / `60.6 MiB` USB OTA `.img`):
 
-- **Already in Rust (~13.5k LOC, 5 static ARMv7 musl crates):** `k2busd` (428 KB RSS,
-  with daemon-level safety guardrails & `ctl faults|temps|param` from `G4`),
-  `k2cam` (2.3 MB RSS), `k2pa`, `k2relay`, and `k2vision` (~835 KB static binary,
-  pure-Rust nozzle-camera capture + sparkle-immune classical CV for offset, PA,
-  and flow calibration). `helix-screen` (30 MB RSS, C++) and
-  `nginx` (7.5 MB RSS, C) are already native.
-- **Still Python:** `klippy` (25 MB RSS; motion/step hot path already in C
-  `c_helper.so`) + `k2-extras/*.py` (~15.5k LOC) and declaratively packaged upstream
-  Moonraker `v0.9.3` (26 MB RSS, SQLite, `G1`).
-- **Decision:** **Do not rewrite Klipper or in-process `k2-extras` in Rust.** The
-  host is neither CPU- nor memory-bound, and rewriting Klipper extras out-of-process
-  would break tight reactor/motion synchronization and upstream Klipper sync for zero
-  print-quality gain. **Continue targeted Rust investment at clean daemon/math
-  boundaries** — e.g. optional background health/temp polling in `k2busd` and
-  pure-math CLI helpers (`k2pa`-style) if any heavy waveform/FFT processing is added
-  later.
+- **10-Crate Pure-Rust Workspace (`198` Cargo unit/integration tests):**
+  - **`k2bin` (`6.38 MiB` fat-LTO static ARMv7 musl multi-call binary):** Dispatches
+    `k2raker`, `k2cam`, `k2busd`, `k2gcode`, `k2pa`, and `k2vision` (plus
+    `preprocess-cancellation`) via `argv[0]` symlinks so all six daemons/CLIs share one
+    read-only `.text` image on SquashFS and in page cache.
+  - **`k2raker` (Moonraker `API 1.4.0` + Web UI + WHEP Proxy):** Replaces both Python
+    Moonraker (`~41.7 MiB` → **`~4.3 MiB` RSS**) and `nginx` (`~7.5 MiB` RSS + `pcre2`
+    closure), serving Moonraker HTTP/WebSocket JSON-RPC on `:7126`, Hark Mainsail on
+    `:4409`/`:4408` with zero-CPU pre-compressed `.gz` assets, `/webcam/*` WHEP signaling
+    proxy to `k2cam`, read-only `moonraker-sql.db` B-tree migration, direct `/tmp/klippy_uds`
+    `hark_cfs_slots.lanes` → `lane_data` sync, and zero-fork `/run/service/*/supervise/status`
+    `s6` supervision (**`0.00 forks/s`** idle service polling).
+  - **3 ARMv7 CFFI `.so` Real-Time Accelerators (loaded in-process by `klippy` on `CPU1`):**
+    `k2chelper` (pure-Rust `c_helper.so` drop-in replacement for Klipper's C kinematics,
+    `trapq`, `stepcompress`, and `serialqueue`), `k2fast` (`libk2fast.so` ABI v4 bulk
+    G-code/arc/exclude-object motion fastpath), and `k2prtouch` (`libk2prtouch.so` HX711
+    load-cell stream unpacker and IIR/HFT filter).
+  - **`helix-screen` (`v1.1.2`, C++/LVGL)** runs natively on `/dev/fb0` on `CPU0`.
+- **Intentional Python Boundary (`CPU1`):** `klippy` + `k2-extras/*.py` run on trimmed
+  ARMv7 Python `3.12` (5 runtime packages: `cffi`, `pycparser`, `greenlet`, `jinja2`,
+  `markupsafe`, `pyserial`) pinned exclusively to isolated `CPU1` (`taskset 0x2`), with all
+  step-generation, G-code fastpath, shaper/PA math (`k2pa`), G-code preprocessing/thumbnails
+  (`k2gcode`), RS485 framing (`k2busd`), vision (`k2vision`), and control-plane I/O
+  (`k2raker`, `k2cam`) offloaded to static/CFFI Rust.
+- **Decision:** **Keep `klippy` reactor orchestration and `k2-extras` macro/state logic in
+  Python 3.12 on `CPU1`.** With `c_helper.so`, `libk2fast.so`, `libk2prtouch.so`, and the
+  entire `CPU0` daemon/UI stack in Rust (`~85%` RAM free, `0.00 forks/s` idle polling, `0`
+  MCU retransmits), rewriting Klipper's Python reactor/config layer would forfeit upstream
+  Klipper compatibility for zero print-quality or latency gain.
 
 ---
 

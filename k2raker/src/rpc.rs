@@ -16,7 +16,7 @@ use crate::history::{HistoryManager, JobQueueManager};
 use crate::http::{
     parse_query_pairs, percent_decode, HttpApp, HttpRestResponse, RequestAuth, UploadRequest,
 };
-use crate::klippy::{parse_objects_query_string, KlippyBridge, KlippyState};
+use crate::klippy::{parse_objects_query_string, KlippyBridge, KlippyState, LanesSyncHook};
 use crate::machine::{MachineManager, MachineOptions, ProcStatsSampler};
 use crate::mdns::MdnsResponder;
 use crate::octoprint::{parse_select_file_request, OctoJobCommand, OctoprintCompat, OctoprintSettings};
@@ -101,6 +101,7 @@ impl AppOptions {
 /// Integrated application state and unified JSON-RPC 2.0 + HTTP REST router.
 pub struct AppRouter {
     pub data_path: PathBuf,
+    pub ui_root: Option<PathBuf>,
     pub config: Arc<MoonrakerConfig>,
     pub ws_hub: Arc<WsHub>,
     pub db: Database,
@@ -179,12 +180,41 @@ impl AppRouter {
             ws_notify_for_klippy(method, params);
         });
 
-        let klippy = KlippyBridge::new(
+        let db_for_lanes = db.clone();
+        let notify_for_lanes = Arc::clone(&notify);
+        let lanes_hook: LanesSyncHook = Arc::new(move |lanes: &Map<String, Value>| {
+            for (lane_key, lane_val) in lanes {
+                let is_lane = lane_key.starts_with("lane")
+                    && lane_key.len() > 4
+                    && lane_key[4..].bytes().all(|b| b.is_ascii_digit());
+                if !is_lane {
+                    continue;
+                }
+                if db_for_lanes.get_raw("lane_data", lane_key).as_ref() != Some(lane_val)
+                    && db_for_lanes
+                        .set_raw("lane_data", lane_key, lane_val.clone())
+                        .is_ok()
+                {
+                    notify_for_lanes(
+                        "notify_database_changed",
+                        json!({
+                            "namespace": "lane_data",
+                            "key": lane_key,
+                            "value": lane_val,
+                            "action": "post",
+                        }),
+                    );
+                }
+            }
+        });
+
+        let klippy = KlippyBridge::new_with_hooks(
             opts.config.server.klippy_uds_address.clone(),
             Arc::clone(&data_store),
             klippy_notify,
             client_notify,
             Some(history.make_print_stats_hook()),
+            Some(lanes_hook),
         );
 
         // Remove per-client Klippy status subscriptions automatically on WS disconnect
@@ -250,8 +280,15 @@ impl AppRouter {
             None
         };
 
+        let ui_root = opts
+            .config
+            .server
+            .effective_ui_root()
+            .map(|p| fs::canonicalize(&p).unwrap_or(p));
+
         Ok(Arc::new(Self {
             data_path: opts.data_path,
+            ui_root,
             config: Arc::new(opts.config),
             ws_hub,
             db,
@@ -405,8 +442,32 @@ impl AppRouter {
             // --- Database ---
             "server.database.list" => Ok(self.db.list_namespaces()),
             "server.database.get_item" => self.db.rpc_get_item(params),
-            "server.database.post_item" => self.db.rpc_post_item(params),
-            "server.database.delete_item" => self.db.rpc_delete_item(params),
+            "server.database.post_item" => {
+                let res = self.db.rpc_post_item(params)?;
+                self.ws_hub.broadcast_notification(
+                    "notify_database_changed",
+                    json!({
+                        "namespace": res.get("namespace").cloned().unwrap_or(Value::Null),
+                        "key": res.get("key").cloned().unwrap_or(Value::Null),
+                        "value": res.get("value").cloned().unwrap_or(Value::Null),
+                        "action": "post",
+                    }),
+                );
+                Ok(res)
+            }
+            "server.database.delete_item" => {
+                let res = self.db.rpc_delete_item(params)?;
+                self.ws_hub.broadcast_notification(
+                    "notify_database_changed",
+                    json!({
+                        "namespace": res.get("namespace").cloned().unwrap_or(Value::Null),
+                        "key": res.get("key").cloned().unwrap_or(Value::Null),
+                        "value": res.get("value").cloned().unwrap_or(Value::Null),
+                        "action": "delete",
+                    }),
+                );
+                Ok(res)
+            }
             "server.database.compact" => Ok(json!("ok")),
 
             // --- Webcams ---
@@ -861,6 +922,14 @@ impl HttpApp for AppRouter {
         self.config.server.max_upload_bytes()
     }
 
+    fn ui_root(&self) -> Option<&Path> {
+        self.ui_root.as_deref()
+    }
+
+    fn k2cam_upstream(&self) -> &str {
+        &self.config.server.k2cam_upstream
+    }
+
     fn is_authorized(&self, req_auth: &RequestAuth<'_>) -> bool {
         if let Some(tok) = req_auth.oneshot_token {
             if self.access.consume_oneshot_token(tok) {
@@ -889,6 +958,7 @@ impl HttpApp for AppRouter {
         // Build a lightweight Clone wrapper delegating `WsDispatcher` to our shared handles
         let proxy = WsRouterProxy {
             data_path: self.data_path.clone(),
+            ui_root: self.ui_root.clone(),
             config: Arc::clone(&self.config),
             ws_hub: Arc::clone(&self.ws_hub),
             db: self.db.clone(),
@@ -1039,6 +1109,7 @@ impl HttpApp for AppRouter {
 /// `Arc<dyn WsDispatcher>` to `WsHub` without requiring `Arc<Self>` receiver in `HttpApp`.
 struct WsRouterProxy {
     data_path: PathBuf,
+    ui_root: Option<PathBuf>,
     config: Arc<MoonrakerConfig>,
     ws_hub: Arc<WsHub>,
     db: Database,
@@ -1060,6 +1131,7 @@ impl WsRouterProxy {
     fn as_temp_router(&self) -> AppRouter {
         AppRouter {
             data_path: self.data_path.clone(),
+            ui_root: self.ui_root.clone(),
             config: Arc::clone(&self.config),
             ws_hub: Arc::clone(&self.ws_hub),
             db: self.db.clone(),

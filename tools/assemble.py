@@ -263,14 +263,29 @@ def main() -> int:
         (out_dir / "k2cam" / "k2cam.cfg.example").chmod(0o644)
 
     bins_dir = Path(args.bins_dir).resolve() if args.bins_dir else None
+    k2bin_src = (
+        (bins_dir / "k2bin").resolve()
+        if bins_dir and (bins_dir / "k2bin").is_file()
+        else None
+    )
+    use_k2bin = k2bin_src is not None and any(
+        not getattr(args, bname) for bname in NATIVE_BINS
+    )
+    if use_k2bin:
+        install_binary(k2bin_src, out_dir / "k2bin" / "k2bin")
+
     for bname in NATIVE_BINS:
         explicit = getattr(args, bname)
-        resolved = (
-            Path(explicit).resolve()
-            if explicit
-            else ((bins_dir / bname).resolve() if bins_dir and (bins_dir / bname).is_file() else None)
-        )
-        install_binary(resolved, out_dir / bname / bname)
+        dst = out_dir / bname / bname
+        if explicit:
+            install_binary(Path(explicit).resolve(), dst)
+        elif use_k2bin:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            if dst.exists() or dst.is_symlink():
+                dst.unlink()
+            os.symlink("../k2bin/k2bin", dst)
+        elif bins_dir and (bins_dir / bname).is_file():
+            install_binary((bins_dir / bname).resolve(), dst)
 
     libs_dir = Path(args.libs_dir).resolve() if args.libs_dir else None
     for ldir, lname in NATIVE_LIBS:

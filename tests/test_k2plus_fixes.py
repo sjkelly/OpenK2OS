@@ -3,6 +3,7 @@ import os
 import pathlib
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -623,10 +624,14 @@ class NativeHelpersLifecycleTest(unittest.TestCase):
 
 
 class MoonrakerMachineShimsTest(unittest.TestCase):
-    def test_sudo_shutdown_and_virt_shims_with_native_systemctl(self):
+    def test_native_systemctl_supervision_and_power_actions(self):
+        src_c = ROOT / "os" / "src" / "systemctl.c"
+        if not src_c.is_file():
+            self.skipTest("os/src/systemctl.c not present")
         bin_dir = ROOT / "os" / "bin"
-        if not (bin_dir / "sudo").is_file():
-            self.skipTest("os/bin shims not present")
+        for retired in ("sudo", "shutdown", "systemd-detect-virt", "seed-k2cam-webcam"):
+            self.assertFalse((bin_dir / retired).exists(), f"os/bin/{retired} should be retired")
+
         systemctl = bin_dir / "systemctl"
         if not systemctl.is_file():
             cc = shutil.which("cc") or shutil.which("gcc")
@@ -635,7 +640,7 @@ class MoonrakerMachineShimsTest(unittest.TestCase):
             tmp_sc = pathlib.Path(tempfile.mkdtemp()) / "systemctl"
             subprocess.run(
                 [cc, "-O2", "-Wall", "-Wextra", "-Werror", "-o", str(tmp_sc),
-                 str(ROOT / "os" / "src" / "systemctl.c")],
+                 str(src_c)],
                 check=True,
             )
             systemctl = tmp_sc
@@ -667,27 +672,20 @@ class MoonrakerMachineShimsTest(unittest.TestCase):
             self.assertEqual(blocks, ["active\nrunning", "inactive\ndead"])
 
             subprocess.run(
-                [str(bin_dir / "sudo"), "-S", str(systemctl),
-                 "restart", "webcamd"],
+                [str(systemctl), "restart", "webcamd"],
                 env=env, capture_output=True, text=True, check=True,
             )
             self.assertTrue((state / "webcamd.running").exists())
             subprocess.run(
-                [str(bin_dir / "sudo"), str(bin_dir / "shutdown"), "-r", "now"],
+                [str(systemctl), "reboot"],
                 env=env, capture_output=True, text=True, check=True,
             )
             subprocess.run(
-                [str(bin_dir / "sudo"), str(bin_dir / "shutdown"), "now"],
+                [str(systemctl), "poweroff"],
                 env=env, capture_output=True, text=True, check=True,
             )
             actions = (state / "actions.log").read_text(encoding="utf-8").splitlines()
             self.assertEqual(actions, ["restart webcamd", "reboot", "poweroff"])
-
-            virt = subprocess.run(
-                [str(bin_dir / "systemd-detect-virt")],
-                capture_output=True, text=True, check=True,
-            )
-            self.assertEqual(virt.stdout.strip(), "none")
 
     def test_moonraker_conf_wires_systemd_cli(self):
         conf_path = ROOT / "os" / "etc" / "moonraker.conf"

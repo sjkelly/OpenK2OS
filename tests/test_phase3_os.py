@@ -2,7 +2,7 @@
 """Offline unit tests for K2-OpenKlipper Phase 3 OS scripts & configuration.
 
 Validates os/init, os/src/systemctl.c, os/bin/get_sn_mac.sh, os/bin/udhcpc-script,
-os/bin/k2-v4l-hotplug, os/etc/nginx.conf, and s6 service definitions without
+os/bin/k2-v4l-hotplug, multi-call k2bin assembly, and s6 service definitions without
 requiring QEMU or live hardware.
 """
 
@@ -30,18 +30,13 @@ class TestPhase3OsScripts(unittest.TestCase):
             "bin/k2-v4l-hotplug",
             "bin/k2-usb-mount",
             "bin/storage-links.sh",
-            "bin/seed-k2cam-webcam",
             "bin/get_sn_mac.sh",
-            "bin/sudo",
-            "bin/shutdown",
-            "bin/systemd-detect-virt",
             "etc/helixscreen/hooks-k2-openklipper.sh",
             "s6/services/getty/run",
             "s6/services/net-eth0/run",
             "s6/services/net-wlan0/run",
             "s6/services/dropbear/run",
             "s6/services/ntpd/run",
-            "s6/services/nginx/run",
             "s6/services/k2busd/run",
             "s6/services/klipper/run",
             "s6/services/moonraker/run",
@@ -55,6 +50,16 @@ class TestPhase3OsScripts(unittest.TestCase):
             self.assertTrue(os.access(p, os.X_OK), f"os/{rel} must be executable")
             text = p.read_text(encoding="utf-8")
             self.assertNotIn("/nix/store/", text, f"os/{rel} must not hardcode /nix/store")
+        for retired in (
+            "etc/nginx.conf",
+            "s6/services/nginx",
+            "s6/services/nginx/run",
+            "bin/seed-k2cam-webcam",
+            "bin/sudo",
+            "bin/shutdown",
+            "bin/systemd-detect-virt",
+        ):
+            self.assertFalse((OS_DIR / retired).exists(), f"retired os/{retired} must not exist")
         src_c = OS_DIR / "src" / "systemctl.c"
         self.assertTrue(src_c.is_file(), "missing os/src/systemctl.c")
         self.assertNotIn("/nix/store/", src_c.read_text(encoding="utf-8"))
@@ -125,21 +130,88 @@ class TestPhase3OsScripts(unittest.TestCase):
         self.assertNotIn(".cn.pool.ntp.org", active.lower())
         self.assertIn("0.openwrt.pool.ntp.org", active)
 
-    def test_nginx_conf_serves_mainsail_and_proxies_moonraker_and_k2cam(self):
-        text = (OS_DIR / "etc" / "nginx.conf").read_text(encoding="utf-8")
-        self.assertIn("listen 4409", text)
-        self.assertIn("listen 4408", text)
-        self.assertIn("root /opt/k2-openklipper/mainsail;", text)
-        self.assertIn("server 127.0.0.1:7126;", text)
-        self.assertIn("server 127.0.0.1:8080;", text)
-        self.assertIn("location /webcam/", text)
-        self.assertIn("location /websocket", text)
-        self.assertIn("/tmp/okl-logs/nginx-error.log", text)
+    def test_nginx_and_legacy_shims_retired_and_k2bin_wired(self):
+        init_txt = (OS_DIR / "init").read_text(encoding="utf-8")
+        self.assertNotIn("nginx", init_txt)
+        power_txt = (OS_DIR / "bin" / "k2-power").read_text(encoding="utf-8")
+        self.assertNotIn("nginx", power_txt)
+        sc_txt = (OS_DIR / "src" / "systemctl.c").read_text(encoding="utf-8")
+        self.assertNotIn("nginx", sc_txt)
+        self.assertIn('execl("/sbin/reboot", "reboot", (char *)NULL)', sc_txt)
+        self.assertIn('execl("/sbin/poweroff", "poweroff", (char *)NULL)', sc_txt)
+
+        flake_path = REPO_ROOT / "flake.nix"
+        if flake_path.is_file():
+            flake_txt = flake_path.read_text(encoding="utf-8")
+            self.assertIn("-p k2bin --bin k2bin", flake_txt)
+            self.assertIn("gzip -9 -k -n", flake_txt)
+
+        assemble_py = REPO_ROOT / "tools" / "assemble.py"
+        self.assertTrue(assemble_py.is_file(), "missing tools/assemble.py")
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fake_src = td_path / "src"
+            (fake_src / "upstream" / "klipper" / "klippy").mkdir(parents=True)
+            (fake_src / "upstream" / "klipper" / "klippy" / "klippy.py").write_text("# stub\n", encoding="utf-8")
+            (fake_src / "VERSION").write_text("0.4.25-test\n", encoding="utf-8")
+            bins_dir = td_path / "bins"
+            bins_dir.mkdir()
+            (bins_dir / "k2bin").write_bytes(b"#!/bin/sh\nexit 0\n")
+            (bins_dir / "k2bin").chmod(0o755)
+            out1 = td_path / "out_multicall"
+            subprocess.run(
+                [
+                    sys.executable,
+                    str(assemble_py),
+                    "--source-root",
+                    str(fake_src),
+                    "--out",
+                    str(out1),
+                    "--bins-dir",
+                    str(bins_dir),
+                    "--skip-k2plus-regen",
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertTrue((out1 / "k2bin" / "k2bin").is_file())
+            self.assertFalse((out1 / "k2bin" / "k2bin").is_symlink())
+            for bname in ("k2busd", "k2cam", "k2gcode", "k2pa", "k2raker", "k2vision"):
+                bp = out1 / bname / bname
+                self.assertTrue(bp.is_symlink(), f"{bname}/{bname} must symlink to ../k2bin/k2bin")
+                self.assertEqual(os.readlink(bp), "../k2bin/k2bin")
+
+            # Standalone --<bname> override fallback still copies directly
+            standalone = td_path / "custom_k2raker"
+            standalone.write_bytes(b"#!/bin/sh\necho standalone\n")
+            standalone.chmod(0o755)
+            out2 = td_path / "out_override"
+            subprocess.run(
+                [
+                    sys.executable,
+                    str(assemble_py),
+                    "--source-root",
+                    str(fake_src),
+                    "--out",
+                    str(out2),
+                    "--bins-dir",
+                    str(bins_dir),
+                    "--k2raker",
+                    str(standalone),
+                    "--skip-k2plus-regen",
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertFalse((out2 / "k2raker" / "k2raker").is_symlink())
+            self.assertTrue((out2 / "k2cam" / "k2cam").is_symlink())
 
     def test_klipper_service_pinned_to_cpu1_and_others_to_cpu0(self):
         klip = (OS_DIR / "s6" / "services" / "klipper" / "run").read_text(encoding="utf-8")
         self.assertIn("taskset 0x2", klip)
-        for svc in ("moonraker", "nginx", "k2cam", "k2busd", "dropbear", "net-eth0", "net-wlan0", "helixscreen"):
+        for svc in ("moonraker", "k2cam", "k2busd", "dropbear", "net-eth0", "net-wlan0", "helixscreen"):
             txt = (OS_DIR / "s6" / "services" / svc / "run").read_text(encoding="utf-8")
             self.assertIn("taskset 0x1", txt, f"{svc} must be pinned to CPU0 (taskset 0x1)")
         helix = (OS_DIR / "s6" / "services" / "helixscreen" / "run").read_text(encoding="utf-8")
@@ -165,7 +237,7 @@ class TestPhase3OsScripts(unittest.TestCase):
         self.assertIn('cp "$OVERRIDES_TMPL" "$CONF/printer-overrides.cfg"', klip)
 
         mr = (OS_DIR / "s6" / "services" / "moonraker" / "run").read_text(encoding="utf-8")
-        self.assertIn("seed-k2cam-webcam", mr)
+        self.assertNotIn("seed-k2cam-webcam", mr)
 
     def _ensure_systemctl_bin(self, tmpdir: Path) -> str:
         prebuilt = OS_DIR / "bin" / "systemctl"
@@ -230,10 +302,14 @@ class TestPhase3OsScripts(unittest.TestCase):
             self.assertIn("moonraker.service loaded active running", r.stdout)
             self.assertIn("webcamd.service loaded inactive dead", r.stdout)
 
-            # Stop klipper
+            # Stop klipper + verify reboot/poweroff shim action logging
             subprocess.run([sc, "stop", "klipper"], env=env, check=True)
             r = subprocess.run([sc, "is-active", "klipper"], env=env, capture_output=True, text=True)
             self.assertEqual(r.returncode, 3)
+            subprocess.run([sc, "reboot"], env=env, check=True)
+            subprocess.run([sc, "poweroff"], env=env, check=True)
+            actions = (td_path / "actions.log").read_text(encoding="utf-8").splitlines()
+            self.assertEqual(actions[-2:], ["reboot", "poweroff"])
 
     def test_systemctl_reads_s6_binary_status(self):
         with tempfile.TemporaryDirectory() as td:
@@ -452,8 +528,17 @@ class TestPhase3OsScripts(unittest.TestCase):
             "ps.pyserial-asyncio",
         ):
             self.assertNotIn(dropped_pkg, rootfs_nix)
-        self.assertIn("iproute2Lean", rootfs_nix)
+        self.assertNotIn("iproute2Lean", rootfs_nix)
+        self.assertNotIn("nginxLean", rootfs_nix)
+        self.assertNotIn("usr/sbin/nginx", rootfs_nix)
+        self.assertIn("opt/k2-openklipper/k2bin/k2bin", rootfs_nix)
+        self.assertIn("Store GC kept", rootfs_nix)
+        self.assertIn("missing DT_NEEDED", rootfs_nix)
         self.assertIn("systemctlBin", rootfs_nix)
+
+        check_py = (REPO_ROOT / "nix" / "check-printer.py").read_text(encoding="utf-8")
+        self.assertNotIn("ip -br", check_py)
+        self.assertIn("ip -4 -o addr show", check_py)
 
         # Verify `systemctl status <pid>` maps a running `k2raker` process to `moonraker.service`
         with tempfile.TemporaryDirectory() as td:

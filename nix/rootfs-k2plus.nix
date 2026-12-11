@@ -31,40 +31,11 @@ let
     wpa_supplicant_gui = null;
   };
 
-  # Strip XSLT/HTTP3/FLV/MP4/WebDAV modules so nginx does not pull libxml2/libxslt.
-  nginxLean = (arm.nginxStable.override {
-    openssl = arm.openssl;
-    modules = [ ];
-    withStream = false;
-    withMail = false;
-    withPerl = false;
-    withKTLS = false;
-  }).overrideAttrs (old: {
-    configureFlags = pkgs.lib.subtractLists [
-      "--with-http_xslt_module"
-      "--with-http_v3_module"
-      "--with-http_flv_module"
-      "--with-http_mp4_module"
-      "--with-http_dav_module"
-    ] old.configureFlags;
-    buildInputs = builtins.filter (p:
-      !(builtins.elem (p.pname or "") [ "libxml2" "libxslt" ])
-    ) old.buildInputs;
-  });
-
   # Omit FUSE and libarchive (mke2fs tarball seeding) so e2fsprogs does not pull
   # libarchive/libxml2/zstd/acl into the rootfs closure.
   e2fsLean = arm.e2fsprogs.override {
     withFuse = false;
     libarchive = null;
-  };
-
-  # Full iproute2 `ip` (for Moonraker's `ip -json -det address` network discovery & policy routing)
-  iproute2Lean = arm.iproute2.override {
-    db = null;
-    elfutils = null;
-    iptables = null;
-    libbpf = null;
   };
 
   # Work around nixpkgs skawarePackages cross-build invoking bare `pkg-config`
@@ -153,9 +124,7 @@ let
     systemctlBin
     arm.iw
     wpaLean
-    nginxLean
     e2fsLean
-    iproute2Lean
     fwEnvTools
     pythonEnv
     pkgs.cacert
@@ -184,7 +153,7 @@ pkgs.stdenvNoCC.mkDerivation {
     ROOT="$TMPDIR/rootfs"
     mkdir -p "$ROOT"/{bin,sbin,usr/bin,usr/sbin,usr/libexec,lib,usr/lib,etc,dev,proc,sys,run,tmp,overlay,mnt/UDISK,mnt/exUDISK,root,opt,nix/store}
     mkdir -p "$ROOT"/lib/firmware/brcm
-    mkdir -p "$ROOT"/etc/{dropbear,helixscreen,nginx,sysctl.d,wifi/wpa_supplicant/sockets,s6/services,ssl/certs,profile.d}
+    mkdir -p "$ROOT"/etc/{dropbear,helixscreen,sysctl.d,wifi/wpa_supplicant/sockets,s6/services,ssl/certs,profile.d}
     chmod 1777 "$ROOT/tmp"
     chmod 700 "$ROOT/root" "$ROOT/etc/dropbear"
     # Upstream Dropbear reads /root/.ssh/authorized_keys while OpenWrt tooling uses
@@ -224,9 +193,50 @@ pkgs.stdenvNoCC.mkDerivation {
       -o -name "liblsan.so*" -o -name "libhwasan.so*" -o -name "libgomp.so*" \
       -o -name "libquadmath.so*" -o -name "libssp.so*" \
     \) -delete 2>/dev/null || true
+    # Prune unused Python 3.12 C-extensions, CLI scripts, and stdlib packages
+    # (verified unreferenced across Klipper, k2-extras, cffi, pycparser, greenlet,
+    # jinja2, markupsafe, and pyserial; unblocks store-path GC of sqlite, ncurses,
+    # readline, mpdecimal, expat, and gdbm without rebuilding Python from source).
+    for dyn in "$ROOT"/nix/store/*-python3-*/lib/python3.*/lib-dynload; do
+      [ -d "$dyn" ] && [ ! -L "$dyn" ] || continue
+      find "$dyn" -maxdepth 1 \( -type f -o -type l \) \( \
+        -name "_sqlite3*" -o -name "readline*" -o -name "_curses*" \
+        -o -name "_decimal*" -o -name "_gdbm*" -o -name "_dbm*" \
+        -o -name "_tkinter*" -o -name "nis*" -o -name "ossaudiodev*" \
+        -o -name "_test*" -o -name "_xx*" -o -name "xxlimited*" \
+        -o -name "_ctypes_test*" -o -name "audioop*" \
+        -o -name "pyexpat*" -o -name "_elementtree*" \
+      \) -delete 2>/dev/null || true
+    done
+    for pbin in "$ROOT"/nix/store/*-python3*/bin; do
+      [ -d "$pbin" ] && [ ! -L "$pbin" ] || continue
+      find "$pbin" -maxdepth 1 \( -type f -o -type l \) \( \
+        -name "idle*" -o -name "pydoc*" -o -name "2to3*" \
+        -o -name "python*-config" \
+      \) -delete 2>/dev/null || true
+    done
+    for pylib in "$ROOT"/nix/store/*-python3-*/lib/python3.*; do
+      [ -d "$pylib" ] && [ ! -L "$pylib" ] || continue
+      for sdir in sqlite3 unittest venv curses dbm xml xmlrpc; do
+        rm -rf "$pylib/$sdir"
+      done
+      if [ -d "$pylib/ctypes" ] && [ ! -L "$pylib/ctypes" ]; then
+        rm -rf "$pylib/ctypes/macholib"
+      fi
+      rm -f "$pylib/doctest.py" "$pylib/turtle.py" "$pylib/pydoc.py"
+      if [ -d "$pylib/__pycache__" ] && [ ! -L "$pylib/__pycache__" ]; then
+        rm -f \
+          "$pylib"/__pycache__/doctest.*.pyc \
+          "$pylib"/__pycache__/turtle.*.pyc \
+          "$pylib"/__pycache__/pydoc.*.pyc
+      fi
+      # Library modules are imported, not executed directly (e.g. cgi.py has #!/usr/local/bin/python)
+      find "$pylib" -type f -name "*.py" -exec chmod a-x {} + 2>/dev/null || true
+    done
+
     # Keep only common terminal definitions in ncurses terminfo (~9.5 MiB -> ~20 KiB)
     for ti in "$ROOT"/nix/store/*/share/terminfo; do
-      [ -d "$ti" ] || continue
+      [ -d "$ti" ] && [ ! -L "$ti" ] || continue
       find "$ti" \( -type f -o -type l \) ! \( \
         -name "xterm" -o -name "xterm-256color" -o -name "vt100" -o -name "vt102" \
         -name "linux" -o -name "dumb" -o -name "ansi" \
@@ -262,15 +272,8 @@ pkgs.stdenvNoCC.mkDerivation {
     link_bins "${arm.iw}/sbin" "usr/sbin"
     link_bins "${wpaLean}/bin" "usr/sbin"
     link_bins "${wpaLean}/sbin" "usr/sbin"
-    link_bins "${nginxLean}/bin" "usr/sbin"
-    link_bins "${nginxLean}/sbin" "usr/sbin"
     link_bins "${e2fsLean}/bin" "sbin"
     link_bins "${e2fsLean}/sbin" "sbin"
-    link_bins "${iproute2Lean}/bin" "sbin"
-    link_bins "${iproute2Lean}/sbin" "sbin"
-    if [ -e "$ROOT/sbin/ip" ]; then
-      ln -sfn /sbin/ip "$ROOT/bin/ip"
-    fi
     link_bins "${fwEnvTools}/sbin" "sbin"
     ln -sfn /sbin/fw_printenv "$ROOT/usr/sbin/fw_printenv"
     ln -sfn /sbin/fw_setenv "$ROOT/usr/sbin/fw_setenv"
@@ -282,12 +285,12 @@ pkgs.stdenvNoCC.mkDerivation {
 
     # Common PATH compatibility symlinks (some upstream scripts expect /usr/bin/taskset, /usr/sbin/ntpd, etc.)
     for util in taskset awk sed grep env tr cut head tail sort uniq wc readlink pidof killall nice; do
-      if [ ! -e "$ROOT/usr/bin/$util" ] && [ -e "$ROOT/bin/$util" ]; then
+      if [ ! -e "$ROOT/usr/bin/$util" ] && { [ -e "$ROOT/bin/$util" ] || [ -L "$ROOT/bin/$util" ]; }; then
         ln -sfn "/bin/$util" "$ROOT/usr/bin/$util"
       fi
     done
     for sutil in udhcpc ip ifconfig route sysctl swapon swapoff mkswap mdev getty; do
-      if [ ! -e "$ROOT/sbin/$sutil" ] && [ -e "$ROOT/bin/$sutil" ]; then
+      if [ ! -e "$ROOT/sbin/$sutil" ] && { [ -e "$ROOT/bin/$sutil" ] || [ -L "$ROOT/bin/$sutil" ]; }; then
         ln -sfn "/bin/$sutil" "$ROOT/sbin/$sutil"
       fi
     done
@@ -376,6 +379,8 @@ PY
     "${arm.buildPackages.python312}/bin/python3" -m compileall -q -j "$NIX_BUILD_CORES" \
       --invalidation-mode=unchecked-hash \
       "$ROOT/opt/k2-openklipper/klippy"
+    # Strip executable bit from legacy Python 2 interactive debug script
+    chmod a-x "$ROOT/opt/k2-openklipper/klippy/console.py" 2>/dev/null || true
     # Keep empty docs/ dir so k2raker file_manager registers it with zero warnings (0 bytes)
     mkdir -p "$ROOT/opt/k2-openklipper/docs"
     # Ensure cross-compiled c_helper.so is never older than chelper C sources
@@ -384,8 +389,8 @@ PY
       touch -d "2026-01-01 00:00:00 UTC" "$ROOT/opt/k2-openklipper/klippy/chelper"/* 2>/dev/null || true
       touch -d "2026-01-02 00:00:00 UTC" "$ROOT/opt/k2-openklipper/klippy/chelper/c_helper.so"
     fi
-    # Convenience symlinks for static Rust helpers & daemons
-    for bin_rel in k2cam/k2cam k2busd/k2busd k2gcode/k2gcode k2pa/k2pa k2raker/k2raker k2vision/k2vision; do
+    # Convenience symlinks for multi-call static Rust k2bin & daemons
+    for bin_rel in k2bin/k2bin k2cam/k2cam k2busd/k2busd k2gcode/k2gcode k2pa/k2pa k2raker/k2raker k2vision/k2vision; do
       if [ -x "$ROOT/opt/k2-openklipper/$bin_rel" ]; then
         bname=$(basename "$bin_rel")
         ln -sfn "/opt/k2-openklipper/$bin_rel" "$ROOT/usr/bin/$bname"
@@ -410,13 +415,7 @@ PY
     install -Dm755 "${osDir}/bin/k2-v4l-hotplug" "$ROOT/usr/libexec/k2-v4l-hotplug"
     install -Dm755 "${osDir}/bin/k2-usb-mount" "$ROOT/usr/libexec/k2-usb-mount"
     install -Dm755 "${osDir}/bin/storage-links.sh" "$ROOT/usr/libexec/storage-links.sh"
-    install -Dm755 "${osDir}/bin/seed-k2cam-webcam" "$ROOT/usr/libexec/seed-k2cam-webcam"
     install -Dm755 "${osDir}/bin/get_sn_mac.sh" "$ROOT/usr/bin/get_sn_mac.sh"
-
-    # Moonraker sudo / shutdown / systemd-detect-virt shims
-    install -Dm755 "${osDir}/bin/sudo" "$ROOT/usr/bin/sudo"
-    install -Dm755 "${osDir}/bin/shutdown" "$ROOT/usr/bin/shutdown"
-    install -Dm755 "${osDir}/bin/systemd-detect-virt" "$ROOT/usr/bin/systemd-detect-virt"
 
     # Default Moonraker config & HelixScreen platform hooks/templates
     install -Dm644 "${osDir}/etc/moonraker.conf" "$ROOT/etc/moonraker.conf"
@@ -428,30 +427,6 @@ PY
     cp -a "${osDir}/s6/services/." "$ROOT/etc/s6/services/"
     chmod -R u+w "$ROOT/etc/s6"
     chmod 755 "$ROOT"/etc/s6/services/*/run
-
-    # nginx config + mime.types
-    install -Dm644 "${osDir}/etc/nginx.conf" "$ROOT/etc/nginx/nginx.conf"
-    if [ -f "${nginxLean}/conf/mime.types" ]; then
-      install -Dm644 "${nginxLean}/conf/mime.types" "$ROOT/etc/nginx/mime.types"
-    else
-      cat <<'EOF' > "$ROOT/etc/nginx/mime.types"
-types {
-    text/html                             html htm;
-    text/css                              css;
-    text/plain                            txt;
-    application/javascript                js mjs;
-    application/json                      json;
-    image/png                             png;
-    image/jpeg                            jpg jpeg;
-    image/svg+xml                         svg svgz;
-    image/x-icon                          ico;
-    image/webp                            webp;
-    font/woff                             woff;
-    font/woff2                            woff2;
-    application/wasm                      wasm;
-}
-EOF
-    fi
 
     # Base /etc system files
     cat <<'EOF' > "$ROOT/etc/os-release"
@@ -572,18 +547,87 @@ EOF
       chmod 600 "$ROOT/etc/dropbear/authorized_keys"
     ''}
 
-    # 6. Pre-pack ELF ABI & dynamic linker verification (every key binary must be ARMv7
-    #    and have its PT_INTERP / NEEDED libraries present inside $ROOT!)
+    # 6. Deterministic /nix/store mark-and-sweep GC + comprehensive ELF DT_NEEDED & shebang verification
     python3 - "$ROOT" <<'PY'
-import os, subprocess, sys
-root = sys.argv[1]
+import os, re, shutil, subprocess, sys
+root = os.path.abspath(sys.argv[1])
+
+# 6a. Sweep /nix/store/* entries with zero transitive incoming references from $ROOT
+store_root = os.path.join(root, "nix", "store")
+store_entries = {
+    name for name in os.listdir(store_root)
+    if os.path.lexists(os.path.join(store_root, name))
+}
+hash_to_entry = {}
+for name in store_entries:
+    if len(name) > 33 and name[32] == "-":
+        hash_to_entry[name[:32].encode("ascii")] = name
+
+hash_re = re.compile(rb"/nix/store/([a-z0-9]{32})-")
+
+def scan_tree_hashes(start_path, skip_store=False):
+    found = set()
+    nix_dir = os.path.join(root, "nix")
+    for dp, dns, fns in os.walk(start_path):
+        if skip_store and os.path.abspath(dp) == nix_dir:
+            dns[:] = [d for d in dns if d != "store"]
+        for d in list(dns):
+            p = os.path.join(dp, d)
+            if os.path.islink(p):
+                for h in hash_re.findall(os.readlink(p).encode("utf-8", "surrogateescape")):
+                    if h in hash_to_entry:
+                        found.add(hash_to_entry[h])
+        for fn in fns:
+            p = os.path.join(dp, fn)
+            if os.path.islink(p):
+                for h in hash_re.findall(os.readlink(p).encode("utf-8", "surrogateescape")):
+                    if h in hash_to_entry:
+                        found.add(hash_to_entry[h])
+            elif os.path.isfile(p):
+                with open(p, "rb") as fh:
+                    data = fh.read()
+                for h in hash_re.findall(data):
+                    if h in hash_to_entry:
+                        found.add(hash_to_entry[h])
+    return found
+
+reachable = scan_tree_hashes(root, skip_store=True)
+queue = sorted(reachable)
+while queue:
+    cur = queue.pop()
+    cur_path = os.path.join(store_root, cur)
+    if os.path.islink(cur_path):
+        refs = {
+            hash_to_entry[h]
+            for h in hash_re.findall(os.readlink(cur_path).encode("utf-8", "surrogateescape"))
+            if h in hash_to_entry
+        }
+    elif os.path.isfile(cur_path):
+        with open(cur_path, "rb") as fh:
+            refs = {hash_to_entry[h] for h in hash_re.findall(fh.read()) if h in hash_to_entry}
+    else:
+        refs = scan_tree_hashes(cur_path, skip_store=False)
+    for nxt in sorted(refs - reachable):
+        reachable.add(nxt)
+        queue.append(nxt)
+
+unreferenced = sorted(store_entries - reachable)
+for dead in unreferenced:
+    dead_path = os.path.join(store_root, dead)
+    if os.path.islink(dead_path) or os.path.isfile(dead_path):
+        os.unlink(dead_path)
+    else:
+        shutil.rmtree(dead_path)
+    print(f"GC swept unreferenced /nix/store/{dead}")
+print(f"Store GC kept {len(reachable)} paths, swept {len(unreferenced)} unreferenced paths.")
+
+# 6b. Verify required entrypoints, /lib ABI, EVERY ELF's PT_INTERP + DT_NEEDED, and EVERY executable shebang
 check_bins = [
     "bin/busybox",
     "bin/s6-svscan",
     "bin/s6-supervise",
     "usr/bin/systemctl",
     "usr/sbin/dropbear",
-    "usr/sbin/nginx",
     "usr/sbin/wpa_supplicant",
     "usr/sbin/iw",
     "sbin/e2fsck",
@@ -592,6 +636,7 @@ check_bins = [
     "opt/k2-openklipper/klippy/chelper/c_helper.so",
     "opt/k2-openklipper/k2fast/libk2fast.so",
     "opt/k2-openklipper/k2prtouch/libk2prtouch.so",
+    "opt/k2-openklipper/k2bin/k2bin",
     "opt/k2-openklipper/k2cam/k2cam",
     "opt/k2-openklipper/k2busd/k2busd",
     "opt/k2-openklipper/k2gcode/k2gcode",
@@ -601,9 +646,10 @@ check_bins = [
     "opt/helixscreen/bin/helix-screen",
     "opt/helixscreen/bin/helix-splash",
 ]
+
 def resolve_in_root(p):
-    cur = p
-    for _ in range(16):
+    cur = p if p.startswith("/") else ("/" + p)
+    for _ in range(24):
         full = os.path.join(root, cur.lstrip("/"))
         if os.path.islink(full):
             t = os.readlink(full)
@@ -619,21 +665,89 @@ for rel in check_bins:
     fp = resolve_in_root("/" + rel)
     if not os.path.isfile(fp):
         sys.exit(f"ERROR: required binary missing from rootfs: /{rel} -> {fp}")
-    out = subprocess.check_output(["readelf", "-h", "-l", fp], text=True)
-    if "ELF32" not in out or "ARM" not in out:
-        sys.exit(f"ERROR: /{rel} is not ARM ELF32!")
-    for line in out.splitlines():
-        if "Requesting program interpreter:" in line:
-            interp = line.split(":", 1)[1].strip().rstrip("]")
-            ip = resolve_in_root(interp)
-            if not os.path.isfile(ip):
-                sys.exit(f"ERROR: /{rel} interpreter {interp} missing in rootfs!")
+
 # Verify standard /lib loader + C++ runtime for prebuilt HelixScreen
 for req_lib in ("ld-linux-armhf.so.3", "libc.so.6", "libm.so.6", "libpthread.so.0", "libstdc++.so.6", "libgcc_s.so.1"):
     lp = resolve_in_root("/lib/" + req_lib)
     if not os.path.isfile(lp):
         sys.exit(f"ERROR: required /lib/{req_lib} missing for HelixScreen ABI compatibility!")
-print(f"Verified {len(check_bins)} ARMv7 ELF binaries + /lib glibc/libstdc++ ABI.")
+
+needed_re = re.compile(r"\(NEEDED\)\s+Shared library:\s+\[([^\]]+)\]")
+rpath_re = re.compile(r"\((?:RUNPATH|RPATH)\)\s+Library r(?:un)?path:\s+\[([^\]]+)\]")
+path_dirs = ("/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin")
+elf_count = 0
+script_count = 0
+
+for dp, _dns, fns in os.walk(root):
+    vdir = "/" + os.path.relpath(dp, root)
+    if vdir == "/.":
+        vdir = "/"
+    for fn in fns:
+        full = os.path.join(dp, fn)
+        if os.path.islink(full) or not os.path.isfile(full):
+            continue
+        vpath = os.path.join(vdir, fn)
+        st = os.stat(full)
+        with open(full, "rb") as fh:
+            head = fh.read(160)
+        if head.startswith(b"\x7fELF"):
+            elf_count += 1
+            out = subprocess.check_output(["readelf", "-h", "-l", "-d", full], text=True)
+            if "ELF32" not in out or "ARM" not in out:
+                sys.exit(f"ERROR: {vpath} is not ARM ELF32!")
+            for line in out.splitlines():
+                if "Requesting program interpreter:" in line:
+                    interp = line.split(":", 1)[1].strip().rstrip("]")
+                    ip = resolve_in_root(interp)
+                    if not os.path.isfile(ip):
+                        sys.exit(f"ERROR: {vpath} interpreter {interp} missing in rootfs!")
+            search_dirs = []
+            for rp_raw in rpath_re.findall(out):
+                for entry in rp_raw.split(":"):
+                    if not entry:
+                        continue
+                    expanded = entry.replace("''${ORIGIN}", vdir).replace("$ORIGIN", vdir)
+                    search_dirs.append(expanded)
+            search_dirs.extend(["/lib", "/usr/lib"])
+            for soname in needed_re.findall(out):
+                found = False
+                for sdir in search_dirs:
+                    cand = resolve_in_root(os.path.join(sdir, soname))
+                    if os.path.isfile(cand):
+                        found = True
+                        break
+                if not found:
+                    sys.exit(f"ERROR: {vpath} missing DT_NEEDED {soname} (searched {search_dirs})!")
+        elif (st.st_mode & 0o111) and head.startswith(b"#!"):
+            script_count += 1
+            first = head.splitlines()[0][2:].decode("utf-8", "replace").strip()
+            parts = first.split()
+            if not parts or not parts[0].startswith("/"):
+                sys.exit(f"ERROR: {vpath} has invalid shebang '#!{first}'!")
+            ip = resolve_in_root(parts[0])
+            if not os.path.isfile(ip) or not (os.stat(ip).st_mode & 0o111):
+                sys.exit(f"ERROR: {vpath} shebang interpreter {parts[0]} missing or non-executable in rootfs!")
+            if os.path.basename(parts[0]) == "env" and len(parts) >= 2:
+                prog = None
+                for tok in parts[1:]:
+                    if tok.startswith("-") or "=" in tok:
+                        continue
+                    prog = tok
+                    break
+                if prog:
+                    if prog.startswith("/"):
+                        pp = resolve_in_root(prog)
+                        if not os.path.isfile(pp) or not (os.stat(pp).st_mode & 0o111):
+                            sys.exit(f"ERROR: {vpath} env target {prog} missing in rootfs!")
+                    else:
+                        if not any(
+                            os.path.isfile(resolve_in_root(os.path.join(pd, prog)))
+                            and (os.stat(resolve_in_root(os.path.join(pd, prog))).st_mode & 0o111)
+                            for pd in path_dirs
+                        ):
+                            sys.exit(f"ERROR: {vpath} env target '{prog}' not found in rootfs PATH!")
+
+print(f"Verified {elf_count} ARMv7 ELFs (all DT_NEEDED + PT_INTERP) and {script_count} executable script shebangs.")
 PY
 
     # 7. Build zstd-compressed SquashFS (128 KiB blocks for fast cold random reads, level 19)

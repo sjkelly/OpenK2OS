@@ -53,7 +53,7 @@ mount -t tmpfs -o mode=1777,nosuid,nodev,size=128M tmpfs /tmp 2>/dev/null || tru
 mount -t cgroup2 -o nsdelegate,memory_recursiveprot cgroup2 /sys/fs/cgroup 2>/dev/null \
     || mount -t cgroup2 cgroup2 /sys/fs/cgroup 2>/dev/null || true
 
-mkdir -p /run/lock /run/log /run/log/nginx /run/nginx /run/service /run/resolv /run/wpa_supplicant/client /tmp/okl-logs
+mkdir -p /run/lock /run/log /run/service /run/resolv /run/wpa_supplicant/client /tmp/okl-logs
 # /var symlinks to /run, so /run/run -> . ensures /var/run resolves cleanly to /run
 ln -sfn . /run/run
 chmod 1777 /tmp /tmp/okl-logs

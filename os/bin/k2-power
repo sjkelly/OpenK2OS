@@ -14,7 +14,7 @@ done
 if [ "$FORCE" = 0 ] && [ -d /run/service ]; then
     echo "[k2os] Stopping services for ${ACTION}..." > /dev/kmsg 2>/dev/null || true
     # Stop user-facing daemons cleanly first (keep getty/dropbear until the end)
-    for svc in helixscreen klipper moonraker k2cam k2busd nginx ntpd net-wlan0 net-eth0; do
+    for svc in helixscreen klipper moonraker k2cam k2busd ntpd net-wlan0 net-eth0; do
         if [ -d "/run/service/$svc" ] && command -v s6-svc >/dev/null 2>&1; then
             s6-svc -d "/run/service/$svc" 2>/dev/null || true
         fi

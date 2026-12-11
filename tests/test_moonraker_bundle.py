@@ -22,7 +22,8 @@ def _resolve_k2raker_bin() -> pathlib.Path | None:
             continue
         p = pathlib.Path(cand)
         if p.is_file() and os.access(p, os.X_OK):
-            return p.resolve()
+            # Preserve symlink path (argv[0] == ".../k2raker") for multi-call k2bin dispatch!
+            return p.absolute()
     return None
 
 
@@ -34,6 +35,7 @@ class MoonrakerBundleTest(unittest.TestCase):
         text = svc.read_text(encoding="utf-8")
         self.assertIn('"$BUNDLE/k2raker/k2raker"', text)
         self.assertNotIn("moonraker.py", text)
+        self.assertNotIn("seed-k2cam-webcam", text)
         self.assertIn("taskset 0x1", text)
         self.assertIn("cp /etc/moonraker.conf", text)
 

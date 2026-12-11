@@ -1,10 +1,10 @@
 # CFS slot filament records and filament library for the K2 open stack.
 #
 # Stores what is loaded in each CFS slot and a library of user filament
-# profiles in a JSON file, exposes both through get_status for Moonraker
-# clients (Mainsail/Fluidd panels, the K2 Companion app), publishes the slots
-# to Moonraker's lane_data namespace so OrcaSlicer can sync them, applies a
-# slot's pressure advance when it is armed for a print, and keeps the
+# profiles in a JSON file, exposes both (plus OrcaSlicer's 'lanes' map) through
+# get_status for Moonraker/k2raker clients over /tmp/klippy_uds (with optional
+# legacy HTTP lane_data publishing if moonraker_url is explicitly configured),
+# applies a slot's pressure advance when it is armed for a print, and keeps the
 # button-driven prompt editor for UIs without the CFS panel.
 #
 # Copyright (C) 2026 Grant Harkness (Hark Tech)
@@ -145,8 +145,8 @@ class HarkCfsSlots:
             '/mnt/UDISK/printer_data_mainline/config/hark_cfs_slots.json')
         self.creality_dir = config.get(
             'creality_dir', '/mnt/UDISK/creality/userdata/box')
-        self.moonraker_url = config.get(
-            'moonraker_url', 'http://127.0.0.1:7126').rstrip('/')
+        self.moonraker_url = (
+            config.get('moonraker_url', '') or '').strip().rstrip('/')
         self.materials = []
         self.library = {}
         self.slots = {}
@@ -301,6 +301,7 @@ class HarkCfsSlots:
         # 'materials' list is therefore sent once.
         tools = self.tool_slots(eventtime)
         return {'slots': {k: dict(v) for k, v in self.slots.items()},
+                'lanes': self._lane_values(),
                 'library': [dict(f) for f in self.library.values()],
                 'revision': self.revision, 'materials': self.materials,
                 # the slot each tool prints from now ('' = it cannot print)
@@ -552,11 +553,12 @@ class HarkCfsSlots:
         return ''
 
     def _publish_lanes(self, *args):
-        # Moonraker's lane_data namespace is read by OrcaSlicer's Klipper
-        # agent. Post from a thread so Klipper's reactor never waits on HTTP.
-        # One thread at a time, always sending the newest lanes: two posters
-        # racing at start-up (CFS not found yet, then found) once left the
-        # older, empty lanes in Moonraker.
+        # By default (moonraker_url == ''), k2raker mirrors get_status()['lanes']
+        # directly into Moonraker's lane_data namespace over /tmp/klippy_uds with
+        # zero HTTP threads on CPU1. Keep the legacy HTTP poster only when
+        # moonraker_url is explicitly configured non-empty.
+        if not getattr(self, 'moonraker_url', ''):
+            return
         with self._lanes_lock:
             self._lanes_pending = self._lane_values()
             if self._lanes_thread is not None:

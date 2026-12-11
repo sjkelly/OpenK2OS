@@ -1,17 +1,20 @@
 #!/usr/bin/env python3
 """End-to-end QEMU ARMv7 (Cortex-A7, 2 CPU, 512 MiB) boot & integration test
 for K2-OpenKlipper Phase 3 OS (Nix-built zstd SquashFS + s6-svscan + Klipper +
-Moonraker v0.9.3 + Hark Mainsail/nginx + Dropbear SSH + k2cam/k2busd/k2pa/k2vision).
+k2raker Moonraker API 1.4.0 / Hark Mainsail UI & /webcam/ proxy + Dropbear SSH +
+multi-call k2bin: k2cam/k2busd/k2gcode/k2pa/k2raker/k2vision).
 
 Boots the EXACT rootfs-k2plus.sqfs image under Linux 6.18.64 with virtual
 rootfs_data (/overlay) and UDISK (/mnt/UDISK) ext4 disks, verifies 15+ live
-system assertions (including real SSH key login, HTTP Mainsail + Moonraker
-requests over QEMU user-net port-forwards, Klipper Python 3.12 + c_helper.so
-load, s6 crash respawn, U-Boot fw_printenv/fw_setenv, Phase 1 overlay isolation
-& migration, and persistence across a clean reboot).
+system assertions (including real SSH key login, HTTP Mainsail + gzip + SPA +
+/webcam/ proxy + Moonraker requests over QEMU user-net port-forwards on
+:7126/:4409/:4408, trimmed Klipper Python 3.12 + c_helper.so load, BusyBox ip
+policy routing, s6 crash respawn, U-Boot fw_printenv/fw_setenv, Phase 1 overlay
+isolation & migration, and persistence across a clean reboot).
 """
 
 import argparse
+import gzip
 import json
 import os
 import pty
@@ -23,6 +26,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -157,6 +161,22 @@ class QemuSession:
             self.log_fh.close()
 
 
+def http_request(
+    url: str,
+    method: str = "GET",
+    headers: dict[str, str] | None = None,
+    timeout: float = 5.0,
+) -> tuple[int, dict[str, str], bytes]:
+    req = urllib.request.Request(url, headers=headers or {}, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            hdrs = {k.lower(): v for k, v in resp.headers.items()}
+            return resp.status, hdrs, resp.read()
+    except urllib.error.HTTPError as e:
+        hdrs = {k.lower(): v for k, v in e.headers.items()} if e.headers else {}
+        return e.code, hdrs, e.read()
+
+
 def http_get(url: str, timeout: float = 5.0) -> tuple[int, str]:
     with urllib.request.urlopen(url, timeout=timeout) as resp:
         return resp.status, resp.read().decode("utf-8", errors="replace")
@@ -183,6 +203,7 @@ def build_qemu_cmd(
     ssh_port: int,
     moonraker_port: int,
     mainsail_port: int,
+    mainsail_alt_port: int,
     interactive: bool = False,
 ) -> list[str]:
     # Note: QEMU -M virt probes virtio-mmio slots in reverse CLI order on Linux,
@@ -218,7 +239,8 @@ def build_qemu_cmd(
             f"user,id=n0,"
             f"hostfwd=tcp:127.0.0.1:{ssh_port}-:22,"
             f"hostfwd=tcp:127.0.0.1:{moonraker_port}-:7126,"
-            f"hostfwd=tcp:127.0.0.1:{mainsail_port}-:4409"
+            f"hostfwd=tcp:127.0.0.1:{mainsail_port}-:4409,"
+            f"hostfwd=tcp:127.0.0.1:{mainsail_alt_port}-:4408"
         ),
         "-device", "virtio-net-device,netdev=n0",
         "-object", "rng-random,id=rng0,filename=/dev/urandom",
@@ -312,6 +334,7 @@ def run_suite(args: argparse.Namespace) -> int:
         ssh_port = pick_free_port()
         moonraker_port = pick_free_port()
         mainsail_port = pick_free_port()
+        mainsail_alt_port = pick_free_port()
 
         qemu_cmd = build_qemu_cmd(
             args.qemu,
@@ -322,14 +345,16 @@ def run_suite(args: argparse.Namespace) -> int:
             ssh_port,
             moonraker_port,
             mainsail_port,
+            mainsail_alt_port,
             interactive=args.interactive,
         )
 
         if args.interactive:
             print(f"Interactive QEMU session:")
-            print(f"  Mainsail:  http://127.0.0.1:{mainsail_port}/")
-            print(f"  Moonraker: http://127.0.0.1:{moonraker_port}/server/info")
-            print(f"  SSH:       ssh -i {ssh_key} -p {ssh_port} root@127.0.0.1")
+            print(f"  Mainsail (:4409): http://127.0.0.1:{mainsail_port}/")
+            print(f"  Mainsail (:4408): http://127.0.0.1:{mainsail_alt_port}/")
+            print(f"  Moonraker:        http://127.0.0.1:{moonraker_port}/server/info")
+            print(f"  SSH:              ssh -i {ssh_key} -p {ssh_port} root@127.0.0.1")
             print("Press Ctrl-A X to exit QEMU.")
             return subprocess.run(qemu_cmd).returncode
 
@@ -417,17 +442,27 @@ def run_suite(args: argparse.Namespace) -> int:
                 got_ip = ""
                 while time.monotonic() < deadline:
                     rc, out = vm.run_cmd(
-                        "ip -4 addr show dev eth0 && ip -json -det address >/dev/null && "
-                        "echo IP_JSON_OK && cat /etc/resolv.conf"
+                        "readlink -f /bin/ip && "
+                        "ip -4 -o addr show dev eth0 && "
+                        "echo '---RULES---' && ip rule list && "
+                        "echo '---TABLE100---' && ip route show table 100 && "
+                        "echo '---RESOLV---' && cat /etc/resolv.conf"
                     )
-                    if rc == 0 and "10.0.2.15" in out and "IP_JSON_OK" in out:
+                    if (
+                        rc == 0
+                        and "10.0.2.15" in out
+                        and "lookup 100" in out
+                        and "dev eth0" in out.split("---TABLE100---", 1)[-1]
+                    ):
                         got_ip = out
                         break
                     time.sleep(1.0)
+                assert_in("BusyBox ip applet", "busybox", got_ip)
                 assert_in("eth0 DHCP IP", "10.0.2.15", got_ip)
+                assert_in("policy routing ip rule table 100", "lookup 100", got_ip)
                 assert_in("resolv.conf populated", "nameserver", got_ip)
 
-            check("eth0 DHCP lease (10.0.2.15) + /etc/resolv.conf via udhcpc", t_network_and_dhcp)
+            check("eth0 DHCP lease + BusyBox ip policy routing (table 100) + /etc/resolv.conf", t_network_and_dhcp)
 
             def t_dropbear_ssh():
                 # Verify real end-to-end SSH connection from host using the migrated ed25519 key!
@@ -463,26 +498,76 @@ def run_suite(args: argparse.Namespace) -> int:
 
             check("Dropbear SSH key-only login over QEMU hostfwd (:22)", t_dropbear_ssh)
 
-            def t_nginx_mainsail():
-                status, body = wait_http(f"http://127.0.0.1:{mainsail_port}/", timeout=30.0)
-                assert_eq("Mainsail HTTP 200", status, 200)
-                assert_in("Mainsail HTML doctype", "<!doctype html>", body.lower())
-                assert_in("Mainsail title", "<title>Mainsail</title>", body)
+            def t_k2raker_mainsail_and_webcam():
+                rc_ng, out_ng = vm.run_cmd(
+                    "! test -e /etc/s6/services/nginx && ! test -e /usr/sbin/nginx && echo NO_NGINX_OK"
+                )
+                assert_eq("nginx retired check rc", rc_ng, 0)
+                assert_in("nginx absent from rootfs", "NO_NGINX_OK", out_ng)
 
-            check("nginx serving Hark Mainsail on :4409 (HTTP 200)", t_nginx_mainsail)
+                for guest_port, host_port in ((4409, mainsail_port), (4408, mainsail_alt_port)):
+                    status, body = wait_http(f"http://127.0.0.1:{host_port}/", timeout=35.0)
+                    assert_eq(f"Mainsail :{guest_port} HTTP 200", status, 200)
+                    assert_in(f"Mainsail :{guest_port} HTML doctype", "<!doctype html>", body.lower())
+                    assert_in(f"Mainsail :{guest_port} title", "<title>Mainsail</title>", body)
+
+                    # Pre-compressed .gz static serving + Cache-Control: no-store on /index.html
+                    gz_st, gz_hdrs, gz_raw = http_request(
+                        f"http://127.0.0.1:{host_port}/index.html",
+                        headers={"Accept-Encoding": "gzip"},
+                    )
+                    assert_eq(f":{guest_port} gzip /index.html 200", gz_st, 200)
+                    assert_eq(f":{guest_port} Content-Encoding gzip", gz_hdrs.get("content-encoding", "").lower(), "gzip")
+                    assert_in(f":{guest_port} /index.html no-store", "no-store", gz_hdrs.get("cache-control", "").lower())
+                    gz_html = gzip.decompress(gz_raw).decode("utf-8", errors="replace")
+                    assert_in(f":{guest_port} decompressed Mainsail title", "<title>Mainsail</title>", gz_html)
+
+                    rel_st, rel_hdrs, rel_raw = http_request(
+                        f"http://127.0.0.1:{host_port}/release_info.json",
+                        headers={"Accept-Encoding": "gzip"},
+                    )
+                    assert_eq(f":{guest_port} gzip release_info.json 200", rel_st, 200)
+                    assert_eq(f":{guest_port} release_info gzip", rel_hdrs.get("content-encoding", "").lower(), "gzip")
+                    rel_json = json.loads(gzip.decompress(rel_raw).decode("utf-8"))
+                    assert_in(f":{guest_port} release_info project_name", "mainsail", str(rel_json).lower())
+
+                    # SPA route fallback (/files -> index.html) vs missing static asset (-> 404)
+                    spa_st, _, spa_raw = http_request(
+                        f"http://127.0.0.1:{host_port}/files",
+                        headers={"Accept": "text/html"},
+                    )
+                    assert_eq(f":{guest_port} SPA /files HTTP 200", spa_st, 200)
+                    assert_in(f":{guest_port} SPA /files title", "<title>Mainsail</title>", spa_raw.decode("utf-8", errors="replace"))
+
+                    miss_st, _, _ = http_request(f"http://127.0.0.1:{host_port}/assets/nonexistent-404.js")
+                    assert_eq(f":{guest_port} missing asset HTTP 404", miss_st, 404)
+
+                # Verify /webcam/ reverse proxy on :4409 & :4408 reaches k2cam (:8080)
+                for guest_port, host_port in ((4409, mainsail_port), (4408, mainsail_alt_port)):
+                    wc_st, _, wc_raw = http_request(f"http://127.0.0.1:{host_port}/webcam/")
+                    assert_eq(f":{guest_port} /webcam/ proxy HTTP 200", wc_st, 200)
+                    assert_in(f":{guest_port} /webcam/ HTML", "<html", wc_raw.decode("utf-8", errors="replace").lower())
+                    opt_st, _, _ = http_request(
+                        f"http://127.0.0.1:{host_port}/webcam/whep",
+                        method="OPTIONS",
+                    )
+                    assert_eq(f":{guest_port} OPTIONS /webcam/whep 204", opt_st, 204)
+
+            check("k2raker serving Mainsail (:4409 & :4408) + .gz + SPA + /webcam/ proxy (no nginx)", t_k2raker_mainsail_and_webcam)
 
             def t_moonraker_api():
                 status, body = wait_http(f"http://127.0.0.1:{moonraker_port}/server/info", timeout=45.0)
-                assert_eq("Moonraker direct HTTP 200", status, 200)
+                assert_eq("Moonraker :7126 HTTP 200", status, 200)
                 data = json.loads(body)["result"]
                 assert_eq("Moonraker API version 1.4.0", data["api_version"][:2], [1, 4])
                 assert_eq("Moonraker zero failed_components", data.get("failed_components", []), [])
                 assert_eq("Moonraker zero warnings", data.get("warnings", []), [])
-                # Also verify reverse proxy through nginx :4409/server/info!
-                p_status, p_body = wait_http(f"http://127.0.0.1:{mainsail_port}/server/info", timeout=10.0)
-                assert_eq("Moonraker via nginx HTTP 200", p_status, 200)
-                assert_eq("Proxied API matches", json.loads(p_body)["result"]["api_version"], data["api_version"])
-                # Verify first-boot seed-k2cam-webcam registered "K2 Chamber" (/webcam/)
+                # Verify /server/info directly on k2raker UI listeners :4409 and :4408
+                for label, hport in ((":4409", mainsail_port), (":4408", mainsail_alt_port)):
+                    p_status, p_body = wait_http(f"http://127.0.0.1:{hport}/server/info", timeout=10.0)
+                    assert_eq(f"Moonraker {label} HTTP 200", p_status, 200)
+                    assert_eq(f"Moonraker {label} API matches", json.loads(p_body)["result"]["api_version"], data["api_version"])
+                # Verify k2raker natively seeded "K2 Chamber" (/webcam/)
                 deadline = time.monotonic() + 15.0
                 cams = []
                 while time.monotonic() < deadline:
@@ -496,21 +581,26 @@ def run_suite(args: argparse.Namespace) -> int:
                 assert_eq("Auto-seeded webcam name", cams[0]["name"], "K2 Chamber")
                 assert_eq("Auto-seeded webcam URL", cams[0]["stream_url"], "/webcam/")
 
-            check("Moonraker v0.9.3 (:7126 + nginx :4409 proxy) API 1.4.0", t_moonraker_api)
+            check("k2raker Moonraker API 1.4.0 (:7126 + :4409 + :4408) + native K2 Chamber webcam", t_moonraker_api)
 
             def t_klipper_python_and_chelper():
                 rc, out = vm.run_cmd(
                     "python3 - <<'PY' && test -S /tmp/klippy_uds && echo UDS_OK\n"
                     "import sys, cffi, greenlet, jinja2, markupsafe, serial\n"
-                    "for mod in ('tornado', 'lmdb', 'zeroconf', 'yaml', 'dbus_next', 'libnacl', 'PIL'):\n"
+                    "for mod in ('tornado', 'lmdb', 'zeroconf', 'yaml', 'dbus_next', 'libnacl', 'PIL', 'sqlite3', 'curses', 'tkinter', 'turtle', 'unittest'):\n"
                     "    ok = False\n"
                     "    try:\n"
                     "        __import__(mod)\n"
                     "    except ImportError:\n"
                     "        ok = True\n"
-                    "    assert ok, f'unexpected Moonraker Python package still present: {mod}'\n"
+                    "    assert ok, f'unexpected pruned Python module still importable: {mod}'\n"
                     "sys.path.insert(0, '/opt/k2-openklipper/klippy')\n"
-                    "import chelper\n"
+                    "import chelper, configfile, gcode, pins, reactor, webhooks\n"
+                    "from extras import (\n"
+                    "    hark_calib, hark_cfs_slots, hark_plr, hark_update,\n"
+                    "    k2_fastpath, k2_motor_bus, k2_nozzle_cam,\n"
+                    "    pa_pressure_log, pa_tester, shaper_calibrate,\n"
+                    ")\n"
                     "ffi, lib = chelper.get_ffi()\n"
                     "tq = lib.trapq_alloc()\n"
                     "assert tq != ffi.NULL\n"
@@ -535,22 +625,27 @@ def run_suite(args: argparse.Namespace) -> int:
                 assert_eq("k2raker CPU0 affinity rc", rc3, 0)
                 assert_eq("k2raker pinned to CPU0", mr_aff.strip(), "0")
 
-            check("Lean Klipper Python 3.12 + c_helper.so FFI + /tmp/klippy_uds + CPU1/CPU0 pins", t_klipper_python_and_chelper)
+            check("Trimmed Klipper Python 3.12 + k2-extras imports + c_helper.so FFI + CPU1/CPU0 pins", t_klipper_python_and_chelper)
 
             def t_rust_helpers_and_k2cam():
                 rc, out = vm.run_cmd(
+                    "/usr/bin/k2bin --version >/dev/null && /usr/bin/k2bin --list | grep -qx 'k2raker' && echo BIN_OK:k2bin && "
                     "(/usr/bin/k2cam --help 2>&1 || true) | grep -q 'usage: k2cam' && echo BIN_OK:k2cam && "
                     "for b in k2busd k2gcode k2pa k2raker k2vision preprocess-cancellation; do "
                     "/usr/bin/$b --version >/dev/null 2>&1 || exit 1; "
                     "echo \"BIN_OK:$b\"; done && "
+                    "for b in k2busd k2cam k2gcode k2pa k2raker k2vision; do "
+                    "[ \"$(readlink -f /opt/k2-openklipper/$b/$b)\" = /opt/k2-openklipper/k2bin/k2bin ] || exit 1; "
+                    "done && echo MULTICALL_SYMLINKS_OK && "
                     "s6-svstat /run/service/k2cam"
                 )
                 assert_eq("Rust bins rc", rc, 0)
-                for b in ("k2cam", "k2busd", "k2gcode", "k2pa", "k2raker", "k2vision", "preprocess-cancellation"):
+                for b in ("k2bin", "k2cam", "k2busd", "k2gcode", "k2pa", "k2raker", "k2vision", "preprocess-cancellation"):
                     assert_in(f"{b} runs on ARMv7", f"BIN_OK:{b}", out)
+                assert_in("all 6 applets symlink to k2bin", "MULTICALL_SYMLINKS_OK", out)
                 assert_in("k2cam supervised up", "up (pid", out)
 
-            check("All 6 static ARMv7 Rust binaries execute + k2cam supervised", t_rust_helpers_and_k2cam)
+            check("Multi-call ARMv7 k2bin (all 7 entrypoints + preprocess-cancellation) + k2cam supervised", t_rust_helpers_and_k2cam)
 
             def t_tier1_tier2_rust_accelerators():
                 rc, out = vm.run_cmd(

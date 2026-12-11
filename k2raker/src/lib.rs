@@ -215,3 +215,281 @@ impl Drop for StopPipe {
         }
     }
 }
+
+const DEFAULT_DATAPATH: &str = "/mnt/UDISK/printer_data_mainline";
+
+static CLI_STOP_FLAG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static CLI_STOP_PIPE_WR: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+extern "C" fn handle_cli_signal(_sig: libc::c_int) {
+    CLI_STOP_FLAG.store(true, std::sync::atomic::Ordering::SeqCst);
+    let fd = CLI_STOP_PIPE_WR.load(std::sync::atomic::Ordering::SeqCst);
+    if fd >= 0 {
+        let b = 1u8;
+        unsafe {
+            libc::write(fd, &b as *const u8 as *const libc::c_void, 1);
+        }
+    }
+}
+
+pub fn version_banner() -> String {
+    format!("k2raker {VERSION} (Moonraker {MOONRAKER_VERSION} API {API_VERSION_STRING})")
+}
+
+pub fn cli_usage() -> &'static str {
+    "k2raker - Static pure-Rust Moonraker API 1.4.0 & Mainsail UI server for Creality K2 OpenKlipper
+
+USAGE:
+  k2raker [OPTIONS]
+
+OPTIONS:
+  -d, --datapath <PATH>         Printer data root directory (default: /mnt/UDISK/printer_data_mainline)
+  -c, --configfile <FILE>       Path to moonraker.conf (default: <datapath>/config/moonraker.conf)
+  -l, --logfile <FILE>          Optional log file path (default: <datapath>/logs/moonraker.log)
+      --ui-root <PATH>          Optional static UI directory (default: /opt/k2-openklipper/mainsail if present)
+      --ui-ports <CSV>          Comma-separated extra UI HTTP/WS ports (default: 4409,4408 when port == 7126)
+      --k2cam-upstream <ADDR>   Upstream k2cam WHEP server for /webcam/* proxy (default: 127.0.0.1:8080)
+  -v, --verbose                 Enable verbose diagnostic logging
+  -V, --version                 Print version information and exit
+  -h, --help                    Print this help message and exit"
+}
+
+struct CliArgs {
+    datapath: std::path::PathBuf,
+    configfile: std::path::PathBuf,
+    logfile: Option<std::path::PathBuf>,
+    ui_root: Option<std::path::PathBuf>,
+    ui_ports: Option<Vec<u16>>,
+    k2cam_upstream: Option<String>,
+    verbose: bool,
+}
+
+fn next_cli_arg<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str, String> {
+    *i += 1;
+    args.get(*i)
+        .map(String::as_str)
+        .ok_or_else(|| format!("missing value for {flag}"))
+}
+
+fn parse_ports_csv(raw: &str) -> Result<Vec<u16>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for part in trimmed.split(',') {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        let port = p
+            .parse::<u16>()
+            .map_err(|_| format!("invalid UI port in --ui-ports: {p:?}"))?;
+        if !out.contains(&port) {
+            out.push(port);
+        }
+    }
+    Ok(out)
+}
+
+fn parse_cli(args: &[String]) -> Result<Option<CliArgs>, String> {
+    let mut datapath: Option<std::path::PathBuf> = None;
+    let mut configfile: Option<std::path::PathBuf> = None;
+    let mut logfile: Option<std::path::PathBuf> = None;
+    let mut ui_root: Option<std::path::PathBuf> = None;
+    let mut ui_ports: Option<Vec<u16>> = None;
+    let mut k2cam_upstream: Option<String> = None;
+    let mut verbose = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            "-h" | "--help" => {
+                println!("{}", cli_usage());
+                return Ok(None);
+            }
+            "-V" | "--version" => {
+                println!("{}", version_banner());
+                return Ok(None);
+            }
+            "-v" | "--verbose" => verbose = true,
+            "-d" | "--datapath" => {
+                datapath = Some(std::path::PathBuf::from(next_cli_arg(args, &mut i, a)?));
+            }
+            "-c" | "--configfile" => {
+                configfile = Some(std::path::PathBuf::from(next_cli_arg(args, &mut i, a)?));
+            }
+            "-l" | "--logfile" => {
+                logfile = Some(std::path::PathBuf::from(next_cli_arg(args, &mut i, a)?));
+            }
+            "--ui-root" => {
+                ui_root = Some(std::path::PathBuf::from(next_cli_arg(args, &mut i, a)?));
+            }
+            "--ui-ports" => {
+                ui_ports = Some(parse_ports_csv(next_cli_arg(args, &mut i, a)?)?);
+            }
+            "--k2cam-upstream" => {
+                k2cam_upstream = Some(next_cli_arg(args, &mut i, a)?.to_string());
+            }
+            other if other.starts_with("--datapath=") => {
+                datapath = Some(std::path::PathBuf::from(&other["--datapath=".len()..]));
+            }
+            other if other.starts_with("--configfile=") => {
+                configfile = Some(std::path::PathBuf::from(&other["--configfile=".len()..]));
+            }
+            other if other.starts_with("--logfile=") => {
+                logfile = Some(std::path::PathBuf::from(&other["--logfile=".len()..]));
+            }
+            other if other.starts_with("--ui-root=") => {
+                ui_root = Some(std::path::PathBuf::from(&other["--ui-root=".len()..]));
+            }
+            other if other.starts_with("--ui-ports=") => {
+                ui_ports = Some(parse_ports_csv(&other["--ui-ports=".len()..])?);
+            }
+            other if other.starts_with("--k2cam-upstream=") => {
+                k2cam_upstream = Some(other["--k2cam-upstream=".len()..].to_string());
+            }
+            other => {
+                return Err(format!("unknown argument {other:?}\n\n{}", cli_usage()));
+            }
+        }
+        i += 1;
+    }
+
+    let dp = datapath.unwrap_or_else(|| std::path::PathBuf::from(DEFAULT_DATAPATH));
+    let cf = configfile.unwrap_or_else(|| dp.join("config").join("moonraker.conf"));
+    Ok(Some(CliArgs {
+        datapath: dp,
+        configfile: cf,
+        logfile,
+        ui_root,
+        ui_ports,
+        k2cam_upstream,
+        verbose,
+    }))
+}
+
+fn log_startup_line(logfile: Option<&std::path::PathBuf>, line: &str) {
+    use std::io::Write as _;
+    eprintln!("{line}");
+    let Some(path) = logfile else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "{line}");
+    }
+}
+
+fn run_cli_with_args(args: Vec<String>) -> Result<(), String> {
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+    }
+
+    let flag_slice = if args.is_empty() { &[][..] } else { &args[1..] };
+    let Some(cli) = parse_cli(flag_slice)? else {
+        return Ok(());
+    };
+
+    CLI_STOP_FLAG.store(false, std::sync::atomic::Ordering::SeqCst);
+    let stop_pipe = StopPipe::new().map_err(|e| format!("failed to create stop pipe: {e}"))?;
+    CLI_STOP_PIPE_WR.store(stop_pipe.write_fd(), std::sync::atomic::Ordering::SeqCst);
+    unsafe {
+        libc::signal(
+            libc::SIGTERM,
+            handle_cli_signal as *const () as libc::sighandler_t,
+        );
+        libc::signal(
+            libc::SIGINT,
+            handle_cli_signal as *const () as libc::sighandler_t,
+        );
+    }
+
+    let mut cfg = rpc::load_config_for_startup(&cli.configfile);
+    if let Some(root) = cli.ui_root {
+        cfg.server.ui_root = Some(root);
+    }
+    if let Some(ports) = cli.ui_ports {
+        cfg.server.ui_ports = Some(ports);
+    }
+    if let Some(up) = cli.k2cam_upstream {
+        cfg.server.k2cam_upstream = up;
+    }
+
+    let all_ports = cfg.server.effective_listen_ports();
+    let mut listeners = Vec::with_capacity(all_ports.len());
+    let mut bound_labels = Vec::with_capacity(all_ports.len());
+
+    // CRITICAL COLD-BOOT FAST PATH:
+    // Bind `:7126` and all UI ports (`:4409`, `:4408`) IMMEDIATELY (< 25 ms from exec!)
+    // BEFORE opening SQLite/JSON DB, scanning metadata, or connecting `/tmp/klippy_uds`!
+    for &port in &all_ports {
+        let target = format!("{}:{port}", cfg.server.host);
+        let l = http::bind_reuseaddr_listener(&cfg.server.host, port)
+            .map_err(|e| format!("failed to bind {target}: {e}"))?;
+        bound_labels.push(target);
+        listeners.push(l);
+    }
+
+    let effective_log = cli
+        .logfile
+        .clone()
+        .or_else(|| Some(cli.datapath.join("logs").join("moonraker.log")));
+    log_startup_line(
+        effective_log.as_ref(),
+        &format!(
+            "{}: listening on {} (datapath={}, config={})",
+            version_banner(),
+            bound_labels.join(", "),
+            cli.datapath.display(),
+            cli.configfile.display(),
+        ),
+    );
+
+    let router = rpc::AppRouter::new(rpc::AppOptions::for_daemon(cli.datapath.clone(), cfg))
+        .map_err(|e| format!("failed to initialize k2raker subsystems: {e}"))?;
+
+    if cli.verbose {
+        log_startup_line(
+            effective_log.as_ref(),
+            &format!(
+                "k2raker: initialized roots={:?}",
+                router.files.registered_directories()
+            ),
+        );
+    }
+
+    let stop_arc = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let app: Arc<dyn http::HttpApp> = Arc::clone(&router) as Arc<dyn http::HttpApp>;
+    let serve_res = http::serve_http_multi(
+        listeners,
+        app,
+        stop_pipe.read_fd(),
+        Arc::clone(&stop_arc),
+    );
+
+    CLI_STOP_PIPE_WR.store(-1, std::sync::atomic::Ordering::SeqCst);
+    router.shutdown();
+    log_startup_line(effective_log.as_ref(), "k2raker: shutdown complete");
+
+    serve_res.map_err(|e| e.to_string())
+}
+
+/// Multi-call library CLI entrypoint (`args[0]` is the invoked program/applet name).
+pub fn cli_main_args(args: Vec<String>) -> i32 {
+    match run_cli_with_args(args) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("k2raker: {e}");
+            1
+        }
+    }
+}
+
+/// Standard CLI entrypoint forwarding `std::env::args().collect()` to [`cli_main_args`].
+pub fn cli_main() -> i32 {
+    cli_main_args(std::env::args().collect())
+}

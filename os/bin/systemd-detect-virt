@@ -1,4 +1,0 @@
-#!/bin/sh
-# Minimal systemd-detect-virt shim for Moonraker systemd_cli on bare-metal OpenWrt.
-echo "none"
-exit 0

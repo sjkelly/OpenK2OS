@@ -51,6 +51,7 @@ const CORE_HOST_OBJECTS: &[&str] = &[
     "gcode_move",
     "exclude_object",
     "pause_resume",
+    "hark_cfs_slots",
 ];
 
 /// Required Klipper objects checked for `/server/info` `missing_klippy_requirements`.
@@ -129,6 +130,9 @@ impl Default for BridgeState {
     }
 }
 
+/// Hook invoked whenever `hark_cfs_slots.lanes` updates over `/tmp/klippy_uds`.
+pub type LanesSyncHook = Arc<dyn Fn(&Map<String, Value>) + Send + Sync>;
+
 /// Multiplexed, non-blocking Klippy Unix Domain Socket bridge.
 pub struct KlippyBridge {
     uds_path: PathBuf,
@@ -136,6 +140,7 @@ pub struct KlippyBridge {
     notify: NotifyFn,
     client_notify: ClientNotifyFn,
     print_stats_hook: RwLock<Option<PrintStatsHook>>,
+    lanes_sync_hook: RwLock<Option<LanesSyncHook>>,
 
     state: RwLock<BridgeState>,
     /// Protects multi-step `objects/subscribe` union recomputation + cache snapshot pruning.
@@ -163,6 +168,18 @@ impl KlippyBridge {
         client_notify: ClientNotifyFn,
         print_stats_hook: Option<PrintStatsHook>,
     ) -> Arc<Self> {
+        Self::new_with_hooks(uds_path, data_store, notify, client_notify, print_stats_hook, None)
+    }
+
+    /// Create and start `KlippyBridge` with optional `print_stats` and `hark_cfs_slots.lanes` hooks.
+    pub fn new_with_hooks(
+        uds_path: PathBuf,
+        data_store: Arc<DataStore>,
+        notify: NotifyFn,
+        client_notify: ClientNotifyFn,
+        print_stats_hook: Option<PrintStatsHook>,
+        lanes_sync_hook: Option<LanesSyncHook>,
+    ) -> Arc<Self> {
         let stop_pipe = StopPipe::new().expect("failed to create KlippyBridge StopPipe");
         let bridge = Arc::new(Self {
             uds_path,
@@ -170,6 +187,7 @@ impl KlippyBridge {
             notify,
             client_notify,
             print_stats_hook: RwLock::new(print_stats_hook),
+            lanes_sync_hook: RwLock::new(lanes_sync_hook),
             state: RwLock::new(BridgeState::default()),
             subscribe_op_lock: Mutex::new(()),
             active_writer: Mutex::new(None),
@@ -200,6 +218,29 @@ impl KlippyBridge {
             .write()
             .unwrap_or_else(|e| e.into_inner());
         *guard = Some(hook);
+    }
+
+    /// Install or replace the `hark_cfs_slots.lanes` sync hook (for `Database` `"lane_data"`).
+    pub fn set_lanes_sync_hook(&self, hook: LanesSyncHook) {
+        {
+            let mut guard = self
+                .lanes_sync_hook
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            *guard = Some(Arc::clone(&hook));
+        }
+        let cached_lanes = {
+            let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+            st.subscription_cache
+                .get("hark_cfs_slots")
+                .and_then(Value::as_object)
+                .and_then(|m| m.get("lanes"))
+                .and_then(Value::as_object)
+                .cloned()
+        };
+        if let Some(lanes) = cached_lanes {
+            hook(&lanes);
+        }
     }
 
     /// Stop background UDS threads and close any open socket cleanly.
@@ -868,6 +909,15 @@ impl KlippyBridge {
 
         self.data_store.update_from_status(status_diff);
 
+        if let Some(lanes) = status_diff
+            .get("hark_cfs_slots")
+            .and_then(Value::as_object)
+            .and_then(|m| m.get("lanes"))
+            .and_then(Value::as_object)
+        {
+            self.invoke_lanes_sync_hook(lanes);
+        }
+
         if let Some(ps) = print_stats_snapshot {
             self.invoke_print_stats_hook(&ps);
         }
@@ -893,6 +943,17 @@ impl KlippyBridge {
             .clone();
         if let Some(hook) = hook_opt {
             hook(print_stats);
+        }
+    }
+
+    fn invoke_lanes_sync_hook(&self, lanes: &Map<String, Value>) {
+        let hook_opt = self
+            .lanes_sync_hook
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(hook) = hook_opt {
+            hook(lanes);
         }
     }
 
@@ -1265,6 +1326,7 @@ fn run_connection_handshake(bridge: &KlippyBridge, eof_rx: &mpsc::Receiver<()>) 
 
     let initial_status_opt = sub_res.get("status").and_then(Value::as_object);
     let mut initial_ps: Option<Value> = None;
+    let mut initial_lanes: Option<Map<String, Value>> = None;
 
     if let Some(initial_status) = initial_status_opt {
         {
@@ -1278,6 +1340,13 @@ fn run_connection_handshake(bridge: &KlippyBridge, eof_rx: &mpsc::Receiver<()>) 
                 }
             }
             initial_ps = st.subscription_cache.get("print_stats").cloned();
+            initial_lanes = st
+                .subscription_cache
+                .get("hark_cfs_slots")
+                .and_then(Value::as_object)
+                .and_then(|m| m.get("lanes"))
+                .and_then(Value::as_object)
+                .cloned();
         }
         bridge
             .data_store
@@ -1285,6 +1354,10 @@ fn run_connection_handshake(bridge: &KlippyBridge, eof_rx: &mpsc::Receiver<()>) 
     }
 
     drop(_op_guard);
+
+    if let Some(ref lanes) = initial_lanes {
+        bridge.invoke_lanes_sync_hook(lanes);
+    }
 
     if let Some(ps) = initial_ps {
         bridge.invoke_print_stats_hook(&ps);

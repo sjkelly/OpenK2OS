@@ -2,8 +2,11 @@
 
 Status at `v0.4.25-alpha.1` (originally developed on K2 `F021`, now also running
 and live-verified on K2 Plus `F008` / `CR0CN240319C13` on **Phase 3 K2-OpenKlipper OS**:
-mainline Linux `6.18.64-k2plus` + minimal ~42 MiB Nix/BusyBox/`s6-svscan` `zstd` SquashFS
-with HelixScreen, `k2busd`, `k2cam` WebRTC, Klipper on isolated CPU1, and Moonraker v0.9.3;
+mainline Linux `6.18.64-k2plus` + **`47.9 MiB`** Nix/BusyBox/`s6-svscan` `zstd` SquashFS
+(`60.6 MiB` USB OTA `.img`) with HelixScreen `v1.1.2`, multi-call static ARMv7 Rust `k2bin`
+(`k2raker` Moonraker `API 1.4.0` serving Hark Mainsail directly on `:4409`/`:4408` without `nginx`,
+`k2cam` WebRTC, `k2busd`, `k2gcode`, `k2pa`, `k2vision`), and Klipper Python `3.12` on isolated
+`CPU1` accelerated by pure-Rust `c_helper.so` (`k2chelper`), `libk2fast.so`, and `libk2prtouch.so`;
 live-verified through full printing with 0 stalls / 0 MCU retransmits and consecutive warm reboots).
 Active feature parity, newly identified gaps, and verification logs are tracked
 in [PARITY-MASTER-PLAN.md](PARITY-MASTER-PLAN.md).

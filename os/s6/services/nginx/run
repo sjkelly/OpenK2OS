@@ -1,7 +1,0 @@
-#!/bin/sh
-set -u
-mkdir -p /tmp/okl-logs
-exec >>/tmp/okl-logs/nginx-svc.log 2>&1
-
-mkdir -p /run/nginx/client_body /run/nginx/proxy /run/nginx/fastcgi /run/nginx/uwsgi /run/nginx/scgi /tmp/okl-logs
-exec taskset 0x1 /usr/sbin/nginx -c /etc/nginx/nginx.conf -g 'daemon off;'

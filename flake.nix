@@ -19,20 +19,21 @@
             overlays = [ (import rust-overlay) ];
           }));
 
-      # Workspace crates cross-compiled into static ARMv7 Cortex-A7 musl binaries
-      # and ARMv7 glibc CFFI shared libraries:
+      # Workspace crates cross-compiled into a single static ARMv7 Cortex-A7 musl
+      # multi-call binary (k2bin) and ARMv7 glibc CFFI shared libraries:
+      #   k2bin     -> Multi-call static ARMv7 musl binary dispatching all 6 tools via argv[0]
       #   k2busd    -> RS485 motor/CFS daemon & background poller (/dev/ttyS5)
       #   k2cam     -> V4L2 H.264 -> WebRTC WHEP camera daemon
       #   k2gcode   -> Streaming G-code object preprocessor & metadata/thumbnail extractor
       #   k2pa      -> PA & Welch FFT input-shaper solver CLI (no NumPy in klippy)
-      #   k2raker   -> Pure-Rust Moonraker API 1.4.0 daemon (HTTP/1.1 + WS + JSON-RPC)
+      #   k2raker   -> Pure-Rust Moonraker API 1.4.0 + Mainsail UI/proxy daemon
       #   k2vision  -> Nozzle-camera capture & optical calibration CLI
       #   k2chelper -> Pure-Rust replacement for Klipper chelper/c_helper.so (.so)
       #   k2fast    -> CPU1 CFFI motion, arc, bed-mesh & lookahead accelerator (.so)
       #   k2prtouch -> CPU1 CFFI PRTouch strain-gauge & LIS2DW accelerator (.so)
       k2RustBinCrates = [ "k2busd" "k2cam" "k2gcode" "k2pa" "k2raker" "k2vision" ];
       k2RustLibCrates = [ "k2chelper" "k2fast" "k2prtouch" ];
-      k2RustCrates = k2RustBinCrates ++ k2RustLibCrates;
+      k2RustCrates = [ "k2bin" ] ++ k2RustBinCrates ++ k2RustLibCrates;
       workspaceVersion = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).workspace.package.version;
 
       mkHelpers = pkgs:
@@ -143,8 +144,8 @@
           fs = pkgs.lib.fileset;
           helpers = mkHelpers pkgs;
 
-          # Build and ABI-verify all 6 static ARMv7 Cortex-A7 musl binaries and
-          # 3 ARMv7 glibc CFFI shared libraries in one derivation.
+          # Build and ABI-verify the multi-call static ARMv7 Cortex-A7 musl binary (k2bin)
+          # and 3 ARMv7 glibc CFFI shared libraries in one derivation.
           k2-bins = helpers.rustPlatform.buildRustPackage {
             pname = "k2-openklipper-bins";
             version = workspaceVersion;
@@ -177,7 +178,7 @@
               export HOME="$TMPDIR"
               export ZIG_GLOBAL_CACHE_DIR="$TMPDIR/zig-global"
               export ZIG_LOCAL_CACHE_DIR="$TMPDIR/zig-local"
-              cargo build --release --offline --bins --target armv7-unknown-linux-musleabihf
+              cargo build --release --offline -p k2bin --bin k2bin --target armv7-unknown-linux-musleabihf
 
               mkdir -p "$TMPDIR/cffi-libs"
               for lib in ${pkgs.lib.concatStringsSep " " k2RustLibCrates}; do
@@ -201,10 +202,11 @@
 
             installPhase = ''
               runHook preInstall
+              install -Dm755 "target/armv7-unknown-linux-musleabihf/release/k2bin" "$out/bin/k2bin"
+              python3 ${./nix/verify-arm-musl.py} "$out/bin/k2bin"
               for bin in ${pkgs.lib.concatStringsSep " " k2RustBinCrates}; do
-                install -Dm755 "target/armv7-unknown-linux-musleabihf/release/$bin" "$out/bin/$bin"
+                ln -s k2bin "$out/bin/$bin"
               done
-              python3 ${./nix/verify-arm-musl.py} "$out"/bin/*
 
               for lib in ${pkgs.lib.concatStringsSep " " k2RustLibCrates}; do
                 install -Dm755 "$TMPDIR/cffi-libs/lib''${lib}.so" "$out/lib/lib''${lib}.so"
@@ -275,6 +277,12 @@
               cp -r dist/. "$out/"
               cp ${./os/etc/mainsail-meta/.version} "$out/.version"
               cp ${./os/etc/mainsail-meta/release_info.json} "$out/release_info.json"
+              chmod -R u+w "$out"
+              find "$out" -type f \( \
+                -name "*.html" -o -name "*.js" -o -name "*.mjs" -o -name "*.css" \
+                -o -name "*.json" -o -name "*.svg" -o -name "*.wasm" -o -name "*.txt" \
+                -o -name "*.xml" -o -name "*.webmanifest" \
+              \) -exec gzip -9 -k -n {} +
               runHook postInstall
             '';
           };
@@ -309,6 +317,7 @@
                 --mainsail "${mainsail}"
 
               for f in \
+                k2bin/k2bin \
                 k2busd/k2busd \
                 k2cam/k2cam \
                 k2gcode/k2gcode \
@@ -323,8 +332,8 @@
                   exit 1
                 fi
               done
-              if [ ! -f "$out/mainsail/index.html" ]; then
-                echo "FAIL: bundle/mainsail/index.html missing" >&2
+              if [ ! -f "$out/mainsail/index.html" ] || [ ! -f "$out/mainsail/index.html.gz" ]; then
+                echo "FAIL: bundle/mainsail/index.html(.gz) missing" >&2
                 exit 1
               fi
               if compgen -G "$out/klippy/chelper/*.[ch]" >/dev/null; then
@@ -347,7 +356,7 @@
           };
 
           # Declarative Nix-built ARMv7 zstd SquashFS OS
-          # (BusyBox + s6-svscan + Dropbear + nginx + Python 3.12 + HelixScreen + K2-OpenKlipper).
+          # (BusyBox + s6-svscan + Dropbear + k2raker + Python 3.12 + HelixScreen + K2-OpenKlipper).
           rootfs-k2plus = import ./nix/rootfs-k2plus.nix {
             inherit pkgs bundle helixscreen;
           };
@@ -484,11 +493,7 @@
               ${./os/bin/k2-power} \
               ${./os/bin/k2-usb-mount} \
               ${./os/bin/k2-v4l-hotplug} \
-              ${./os/bin/seed-k2cam-webcam} \
-              ${./os/bin/shutdown} \
               ${./os/bin/storage-links.sh} \
-              ${./os/bin/sudo} \
-              ${./os/bin/systemd-detect-virt} \
               ${./os/bin/udhcpc-script} \
               ${./os/bin/wpa-udhcpc-action} \
               ${./os/etc/helixscreen/hooks-k2-openklipper.sh} \
@@ -501,7 +506,6 @@
               ${./os/s6/services/moonraker/run} \
               ${./os/s6/services/net-eth0/run} \
               ${./os/s6/services/net-wlan0/run} \
-              ${./os/s6/services/nginx/run} \
               ${./os/s6/services/ntpd/run} \
               ${./os/s6/services/tune-irq/run}
             touch "$out"

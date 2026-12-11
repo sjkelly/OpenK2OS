@@ -1,0 +1,15 @@
+[package]
+name = "k2bin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "BusyBox-style single static multi-call Rust binary for Creality K2 (k2busd, k2cam, k2gcode, k2pa, k2raker, k2vision)"
+
+[dependencies]
+k2busd = { path = "../k2busd" }
+k2cam = { path = "../k2cam" }
+k2gcode = { path = "../k2gcode" }
+k2pa = { path = "../k2pa" }
+k2raker = { path = "../k2raker" }
+k2vision = { path = "../k2vision" }
+libc = "0.2"

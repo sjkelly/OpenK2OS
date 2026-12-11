@@ -125,6 +125,14 @@ for port in (7126, 7125):
         pass
 out["print_state"] = print_state
 out["moonraker"] = mr_info
+ui_4409_ok = False
+if out["is_phase3"]:
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:4409/", timeout=2) as r_ui:
+            ui_4409_ok = (r_ui.status == 200)
+    except Exception:
+        pass
+out["ui_4409_ok"] = ui_4409_ok
 
 # Installed K2-OpenKlipper version
 for vp in ("/opt/k2-openklipper/VERSION", "/mnt/UDISK/k2-mainline-20260729-v62/VERSION"):
@@ -148,8 +156,8 @@ for p in ("/mnt/UDISK/printer_data_mainline/config/printer.cfg", "/mnt/UDISK/pri
             break
 out["bed_mesh_range"] = mesh_range
 
-# Network & cameras
-out["net_brief"] = sh("ip -br addr | grep -E '^(eth0|wlan0) '")
+# Network & cameras (BusyBox ip + iproute2 compatible)
+out["net_brief"] = sh("ip -4 -o addr show | awk '$2 ~ /^(eth0|wlan0)$/ { print $2, $4 }'")
 out["wlan_ssid"] = ""
 m_ssid = re.search(r"SSID:\s*(.+)", sh("iw dev wlan0 link"))
 if m_ssid:
@@ -314,6 +322,8 @@ def print_report(info: dict, host: str) -> None:
             warnings.append(f"KLIPPER NOT READY: {mr.get('klippy_state')}")
         if mr.get("warnings") or mr.get("failed_components"):
             warnings.append(f"MOONRAKER ISSUES: warnings={mr.get('warnings')} failed={mr.get('failed_components')}")
+        if "ui_4409_ok" in info and not info.get("ui_4409_ok"):
+            warnings.append("MAINSAIL UI: http://127.0.0.1:4409/ not responding")
         if not info.get("k2busd_ping"):
             warnings.append("K2BUSD: /var/run/k2busd.sock not responding")
         for k, v in (info.get("irq_affinity") or {}).items():

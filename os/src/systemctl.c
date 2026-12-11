@@ -14,7 +14,7 @@
  *   klipper-k2busd -> k2busd
  *   webcamd        -> k2cam
  *   KlipperScreen  -> helixscreen
- *   plus core K2OS services (nginx, dropbear, net-eth0, net-wlan0, ntpd, getty, tune-irq)
+ *   plus core K2OS services (dropbear, net-eth0, net-wlan0, ntpd, getty, tune-irq)
  */
 #define _POSIX_C_SOURCE 200809L
 
@@ -70,7 +70,7 @@ static int map_s6_dir(const char *raw_svc, char *out, size_t cap) {
         s6_name = "k2cam";
     } else if (strcmp(svc, "KlipperScreen") == 0 || strcmp(svc, "helixscreen") == 0) {
         s6_name = "helixscreen";
-    } else if (strcmp(svc, "nginx") == 0 || strcmp(svc, "dropbear") == 0 ||
+    } else if (strcmp(svc, "dropbear") == 0 ||
                strcmp(svc, "net-eth0") == 0 || strcmp(svc, "net-wlan0") == 0 ||
                strcmp(svc, "ntpd") == 0 || strcmp(svc, "getty") == 0 ||
                strcmp(svc, "tune-irq") == 0) {
@@ -218,7 +218,9 @@ static int cmd_list_units(void) {
         print_unit_line("webcamd");
     }
     snprintf(path, sizeof(path), "%s/helixscreen", root);
-    if (dir_exists(path) && access("/mnt/UDISK/helixscreen/bin/helix-screen", X_OK) == 0) {
+    if (dir_exists(path) &&
+        (access("/opt/helixscreen/bin/helix-screen", X_OK) == 0 ||
+         access("/mnt/UDISK/helixscreen/bin/helix-screen", X_OK) == 0)) {
         print_unit_line("KlipperScreen");
     }
     return 0;
@@ -491,14 +493,25 @@ int main(int argc, char **argv) {
         printf("inactive\n");
         return 3;
     }
-    if (strcmp(cmd, "reboot") == 0) {
-        execl("/usr/bin/shutdown", "shutdown", "-r", "now", (char *)NULL);
-        perror("shutdown");
-        return 127;
-    }
-    if (strcmp(cmd, "poweroff") == 0) {
-        execl("/usr/bin/shutdown", "shutdown", "now", (char *)NULL);
-        perror("shutdown");
+    if (strcmp(cmd, "reboot") == 0 || strcmp(cmd, "poweroff") == 0) {
+        const char *sdir = get_state_dir();
+        if (sdir) {
+            char log_path[PATH_MAX];
+            snprintf(log_path, sizeof(log_path), "%s/actions.log", sdir);
+            FILE *f = fopen(log_path, "a");
+            if (f) {
+                fprintf(f, "%s\n", cmd);
+                fclose(f);
+            }
+            return 0;
+        }
+        if (strcmp(cmd, "reboot") == 0) {
+            execl("/sbin/reboot", "reboot", (char *)NULL);
+            perror("reboot");
+        } else {
+            execl("/sbin/poweroff", "poweroff", (char *)NULL);
+            perror("poweroff");
+        }
         return 127;
     }
 

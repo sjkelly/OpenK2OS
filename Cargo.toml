@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+  "k2bin",
   "k2busd",
   "k2cam",
   "k2chelper",

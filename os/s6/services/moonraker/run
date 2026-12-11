@@ -22,13 +22,6 @@ if [ ! -f "$CONF" ] && [ -f /etc/moonraker.conf ]; then
     cp /etc/moonraker.conf "$CONF"
 fi
 
-# k2raker natively seeds the default "K2 Chamber" (/webcam/) entry and writes
-# .webcam-seeded in-process without spawning Python; retain seed-k2cam-webcam
-# fallback only if k2raker is absent.
-if [ ! -x "$BUNDLE/k2raker/k2raker" ] && [ ! -f "$PDATA/config/.webcam-seeded" ] && [ -x /usr/libexec/seed-k2cam-webcam ]; then
-    taskset 0x1 /usr/libexec/seed-k2cam-webcam "$PDATA/config/.webcam-seeded" >/dev/null 2>&1 &
-fi
-
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 exec taskset 0x1 "$BUNDLE/k2raker/k2raker" \
     -d "$PDATA" \

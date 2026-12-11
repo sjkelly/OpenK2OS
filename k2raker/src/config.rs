@@ -196,6 +196,10 @@ impl<'de> Deserialize<'de> for IpNet {
     }
 }
 
+fn default_k2cam_upstream() -> String {
+    "127.0.0.1:8080".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServerConfig {
     pub host: String,
@@ -205,6 +209,12 @@ pub struct ServerConfig {
     pub max_upload_size_mb: u64,
     pub max_websocket_connections: usize,
     pub enable_debug_logging: bool,
+    #[serde(default)]
+    pub ui_ports: Option<Vec<u16>>,
+    #[serde(default)]
+    pub ui_root: Option<PathBuf>,
+    #[serde(default = "default_k2cam_upstream")]
+    pub k2cam_upstream: String,
 }
 
 impl Default for ServerConfig {
@@ -217,6 +227,9 @@ impl Default for ServerConfig {
             max_upload_size_mb: 1024,
             max_websocket_connections: 50,
             enable_debug_logging: false,
+            ui_ports: None,
+            ui_root: None,
+            k2cam_upstream: default_k2cam_upstream(),
         }
     }
 }
@@ -225,6 +238,45 @@ impl ServerConfig {
     /// Maximum upload size in bytes as a 64-bit integer (32-bit `usize`-safe on ARMv7).
     pub fn max_upload_bytes(&self) -> u64 {
         self.max_upload_size_mb.saturating_mul(1024 * 1024)
+    }
+
+    /// Extra UI HTTP/WS ports: defaults to `[4409, 4408]` ONLY when `ui_ports` is `None`
+    /// and `port == 7126` (production daemon default), and `[]` when `port != 7126` so
+    /// tests on ephemeral ports never collide on `4409`/`4408` unless explicitly configured.
+    pub fn effective_ui_ports(&self) -> Vec<u16> {
+        match &self.ui_ports {
+            Some(ports) => ports.clone(),
+            None if self.port == 7126 => vec![4409, 4408],
+            None => Vec::new(),
+        }
+    }
+
+    /// Primary port followed by any deduplicated `effective_ui_ports()`.
+    pub fn effective_listen_ports(&self) -> Vec<u16> {
+        let mut out = vec![self.port];
+        for p in self.effective_ui_ports() {
+            if !out.contains(&p) {
+                out.push(p);
+            }
+        }
+        out
+    }
+
+    /// Effective static UI root directory: explicit `ui_root` when present on disk,
+    /// otherwise `/opt/k2-openklipper/mainsail` if that directory exists.
+    pub fn effective_ui_root(&self) -> Option<PathBuf> {
+        if let Some(ref p) = self.ui_root {
+            if p.is_dir() {
+                return Some(p.clone());
+            }
+            return None;
+        }
+        let default_dir = Path::new("/opt/k2-openklipper/mainsail");
+        if default_dir.is_dir() {
+            Some(default_dir.to_path_buf())
+        } else {
+            None
+        }
     }
 }
 
@@ -665,6 +717,39 @@ impl MoonrakerConfig {
         if let Some(v) = accum.get("server", "enable_debug_logging") {
             cfg.server.enable_debug_logging = parse_bool(v)
                 .ok_or_else(|| format!("[server] invalid boolean enable_debug_logging: {v:?}"))?;
+        }
+        if let Some(v) = accum.get("server", "ui_root") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                cfg.server.ui_root = Some(PathBuf::from(trimmed));
+            }
+        }
+        if let Some(v) = accum.get("server", "ui_ports") {
+            let trimmed = v.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+                cfg.server.ui_ports = Some(Vec::new());
+            } else {
+                let mut ports = Vec::new();
+                for tok in trimmed.split([',', ' ', '\n', '\t']) {
+                    let t = tok.trim();
+                    if t.is_empty() {
+                        continue;
+                    }
+                    let p = t
+                        .parse::<u16>()
+                        .map_err(|_| format!("[server] invalid ui_ports entry: {t:?}"))?;
+                    if !ports.contains(&p) {
+                        ports.push(p);
+                    }
+                }
+                cfg.server.ui_ports = Some(ports);
+            }
+        }
+        if let Some(v) = accum.get("server", "k2cam_upstream") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                cfg.server.k2cam_upstream = trimmed.to_string();
+            }
         }
 
         // [file_manager]

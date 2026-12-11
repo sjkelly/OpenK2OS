@@ -454,6 +454,8 @@ class K2MotorBus:
         self.calibration_warnings = []
         self.param_override_warnings = []
         self.param_overrides_applied = {}
+        self._verified_sys_params = {}
+        self._temp_x_kp = None
         self.last_faults = {}
         self.stall_armed = False
         self.stall_changed = 0.
@@ -1220,6 +1222,61 @@ class K2MotorBus:
         logging.info("k2_motor_bus: motor %s params %s, end %s", name,
                      " ".join(values), done.hex(' ') if done else '(none)')
 
+    def _sys_param_cache(self):
+        cache = getattr(self, '_verified_sys_params', None)
+        if cache is None:
+            cache = {}
+            self._verified_sys_params = cache
+        return cache
+
+    def _configured_x_kp_override(self):
+        for pid, param_name, vtype, target in getattr(
+                self, 'param_overrides', {}).get('x', ()):
+            if pid == 0x46:
+                return param_name, vtype, target
+        return None
+
+    def _note_verified_sys_param(self, name, param_id, value,
+                                 value_type='float'):
+        pid = int(param_id)
+        self._sys_param_cache()[(name, pid)] = value
+        if name == 'x' and pid == 0x46:
+            ov = self._configured_x_kp_override()
+            if ov is not None:
+                _pname, vtype, target = ov
+                if proto.param_values_match(value, target, vtype):
+                    self._temp_x_kp = None
+                else:
+                    self._temp_x_kp = float(value)
+            else:
+                self._temp_x_kp = None
+
+    def restore_x_kp_if_needed(self, reason="MOTOR_STALL_MODE DATA=2"):
+        """If motor x (0x81) has a configured 0x46 (Kp) override and a temporary
+        homing/calibration write left it un-restored (e.g. Kp=300 after an
+        aborted XY homing), restore the configured Kp idempotently."""
+        ov = self._configured_x_kp_override()
+        if ov is None:
+            return False
+        param_name, vtype, target = ov
+        temp_val = getattr(self, '_temp_x_kp', None)
+        cached = self._sys_param_cache().get(('x', 0x46))
+        if temp_val is None and (
+                cached is None
+                or proto.param_values_match(cached, target, vtype)):
+            return False
+        res = self.set_sys_param('x', 0x46, target, vtype)
+        if not res.get('ok'):
+            logging.warning(
+                "k2_motor_bus: %s failed restoring motor x %s (0x46) "
+                "target=%g: %s", reason, param_name, target, res)
+            return False
+        logging.info(
+            "k2_motor_bus: %s restored motor x %s (0x46) = %g (was %s)",
+            reason, param_name, res['value'],
+            "%g" % temp_val if temp_val is not None else "unverified")
+        return True
+
     def read_sys_param(self, name, param_id, value_type=None, timeout=0.2):
         """Read one RAM system parameter (00 06 02 <id>), or None."""
         if value_type is None:
@@ -1230,11 +1287,13 @@ class K2MotorBus:
         if frame is None:
             return None
         try:
-            return proto.decode_param_value(frame['payload'], value_type)
+            val = proto.decode_param_value(frame['payload'], value_type)
         except ValueError as exc:
             logging.warning("k2_motor_bus: motor %s read param 0x%02x failed: "
                             "%s", name, int(param_id), exc)
             return None
+        self._note_verified_sys_param(name, param_id, val, value_type)
+        return val
 
     def write_sys_param(self, name, param_id, value, value_type=None,
                         timeout=0.2):
@@ -1243,12 +1302,19 @@ class K2MotorBus:
         if value_type is None:
             entry = proto.SYS_PARAMS_BY_ID.get(int(param_id))
             value_type = entry[1] if entry is not None else 'float'
-        payload = proto.build_sys_param_write(param_id, value, value_type)
+        pid = int(param_id)
+        payload = proto.build_sys_param_write(pid, value, value_type)
+        self._sys_param_cache().pop((name, pid), None)
         frame, raw = self.motor_request(name, payload, timeout=timeout)
         if frame is None:
             return False, None, raw
         if frame['payload'] == bytes((proto.SYS_PARAM_UNREADABLE,)):
             return False, frame, raw
+        if name == 'x' and pid == 0x46:
+            ov = self._configured_x_kp_override()
+            if ov is not None and not proto.param_values_match(
+                    value, ov[2], ov[1]):
+                self._temp_x_kp = float(value)
         return True, frame, raw
 
     def apply_sys_params(self, name, timeout=0.2):
@@ -1381,6 +1447,8 @@ class K2MotorBus:
         self.calibration_warnings = []
         self.param_override_warnings = []
         self.param_overrides_applied = {}
+        self._sys_param_cache().clear()
+        self._temp_x_kp = None
         try:
             bus = lambda addr, payload: self.xfer(addr, payload)[1]
             if self.wake_pins:
@@ -1808,6 +1876,8 @@ class K2MotorBus:
                 'calibration_warnings': list(self.calibration_warnings),
                 'param_override_warnings': list(
                     getattr(self, 'param_override_warnings', ())),
+                'stall_armed': bool(getattr(self, 'stall_armed', False)),
+                'x_kp_unrestored': getattr(self, '_temp_x_kp', None) is not None,
                 'bus_errors': dict(self.bus_errors)}
 
     # --- gcode ---
@@ -1857,6 +1927,8 @@ class K2MotorBus:
                 raise gcmd.error("MOTOR_STALL_MODE: %s. Homing stopped"
                                  % (msg,))
             gcmd.respond_raw("!! MOTOR_STALL_MODE: %s" % (msg,))
+        if mode == 2:
+            self.restore_x_kp_if_needed("MOTOR_STALL_MODE DATA=2")
 
     def _resolve_motor_arg(self, gcmd):
         """Resolve MOTOR=<x|y|z|z1|e> or stock Creality NUM=<1..5>."""
@@ -1945,6 +2017,24 @@ class K2MotorBus:
             proto.build_sys_param_write(pid, value, vtype)
         except ValueError as exc:
             raise gcmd.error("MOTOR_SYS_PARAM: %s" % (exc,))
+        # Idempotent restore: if MOTOR_STALL_MODE DATA=2 (or a prior restore)
+        # already restored and verified motor x's configured 0x46 Kp, skip the
+        # duplicate RS485 write+apply+readback cycle during normal homing.
+        if (name == 'x' and pid == 0x46
+                and getattr(self, '_temp_x_kp', None) is None):
+            ov = self._configured_x_kp_override()
+            cached = self._sys_param_cache().get(('x', 0x46))
+            if (ov is not None and cached is not None
+                    and proto.param_values_match(value, ov[2], vtype)
+                    and proto.param_values_match(cached, value, vtype)):
+                logging.info(
+                    "k2_motor_bus: MOTOR_SYS_PARAM %s %s (0x%02x) = %g "
+                    "(already verified, skipped duplicate write)",
+                    name, param_name, pid, cached)
+                gcmd.respond_info(
+                    "Motor %s %s (0x%02x) = %g (RAM applied & verified)"
+                    % (name.upper(), param_name, pid, cached))
+                return
         res = self.set_sys_param(name, pid, value, vtype)
         if not res['ok']:
             logging.warning("k2_motor_bus: MOTOR_SYS_PARAM %s %s (0x%02x) "
@@ -2278,6 +2368,8 @@ class K2MotorBus:
         check = bool(gcmd.get_int('CHECK', 0, minval=0, maxval=1))
         frame, resp = self.xfer(addr, payload, read_len, timeout,
                                 check=check, retry=False)
+        if len(payload) >= 2 and payload[:2] == bytes((0x00, proto.FUNC_SYS_PARAM)):
+            self._sys_param_cache().clear()
         note = ""
         try:
             parsed = proto.parse_frame(resp)
