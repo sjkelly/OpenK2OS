@@ -210,15 +210,25 @@ PY
 
 def ssh_base_cmd(host: str, user: str, port: int) -> list[str]:
     cmd = []
-    if os.environ.get("K2_PASSWORD"):
+    has_pw = bool(os.environ.get("K2_PASSWORD"))
+    if has_pw:
         if not shutil.which("sshpass"):
             sys.exit("ERROR: K2_PASSWORD is set but sshpass is not installed")
         cmd.extend(["sshpass", "-e"])
     cmd.extend([
         "ssh",
         "-p", str(port),
-        "-o", "ControlMaster=no",
-        "-o", "ControlPath=none",
+    ])
+    if has_pw:
+        cmd.extend([
+            "-o", "ControlMaster=no",
+            "-o", "ControlPath=none",
+        ])
+    else:
+        cmd.extend([
+            "-o", "BatchMode=yes",
+        ])
+    cmd.extend([
         "-o", "ConnectTimeout=8",
         "-o", "StrictHostKeyChecking=accept-new",
         f"{user}@{host}",

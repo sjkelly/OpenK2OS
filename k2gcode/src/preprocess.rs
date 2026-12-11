@@ -44,9 +44,14 @@ impl FromStr for Mode {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.trim().to_ascii_lowercase().as_str() {
             "auto" => Ok(Mode::Auto),
-            "slicer" | "prusaslicer" | "orcaslicer" | "superslicer" | "bambustudio" | "slic3r" => {
-                Ok(Mode::Slicer)
-            }
+            "slicer"
+            | "prusaslicer"
+            | "orcaslicer"
+            | "superslicer"
+            | "bambustudio"
+            | "crealityprint"
+            | "creality_print"
+            | "slic3r" => Ok(Mode::Slicer),
             "m486" => Ok(Mode::M486),
             "cura" => Ok(Mode::Cura),
             "ideamaker" => Ok(Mode::IdeaMaker),
@@ -77,14 +82,16 @@ impl Dialect {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ObjectDefinition {
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub center: Option<[f64; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub polygon: Option<Vec<[f64; 2]>>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PreprocessSummary {
     pub objects_defined: usize,
     pub bytes_in: u64,
@@ -312,6 +319,8 @@ fn detect_slicer_from_comment(comment: &[u8]) -> Option<Dialect> {
         || contains_ascii_subslice(comment, b"PrusaSlicer")
         || contains_ascii_subslice(comment, b"SuperSlicer")
         || contains_ascii_subslice(comment, b"BambuStudio")
+        || contains_ascii_subslice(comment, b"Creality_Print")
+        || contains_ascii_subslice(comment, b"Creality Print")
         || contains_ascii_subslice(comment, b"QIDISlicer")
         || contains_ascii_subslice(comment, b"MomentSlicer")
         || contains_ascii_subslice(comment, b"SliCR-3D")
@@ -319,7 +328,9 @@ fn detect_slicer_from_comment(comment: &[u8]) -> Option<Dialect> {
         || contains_ascii_subslice(comment, b"Slic3r")
     {
         Some(Dialect::Slicer)
-    } else if contains_ascii_subslice(comment, b"Cura_SteamEngine") {
+    } else if contains_ascii_subslice(comment, b"Cura_SteamEngine")
+        || trimmed_starts_with_flavor(comment)
+    {
         Some(Dialect::Cura)
     } else if contains_ascii_subslice(comment, b"ideaMaker") {
         Some(Dialect::IdeaMaker)
@@ -329,11 +340,21 @@ fn detect_slicer_from_comment(comment: &[u8]) -> Option<Dialect> {
 }
 
 #[inline]
+fn trimmed_starts_with_flavor(comment: &[u8]) -> bool {
+    comment.starts_with(b";FLAVOR:") || comment.starts_with(b"; FLAVOR:")
+}
+
+#[inline]
 fn is_thumbnail_begin_comment(trimmed_comment: &[u8]) -> bool {
     trimmed_comment.starts_with(b"; thumbnail begin")
         || trimmed_comment.starts_with(b"; thumbnail_JPG begin")
         || trimmed_comment.starts_with(b"; thumbnail_QOI begin")
         || trimmed_comment.starts_with(b";thumbnail begin")
+        || trimmed_comment.starts_with(b";thumbnail_JPG begin")
+        || trimmed_comment.starts_with(b"; jpg begin")
+        || trimmed_comment.starts_with(b";jpg begin")
+        || trimmed_comment.starts_with(b"; png begin")
+        || trimmed_comment.starts_with(b";png begin")
 }
 
 fn get_or_insert_named_obj(
@@ -871,6 +892,16 @@ fn resolve_destination(input_path: &Path, output_opt: Option<&Path>) -> io::Resu
 
 /// Stream-preprocess a G-code file in two constant-memory passes (`64 KiB` buffers).
 pub fn preprocess_file(input_path: &Path, opts: &PreprocessOptions) -> io::Result<PreprocessSummary> {
+    let (summary, _objects) = preprocess_file_with_objects(input_path, opts)?;
+    Ok(summary)
+}
+
+/// Stream-preprocess a G-code file and also return all defined `ObjectDefinition` entries
+/// (including parsing existing `EXCLUDE_OBJECT_DEFINE` header lines when `already_processed` is true).
+pub fn preprocess_file_with_objects(
+    input_path: &Path,
+    opts: &PreprocessOptions,
+) -> io::Result<(PreprocessSummary, Vec<ObjectDefinition>)> {
     let input_meta = fs::metadata(input_path)?;
     let bytes_in = input_meta.len();
 
@@ -884,12 +915,17 @@ pub fn preprocess_file(input_path: &Path, opts: &PreprocessOptions) -> io::Resul
         } else {
             bytes_in
         };
-        return Ok(PreprocessSummary {
-            objects_defined: 0,
-            bytes_in,
-            bytes_out,
-            already_processed: true,
-        });
+        let existing_objects =
+            crate::metadata::parse_objects_from_file_header(input_path).unwrap_or_default();
+        return Ok((
+            PreprocessSummary {
+                objects_defined: 0,
+                bytes_in,
+                bytes_out,
+                already_processed: true,
+            },
+            existing_objects,
+        ));
     }
 
     let Some(dialect) = pass1.dialect else {
@@ -898,12 +934,15 @@ pub fn preprocess_file(input_path: &Path, opts: &PreprocessOptions) -> io::Resul
         } else {
             bytes_in
         };
-        return Ok(PreprocessSummary {
-            objects_defined: 0,
-            bytes_in,
-            bytes_out,
-            already_processed: false,
-        });
+        return Ok((
+            PreprocessSummary {
+                objects_defined: 0,
+                bytes_in,
+                bytes_out,
+                already_processed: false,
+            },
+            Vec::new(),
+        ));
     };
 
     if pass1.objects.is_empty() {
@@ -912,12 +951,15 @@ pub fn preprocess_file(input_path: &Path, opts: &PreprocessOptions) -> io::Resul
         } else {
             bytes_in
         };
-        return Ok(PreprocessSummary {
-            objects_defined: 0,
-            bytes_in,
-            bytes_out,
-            already_processed: false,
-        });
+        return Ok((
+            PreprocessSummary {
+                objects_defined: 0,
+                bytes_in,
+                bytes_out,
+                already_processed: false,
+            },
+            Vec::new(),
+        ));
     }
 
     let nl: &[u8] = if pass1.use_crlf { b"\r\n" } else { b"\n" };
@@ -1173,10 +1215,24 @@ pub fn preprocess_file(input_path: &Path, opts: &PreprocessOptions) -> io::Resul
     fs::rename(&tmp_path, &dest_target)?;
     guard.disarm();
 
-    Ok(PreprocessSummary {
-        objects_defined: pass1.objects.len(),
-        bytes_in,
-        bytes_out,
-        already_processed: false,
-    })
+    let objects_defined = pass1.objects.len();
+    let object_defs: Vec<ObjectDefinition> = pass1
+        .objects
+        .into_iter()
+        .map(|(name, geom_opt)| ObjectDefinition {
+            name,
+            center: geom_opt.as_ref().map(|g| g.center),
+            polygon: geom_opt.map(|g| g.polygon),
+        })
+        .collect();
+
+    Ok((
+        PreprocessSummary {
+            objects_defined,
+            bytes_in,
+            bytes_out,
+            already_processed: false,
+        },
+        object_defs,
+    ))
 }

@@ -4,24 +4,32 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::str::FromStr;
 
+use k2gcode::metadata::extract_metadata;
 use k2gcode::{preprocess_file, Mode, PreprocessOptions, PreprocessSummary};
 
 fn print_help(prog: &str) {
     println!(
         "\
 k2gcode {ver}
-Streaming constant-memory G-code exclude_object preprocessor for Klipper & Moonraker
+Streaming constant-memory G-code exclude_object preprocessor, slicer metadata parser, and thumbnail extractor
 
 USAGE:
   {prog} preprocess [OPTIONS] <gcode_path> [more_files...]
+  {prog} metadata [--check-objects] [--gcodes-root <dir>] <file.gcode>
   {prog} [OPTIONS] <file1.gcode> [file2.gcode ...]
 
-OPTIONS:
+PREPROCESS OPTIONS:
   -m, --mode <MODE>            Slicer dialect: auto|slicer|m486|cura|ideamaker [default: auto]
       --output <OUT_PATH>      Write processed G-code to <OUT_PATH> instead of atomic in-place rewrite
       --output-suffix <SUFFIX> Write to <stem><SUFFIX><ext> (preprocess-cancellation compatible)
       --json                   Emit JSON summary (objects_defined, bytes_in, bytes_out, already_processed)
       --disable-shapely        Accepted no-op flag for preprocess-cancellation CLI compatibility
+
+METADATA OPTIONS:
+  -o, --check-objects          Run in-place exclude_object preprocessing if needed before extracting metadata
+      --gcodes-root <DIR>      Optional root directory for resolving relative G-code paths
+
+COMMON OPTIONS:
   -h, --help                   Show this help message
   -V, --version                Show version information",
         ver = env!("CARGO_PKG_VERSION"),
@@ -52,12 +60,91 @@ fn is_dropin_prog_name(prog: &str) -> bool {
     base.contains("preprocess-cancellation") || base.contains("preprocess_cancellation")
 }
 
+fn run_metadata(prog: &str, args: &[String]) -> Result<(), (String, u8)> {
+    let mut check_objects = false;
+    let mut gcodes_root: Option<PathBuf> = None;
+    let mut files: Vec<PathBuf> = Vec::new();
+    let mut positional_only = false;
+    let mut idx = 0usize;
+
+    while idx < args.len() {
+        let arg = &args[idx];
+        if positional_only {
+            files.push(PathBuf::from(arg));
+            idx += 1;
+            continue;
+        }
+
+        match arg.as_str() {
+            "--" => {
+                positional_only = true;
+                idx += 1;
+            }
+            "-h" | "--help" => {
+                print_help(prog);
+                return Ok(());
+            }
+            "-V" | "--version" => {
+                println!("k2gcode {}", env!("CARGO_PKG_VERSION"));
+                return Ok(());
+            }
+            "-o" | "--check-objects" => {
+                check_objects = true;
+                idx += 1;
+            }
+            "--gcodes-root" => {
+                let Some(val) = args.get(idx + 1) else {
+                    return Err(("--gcodes-root requires a directory argument".to_string(), 2));
+                };
+                gcodes_root = Some(PathBuf::from(val));
+                idx += 2;
+            }
+            _ if arg.starts_with("--gcodes-root=") => {
+                let val = &arg["--gcodes-root=".len()..];
+                gcodes_root = Some(PathBuf::from(val));
+                idx += 1;
+            }
+            _ if arg.starts_with('-') && arg.len() > 1 => {
+                return Err((format!("unknown metadata option '{}'", arg), 2));
+            }
+            _ => {
+                files.push(PathBuf::from(arg));
+                idx += 1;
+            }
+        }
+    }
+
+    if files.is_empty() {
+        return Err((
+            "missing <file.gcode> argument for `metadata` (run with --help for usage)".to_string(),
+            2,
+        ));
+    }
+    if files.len() > 1 {
+        return Err((
+            "`k2gcode metadata` accepts a single <file.gcode> argument".to_string(),
+            2,
+        ));
+    }
+
+    let meta = extract_metadata(&files[0], gcodes_root.as_deref(), check_objects)
+        .map_err(|e| (format!("failed to extract metadata for '{}': {}", files[0].display(), e), 1))?;
+
+    let rendered = serde_json::to_string(&meta).map_err(|e| (e.to_string(), 1))?;
+    println!("{}", rendered);
+    Ok(())
+}
+
 fn run() -> Result<(), (String, u8)> {
     let raw_args: Vec<String> = env::args().collect();
     let prog = raw_args
         .first()
         .cloned()
         .unwrap_or_else(|| "k2gcode".to_string());
+
+    if !is_dropin_prog_name(&prog) && raw_args.get(1).map(String::as_str) == Some("metadata") {
+        return run_metadata(&prog, &raw_args[2..]);
+    }
 
     let mut idx = 1usize;
     let mut is_subcommand_preprocess = false;

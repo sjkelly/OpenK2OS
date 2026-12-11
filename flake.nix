@@ -23,13 +23,14 @@
       # and ARMv7 glibc CFFI shared libraries:
       #   k2busd    -> RS485 motor/CFS daemon & background poller (/dev/ttyS5)
       #   k2cam     -> V4L2 H.264 -> WebRTC WHEP camera daemon
-      #   k2gcode   -> Streaming G-code object preprocessor for Moonraker
+      #   k2gcode   -> Streaming G-code object preprocessor & metadata/thumbnail extractor
       #   k2pa      -> PA & Welch FFT input-shaper solver CLI (no NumPy in klippy)
+      #   k2raker   -> Pure-Rust Moonraker API 1.4.0 daemon (HTTP/1.1 + WS + JSON-RPC)
       #   k2vision  -> Nozzle-camera capture & optical calibration CLI
       #   k2chelper -> Pure-Rust replacement for Klipper chelper/c_helper.so (.so)
       #   k2fast    -> CPU1 CFFI motion, arc, bed-mesh & lookahead accelerator (.so)
       #   k2prtouch -> CPU1 CFFI PRTouch strain-gauge & LIS2DW accelerator (.so)
-      k2RustBinCrates = [ "k2busd" "k2cam" "k2gcode" "k2pa" "k2vision" ];
+      k2RustBinCrates = [ "k2busd" "k2cam" "k2gcode" "k2pa" "k2raker" "k2vision" ];
       k2RustLibCrates = [ "k2chelper" "k2fast" "k2prtouch" ];
       k2RustCrates = k2RustBinCrates ++ k2RustLibCrates;
       workspaceVersion = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).workspace.package.version;
@@ -142,8 +143,8 @@
           fs = pkgs.lib.fileset;
           helpers = mkHelpers pkgs;
 
-          # Build and ABI-verify all 5 static ARMv7 Cortex-A7 musl binaries and
-          # 2 ARMv7 glibc CFFI shared libraries in one derivation.
+          # Build and ABI-verify all 6 static ARMv7 Cortex-A7 musl binaries and
+          # 3 ARMv7 glibc CFFI shared libraries in one derivation.
           k2-bins = helpers.rustPlatform.buildRustPackage {
             pname = "k2-openklipper-bins";
             version = workspaceVersion;
@@ -278,142 +279,6 @@
             '';
           };
 
-          # Pinned upstream Moonraker v0.9.3 (API 1.4.0, pure Python on K2OS Python 3.12).
-          moonraker = pkgs.stdenvNoCC.mkDerivation {
-            pname = "moonraker-upstream";
-            version = "0.9.3";
-            src = pkgs.fetchFromGitHub {
-              owner = "Arksine";
-              repo = "moonraker";
-              rev = "71f9e677b81afcc6b99dd5002f595025c38edc7b";
-              hash = "sha256-g6YnDrQqA1ZvSbIjcjCMQqpko3pwe8yfFqSopDGB3Wg=";
-            };
-
-            nativeBuildInputs = [ pkgs.python3 ];
-
-            dontConfigure = true;
-            dontBuild = true;
-            dontFixup = true;
-
-            installPhase = ''
-              runHook preInstall
-              mkdir -p "$out"
-              cp -r moonraker "$out/moonraker"
-              chmod -R u+w "$out/moonraker"
-              printf 'v0.9.3-k2-open\n' > "$out/moonraker/.version"
-
-              # Fix upstream dual-NIC cold-boot race in ZeroconfRegistrar where
-              # machine:net_state_changed (e.g. eth0 DHCP lease arriving ~45 ms after
-              # wlan0) invokes async_update_service(self.service_info) concurrently
-              # while async_register_service(self.service_info) is still probing mDNS,
-              # sending python-zeroconf into an infinite conflict-rename spin.
-              python3 - "$out/moonraker/components/zeroconf.py" <<'PY'
-              from pathlib import Path
-              import sys
-
-              p = Path(sys.argv[1])
-              s = p.read_text(encoding="utf-8")
-
-              old_init = """        self.bound_all = addr in ["0.0.0.0", "::"]
-                      if self.bound_all:
-                          self.server.register_event_handler(
-                              "machine:net_state_changed", self._update_service)"""
-              # Dedent target to match file indentation (8 spaces inside __init__)
-              old_init = (
-                  '        self.bound_all = addr in ["0.0.0.0", "::"]\n'
-                  '        if self.bound_all:\n'
-                  '            self.server.register_event_handler(\n'
-                  '                "machine:net_state_changed", self._update_service)'
-              )
-              new_init = (
-                  '        self._zc_lock = asyncio.Lock()\n'
-                  '        self._registered = False\n'
-                  '        self._pending_network: Optional[Dict[str, Any]] = None\n'
-                  '        self.bound_all = addr in ["0.0.0.0", "::"]\n'
-                  '        if self.bound_all:\n'
-                  '            self.server.register_event_handler(\n'
-                  '                "machine:net_state_changed", self._update_service)'
-              )
-              assert old_init in s, "zeroconf.py __init__ target not found"
-              s = s.replace(old_init, new_init, 1)
-
-              old_reg = "        await self.runner.register_services([self.service_info])\n"
-              new_reg = (
-                  "        async with self._zc_lock:\n"
-                  "            try:\n"
-                  "                await asyncio.wait_for(\n"
-                  "                    self.runner.register_services([self.service_info]),\n"
-                  "                    timeout=8.0,\n"
-                  "                )\n"
-                  "                self._registered = True\n"
-                  "            except Exception:\n"
-                  "                logging.warning('Zeroconf register_services timed out or failed')\n"
-                  "        if self._registered and self._pending_network is not None:\n"
-                  "            pending = self._pending_network\n"
-                  "            self._pending_network = None\n"
-                  "            await self._update_service(pending)\n"
-              )
-              assert old_reg in s, "zeroconf.py register_services target not found"
-              s = s.replace(old_reg, new_reg, 1)
-
-              old_upd = (
-                  "    async def close(self) -> None:\n"
-                  "        await self.runner.unregister_services([self.service_info])\n"
-                  "        if self.ssdp_server is not None:\n"
-                  "            await self.ssdp_server.stop()\n"
-                  "\n"
-                  "    async def _update_service(self, network: Dict[str, Any]) -> None:\n"
-                  "        if self.bound_all:\n"
-                  "            addresses = [x for x in self._extract_ip_addresses(network)]\n"
-                  "            self.service_info.addresses = addresses\n"
-                  "            await self.runner.update_services([self.service_info])\n"
-              )
-              new_upd = (
-                  "    async def close(self) -> None:\n"
-                  "        self._registered = False\n"
-                  "        if self.runner.aiozc is not None and hasattr(self, 'service_info'):\n"
-                  "            try:\n"
-                  "                await asyncio.wait_for(\n"
-                  "                    self.runner.unregister_services([self.service_info]),\n"
-                  "                    timeout=5.0,\n"
-                  "                )\n"
-                  "            except Exception:\n"
-                  "                pass\n"
-                  "        if self.ssdp_server is not None:\n"
-                  "            await self.ssdp_server.stop()\n"
-                  "\n"
-                  "    async def _update_service(self, network: Dict[str, Any]) -> None:\n"
-                  "        if not self.bound_all:\n"
-                  "            return\n"
-                  "        if not self._registered:\n"
-                  "            self._pending_network = network\n"
-                  "            return\n"
-                  "        async with self._zc_lock:\n"
-                  "            if not self._registered:\n"
-                  "                return\n"
-                  "            addresses = [x for x in self._extract_ip_addresses(network)]\n"
-                  "            self.service_info.addresses = addresses\n"
-                  "            try:\n"
-                  "                await asyncio.wait_for(\n"
-                  "                    self.runner.update_services([self.service_info]),\n"
-                  "                    timeout=8.0,\n"
-                  "                )\n"
-                  "            except Exception:\n"
-                  "                logging.warning('Zeroconf update_services timed out or failed')\n"
-              )
-              assert old_upd in s, "zeroconf.py close/_update_service target not found"
-              s = s.replace(old_upd, new_upd, 1)
-              p.write_text(s, encoding="utf-8")
-              PY
-
-              python3 ${./nix/patch-moonraker-k2gcode.py} "$out/moonraker/components/file_manager/metadata.py"
-
-              python3 -m compileall -q "$out/moonraker"
-              find "$out/moonraker" -name '__pycache__' -type d -exec rm -rf {} +
-              runHook postInstall
-            '';
-          };
-
           # Assembled K2-OpenKlipper runtime application tree (/opt/k2-openklipper).
           bundle = pkgs.stdenvNoCC.mkDerivation {
             pname = "k2-openklipper-bundle";
@@ -441,19 +306,18 @@
                 --c-helper "${c-helper}/lib/c_helper.so" \
                 --bins-dir "${k2-bins}/bin" \
                 --libs-dir "${k2-bins}/lib" \
-                --mainsail "${mainsail}" \
-                --moonraker "${moonraker}"
+                --mainsail "${mainsail}"
 
               for f in \
                 k2busd/k2busd \
                 k2cam/k2cam \
                 k2gcode/k2gcode \
                 k2pa/k2pa \
+                k2raker/k2raker \
                 k2vision/k2vision \
                 k2fast/libk2fast.so \
                 k2prtouch/libk2prtouch.so \
-                klippy/chelper/c_helper.so \
-                moonraker/moonraker/moonraker.py; do
+                klippy/chelper/c_helper.so; do
                 if [ ! -x "$out/$f" ]; then
                   echo "FAIL: bundle/$f missing or not executable" >&2
                   exit 1
@@ -504,7 +368,6 @@
             c-helper
             k2-bins
             mainsail
-            moonraker
             helixscreen
             bundle
             kernel-k2plus
@@ -518,7 +381,6 @@
 
       checks = forAllSystems (pkgs:
         let
-          packages = self.packages.${pkgs.stdenv.hostPlatform.system};
           helpers = mkHelpers pkgs;
 
           # Run host unit & integration tests across the Cargo workspace and
@@ -590,8 +452,9 @@
               --source-root "${helpers.appSource}" \
               --out "$TMPDIR/tree" \
               --c-helper "$K2CHELPER_LIB" \
+              --bins-dir "${rust-tests}/bin" \
+              --libs-dir "${rust-tests}/lib" \
               --keep-chelper-c-sources \
-              --moonraker "${packages.moonraker}" \
               --skip-k2plus-regen
 
             cp -r ${helpers.cleanTree ./tests} "$TMPDIR/tree/tests"

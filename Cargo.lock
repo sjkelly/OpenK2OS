@@ -718,8 +718,10 @@ version = "0.1.0"
 name = "k2gcode"
 version = "0.1.0"
 dependencies = [
+ "png",
  "serde",
  "serde_json",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -733,6 +735,23 @@ dependencies = [
 [[package]]
 name = "k2prtouch"
 version = "0.1.0"
+
+[[package]]
+name = "k2raker"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "data-encoding",
+ "fastrand",
+ "k2busd",
+ "k2gcode",
+ "libc",
+ "memchr",
+ "rustc-hash",
+ "serde",
+ "serde_json",
+ "slab",
+]
 
 [[package]]
 name = "k2vision"

@@ -616,7 +616,7 @@ class NativeHelpersLifecycleTest(unittest.TestCase):
 
     def test_assemble_places_native_binaries(self):
         text = self._text("tools/assemble.py")
-        self.assertIn('NATIVE_BINS = ("k2busd", "k2cam", "k2gcode", "k2pa", "k2vision")', text)
+        self.assertIn('NATIVE_BINS = ("k2busd", "k2cam", "k2gcode", "k2pa", "k2raker", "k2vision")', text)
         self.assertIn('"libk2fast.so"', text)
         self.assertIn('"libk2prtouch.so"', text)
         self.assertNotIn("k2relay", text)

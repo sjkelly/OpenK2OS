@@ -14,67 +14,15 @@ let
 
   # Use standard `arm.python312` so all host `buildPackages.python312Packages` build tools
   # hit `cache.nixos.org` (avoiding a 100-derivation host Python/Boost/SciPy source rebuild
-  # and avoiding compiling a second ARMv7 Python interpreter). Unused stdlib dirs and
-  # duplicate .opt-{1,2}.pyc bytecode are stripped directly when staging SquashFS below.
-  pythonEnv = arm.python312.withPackages (ps:
-    let
-      # Ultra-lean ARMv7 Pillow (PNG/zlib + JPEG only; zero X11/Tk/freetype/webp/tiff/avif)
-      # for Moonraker's G-code thumbnail extractor.
-      pillowLean = ps.pillow.overrideAttrs (_:
-        let
-          getLibAndInclude = pkg: ''"${pkgs.lib.getLib pkg}/lib", "${pkgs.lib.getDev pkg}/include"'';
-        in
-        {
-          buildInputs = [ arm.libjpeg arm.zlib ];
-          preConfigure = ''
-            substituteInPlace setup.py \
-              --replace-fail 'JPEG_ROOT = None' 'JPEG_ROOT = ${getLibAndInclude arm.libjpeg}' \
-              --replace-fail 'ZLIB_ROOT = None' 'ZLIB_ROOT = ${getLibAndInclude arm.zlib}'
-          '';
-          pypaBuildFlags = [
-            "--config-setting=--disable-platform-guessing"
-            "--config-setting=zlib=enable"
-            "--config-setting=jpeg=enable"
-            "--config-setting=freetype=disable"
-            "--config-setting=lcms=disable"
-            "--config-setting=webp=disable"
-            "--config-setting=tiff=disable"
-            "--config-setting=jpeg2000=disable"
-            "--config-setting=xcb=disable"
-            "--config-setting=raqm=disable"
-            "--config-setting=imagequant=disable"
-            "--config-setting=avif=disable"
-          ];
-          doCheck = false;
-        });
-
-      # Pure-Python dbus-next without check-time dbus/systemd/X11 dependencies
-      dbusNextLean = ps.dbus-next.overrideAttrs (_: {
-        nativeCheckInputs = [ ];
-        checkInputs = [ ];
-        doCheck = false;
-      });
-    in
-    [
-      ps.cffi
-      ps.greenlet
-      ps.jinja2
-      ps.markupsafe
-      ps.pyserial
-      ps.pyserial-asyncio
-      ps.tornado
-      ps.lmdb
-      ps.streaming-form-data
-      ps.distro
-      ps.inotify-simple
-      ps.zeroconf
-      ps.preprocess-cancellation
-      ps.pyyaml
-      ps.importlib-metadata
-      dbusNextLean
-      ps.libnacl
-      pillowLean
-    ]);
+  # and avoiding compiling a second ARMv7 Python interpreter). Only Klipper's 5 runtime
+  # packages are installed; Moonraker is replaced by static pure-Rust `k2raker` + `k2gcode`.
+  pythonEnv = arm.python312.withPackages (ps: [
+    ps.cffi
+    ps.greenlet
+    ps.jinja2
+    ps.markupsafe
+    ps.pyserial
+  ]);
 
   wpaLean = arm.wpa_supplicant.override {
     dbusSupport = false;
@@ -423,13 +371,12 @@ print(f"Pre-baked {written} Jinja2 G-code macro templates into {cache_dir}")
 PY
 
     # Pre-compile Python 3.12 PEP 552 unchecked-hash .pyc bytecode into read-only
-    # SquashFS so Klipper and Moonraker skip runtime AST parsing/compilation on Cortex-A7
-    # (and never invalidate due to SquashFS/RTC timestamps).
+    # SquashFS so Klipper skips runtime AST parsing/compilation on Cortex-A7
+    # (and never invalidates due to SquashFS/RTC timestamps).
     "${arm.buildPackages.python312}/bin/python3" -m compileall -q -j "$NIX_BUILD_CORES" \
       --invalidation-mode=unchecked-hash \
-      "$ROOT/opt/k2-openklipper/klippy" \
-      "$ROOT/opt/k2-openklipper/moonraker"
-    # Keep empty docs/ dir so Moonraker file_manager registers it with zero warnings (0 bytes)
+      "$ROOT/opt/k2-openklipper/klippy"
+    # Keep empty docs/ dir so k2raker file_manager registers it with zero warnings (0 bytes)
     mkdir -p "$ROOT/opt/k2-openklipper/docs"
     # Ensure cross-compiled c_helper.so is never older than chelper C sources
     # (prevents Klipper from attempting an on-printer gcc rebuild when RTC reads 1970)
@@ -437,8 +384,8 @@ PY
       touch -d "2026-01-01 00:00:00 UTC" "$ROOT/opt/k2-openklipper/klippy/chelper"/* 2>/dev/null || true
       touch -d "2026-01-02 00:00:00 UTC" "$ROOT/opt/k2-openklipper/klippy/chelper/c_helper.so"
     fi
-    # Convenience symlinks for static Rust helpers
-    for bin_rel in k2cam/k2cam k2busd/k2busd k2gcode/k2gcode k2pa/k2pa k2vision/k2vision; do
+    # Convenience symlinks for static Rust helpers & daemons
+    for bin_rel in k2cam/k2cam k2busd/k2busd k2gcode/k2gcode k2pa/k2pa k2raker/k2raker k2vision/k2vision; do
       if [ -x "$ROOT/opt/k2-openklipper/$bin_rel" ]; then
         bname=$(basename "$bin_rel")
         ln -sfn "/opt/k2-openklipper/$bin_rel" "$ROOT/usr/bin/$bname"
@@ -649,6 +596,7 @@ check_bins = [
     "opt/k2-openklipper/k2busd/k2busd",
     "opt/k2-openklipper/k2gcode/k2gcode",
     "opt/k2-openklipper/k2pa/k2pa",
+    "opt/k2-openklipper/k2raker/k2raker",
     "opt/k2-openklipper/k2vision/k2vision",
     "opt/helixscreen/bin/helix-screen",
     "opt/helixscreen/bin/helix-splash",

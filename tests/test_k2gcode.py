@@ -1,13 +1,10 @@
-"""End-to-end unit, Moonraker metadata.py integration, and throughput tests
-for the static pure-Rust `k2gcode` G-code object preprocessor and
-`nix/patch-moonraker-k2gcode.py`.
+"""End-to-end unit, slicer metadata & thumbnail extraction, and throughput tests
+for the static pure-Rust `k2gcode` G-code object preprocessor and metadata CLI.
 """
 
 from __future__ import annotations
 
 import base64
-import glob
-import importlib.util
 import io
 import json
 import math
@@ -19,7 +16,6 @@ import sys
 import tempfile
 import time
 import unittest
-from unittest import mock
 
 try:
     from PIL import Image
@@ -27,7 +23,6 @@ except ImportError:
     Image = None
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-PATCHER_SCRIPT = ROOT / "nix" / "patch-moonraker-k2gcode.py"
 
 
 def _is_runnable_host_k2gcode(path: str | os.PathLike[str] | None) -> bool:
@@ -52,6 +47,7 @@ def _is_runnable_host_k2gcode(path: str | os.PathLike[str] | None) -> bool:
 def _resolve_k2gcode_bin() -> str | None:
     candidates = [
         os.environ.get("K2GCODE_BIN"),
+        str(ROOT / "k2gcode" / "k2gcode"),
         str(ROOT / "target" / "release" / "k2gcode"),
         str(ROOT / "target" / "debug" / "k2gcode"),
         str(ROOT / "k2gcode" / "target" / "release" / "k2gcode"),
@@ -61,64 +57,6 @@ def _resolve_k2gcode_bin() -> str | None:
     for cand in candidates:
         if _is_runnable_host_k2gcode(cand):
             return str(pathlib.Path(cand).resolve())
-    return None
-
-
-def _locate_moonraker_metadata_py() -> pathlib.Path | None:
-    env_path = os.environ.get("OKL_MOONRAKER_METADATA_PY")
-    if env_path and pathlib.Path(env_path).is_file():
-        return pathlib.Path(env_path)
-
-    assembled = (
-        ROOT
-        / "moonraker"
-        / "moonraker"
-        / "components"
-        / "file_manager"
-        / "metadata.py"
-    )
-    if assembled.is_file():
-        return assembled
-
-    nix_bin = shutil.which("nix")
-    if nix_bin:
-        try:
-            res = subprocess.run(
-                [
-                    nix_bin,
-                    "build",
-                    f"path:{ROOT}#moonraker",
-                    "--no-link",
-                    "--print-out-paths",
-                ],
-                capture_output=True,
-                text=True,
-                timeout=30,
-                check=False,
-            )
-            if res.returncode == 0:
-                out_dir = res.stdout.strip().splitlines()[-1]
-                cand = (
-                    pathlib.Path(out_dir)
-                    / "moonraker"
-                    / "components"
-                    / "file_manager"
-                    / "metadata.py"
-                )
-                if cand.is_file():
-                    return cand
-        except Exception:
-            pass
-
-    for match in sorted(
-        glob.glob(
-            "/nix/store/*-moonraker-upstream-*/moonraker/components/file_manager/metadata.py"
-        )
-    ):
-        p = pathlib.Path(match)
-        if p.is_file():
-            return p
-
     return None
 
 
@@ -165,17 +103,7 @@ def _parse_defines_from_gcode(text: str) -> list[dict]:
     return out
 
 
-def _load_module_from_path(mod_name: str, path: pathlib.Path):
-    spec = importlib.util.spec_from_file_location(mod_name, str(path))
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[mod_name] = mod
-    spec.loader.exec_module(mod)
-    return mod
-
-
 K2GCODE_BIN = _resolve_k2gcode_bin()
-MOONRAKER_METADATA_PY = _locate_moonraker_metadata_py()
 
 
 @unittest.skipIf(K2GCODE_BIN is None, "host k2gcode binary not built")
@@ -597,51 +525,19 @@ class TestK2GcodeCli(unittest.TestCase):
             self.assertLess(elapsed_s, 2.5)
 
 
-class TestMoonrakerPatcherAndIntegration(unittest.TestCase):
-    def test_patcher_fails_loudly_on_unexpected_upstream_file(self):
-        with tempfile.TemporaryDirectory() as td:
-            bogus = pathlib.Path(td) / "metadata.py"
-            bogus.write_text("def process_objects():\n    return False\n", encoding="utf-8")
-            res = subprocess.run(
-                [sys.executable, str(PATCHER_SCRIPT), str(bogus)],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertNotEqual(res.returncode, 0)
+@unittest.skipIf(K2GCODE_BIN is None, "host k2gcode binary not built")
+class TestK2GcodeMetadataCliEndToEnd(unittest.TestCase):
+    def _run_metadata(self, gcode_path: pathlib.Path, gcodes_root: pathlib.Path, check_objects: bool = True) -> dict:
+        cmd = [K2GCODE_BIN, "metadata", "--gcodes-root", str(gcodes_root)]
+        if check_objects:
+            cmd.append("--check-objects")
+        cmd.append(str(gcode_path))
+        res = subprocess.run(cmd, capture_output=True, text=True, check=True)
+        return json.loads(res.stdout)
 
-    @unittest.skipIf(
-        K2GCODE_BIN is None or MOONRAKER_METADATA_PY is None,
-        "requires host k2gcode binary and Moonraker metadata.py",
-    )
-    def test_patched_moonraker_extract_metadata_end_to_end_without_preprocess_cancellation(self):
+    def test_metadata_cli_extracts_all_slicers_objects_and_thumbnails_end_to_end(self):
         with tempfile.TemporaryDirectory() as td:
             tdir = pathlib.Path(td)
-            patched_meta_py = tdir / "metadata.py"
-            shutil.copyfile(MOONRAKER_METADATA_PY, patched_meta_py)
-
-            # Run patcher twice to prove idempotency
-            r1 = subprocess.run(
-                [sys.executable, str(PATCHER_SCRIPT), str(patched_meta_py)],
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-            text_after_1 = patched_meta_py.read_text(encoding="utf-8")
-            r2 = subprocess.run(
-                [sys.executable, str(PATCHER_SCRIPT), str(patched_meta_py)],
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-            text_after_2 = patched_meta_py.read_text(encoding="utf-8")
-            self.assertEqual(text_after_1, text_after_2)
-            self.assertIn("already patched", r2.stdout)
-            _ = r1
-
-            mr_mod = _load_module_from_path("k2_patched_moonraker_metadata", patched_meta_py)
-
-            # Create a realistic OrcaSlicer file with base64 PNG thumbnail + large header
             gcode_dir = tdir / "gcodes"
             gcode_dir.mkdir()
             orca_path = gcode_dir / "orca_plate.gcode"
@@ -691,7 +587,6 @@ class TestMoonrakerPatcherAndIntegration(unittest.TestCase):
             )
             orca_path.write_text(orca_gcode, encoding="utf-8")
 
-            # Also test Cura, IdeaMaker, and M486 through Moonraker's extract_metadata
             cura_path = gcode_dir / "cura_plate.gcode"
             cura_path.write_text(
                 "\n".join(
@@ -751,141 +646,95 @@ class TestMoonrakerPatcherAndIntegration(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            with mock.patch.dict(
-                os.environ, {"K2GCODE_BIN": K2GCODE_BIN}, clear=False
-            ), mock.patch.dict(
-                sys.modules, {"preprocess_cancellation": None}, clear=False
-            ):
-                # Confirm importing preprocess_cancellation is genuinely blocked
-                with self.assertRaises(ModuleNotFoundError):
-                    __import__("preprocess_cancellation")
+            meta_orca = self._run_metadata(orca_path, gcode_dir, check_objects=True)
+            self.assertEqual(meta_orca.get("slicer"), "OrcaSlicer")
+            self.assertAlmostEqual(meta_orca.get("layer_height"), 0.2)
+            self.assertEqual(meta_orca.get("layer_count"), 100)
+            self.assertEqual(meta_orca.get("estimated_time"), 25 * 60 + 10)
+            self.assertAlmostEqual(meta_orca.get("filament_total"), 2450.5)
+            thumbs = meta_orca.get("thumbnails") or []
+            self.assertTrue(thumbs)
+            thumb_file = gcode_dir / thumbs[0]["relative_path"]
+            self.assertTrue(thumb_file.is_file())
+            self.assertEqual(thumb_file.read_bytes()[:8], b"\x89PNG\r\n\x1a\n")
 
-                meta_orca = mr_mod.extract_metadata(str(orca_path), check_objects=True)
-                self.assertEqual(meta_orca.get("slicer"), "OrcaSlicer")
-                self.assertAlmostEqual(meta_orca.get("layer_height"), 0.2)
-                self.assertEqual(meta_orca.get("layer_count"), 100)
-                self.assertEqual(meta_orca.get("estimated_time"), 25 * 60 + 10)
-                self.assertAlmostEqual(meta_orca.get("filament_total"), 2450.5)
-                if Image is not None:
-                    self.assertTrue(meta_orca.get("thumbnails"))
+            self.assertIn("objects", meta_orca)
+            objs_by_name = {o["name"]: o for o in meta_orca["objects"]}
+            self.assertEqual(
+                set(objs_by_name.keys()),
+                {
+                    "Calibration_Cube_20mm_id_0_copy_0",
+                    "Cylinder_Boss_stl_id_1_copy_0",
+                },
+            )
+            cube = objs_by_name["Calibration_Cube_20mm_id_0_copy_0"]
+            self.assertEqual(cube["center"], [100.0, 100.0])
+            self.assertGreaterEqual(len(cube["polygon"]), 4)
 
-                self.assertIn("objects", meta_orca)
-                objs_by_name = {o["name"]: o for o in meta_orca["objects"]}
-                self.assertEqual(
-                    set(objs_by_name.keys()),
-                    {
-                        "Calibration_Cube_20mm_id_0_copy_0",
-                        "Cylinder_Boss_stl_id_1_copy_0",
-                    },
-                )
-                cube = objs_by_name["Calibration_Cube_20mm_id_0_copy_0"]
-                self.assertEqual(cube["center"], [100.0, 100.0])
-                self.assertGreaterEqual(len(cube["polygon"]), 4)
+            cyl = objs_by_name["Cylinder_Boss_stl_id_1_copy_0"]
+            self.assertEqual(cyl["center"], [200.0, 200.0])
+            self.assertGreaterEqual(len(cyl["polygon"]), 8)
 
-                cyl = objs_by_name["Cylinder_Boss_stl_id_1_copy_0"]
-                self.assertEqual(cyl["center"], [200.0, 200.0])
-                self.assertGreaterEqual(len(cyl["polygon"]), 8)
+            # Re-running metadata --check-objects on already-processed file is idempotent
+            text_once = orca_path.read_text(encoding="utf-8")
+            meta_orca_again = self._run_metadata(orca_path, gcode_dir, check_objects=True)
+            self.assertEqual(orca_path.read_text(encoding="utf-8"), text_once)
+            self.assertEqual(meta_orca_again["objects"], meta_orca["objects"])
 
-                # Re-running extract_metadata(check_objects=True) on already-processed file
-                text_once = orca_path.read_text(encoding="utf-8")
-                meta_orca_again = mr_mod.extract_metadata(str(orca_path), check_objects=True)
-                self.assertEqual(orca_path.read_text(encoding="utf-8"), text_once)
-                self.assertEqual(meta_orca_again["objects"], meta_orca["objects"])
+            # Cura end-to-end
+            meta_cura = self._run_metadata(cura_path, gcode_dir, check_objects=True)
+            self.assertEqual(meta_cura.get("slicer"), "Cura")
+            cura_objs = {o["name"]: o for o in meta_cura["objects"]}
+            self.assertEqual(set(cura_objs.keys()), {"CuraPartA_stl", "CuraPartB_stl"})
+            self.assertEqual(cura_objs["CuraPartA_stl"]["center"], [30.0, 35.0])
+            self.assertEqual(cura_objs["CuraPartB_stl"]["center"], [100.0, 100.0])
 
-                # Cura end-to-end
-                meta_cura = mr_mod.extract_metadata(str(cura_path), check_objects=True)
-                self.assertEqual(meta_cura.get("slicer"), "Cura")
-                cura_objs = {o["name"]: o for o in meta_cura["objects"]}
-                self.assertEqual(set(cura_objs.keys()), {"CuraPartA_stl", "CuraPartB_stl"})
-                self.assertEqual(cura_objs["CuraPartA_stl"]["center"], [30.0, 35.0])
-                self.assertEqual(cura_objs["CuraPartB_stl"]["center"], [100.0, 100.0])
+            # M486 end-to-end
+            meta_m486 = self._run_metadata(m486_path, gcode_dir, check_objects=True)
+            m486_objs = {o["name"]: o for o in meta_m486["objects"]}
+            self.assertEqual(set(m486_objs.keys()), {"Alpha_Obj", "Beta_Obj"})
+            self.assertEqual(m486_objs["Alpha_Obj"]["center"], [20.0, 20.0])
+            self.assertEqual(m486_objs["Beta_Obj"]["center"], [75.0, 75.0])
 
-                # M486 end-to-end
-                meta_m486 = mr_mod.extract_metadata(str(m486_path), check_objects=True)
-                m486_objs = {o["name"]: o for o in meta_m486["objects"]}
-                self.assertEqual(set(m486_objs.keys()), {"Alpha_Obj", "Beta_Obj"})
-                self.assertEqual(m486_objs["Alpha_Obj"]["center"], [20.0, 20.0])
-                self.assertEqual(m486_objs["Beta_Obj"]["center"], [75.0, 75.0])
-
-                # IdeaMaker end-to-end (including via symlink!)
-                im_real = gcode_dir / "im_real.gcode"
-                im_link = gcode_dir / "im_link.gcode"
-                im_real.write_text(
-                    "\n".join(
-                        [
-                            ";Sliced by ideaMaker 4.4.1, 2026-03-10",
-                            ";Dimension: 350.000 350.000 350.000 0.400",
-                            "M109 T0 S215",
-                            "M190 S60",
-                            "G90",
-                            "M83",
-                            ";LAYER:0",
-                            ";HEIGHT:0.200",
-                            ";PRINTING: Mount_Left.stl",
-                            "G0 X30 Y40",
-                            "G1 X70 Y40 E0.9",
-                            "G1 X70 Y80 E0.9",
-                            ";PRINTING: NON-OBJECT",
-                            ";PRINTING: Mount_Right.stl",
-                            "G0 X140 Y150",
-                            "G1 X180 Y150 E0.9",
-                            "G1 X180 Y190 E0.9",
-                            ";PRINTING: NON-OBJECT",
-                            ";Print Time: 1800",
-                            "",
-                        ]
-                    ),
-                    encoding="utf-8",
-                )
-                os.symlink(im_real, im_link)
-                meta_im = mr_mod.extract_metadata(str(im_link), check_objects=True)
-                self.assertTrue(im_link.is_symlink())
-                self.assertEqual(meta_im.get("slicer"), "IdeaMaker")
-                self.assertEqual(meta_im.get("estimated_time"), 1800.0)
-                im_objs = {o["name"]: o for o in meta_im["objects"]}
-                self.assertEqual(set(im_objs.keys()), {"Mount_Left_stl", "Mount_Right_stl"})
-                self.assertEqual(im_objs["Mount_Left_stl"]["center"], [50.0, 60.0])
-                self.assertEqual(im_objs["Mount_Right_stl"]["center"], [160.0, 170.0])
-
-            # Also verify graceful fallback behavior when k2gcode binary is NOT installed
-            missing_test = gcode_dir / "fallback_test.gcode"
-            missing_test.write_text(
+            # IdeaMaker end-to-end (including via symlink!)
+            im_real = gcode_dir / "im_real.gcode"
+            im_link = gcode_dir / "im_link.gcode"
+            im_real.write_text(
                 "\n".join(
                     [
-                        "; generated by OrcaSlicer 2.2.0 on 2026-03-10 at 09:30:00",
+                        ";Sliced by ideaMaker 4.4.1, 2026-03-10",
+                        ";Dimension: 350.000 350.000 350.000 0.400",
+                        "M109 T0 S215",
+                        "M190 S60",
                         "G90",
                         "M83",
-                        "; printing object LoneObj.stl",
-                        "G0 X10 Y10",
-                        "G1 X20 Y20 E0.5",
-                        "; stop printing object LoneObj.stl",
+                        ";LAYER:0",
+                        ";HEIGHT:0.200",
+                        ";PRINTING: Mount_Left.stl",
+                        "G0 X30 Y40",
+                        "G1 X70 Y40 E0.9",
+                        "G1 X70 Y80 E0.9",
+                        ";PRINTING: NON-OBJECT",
+                        ";PRINTING: Mount_Right.stl",
+                        "G0 X140 Y150",
+                        "G1 X180 Y150 E0.9",
+                        "G1 X180 Y190 E0.9",
+                        ";PRINTING: NON-OBJECT",
+                        ";Print Time: 1800",
                         "",
                     ]
                 ),
                 encoding="utf-8",
             )
-            fake_pp = type(sys)("preprocess_cancellation")
-            called_fallback = []
-
-            def _fake_preprocess_slicer(in_file):
-                called_fallback.append(True)
-                yield "; fallback invoked\n"
-                yield "EXCLUDE_OBJECT_DEFINE NAME=LoneObj_stl CENTER=15.000,15.000 POLYGON=[[10.0,10.0],[10.0,20.0],[20.0,20.0],[20.0,10.0]]\n"
-                yield from in_file
-
-            fake_pp.preprocess_slicer = _fake_preprocess_slicer
-            fake_pp.preprocess_cura = _fake_preprocess_slicer
-            fake_pp.preprocess_ideamaker = _fake_preprocess_slicer
-            fake_pp.preprocess_m486 = _fake_preprocess_slicer
-
-            with mock.patch.dict(
-                os.environ, {"K2GCODE_BIN": "/nonexistent/k2gcode"}, clear=False
-            ), mock.patch.dict(
-                sys.modules, {"preprocess_cancellation": fake_pp}, clear=False
-            ):
-                meta_fb = mr_mod.extract_metadata(str(missing_test), check_objects=True)
-                self.assertEqual(called_fallback, [True])
-                self.assertEqual(meta_fb["objects"][0]["name"], "LoneObj_stl")
+            os.symlink(im_real, im_link)
+            meta_im = self._run_metadata(im_link, gcode_dir, check_objects=True)
+            self.assertTrue(im_link.is_symlink())
+            self.assertEqual(meta_im.get("slicer"), "IdeaMaker")
+            self.assertEqual(meta_im.get("estimated_time"), 1800.0)
+            im_objs = {o["name"]: o for o in meta_im["objects"]}
+            self.assertEqual(set(im_objs.keys()), {"Mount_Left_stl", "Mount_Right_stl"})
+            self.assertEqual(im_objs["Mount_Left_stl"]["center"], [50.0, 60.0])
+            self.assertEqual(im_objs["Mount_Right_stl"]["center"], [160.0, 170.0])
 
 
 if __name__ == "__main__":

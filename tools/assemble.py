@@ -2,8 +2,8 @@
 """Assemble the K2-OpenKlipper runtime application tree (/opt/k2-openklipper).
 
 Combines upstream Klipper + patches/klipper + k2-extras + c_helper.so,
-Moonraker, Hark Mainsail, Klipper configs, the 5 static ARMv7 Rust
-binaries (k2busd, k2cam, k2gcode, k2pa, k2vision), and the 2 ARMv7 Rust
+Hark Mainsail, Klipper configs, the 6 static ARMv7 Rust binaries
+(k2busd, k2cam, k2gcode, k2pa, k2raker, k2vision), and the 2 ARMv7 Rust
 CFFI shared libraries (libk2fast.so, libk2prtouch.so). Works both locally
 and inside a read-only Nix sandbox.
 """
@@ -23,7 +23,7 @@ ROOT_FILES = (
     "COPYING",
 )
 
-NATIVE_BINS = ("k2busd", "k2cam", "k2gcode", "k2pa", "k2vision")
+NATIVE_BINS = ("k2busd", "k2cam", "k2gcode", "k2pa", "k2raker", "k2vision")
 NATIVE_LIBS = (
     ("k2fast", "libk2fast.so"),
     ("k2prtouch", "libk2prtouch.so"),
@@ -212,7 +212,7 @@ def main() -> int:
     ap.add_argument(
         "--bins-dir",
         default=None,
-        help="Directory containing prebuilt binaries (k2busd, k2cam, k2gcode, k2pa, k2vision)",
+        help="Directory containing prebuilt binaries (k2busd, k2cam, k2gcode, k2pa, k2raker, k2vision)",
     )
     ap.add_argument(
         "--libs-dir",
@@ -224,7 +224,6 @@ def main() -> int:
     for ldir, lname in NATIVE_LIBS:
         ap.add_argument(f"--{ldir}-lib", default=None, help=f"Prebuilt {lname} shared library")
     ap.add_argument("--mainsail", default=None, help="Prebuilt Mainsail dist/ directory")
-    ap.add_argument("--moonraker", default=None, help="Prebuilt upstream Moonraker directory")
     ap.add_argument("--klipper-version", default=None, help="Override klippy/.version string")
     ap.add_argument(
         "--skip-k2plus-regen",
@@ -256,13 +255,6 @@ def main() -> int:
 
     if args.mainsail:
         copy_tree_clean(Path(args.mainsail).resolve(), out_dir / "mainsail")
-
-    if args.moonraker:
-        moonraker_src = Path(args.moonraker).resolve()
-        if not (moonraker_src / "moonraker" / "moonraker.py").is_file():
-            raise RuntimeError(f"moonraker entrypoint missing under {moonraker_src}")
-        copy_tree_clean(moonraker_src, out_dir / "moonraker")
-        (out_dir / "moonraker" / "moonraker" / "moonraker.py").chmod(0o755)
 
     cfg_ex = src_root / "k2cam" / "k2cam.cfg.example"
     if cfg_ex.is_file():

@@ -348,7 +348,7 @@ static int cmd_status(int argc, char **argv) {
                     buf[n] = '\0';
                     if (strstr(buf, "klippy.py")) {
                         snprintf(unit, sizeof(unit), "klipper.service");
-                    } else if (strstr(buf, "moonraker.py")) {
+                    } else if (strstr(buf, "k2raker") || strstr(buf, "moonraker.py")) {
                         snprintf(unit, sizeof(unit), "moonraker.service");
                     } else if (strstr(buf, "k2busd")) {
                         snprintf(unit, sizeof(unit), "klipper-k2busd.service");

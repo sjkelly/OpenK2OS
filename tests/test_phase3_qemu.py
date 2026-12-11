@@ -500,50 +500,63 @@ def run_suite(args: argparse.Namespace) -> int:
 
             def t_klipper_python_and_chelper():
                 rc, out = vm.run_cmd(
-                    "python3 -c 'import io, sys, cffi, greenlet, jinja2, serial, tornado, lmdb, zeroconf, yaml, dbus_next, libnacl; "
-                    "from PIL import Image; "
-                    "buf = io.BytesIO(); Image.new(\"RGB\", (8, 8), (255, 0, 0)).save(buf, \"PNG\"); "
-                    "assert Image.open(io.BytesIO(buf.getvalue())).size == (8, 8); "
-                    "sys.path.insert(0, \"/opt/k2-openklipper/klippy\"); "
-                    "import chelper; ffi, lib = chelper.get_ffi(); "
-                    "tq = lib.trapq_alloc(); assert tq != ffi.NULL; lib.trapq_free(tq); "
-                    "print(\"CHELPER_OK\", hasattr(lib, \"trapq_alloc\"), hasattr(lib, \"serialqueue_alloc\"))' && "
-                    "test -S /tmp/klippy_uds && echo UDS_OK"
+                    "python3 - <<'PY' && test -S /tmp/klippy_uds && echo UDS_OK\n"
+                    "import sys, cffi, greenlet, jinja2, markupsafe, serial\n"
+                    "for mod in ('tornado', 'lmdb', 'zeroconf', 'yaml', 'dbus_next', 'libnacl', 'PIL'):\n"
+                    "    ok = False\n"
+                    "    try:\n"
+                    "        __import__(mod)\n"
+                    "    except ImportError:\n"
+                    "        ok = True\n"
+                    "    assert ok, f'unexpected Moonraker Python package still present: {mod}'\n"
+                    "sys.path.insert(0, '/opt/k2-openklipper/klippy')\n"
+                    "import chelper\n"
+                    "ffi, lib = chelper.get_ffi()\n"
+                    "tq = lib.trapq_alloc()\n"
+                    "assert tq != ffi.NULL\n"
+                    "lib.trapq_free(tq)\n"
+                    "print('CHELPER_OK', hasattr(lib, 'trapq_alloc'), hasattr(lib, 'serialqueue_alloc'))\n"
+                    "PY"
                 )
-                assert_eq("Klipper python/chelper rc", rc, 0)
+                assert_eq(f"Klipper python/chelper rc (out={out})", rc, 0)
                 assert_in("c_helper.so loaded on ARMv7 glibc", "CHELPER_OK True True", out)
                 assert_in("klippy_uds active", "UDS_OK", out)
-                # Confirm Klipper runs on CPU1 (taskset 0x2)
+                # Confirm Klipper runs on CPU1 (taskset 0x2) and k2raker runs on CPU0 (taskset 0x1)
                 rc2, aff = vm.run_cmd(
                     "pid=$(pgrep -f 'klippy\\.py' | head -n 1); "
                     "awk '/Cpus_allowed_list/{print $2}' /proc/$pid/status"
                 )
                 assert_eq("Klipper CPU1 affinity rc", rc2, 0)
                 assert_eq("Klipper pinned to CPU1", aff.strip(), "1")
+                rc3, mr_aff = vm.run_cmd(
+                    "pid=$(pgrep -f 'k2raker' | head -n 1); "
+                    "awk '/Cpus_allowed_list/{print $2}' /proc/$pid/status"
+                )
+                assert_eq("k2raker CPU0 affinity rc", rc3, 0)
+                assert_eq("k2raker pinned to CPU0", mr_aff.strip(), "0")
 
-            check("Klipper Python 3.12 + c_helper.so FFI + /tmp/klippy_uds + CPU1 pin", t_klipper_python_and_chelper)
+            check("Lean Klipper Python 3.12 + c_helper.so FFI + /tmp/klippy_uds + CPU1/CPU0 pins", t_klipper_python_and_chelper)
 
             def t_rust_helpers_and_k2cam():
                 rc, out = vm.run_cmd(
                     "(/usr/bin/k2cam --help 2>&1 || true) | grep -q 'usage: k2cam' && echo BIN_OK:k2cam && "
-                    "for b in k2busd k2gcode k2pa k2vision preprocess-cancellation; do "
+                    "for b in k2busd k2gcode k2pa k2raker k2vision preprocess-cancellation; do "
                     "/usr/bin/$b --version >/dev/null 2>&1 || exit 1; "
                     "echo \"BIN_OK:$b\"; done && "
                     "s6-svstat /run/service/k2cam"
                 )
                 assert_eq("Rust bins rc", rc, 0)
-                for b in ("k2cam", "k2busd", "k2gcode", "k2pa", "k2vision", "preprocess-cancellation"):
+                for b in ("k2cam", "k2busd", "k2gcode", "k2pa", "k2raker", "k2vision", "preprocess-cancellation"):
                     assert_in(f"{b} runs on ARMv7", f"BIN_OK:{b}", out)
                 assert_in("k2cam supervised up", "up (pid", out)
 
-            check("All 5 static ARMv7 Rust binaries execute + k2cam supervised", t_rust_helpers_and_k2cam)
+            check("All 6 static ARMv7 Rust binaries execute + k2cam supervised", t_rust_helpers_and_k2cam)
 
             def t_tier1_tier2_rust_accelerators():
                 rc, out = vm.run_cmd(
                     "python3 - <<'PY'\n"
-                    "import json, math, os, subprocess, sys, tempfile\n"
+                    "import base64, json, math, os, subprocess, sys, tempfile, urllib.request\n"
                     "sys.path.insert(0, '/opt/k2-openklipper/klippy')\n"
-                    "sys.path.insert(0, '/opt/k2-openklipper/moonraker')\n"
                     "# 1. Verify numpy is NOT installed on Phase 3 K2OS, yet ShaperCalibrate works via k2pa\n"
                     "try:\n"
                     "    import numpy\n"
@@ -652,19 +665,49 @@ def run_suite(args: argparse.Namespace) -> int:
                     "assert len(fv) == 8\n"
                     "print('K2PRTOUCH_OK')\n"
                     "\n"
-                    "# 4. Verify Moonraker metadata.py object preprocessing via k2gcode on ARMv7\n"
-                    "from moonraker.components.file_manager import metadata as mr_meta\n"
-                    "with tempfile.TemporaryDirectory(dir='/mnt/UDISK') as td:\n"
-                    "    gp = os.path.join(td, 'multi.gcode')\n"
-                    "    with open(gp, 'w') as fh:\n"
-                    "        fh.write('; generated by OrcaSlicer 2.2.0 on 2026-12-10\\nG90\\nM83\\n')\n"
-                    "        fh.write('; printing object cube_a id:0 copy 0\\n')\n"
-                    "        fh.write('G1 X10 Y10 E0.5 F6000\\nG1 X30 Y10 E0.5\\nG1 X30 Y30 E0.5\\nG1 X10 Y30 E0.5\\n')\n"
-                    "        fh.write('; stop printing object cube_a id:0 copy 0\\n')\n"
-                    "    meta = mr_meta.extract_metadata(gp, check_objects=True)\n"
-                    "    objs = meta.get('objects') or []\n"
-                    "    assert len(objs) == 1 and objs[0]['name'] == 'cube_a_id_0_copy_0', meta\n"
-                    "    assert 'EXCLUDE_OBJECT_DEFINE NAME=cube_a_id_0_copy_0' in open(gp).read()\n"
+                    "# 4. Verify k2raker HTTP multipart upload + k2gcode object & thumbnail extraction on ARMv7\n"
+                    "png_1x1 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=='\n"
+                    "gcode_body = (\n"
+                    "    '; generated by OrcaSlicer 2.2.0 on 2026-12-10\\n'\n"
+                    "    f'; thumbnail begin 32x32 {len(png_1x1)}\\n'\n"
+                    "    f'; {png_1x1}\\n'\n"
+                    "    '; thumbnail end\\n'\n"
+                    "    'G90\\nM83\\n'\n"
+                    "    '; printing object cube_a id:0 copy 0\\n'\n"
+                    "    'G1 X10 Y10 E0.5 F6000\\nG1 X30 Y10 E0.5\\nG1 X30 Y30 E0.5\\nG1 X10 Y30 E0.5\\n'\n"
+                    "    '; stop printing object cube_a id:0 copy 0\\n'\n"
+                    "    '; estimated printing time (normal mode) = 4m 12s\\n'\n"
+                    ").encode('utf-8')\n"
+                    "boundary = '----K2QemuBoundary987654'\n"
+                    "mp = (\n"
+                    "    f'--{boundary}\\r\\n'\n"
+                    "    'Content-Disposition: form-data; name=\"root\"\\r\\n\\r\\ngcodes\\r\\n'\n"
+                    "    f'--{boundary}\\r\\n'\n"
+                    "    'Content-Disposition: form-data; name=\"file\"; filename=\"qemu_multi.gcode\"\\r\\n'\n"
+                    "    'Content-Type: application/octet-stream\\r\\n\\r\\n'\n"
+                    ").encode('utf-8') + gcode_body + f'\\r\\n--{boundary}--\\r\\n'.encode('utf-8')\n"
+                    "req = urllib.request.Request(\n"
+                    "    'http://127.0.0.1:7126/server/files/upload',\n"
+                    "    data=mp,\n"
+                    "    headers={'Content-Type': f'multipart/form-data; boundary={boundary}'},\n"
+                    "    method='POST',\n"
+                    ")\n"
+                    "with urllib.request.urlopen(req, timeout=15) as up_resp:\n"
+                    "    assert up_resp.status == 201, up_resp.status\n"
+                    "    up_json = json.load(up_resp)\n"
+                    "    assert up_json['item']['path'] == 'qemu_multi.gcode', up_json\n"
+                    "with urllib.request.urlopen('http://127.0.0.1:7126/server/files/metadata?filename=qemu_multi.gcode', timeout=10) as m_resp:\n"
+                    "    meta = json.load(m_resp)['result']\n"
+                    "objs = meta.get('objects') or []\n"
+                    "assert meta.get('slicer') == 'OrcaSlicer' and len(objs) == 1 and objs[0]['name'] == 'cube_a_id_0_copy_0', meta\n"
+                    "thumbs = meta.get('thumbnails') or []\n"
+                    "assert len(thumbs) >= 1 and thumbs[0]['relative_path'].endswith('.png'), meta\n"
+                    "with urllib.request.urlopen('http://127.0.0.1:7126/server/files/gcodes/' + thumbs[0]['relative_path'], timeout=10) as t_resp:\n"
+                    "    assert t_resp.read(8) == b'\\x89PNG\\r\\n\\x1a\\n'\n"
+                    "with urllib.request.urlopen('http://127.0.0.1:7126/server/files/gcodes/qemu_multi.gcode', timeout=10) as g_resp:\n"
+                    "    assert b'EXCLUDE_OBJECT_DEFINE NAME=cube_a_id_0_copy_0' in g_resp.read()\n"
+                    "del_req = urllib.request.Request('http://127.0.0.1:7126/server/files/gcodes/qemu_multi.gcode', method='DELETE')\n"
+                    "urllib.request.urlopen(del_req, timeout=10).read()\n"
                     "print('K2GCODE_OK')\n"
                     "PY",
                     timeout=45.0,
@@ -673,7 +716,7 @@ def run_suite(args: argparse.Namespace) -> int:
                 for marker in ("SHAPER_OK:", "K2FAST_OK", "K2PRTOUCH_OK", "K2GCODE_OK"):
                     assert_in(marker, marker, out)
 
-            check("Tier 1+2 ARMv7 Rust CFFI (.so) + k2pa shaper (no NumPy) + k2gcode Moonraker hook", t_tier1_tier2_rust_accelerators)
+            check("Tier 1+2 ARMv7 Rust CFFI (.so) + k2pa shaper (no NumPy) + k2raker/k2gcode upload", t_tier1_tier2_rust_accelerators)
 
             def t_fw_env_tools():
                 rc, out = vm.run_cmd(

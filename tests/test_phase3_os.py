@@ -349,6 +349,17 @@ class TestPhase3OsScripts(unittest.TestCase):
             with self.assertRaises(ValueError):
                 mod.verify_bootimg_targets_slot(no_phy, t_b)
 
+        # Without K2_PASSWORD, ssh_base_cmd must allow OpenSSH ControlMaster sockets and set BatchMode=yes
+        old_pw = os.environ.pop("K2_PASSWORD", None)
+        try:
+            cmd_key = mod.ssh_base_cmd("192.168.1.146", "root", 22)
+            self.assertIn("BatchMode=yes", cmd_key)
+            self.assertNotIn("ControlMaster=no", cmd_key)
+            self.assertNotIn("ControlPath=none", cmd_key)
+        finally:
+            if old_pw is not None:
+                os.environ["K2_PASSWORD"] = old_pw
+
     def test_klipper_gcode_macro_jinja_bytecode_cache(self):
         gm_path = REPO_ROOT / "klippy" / "extras" / "gcode_macro.py"
         if not gm_path.is_file():
@@ -415,14 +426,60 @@ class TestPhase3OsScripts(unittest.TestCase):
                 else:
                     os.environ["OKL_RUNTIME_JINJA_CACHE_DIR"] = old_rt_env
 
-    def test_moonraker_zeroconf_serializes_boot_net_state_updates(self):
-        zc_path = REPO_ROOT / "moonraker" / "moonraker" / "components" / "zeroconf.py"
-        if not zc_path.is_file():
-            self.skipTest("assembled moonraker zeroconf.py not present")
-        text = zc_path.read_text(encoding="utf-8")
-        self.assertIn("self._zc_lock = asyncio.Lock()", text)
-        self.assertIn("self._pending_network", text)
-        self.assertIn("if not self._registered:", text)
+    def test_k2raker_cutover_lean_python_env_and_systemctl_pid_status(self):
+        mr = (OS_DIR / "s6" / "services" / "moonraker" / "run").read_text(encoding="utf-8")
+        self.assertIn('"$BUNDLE/k2raker/k2raker"', mr)
+        self.assertNotIn("moonraker.py", mr)
+
+        rootfs_nix = (REPO_ROOT / "nix" / "rootfs-k2plus.nix").read_text(encoding="utf-8")
+        self.assertIn("opt/k2-openklipper/k2raker/k2raker", rootfs_nix)
+        self.assertIn("k2raker/k2raker", rootfs_nix)
+        for keep_pkg in ("ps.cffi", "ps.greenlet", "ps.jinja2", "ps.markupsafe", "ps.pyserial"):
+            self.assertIn(keep_pkg, rootfs_nix)
+        for dropped_pkg in (
+            "ps.tornado",
+            "ps.lmdb",
+            "ps.streaming-form-data",
+            "ps.distro",
+            "ps.inotify-simple",
+            "ps.zeroconf",
+            "ps.preprocess-cancellation",
+            "ps.pyyaml",
+            "ps.importlib-metadata",
+            "dbusNextLean",
+            "ps.libnacl",
+            "pillowLean",
+            "ps.pyserial-asyncio",
+        ):
+            self.assertNotIn(dropped_pkg, rootfs_nix)
+        self.assertIn("iproute2Lean", rootfs_nix)
+        self.assertIn("systemctlBin", rootfs_nix)
+
+        # Verify `systemctl status <pid>` maps a running `k2raker` process to `moonraker.service`
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            sc = self._ensure_systemctl_bin(td_path)
+            env = os.environ.copy()
+            env["OKL_SHIM_STATE_DIR"] = td
+            subprocess.run([sc, "start", "moonraker.service"], env=env, check=True)
+            dummy = subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(30)", "/opt/k2-openklipper/k2raker/k2raker"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            try:
+                r = subprocess.run(
+                    [sc, "status", str(dummy.pid)],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                self.assertIn("moonraker.service", r.stdout)
+                self.assertIn("Active: active (running)", r.stdout)
+            finally:
+                dummy.terminate()
+                dummy.wait(timeout=5)
 
 
 if __name__ == "__main__":
