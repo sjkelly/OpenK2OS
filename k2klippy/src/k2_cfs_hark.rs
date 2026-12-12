@@ -15180,6 +15180,7 @@ pub struct K2CfsHarkSuite {
     pub flow_cal: HarkFlowCal,
     pub calib: HarkCalib,
     pub mesh_check: HarkMeshCheck,
+    last_safety_poll_time: Option<f64>,
 }
 
 impl K2CfsHarkSuite {
@@ -15227,6 +15228,7 @@ impl K2CfsHarkSuite {
             flow_cal,
             calib,
             mesh_check,
+            last_safety_poll_time: None,
         })
     }
 
@@ -15294,8 +15296,20 @@ impl K2CfsHarkSuite {
         // 1. Chamber PTC supervisor (1 Hz)
         self.chamber.supervise(host);
 
-        // 2. Print safety watch (fans + closed-loop motor protection)
-        self.safety.poll(host, &mut self.motor_bus, transport);
+        // 2. Print safety watch (fans + closed-loop motor protection), gated on `poll_interval`
+        //    (`hark_safety.py:152`) or immediate print-state transitions.
+        let ps = host.print_state();
+        let printing_now = ps.state == "printing";
+        let safety_iv = self.safety.cfg.poll_interval.max(0.5);
+        let due_safety = printing_now != self.safety.was_printing
+            || self
+                .last_safety_poll_time
+                .map(|t| now_sec - t >= safety_iv)
+                .unwrap_or(true);
+        if due_safety {
+            self.last_safety_poll_time = Some(now_sec);
+            self.safety.poll(host, &mut self.motor_bus, transport);
+        }
 
         // 3. Tool-map auto-clear watcher
         let ps = host.print_state();
@@ -15570,6 +15584,34 @@ impl K2CfsHarkSuite {
             _ => return Ok(false),
         }
         Ok(true)
+    }
+
+    /// Query a single Klippy printer object status owned by `k2_cfs_hark` in `O(1)` without
+    /// serializing the other 18 suite status dictionaries.
+    pub fn query_single_status(&self, host: &dyn HostAdapter, object_name: &str) -> Option<Value> {
+        match object_name {
+            "k2_motor_bus" => Some(self.motor_bus.get_status()),
+            "hark_cfs_slots" => {
+                let ps = host.print_state();
+                Some(self.cfs_slots.get_status(self.cfs.fitted, &ps))
+            }
+            "hark_pid_profiles" => Some(self.pid_profiles.get_status()),
+            "k2_cfs" => Some(self.cfs.get_status()),
+            "hark_chamber" => Some(self.chamber.get_status(host)),
+            "hark_plr" => Some(self.plr.get_status()),
+            "hark_safety" => Some(self.safety.get_status()),
+            "fan_feedback" => Some(self.fan_feedback.get_status()),
+            "hark_fans" => Some(self.fans.get_status()),
+            "hark_bed_power" => Some(self.bed_power.get_status()),
+            "hark_maintenance" => Some(self.maintenance.get_status()),
+            "hark_flow_cal" => Some(self.flow_cal.get_status()),
+            "hark_calib" => Some(self.calib.get_status()),
+            "hark_mesh_check" => Some(self.mesh_check.get_status()),
+            _ if object_name.starts_with("temperature_sensor motor_") => {
+                self.motor_bus.get_temp_sensor_statuses().remove(object_name)
+            }
+            _ => None,
+        }
     }
 
     /// Collect all Klippy printer object status dictionaries owned by `k2_cfs_hark`.
@@ -17402,6 +17444,7 @@ mod tests {
             flow_cal: HarkFlowCal::default(),
             calib: HarkCalib::new(),
             mesh_check: HarkMeshCheck::new(),
+            last_safety_poll_time: None,
         };
 
         // Unrecognized G-code returns Ok(false)
@@ -18224,6 +18267,7 @@ mod tests {
             flow_cal: HarkFlowCal::default(),
             calib: HarkCalib::new(),
             mesh_check: HarkMeshCheck::new(),
+            last_safety_poll_time: None,
         };
         let mut tr = MockTransport::new();
         host.ps.state = "standby".into();

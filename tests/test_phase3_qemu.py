@@ -207,6 +207,7 @@ def build_qemu_cmd(
     udisk_img: Path,
     ssh_port: int,
     moonraker_port: int,
+    mainsail_http_port: int,
     mainsail_port: int,
     mainsail_alt_port: int,
     interactive: bool = False,
@@ -245,6 +246,7 @@ def build_qemu_cmd(
             f"user,id=n0,"
             f"hostfwd=tcp:127.0.0.1:{ssh_port}-:22,"
             f"hostfwd=tcp:127.0.0.1:{moonraker_port}-:7126,"
+            f"hostfwd=tcp:127.0.0.1:{mainsail_http_port}-:80,"
             f"hostfwd=tcp:127.0.0.1:{mainsail_port}-:4409,"
             f"hostfwd=tcp:127.0.0.1:{mainsail_alt_port}-:4408"
         ),
@@ -356,6 +358,7 @@ def run_suite(args: argparse.Namespace) -> int:
 
         ssh_port = pick_free_port()
         moonraker_port = pick_free_port()
+        mainsail_http_port = pick_free_port()
         mainsail_port = pick_free_port()
         mainsail_alt_port = pick_free_port()
 
@@ -367,6 +370,7 @@ def run_suite(args: argparse.Namespace) -> int:
             udisk_img,
             ssh_port,
             moonraker_port,
+            mainsail_http_port,
             mainsail_port,
             mainsail_alt_port,
             interactive=args.interactive,
@@ -374,6 +378,7 @@ def run_suite(args: argparse.Namespace) -> int:
 
         if args.interactive:
             print(f"Interactive QEMU session:")
+            print(f"  Mainsail (:80):   http://127.0.0.1:{mainsail_http_port}/")
             print(f"  Mainsail (:4409): http://127.0.0.1:{mainsail_port}/")
             print(f"  Mainsail (:4408): http://127.0.0.1:{mainsail_alt_port}/")
             print(f"  Moonraker:        http://127.0.0.1:{moonraker_port}/server/info")
@@ -549,7 +554,7 @@ def run_suite(args: argparse.Namespace) -> int:
                 assert_eq("nginx retired & .gz-only Mainsail check rc", rc_ng, 0)
                 assert_in("nginx absent & Mainsail .gz-only", "NO_NGINX_GZ_ONLY_OK", out_ng)
 
-                for guest_port, host_port in ((4409, mainsail_port), (4408, mainsail_alt_port)):
+                for guest_port, host_port in ((80, mainsail_http_port), (4409, mainsail_port), (4408, mainsail_alt_port)):
                     status, body = wait_http(f"http://127.0.0.1:{host_port}/", timeout=35.0)
                     assert_eq(f"Mainsail :{guest_port} HTTP 200", status, 200)
                     assert_in(f"Mainsail :{guest_port} HTML doctype", "<!doctype html>", body.lower())
@@ -598,7 +603,7 @@ def run_suite(args: argparse.Namespace) -> int:
                     assert_eq(f":{guest_port} missing asset HTTP 404", miss_st, 404)
 
                 # Verify /webcam/ reverse proxy on :4409 & :4408 reaches k2cam (:8080)
-                for guest_port, host_port in ((4409, mainsail_port), (4408, mainsail_alt_port)):
+                for guest_port, host_port in ((80, mainsail_http_port), (4409, mainsail_port), (4408, mainsail_alt_port)):
                     wc_st, _, wc_raw = http_request(f"http://127.0.0.1:{host_port}/webcam/")
                     assert_eq(f":{guest_port} /webcam/ proxy HTTP 200", wc_st, 200)
                     assert_in(f":{guest_port} /webcam/ HTML", "<html", wc_raw.decode("utf-8", errors="replace").lower())
@@ -608,7 +613,7 @@ def run_suite(args: argparse.Namespace) -> int:
                     )
                     assert_eq(f":{guest_port} OPTIONS /webcam/whep 204", opt_st, 204)
 
-            check("k2raker serving Mainsail (:4409 & :4408) + .gz + SPA + /webcam/ proxy (no nginx)", t_k2raker_mainsail_and_webcam)
+            check("k2raker serving Mainsail (:80, :4409 & :4408) + .gz + SPA + /webcam/ proxy (no nginx)", t_k2raker_mainsail_and_webcam)
 
             def t_moonraker_api():
                 status, body = wait_http(f"http://127.0.0.1:{moonraker_port}/server/info", timeout=45.0)
@@ -617,8 +622,8 @@ def run_suite(args: argparse.Namespace) -> int:
                 assert_eq("Moonraker API version 1.4.0", data["api_version"][:2], [1, 4])
                 assert_eq("Moonraker zero failed_components", data.get("failed_components", []), [])
                 assert_eq("Moonraker zero warnings", data.get("warnings", []), [])
-                # Verify /server/info directly on k2raker UI listeners :4409 and :4408
-                for label, hport in ((":4409", mainsail_port), (":4408", mainsail_alt_port)):
+                # Verify /server/info directly on k2raker UI listeners :80, :4409, and :4408
+                for label, hport in ((":80", mainsail_http_port), (":4409", mainsail_port), (":4408", mainsail_alt_port)):
                     p_status, p_body = wait_http(f"http://127.0.0.1:{hport}/server/info", timeout=10.0)
                     assert_eq(f"Moonraker {label} HTTP 200", p_status, 200)
                     assert_eq(f"Moonraker {label} API matches", json.loads(p_body)["result"]["api_version"], data["api_version"])

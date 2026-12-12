@@ -1247,25 +1247,30 @@ fn register_s6_inotify_watches(ifd: RawFd, mgr: &MachineManager) {
     if ifd < 0 {
         return;
     }
-    let mask = libc::IN_CLOSE_WRITE
-        | libc::IN_MOVED_TO
-        | libc::IN_ATTRIB
-        | libc::IN_CREATE
-        | libc::IN_DELETE;
 
     if let Some(sdir) = mgr.effective_shim_dir() {
+        let shim_mask = libc::IN_CLOSE_WRITE
+            | libc::IN_MOVED_TO
+            | libc::IN_ATTRIB
+            | libc::IN_CREATE
+            | libc::IN_DELETE;
         if let Some(c_dir) = path_to_cstring(&sdir) {
             unsafe {
-                libc::inotify_add_watch(ifd, c_dir.as_ptr(), mask);
+                libc::inotify_add_watch(ifd, c_dir.as_ptr(), shim_mask);
             }
         }
         return;
     }
 
+    // Do NOT watch `IN_CLOSE_WRITE` on `<svc>/supervise`: `check_s6_dir_up` probes
+    // `supervise/control` with `open(O_WRONLY | O_NONBLOCK)` + `close()`, which emits
+    // `IN_CLOSE_WRITE` on `supervise/` and would self-retrigger `inotify` in a tight loop!
+    // `k2init` / `s6-supervise` updates `supervise/status` atomically via `rename()` (`IN_MOVED_TO`).
+    let s6_mask = libc::IN_MOVED_TO | libc::IN_CREATE | libc::IN_DELETE;
     let root = mgr.effective_s6_root();
     if let Some(c_root) = path_to_cstring(&root) {
         unsafe {
-            libc::inotify_add_watch(ifd, c_root.as_ptr(), mask);
+            libc::inotify_add_watch(ifd, c_root.as_ptr(), s6_mask);
         }
     }
     if let Ok(entries) = fs::read_dir(&root) {
@@ -1274,7 +1279,7 @@ fn register_s6_inotify_watches(ifd: RawFd, mgr: &MachineManager) {
             if sup.is_dir() {
                 if let Some(c_sup) = path_to_cstring(&sup) {
                     unsafe {
-                        libc::inotify_add_watch(ifd, c_sup.as_ptr(), mask);
+                        libc::inotify_add_watch(ifd, c_sup.as_ptr(), s6_mask);
                     }
                 }
             }

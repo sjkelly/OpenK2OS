@@ -183,10 +183,10 @@ unsafe fn pollreactor_check_timers(pr: *mut PollReactor, eventtime: f64, mut bus
         return 0;
     }
     let timeout = sys::m_ceil(((*pr).next_timer - eventtime) * 1000.0);
-    if timeout < 1.0 {
-        1
-    } else if timeout > 1000.0 {
+    if !timeout.is_finite() || timeout > 1000.0 {
         1000
+    } else if timeout < 1.0 {
+        1
     } else {
         timeout as i32
     }

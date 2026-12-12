@@ -1040,7 +1040,10 @@ impl K2FastEngine {
         }
 
         // Handle "NeedPrime" / "Priming" -> active state transition identically to
-        // `ToolHead._process_lookahead` right before emitting to trapq.
+        // `ToolHead._process_lookahead` right before emitting to trapq. Once active
+        // (`special_queuing_state_active == 0 && print_time > 0.0`), `print_time`
+        // MUST remain contiguous with the last emitted `TrapQ` segment rather than
+        // advancing to `prime_min_print_time` (`last_step_gen_time + 2 * kin_flush_delay`).
         if self.state.special_queuing_state_active != 0 {
             self.state.special_queuing_state_active = 0;
             self.state.did_prime_transition = 1;
@@ -1048,6 +1051,9 @@ impl K2FastEngine {
                 self.state.print_time = prime_min_print_time;
                 self.state.did_sync_print_time = 1;
             }
+        } else if self.state.print_time == 0.0 && prime_min_print_time > 0.0 {
+            self.state.print_time = prime_min_print_time;
+            self.state.did_sync_print_time = 1;
         }
 
         let trapq_segs_fn: Option<TrapqAppendSegsFn> = if self.cfg.trapq_append_segs_fn != 0 {
@@ -1362,7 +1368,11 @@ impl K2FastEngine {
             return 0;
         }
 
-        // Handle "NeedPrime" / "Priming" -> active transition
+        // Handle "NeedPrime" / "Priming" -> active transition (`ToolHead._process_lookahead`).
+        // Never shift `print_time` or clobber `s_start_v2` during active continuous streaming
+        // (`special_queuing_state_active == 0 && print_time > 0.0`), where `prime_min_print_time`
+        // (`last_step_gen_time + 2 * kin_flush_delay`) routinely exceeds `print_time` by
+        // `1 * kin_flush_delay` right after `advance_active_streaming_steps()`.
         if self.state.special_queuing_state_active != 0 {
             self.state.special_queuing_state_active = 0;
             self.state.did_prime_transition = 1;
@@ -1370,6 +1380,9 @@ impl K2FastEngine {
                 self.state.print_time = prime_min_print_time;
                 self.state.did_sync_print_time = 1;
             }
+        } else if self.state.print_time == 0.0 && prime_min_print_time > 0.0 {
+            self.state.print_time = prime_min_print_time;
+            self.state.did_sync_print_time = 1;
         }
 
         let append_segs = unsafe {
@@ -2443,10 +2456,73 @@ pub extern "C" fn k2fast_engine_push_toolhead_move(
     let mut res = K2FastBlockResult::default();
     if let Some(mv) = mv_opt {
         eng.state.th_commanded_pos = mv.end_pos;
+        eng.state.bm_last_pos = mv.end_pos;
+        eng.state.gm_last_pos = mv.end_pos;
         if eng.push_ring_move(mv) {
             eng.flush_to_trapq_inner(true, prime_min_print_time, &mut res);
         }
     }
+    if !out_state.is_null() {
+        unsafe {
+            *out_state = eng.state;
+        }
+    }
+    if !out_result.is_null() {
+        unsafe {
+            *out_result = res;
+        }
+    }
+    0
+}
+
+/// Push a single 4-axis G-code move (`unmeshed_pos = [x, y, z, e]` at `speed` mm/s) through
+/// `stage_transform_move` (`[bed_mesh]` bicubic Z-splitting & Z-fade compensation) into the
+/// unified native lookahead ring buffer.
+/// Returns `0` on success, `< 0` if kinematic/extruder/mesh check failed.
+#[no_mangle]
+pub extern "C" fn k2fast_engine_push_gcode_move(
+    engine: *mut K2FastEngine,
+    unmeshed_pos_ptr: *const f64,
+    speed: f64,
+    prime_min_print_time: f64,
+    out_state: *mut K2FastSyncState,
+    out_result: *mut K2FastBlockResult,
+) -> i32 {
+    if engine.is_null() || unmeshed_pos_ptr.is_null() {
+        return -1;
+    }
+    let eng = unsafe { &mut *engine };
+    eng.state.fade_completed_now = 0;
+    eng.state.did_prime_transition = 0;
+    eng.state.did_sync_print_time = 0;
+    eng.state.did_update_velocity_limits = 0;
+    eng.state.eo_did_update_current = 0;
+    eng.state.eo_has_last_speed = 0;
+    eng.overflow_cbs.clear();
+    eng.seg_scratch.clear();
+    let newpos_s = unsafe { slice::from_raw_parts(unmeshed_pos_ptr, 4) };
+    let newpos = [newpos_s[0], newpos_s[1], newpos_s[2], newpos_s[3]];
+    let prev_bm = eng.state.bm_last_pos;
+    let mut sim_th = eng.state.th_commanded_pos;
+
+    let Ok((splits, fade_z)) = eng.stage_transform_move(&prev_bm, &mut sim_th, &newpos, speed)
+    else {
+        eng.seg_scratch.clear();
+        return -1;
+    };
+
+    let mut res = K2FastBlockResult::default();
+    eng.state.gm_last_pos = newpos;
+    eng.state.bm_last_pos = newpos;
+    if let Some(fz) = fade_z {
+        eng.state.bm_log_fade_complete = 0;
+        eng.state.fade_completed_now = 1;
+        eng.state.fade_completed_z = fz;
+    }
+    eng.commit_staged_segments(prime_min_print_time, &mut res);
+    res.g1_moves += 1;
+    res.mesh_splits += splits;
+
     if !out_state.is_null() {
         unsafe {
             *out_state = eng.state;
@@ -2864,6 +2940,26 @@ pub extern "C" fn k2fast_engine_process_block(
         }
     }
     0
+}
+
+/// Return `(ring_len, sum(min_move_t))` for un-flushed moves currently queued in `K2FastEngine`'s
+/// lookahead ring without modifying state or forcing a velocity stop.
+pub fn k2fast_engine_pending_ring_time(engine: *const K2FastEngine) -> (usize, f64) {
+    if engine.is_null() {
+        return (0, 0.0);
+    }
+    let eng = unsafe { &*engine };
+    let n = eng.ring_len;
+    if n == 0 {
+        return (0, 0.0);
+    }
+    let mask = eng.ring_mask();
+    let head = eng.ring_head;
+    let mut sum_t = 0.0;
+    for i in 0..n {
+        sum_t += eng.ring[(head + i) & mask].min_move_t;
+    }
+    (n, sum_t)
 }
 
 #[cfg(test)]
@@ -3566,6 +3662,121 @@ G1 X120 Y40 Z0.2 E2.0 F18000\n";
                     b.start_z
                 );
                 assert!(b.print_time >= a.print_time + a.move_t - 1e-11);
+            }
+        });
+
+        k2fast_engine_destroy(eng);
+    }
+
+    #[test]
+    fn test_scurve_continuous_streaming_ignores_prime_min_print_time_after_prime() {
+        RECORDED_SEGS.with(|r| r.borrow_mut().clear());
+
+        let eng = k2fast_engine_create();
+        let mut cfg = base_test_config();
+        cfg.trapq_append_fn = mock_trapq_append as *const () as usize as u64;
+        cfg.trapq_append_segs_fn = mock_trapq_append_segs as *const () as usize as u64;
+        cfg.xyz_trapq = 0x1111;
+        cfg.ext_trapq = 0x2222;
+        cfg.bed_mesh_active = 0;
+        cfg.has_z_mesh = 0;
+        cfg.max_velocity = 800.0;
+        cfg.max_accel = 12_000.0;
+        cfg.max_jerk = 3_000_000.0;
+        assert_eq!(k2fast_engine_configure(eng, &cfg), 0);
+
+        let mut st = K2FastSyncState::default();
+        st.gm_last_pos = [170.0, 170.0, 0.35, 130.0];
+        st.bm_last_pos = st.gm_last_pos;
+        st.th_commanded_pos = st.gm_last_pos;
+        st.gm_speed = 60.0;
+        st.gm_speed_factor = 1.0 / 60.0;
+        st.gm_extrude_factor = 1.0;
+        st.gm_absolute_coord = 1;
+        st.gm_absolute_extrude = 0;
+        st.junction_flush = 0.020;
+        st.th_max_velocity = 800.0;
+        st.th_max_accel = 12_000.0;
+        st.th_square_corner_velocity = 9.0;
+        st.th_min_cruise_ratio = 0.5;
+        st.th_max_jerk = 3_000_000.0;
+        recalc_junction_deviation(&mut st);
+        st.special_queuing_state_active = 1;
+        assert_eq!(k2fast_engine_set_state(eng, &st), 0);
+
+        // Stream dense curved Layer-1 hull segments while passing `prime_min_print_time = st.print_time + 0.031`
+        // (simulating `last_step_gen_time = print_time - kin_flush_delay` -> `kin_restart = print_time + kin_flush_delay`).
+        let mut x = 170.0;
+        let mut y = 170.0;
+        let mut res = K2FastBlockResult::default();
+        for i in 0..80 {
+            let theta = (i as f64) * 0.08;
+            x += 0.55 * theta.cos();
+            y += 0.55 * theta.sin();
+            let line = alloc::format!("G1 X{:.4} Y{:.4} E0.042 F3600\n", x, y);
+            let prime_pt = if st.print_time > 0.0 {
+                st.print_time + 0.031
+            } else {
+                200.0
+            };
+            assert_eq!(
+                k2fast_engine_process_block(
+                    eng,
+                    line.as_ptr(),
+                    line.len(),
+                    1,
+                    0,
+                    prime_pt,
+                    1e9,
+                    &mut st,
+                    &mut res,
+                ),
+                0
+            );
+        }
+        let mut fr = K2FastBlockResult::default();
+        k2fast_engine_flush_to_trapq(eng, 0, st.print_time + 0.031, &mut st, &mut fr);
+
+        RECORDED_SEGS.with(|r| {
+            let all = r.borrow();
+            let xyz_segs: Vec<K2TrapqSeg> = all
+                .iter()
+                .filter(|(tq, _)| *tq == 0x1111)
+                .map(|(_, s)| *s)
+                .collect();
+            assert!(xyz_segs.len() > 60);
+            for w in xyz_segs.windows(2) {
+                let a = &w[0];
+                let b = &w[1];
+                let dt_gap = (b.print_time - (a.print_time + a.move_t)).abs();
+                assert!(
+                    dt_gap < 1e-11,
+                    "unexpected gap {} between active streaming segments ({} + {} vs {})",
+                    dt_gap,
+                    a.print_time,
+                    a.move_t,
+                    b.print_time
+                );
+                let da = (a.c1 + (a.c2 + a.c3 * a.move_t) * a.move_t) * a.move_t;
+                let ex = a.start_x + a.axes_r_x * da;
+                let ey = a.start_y + a.axes_r_y * da;
+                let ez = a.start_z + a.axes_r_z * da;
+                let jump = ((b.start_x - ex).powi(2)
+                    + (b.start_y - ey).powi(2)
+                    + (b.start_z - ez).powi(2))
+                .sqrt();
+                assert!(
+                    jump < 1e-9,
+                    "spatial discontinuity {} mm at pt={}: ({}, {}, {}) -> ({}, {}, {})",
+                    jump,
+                    b.print_time,
+                    ex,
+                    ey,
+                    ez,
+                    b.start_x,
+                    b.start_y,
+                    b.start_z
+                );
             }
         });
 

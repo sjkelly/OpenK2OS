@@ -26,4 +26,5 @@ export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 exec taskset 0x1 "$BUNDLE/k2raker/k2raker" \
     -d "$PDATA" \
     -c "$CONF" \
-    -l "$PDATA/logs/moonraker.log"
+    -l "$PDATA/logs/moonraker.log" \
+    --ui-ports 80,4409,4408

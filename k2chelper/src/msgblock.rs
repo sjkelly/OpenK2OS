@@ -288,10 +288,20 @@ pub fn clock_to_time(ce: &ClockEstimate, clock: u64) -> f64 {
 }
 
 /// Convert a host time in seconds to the nearest 64-bit MCU clock value.
+/// Saturates at `0` and `MAX_CLOCK` so negative deltas before `conv_time` never
+/// wrap unsigned `u64` above `MAX_CLOCK`.
 #[inline]
 pub fn clock_from_time(ce: &ClockEstimate, time: f64) -> u64 {
-    let delta = ((time - ce.conv_time) * ce.est_freq + 0.5) as i64;
-    (delta as u64).wrapping_add(ce.conv_clock)
+    let raw = (time - ce.conv_time) * ce.est_freq + 0.5;
+    if !(raw >= -9.0e18 && raw <= 9.0e18) {
+        return if raw < 0.0 { 0 } else { MAX_CLOCK };
+    }
+    let delta = raw as i64;
+    if delta < 0 {
+        ce.conv_clock.saturating_sub(delta.unsigned_abs())
+    } else {
+        ce.conv_clock.saturating_add(delta as u64).min(MAX_CLOCK)
+    }
 }
 
 /// Populate a `ClockEstimate` structure.

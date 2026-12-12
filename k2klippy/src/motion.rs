@@ -35,11 +35,12 @@ use k2chelper::{
 use k2fast::arcs::{k2fast_plan_arc, K2FAST_ARC_PLANE_XY, K2FAST_ARC_PLANE_XZ, K2FAST_ARC_PLANE_YZ};
 use k2fast::engine::{
     k2fast_engine_configure, k2fast_engine_create, k2fast_engine_destroy,
-    k2fast_engine_flush_to_trapq, k2fast_engine_get_state, k2fast_engine_process_block,
-    k2fast_engine_push_toolhead_move, k2fast_engine_reset_queue, k2fast_engine_set_flush_time,
-    k2fast_engine_set_mesh, k2fast_engine_set_objects, k2fast_engine_set_state, K2FastBlockResult,
-    K2FastEngine, K2FastEngineConfig, K2FastSyncState, K2TrapqSeg, TrapqAppendFn,
-    TrapqAppendSegsFn, K2FAST_LOOKAHEAD_FLUSH_TIME, K2FAST_MODAL_ALL,
+    k2fast_engine_flush_to_trapq, k2fast_engine_get_state, k2fast_engine_pending_ring_time,
+    k2fast_engine_process_block, k2fast_engine_push_gcode_move, k2fast_engine_push_toolhead_move,
+    k2fast_engine_reset_queue, k2fast_engine_set_flush_time, k2fast_engine_set_mesh,
+    k2fast_engine_set_objects, k2fast_engine_set_state, K2FastBlockResult, K2FastEngine,
+    K2FastEngineConfig, K2FastSyncState, K2TrapqSeg, TrapqAppendFn, TrapqAppendSegsFn,
+    K2FAST_LOOKAHEAD_FLUSH_TIME, K2FAST_MODAL_ALL,
 };
 use k2fast::mesh::{
     k2fast_mesh_interpolate_bicubic, k2fast_mesh_interpolate_lagrange, mesh_calc_z_slice,
@@ -1146,12 +1147,20 @@ impl GcodeArcs {
         }
         let cnt = n as usize;
         let mut out = Vec::with_capacity(cnt);
+        let mut cur_e = current_pos[3];
         for i in 0..cnt {
+            if has_e_move != 0 {
+                if absolute_extrude {
+                    cur_e = buf[i * 4 + 3];
+                } else {
+                    cur_e += buf[i * 4 + 3];
+                }
+            }
             out.push([
                 buf[i * 4],
                 buf[i * 4 + 1],
                 buf[i * 4 + 2],
-                buf[i * 4 + 3],
+                cur_e,
             ]);
         }
         Ok(out)
@@ -1823,6 +1832,18 @@ impl Toolhead {
     }
 
     fn ensure_active_motors_enabled(&mut self) -> Result<(), McuError> {
+        let all_on = self
+            .steppers
+            .iter()
+            .all(|s| self.stepper_enable.is_enabled(&s.name))
+            && self
+                .extruder_stepper
+                .as_ref()
+                .is_none_or(|e| self.stepper_enable.is_enabled(&e.name));
+        if all_on {
+            return Ok(());
+        }
+        self.flush_lookahead(false)?;
         let pt = self.print_time().max(self.prime_min_print_time());
         let names: Vec<String> = self
             .steppers
@@ -1863,6 +1884,40 @@ impl Toolhead {
         }
         if res.did_emit_trapq != 0 {
             self.note_mcu_movequeue_activity(st.print_time);
+            self.advance_active_streaming_steps()?;
+        }
+        Ok(res)
+    }
+
+    /// Push a G-code 4-axis `[x, y, z, e]` move in un-meshed G-code/toolhead coordinates through
+    /// `[bed_mesh]` bicubic Z-splitting & Z-fade compensation (`stage_transform_move`) into the
+    /// native `K2FastEngine` lookahead + 7-segment S-curve planner.
+    pub fn move_gcode_to(
+        &mut self,
+        unmeshed_pos: [f64; 4],
+        speed: f64,
+    ) -> Result<K2FastBlockResult, McuError> {
+        self.ensure_active_motors_enabled()?;
+        let prime_pt = self.prime_min_print_time();
+        let mut st = K2FastSyncState::default();
+        let mut res = K2FastBlockResult::default();
+        let rc = k2fast_engine_push_gcode_move(
+            self.engine,
+            unmeshed_pos.as_ptr(),
+            speed,
+            prime_pt,
+            &mut st,
+            &mut res,
+        );
+        if rc < 0 {
+            return Err(McuError::ConfigError(format!(
+                "Move out of range or invalid: [{:.3}, {:.3}, {:.3}, {:.3}] @ {:.1}",
+                unmeshed_pos[0], unmeshed_pos[1], unmeshed_pos[2], unmeshed_pos[3], speed
+            )));
+        }
+        if res.did_emit_trapq != 0 {
+            self.note_mcu_movequeue_activity(st.print_time);
+            self.advance_active_streaming_steps()?;
         }
         Ok(res)
     }
@@ -2031,6 +2086,127 @@ impl Toolhead {
 
         self.last_flush_time = flush_time;
         self.last_step_gen_time = sg_time;
+        Ok(())
+    }
+
+    /// Return `(ring_len, sum(min_move_t))` for un-flushed moves currently in `K2FastEngine`'s ring.
+    #[inline]
+    pub fn pending_ring_time(&self) -> (usize, f64) {
+        k2fast_engine_pending_ring_time(self.engine)
+    }
+
+    /// Total motion duration (`TrapQ` + lookahead ring, in seconds) currently buffered ahead of `est_pt`.
+    #[inline]
+    pub fn buffered_ahead_time(&self, est_pt: f64) -> f64 {
+        let st = self.get_engine_state();
+        let (_, ring_t) = self.pending_ring_time();
+        (st.print_time.max(est_pt) - est_pt) + ring_t
+    }
+
+    /// Schedule time for non-blocking lookahead-synchronized commands (`M106` / `M107` / `SET_FAN_SPEED`)
+    /// so mid-layer cooling fan ramps synchronize with the queued move stream without forcing a `v = 0`
+    /// `flush_lookahead(false)` stop or resetting `special_queuing_state_active = 1`.
+    pub fn nonblocking_fan_print_time(&self) -> f64 {
+        let st = self.get_engine_state();
+        let (_, ring_t) = self.pending_ring_time();
+        if st.special_queuing_state_active == 0 && st.print_time > 0.0 {
+            st.print_time + ring_t
+        } else {
+            let min_pt = self.prime_min_print_time();
+            (st.print_time.max(min_pt) + ring_t).max(min_pt)
+        }
+    }
+
+    /// Advance compressed step generation strictly behind the Input Shaper / Pressure Advance
+    /// lookahead horizon (`aggr_sg_time = need_step_gen_time - 2 * kin_flush_delay == print_time - kin_flush_delay`),
+    /// matching `motion_queuing.py:_flush_handler` so subsequently appended `TrapQ` moves never
+    /// overlap already-flushed `stepcompress` clocks.
+    pub fn advance_active_streaming_steps(&mut self) -> Result<(), McuError> {
+        let aggr_sg_time = self.need_step_gen_time - 2.0 * self.kin_flush_delay;
+        if aggr_sg_time <= self.last_step_gen_time {
+            return Ok(());
+        }
+        if self.primary_mcu.is_fileoutput() {
+            if aggr_sg_time > self.last_step_gen_time + 0.250 {
+                let want_flush = (aggr_sg_time - 0.250)
+                    .max(self.last_flush_time)
+                    .min(aggr_sg_time);
+                self.advance_flush_time(want_flush, aggr_sg_time)?;
+            }
+            return Ok(());
+        }
+        let est_pt = self.primary_mcu.estimated_print_time(get_monotonic());
+        let want_sg = (est_pt + 1.250).min(aggr_sg_time);
+        if want_sg > self.last_step_gen_time {
+            let want_flush = (want_sg - 0.250).max(self.last_flush_time).min(want_sg);
+            self.advance_flush_time(want_flush, want_sg)?;
+        }
+        Ok(())
+    }
+
+    /// Background lookahead & step-generation supervisor (`motion_queuing.py:_flush_handler` +
+    /// `toolhead.py:_handle_step_flush` + `_priming_handler`):
+    /// - Never prematurely flushes `< BUFFER_TIME_HIGH` (`2.0 s`) unprimed moves while `virtual_sdcard`
+    ///   is actively streaming (`!is_idle_tick`).
+    /// - Never generates steps past `print_time - kin_flush_delay` while `special_queuing_state_active == 0`.
+    /// - Cleanly executes a runout flush (`flush_lookahead(false)` -> `special_queuing_state_active = 1`)
+    ///   if the host move stream stalls within `BGFLUSH_LOW_TIME` (`200 ms`) of `aggr_sg_time` or on
+    ///   an idle tick, guaranteeing the next move re-primes safely in the future.
+    pub fn note_lookahead_step_generation(&mut self, is_idle_tick: bool) -> Result<(), McuError> {
+        if self.primary_mcu.is_fileoutput() {
+            if is_idle_tick {
+                let (ring_n, _) = self.pending_ring_time();
+                if ring_n > 0 {
+                    self.flush_lookahead(false)?;
+                }
+                let target = self.need_step_gen_time;
+                if target > self.last_step_gen_time || target > self.last_flush_time {
+                    self.advance_flush_time(target, target)?;
+                }
+            } else {
+                self.advance_active_streaming_steps()?;
+            }
+            return Ok(());
+        }
+
+        let st = self.get_engine_state();
+        let (ring_n, _) = self.pending_ring_time();
+        let est_pt = self.primary_mcu.estimated_print_time(get_monotonic());
+
+        if st.special_queuing_state_active != 0 {
+            if is_idle_tick {
+                if ring_n > 0 {
+                    self.flush_lookahead(false)?;
+                }
+                let want_flush = (est_pt + 1.000).min(self.need_flush_time);
+                let want_sg = (est_pt + 1.250).min(self.need_step_gen_time);
+                if want_flush > self.last_flush_time || want_sg > self.last_step_gen_time {
+                    self.advance_flush_time(want_flush, want_sg)?;
+                }
+            }
+            return Ok(());
+        }
+
+        // In `"main"` continuous streaming state (`special_queuing_state_active == 0`):
+        let mut aggr_sg_time = self.need_step_gen_time - 2.0 * self.kin_flush_delay;
+        if ring_n > 0 && est_pt + 1.250 >= aggr_sg_time {
+            self.flush_lookahead(true)?;
+            aggr_sg_time = self.need_step_gen_time - 2.0 * self.kin_flush_delay;
+        }
+
+        if !is_idle_tick && est_pt + BGFLUSH_LOW_TIME < aggr_sg_time {
+            self.advance_active_streaming_steps()?;
+        } else if is_idle_tick || est_pt + BGFLUSH_LOW_TIME >= aggr_sg_time {
+            // Buffer running low or G-code input paused (`toolhead.py:_handle_step_flush`):
+            // decelerate remaining lookahead ring smoothly to `v = 0` and re-enter `"NeedPrime"`
+            // (`special_queuing_state_active = 1`) before generating steps into the `kin_flush_delay` tail!
+            self.flush_lookahead(false)?;
+            let want_flush = (est_pt + 1.000).min(self.need_flush_time);
+            let want_sg = (est_pt + 1.250).min(self.need_step_gen_time);
+            if want_flush > self.last_flush_time || want_sg > self.last_step_gen_time {
+                self.advance_flush_time(want_flush, want_sg)?;
+            }
+        }
         Ok(())
     }
 

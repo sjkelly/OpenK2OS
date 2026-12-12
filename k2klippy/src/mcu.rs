@@ -680,6 +680,9 @@ impl McuSerial {
         thread::Builder::new()
             .name(th_name)
             .spawn(move || {
+                // Keep MCU RX (`clock`, `analog_in_state` thermistors, `shutdown`) above
+                // `GCodeHost` (`SCHED_FIFO 50`) and below `serialqueue` (`SCHED_FIFO 80`).
+                let _ = crate::reactor::enable_realtime(Some(60), false);
                 loop {
                     let mut pqm = PullQueueMessage::default();
                     unsafe {
@@ -1935,6 +1938,9 @@ impl Mcu {
         let handle = thread::Builder::new()
             .name(th_name)
             .spawn(move || {
+                // Keep 0.9839s 32-bit `ClockSync` polling above `GCodeHost` (`SCHED_FIFO 50`)
+                // so heavy G-code / macro execution on `CPU1` can never starve wrap tracking.
+                let _ = crate::reactor::enable_realtime(Some(60), false);
                 let mut next_deadline = Instant::now();
                 loop {
                     let interval = match weak_mcu.upgrade() {
@@ -2525,9 +2531,21 @@ impl McuDigitalOut {
     }
 
     pub fn set_digital(&self, print_time: f64, value: bool) -> Result<(), McuError> {
-        let clock = self.mcu.print_time_to_clock(print_time);
+        let raw_clock = self.mcu.print_time_to_clock(print_time);
+        let mut prev = self.last_clock.load(Ordering::Acquire);
+        let (minclock, clock) = loop {
+            let next = raw_clock.max(prev);
+            match self.last_clock.compare_exchange_weak(
+                prev,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break (prev, next),
+                Err(actual) => prev = actual,
+            }
+        };
         let on_val = (value ^ self.invert) as u32;
-        let minclock = self.last_clock.swap(clock, Ordering::AcqRel);
         let cmd = format!(
             "queue_digital_out oid={} clock={} on_ticks={}",
             self.oid, clock as u32, on_val
@@ -2715,8 +2733,20 @@ impl McuPwm {
         if self.invert {
             v = 1.0 - v;
         }
-        let clock = self.mcu.print_time_to_clock(print_time);
-        let minclock = self.last_clock.swap(clock, Ordering::AcqRel);
+        let raw_clock = self.mcu.print_time_to_clock(print_time);
+        let mut prev = self.last_clock.load(Ordering::Acquire);
+        let (minclock, clock) = loop {
+            let next = raw_clock.max(prev);
+            match self.last_clock.compare_exchange_weak(
+                prev,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break (prev, next),
+                Err(actual) => prev = actual,
+            }
+        };
         let scale = *self.pwm_max.lock().unwrap();
         let ticks = (v * scale + 0.5) as u32;
         let cmd = if self.use_hw_cmd.load(Ordering::Relaxed) {
@@ -4024,6 +4054,7 @@ pub struct VerifyHeater {
     goal_temp: f64,
     goal_systime: f64,
     err: f64,
+    last_check_time: Option<f64>,
 }
 
 impl VerifyHeater {
@@ -4046,6 +4077,7 @@ impl VerifyHeater {
             goal_temp: 0.0,
             goal_systime: f64::INFINITY,
             err: 0.0,
+            last_check_time: None,
         }
     }
 
@@ -4058,12 +4090,23 @@ impl VerifyHeater {
     }
 
     /// Run periodic 1-second thermal check (`verify_heater.py:check_event`).
+    /// Rate-gated to `>= 0.95s` intervals (unless `target` changed) so `max_error` stays in true
+    /// `°C · seconds` even when polled from `0.3s` ADC callbacks and `0.1s` supervisor ticks.
     pub fn check_event(
         &mut self,
         eventtime: f64,
         temp: f64,
         target: f64,
     ) -> Result<(), McuError> {
+        let target_changed = (target - self.last_target).abs() > 1.0e-9;
+        if !target_changed {
+            if let Some(prev_t) = self.last_check_time {
+                if eventtime >= prev_t && (eventtime - prev_t) < 0.95 {
+                    return Ok(());
+                }
+            }
+        }
+        self.last_check_time = Some(eventtime);
         if temp >= target - self.hysteresis || target <= 0.0 {
             self.approaching_target = false;
             self.starting_approach = false;
@@ -4138,6 +4181,7 @@ pub struct Heater {
     pub pwm: Option<Arc<McuPwm>>,
     converter: Box<dyn TemperatureConverter>,
     state: Mutex<HeaterState>,
+    fan_listeners: Mutex<Vec<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl Heater {
@@ -4180,14 +4224,49 @@ impl Heater {
                 control,
                 verify,
             }),
+            fan_listeners: Mutex::new(Vec::new()),
         })
+    }
+
+    pub fn add_fan_listener(&self, cb: Arc<dyn Fn() + Send + Sync>) {
+        self.fan_listeners.lock().unwrap().push(cb);
+    }
+
+    fn notify_fan_listeners(&self) {
+        let listeners = self.fan_listeners.lock().unwrap().clone();
+        for cb in &listeners {
+            cb();
+        }
     }
 
     pub fn attach_adc(self: &Arc<Self>, adc: &Arc<McuAdc>) {
         let weak_self = Arc::downgrade(self);
+        let adc_mcu = Arc::clone(&adc.mcu);
         adc.add_callback(move |read_time, adc_val| {
-            if let Some(h) = weak_self.upgrade() {
-                let _ = h.handle_adc_sample(read_time, adc_val);
+            let Some(h) = weak_self.upgrade() else {
+                return;
+            };
+            let res = h.handle_adc_sample(read_time, adc_val).and_then(|_| {
+                if !adc_mcu.is_fileoutput() {
+                    h.check_verify_heater(crate::reactor::monotonic_sec())
+                } else {
+                    Ok(())
+                }
+            });
+            if let Err(err) = res {
+                let reason = err.to_string();
+                let _ = h.set_temp(0.0);
+                if let Some(ref p) = h.pwm {
+                    let _ = p.set_pwm(read_time + h.pwm_delay, 0.0);
+                    if !p.mcu.is_fileoutput() {
+                        p.mcu.serial.note_firmware_shutdown(reason.clone());
+                        p.mcu.send_emergency_stop();
+                    }
+                }
+                if !adc_mcu.is_fileoutput() {
+                    adc_mcu.serial.note_firmware_shutdown(reason);
+                    adc_mcu.send_emergency_stop();
+                }
             }
         });
     }
@@ -4206,6 +4285,7 @@ impl Heater {
             )));
         }
         self.state.lock().unwrap().target_temp = degrees;
+        self.notify_fan_listeners();
         Ok(())
     }
 
@@ -4290,6 +4370,7 @@ impl Heater {
                 p.set_pwm(pt, val)?;
             }
         }
+        self.notify_fan_listeners();
         Ok(temp)
     }
 
@@ -4359,9 +4440,15 @@ impl PassiveTempSensor {
 
     pub fn attach_adc(self: &Arc<Self>, adc: &Arc<McuAdc>) {
         let weak_self = Arc::downgrade(self);
+        let adc_mcu = Arc::clone(&adc.mcu);
         adc.add_callback(move |_rt, val| {
             if let Some(s) = weak_self.upgrade() {
-                let _ = s.update_from_adc(val);
+                if let Err(err) = s.update_from_adc(val) {
+                    if !adc_mcu.is_fileoutput() {
+                        adc_mcu.serial.note_firmware_shutdown(err.to_string());
+                        adc_mcu.send_emergency_stop();
+                    }
+                }
             }
         });
     }
@@ -4444,6 +4531,8 @@ impl HeaterManager {
 // Fans: `[fan]`, `[heater_fan]`, `[fan_generic]` + Tachometer RPM
 // ============================================================================
 
+const FAN_PIN_MIN_TIME: f64 = 0.100;
+
 pub struct CoolingFan {
     pub name: String,
     pub max_power: f64,
@@ -4453,6 +4542,7 @@ pub struct CoolingFan {
     enable_pins: Vec<Arc<McuDigitalOut>>,
     pub tachometer: Option<Arc<McuPulseCounter>>,
     last_speed: Mutex<f64>,
+    last_fan_time: Mutex<f64>,
 }
 
 impl CoolingFan {
@@ -4475,7 +4565,15 @@ impl CoolingFan {
             enable_pins,
             tachometer,
             last_speed: Mutex::new(0.0),
+            last_fan_time: Mutex::new(0.0),
         })
+    }
+
+    pub fn fan_mcu(&self) -> Option<&Arc<Mcu>> {
+        self.pwms
+            .first()
+            .map(|p| &p.mcu)
+            .or_else(|| self.enable_pins.first().map(|d| &d.mcu))
     }
 
     pub fn set_speed(&self, mut print_time: f64, value: f64) -> Result<(), McuError> {
@@ -4483,14 +4581,19 @@ impl CoolingFan {
         if speed < self.off_below {
             speed = 0.0;
         }
+        let mut lft = self.last_fan_time.lock().unwrap();
         let prev = {
             let mut g = self.last_speed.lock().unwrap();
             let old = *g;
+            if (speed - old).abs() <= 1.0e-9 {
+                return Ok(());
+            }
             *g = speed;
             old
         };
-        if (speed - prev).abs() <= 1.0e-9 {
-            return Ok(());
+
+        if *lft > 0.0 {
+            print_time = print_time.max(*lft + FAN_PIN_MIN_TIME);
         }
 
         let enable = speed > 0.0;
@@ -4499,7 +4602,11 @@ impl CoolingFan {
                 en.set_digital(print_time, enable)?;
             }
         }
-        if speed > 0.0 && (prev == 0.0 || speed - prev > 0.5) && self.kick_start_time > 0.0 && speed < self.max_power {
+        if speed > 0.0
+            && (prev == 0.0 || speed - prev > 0.5)
+            && self.kick_start_time > 0.0
+            && speed < self.max_power
+        {
             for p in &self.pwms {
                 p.set_pwm(print_time, self.max_power)?;
             }
@@ -4508,6 +4615,7 @@ impl CoolingFan {
         for p in &self.pwms {
             p.set_pwm(print_time, speed)?;
         }
+        *lft = print_time;
         Ok(())
     }
 
@@ -4540,11 +4648,36 @@ impl HeaterFan {
         heater_temp: f64,
         fan_speed: f64,
     ) -> Self {
+        let clamped_spd = fan_speed.clamp(0.0, 1.0);
+        // Auto-attach host-lock-independent supervision directly onto watched heaters so
+        // `hotend_fan` / `ptc_fan` turn ON immediately on `M104`/`M109` and stay supervised
+        // on `sqp_<name>` even while `GCodeHost` mutex is held for multi-minute `START_PRINT`.
+        let weak_heaters: Vec<std::sync::Weak<Heater>> =
+            heaters.iter().map(Arc::downgrade).collect();
+        let fan_for_cb = Arc::clone(&fan);
+        let listener: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            let should_run = weak_heaters.iter().any(|wh| {
+                wh.upgrade().is_some_and(|h| {
+                    let (cur, tgt) = h.get_temp();
+                    tgt > 0.0 || cur > heater_temp
+                })
+            });
+            let target_spd = if should_run { clamped_spd } else { 0.0 };
+            let pt = fan_for_cb
+                .fan_mcu()
+                .map(|m| m.estimated_print_time(get_monotonic()) + FAN_PIN_MIN_TIME)
+                .unwrap_or_else(|| get_monotonic() + FAN_PIN_MIN_TIME);
+            let _ = fan_for_cb.set_speed(pt, target_spd);
+        });
+        for h in &heaters {
+            h.add_fan_listener(Arc::clone(&listener));
+        }
+
         Self {
             fan,
             heaters,
             heater_temp,
-            fan_speed: fan_speed.clamp(0.0, 1.0),
+            fan_speed: clamped_spd,
         }
     }
 

@@ -42,7 +42,8 @@ pub type TimerCallback = Box<dyn FnMut(&mut Reactor, f64) -> f64>;
 pub type FdCallback = Box<dyn FnMut(&mut Reactor, f64, u32)>;
 pub type AsyncCallback = Box<dyn FnOnce(&mut Reactor, f64) + Send>;
 
-/// Read `CLOCK_MONOTONIC` in nanoseconds (`u64`, 32-bit ARMv7 safe).
+/// Read `CLOCK_MONOTONIC_RAW` in nanoseconds (`u64`, 32-bit ARMv7 safe),
+/// matching `k2chelper::get_monotonic()` in the exact same unslewed clock domain.
 #[inline]
 pub fn monotonic_ns() -> u64 {
     let mut ts = libc::timespec {
@@ -50,7 +51,7 @@ pub fn monotonic_ns() -> u64 {
         tv_nsec: 0,
     };
     // SAFETY: `ts` is a valid stack pointer for `clock_gettime`.
-    let rc = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC_RAW, &mut ts) };
     if rc != 0 {
         return 0;
     }
@@ -215,6 +216,34 @@ pub fn enable_realtime(fifo_priority: Option<i32>, lock_memory: bool) -> Result<
     }
 
     Ok(())
+}
+
+/// Demote the calling thread to `SCHED_OTHER` and pin its CPU affinity to `cpu_id` (best-effort).
+///
+/// Used by the dedicated `k2klippy-uds` webhooks reactor thread (`cpu_id = 0`) so `/tmp/klippy_uds`
+/// remains 100% responsive on `CPU0` even when `k2klippy` was launched under `taskset 0x2` (`CPU1`)
+/// with `SCHED_FIFO` real-time threads.
+pub fn pin_thread_sched_other_on_cpu(cpu_id: usize) {
+    // SAFETY: Resets calling thread (`tid = 0`) to `SCHED_OTHER` priority 0 via direct syscall
+    // (musl stubs `libc::sched_setscheduler` to `-ENOSYS`).
+    unsafe {
+        let param: libc::sched_param = std::mem::zeroed();
+        let _ = libc::syscall(
+            libc::SYS_sched_setscheduler,
+            0 as libc::c_int,
+            libc::SCHED_OTHER as libc::c_int,
+            &param as *const libc::sched_param,
+        );
+        if cpu_id < (std::mem::size_of::<usize>() * 8) {
+            let mask: usize = 1usize << cpu_id;
+            let _ = libc::syscall(
+                libc::SYS_sched_setaffinity,
+                0 as libc::c_int,
+                std::mem::size_of::<usize>(),
+                &mask as *const usize,
+            );
+        }
+    }
 }
 
 /// Single-threaded deterministic `epoll` + monotonic timer-wheel reactor.

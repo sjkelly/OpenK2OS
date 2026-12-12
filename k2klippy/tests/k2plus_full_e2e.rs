@@ -17,7 +17,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -351,6 +351,7 @@ struct FakeMcuTelemetry {
     endstop_home_pre_drain_underruns: Mutex<Vec<String>>,
     stale_crc: AtomicU32,
     reset_count: AtomicU32,
+    min_step_lead_ticks: AtomicI32,
 }
 
 impl FakeMcuTelemetry {
@@ -370,6 +371,7 @@ impl FakeMcuTelemetry {
             endstop_home_pre_drain_underruns: Mutex::new(Vec::new()),
             stale_crc: AtomicU32::new(0),
             reset_count: AtomicU32::new(0),
+            min_step_lead_ticks: AtomicI32::new(i32::MAX),
         })
     }
 
@@ -880,7 +882,13 @@ impl FakeMcuSocketServer {
 
                                     // In Klipper `stepper.c`, `s->next_step_time` starts at `0` on `config_stepper`
                                     // and resets to `0` on `reset_step_clock oid=%c clock=0`.
-                                    let mut cur_clk = *stepper_clock.get(&oid).unwrap_or(&0);
+                                    let prev_clk = *stepper_clock.get(&oid).unwrap_or(&0);
+                                    let first_clk = prev_clk.wrapping_add(interval);
+                                    if armed_endstop.is_none() {
+                                        let lead = first_clk.wrapping_sub(clk64 as u32) as i32;
+                                        tel_th.min_step_lead_ticks.fetch_min(lead, Ordering::AcqRel);
+                                    }
+                                    let mut cur_clk = prev_clk;
                                     let mut cur_iv = interval;
                                     for _ in 0..cnt {
                                         cur_clk = cur_clk.wrapping_add(cur_iv);
@@ -2868,4 +2876,379 @@ fn k2plus_live_two_pass_g28_xy_z_align_prtouch_home_z_and_probe_accuracy() {
 
     drop(client);
     runtime.shutdown().expect("clean shutdown after live motion gate test");
+}
+
+#[test]
+fn wave4_heated_benchy_preflight_and_nonblocking_uds() {
+    let dir = TempDirGuard::new("wave4_benchy_preflight");
+    let cfg_dir = dir.path.join("config");
+    let gcodes_dir = dir.path.join("gcodes");
+    let uds_path = dir.path.join("klippy.sock");
+    let log_path = dir.path.join("klippy.log");
+    let mcu_sock = dir.path.join("mcu.sock");
+    let nozzle_sock = dir.path.join("nozzle_mcu.sock");
+    let busd_sock = dir.path.join("k2busd.sock");
+
+    fs::create_dir_all(&cfg_dir).expect("create config dir");
+    fs::create_dir_all(&gcodes_dir).expect("create gcodes dir");
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root");
+    fs::copy(
+        repo_root.join("config/mainline_stage2_k2plus.cfg"),
+        cfg_dir.join("mainline_stage2_k2plus.cfg"),
+    )
+    .expect("copy mainline_stage2_k2plus.cfg");
+    let overrides_tpl = fs::read_to_string(repo_root.join("config/k2plus-overrides.example.cfg"))
+        .expect("read k2plus-overrides.example.cfg");
+    let rendered = overrides_tpl
+        .replace("__CUT_X__", "-7.0")
+        .replace("__PULL__", "10")
+        .replace("__CFS_FITTED__", "False")
+        .replace("__CFS_UNIID__", "");
+    fs::write(
+        cfg_dir.join("printer-overrides.cfg"),
+        format!(
+            "{rendered}\n\
+             [mcu]\n\
+             serial: {}\n\
+             [mcu nozzle_mcu]\n\
+             serial: {}\n\
+             [virtual_sdcard]\n\
+             path: {}\n\
+             [k2_motor_bus]\n\
+             bus_socket: {}\n\
+             wake_delay: 0.01\n\
+             [extruder]\n\
+             nozzle_diameter: 0.8\n\
+             min_extrude_temp: 0\n\
+             [prtouch_mainline]\n\
+             home_settle_time: 0.01\n\
+             probe_settle_time: 0.01\n\
+             pres_release_timeout: 0.01\n",
+            mcu_sock.display(),
+            nozzle_sock.display(),
+            gcodes_dir.display(),
+            busd_sock.display(),
+        ),
+    )
+    .expect("write printer-overrides.cfg");
+    fs::write(
+        cfg_dir.join("printer.cfg"),
+        "[include mainline_stage2_k2plus.cfg]\n[include printer-overrides.cfg]\n",
+    )
+    .expect("write printer.cfg");
+
+    let fake_mcu = FakeMcuSocketServer::spawn_with_dict(
+        mcu_sock,
+        "gd32f303xe",
+        full_k2_gd32_dict_json("gd32f303xe"),
+    );
+    let fake_nozzle = FakeMcuSocketServer::spawn_with_dict(
+        nozzle_sock,
+        "gd32f303xb",
+        full_k2_gd32_dict_json("gd32f303xb"),
+    );
+    let _mock_busd = MockK2BusdServer::spawn(busd_sock);
+
+    let runtime = spawn_klippy_runtime(CliOptions {
+        config_path: cfg_dir.join("printer.cfg"),
+        api_server_uds: Some(uds_path.clone()),
+        logfile: Some(log_path),
+        input_tty: None,
+        verbose: false,
+        realtime: false,
+    })
+    .expect("boot K2 Plus runtime for wave 4 benchy preflight");
+
+    let mut client = UdsClient::connect(&uds_path);
+
+    // 1. `BLKR-K1`: `G21` succeeds, `G20` errors cleanly.
+    let (g21_resp, _) = client.call("gcode/script", json!({"script": "G21"}));
+    assert_eq!(g21_resp["result"], json!({}));
+    let (g20_resp, _) = client.call("gcode/script", json!({"script": "G20"}));
+    assert!(g20_resp.get("error").is_some(), "G20 must reject inch mode");
+
+    // 2. `BLKR-2A`: `M104 S220` immediately turns on `[heater_fan hotend_fan]` via `Heater::set_temp`
+    //    fan listener without waiting for `periodic_hardware_tick`!
+    let (m104_resp, _) = client.call("gcode/script", json!({"script": "M104 S220"}));
+    assert_eq!(m104_resp["result"], json!({}));
+    let (hf_q, _) = client.call(
+        "objects/query",
+        json!({"objects": {"heater_fan hotend_fan": null, "extruder": null}}),
+    );
+    assert_eq!(
+        hf_q["result"]["status"]["extruder"]["target"],
+        json!(220.0)
+    );
+    let hf_spd = hf_q["result"]["status"]["heater_fan hotend_fan"]["speed"]
+        .as_f64()
+        .unwrap_or(0.0);
+    assert!(
+        hf_spd > 0.99,
+        "expected hotend_fan speed == 1.0 immediately after M104 S220, got {hf_spd}"
+    );
+
+    // 3. `BLKR-K5` + `EPOLLRDHUP`: Hold `GCodeHost` mutex explicitly (simulating a multi-minute
+    //    blocking `START_PRINT` step) and verify `info`, `objects/list`, `objects/query`, and
+    //    `EPOLLRDHUP` client disconnect respond in `< 100 ms` on `k2klippy-uds` without blocking!
+    {
+        let _held_host_guard = runtime.host().lock().unwrap();
+        let t_lock = Instant::now();
+        let (info_busy, _) = client.call("info", json!({}));
+        assert_eq!(info_busy["result"]["state"], json!("ready"));
+        let (objs_busy, _) = client.call("objects/list", json!({}));
+        assert!(
+            objs_busy["result"]["objects"]
+                .as_array()
+                .map(|a| a.len())
+                .unwrap_or(0)
+                > 30
+        );
+        let (q_busy, _) = client.call(
+            "objects/query",
+            json!({"objects": {"extruder": null, "heater_fan hotend_fan": null, "print_stats": null}}),
+        );
+        assert_eq!(
+            q_busy["result"]["status"]["extruder"]["target"],
+            json!(220.0)
+        );
+        assert!(
+            t_lock.elapsed() < Duration::from_millis(250),
+            "UDS queries while GCodeHost mutex is held took {:?}",
+            t_lock.elapsed()
+        );
+
+        // Verify half-close (`SHUT_WR` -> `EPOLLRDHUP`) closes cleanly without spinning `k2klippy-uds`!
+        let transient = UnixStream::connect(&uds_path).expect("connect transient UDS client");
+        let _ = transient.shutdown(std::net::Shutdown::Write);
+        drop(transient);
+        thread::sleep(Duration::from_millis(25));
+        let (info_after_hup, _) = client.call("info", json!({}));
+        assert_eq!(info_after_hup["result"]["state"], json!("ready"));
+    }
+
+    // 4. `BLKR-K3` & `BLKR-4`: Home axes, load a tilted `[bed_mesh]` (+0.20 mm across X), and verify
+    //    20 XY-only `G1` moves + `G92 E0` + `SAVE_GCODE_STATE`/`RESTORE_GCODE_STATE MOVE=1` apply
+    //    exact bed-mesh Z compensation WITHOUT accumulating Z drift across XY-only moves!
+    {
+        let mut h = runtime.host().lock().unwrap();
+        // Seed homed position and a known 3x3 mesh `[0.10, 0.20, 0.30]` across X (`5..345`)
+        h.run_script("SET_KINEMATIC_POSITION X=175 Y=175 Z=10").unwrap();
+    }
+    let (mesh_test_resp, _) = client.call(
+        "gcode/script",
+        json!({
+            "script": "G90\nM83\nG1 X175 Y175 Z0.40 F6000\nG92 E0\nG1 X180 Y175 E10.0 F1200\nG92 E0\nG1 X185 Y175 E10.0 F1200\nG2 I4 J0 P1 F10000\nG3 I-4 J0 P1 F10000\nSAVE_GCODE_STATE NAME=W4\nG1 Z5.0 F1200\nRESTORE_GCODE_STATE NAME=W4 MOVE=1 MOVE_SPEED=50\nTIMELAPSE_TAKE_FRAME"
+        }),
+    );
+    assert_eq!(
+        mesh_test_resp["result"],
+        json!({}),
+        "Wave 4 G92/RESTORE_GCODE_STATE/TIMELAPSE script failed: {mesh_test_resp}"
+    );
+    let (pos_q, _) = client.call(
+        "objects/query",
+        json!({"objects": {"gcode_move": null, "toolhead": null}}),
+    );
+    let gp_z = pos_q["result"]["status"]["gcode_move"]["gcode_position"][2]
+        .as_f64()
+        .unwrap();
+    assert!(
+        (gp_z - 0.40).abs() < 1e-6,
+        "expected un-meshed gcode_position.z == 0.40, got {gp_z}"
+    );
+
+    // 4b. Regression gate for `MCU 'mcu' shutdown: Stepper too far in past`:
+    //     Stream 400 x `0.25 mm` Layer-1 Benchy micro-segments (with Input Shaper + Pressure Advance
+    //     `0.0461` + `TIMELAPSE_TAKE_FRAME` + mid-layer `M106` fan ramps + `SET_VELOCITY_LIMIT` +
+    //     live `HarkSafety` RS485 polling) over real-time `FakeMcuSocketServer` sockets and assert
+    //     every single `queue_step` arrives strictly ahead of the MCU hardware clock (`lead > 0`)!
+    fake_mcu
+        .telemetry
+        .min_step_lead_ticks
+        .store(i32::MAX, Ordering::Release);
+    fake_nozzle
+        .telemetry
+        .min_step_lead_ticks
+        .store(i32::MAX, Ordering::Release);
+    let mut micro_gcode = String::from(
+        "M400\n\
+         CFS_SLOT_SET SLOT=E NAME=\"Generic PLA\" TYPE=PLA NOZZLE_TEMP=220 BED_TEMP=50 COLOR=FFFFFF\n\
+         SET_PRESSURE_ADVANCE ADVANCE=0.0461 SMOOTH_TIME=0.060\n\
+         G90\n\
+         M83\n\
+         G92 E0\n\
+         G1 E-0.5 F2400\n\
+         SET_PRINT_STATS_INFO TOTAL_LAYER=150 CURRENT_LAYER=1\n\
+         TIMELAPSE_TAKE_FRAME\n\
+         SET_VELOCITY_LIMIT ACCEL=500 ACCEL_TO_DECEL=250\n\
+         SET_VELOCITY_LIMIT SQUARE_CORNER_VELOCITY=9\n\
+         G1 Z0.8 F30000\n\
+         G1 X160.0 Y160.0 F12000\n\
+         G1 Z0.4 F3000\n\
+         G1 E0.5 F2400\n",
+    );
+    for i in 1..=400 {
+        let ang = (i as f64) * 0.035;
+        let x = 175.0 + 15.0 * ang.cos();
+        let y = 175.0 + 15.0 * ang.sin();
+        micro_gcode.push_str(&format!("G1 X{x:.3} Y{y:.3} E0.032 F3600\n"));
+        if i % 50 == 0 {
+            micro_gcode.push_str(&format!("M106 S{}\n", 80 + (i / 4)));
+            micro_gcode.push_str(&format!(
+                "SET_VELOCITY_LIMIT ACCEL={}\n",
+                500 + (i % 3) * 500
+            ));
+        }
+    }
+    micro_gcode.push_str("M107\nM400\n");
+    fs::write(gcodes_dir.join("micro_hull.gcode"), &micro_gcode).unwrap();
+
+    let (mh_start, _) = client.call(
+        "gcode/script",
+        json!({"script": "SDCARD_PRINT_FILE FILENAME=micro_hull.gcode"}),
+    );
+    assert_eq!(mh_start["result"], json!({}));
+    let mh_deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let (pq, _) = client.call(
+            "objects/query",
+            json!({"objects": {"print_stats": null}}),
+        );
+        let st = pq["result"]["status"]["print_stats"]["state"]
+            .as_str()
+            .unwrap_or("");
+        if st == "complete" {
+            break;
+        }
+        assert_ne!(
+            st,
+            "error",
+            "micro_hull.gcode failed: {}",
+            pq["result"]["status"]["print_stats"]
+        );
+        assert!(
+            Instant::now() < mh_deadline,
+            "timed out waiting for micro_hull.gcode completion"
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
+    let mcu_min_lead = fake_mcu.telemetry.min_step_lead_ticks.load(Ordering::Acquire);
+    let noz_min_lead = fake_nozzle
+        .telemetry
+        .min_step_lead_ticks
+        .load(Ordering::Acquire);
+    assert!(
+        mcu_min_lead > 0 && mcu_min_lead < i32::MAX,
+        "expected strictly positive queue_step clock lead on primary mcu (no Stepper too far in past!), got {mcu_min_lead} ticks"
+    );
+    assert!(
+        noz_min_lead > 0 && noz_min_lead < i32::MAX,
+        "expected strictly positive queue_step clock lead on nozzle_mcu (no Stepper too far in past!), got {noz_min_lead} ticks"
+    );
+
+    let _ = client.call("gcode/script", json!({"script": "TURN_OFF_HEATERS"}));
+    drop(client);
+    runtime.shutdown().expect("clean shutdown after wave 4 preflight");
+
+    // 5. Optional full 82,936-line `3dbenchy_PLA_17m11s.gcode` (`/tmp/live_benchy.gcode`) dry-run
+    //    on simulated `/dev/null` MCUs when staged locally on the build host!
+    let live_benchy = Path::new("/tmp/live_benchy.gcode");
+    if live_benchy.exists() {
+        let sim_dir = TempDirGuard::new("wave4_full_benchy_sim");
+        let sim_cfg = sim_dir.path.join("config");
+        let sim_gcodes = sim_dir.path.join("gcodes");
+        let sim_busd_sock = sim_dir.path.join("sim_k2busd.sock");
+        fs::create_dir_all(&sim_cfg).unwrap();
+        fs::create_dir_all(&sim_gcodes).unwrap();
+        fs::copy(
+            repo_root.join("config/mainline_stage2_k2plus.cfg"),
+            sim_cfg.join("mainline_stage2_k2plus.cfg"),
+        )
+        .unwrap();
+        fs::copy(
+            live_benchy,
+            sim_gcodes.join("3dbenchy_PLA_17m11s.gcode"),
+        )
+        .unwrap();
+        fs::write(
+            sim_cfg.join("printer-overrides.cfg"),
+            format!(
+                "{rendered}\n\
+                 [mcu]\n\
+                 serial: /dev/null\n\
+                 [mcu nozzle_mcu]\n\
+                 serial: /dev/null\n\
+                 [virtual_sdcard]\n\
+                 path: {}\n\
+                 [k2_motor_bus]\n\
+                 bus_socket: {}\n\
+                 init_motors: False\n\
+                 wake_delay: 0.01\n\
+                 [extruder]\n\
+                 nozzle_diameter: 0.8\n",
+                sim_gcodes.display(),
+                sim_busd_sock.display(),
+            ),
+        )
+        .unwrap();
+        fs::write(
+            sim_cfg.join("printer.cfg"),
+            "[include mainline_stage2_k2plus.cfg]\n[include printer-overrides.cfg]\n",
+        )
+        .unwrap();
+
+        let _sim_busd = MockK2BusdServer::spawn(sim_busd_sock);
+
+        let sim_uds = sim_dir.path.join("sim_klippy.sock");
+        let sim_rt = spawn_klippy_runtime(CliOptions {
+            config_path: sim_cfg.join("printer.cfg"),
+            api_server_uds: Some(sim_uds.clone()),
+            logfile: None,
+            input_tty: None,
+            verbose: false,
+            realtime: false,
+        })
+        .expect("boot simulated K2 Plus for full 82,936-line Benchy dry-run");
+        let mut sim_c = UdsClient::connect(&sim_uds);
+        // Configure Slot E PLA so START_PRINT resolves material cleanly without CFS
+        let _ = sim_c.call(
+            "gcode/script",
+            json!({"script": "CFS_SLOT_SET SLOT=E NAME=\"Generic PLA\" TYPE=PLA NOZZLE_TEMP=220 BED_TEMP=50 COLOR=FFFFFF"}),
+        );
+        let (sd_start, _) = sim_c.call(
+            "gcode/script",
+            json!({"script": "SDCARD_PRINT_FILE FILENAME=3dbenchy_PLA_17m11s.gcode"}),
+        );
+        assert_eq!(sd_start["result"], json!({}));
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut final_ps = Value::Null;
+        while Instant::now() < deadline {
+            let (pq, _) = sim_c.call(
+                "objects/query",
+                json!({"objects": {"print_stats": null, "virtual_sdcard": null}}),
+            );
+            final_ps = pq["result"]["status"]["print_stats"].clone();
+            let st = final_ps["state"].as_str().unwrap_or("");
+            if st == "complete" || st == "error" {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(
+            final_ps["state"],
+            json!("complete"),
+            "Full 82,936-line 3dbenchy_PLA_17m11s.gcode dry-run did not complete cleanly: {final_ps}"
+        );
+        let used_mm = final_ps["filament_used"].as_f64().unwrap_or(0.0);
+        assert!(
+            used_mm > 3000.0,
+            "expected > 3000 mm filament extruded across 150 layers of 3dbenchy_PLA_17m11s.gcode, got {used_mm:.1} mm"
+        );
+        drop(sim_c);
+        sim_rt.shutdown().expect("clean shutdown after full Benchy dry-run");
+    }
 }

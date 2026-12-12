@@ -20,7 +20,9 @@ use std::thread::{self, JoinHandle};
 
 use crate::config::KlipperConfig;
 use crate::gcode::{parse_gcode_line, GCodeHost};
-use crate::reactor::{enable_realtime, Reactor, ReactorWaker, EVENT_READ};
+use crate::reactor::{
+    enable_realtime, pin_thread_sched_other_on_cpu, Reactor, ReactorWaker, EVENT_READ,
+};
 use crate::webhooks::{HostStartInfo, WebhooksServer};
 
 pub const K2KLIPPY_VERSION: &str = "v0.12.0-k2klippy-rust";
@@ -401,13 +403,27 @@ fn is_config_crc_mismatch_error(err: &str) -> bool {
     err.to_ascii_lowercase().contains("config crc mismatch")
 }
 
+struct UdsThreadGuard {
+    waker: ReactorWaker,
+    join: Option<JoinHandle<()>>,
+}
+
+impl Drop for UdsThreadGuard {
+    fn drop(&mut self) {
+        self.waker.request_stop();
+        if let Some(jh) = self.join.take() {
+            let _ = jh.join();
+        }
+    }
+}
+
 enum InitOutcome {
     Running(
         (
             Option<Arc<Mutex<fs::File>>>,
             Reactor,
             Arc<Mutex<GCodeHost>>,
-            Option<WebhooksServer>,
+            Option<UdsThreadGuard>,
             Option<PtyGuard>,
         ),
     ),
@@ -551,20 +567,59 @@ fn run_klippy_internal(
 
         let webhooks = match opts.api_server_uds {
             Some(ref uds) => {
-                let wh = WebhooksServer::bind_and_attach(
-                    uds,
-                    Arc::clone(&host_arc),
-                    start_info,
-                    &mut reactor,
-                )
-                .map_err(|e| format!("Failed to bind webhooks UDS '{}': {}", uds.display(), e))?;
-                if let Some(abort_ctrl) = homing_abort {
-                    wh.set_force_stop_handler(move || abort_ctrl.force_stop_homing());
-                }
-                if let Some(za_ctrl) = z_align_abort {
-                    wh.set_zdown_force_stop_handler(move || za_ctrl());
-                }
-                Some(wh)
+                let uds_path = uds.clone();
+                let uds_host = Arc::clone(&host_arc);
+                let (uds_tx, uds_rx) = mpsc::sync_channel::<Result<ReactorWaker, String>>(1);
+                let uds_join = thread::Builder::new()
+                    .name("k2klippy-uds".to_string())
+                    .spawn(move || {
+                        // Run `/tmp/klippy_uds` on `CPU0` under `SCHED_OTHER` so Mainsail,
+                        // HelixScreen, and `k2raker` stay 100% reachable even under maximum
+                        // real-time `CPU1` `SCHED_FIFO` load!
+                        pin_thread_sched_other_on_cpu(0);
+                        let mut uds_reactor = match Reactor::new() {
+                            Ok(r) => r,
+                            Err(e) => {
+                                let _ = uds_tx.send(Err(format!(
+                                    "Failed to create webhooks UDS reactor: {e}"
+                                )));
+                                return;
+                            }
+                        };
+                        let wh = match WebhooksServer::bind_and_attach(
+                            &uds_path,
+                            uds_host,
+                            start_info,
+                            &mut uds_reactor,
+                        ) {
+                            Ok(s) => s,
+                            Err(e) => {
+                                let _ = uds_tx.send(Err(format!(
+                                    "Failed to bind webhooks UDS '{}': {}",
+                                    uds_path.display(),
+                                    e
+                                )));
+                                return;
+                            }
+                        };
+                        if let Some(abort_ctrl) = homing_abort {
+                            wh.set_force_stop_handler(move || abort_ctrl.force_stop_homing());
+                        }
+                        if let Some(za_ctrl) = z_align_abort {
+                            wh.set_zdown_force_stop_handler(move || za_ctrl());
+                        }
+                        let _ = uds_tx.send(Ok(uds_reactor.waker()));
+                        let _ = uds_reactor.run();
+                        drop(wh);
+                    })
+                    .map_err(|e| format!("Failed to spawn k2klippy-uds thread: {e}"))?;
+                let uds_waker = uds_rx
+                    .recv()
+                    .map_err(|_| "k2klippy-uds thread exited during startup".to_string())??;
+                Some(UdsThreadGuard {
+                    waker: uds_waker,
+                    join: Some(uds_join),
+                })
             }
             None => None,
         };

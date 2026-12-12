@@ -137,10 +137,19 @@ impl ClockSync {
     ) -> Option<ClockEstimateUpdate> {
         self.queries_pending = 0;
 
-        // Extend 32-bit MCU clock monotonically to 64-bit (`(params['clock'] - last_clock) & 0xffffffff`)
+        // Extend 32-bit MCU clock monotonically to 64-bit (`(params['clock'] - last_clock) & 0xffffffff`),
+        // accounting for any full `2^32` wrap (`~35.79s` @ `120 MHz`) if host polling was delayed.
         let last_clock = self.last_clock;
-        let clock_delta = (clock32.wrapping_sub(last_clock as u32)) as u64;
-        let clock = last_clock.wrapping_add(clock_delta);
+        let mut clock = last_clock.wrapping_add((clock32.wrapping_sub(last_clock as u32)) as u64);
+        if sent_time > 0.0 && self.clock_est.0 > 0.0 && self.mcu_freq > 1.0 {
+            let dt = sent_time - self.clock_est.0;
+            if dt > 20.0 {
+                let expected = self.clock_est.1 + dt * self.mcu_freq;
+                while (clock as f64) + 2_147_483_648.0 < expected {
+                    clock = clock.wrapping_add(1u64 << 32);
+                }
+            }
+        }
         self.last_clock = clock;
 
         if sent_time <= 0.0 {
@@ -181,10 +190,17 @@ impl ClockSync {
         self.clock_covariance =
             (1.0 - DECAY) * (self.clock_covariance + diff_sent_time * diff_clock * DECAY);
 
-        let new_freq = if self.time_variance > 1.0e-18 {
+        let raw_freq = if self.time_variance > 1.0e-18 {
             self.clock_covariance / self.time_variance
         } else {
             self.mcu_freq
+        };
+        let min_freq = (0.5 * self.mcu_freq).max(1.0);
+        let max_freq = (1.5 * self.mcu_freq).max(min_freq);
+        let new_freq = if raw_freq.is_finite() {
+            raw_freq.clamp(min_freq, max_freq)
+        } else {
+            self.mcu_freq.max(1.0)
         };
         let pred_stddev = self.prediction_variance.max(0.0).sqrt();
         let conv_time = self.time_avg + TRANSMIT_EXTRA;

@@ -93,7 +93,7 @@
                   *) args+=("$a") ;;
                 esac
               done
-              exec ${pkgs.zig}/bin/zig ${mode} -target arm-linux-musleabihf -mcpu=cortex_a7 "''${args[@]}"
+              exec ${pkgs.zig}/bin/zig ${mode} -target arm-linux-musleabihf -mcpu=cortex_a7 "''${args[@]}" -fno-sanitize=all
             '';
 
           zigArmMuslCc = mkZigArmWrapper "zig-arm-musl-cc" "cc";
@@ -174,8 +174,11 @@
             dontUseCmakeConfigure = true;
             doCheck = false;
 
-            CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_LINKER = "${helpers.zigArmMuslCc}/bin/zig-arm-musl-cc";
-            CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_RUSTFLAGS = "-C target-cpu=cortex-a7 -C target-feature=+crt-static -C link-self-contained=no";
+            # Link k2bin with rust-lld + Rust's self-contained upstream musl libc.a (futex-backed
+            # mallocng) rather than zig-cc's libzigc.a SmpAllocator (whose non-futex `while (true)
+            # tryLock()` userspace spinlock priority-inverts SCHED_FIFO threads on a single CPU).
+            CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_LINKER = "rust-lld";
+            CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_RUSTFLAGS = "-C target-cpu=cortex-a7 -C target-feature=+crt-static -C link-self-contained=yes";
             CC_armv7_unknown_linux_musleabihf = "${helpers.zigArmMuslCc}/bin/zig-arm-musl-cc";
             CXX_armv7_unknown_linux_musleabihf = "${helpers.zigArmMuslCxx}/bin/zig-arm-musl-cxx";
             AR_armv7_unknown_linux_musleabihf = "${helpers.zigArmMuslAr}/bin/zig-arm-musl-ar";

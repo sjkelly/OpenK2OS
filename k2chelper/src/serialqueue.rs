@@ -680,6 +680,10 @@ unsafe fn build_and_send_command(
             }
         }
         let Some(idx) = win_idx else {
+            if len == MESSAGE_HEADER_SIZE {
+                core.ready_bytes = 0;
+                return 0;
+            }
             break;
         };
         let cq_ptr = core.ready_queues[idx];
@@ -847,7 +851,7 @@ unsafe fn check_send_command(
     if core.ready_bytes >= MESSAGE_PAYLOAD_MAX as i32 {
         return PR_NOW;
     }
-    if core.ce.est_freq == 0.0 {
+    if !(core.ce.est_freq > 0.0) {
         if core.ready_bytes != 0 {
             return PR_NOW;
         }
