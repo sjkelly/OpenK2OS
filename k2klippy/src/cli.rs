@@ -1228,6 +1228,15 @@ fn run_unified_supervisor(
                     thread::sleep(Duration::from_millis(30));
                     hw_result = host.assemble_hardware();
                 }
+            } else if next_epoch == 1 && host.has_real_uart_attached_existing_config() {
+                write_log_line(
+                    &log_file,
+                    opts.cli.verbose,
+                    "Warm MCU state detected on epoch-1 cold process boot; resetting MCUs for clean hardware sync",
+                );
+                host.shutdown_hardware(true);
+                thread::sleep(Duration::from_millis(30));
+                hw_result = host.assemble_hardware();
             }
             match hw_result {
                 Ok(()) => {

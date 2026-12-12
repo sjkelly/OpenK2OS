@@ -16,6 +16,7 @@ pub mod cal_run;
 pub mod pyfmt;
 pub mod search_overshoot;
 pub mod shaper;
+pub mod smart_flush;
 pub mod stats;
 pub mod step_response;
 
@@ -23,7 +24,7 @@ use std::io::{self, Read, Write};
 use std::path::Path;
 
 const USAGE: &str = "usage: k2pa cal-run <dir> <name>\n       \
-k2pa step-response | overshoot-eval | search-overshoot  (JSON on stdin)\n       \
+k2pa step-response | overshoot-eval | search-overshoot | smart-flush  (JSON on stdin)\n       \
 k2pa shaper-psd | shaper-fit | shaper-calibrate | lis2dw-unpack  (JSON on stdin)\n       \
 k2pa --version";
 
@@ -51,6 +52,7 @@ fn run(args: &[String]) -> Result<Option<pyfmt::Json>, String> {
         Some("step-response") => step_response::run(stdin_json()?).map(Some),
         Some("overshoot-eval") => Ok(Some(search_overshoot::run_overshoot_eval(stdin_json()?))),
         Some("search-overshoot") => search_overshoot::run_search_overshoot(stdin_json()?).map(Some),
+        Some("smart-flush") => smart_flush::run_cli(stdin_json()?).map(Some),
         Some("shaper-psd") => shaper::run_shaper_psd(stdin_json()?).map(Some),
         Some("shaper-fit") => shaper::run_shaper_fit(stdin_json()?).map(Some),
         Some("shaper-calibrate") => shaper::run_shaper_calibrate(stdin_json()?).map(Some),

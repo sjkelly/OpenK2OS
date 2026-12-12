@@ -3,8 +3,9 @@ pub mod flow;
 pub mod gpio;
 pub mod img;
 pub mod pa;
-#[cfg(test)]
-mod synth;
+pub mod smart_prime;
+#[doc(hidden)]
+pub mod synth;
 pub mod v4l2;
 
 use std::fs;
@@ -20,6 +21,9 @@ use crate::flow::{
 use crate::gpio::{NozzleCamPower, DEFAULT_GPIO_VALUE, DEFAULT_V4L_BY_ID_DIR};
 use crate::img::{decode_jpeg, load_image, FrameStats};
 use crate::pa::{analyze_pa_nested_single, analyze_pa_single, analyze_pa_sweep, ApexDir, PaMode};
+use crate::smart_prime::{
+    analyze_flow_smart_frame, analyze_pa_smart_frame, SmartFlowFrameConfig, SmartPaFrameConfig,
+};
 use crate::v4l2::{CaptureOptions, MjpegCamera};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -421,6 +425,111 @@ fn cmd_analyze_flow(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_analyze_smart_flow(args: &[String]) -> Result<(), String> {
+    let mut image_path: Option<String> = None;
+    let mut nozzle_d = 0.4f64;
+    let mut prior_flow = 1.0f64;
+    let mut px_per_mm = 48.5f64;
+    let mut overlay_path: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--image" => image_path = Some(next_arg(args, &mut i, "--image")?),
+            "--nozzle-d" => {
+                nozzle_d = next_arg(args, &mut i, "--nozzle-d")?
+                    .parse()
+                    .map_err(|_| "invalid --nozzle-d")?
+            }
+            "--prior-flow" => {
+                prior_flow = next_arg(args, &mut i, "--prior-flow")?
+                    .parse()
+                    .map_err(|_| "invalid --prior-flow")?
+            }
+            "--px-per-mm" => {
+                px_per_mm = next_arg(args, &mut i, "--px-per-mm")?
+                    .parse()
+                    .map_err(|_| "invalid --px-per-mm")?
+            }
+            "--overlay" => overlay_path = Some(next_arg(args, &mut i, "--overlay")?),
+            other => return Err(format!("unknown analyze-smart-flow flag: {other}")),
+        }
+        i += 1;
+    }
+    let path = image_path.ok_or("analyze-smart-flow requires --image PATH")?;
+    let img = load_image(&path).map_err(|e| format!("load {path}: {e}"))?;
+    let cfg = SmartFlowFrameConfig::for_nozzle_and_prior(nozzle_d, prior_flow, px_per_mm);
+    let mut ov = overlay_path.as_ref().map(|_| img.clone());
+    let res = analyze_flow_smart_frame(&img, &cfg, ov.as_mut());
+    if let (Some(op), Some(ov_img)) = (overlay_path, ov) {
+        ov_img
+            .save_png(&op)
+            .map_err(|e| format!("save overlay {op}: {e}"))?;
+    }
+    println!("{}", serde_json::to_string(&res).unwrap());
+    Ok(())
+}
+
+fn cmd_analyze_smart_pa(args: &[String]) -> Result<(), String> {
+    let mut image_path: Option<String> = None;
+    let mut prior_k0 = 0.040f64;
+    let mut prior_n = 0.75f64;
+    let mut ref_vel = 2.0f64;
+    let mut nozzle_d = 0.4f64;
+    let mut px_per_mm = 48.5f64;
+    let mut flip_y = false;
+    let mut overlay_path: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--image" => image_path = Some(next_arg(args, &mut i, "--image")?),
+            "--prior-k0" => {
+                prior_k0 = next_arg(args, &mut i, "--prior-k0")?
+                    .parse()
+                    .map_err(|_| "invalid --prior-k0")?
+            }
+            "--prior-exponent" => {
+                prior_n = next_arg(args, &mut i, "--prior-exponent")?
+                    .parse()
+                    .map_err(|_| "invalid --prior-exponent")?
+            }
+            "--ref-vel" => {
+                ref_vel = next_arg(args, &mut i, "--ref-vel")?
+                    .parse()
+                    .map_err(|_| "invalid --ref-vel")?
+            }
+            "--nozzle-d" => {
+                nozzle_d = next_arg(args, &mut i, "--nozzle-d")?
+                    .parse()
+                    .map_err(|_| "invalid --nozzle-d")?
+            }
+            "--px-per-mm" => {
+                px_per_mm = next_arg(args, &mut i, "--px-per-mm")?
+                    .parse()
+                    .map_err(|_| "invalid --px-per-mm")?
+            }
+            "--flip-y" => flip_y = true,
+            "--overlay" => overlay_path = Some(next_arg(args, &mut i, "--overlay")?),
+            other => return Err(format!("unknown analyze-smart-pa flag: {other}")),
+        }
+        i += 1;
+    }
+    let path = image_path.ok_or("analyze-smart-pa requires --image PATH")?;
+    let img = load_image(&path).map_err(|e| format!("load {path}: {e}"))?;
+    let cfg =
+        SmartPaFrameConfig::for_prior(prior_k0, prior_n, ref_vel, nozzle_d, None, px_per_mm, flip_y);
+    let mut ov = overlay_path.as_ref().map(|_| img.clone());
+    let res = analyze_pa_smart_frame(&img, &cfg, ov.as_mut());
+    if let (Some(op), Some(ov_img)) = (overlay_path, ov) {
+        ov_img
+            .save_png(&op)
+            .map_err(|e| format!("save overlay {op}: {e}"))?;
+    }
+    println!("{}", serde_json::to_string(&res).unwrap());
+    Ok(())
+}
+
 pub fn cli_main() -> i32 {
     cli_main_args(std::env::args().collect())
 }
@@ -445,6 +554,8 @@ pub fn cli_main_args(args: Vec<String>) -> i32 {
         "calibrate-offset" => cmd_calibrate_offset(&args[2..]),
         "analyze-pa" => cmd_analyze_pa(&args[2..]),
         "analyze-flow" => cmd_analyze_flow(&args[2..]),
+        "analyze-smart-flow" => cmd_analyze_smart_flow(&args[2..]),
+        "analyze-smart-pa" => cmd_analyze_smart_pa(&args[2..]),
         other => Err(format!("unknown subcommand '{other}'")),
     };
     if let Err(e) = res {
@@ -980,6 +1091,95 @@ mod tests {
             (res.best_pa - true_pa).abs() < 0.004,
             "0.8mm expected ~{true_pa:.4}, got {:.4}",
             res.best_pa
+        );
+    }
+
+    #[test]
+    fn smart_flow_single_frame_decouples_flow_ratio_and_first_layer_z_error_under_offset_shift() {
+        let cfg = SmartFlowFrameConfig::for_nozzle_and_prior(0.40, 1.00, 48.5);
+        // True filament needs 0.962 flow_ratio AND nozzle is +0.024 mm too high above the PEI bed,
+        // plus camera optical scale is 49.4 px/mm and shifted +1.15 mm in X!
+        let true_flow = 0.962;
+        let true_z_err = 0.024;
+        let true_ppm = 49.4;
+        let mut img = crate::synth::render_smart_flow_frame(
+            1200,
+            900,
+            &cfg,
+            true_flow,
+            true_z_err,
+            true_ppm,
+            1.15,
+            [14.0, 14.0, 16.0],
+            [218.0, 215.0, 208.0],
+            1410,
+        );
+        crate::synth::inject_pei_specular_glints(&mut img, 1411, 80.0);
+
+        let mut ov = img.clone();
+        let res = analyze_flow_smart_frame(&img, &cfg, Some(&mut ov));
+        assert!(res.ok, "smart flow frame failed: {:?}", res.reason);
+        assert!(
+            (res.px_per_mm - true_ppm).abs() < 0.9,
+            "px_per_mm={:.3} vs {true_ppm}",
+            res.px_per_mm
+        );
+        assert!(
+            (res.best_flow_ratio - true_flow).abs() < 0.022,
+            "best_flow_ratio={:.4} vs {true_flow}",
+            res.best_flow_ratio
+        );
+        assert!(
+            (res.est_z_error_mm - true_z_err).abs() < 0.012,
+            "est_z_error_mm={:.4} vs {true_z_err}",
+            res.est_z_error_mm
+        );
+        // Nozzle was +0.024 mm too high -> recommended Z_ADJUST must be negative (lowering nozzle)!
+        assert!(
+            res.recommended_z_adjust_mm < -0.008 && res.recommended_z_adjust_mm >= -0.035,
+            "unexpected z_adjust={}",
+            res.recommended_z_adjust_mm
+        );
+    }
+
+    #[test]
+    fn smart_pa_single_frame_solves_nonlinear_k0_exponent_and_flow_droop_on_glinting_pei() {
+        let cfg = SmartPaFrameConfig::for_prior(0.044, 0.70, 2.0, 0.40, Some(22.0), 48.5, false);
+        let true_k0 = 0.048;
+        let true_n = 0.62;
+        let true_beta = 1.6e-4; // ~4.1% slip droop at Q = 16 mm^3/s vs 1.0% at Q = 8 mm^3/s
+        let mut img = crate::synth::render_smart_pa_frame(
+            1280,
+            960,
+            &cfg,
+            true_k0,
+            true_n,
+            true_beta,
+            49.0,
+            [10.0, 10.0, 12.0],
+            [225.0, 195.0, 90.0],
+            1510,
+        );
+        crate::synth::inject_pei_specular_glints(&mut img, 1511, 75.0);
+
+        let mut ov = img.clone();
+        let res = analyze_pa_smart_frame(&img, &cfg, Some(&mut ov));
+        assert!(res.ok, "smart PA frame failed: {:?} pairs={:?}", res.reason, res.pairs);
+        assert!(
+            (res.best_pa_k0 - true_k0).abs() < 0.006,
+            "expected k0~{true_k0:.4}, got {:.4}",
+            res.best_pa_k0
+        );
+        assert!(
+            (res.best_pa_exponent - true_n).abs() < 0.10,
+            "expected n~{true_n:.3}, got {:.3}",
+            res.best_pa_exponent
+        );
+        assert!(
+            res.flow_droop_beta > 5.0e-5 && res.flow_droop_beta < 3.2e-4,
+            "expected positive flow_droop_beta~1.6e-4, got {:.7} (ratio={:.4})",
+            res.flow_droop_beta,
+            res.high_to_mid_width_ratio
         );
     }
 }

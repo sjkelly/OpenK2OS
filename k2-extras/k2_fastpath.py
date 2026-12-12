@@ -414,6 +414,8 @@ int32_t k2fast_engine_process_block(
     K2FastSyncState *out_state,
     K2FastBlockResult *out_result
 );
+int32_t k2fast_engine_set_flow_droop(K2FastEngine *engine, double beta);
+double k2fast_engine_get_flow_droop(const K2FastEngine *engine);
 """
 
 _FFI = None
@@ -1131,12 +1133,21 @@ class K2FastPath:
         self._cb_slots = {}
         self._next_cb_slot = 1
         self._buffer_time_start = 0.250
+        self.flow_droop_beta = 0.0
+        self.pa_exponent = 1.0
+        self.pa_ref_velocity = 2.0
+        self._nl_pa_cdef_done = False
 
         self.gcode = self.printer.lookup_object("gcode")
         self.gcode.register_command(
             "FASTPATH_STATUS",
             self.cmd_FASTPATH_STATUS,
             desc=self.cmd_FASTPATH_STATUS_help,
+        )
+        self.gcode.register_command(
+            "SET_FLOW_DROOP",
+            self.cmd_SET_FLOW_DROOP,
+            desc=self.cmd_SET_FLOW_DROOP_help,
         )
 
         self.printer.register_event_handler("klippy:connect", self._handle_connect)
@@ -1146,6 +1157,22 @@ class K2FastPath:
         )
 
     cmd_FASTPATH_STATUS_help = "Report k2_fastpath native CFFI status and counters"
+    cmd_SET_FLOW_DROOP_help = (
+        "Set quadratic high-flow extruder slip compensation beta ((s/mm^3)^2; 0 disables)"
+    )
+
+    def cmd_SET_FLOW_DROOP(self, gcmd):
+        params = gcmd.get_command_parameters()
+        if "BETA" in params:
+            beta = gcmd.get_float("BETA", minval=-0.005, maxval=0.005)
+            if self.toolhead is not None:
+                self.toolhead.flush_step_generation()
+            self.flow_droop_beta = float(beta)
+            if self._engine is not None and self.lib is not None:
+                self.lib.k2fast_engine_set_flow_droop(
+                    self._engine, self.flow_droop_beta
+                )
+        gcmd.respond_info("flow_droop_beta: %.7f" % (self.flow_droop_beta,))
 
     def cmd_FASTPATH_STATUS(self, gcmd):
         gcmd.respond_info(
@@ -1187,6 +1214,9 @@ class K2FastPath:
             "fast_velocity_limits": self.fast_velocity_limits,
             "fast_eo_markers": self.fast_eo_markers,
             "fast_excluded_moves": self.fast_excluded_moves,
+            "flow_droop_beta": self.flow_droop_beta,
+            "pa_exponent": self.pa_exponent,
+            "pa_ref_velocity": self.pa_ref_velocity,
         }
 
     def set_enabled(self, enabled):
@@ -1363,6 +1393,80 @@ class K2FastPath:
         else:
             self._expected_eo_start = None
             self._expected_eo_end = None
+
+        self.lib.k2fast_engine_set_flow_droop(self._engine, self.flow_droop_beta)
+
+        orig_set_pa = ready_handlers.get("SET_PRESSURE_ADVANCE")
+        if (
+            orig_set_pa is not None
+            and self.printer.lookup_object("gcode_macro SET_PRESSURE_ADVANCE", None)
+            is None
+        ):
+            def wrapped_set_pa(gcmd, _orig=orig_set_pa):
+                params = gcmd.get_command_parameters()
+                has_nl = "EXPONENT" in params or "REF_VELOCITY" in params
+                if not has_nl and abs(self.pa_exponent - 1.0) <= 1e-6:
+                    return _orig(gcmd)
+                exp = gcmd.get_float(
+                    "EXPONENT", self.pa_exponent, minval=0.25, maxval=1.0
+                )
+                vc = gcmd.get_float(
+                    "REF_VELOCITY", self.pa_ref_velocity, above=0.0
+                )
+                self.pa_exponent = float(exp)
+                self.pa_ref_velocity = float(vc)
+                res = _orig(gcmd)
+                try:
+                    import chelper
+                    ffi_main, ffi_lib = chelper.get_ffi()
+                    if not self._nl_pa_cdef_done:
+                        try:
+                            ffi_main.cdef(
+                                "void extruder_set_pressure_advance_nl("
+                                "struct stepper_kinematics *sk, double print_time, "
+                                "double pressure_advance, double smooth_time, "
+                                "double exponent, double ref_velocity);"
+                            )
+                        except Exception:
+                            pass
+                        self._nl_pa_cdef_done = True
+                    fn = getattr(ffi_lib, "extruder_set_pressure_advance_nl", None)
+                    ext = self.printer.lookup_object("extruder", None)
+                    est = getattr(ext, "extruder_stepper", None) if ext else None
+                    sk = getattr(est, "sk_extruder", None) if est else None
+                    if fn is not None and sk is not None and self.toolhead is not None:
+                        pt = self.toolhead.get_last_move_time()
+                        pa_val = float(getattr(est, "pressure_advance", 0.0))
+                        st_val = float(
+                            getattr(est, "pressure_advance_smooth_time", 0.04)
+                        )
+                        fn(
+                            sk,
+                            pt,
+                            pa_val,
+                            st_val,
+                            self.pa_exponent,
+                            self.pa_ref_velocity,
+                        )
+                except Exception as exc:
+                    logging.warning(
+                        "k2_fastpath: extruder_set_pressure_advance_nl hook failed (%s)",
+                        exc,
+                    )
+                if has_nl or abs(self.pa_exponent - 1.0) > 1e-6:
+                    gcmd.respond_info(
+                        "pressure_advance_exponent: %.4f\n"
+                        "pressure_advance_ref_velocity: %.4f"
+                        % (self.pa_exponent, self.pa_ref_velocity)
+                    )
+                return res
+
+            ready_handlers["SET_PRESSURE_ADVANCE"] = wrapped_set_pa
+            self._restore_callbacks.append(
+                lambda: ready_handlers.__setitem__(
+                    "SET_PRESSURE_ADVANCE", orig_set_pa
+                )
+            )
 
     def _get_or_build_flat_mesh(self, z_mesh):
         flat_c = getattr(z_mesh, "_k2fast_flat_c", None)

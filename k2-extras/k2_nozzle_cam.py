@@ -61,6 +61,227 @@ def _clamp(val, lo, hi):
     return max(lo, min(hi, float(val)))
 
 
+SMART_PRIME_STRIP_W = 42.0
+SMART_PRIME_STRIP_H = 16.0
+SMART_PRIME_CLEARANCE = 4.0
+K2PA_FALLBACK = '/mnt/UDISK/k2pa/k2pa'
+
+
+def find_k2pa():
+    env = os.environ.get('K2PA_BIN')
+    if env is not None:
+        if env and os.path.isfile(env) and os.access(env, os.X_OK):
+            return os.path.normpath(env)
+        return None
+    here = os.path.dirname(os.path.realpath(__file__))
+    for path in (os.path.join(here, '..', '..', 'k2pa', 'k2pa'), K2PA_FALLBACK):
+        if os.path.isfile(path) and os.access(path, os.X_OK):
+            return os.path.normpath(path)
+    return None
+
+
+def plan_smart_prime_zone(object_polygons, prime_tower=None,
+                          mesh_min=(5.0, 5.0), mesh_max=(345.0, 345.0),
+                          probe_count=(9, 9), adaptive_margin=5.0,
+                          purge_safe_y=337.0, soft_cap=0.0,
+                          optical_requested=True, cam_cfg=None):
+    """Plan an ExcludeObject-aware 42x16 mm Stage-2 optical strip on an unused
+    bed margin (Y >= 26.5 mm so camera_nozzle_xy stays unclamped) and return the
+    _MESH_ATTEMPT area argument covering objects U prime_tower U smart_prime_zone."""
+    keepouts = []
+    obj_pts = []
+    for poly in (object_polygons or []):
+        if not poly:
+            continue
+        xs = [float(p[0]) for p in poly]
+        ys = [float(p[1]) for p in poly]
+        for p in poly:
+            obj_pts.append((float(p[0]), float(p[1])))
+        keepouts.append((
+            min(xs) - SMART_PRIME_CLEARANCE,
+            min(ys) - SMART_PRIME_CLEARANCE,
+            max(xs) + SMART_PRIME_CLEARANCE,
+            max(ys) + SMART_PRIME_CLEARANCE,
+        ))
+    valid_tower = None
+    if prime_tower is not None and len(prime_tower) == 3 and float(prime_tower[2]) > 0.0:
+        tx, ty, tw = (float(prime_tower[0]), float(prime_tower[1]), float(prime_tower[2]))
+        valid_tower = (tx, ty, tw)
+        keepouts.append((
+            tx - SMART_PRIME_CLEARANCE,
+            ty - SMART_PRIME_CLEARANCE,
+            tx + tw + SMART_PRIME_CLEARANCE,
+            ty + tw + SMART_PRIME_CLEARANCE,
+        ))
+
+    optical = False
+    reason = None
+    zx0 = zy0 = zx1 = zy1 = 0.0
+
+    if not optical_requested:
+        reason = "mode=chute (Stage-2 optical strip disabled)"
+    elif float(soft_cap or 0.0) > 0.0:
+        reason = "soft filament flow cap (%.1f mm^3/s)" % float(soft_cap)
+    elif cam_cfg is not None:
+        bmin_x = float(cam_cfg.get('bed_min_x', 5.0))
+        bmax_x = float(cam_cfg.get('bed_max_x', 345.0))
+        bmin_y = float(cam_cfg.get('bed_min_y', 5.0))
+        bmax_y = float(cam_cfg.get('bed_max_y', 345.0))
+        ox = float(cam_cfg.get('offset_x', -0.25))
+        oy = float(cam_cfg.get('offset_y', -20.80))
+
+        x_min_s = max(bmin_x - min(ox, 0.0) + 1.0, float(mesh_min[0]) + 1.0, bmin_x + 1.0)
+        x_max_s = min(bmax_x - max(ox, 0.0) - 1.0, float(mesh_max[0]) - 1.0, bmax_x - 1.0)
+        y_min_s = max(bmin_y - oy + 0.7, 26.5, float(mesh_min[1]) + 1.0)
+        y_max_s = min(float(purge_safe_y) - 6.0, bmax_y - max(oy, 0.0) - 2.0, float(mesh_max[1]) - 1.0)
+
+        if (x_max_s - x_min_s) >= SMART_PRIME_STRIP_W and (y_max_s - y_min_s) >= SMART_PRIME_STRIP_H:
+            max_x0 = x_max_s - SMART_PRIME_STRIP_W
+            max_y0 = y_max_s - SMART_PRIME_STRIP_H
+
+            def _collides(cx0, cy0):
+                cx1 = cx0 + SMART_PRIME_STRIP_W
+                cy1 = cy0 + SMART_PRIME_STRIP_H
+                return any(cx0 < kx1 and cx1 > kx0 and cy0 < ky1 and cy1 > ky0
+                           for (kx0, ky0, kx1, ky1) in keepouts)
+
+            if obj_pts:
+                obj_x_pref = _clamp(min(p[0] for p in obj_pts), x_min_s, max_x0)
+            else:
+                obj_x_pref = min(x_min_s + 1.5, max_x0)
+
+            cands = [
+                (obj_x_pref, y_min_s),
+                (min(x_min_s + 1.5, max_x0), y_min_s),
+                (0.5 * (x_min_s + max_x0), y_min_s),
+                (max(max_x0 - 1.5, x_min_s), y_min_s),
+            ]
+            sx = x_min_s
+            while sx <= max_x0 + 1e-6:
+                cands.append((min(sx, max_x0), y_min_s))
+                sx += 8.0
+            sy = y_min_s + 8.0
+            while sy <= max_y0 + 1e-6:
+                yy = min(sy, max_y0)
+                cands.append((min(x_min_s + 1.5, max_x0), yy))
+                cands.append((max(max_x0 - 1.5, x_min_s), yy))
+                sy += 10.0
+            gy = y_min_s + 12.0
+            while gy <= max_y0 + 1e-6:
+                yy = min(gy, max_y0)
+                gx = x_min_s
+                while gx <= max_x0 + 1e-6:
+                    cands.append((min(gx, max_x0), yy))
+                    gx += 12.0
+                gy += 12.0
+
+            for cx0, cy0 in cands:
+                if x_min_s - 1e-6 <= cx0 <= max_x0 + 1e-6 and not _collides(cx0, cy0):
+                    optical = True
+                    zx0 = round(_clamp(cx0, x_min_s, max_x0), 2)
+                    zy0 = round(_clamp(cy0, y_min_s, max_y0), 2)
+                    zx1 = round(zx0 + SMART_PRIME_STRIP_W, 2)
+                    zy1 = round(zy0 + SMART_PRIME_STRIP_H, 2)
+                    break
+            if not optical:
+                reason = "full bed plate: no collision-free 42x16 mm optical zone"
+        else:
+            reason = "bed/camera bounds too narrow for 42x16 mm optical zone"
+    else:
+        reason = "nozzle camera not configured (Stage-1 load-cell only)"
+
+    zone_a = (round(zx0 + 10.5, 2), round(zy0 + 8.0, 2)) if optical else (0.0, 0.0)
+    zone_b = (round(zx0 + 31.5, 2), round(zy0 + 8.0, 2)) if optical else (0.0, 0.0)
+
+    if obj_pts and (valid_tower is not None or optical):
+        ux0 = min(p[0] for p in obj_pts)
+        uy0 = min(p[1] for p in obj_pts)
+        ux1 = max(p[0] for p in obj_pts)
+        uy1 = max(p[1] for p in obj_pts)
+        if valid_tower is not None:
+            tx, ty, tw = valid_tower
+            ux0, uy0 = min(ux0, tx), min(uy0, ty)
+            ux1, uy1 = max(ux1, tx + tw), max(uy1, ty + tw)
+        if optical:
+            ux0, uy0 = min(ux0, zx0), min(uy0, zy0)
+            ux1, uy1 = max(ux1, zx1), max(uy1, zy1)
+        m = max(0.0, float(adaptive_margin))
+        x0 = _clamp(ux0 - m, mesh_min[0], mesh_max[0])
+        y0 = _clamp(uy0 - m, mesh_min[1], mesh_max[1])
+        x1 = _clamp(ux1 + m, x0, mesh_max[0])
+        y1 = _clamp(uy1 + m, y0, mesh_max[1])
+        px = max(3, int(probe_count[0]))
+        py = max(3, int(probe_count[1]))
+        sx_m = max(1.0, (float(mesh_max[0]) - float(mesh_min[0])) / float(px - 1))
+        sy_m = max(1.0, (float(mesh_max[1]) - float(mesh_min[1])) / float(py - 1))
+        cx = max(3, min(px, int(math.ceil((x1 - x0) / sx_m)) + 1))
+        cy = max(3, min(py, int(math.ceil((y1 - y0) / sy_m)) + 1))
+        mesh_area_arg = "MESH_MIN=%.1f,%.1f MESH_MAX=%.1f,%.1f PROBE_COUNT=%d,%d" % (
+            x0, y0, x1, y1, cx, cy
+        )
+    else:
+        mesh_area_arg = "ADAPTIVE=1"
+
+    return {
+        'active': True,
+        'optical': optical,
+        'reason': reason,
+        'zone_x0': zx0,
+        'zone_y0': zy0,
+        'zone_x1': zx1,
+        'zone_y1': zy1,
+        'zone_a_center': zone_a,
+        'zone_b_center': zone_b,
+        'mesh_area_arg': mesh_area_arg,
+    }
+
+
+def plan_staircase_flush(total_length_mm=90.0, pre_extrude_mm=5.0,
+                         nozzle_d=0.4, soft_flow_cap=0.0):
+    """Zero-extra-waste Stage-1 staircase flush schedule summing strictly to
+    `pre_extrude_mm + total_length_mm`."""
+    total_flush = max(20.0, float(total_length_mm))
+    pre = max(0.0, float(pre_extrude_mm))
+    area_scale = _clamp((max(0.2, float(nozzle_d)) / 0.4) ** 2, 0.5, 2.25)
+    max_q = float(soft_flow_cap) if float(soft_flow_cap) > 0.5 else min(24.0 * area_scale, 36.0)
+    base_q = max(0.8, min(2.4 * math.sqrt(area_scale), 0.45 * max_q))
+    pulse_qs = [
+        max(base_q + 0.4, base_q + 0.22 * (max_q - base_q)),
+        max(base_q + 0.8, base_q + 0.48 * (max_q - base_q)),
+        max(base_q + 1.2, base_q + 0.74 * (max_q - base_q)),
+        max(base_q + 1.6, max_q),
+    ]
+    pulse_fracs = (0.14, 0.20, 0.26, 0.30)
+    dwell_len = 0.015 * total_flush
+    segs = []
+
+    def _push(label, length, q, is_pulse):
+        spd = max(0.1, q / FIL_AREA)
+        segs.append({
+            'label': label,
+            'length_mm': length,
+            'flow_mm3_s': q,
+            'speed_mm_s': spd,
+            'duration_s': length / spd,
+            'is_step_pulse': is_pulse,
+        })
+
+    _push('base_anchor', pre + 0.04 * total_flush, base_q, False)
+    for idx, (qp, frac) in enumerate(zip(pulse_qs, pulse_fracs)):
+        _push('pulse_%d' % (idx + 1), frac * total_flush, qp, True)
+        _push('return_%d' % (idx + 1), dwell_len, base_q, False)
+    diff = (pre + total_flush) - sum(s['length_mm'] for s in segs)
+    if abs(diff) > 0.0 and len(segs) >= 2:
+        segs[-2]['length_mm'] += diff
+        segs[-2]['duration_s'] = segs[-2]['length_mm'] / segs[-2]['speed_mm_s']
+    return {
+        'total_extrude_mm': sum(s['length_mm'] for s in segs),
+        'total_duration_s': sum(s['duration_s'] for s in segs),
+        'base_flow_mm3_s': base_q,
+        'segments': segs,
+    }
+
+
 class K2NozzleCam:
     def __init__(self, config):
         self.printer = config.get_printer()
@@ -95,6 +316,8 @@ class K2NozzleCam:
         self.last_offset = {}
         self.last_pa = {}
         self.last_flow = {}
+        self.smart_prime_plan = {}
+        self.last_smart_prime = {}
         self._clean_z_done = False
 
         self.printer.register_event_handler(
@@ -123,6 +346,12 @@ class K2NozzleCam:
         self.gcode.register_command(
             'NOZZLE_CAM_FLOW_CAL', self.cmd_FLOW_CAL,
             desc="Print flow test lines/patches and optically calibrate flow ratio")
+        self.gcode.register_command(
+            'SMART_PRIME_PLAN', self.cmd_SMART_PRIME_PLAN,
+            desc="Plan ExcludeObject-aware Stage-2 Smart Prime strip and adaptive mesh area")
+        self.gcode.register_command(
+            'SMART_PRIME_CAL', self.cmd_SMART_PRIME_CAL,
+            desc="2-stage pre-print load-cell staircase + 2-frame nozzle-camera calibration")
 
     def _power_off_gpio(self):
         try:
@@ -1572,6 +1801,337 @@ class K2NozzleCam:
                 self.gcode.run_script_from_command(
                     "CFS_SLOT_SET SLOT=%s FLOW=%.4f" % (slot, best))
 
+    def _power_on_gpio_keep(self):
+        try:
+            if os.path.exists(self.gpio_value):
+                with open(self.gpio_value, 'w') as f:
+                    f.write('0\n')
+                return True
+        except OSError as e:
+            logging.warning("k2_nozzle_cam: failed to pre-power %s: %s",
+                            self.gpio_value, e)
+        return False
+
+    def _collect_smart_prime_context(self):
+        polys = []
+        eo = self.printer.lookup_object('exclude_object', None)
+        if eo is not None:
+            st = eo.get_status(self.reactor.monotonic())
+            excluded = set(st.get('excluded_objects') or [])
+            for obj in (st.get('objects') or []):
+                if obj.get('name') in excluded:
+                    continue
+                if obj.get('polygon'):
+                    polys.append(obj['polygon'])
+                elif obj.get('center'):
+                    polys.append([obj['center']])
+        mesh_min, mesh_max = (5.0, 5.0), (self.bed_max_x, self.bed_max_y)
+        probe_cnt = (9, 9) if self.bed_max_x > 300.0 else (7, 7)
+        margin = 5.0
+        cf = self.printer.lookup_object('configfile', None)
+        if cf is not None:
+            bm = ((cf.get_status(self.reactor.monotonic()).get('settings') or {})
+                  .get('bed_mesh') or {})
+            if bm.get('mesh_min'):
+                mesh_min = tuple(float(v) for v in bm['mesh_min'][:2])
+            if bm.get('mesh_max'):
+                mesh_max = tuple(float(v) for v in bm['mesh_max'][:2])
+            if bm.get('probe_count'):
+                pc = list(bm['probe_count'])
+                probe_cnt = (int(pc[0]), int(pc[1] if len(pc) > 1 else pc[0]))
+            if bm.get('adaptive_margin') is not None:
+                margin = float(bm['adaptive_margin'])
+        purge_safe_y = 337.0 if self.bed_max_y > 300.0 else 252.0
+        cfs = self.printer.lookup_object('k2_cfs', None)
+        if cfs is not None and getattr(cfs, 'purge_safe_y', None) is not None:
+            purge_safe_y = float(cfs.purge_safe_y)
+        cam_cfg = {
+            'bed_min_x': self.bed_min_x,
+            'bed_max_x': self.bed_max_x,
+            'bed_min_y': self.bed_min_y,
+            'bed_max_y': self.bed_max_y,
+            'offset_x': self.offset_x,
+            'offset_y': self.offset_y,
+        }
+        return polys, mesh_min, mesh_max, probe_cnt, margin, purge_safe_y, cam_cfg
+
+    def cmd_SMART_PRIME_PLAN(self, gcmd):
+        tx = gcmd.get_float('TOWER_X', 0.0)
+        ty = gcmd.get_float('TOWER_Y', 0.0)
+        tw = gcmd.get_float('TOWER_W', 0.0)
+        soft_cap = gcmd.get_float('SOFT_CAP', 0.0, minval=0.0)
+        mode = gcmd.get('MODE', 'auto').strip().lower()
+        opt_req = mode not in ('off', '0', 'false', 'chute')
+        tower = (tx, ty, tw) if tw > 0.0 else None
+
+        polys, mmin, mmax, pcnt, margin, psafe, cam_cfg = self._collect_smart_prime_context()
+        plan = plan_smart_prime_zone(
+            polys, prime_tower=tower, mesh_min=mmin, mesh_max=mmax,
+            probe_count=pcnt, adaptive_margin=margin, purge_safe_y=psafe,
+            soft_cap=soft_cap, optical_requested=opt_req, cam_cfg=cam_cfg)
+        self.smart_prime_plan = plan
+        if self.printer.lookup_object('gcode_macro _MESH_ATTEMPT', None) is not None:
+            self.gcode.run_script_from_command(
+                'SET_GCODE_VARIABLE MACRO=_MESH_ATTEMPT VARIABLE=area VALUE="\'%s\'"'
+                % plan['mesh_area_arg'])
+        if plan['optical']:
+            gcmd.respond_info(
+                "SmartPrime: planned Stage-2 optical zone [%.1f..%.1f, %.1f..%.1f] (mesh: %s)"
+                % (plan['zone_x0'], plan['zone_x1'], plan['zone_y0'],
+                   plan['zone_y1'], plan['mesh_area_arg']))
+        else:
+            gcmd.respond_info(
+                "SmartPrime: Stage-1 chute calibration only (%s)"
+                % (plan.get('reason') or 'optical disabled'))
+
+    def cmd_SMART_PRIME_CAL(self, gcmd):
+        slot = gcmd.get('SLOT', 'E').strip().upper()
+        material = gcmd.get('MATERIAL', 'PLA').strip()
+        length_mm = gcmd.get_float('LENGTH', 90.0, minval=20.0)
+        pre_mm = gcmd.get_float('PRE', 5.0, minval=0.0)
+        fan_pwm = gcmd.get_int('FAN', 180, minval=0, maxval=255)
+        flow_cap = gcmd.get_float('FLOW_CAP', 0.0, minval=0.0)
+        mode = gcmd.get('MODE', 'auto').strip().lower()
+        do_save = bool(gcmd.get_int('SAVE', 1))
+        exposure = gcmd.get_int('EXPOSURE', None)
+
+        if flow_cap > 0.0:
+            self.gcode.run_script_from_command(
+                "_CREALITY_FLUSH LENGTH=%.1f PRE=%.1f FAN=%d FAN_AFTER=0 SPEED=%.3f\n"
+                "_CREALITY_PRIME_LINE FLOW=%.1f"
+                % (length_mm, pre_mm, fan_pwm, flow_cap / 2.405, flow_cap))
+            return
+
+        nozzle_d = self._get_nozzle_diameter(gcmd)
+        rec = {}
+        slots_obj = self.printer.lookup_object('hark_cfs_slots', None)
+        if slots_obj is not None:
+            rec = (slots_obj.get_status(self.reactor.monotonic())
+                   .get('slots', {}).get(slot) or {})
+        if rec.get('loaded'):
+            material = rec.get('type') or material
+        prior_flow = float(rec.get('flow_ratio') or 0.98)
+        prior_pa = float(rec.get('pressure_advance') or 0.040)
+        prior_exp = float(rec.get('pa_exponent') or 0.0)
+        prior_vc = float(rec.get('pa_ref_velocity') or 2.0)
+        prior_droop = float(rec.get('flow_droop') or 0.0)
+        prior_scale = float(rec.get('pa_scale') or self._prior_pa_scale(material, nozzle_d))
+
+        opt_req = mode not in ('off', '0', 'false', 'chute')
+        plan = self.smart_prime_plan
+        if not plan:
+            polys, mmin, mmax, pcnt, margin, psafe, cam_cfg = self._collect_smart_prime_context()
+            plan = plan_smart_prime_zone(
+                polys, mesh_min=mmin, mesh_max=mmax, probe_count=pcnt,
+                adaptive_margin=margin, purge_safe_y=psafe, soft_cap=flow_cap,
+                optical_requested=opt_req, cam_cfg=cam_cfg)
+        want_optical = bool(opt_req and plan.get('optical') and find_k2vision() is not None)
+
+        stair = plan_staircase_flush(length_mm, pre_mm, nozzle_d, 0.0)
+        self.gcode.run_script_from_command("CFS_PURGE_POSITION CONFIRM=1\nM83")
+        if fan_pwm > 0:
+            self.gcode.run_script_from_command("M106 S%d" % fan_pwm)
+
+        for seg in stair['segments']:
+            self.gcode.run_script_from_command(
+                "G1 E%.5f F%d" % (seg['length_mm'], max(6, round(seg['speed_mm_s'] * 60.0))))
+        self.gcode.run_script_from_command("M400")
+
+        strip_printed = False
+        s2_flow = None
+        s2_pa = None
+        try:
+            if want_optical:
+                self._power_on_gpio_keep()
+            self.gcode.run_script_from_command(
+                "M106 S255\nG4 P5000\nG1 E-2.0 F1800\nM400\nM106 S0\nNOZZLE_WIPE CONFIRM=1")
+            if want_optical:
+                self._ensure_output_dir()
+                cx_a, cy_a = plan['zone_a_center']
+                cx_b, cy_b = plan['zone_b_center']
+                h1 = round(_clamp(0.50 * nozzle_d, 0.16, 0.32), 3)
+                w1 = round(max(0.42, 1.12 * nozzle_d), 3)
+                l2_sp = round(max(0.38, 0.98 * nozzle_d), 3)
+                seed_exp = prior_exp if prior_exp >= 0.45 else 0.75
+                seed_k0 = _clamp(prior_pa, 0.012, 0.160)
+                dk = max(0.012, 0.40 * seed_k0)
+                k_vals = (round(max(0.006, seed_k0 - dk), 4),
+                          round(seed_k0, 4),
+                          round(seed_k0 + dk, 4))
+                pair_sp = round(_clamp(3.1 * nozzle_d, 2.20, 2.50), 2)
+                pair_pitch = round(_clamp(6.3 * nozzle_d, 4.60, 5.05), 2)
+
+                if bool(gcmd.get_int('PRINT', 1)):
+                    e_l1 = _line_e_per_mm(w1, h1, prior_flow)
+                    pitch_mm = round(_clamp(2.6 * nozzle_d, 1.80, 2.20), 2)
+                    xp0 = min(cx_a - 9.2, cx_a - 5.0 - 2.0 * pitch_mm - 0.3)
+                    alen = (cx_a + 8.8) - xp0
+                    z_cmds = [
+                        "G90", "M83", "M106 S0",
+                        "SET_VELOCITY_LIMIT ACCEL=5000 SQUARE_CORNER_VELOCITY=2.0 MINIMUM_CRUISE_RATIO=0.0",
+                        "G1 Z2.000 F1500",
+                        "G1 X%.3f Y%.3f F15000" % (xp0, cy_a - 6.8),
+                        "G1 Z%.3f F900" % h1,
+                        "G1 E1.60000 F1200",
+                        "G1 X%.3f Y%.3f E%.5f F1200" % (cx_a + 8.8, cy_a - 6.8, alen * e_l1 * 1.20),
+                        "G1 X%.3f Y%.3f E%.5f F1500" % (xp0, cy_a - 6.25, alen * e_l1 * 1.05),
+                    ]
+                    for k in range(3):
+                        xk = cx_a - 5.0 - (2 - k) * pitch_mm
+                        ylo, yhi = cy_a - 4.5, cy_a + 4.5
+                        if k % 2 == 0:
+                            z_cmds += [
+                                "G1 X%.3f Y%.3f E%.5f F1680" % (xk, ylo, pitch_mm * e_l1),
+                                "G1 X%.3f Y%.3f E%.5f F1680" % (xk, yhi, 9.0 * e_l1),
+                            ]
+                        else:
+                            z_cmds += [
+                                "G1 X%.3f Y%.3f E%.5f F1680" % (xk, yhi, pitch_mm * e_l1),
+                                "G1 X%.3f Y%.3f E%.5f F1680" % (xk, ylo, 9.0 * e_l1),
+                            ]
+                    for dx, mf in zip((-1.6, 2.8, 7.2), (0.94 * prior_flow, prior_flow, 1.06 * prior_flow)):
+                        px0, px1 = cx_a + dx - 1.8, cx_a + dx + 1.8
+                        py0, py1 = cy_a - 4.4, cy_a + 4.4
+                        e_pad = _line_e_per_mm(w1, h1, 0.95 * prior_flow)
+                        e_l2 = _line_e_per_mm(l2_sp, h1, mf)
+                        z_cmds += [
+                            "G1 E-0.30000 F2400", "G1 Z%.3f F1500" % (h1 + 0.45),
+                            "G1 X%.3f Y%.3f F15000" % (px0, py0),
+                            "G1 Z%.3f F900" % h1, "G1 E0.30000 F2400",
+                        ]
+                        yy, dpos = py0, True
+                        while yy <= py1 + 1e-6:
+                            xt = px1 if dpos else px0
+                            z_cmds.append("G1 X%.3f Y%.3f E%.5f F2100" % (xt, yy, 3.6 * e_pad))
+                            yy += max(0.44, w1)
+                            dpos = not dpos
+                        z_cmds += ["M106 S180", "G1 Z%.3f F900" % (2.0 * h1)]
+                        xx, dup = px0, True
+                        while xx <= px1 + 1e-6:
+                            yt = py1 if dup else py0
+                            z_cmds.append("G1 X%.3f Y%.3f E%.5f F2280" % (xx, yt, 8.8 * e_l2))
+                            xx += l2_sp
+                            dup = not dup
+                        z_cmds.append("M106 S0")
+                    # Zone B: 3 counter-propagating hairpin pairs (Bot -> Mid -> Top in bed Y)
+                    w_b = round(max(0.48, 1.15 * nozzle_d), 3)
+                    e_b = _line_e_per_mm(w_b, h1, prior_flow)
+                    b_area = max(0.04, _extrusion_area(w_b, h1))
+                    f_slow = int(round(_clamp(2.5 / b_area, 12.0, 45.0) * 60.0))
+                    f_mid = int(round(_clamp(8.0 / b_area, 30.0, 200.0) * 60.0))
+                    f_high = int(round(_clamp(16.0 / b_area, 50.0, 280.0) * 60.0))
+                    xl, xfl, xfr, xr = cx_b - 8.8, cx_b - 4.5, cx_b + 4.5, cx_b + 8.8
+                    z_cmds += [
+                        "G1 E-0.30000 F2400", "G1 Z2.000 F1500",
+                        "G1 X%.3f Y%.3f F15000" % (xl, cy_b - pair_pitch - 0.5 * pair_sp - 1.0),
+                        "G1 Z%.3f F900" % h1, "G1 E0.45000 F1800",
+                    ]
+                    for yc, k_cmd, ff in (
+                        (cy_b - pair_pitch, k_vals[2], f_high),
+                        (cy_b, k_vals[1], f_mid),
+                        (cy_b + pair_pitch, k_vals[0], f_high),
+                    ):
+                        ylo, yhi = yc - 0.5 * pair_sp, yc + 0.5 * pair_sp
+                        z_cmds += [
+                            "SET_PRESSURE_ADVANCE ADVANCE=%.4f EXPONENT=%.4f REF_VELOCITY=%.3f"
+                            % (k_cmd, seed_exp, prior_vc),
+                            "G1 X%.3f Y%.3f E%.5f F%d" % (xl, ylo, 2.4 * e_b, f_slow),
+                            "G1 X%.3f Y%.3f E%.5f F%d" % (xfl, ylo, 4.3 * e_b, f_slow),
+                            "G1 X%.3f Y%.3f E%.5f F%d" % (xfr, ylo, 9.0 * e_b, ff),
+                            "G1 X%.3f Y%.3f E%.5f F%d" % (xr, ylo, 4.3 * e_b, f_slow),
+                            "G1 X%.3f Y%.3f E%.5f F%d" % (xr, yhi, pair_sp * e_b, f_slow),
+                            "G1 X%.3f Y%.3f E%.5f F%d" % (xfr, yhi, 4.3 * e_b, f_slow),
+                            "G1 X%.3f Y%.3f E%.5f F%d" % (xfl, yhi, 9.0 * e_b, ff),
+                            "G1 X%.3f Y%.3f E%.5f F%d" % (xl, yhi, 4.3 * e_b, f_slow),
+                        ]
+                    z_cmds += ["G1 E-0.50000 F2400", "G1 Z3.000 F1500", "M400"]
+                    self.gcode.run_script_from_command('\n'.join(z_cmds))
+                    strip_printed = True
+
+                flow_jpg = os.path.join(self.output_dir, 'smart_prime_flow.jpg')
+                pa_jpg = os.path.join(self.output_dir, 'smart_prime_pa.jpg')
+                self._capture_at(cx_a, cy_a, self.capture_z, flow_jpg,
+                                 keep_power=True, no_power=True, warmup=2,
+                                 exposure=exposure)
+                self._capture_at(cx_b, cy_b, self.capture_z, pa_jpg,
+                                 keep_power=False, no_power=True, warmup=2,
+                                 exposure=exposure)
+                s2_flow = self._run_k2vision([
+                    'analyze-smart-flow', '--image', flow_jpg,
+                    '--prior-flow', '%.4f' % prior_flow,
+                    '--nozzle-d', '%.3f' % nozzle_d,
+                    '--px-per-mm', '%.2f' % self.px_per_mm,
+                ])
+                s2_pa = self._run_k2vision([
+                    'analyze-smart-pa', '--image', pa_jpg,
+                    '--prior-k0', '%.4f' % seed_k0,
+                    '--prior-exponent', '%.3f' % seed_exp,
+                    '--ref-vel', '%.3f' % prior_vc,
+                    '--nozzle-d', '%.3f' % nozzle_d,
+                    '--px-per-mm', '%.2f' % float(s2_flow.get('px_per_mm') or self.px_per_mm),
+                ] + (['--flip-y'] if self.flip_y else []))
+        except Exception as exc:
+            gcmd.respond_info("SmartPrime: optical stage fallback (%s)" % exc)
+        finally:
+            self._power_off_gpio()
+
+        app_k0 = prior_pa
+        app_exp = prior_exp if prior_exp >= 0.45 else 1.0
+        app_vc = prior_vc
+        app_droop = prior_droop
+        rel_m221 = 100.0
+        z_adj = 0.0
+        learned_flow = prior_flow
+        if s2_flow and s2_flow.get('ok') and float(s2_flow.get('confidence', 0.0)) >= 0.45:
+            m0 = _clamp(s2_flow['best_flow_ratio'], 0.75, 1.25)
+            rel_m221 = round(_clamp(100.0 * (m0 / max(0.5, prior_flow)), 90.0, 110.0), 1)
+            learned_flow = round(0.65 * m0 + 0.35 * prior_flow, 4)
+            if float(s2_flow.get('confidence', 0.0)) >= 0.50:
+                z_adj = round(_clamp(s2_flow.get('recommended_z_adjust_mm', 0.0), -0.035, 0.035), 4)
+        if s2_pa and s2_pa.get('ok') and float(s2_pa.get('confidence', 0.0)) >= 0.45:
+            app_k0 = round(_clamp(s2_pa['best_pa_k0'], 0.008, 0.180), 4)
+            app_exp = round(_clamp(s2_pa['best_pa_exponent'], 0.45, 1.0), 3)
+            app_vc = round(_clamp(s2_pa.get('pa_ref_vel', prior_vc), 0.5, 10.0), 3)
+            if float(s2_pa.get('confidence', 0.0)) >= 0.50:
+                app_droop = round(_clamp(s2_pa.get('flow_droop_beta', 0.0), 0.0, 0.0012), 7)
+
+        self.gcode.run_script_from_command(
+            "SET_PRESSURE_ADVANCE ADVANCE=%.4f EXPONENT=%.3f REF_VELOCITY=%.3f"
+            % (app_k0, app_exp, app_vc))
+        if self.printer.lookup_object('k2_fastpath', None) is not None:
+            self.gcode.run_script_from_command("SET_FLOW_DROOP BETA=%.7f" % app_droop)
+        if abs(rel_m221 - 100.0) >= 0.4:
+            self.gcode.run_script_from_command("M221 S%.1f" % rel_m221)
+        if abs(z_adj) >= 0.003:
+            self.gcode.run_script_from_command("SET_GCODE_OFFSET Z_ADJUST=%.4f MOVE=0" % z_adj)
+
+        self.last_smart_prime = {
+            'optical_used': bool((s2_flow and s2_flow.get('ok')) or (s2_pa and s2_pa.get('ok'))),
+            'active_m221_pct': rel_m221,
+            'learned_flow_ratio': learned_flow,
+            'z_adjust_mm': z_adj,
+            'applied_pa_k0': app_k0,
+            'applied_pa_exponent': app_exp,
+            'applied_pa_ref_vel': app_vc,
+            'applied_flow_droop_beta': app_droop,
+        }
+        if (do_save and slots_obj is not None and rec.get('loaded')
+                and self.last_smart_prime['optical_used'] and slot):
+            self.gcode.run_script_from_command(
+                "CFS_SLOT_SET SLOT=%s PA=%.4f FLOW=%.4f PA_EXP=%.3f PA_VC=%.3f FLOW_DROOP=%.7f PA_SCALE=%.3f"
+                % (slot, round(0.65 * app_k0 + 0.35 * prior_pa, 4), learned_flow,
+                   app_exp, app_vc, app_droop, prior_scale))
+        if strip_printed:
+            rx0 = max(plan['zone_x0'] + 1.0, plan['zone_x1'] - 9.5)
+            rx1 = max(rx0 + 4.0, plan['zone_x1'] - 1.5)
+            ry = plan['zone_y0'] + 0.6
+            self.gcode.run_script_from_command(
+                "G90\nM83\nG1 X%.2f Y%.2f F15000\nG1 Z0.24 F900\n"
+                "G1 E0.55 F1800\nG1 X%.2f Y%.2f E0.45 F1800\n"
+                "G92 E0\nG1 Z2.0 F3000" % (rx0, ry, rx1, ry))
+        else:
+            self.gcode.run_script_from_command("_CREALITY_PRIME_LINE")
+
     def get_status(self, eventtime):
         return {
             'offset_x': self.offset_x,
@@ -1583,6 +2143,8 @@ class K2NozzleCam:
             'last_offset': self.last_offset,
             'last_pa': self.last_pa,
             'last_flow': self.last_flow,
+            'smart_prime_plan': self.smart_prime_plan,
+            'last_smart_prime': self.last_smart_prime,
         }
 
 

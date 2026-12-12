@@ -387,6 +387,95 @@ class K2NozzleCamTest(unittest.TestCase):
             self.assertIn('3.600', flow_args)
             self.assertIn('0.900', flow_args)
 
+    def test_smart_prime_plan_staircase_and_2frame_calibration(self):
+        cam_cfg = {
+            'bed_min_x': 5.0, 'bed_max_x': 345.0,
+            'bed_min_y': 5.0, 'bed_max_y': 345.0,
+            'offset_x': -0.25, 'offset_y': -20.80,
+        }
+        plan = nc.plan_smart_prime_zone(
+            [[(130.0, 130.0), (220.0, 130.0), (220.0, 220.0), (130.0, 220.0)]],
+            cam_cfg=cam_cfg,
+        )
+        self.assertTrue(plan['optical'])
+        self.assertGreaterEqual(plan['zone_y0'], 26.5)
+        self.assertIn('MESH_MIN=', plan['mesh_area_arg'])
+
+        full_plan = nc.plan_smart_prime_zone(
+            [[(6.0, 6.0), (344.0, 6.0), (344.0, 336.0), (6.0, 336.0)]],
+            cam_cfg=cam_cfg,
+        )
+        self.assertFalse(full_plan['optical'])
+        self.assertEqual(full_plan['mesh_area_arg'], 'ADAPTIVE=1')
+
+        stair = nc.plan_staircase_flush(90.0, 5.0, 0.4, 0.0)
+        self.assertAlmostEqual(stair['total_extrude_mm'], 95.0, places=5)
+
+        with tempfile.TemporaryDirectory() as td:
+            gpio = pathlib.Path(td) / "value"
+            gpio.write_text("1\n", encoding="utf-8")
+            fake_bin = pathlib.Path(td) / "fake_k2vision"
+            fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_bin.chmod(0o755)
+            old_env = os.environ.get("K2VISION_BIN")
+            os.environ["K2VISION_BIN"] = str(fake_bin)
+            try:
+                p = FakePrinter(state='printing')
+                p.objs['hark_cfs_slots'] = types.SimpleNamespace(
+                    get_status=lambda _t: {
+                        'slots': {
+                            'A': {
+                                'loaded': True,
+                                'type': 'PLA',
+                                'nozzle_temp': 220,
+                                'bed_temp': 60,
+                                'pressure_advance': 0.044,
+                                'flow_ratio': 0.96,
+                            }
+                        }
+                    }
+                )
+                p.objs['exclude_object'] = types.SimpleNamespace(
+                    get_status=lambda _t: {
+                        'objects': [{
+                            'name': 'benchy',
+                            'polygon': [[130.0, 130.0], [210.0, 130.0],
+                                        [210.0, 210.0], [130.0, 210.0]],
+                        }],
+                        'excluded_objects': [],
+                    }
+                )
+                p.objs['gcode_macro _MESH_ATTEMPT'] = types.SimpleNamespace()
+                p.objs['k2_fastpath'] = types.SimpleNamespace()
+                cam = nc.K2NozzleCam(FakeConfig(p, {'gpio_value': str(gpio), 'output_dir': td}))
+                cam._run_k2vision = lambda args, timeout=None: (
+                    {'ok': True, 'width': 1600, 'height': 1200}
+                    if args[0] == 'capture'
+                    else (
+                        {'ok': True, 'px_per_mm': 48.8, 'best_flow_ratio': 0.995,
+                         'recommended_z_adjust_mm': -0.012, 'confidence': 0.82}
+                        if args[0] == 'analyze-smart-flow'
+                        else {'ok': True, 'best_pa_k0': 0.046, 'best_pa_exponent': 0.70,
+                              'pa_ref_vel': 2.0, 'flow_droop_beta': 0.00022, 'confidence': 0.85}
+                    )
+                )
+                cam.cmd_SMART_PRIME_PLAN(FakeGcmd({}))
+                self.assertTrue(cam.smart_prime_plan['optical'])
+                cam.cmd_SMART_PRIME_CAL(FakeGcmd({'SLOT': 'A', 'SAVE': '1'}))
+                self.assertEqual(gpio.read_text(encoding="utf-8").strip(), "1")
+                joined = '\n'.join(p.gcode.scripts)
+                self.assertIn('EXPONENT=0.700', joined)
+                self.assertIn('SET_FLOW_DROOP BETA=0.0002200', joined)
+                self.assertIn('M221 S103.6', joined)
+                self.assertIn('SET_GCODE_OFFSET Z_ADJUST=-0.0120', joined)
+                self.assertIn('CFS_SLOT_SET SLOT=A', joined)
+                self.assertIn('PA_EXP=0.700', joined)
+            finally:
+                if old_env is None:
+                    os.environ.pop("K2VISION_BIN", None)
+                else:
+                    os.environ["K2VISION_BIN"] = old_env
+
 
 if __name__ == "__main__":
     unittest.main()

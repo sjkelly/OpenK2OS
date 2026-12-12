@@ -148,10 +148,175 @@ pub struct RotaryDeltaData {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct PaParams {
     pub pressure_advance: f64,
     pub active_print_time: f64,
+    /// Ostwald-de Waele shear-thinning exponent `n in [0.25, 1.0]` (`1.0` = Newtonian linear PA).
+    pub pa_exponent: f64,
+    /// Onset filament reference velocity `v_c` (mm/s of filament; `<= 0.0` = linear PA).
+    pub pa_ref_vel: f64,
+}
+
+impl Default for PaParams {
+    fn default() -> Self {
+        Self {
+            pressure_advance: 0.0,
+            active_print_time: 0.0,
+            pa_exponent: 1.0,
+            pa_ref_vel: 0.0,
+        }
+    }
+}
+
+/// Pure-Rust `#![no_std]` IEEE-754 natural logarithm (`x > 0.0`) with `< 2 ULP` error and
+/// zero external `libm` symbols (avoids `GLIBC_2.29` versioned math symbols on ARMv7).
+#[inline(always)]
+fn fast_ln_pos(x: f64) -> f64 {
+    if !(x > 0.0) {
+        return -1.0e300;
+    }
+    let bits = x.to_bits();
+    let mut k = (((bits >> 52) & 0x7ff) as i32) - 1023;
+    let mut m = f64::from_bits((bits & 0x000f_ffff_ffff_ffff) | 0x3ff0_0000_0000_0000);
+    if m > core::f64::consts::SQRT_2 {
+        m *= 0.5;
+        k += 1;
+    }
+    let u = (m - 1.0) / (m + 1.0);
+    let u2 = u * u;
+    // Odd atanh series on |u| <= 3 - 2*sqrt(2) ~= 0.171573 (u^18 / 19 < 1e-18)
+    let poly = 1.0
+        + u2 * ((1.0 / 3.0)
+            + u2 * ((1.0 / 5.0)
+                + u2 * ((1.0 / 7.0)
+                    + u2 * ((1.0 / 9.0)
+                        + u2 * ((1.0 / 11.0)
+                            + u2 * ((1.0 / 13.0) + u2 * ((1.0 / 15.0) + u2 * (1.0 / 17.0))))))));
+    (k as f64) * core::f64::consts::LN_2 + 2.0 * u * poly
+}
+
+/// Pure-Rust `#![no_std]` IEEE-754 `exp(y)` on `[-600.0, 600.0]` with `< 2 ULP` error and
+/// zero external `libm` symbols.
+#[inline(always)]
+fn fast_exp(y: f64) -> f64 {
+    let yc = if y < -600.0 {
+        -600.0
+    } else if y > 600.0 {
+        600.0
+    } else {
+        y
+    };
+    let kf = yc * core::f64::consts::LOG2_E;
+    let k: i32 = if kf >= 0.0 {
+        (kf + 0.5) as i32
+    } else {
+        (kf - 0.5) as i32
+    };
+    // Cody-Waite high/low split of ln(2)
+    const LN2_HI: f64 = 6.93147180369123816490e-01;
+    const LN2_LO: f64 = 1.90821492927058770002e-10;
+    let kf_f = k as f64;
+    let r = (yc - kf_f * LN2_HI) - kf_f * LN2_LO;
+    // Degree-12 Taylor polynomial on |r| <= ln(2)/2 ~= 0.346574
+    let exp_r = 1.0
+        + r * (1.0
+            + r * (0.5
+                + r * ((1.0 / 6.0)
+                    + r * ((1.0 / 24.0)
+                        + r * ((1.0 / 120.0)
+                            + r * ((1.0 / 720.0)
+                                + r * ((1.0 / 5040.0)
+                                    + r * ((1.0 / 40320.0)
+                                        + r * ((1.0 / 362_880.0)
+                                            + r * ((1.0 / 3_628_800.0)
+                                                + r * ((1.0 / 39_916_800.0)
+                                                    + r * (1.0 / 479_001_600.0))))))))))));
+    let scale = f64::from_bits(((k + 1023) as u64) << 52);
+    scale * exp_r
+}
+
+#[inline(always)]
+fn fast_pow_pos(base: f64, exp: f64) -> f64 {
+    if base <= 0.0 {
+        return 0.0;
+    }
+    fast_exp(exp * fast_ln_pos(base))
+}
+
+#[inline(always)]
+fn pa_is_nonlinear(p: PaParams) -> bool {
+    p.pressure_advance > 0.0
+        && p.pa_ref_vel > 0.0
+        && p.pa_exponent > 0.0
+        && (p.pa_exponent - 1.0).abs() > 1.0e-9
+}
+
+/// Carreau-regularized shear-thinning filament compression law:
+///   `\Phi(v_e) = (k_0 * v_c / n) * ((1 + v_e / v_c)^n - 1)` for `v_e > 0`,
+///   `\Phi(v_e) = k_0 * v_e` for `v_e <= 0` (`C^1`-continuous across `v_e = 0`:
+///   `\Phi(0) = 0`, `\Phi'(0) = k_0`, exact `\Phi(v_e) = k_0 * v_e` at `n = 1`).
+#[inline(always)]
+pub fn pa_nonlinear_advance_mm(v_e: f64, k0: f64, n_raw: f64, v_c: f64) -> f64 {
+    if k0 <= 0.0 {
+        return 0.0;
+    }
+    if v_e <= 0.0 || v_c <= 0.0 || (n_raw - 1.0).abs() <= 1.0e-9 {
+        return k0 * v_e;
+    }
+    let n = n_raw.clamp(0.25, 1.0);
+    let ratio = 1.0 + v_e / v_c;
+    (k0 * v_c / n) * (fast_pow_pos(ratio, n) - 1.0)
+}
+
+#[inline(always)]
+fn pa_nonlinear_slope(v_e: f64, k0: f64, n_raw: f64, v_c: f64) -> f64 {
+    if k0 <= 0.0 {
+        return 0.0;
+    }
+    if v_e <= 0.0 || v_c <= 0.0 || (n_raw - 1.0).abs() <= 1.0e-9 {
+        return k0;
+    }
+    let n = n_raw.clamp(0.25, 1.0);
+    k0 * fast_pow_pos(1.0 + v_e / v_c, n - 1.0)
+}
+
+/// Resolve chord-secant `(eff_pa, delta_e0)` for a single `MoveSeg` so that
+/// `\Delta e_{PA}(t) = delta_e0 + eff_pa * v_e(t)` matches `\Phi(v_0)` at `t = 0`
+/// and `\Phi(v_1)` at `t = move_t` with exact `C^0` segment continuity and zero
+/// overhead inside `eval_pa_antideriv`.
+/// When linear (`pa_ref_vel <= 0` or `pa_exponent == 1.0`), returns `(p.pressure_advance, 0.0)`
+/// in 0 extra FP ops.
+#[inline(always)]
+fn resolve_pa_seg_chord<const CUBIC: bool>(seg: &MoveSeg, p: PaParams) -> (f64, f64) {
+    if seg.axes_r.y == 0.0 {
+        return (0.0, 0.0);
+    }
+    if !pa_is_nonlinear(p) {
+        return (p.pressure_advance, 0.0);
+    }
+    let dt = seg.move_t;
+    let v0 = seg.c1;
+    let v1 = if CUBIC && seg.c3 != 0.0 {
+        seg.c1 + (2.0 * seg.c2 + 3.0 * seg.c3 * dt) * dt
+    } else {
+        seg.c1 + 2.0 * seg.c2 * dt
+    };
+    let phi0 = pa_nonlinear_advance_mm(v0, p.pressure_advance, p.pa_exponent, p.pa_ref_vel);
+    let dv = v1 - v0;
+    let k_sec = if dv.abs() > 1.0e-9 {
+        let phi1 = pa_nonlinear_advance_mm(v1, p.pressure_advance, p.pa_exponent, p.pa_ref_vel);
+        (phi1 - phi0) / dv
+    } else {
+        pa_nonlinear_slope(
+            0.5 * (v0 + v1),
+            p.pressure_advance,
+            p.pa_exponent,
+            p.pa_ref_vel,
+        )
+    };
+    let delta_e0 = phi0 - k_sec * v0;
+    (k_sec, delta_e0)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -684,16 +849,19 @@ fn pa_move_integrate(
     if end > m.move_t {
         end = m.move_t;
     }
-    let pressure_advance = if m.axes_r.y != 0.0 && !pa_slice.is_empty() {
+    let (pressure_advance, delta_e0) = if m.axes_r.y != 0.0 && !pa_slice.is_empty() {
         let mut idx = pa_slice.len() - 1;
         while idx > 0 && pa_slice[idx].active_print_time > m.print_time {
             idx -= 1;
         }
-        pa_slice[idx].pressure_advance
+        resolve_pa_seg_chord::<true>(m, pa_slice[idx])
     } else {
-        0.0
+        (0.0, 0.0)
     };
 
+    if delta_e0 != 0.0 {
+        base += delta_e0;
+    }
     base += pressure_advance * m.c1;
     let start_v = m.c1 + pressure_advance * 2.0 * m.c2;
     let ha = if m.c3 == 0.0 {
@@ -798,21 +966,25 @@ fn extruder_calc_position_cold(
 
 
 #[inline(always)]
-fn pa_lookup_val(m: &MoveSeg, pa_slice: &[PaParams], single_pa: Option<f64>) -> f64 {
+fn pa_lookup_chord<const CUBIC: bool>(
+    m: &MoveSeg,
+    pa_slice: &[PaParams],
+    single_pa: Option<PaParams>,
+) -> (f64, f64) {
     if m.axes_r.y == 0.0 {
-        return 0.0;
+        return (0.0, 0.0);
     }
-    if let Some(pa) = single_pa {
-        return pa;
+    if let Some(p) = single_pa {
+        return resolve_pa_seg_chord::<CUBIC>(m, p);
     }
     if pa_slice.is_empty() {
-        return 0.0;
+        return (0.0, 0.0);
     }
     let mut idx = pa_slice.len() - 1;
     while idx > 0 && unsafe { pa_slice.get_unchecked(idx) }.active_print_time > m.print_time {
         idx -= 1;
     }
-    unsafe { pa_slice.get_unchecked(idx) }.pressure_advance
+    resolve_pa_seg_chord::<CUBIC>(m, *unsafe { pa_slice.get_unchecked(idx) })
 }
 
 #[inline(always)]
@@ -874,7 +1046,7 @@ pub fn extruder_calc_position_fast<const CUBIC: bool>(
 
     let pa_slice = es.pa_slice();
     let single_pa = if pa_slice.len() == 1 {
-        Some(unsafe { pa_slice.get_unchecked(0) }.pressure_advance)
+        Some(*unsafe { pa_slice.get_unchecked(0) })
     } else {
         None
     };
@@ -886,8 +1058,9 @@ pub fn extruder_calc_position_fast<const CUBIC: bool>(
     // Shared 0-ULP antiderivative evaluation at `move_time` on current move `m`
     // (`0.0 <= move_time <= m.move_t` in `itersolve`).
     let mut res = if move_time >= 0.0 && move_time <= m.move_t {
-        let pa_m = pa_lookup_val(m, pa_slice, single_pa);
-        let base0 = 0.0 + pa_m * m.c1;
+        let (pa_m, de0) = pa_lookup_chord::<false>(m, pa_slice, single_pa);
+        let base_init = if de0 == 0.0 { 0.0 } else { de0 };
+        let base0 = base_init + pa_m * m.c1;
         let start_v = m.c1 + pa_m * 2.0 * m.c2;
         let ha = m.c2;
         let half_v = 0.5 * start_v;
@@ -912,10 +1085,11 @@ pub fn extruder_calc_position_fast<const CUBIC: bool>(
 
         (0.0 + term1) - term2
     } else {
-        let pa_m = pa_lookup_val(m, pa_slice, single_pa);
+        let (pa_m, de0) = pa_lookup_chord::<false>(m, pa_slice, single_pa);
+        let base_init = if de0 == 0.0 { 0.0 } else { de0 };
         let mut r = 0.0;
-        r += pa_move_integrate_trap_val(m, pa_m, 0.0, start, move_time, start);
-        r -= pa_move_integrate_trap_val(m, pa_m, 0.0, move_time, end, end);
+        r += pa_move_integrate_trap_val(m, pa_m, base_init, start, move_time, start);
+        r -= pa_move_integrate_trap_val(m, pa_m, base_init, move_time, end, end);
         r
     };
 
@@ -928,8 +1102,11 @@ pub fn extruder_calc_position_fast<const CUBIC: bool>(
             back_pos -= 1;
             let back_ref = unsafe { &*buf_ptr.add((head.wrapping_add(back_pos)) & mask) };
             start += back_ref.move_t;
-            let base = back_ref.start_pos.x - start_base;
-            let pa_b = pa_lookup_val(back_ref, pa_slice, single_pa);
+            let mut base = back_ref.start_pos.x - start_base;
+            let (pa_b, de0) = pa_lookup_chord::<false>(back_ref, pa_slice, single_pa);
+            if de0 != 0.0 {
+                base += de0;
+            }
             res += pa_move_integrate_trap_val(back_ref, pa_b, base, start, back_ref.move_t, start);
         } else {
             return extruder_calc_position_cold(es, cursor, move_time);
@@ -943,8 +1120,11 @@ pub fn extruder_calc_position_fast<const CUBIC: bool>(
             end -= fwd_ref.move_t;
             fwd_pos += 1;
             fwd_ref = unsafe { &*buf_ptr.add((head.wrapping_add(fwd_pos)) & mask) };
-            let base = fwd_ref.start_pos.x - start_base;
-            let pa_f = pa_lookup_val(fwd_ref, pa_slice, single_pa);
+            let mut base = fwd_ref.start_pos.x - start_base;
+            let (pa_f, de0) = pa_lookup_chord::<false>(fwd_ref, pa_slice, single_pa);
+            if de0 != 0.0 {
+                base += de0;
+            }
             res -= pa_move_integrate_trap_val(fwd_ref, pa_f, base, 0.0, end, end);
         } else {
             return extruder_calc_position_cold(es, cursor, move_time);
@@ -1526,14 +1706,14 @@ impl PaMovePlan {
 
         let pa_slice = es.pa_slice();
         let single_pa = if pa_slice.len() == 1 {
-            Some(unsafe { pa_slice.get_unchecked(0) }.pressure_advance)
+            Some(*unsafe { pa_slice.get_unchecked(0) })
         } else {
             None
         };
 
         let start_base = m.start_pos.x;
-        let pa_m = pa_lookup_val(m, pa_slice, single_pa);
-        let (m_hot, m_poly) = build_pa_seg::<CUBIC>(m, pa_m, 0.0);
+        let (pa_m, de0_m) = pa_lookup_chord::<CUBIC>(m, pa_slice, single_pa);
+        let (m_hot, m_poly) = build_pa_seg::<CUBIC>(m, pa_m, if de0_m == 0.0 { 0.0 } else { de0_m });
 
         let (buf_ptr, head, mask, moves_len) = tq.moves_raw_ring();
         let max_pos = moves_len - 1;
@@ -1548,8 +1728,12 @@ impl PaMovePlan {
             back_pos -= 1;
             let seg = unsafe { &*buf_ptr.add((head.wrapping_add(back_pos)) & mask) };
             sim_start += seg.move_t;
-            let pa_b = pa_lookup_val(seg, pa_slice, single_pa);
-            let (hot, poly) = build_pa_seg::<CUBIC>(seg, pa_b, seg.start_pos.x - start_base);
+            let (pa_b, de0_b) = pa_lookup_chord::<CUBIC>(seg, pa_slice, single_pa);
+            let mut off_b = seg.start_pos.x - start_base;
+            if de0_b != 0.0 {
+                off_b += de0_b;
+            }
+            let (hot, poly) = build_pa_seg::<CUBIC>(seg, pa_b, off_b);
             self.back_hot[back_len].write(hot);
             self.back_poly[back_len].write(poly);
             back_len += 1;
@@ -1567,8 +1751,12 @@ impl PaMovePlan {
             fwd_pos += 1;
             let seg = unsafe { &*buf_ptr.add((head.wrapping_add(fwd_pos)) & mask) };
             cur_mt = seg.move_t;
-            let pa_f = pa_lookup_val(seg, pa_slice, single_pa);
-            let (hot, poly) = build_pa_seg::<CUBIC>(seg, pa_f, seg.start_pos.x - start_base);
+            let (pa_f, de0_f) = pa_lookup_chord::<CUBIC>(seg, pa_slice, single_pa);
+            let mut off_f = seg.start_pos.x - start_base;
+            if de0_f != 0.0 {
+                off_f += de0_f;
+            }
+            let (hot, poly) = build_pa_seg::<CUBIC>(seg, pa_f, off_f);
             self.fwd_hot[fwd_len].write(hot);
             self.fwd_poly[fwd_len].write(poly);
             fwd_len += 1;
@@ -2246,10 +2434,7 @@ pub unsafe extern "C" fn input_shaper_set_shaper_params(
 #[no_mangle]
 pub unsafe extern "C" fn extruder_stepper_alloc() -> *mut StepperKinematics {
     let mut inline_pa = [PaParams::default(); INLINE_PA_CAP];
-    inline_pa[0] = PaParams {
-        pressure_advance: 0.0,
-        active_print_time: 0.0,
-    };
+    inline_pa[0] = PaParams::default();
     alloc_sk(
         KinKind::Extruder(ExtruderData {
             half_smooth_time: 0.0,
@@ -2286,6 +2471,18 @@ pub unsafe extern "C" fn extruder_set_pressure_advance(
     pressure_advance: f64,
     smooth_time: f64,
 ) {
+    extruder_set_pressure_advance_nl(sk, print_time, pressure_advance, smooth_time, 1.0, 0.0);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn extruder_set_pressure_advance_nl(
+    sk: *mut StepperKinematics,
+    print_time: f64,
+    pressure_advance: f64,
+    smooth_time: f64,
+    pa_exponent: f64,
+    pa_ref_vel: f64,
+) {
     if sk.is_null() {
         return;
     }
@@ -2293,6 +2490,17 @@ pub unsafe extern "C" fn extruder_set_pressure_advance(
     let hst = smooth_time * 0.5;
     (*sk).gen_steps_pre_active = hst;
     (*sk).gen_steps_post_active = hst;
+
+    let norm_exp = if pa_exponent > 0.0 {
+        pa_exponent.clamp(0.25, 1.0)
+    } else {
+        1.0
+    };
+    let norm_vc = if pa_ref_vel > 0.0 && (norm_exp - 1.0).abs() > 1.0e-9 {
+        pa_ref_vel
+    } else {
+        0.0
+    };
 
     if let KinKind::Extruder(ref mut es) = (*sk).kind {
         let old_hst = es.half_smooth_time;
@@ -2320,13 +2528,18 @@ pub unsafe extern "C" fn extruder_set_pressure_advance(
 
         let cur_slice = es.pa_slice();
         if let Some(last) = cur_slice.last() {
-            if last.pressure_advance == pressure_advance {
+            if last.pressure_advance == pressure_advance
+                && last.pa_exponent == norm_exp
+                && last.pa_ref_vel == norm_vc
+            {
                 return;
             }
         }
         es.push_pa(PaParams {
             pressure_advance,
             active_print_time: print_time,
+            pa_exponent: norm_exp,
+            pa_ref_vel: norm_vc,
         });
     }
 }
@@ -2628,6 +2841,133 @@ mod tests {
             );
 
             extruder_stepper_free(es_sk);
+            trapq_free(tq);
+        }
+    }
+
+    #[test]
+    fn test_nonlinear_shear_thinning_pa_bit_parity_continuity_and_quadrature() {
+        // 1. Pure-Rust fast_pow_pos matches std f64::powf within < 1e-14 across [0.01, 250.0]
+        for &base in &[0.02f64, 0.5, 1.0, 1.37, 2.718281828, 12.5, 85.0, 240.0] {
+            for &exp in &[0.25f64, 0.48, 0.65, 0.82, 1.0, -0.35, -0.5] {
+                let got = fast_pow_pos(base, exp);
+                let want = base.powf(exp);
+                let rel = ((got - want) / want).abs();
+                assert!(
+                    rel < 1.0e-14,
+                    "fast_pow_pos({base}, {exp}) = {got} vs {want} (rel={rel})"
+                );
+            }
+        }
+
+        unsafe {
+            let tq = trapq_alloc();
+            // Build a multi-segment ramp -> high-flow cruise -> decel sequence:
+            // t in [1.0, 1.2]: v_e ramps 0 -> 10 mm/s (accel = 50 mm/s^2, d = 1.0 mm)
+            // t in [1.2, 1.5]: v_e cruises at 10 mm/s (d = 3.0 mm)
+            // t in [1.5, 1.7]: v_e decelerates 10 -> 0 mm/s (d = 1.0 mm)
+            trapq_append(
+                tq, 1.0, 0.2, 0.3, 0.2, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 10.0, 50.0,
+            );
+            trapq_check_sentinels(tq);
+
+            let sk_lin = extruder_stepper_alloc();
+            let sk_nl1 = extruder_stepper_alloc();
+            let sk_nl = extruder_stepper_alloc();
+            itersolve_set_trapq(sk_lin, tq, 0.002);
+            itersolve_set_trapq(sk_nl1, tq, 0.002);
+            itersolve_set_trapq(sk_nl, tq, 0.002);
+
+            let k0 = 0.045;
+            let st = 0.040;
+            let n_exp = 0.60;
+            let v_c = 2.0; // mm/s of 1.75mm filament (~4.8 mm^3/s)
+            extruder_set_pressure_advance(sk_lin, 0.0, k0, st);
+            extruder_set_pressure_advance_nl(sk_nl1, 0.0, k0, st, 1.0, v_c);
+            extruder_set_pressure_advance_nl(sk_nl, 0.0, k0, st, n_exp, v_c);
+
+            // 2. Exact 0-ULP bit parity when pa_exponent == 1.0 across all segments (1=null, 2=accel, 3=cruise, 4=decel)
+            for seg_idx in 2..=4 {
+                let seg = (*tq).move_at(seg_idx);
+                let cur = MoveCursor::from_trapq(&*tq, seg_idx);
+                let mut plan_lin = PaMovePlan::uninit();
+                let mut plan_nl1 = PaMovePlan::uninit();
+                plan_lin.prepare::<true>(&*sk_lin, cur, 0.0, seg.move_t);
+                plan_nl1.prepare::<true>(&*sk_nl1, cur, 0.0, seg.move_t);
+
+                for k in 0..=20 {
+                    let mt = seg.move_t * (k as f64) / 20.0;
+                    let p_lin = plan_lin.eval::<true>(&*sk_lin, cur, mt);
+                    let p_nl1 = plan_nl1.eval::<true>(&*sk_nl1, cur, mt);
+                    assert_eq!(
+                        p_lin.to_bits(),
+                        p_nl1.to_bits(),
+                        "0-ULP bit parity failed at seg={seg_idx} mt={mt}"
+                    );
+                }
+            }
+
+            // 3. C^0 continuity across null->accel->cruise->decel boundaries + PaMovePlan parity
+            let mut prev_end_pos: Option<f64> = None;
+            for seg_idx in 1..=4 {
+                let seg = (*tq).move_at(seg_idx);
+                let cur = MoveCursor::from_trapq(&*tq, seg_idx);
+                let mut plan_nl = PaMovePlan::uninit();
+                plan_nl.prepare::<true>(&*sk_nl, cur, 0.0, seg.move_t);
+
+                let start_p = plan_nl.eval::<true>(&*sk_nl, cur, 0.0);
+                if let Some(pe) = prev_end_pos {
+                    assert!(
+                        (start_p - pe).abs() < 1.0e-12,
+                        "discontinuity at boundary before seg {seg_idx}: {pe} -> {start_p}"
+                    );
+                }
+                for k in 0..=10 {
+                    let mt = seg.move_t * (k as f64) / 10.0;
+                    let p_plan = plan_nl.eval::<true>(&*sk_nl, cur, mt);
+                    let p_fast = match (*sk_nl).kind {
+                        KinKind::Extruder(ref es) => {
+                            extruder_calc_position_fast::<false>(es, cur, mt)
+                        }
+                        _ => unreachable!(),
+                    };
+                    let p_inline = (*sk_nl).calc_position(cur, mt);
+                    assert!((p_plan - p_inline).abs() < 1.0e-13);
+                    assert!((p_plan - p_fast).abs() < 1.0e-13);
+                }
+                prev_end_pos = Some(plan_nl.eval::<true>(&*sk_nl, cur, seg.move_t));
+            }
+
+            // 4. Mid-cruise at v_e = 10 mm/s (t_rel = 0.15 in seg 3):
+            //    Linear PA advances by k0 * 10 = 0.450 mm, while shear-thinning PA (n=0.60, v_c=2.0)
+            //    advances by exact \Phi(10) = (0.045 * 2.0 / 0.60) * ((1 + 5)^0.60 - 1) = 0.289375 mm!
+            let cur_cruise = MoveCursor::from_trapq(&*tq, 3);
+            let nom_mid = 1.0 + 10.0 * 0.15;
+            let pos_lin_mid = (*sk_lin).calc_position(cur_cruise, 0.15);
+            let pos_nl_mid = (*sk_nl).calc_position(cur_cruise, 0.15);
+            let expected_phi = pa_nonlinear_advance_mm(10.0, k0, n_exp, v_c);
+            assert!((pos_lin_mid - (nom_mid + k0 * 10.0)).abs() < 1.0e-12);
+            assert!(
+                (pos_nl_mid - (nom_mid + expected_phi)).abs() < 1.0e-12,
+                "mid-cruise nonlinear PA={pos_nl_mid} vs expected {}",
+                nom_mid + expected_phi
+            );
+            assert!(pos_nl_mid < pos_lin_mid - 0.15);
+
+            // 5. Net extruded volume conservation: long after decel ends, both return to E = 5.0 mm
+            trapq_append(
+                tq, 1.7, 0.0, 0.2, 0.0, 5.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+            );
+            trapq_check_sentinels(tq);
+            let cur_rest = MoveCursor::from_trapq(&*tq, 5);
+            let rest_lin = (*sk_lin).calc_position(cur_rest, 0.10);
+            let rest_nl = (*sk_nl).calc_position(cur_rest, 0.10);
+            assert!((rest_lin - 5.0).abs() < 1.0e-12);
+            assert!((rest_nl - 5.0).abs() < 1.0e-12);
+
+            extruder_stepper_free(sk_lin);
+            extruder_stepper_free(sk_nl1);
+            extruder_stepper_free(sk_nl);
             trapq_free(tq);
         }
     }

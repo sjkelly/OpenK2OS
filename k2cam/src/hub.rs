@@ -27,6 +27,8 @@ struct Subscriber {
 
 struct HubState {
     subs: Vec<Subscriber>,
+    snap_waiters: Vec<SyncSender<Arc<[u8]>>>,
+    last_keyframe: Option<Frame>,
     last_active: Option<Instant>,
     shutdown: bool,
 }
@@ -57,6 +59,8 @@ impl CameraHub {
             cfg,
             state: Mutex::new(HubState {
                 subs: Vec::new(),
+                snap_waiters: Vec::new(),
+                last_keyframe: None,
                 last_active: None,
                 shutdown: false,
             }),
@@ -118,6 +122,28 @@ impl CameraHub {
         st.subs.iter().any(|s| s.id == id)
     }
 
+    /// Capture a single self-contained Annex-B H.264 IDR keyframe (SPS + PPS + IDR)
+    /// without evicting or disturbing any active WebRTC viewer.
+    pub fn snapshot_keyframe(&self, timeout: Duration) -> Option<Arc<[u8]>> {
+        let rx = {
+            let mut st = self.state.lock().unwrap();
+            if st.shutdown {
+                return None;
+            }
+            if let Some(ref kf) = st.last_keyframe {
+                if kf.captured_at.elapsed() <= Duration::from_millis(500) {
+                    return Some(Arc::clone(&kf.data));
+                }
+            }
+            let (tx, rx) = mpsc::sync_channel(1);
+            st.snap_waiters.push(tx);
+            st.last_active = Some(Instant::now());
+            self.wake.notify_all();
+            rx
+        };
+        rx.recv_timeout(timeout).ok()
+    }
+
     pub fn shutdown(&self) {
         let mut st = self.state.lock().unwrap();
         st.shutdown = true;
@@ -125,6 +151,7 @@ impl CameraHub {
             sub.cancel.store(true, Ordering::SeqCst);
         }
         st.subs.clear();
+        st.snap_waiters.clear();
         self.wake.notify_all();
     }
 
@@ -132,7 +159,7 @@ impl CameraHub {
         if st.shutdown {
             return false;
         }
-        if !st.subs.is_empty() {
+        if !st.subs.is_empty() || !st.snap_waiters.is_empty() {
             return true;
         }
         if self.cfg.idle_timeout_secs == 0 {
@@ -146,6 +173,12 @@ impl CameraHub {
 
     pub(crate) fn broadcast(&self, frame: Frame) {
         let mut st = self.state.lock().unwrap();
+        if frame.is_keyframe {
+            st.last_keyframe = Some(frame.clone());
+            for tx in st.snap_waiters.drain(..) {
+                let _ = tx.try_send(Arc::clone(&frame.data));
+            }
+        }
         st.subs.retain(|sub| match sub.tx.try_send(frame.clone()) {
             Ok(()) | Err(TrySendError::Full(_)) => true,
             Err(TrySendError::Disconnected(_)) => false,
@@ -164,10 +197,10 @@ impl CameraHub {
         let mut last_close: Option<Instant> = None;
 
         loop {
-            // 1. Sleep with zero open V4L2 fd (0 USB IRQs/s) until a viewer arrives.
+            // 1. Sleep with zero open V4L2 fd (0 USB IRQs/s) until a viewer or snapshot request arrives.
             {
                 let mut st = self.state.lock().unwrap();
-                while !st.shutdown && st.subs.is_empty() {
+                while !st.shutdown && st.subs.is_empty() && st.snap_waiters.is_empty() {
                     st = self.wake.wait(st).unwrap();
                 }
                 if st.shutdown {

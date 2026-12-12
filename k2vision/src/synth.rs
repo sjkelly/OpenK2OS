@@ -510,3 +510,208 @@ pub fn render_pa_nested_hairpin_w(
     }
     img
 }
+
+/// Render a full single-frame Zone A smart flow + first-layer Z image (`3` isolated Layer-1 pitch
+/// lines on the left + `3` 2-layer cross-raster micro-patches on the right) with deliberate
+/// camera `offset_x_shift_mm` misregistration to test self-calibrated origin anchoring.
+#[allow(clippy::too_many_arguments)]
+pub fn render_smart_flow_frame(
+    width: usize,
+    height: usize,
+    cfg: &crate::smart_prime::SmartFlowFrameConfig,
+    true_flow: f64,
+    true_z_error_mm: f64,
+    true_px_per_mm: f64,
+    offset_x_shift_mm: f64,
+    bed_rgb: [f64; 3],
+    fil_rgb: [f64; 3],
+    seed: u64,
+) -> RgbImage {
+    let mut img = make_pei_bed(width, height, bed_rgb, 5.5, seed);
+    let mut rng = Rng::new(seed ^ 0x9e37_79b9);
+    let cx0 = (width as f64) * 0.5 + offset_x_shift_mm * true_px_per_mm;
+    let cy0 = (height as f64) * 0.5;
+
+    // 1. Render the 3 isolated Layer-1 pitch lines printed at `cfg.prior_flow_ratio`
+    //    and actual nozzle height `z_actual = cfg.layer1_height_mm + true_z_error_mm`:
+    //    w_L1 = (h_1 * w_cmd * (m_prior / true_flow)) / z_actual
+    let z_actual = (cfg.layer1_height_mm + true_z_error_mm).max(0.08);
+    let actual_l1_w_mm = (cfg.layer1_height_mm * cfg.target_l1_width_mm * (cfg.prior_flow_ratio / true_flow))
+        / z_actual;
+    let hw_line_px = 0.5 * actual_l1_w_mm * true_px_per_mm;
+    let line_xs_mm = [
+        cfg.line3_x_rel_mm - 2.0 * cfg.line_pitch_mm,
+        cfg.line3_x_rel_mm - cfg.line_pitch_mm,
+        cfg.line3_x_rel_mm,
+    ];
+    let ly_lo = (cy0 - 4.4 * true_px_per_mm).round().max(4.0) as usize;
+    let ly_hi = ((cy0 + 4.4 * true_px_per_mm).round() as usize).min(height - 4);
+    for y in ly_lo..ly_hi {
+        for x in 0..width {
+            let mut min_d = f64::INFINITY;
+            for &lx_mm in &line_xs_mm {
+                let lx_px = cx0 + lx_mm * true_px_per_mm;
+                min_d = min_d.min(((x as f64) - lx_px).abs());
+            }
+            let a = smooth_edge(min_d - hw_line_px, 1.8);
+            if a > 1.0e-3 {
+                blend_pixel(&mut img, x, y, fil_rgb, a, 1.0);
+            }
+        }
+    }
+
+    // 2. Render the 3 adjacent Layer-2 vertical-raster micro-patches (`3.6 x 9.0 mm` each)
+    let period_px = cfg.patch_line_spacing_mm * true_px_per_mm;
+    let py_lo = (cy0 - 4.4 * true_px_per_mm).round().max(4.0) as usize;
+    let py_hi = ((cy0 + 4.4 * true_px_per_mm).round() as usize).min(height - 4);
+    for k in 0..3 {
+        let pcx = cx0 + cfg.patch_centers_x_rel_mm[k] * true_px_per_mm;
+        let px_lo = (pcx - 1.75 * true_px_per_mm).round().max(4.0) as usize;
+        let px_hi = ((pcx + 1.75 * true_px_per_mm).round() as usize).min(width - 4);
+        let delta = (cfg.patch_flows[k] - true_flow) / true_flow;
+        for y in py_lo..py_hi {
+            for x in px_lo..px_hi {
+                let phase = ((((x as f64) - (px_lo as f64)) / period_px) + 0.5).fract() - 0.5;
+                let seam_dist = phase.abs();
+                let mut mod_luma = 3.0 * (1.0 - 4.0 * (0.5 - seam_dist).powi(2));
+                if delta < 0.0 {
+                    let under = (-delta).clamp(0.0, 0.35);
+                    let gap_half = (0.04 + 1.4 * under).min(0.42);
+                    if seam_dist < gap_half {
+                        mod_luma -= (1.0 - (seam_dist / gap_half).powi(2))
+                            * (260.0 * under + 15.0 * under.sqrt());
+                    }
+                } else if delta > 0.0 {
+                    let over = delta.clamp(0.0, 0.35);
+                    let ridge_w = 0.14;
+                    if seam_dist < ridge_w {
+                        let wave = 0.75
+                            + 0.5
+                                * (((y as f64) * 0.22
+                                    + (((x - px_lo) as f64) / period_px).floor() * 1.7)
+                                    .sin());
+                        mod_luma += (1.0 - (seam_dist / ridge_w).powi(2)) * (320.0 * over) * wave;
+                    }
+                    mod_luma += rng.gauss() * (140.0 * over);
+                }
+                let n = rng.gauss() * 2.2;
+                let mut rgb = [0u8; 3];
+                for c in 0..3 {
+                    rgb[c] = (fil_rgb[c] + mod_luma + n).clamp(0.0, 255.0) as u8;
+                }
+                img.set(x, y, rgb);
+            }
+        }
+    }
+    img
+}
+
+/// Render a full single-frame Zone B smart 3-pair nested-hairpin non-linear PA & flow-droop image.
+#[allow(clippy::too_many_arguments)]
+pub fn render_smart_pa_frame(
+    width: usize,
+    height: usize,
+    cfg: &crate::smart_prime::SmartPaFrameConfig,
+    true_k0: f64,
+    true_exponent: f64,
+    true_droop_beta: f64,
+    true_px_per_mm: f64,
+    bed_rgb: [f64; 3],
+    fil_rgb: [f64; 3],
+    seed: u64,
+) -> RgbImage {
+    let mut img = make_pei_bed(width, height, bed_rgb, 6.0, seed);
+    let cx = (width as f64) * 0.5;
+    let cy = (height as f64) * 0.5;
+    let half_pair_px = 0.5 * cfg.pair_spacing_mm * true_px_per_mm;
+    let pitch_px = cfg.pair_pitch_y_mm * true_px_per_mm;
+    let half_fast = 0.5 * cfg.fast_len_mm;
+    let area = cfg.filament_area_mm2;
+    let v_slow = cfg.q_slow_mm3_s / area;
+
+    // 3 pairs: Top (+Y_bed -> cy - pitch_px when !flip_y), Mid (cy), Bot (-Y_bed -> cy + pitch_px)
+    let pair_specs = [
+        (
+            if cfg.flip_y { cy + pitch_px } else { cy - pitch_px },
+            cfg.pair_k0_values[0],
+            cfg.q_high_mm3_s,
+        ),
+        (cy, cfg.pair_k0_values[1], cfg.q_mid_mm3_s),
+        (
+            if cfg.flip_y { cy - pitch_px } else { cy + pitch_px },
+            cfg.pair_k0_values[2],
+            cfg.q_high_mm3_s,
+        ),
+    ];
+
+    for y in 0..height {
+        for x in 0..width {
+            let dx_px = (x as f64) - cx;
+            let x_mm = dx_px / true_px_per_mm;
+            if x_mm.abs() > half_fast + 4.4 {
+                continue;
+            }
+            let mut max_a = 0.0f64;
+            for &(yc_pair, cmd_k0, q_fast) in &pair_specs {
+                let v_fast = q_fast / area;
+                let true_sec = crate::smart_prime::carreau_secant_factor(
+                    v_slow,
+                    v_fast,
+                    true_exponent,
+                    cfg.pa_ref_vel,
+                );
+                let cmd_sec = crate::smart_prime::carreau_secant_factor(
+                    v_slow,
+                    v_fast,
+                    cfg.prior_pa_exponent,
+                    cfg.pa_ref_vel,
+                );
+                let true_keff = true_k0 * true_sec;
+                let cmd_keff = cmd_k0 * cmd_sec;
+                let step_scale = ((v_fast - v_slow) / ((cfg.q_high_mm3_s / area) - v_slow).max(1e-3))
+                    .clamp(0.25, 1.0);
+                let err = ((true_keff - cmd_keff) / 0.032) * step_scale;
+
+                // Steady width droop in the fast central zone: w_fast = w_nom * (1 - beta * Q^2)
+                let in_fast_env =
+                    1.0 / (1.0 + ((x_mm.abs() - half_fast) / 0.65).clamp(-12.0, 12.0).exp());
+                let droop_mult = 1.0 - (true_droop_beta * q_fast * q_fast * in_fast_env).clamp(0.0, 0.22);
+                let hw_nom = 0.5 * 0.48 * droop_mult * true_px_per_mm;
+
+                for is_top in [true, false] {
+                    let y_line = if is_top {
+                        yc_pair - half_pair_px
+                    } else {
+                        yc_pair + half_pair_px
+                    };
+                    let dy = ((y as f64) - y_line).abs();
+                    if dy > 2.6 * hw_nom {
+                        continue;
+                    }
+                    let moves_pos_x = if cfg.flip_y { is_top } else { !is_top };
+                    let (x_acc, x_dec) = if moves_pos_x {
+                        (-half_fast + 0.6, half_fast + 1.0)
+                    } else {
+                        (half_fast - 0.6, -half_fast - 1.0)
+                    };
+                    let g_acc = (-((x_mm - x_acc) / 1.05).powi(2)).exp();
+                    let g_dec = (-((x_mm - x_dec) / 1.05).powi(2)).exp();
+                    let scale = (1.0 + 0.45 * err * g_dec - 0.35 * err * g_acc).max(0.10);
+                    let hw = hw_nom * scale;
+                    let a = smooth_edge(dy - hw, 1.6);
+                    if a > max_a {
+                        max_a = a;
+                    }
+                }
+            }
+            if max_a > 1.0e-3 {
+                // Deliberate vertical + horizontal illumination gradient to verify symmetric cancellation
+                let nx = (x as f64) / (width as f64) - 0.5;
+                let ny = (y as f64) / (height as f64) - 0.5;
+                let shade = (1.0 - 0.22 * nx - 0.20 * ny - 0.35 * (nx * nx + ny * ny)).clamp(0.50, 1.12);
+                blend_pixel(&mut img, x, y, fil_rgb, max_a, shade);
+            }
+        }
+    }
+    img
+}

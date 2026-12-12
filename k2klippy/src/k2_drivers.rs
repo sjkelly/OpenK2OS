@@ -40,6 +40,10 @@ use k2pa::shaper::{
     calc_freq_response, find_best_shaper, fit_shaper, CalibrationData, CalibrationResult,
     DatasetPsd, FindBestOutput, ShaperFreqsSpec, DEFAULT_DAMPING_RATIO,
 };
+use k2pa::smart_flush::{
+    analyze_staircase_flush, plan_staircase_flush, StaircaseAnalyzeInput, StaircaseFlushPlan,
+    StaircasePlanConfig, StaircaseRheologyResult, StaircaseStepWindow,
+};
 use k2pa::step_response::{
     detect_force_sign, run as run_step_response, MoveData as PaMoveData, StepResponseInput,
 };
@@ -57,6 +61,10 @@ use k2vision::gpio::{
 use k2vision::img::{decode_jpeg, load_image, FrameStats, RgbImage};
 use k2vision::pa::{
     analyze_pa_nested_single, analyze_pa_single, analyze_pa_sweep, ApexDir, PaMode, PaSweepResult,
+};
+use k2vision::smart_prime::{
+    analyze_flow_smart_frame, analyze_pa_smart_frame, SmartFlowFrameConfig, SmartFlowFrameResult,
+    SmartPaFrameConfig, SmartPaFrameResult,
 };
 use k2vision::v4l2::{CaptureOptions, MjpegCamera};
 
@@ -3551,6 +3559,8 @@ pub struct K2NozzleCamDriver {
     pub last_offset: Option<OffsetCalResult>,
     pub last_pa: Option<PaSweepResult>,
     pub last_flow: Option<FlowSweepResult>,
+    pub smart_prime_plan: Option<SmartPrimePlan>,
+    pub last_smart_prime: Option<SmartPrimeCalSummary>,
 }
 
 impl K2NozzleCamDriver {
@@ -3562,6 +3572,8 @@ impl K2NozzleCamDriver {
             last_offset: None,
             last_pa: None,
             last_flow: None,
+            smart_prime_plan: None,
+            last_smart_prime: None,
         }
     }
 
@@ -3576,6 +3588,8 @@ impl K2NozzleCamDriver {
             "last_offset": self.last_offset,
             "last_pa": self.last_pa,
             "last_flow": self.last_flow,
+            "smart_prime_plan": self.smart_prime_plan,
+            "last_smart_prime": self.last_smart_prime,
         })
     }
 
@@ -3878,6 +3892,853 @@ impl K2NozzleCamDriver {
         let res = analyze_pa_sweep(cands);
         self.last_pa = Some(res.clone());
         Ok(res)
+    }
+
+    /// Capture Frame 1 (Zone A: Flow + First-Layer Z) and Frame 2 (Zone B: Non-Linear PA + Flow Droop)
+    /// under a single RAII `PF2` (`gpio162`) power guard so the camera LED/USB rail is guaranteed
+    /// to turn OFF on completion or any motion/V4L2 error.
+    #[allow(clippy::too_many_arguments)]
+    pub fn capture_and_analyze_smart_prime_with_move<FMove>(
+        &mut self,
+        source: &mut dyn NozzleCamFrameSource,
+        zone_a_center: (f64, f64),
+        zone_b_center: (f64, f64),
+        flow_cfg: &SmartFlowFrameConfig,
+        pa_cfg: &SmartPaFrameConfig,
+        z_mm: Option<f64>,
+        exposure: Option<i32>,
+        prewarmed: bool,
+        mut move_to_cam_xyz: FMove,
+    ) -> Result<(SmartFlowFrameResult, SmartPaFrameResult), String>
+    where
+        FMove: FnMut(f64, f64, f64) -> Result<(), String>,
+    {
+        let z_cap = z_mm.unwrap_or(self.cfg.capture_z);
+        let _power = self.acquire_power_guard(false)?;
+
+        let (cam_ax, cam_ay) = self.camera_nozzle_xy(zone_a_center.0, zone_a_center.1);
+        move_to_cam_xyz(cam_ax, cam_ay, z_cap)?;
+        let flow_jpg = self.cfg.output_dir.join("smart_prime_flow.jpg");
+        let _ = prewarmed; // prewarmed skips 1.2s USB hub enumeration; V4L2 AE still needs warmup_frames after STREAMON
+        let opts_a = self.capture_opts(Some(self.cfg.warmup_frames.max(8)), exposure);
+        let img_a =
+            source.capture_rgb_at(zone_a_center.0, zone_a_center.1, z_cap, &opts_a, Some(&flow_jpg))?;
+        let mut ov_a = img_a.clone();
+        let flow_res = analyze_flow_smart_frame(&img_a, flow_cfg, Some(&mut ov_a));
+        let _ = ov_a.save_png(self.cfg.output_dir.join("smart_prime_flow_overlay.png"));
+
+        let mut pa_cfg_eff = pa_cfg.clone();
+        if flow_res.ok && (20.0..=120.0).contains(&flow_res.px_per_mm) {
+            pa_cfg_eff.nominal_px_per_mm = flow_res.px_per_mm;
+        }
+
+        let (cam_bx, cam_by) = self.camera_nozzle_xy(zone_b_center.0, zone_b_center.1);
+        move_to_cam_xyz(cam_bx, cam_by, z_cap)?;
+        let pa_jpg = self.cfg.output_dir.join("smart_prime_pa.jpg");
+        let opts_b = self.capture_opts(Some(3), exposure);
+        let img_b =
+            source.capture_rgb_at(zone_b_center.0, zone_b_center.1, z_cap, &opts_b, Some(&pa_jpg))?;
+        let mut ov_b = img_b.clone();
+        let pa_res = analyze_pa_smart_frame(&img_b, &pa_cfg_eff, Some(&mut ov_b));
+        let _ = ov_b.save_png(self.cfg.output_dir.join("smart_prime_pa_overlay.png"));
+
+        Ok((flow_res, pa_res))
+    }
+}
+
+// ---- Pre-Print 2-Stage Smart Prime (`SMART_PRIME_PLAN` / `SMART_PRIME_CAL`) -
+
+pub const SMART_PRIME_STRIP_W_MM: f64 = 42.0;
+pub const SMART_PRIME_STRIP_H_MM: f64 = 16.0;
+pub const SMART_PRIME_CLEARANCE_MM: f64 = 4.0;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SmartPrimePlan {
+    pub active: bool,
+    pub optical: bool,
+    pub reason: Option<String>,
+    pub zone_x0: f64,
+    pub zone_y0: f64,
+    pub zone_x1: f64,
+    pub zone_y1: f64,
+    pub zone_a_center: (f64, f64),
+    pub zone_b_center: (f64, f64),
+    pub mesh_area_arg: String,
+}
+
+/// Plan an `ExcludeObject`-aware `42 x 16 mm` optical calibration strip on an unused bed margin
+/// (`Y_bed >= 26.5 mm` so `camera_nozzle_xy` never clamps at `bed_min_y = 5.0`) and compute the
+/// `_MESH_ATTEMPT` `area` argument covering `objects U prime_tower U smart_prime_zone`.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_smart_prime_zone(
+    object_polygons: &[Vec<[f64; 2]>],
+    prime_tower: Option<(f64, f64, f64)>,
+    mesh_min: (f64, f64),
+    mesh_max: (f64, f64),
+    probe_count: (usize, usize),
+    adaptive_margin: f64,
+    purge_safe_y: f64,
+    soft_cap: f64,
+    optical_requested: bool,
+    cam_cfg: Option<&K2NozzleCamConfig>,
+) -> SmartPrimePlan {
+    let mut keepouts: Vec<(f64, f64, f64, f64)> = Vec::new();
+    let mut obj_pts: Vec<[f64; 2]> = Vec::new();
+    for poly in object_polygons {
+        if poly.is_empty() {
+            continue;
+        }
+        let mut x0 = f64::INFINITY;
+        let mut y0 = f64::INFINITY;
+        let mut x1 = f64::NEG_INFINITY;
+        let mut y1 = f64::NEG_INFINITY;
+        for &pt in poly {
+            if pt[0].is_finite() && pt[1].is_finite() {
+                x0 = x0.min(pt[0]);
+                y0 = y0.min(pt[1]);
+                x1 = x1.max(pt[0]);
+                y1 = y1.max(pt[1]);
+                obj_pts.push(pt);
+            }
+        }
+        if x0 <= x1 && y0 <= y1 {
+            keepouts.push((
+                x0 - SMART_PRIME_CLEARANCE_MM,
+                y0 - SMART_PRIME_CLEARANCE_MM,
+                x1 + SMART_PRIME_CLEARANCE_MM,
+                y1 + SMART_PRIME_CLEARANCE_MM,
+            ));
+        }
+    }
+
+    let valid_tower = prime_tower.filter(|&(_, _, tw)| tw > 0.0);
+    if let Some((tx, ty, tw)) = valid_tower {
+        keepouts.push((
+            tx - SMART_PRIME_CLEARANCE_MM,
+            ty - SMART_PRIME_CLEARANCE_MM,
+            tx + tw + SMART_PRIME_CLEARANCE_MM,
+            ty + tw + SMART_PRIME_CLEARANCE_MM,
+        ));
+    }
+
+    let mut optical = false;
+    let mut reason: Option<String> = None;
+    let mut zx0 = 0.0f64;
+    let mut zy0 = 0.0f64;
+    let mut zx1 = 0.0f64;
+    let mut zy1 = 0.0f64;
+
+    if !optical_requested {
+        reason = Some("mode=chute (Stage-2 optical strip disabled)".into());
+    } else if soft_cap > 0.0 {
+        reason = Some(format!(
+            "soft filament flow cap ({soft_cap:.1} mm^3/s) uses gentle prime line"
+        ));
+    } else if let Some(cam) = cam_cfg {
+        let x_min_strip = (cam.bed_min_x - cam.offset_x.min(0.0) + 1.0)
+            .max(mesh_min.0 + 1.0)
+            .max(cam.bed_min_x + 1.0);
+        let x_max_strip = (cam.bed_max_x - cam.offset_x.max(0.0) - 1.0)
+            .min(mesh_max.0 - 1.0)
+            .min(cam.bed_max_x - 1.0);
+        // Require `y0 >= (bed_min_y - offset_y + 0.7).max(26.5)` so `camera_nozzle_xy` has full
+        // unclamped Y travel over the entire strip, and keep >= 6 mm below `purge_safe_y`.
+        let y_min_strip = (cam.bed_min_y - cam.offset_y + 0.7)
+            .max(26.5)
+            .max(mesh_min.1 + 1.0);
+        let y_max_strip = (purge_safe_y - 6.0)
+            .min(cam.bed_max_y - cam.offset_y.max(0.0) - 2.0)
+            .min(mesh_max.1 - 1.0);
+
+        if x_max_strip - x_min_strip >= SMART_PRIME_STRIP_W_MM
+            && y_max_strip - y_min_strip >= SMART_PRIME_STRIP_H_MM
+        {
+            let max_x0 = x_max_strip - SMART_PRIME_STRIP_W_MM;
+            let max_y0 = y_max_strip - SMART_PRIME_STRIP_H_MM;
+            let collides = |cx0: f64, cy0: f64| -> bool {
+                let cx1 = cx0 + SMART_PRIME_STRIP_W_MM;
+                let cy1 = cy0 + SMART_PRIME_STRIP_H_MM;
+                keepouts
+                    .iter()
+                    .any(|&(kx0, ky0, kx1, ky1)| cx0 < kx1 && cx1 > kx0 && cy0 < ky1 && cy1 > ky0)
+            };
+
+            let obj_x_pref = if !obj_pts.is_empty() {
+                let ox0 = obj_pts.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min);
+                ox0.clamp(x_min_strip, max_x0)
+            } else {
+                (x_min_strip + 1.5).min(max_x0)
+            };
+
+            let mut candidates: Vec<(f64, f64)> = vec![
+                // Priority 1: Front margin aligned with object X start (minimizes X mesh expansion),
+                // then front-left, front-center, front-right.
+                (obj_x_pref, y_min_strip),
+                ((x_min_strip + 1.5).min(max_x0), y_min_strip),
+                (0.5 * (x_min_strip + max_x0), y_min_strip),
+                ((max_x0 - 1.5).max(x_min_strip), y_min_strip),
+            ];
+            // Front margin fine scan (8 mm step)
+            let mut sx = x_min_strip;
+            while sx <= max_x0 + 1.0e-6 {
+                candidates.push((sx.min(max_x0), y_min_strip));
+                sx += 8.0;
+            }
+            // Left and right margins front-to-rear (10 mm step)
+            let mut sy = y_min_strip + 8.0;
+            while sy <= max_y0 + 1.0e-6 {
+                let yy = sy.min(max_y0);
+                candidates.push(((x_min_strip + 1.5).min(max_x0), yy));
+                candidates.push(((max_x0 - 1.5).max(x_min_strip), yy));
+                sy += 10.0;
+            }
+            // Rear margin + interior fallback grid (12 mm step)
+            let mut gy = y_min_strip + 12.0;
+            while gy <= max_y0 + 1.0e-6 {
+                let yy = gy.min(max_y0);
+                let mut gx = x_min_strip;
+                while gx <= max_x0 + 1.0e-6 {
+                    candidates.push((gx.min(max_x0), yy));
+                    gx += 12.0;
+                }
+                gy += 12.0;
+            }
+
+            if let Some((bx, by)) = candidates
+                .into_iter()
+                .find(|&(cx0, cy0)| cx0 >= x_min_strip - 1e-6 && cx0 <= max_x0 + 1e-6 && !collides(cx0, cy0))
+            {
+                optical = true;
+                zx0 = round_n(bx.clamp(x_min_strip, max_x0), 2);
+                zy0 = round_n(by.clamp(y_min_strip, max_y0), 2);
+                zx1 = round_n(zx0 + SMART_PRIME_STRIP_W_MM, 2);
+                zy1 = round_n(zy0 + SMART_PRIME_STRIP_H_MM, 2);
+            } else {
+                reason = Some("full bed plate: no collision-free 42x16 mm optical zone".into());
+            }
+        } else {
+            reason = Some("bed/camera bounds too narrow for 42x16 mm optical zone".into());
+        }
+    } else {
+        reason = Some("nozzle camera not configured (Stage-1 load-cell only)".into());
+    }
+
+    let zone_a_center = if optical {
+        (round_n(zx0 + 10.5, 2), round_n(zy0 + 8.0, 2))
+    } else {
+        (0.0, 0.0)
+    };
+    let zone_b_center = if optical {
+        (round_n(zx0 + 31.5, 2), round_n(zy0 + 8.0, 2))
+    } else {
+        (0.0, 0.0)
+    };
+
+    let mesh_area_arg = if !obj_pts.is_empty() && (valid_tower.is_some() || optical) {
+        let mut ux0 = obj_pts.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min);
+        let mut uy0 = obj_pts.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min);
+        let mut ux1 = obj_pts.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max);
+        let mut uy1 = obj_pts.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max);
+        if let Some((tx, ty, tw)) = valid_tower {
+            ux0 = ux0.min(tx);
+            uy0 = uy0.min(ty);
+            ux1 = ux1.max(tx + tw);
+            uy1 = uy1.max(ty + tw);
+        }
+        if optical {
+            ux0 = ux0.min(zx0);
+            uy0 = uy0.min(zy0);
+            ux1 = ux1.max(zx1);
+            uy1 = uy1.max(zy1);
+        }
+        let margin = adaptive_margin.max(0.0);
+        let mut x0 = (ux0 - margin).clamp(mesh_min.0, mesh_max.0);
+        let mut y0 = (uy0 - margin).clamp(mesh_min.1, mesh_max.1);
+        let mut x1 = (ux1 + margin).clamp(x0, mesh_max.0);
+        let mut y1 = (uy1 + margin).clamp(y0, mesh_max.1);
+        if (x1 - x0) < 5.0 && (mesh_max.0 - mesh_min.0) >= 5.0 {
+            x1 = (x0 + 5.0).min(mesh_max.0);
+            x0 = (x1 - 5.0).max(mesh_min.0);
+        }
+        if (y1 - y0) < 5.0 && (mesh_max.1 - mesh_min.1) >= 5.0 {
+            y1 = (y0 + 5.0).min(mesh_max.1);
+            y0 = (y1 - 5.0).max(mesh_min.1);
+        }
+        let px = probe_count.0.max(3);
+        let py = probe_count.1.max(3);
+        let sx = ((mesh_max.0 - mesh_min.0) / ((px - 1) as f64)).max(1.0);
+        let sy = ((mesh_max.1 - mesh_min.1) / ((py - 1) as f64)).max(1.0);
+        let cx = (((x1 - x0) / sx).ceil() as usize + 1).clamp(3, px);
+        let cy = (((y1 - y0) / sy).ceil() as usize + 1).clamp(3, py);
+        format!("MESH_MIN={x0:.1},{y0:.1} MESH_MAX={x1:.1},{y1:.1} PROBE_COUNT={cx},{cy}")
+    } else {
+        "ADAPTIVE=1".to_string()
+    };
+
+    SmartPrimePlan {
+        active: true,
+        optical,
+        reason,
+        zone_x0: zx0,
+        zone_y0: zy0,
+        zone_x1: zx1,
+        zone_y1: zy1,
+        zone_a_center,
+        zone_b_center,
+        mesh_area_arg,
+    }
+}
+
+/// Build Stage-1 zero-extra-waste chute staircase schedule (`k2pa::smart_flush::plan_staircase_flush`).
+pub fn build_smart_staircase_plan(
+    length_mm: f64,
+    pre_mm: f64,
+    nozzle_d: f64,
+    soft_flow_cap: f64,
+) -> StaircaseFlushPlan {
+    plan_staircase_flush(&StaircasePlanConfig {
+        total_length_mm: length_mm,
+        pre_extrude_mm: pre_mm,
+        nozzle_diameter_mm: nozzle_d,
+        filament_area_mm2: FILAMENT_AREA_175,
+        soft_flow_cap_mm3_s: soft_flow_cap,
+    })
+}
+
+/// Analyze Stage-1 chute staircase load-cell samples (`k2pa::smart_flush::analyze_staircase_flush`).
+pub fn analyze_smart_staircase_samples(
+    samples: Vec<(f64, f64)>,
+    windows: Vec<StaircaseStepWindow>,
+    rest_before: Option<(f64, f64)>,
+    rest_after: Option<(f64, f64)>,
+) -> StaircaseRheologyResult {
+    analyze_staircase_flush(&StaircaseAnalyzeInput {
+        samples,
+        windows,
+        rest_before,
+        rest_after,
+        filament_area_mm2: FILAMENT_AREA_175,
+        ref_flow_mm3_s: 4.8,
+    })
+}
+
+/// Build Zone A G-code (`21 x 16 mm` left half of Smart Prime strip):
+/// - Front anchor prime line outside the `cy +- 3.2 mm` measurement ROI
+/// - 3 isolated Layer-1 vertical pitch lines (`1.80 mm` pitch -> self-calibrated `px_per_mm` + `w_{L1}`)
+/// - 3 adjacent `3.6 x 8.8 mm` 2-layer cross-raster micro-patches (`0.94, 1.00, 1.06 * m_prior`)
+pub fn build_smart_prime_zone_a_gcode(
+    zone_a_center: (f64, f64),
+    cfg: &SmartFlowFrameConfig,
+) -> Vec<String> {
+    let (cx_a, cy_a) = zone_a_center;
+    let h1 = cfg.layer1_height_mm.clamp(0.14, 0.36);
+    let z2 = round_n(2.0 * h1, 3);
+    let w1 = cfg.target_l1_width_mm.max(0.40);
+    let e_l1 = line_e_per_mm(w1, h1, cfg.prior_flow_ratio);
+
+    let y_anchor = cy_a - 6.8;
+    let x_p0 = (cx_a - 9.2).min(cx_a + cfg.line3_x_rel_mm - 2.0 * cfg.line_pitch_mm - 0.3);
+    let x_p1 = cx_a + 8.8;
+    let anchor_len = (x_p1 - x_p0).abs();
+
+    let mut cmds = vec![
+        "G90".to_string(),
+        "M83".to_string(),
+        "M106 S0".to_string(),
+        "G1 Z2.000 F1500".to_string(),
+        format!("G1 X{x_p0:.3} Y{y_anchor:.3} F15000"),
+        format!("G1 Z{h1:.3} F900"),
+        // Recover post-wipe retract and pressurize hotend along the front anchor edge.
+        "G1 E1.60000 F1200".to_string(),
+        format!(
+            "G1 X{x_p1:.3} Y{y_anchor:.3} E{:.5} F1200",
+            anchor_len * e_l1 * 1.20
+        ),
+        format!(
+            "G1 X{x_p0:.3} Y{:.3} E{:.5} F1500",
+            y_anchor + 0.55,
+            anchor_len * e_l1 * 1.05
+        ),
+    ];
+
+    // 1. 3 isolated Layer-1 vertical pitch lines (`y = cy_a - 4.5 .. cy_a + 4.5`, linked outside ROI)
+    let y_line_lo = cy_a - 4.5;
+    let y_line_hi = cy_a + 4.5;
+    let line_len = y_line_hi - y_line_lo;
+    for k in 0..3usize {
+        let x_k = cx_a + cfg.line3_x_rel_mm - ((2 - k) as f64) * cfg.line_pitch_mm;
+        if k == 0 {
+            let dy = (y_line_lo - (y_anchor + 0.55)).abs();
+            cmds.push(format!(
+                "G1 X{x_k:.3} Y{y_line_lo:.3} E{:.5} F1680",
+                dy.hypot(x_k - x_p0) * e_l1
+            ));
+            cmds.push(format!(
+                "G1 X{x_k:.3} Y{y_line_hi:.3} E{:.5} F1680",
+                line_len * e_l1
+            ));
+        } else if k % 2 == 1 {
+            cmds.push(format!(
+                "G1 X{x_k:.3} Y{y_line_hi:.3} E{:.5} F1680",
+                cfg.line_pitch_mm * e_l1
+            ));
+            cmds.push(format!(
+                "G1 X{x_k:.3} Y{y_line_lo:.3} E{:.5} F1680",
+                line_len * e_l1
+            ));
+        } else {
+            cmds.push(format!(
+                "G1 X{x_k:.3} Y{y_line_lo:.3} E{:.5} F1680",
+                cfg.line_pitch_mm * e_l1
+            ));
+            cmds.push(format!(
+                "G1 X{x_k:.3} Y{y_line_hi:.3} E{:.5} F1680",
+                line_len * e_l1
+            ));
+        }
+    }
+
+    // 2. Layer-1 horizontal foundation pads for the 3 adjacent `3.6 x 8.8 mm` micro-patches
+    let patch_half_w = 1.80;
+    let patch_half_h = 4.40;
+    let l1_step = w1.max(0.44);
+    let e_pad = line_e_per_mm(l1_step, h1, 0.95 * cfg.prior_flow_ratio);
+    for &dx in &cfg.patch_centers_x_rel_mm {
+        let px0 = cx_a + dx - patch_half_w;
+        let px1 = cx_a + dx + patch_half_w;
+        let py0 = cy_a - patch_half_h;
+        let py1 = cy_a + patch_half_h;
+        cmds.push("G1 E-0.30000 F2400".to_string());
+        cmds.push(format!("G1 Z{:.3} F1500", h1 + 0.45));
+        cmds.push(format!("G1 X{px0:.3} Y{py0:.3} F15000"));
+        cmds.push(format!("G1 Z{h1:.3} F900"));
+        cmds.push("G1 E0.30000 F2400".to_string());
+        let mut y = py0;
+        let mut dir_pos = true;
+        while y <= py1 + 1.0e-6 {
+            let xt = if dir_pos { px1 } else { px0 };
+            cmds.push(format!(
+                "G1 X{xt:.3} Y{y:.3} E{:.5} F2100",
+                (2.0 * patch_half_w) * e_pad
+            ));
+            y += l1_step;
+            if y <= py1 + 1.0e-6 {
+                cmds.push(format!("G1 X{xt:.3} Y{y:.3} E{:.5} F2100", l1_step * e_pad));
+            }
+            dir_pos = !dir_pos;
+        }
+    }
+
+    // 3. Layer-2 vertical measurement rasters (`0.94, 1.00, 1.06 * m_prior`) with cooling fan on
+    cmds.push("M106 S180".to_string());
+    let l2_step = cfg.patch_line_spacing_mm.max(0.34);
+    for (&dx, &m_patch) in cfg
+        .patch_centers_x_rel_mm
+        .iter()
+        .zip(cfg.patch_flows.iter())
+    {
+        let px0 = cx_a + dx - patch_half_w;
+        let px1 = cx_a + dx + patch_half_w;
+        let py0 = cy_a - patch_half_h;
+        let py1 = cy_a + patch_half_h;
+        let e_l2 = line_e_per_mm(l2_step, h1, m_patch);
+        cmds.push("G1 E-0.30000 F2400".to_string());
+        cmds.push(format!("G1 Z{:.3} F1500", z2 + 0.50));
+        cmds.push(format!("G1 X{px0:.3} Y{py0:.3} F15000"));
+        cmds.push(format!("G1 Z{z2:.3} F900"));
+        cmds.push("G1 E0.30000 F2400".to_string());
+        let mut x = px0;
+        let mut dir_up = true;
+        while x <= px1 + 1.0e-6 {
+            let yt = if dir_up { py1 } else { py0 };
+            cmds.push(format!(
+                "G1 X{x:.3} Y{yt:.3} E{:.5} F2280",
+                (2.0 * patch_half_h) * e_l2
+            ));
+            x += l2_step;
+            if x <= px1 + 1.0e-6 {
+                cmds.push(format!("G1 X{x:.3} Y{yt:.3} E{:.5} F2280", l2_step * e_l2));
+            }
+            dir_up = !dir_up;
+        }
+    }
+    cmds.push("G1 E-0.35000 F2400".to_string());
+    cmds.push("G1 Z2.000 F1500".to_string());
+    cmds.push("M106 S0".to_string());
+    cmds
+}
+
+/// Build Zone B G-code (`21 x 16 mm` right half of Smart Prime strip):
+/// 3 stacked counter-propagating zero-retract nested speed-change hairpin pairs printed
+/// bottom-to-top in bed `Y` (`Bot = pair[2] @ cy_b - pitch_y`, `Mid = pair[1] @ cy_b`,
+/// `Top = pair[0] @ cy_b + pitch_y`) driven by the firmware's own non-linear PA engine.
+pub fn build_smart_prime_zone_b_gcode(
+    zone_b_center: (f64, f64),
+    cfg: &SmartPaFrameConfig,
+    nozzle_d: f64,
+    flow_ratio: f64,
+    smooth_time: f64,
+) -> Vec<String> {
+    let (cx_b, cy_b) = zone_b_center;
+    let nd = nozzle_d.clamp(0.2, 1.0);
+    let h1 = round_n((0.50 * nd).clamp(0.16, 0.32), 3);
+    let w_line = round_n((1.15 * nd).max(0.48), 3);
+    let bead_area = extrusion_area(w_line, h1).max(0.04);
+    let e_mm = line_e_per_mm(w_line, h1, flow_ratio.clamp(0.85, 1.15));
+
+    let f_slow = ((cfg.q_slow_mm3_s / bead_area).clamp(12.0, 45.0) * 60.0).round() as i32;
+    let f_mid = ((cfg.q_mid_mm3_s / bead_area).clamp(30.0, 200.0) * 60.0).round() as i32;
+    let f_high = ((cfg.q_high_mm3_s / bead_area).clamp(50.0, 280.0) * 60.0).round() as i32;
+
+    let half_fast = 0.5 * cfg.fast_len_mm;
+    let half_total = half_fast + 4.3; // 8.8 mm -> 17.6 mm width inside 21 mm half-strip
+    let l_slow = half_total - half_fast;
+    let l_fast = cfg.fast_len_mm;
+    let x_l = cx_b - half_total;
+    let x_fl = cx_b - half_fast;
+    let x_fr = cx_b + half_fast;
+    let x_r = cx_b + half_total;
+
+    // Print bottom-to-top in bed Y (`-pitch_y -> 0 -> +pitch_y`) so zero travel crosses any pair:
+    // - `cy_b - pitch_y` corresponds to image Bottom pair (`pair_k0_values[2]`, `Q_high`)
+    // - `cy_b`           corresponds to image Middle pair (`pair_k0_values[1]`, `Q_mid`)
+    // - `cy_b + pitch_y` corresponds to image Top pair    (`pair_k0_values[0]`, `Q_high`)
+    let ordered_pairs = [
+        (
+            cy_b - cfg.pair_pitch_y_mm,
+            cfg.pair_k0_values[2],
+            f_high,
+        ),
+        (cy_b, cfg.pair_k0_values[1], f_mid),
+        (
+            cy_b + cfg.pair_pitch_y_mm,
+            cfg.pair_k0_values[0],
+            f_high,
+        ),
+    ];
+
+    let first_y_lo = ordered_pairs[0].0 - 0.5 * cfg.pair_spacing_mm;
+    // Keep a wide bare-PEI moat (`>= 1.85 * w_line`, e.g. `1.62 mm` on a `0.8 mm` nozzle -> `0.70 mm`
+    // clear gap) between the lead-in line and `first_y_lo` so `bot_pair` never fuses with the lead-in!
+    let y_p1 = (first_y_lo - (1.85 * w_line).max(1.45)).max(cy_b - 7.90);
+    let st = smooth_time.clamp(0.010, 0.120);
+
+    let mut cmds = vec![
+        "G90".to_string(),
+        "M83".to_string(),
+        "M106 S0".to_string(),
+        format!(
+            "SET_PRESSURE_ADVANCE ADVANCE={:.4} SMOOTH_TIME={st:.3} EXPONENT={:.4} REF_VELOCITY={:.3}",
+            ordered_pairs[0].1, cfg.prior_pa_exponent, cfg.pa_ref_vel
+        ),
+        format!("G1 X{x_r:.3} Y{y_p1:.3} F15000"),
+        format!("G1 Z{h1:.3} F900"),
+        "G1 E0.45000 F1800".to_string(),
+        format!(
+            "G1 X{x_l:.3} Y{y_p1:.3} E{:.5} F1500",
+            (2.0 * half_total) * e_mm * 1.08
+        ),
+        format!(
+            "G1 X{x_l:.3} Y{first_y_lo:.3} E{:.5} F{f_slow}",
+            (first_y_lo - y_p1).abs() * e_mm
+        ),
+    ];
+
+    let mut prev_y_hi = first_y_lo;
+    for (idx, &(yc, k0, f_fast)) in ordered_pairs.iter().enumerate() {
+        let y_lo = yc - 0.5 * cfg.pair_spacing_mm;
+        let y_hi = yc + 0.5 * cfg.pair_spacing_mm;
+        if idx > 0 {
+            cmds.push(format!(
+                "G1 X{x_l:.3} Y{y_lo:.3} E{:.5} F{f_slow}",
+                (y_lo - prev_y_hi).abs() * e_mm
+            ));
+        }
+        cmds.push(format!(
+            "SET_PRESSURE_ADVANCE ADVANCE={k0:.4} SMOOTH_TIME={st:.3} EXPONENT={:.4} REF_VELOCITY={:.3}",
+            cfg.prior_pa_exponent, cfg.pa_ref_vel
+        ));
+        // Forward (+X) at y_lo: slow -> FAST -> slow
+        cmds.push(format!(
+            "G1 X{x_fl:.3} Y{y_lo:.3} E{:.5} F{f_slow}",
+            l_slow * e_mm
+        ));
+        cmds.push(format!(
+            "G1 X{x_fr:.3} Y{y_lo:.3} E{:.5} F{f_fast}",
+            l_fast * e_mm
+        ));
+        cmds.push(format!(
+            "G1 X{x_r:.3} Y{y_lo:.3} E{:.5} F{f_slow}",
+            l_slow * e_mm
+        ));
+        // Hairpin U-turn up by `pair_spacing_mm`
+        cmds.push(format!(
+            "G1 X{x_r:.3} Y{y_hi:.3} E{:.5} F{f_slow}",
+            cfg.pair_spacing_mm * e_mm
+        ));
+        // Return (-X) at y_hi: slow -> FAST -> slow
+        cmds.push(format!(
+            "G1 X{x_fr:.3} Y{y_hi:.3} E{:.5} F{f_slow}",
+            l_slow * e_mm
+        ));
+        cmds.push(format!(
+            "G1 X{x_fl:.3} Y{y_hi:.3} E{:.5} F{f_fast}",
+            l_fast * e_mm
+        ));
+        cmds.push(format!(
+            "G1 X{x_l:.3} Y{y_hi:.3} E{:.5} F{f_slow}",
+            l_slow * e_mm
+        ));
+        prev_y_hi = y_hi;
+    }
+
+    cmds.push("G1 E-0.50000 F2400".to_string());
+    cmds.push("G1 Z3.000 F1500".to_string());
+    cmds
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SmartPrimePrior {
+    pub material: String,
+    pub nozzle_d: f64,
+    pub prior_flow_ratio: f64,
+    pub prior_pa_k0: f64,
+    pub prior_pa_exponent: f64,
+    pub prior_pa_ref_vel: f64,
+    pub prior_flow_droop: f64,
+    pub prior_pa_scale: f64,
+}
+
+impl Default for SmartPrimePrior {
+    fn default() -> Self {
+        Self {
+            material: "PLA".to_string(),
+            nozzle_d: 0.4,
+            prior_flow_ratio: 0.98,
+            prior_pa_k0: 0.040,
+            prior_pa_exponent: 0.0,
+            prior_pa_ref_vel: 2.0,
+            prior_flow_droop: 0.0,
+            prior_pa_scale: 0.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SmartPrimeCalSummary {
+    pub stage1_ok: bool,
+    pub stage2_flow_ok: bool,
+    pub stage2_pa_ok: bool,
+    pub optical_used: bool,
+    /// Relative `M221 S<pct>` applied to the active print (`100 * m_0 / m_prior`, clamped `[90, 110]%`).
+    pub active_m221_pct: f64,
+    /// Absolute flow multiplier measured on Zone A Layer-2 micro-patches (`m_0`).
+    pub measured_flow_ratio: f64,
+    /// EMA-blended flow multiplier saved to `hark_cfs_slots.json` for future slices.
+    pub learned_flow_ratio: f64,
+    /// Damped first-layer `SET_GCODE_OFFSET Z_ADJUST` applied before print start (`+-0.035 mm`).
+    pub z_adjust_mm: f64,
+    pub est_z_error_mm: f64,
+    pub applied_pa_k0: f64,
+    pub applied_pa_exponent: f64,
+    pub applied_pa_ref_vel: f64,
+    pub applied_flow_droop_beta: f64,
+    pub learned_pa_k0: f64,
+    pub learned_pa_exponent: f64,
+    pub learned_flow_droop_beta: f64,
+    pub learned_pa_scale: f64,
+    pub melt_ceiling_mm3_s: Option<f64>,
+    pub wet_filament_warning: bool,
+    pub moisture_pop_count: usize,
+}
+
+/// Fuse Stage-1 chute staircase load-cell rheology with Stage-2 optical Flow+Z & PA+Droop frames
+/// using confidence gating and EMA slot-learning bounds.
+pub fn fuse_smart_prime_results(
+    prior: &SmartPrimePrior,
+    stage1: Option<&StaircaseRheologyResult>,
+    stage2_flow: Option<&SmartFlowFrameResult>,
+    stage2_pa: Option<&SmartPaFrameResult>,
+) -> SmartPrimeCalSummary {
+    let m_prior = prior.prior_flow_ratio.clamp(0.75, 1.25);
+    let scale_prior = if prior.prior_pa_scale > 0.25 {
+        prior.prior_pa_scale.clamp(0.45, 2.00)
+    } else {
+        prior_pa_scale(&prior.material, prior.nozzle_d, None)
+    };
+
+    let (stage1_ok, s1_exp, s1_vc, s1_bed_k0, melt_ceiling, wet_warn, pop_cnt, raw_chute_k0) =
+        if let Some(s1) = stage1 {
+            if s1.ok && s1.confidence >= 0.35 {
+                let k_bed = (s1.chute_pa_k0 * scale_prior).clamp(0.010, 0.160);
+                (
+                    true,
+                    s1.pa_exponent.clamp(0.45, 1.0),
+                    s1.pa_ref_vel.clamp(0.5, 10.0),
+                    k_bed,
+                    s1.melt_ceiling_mm3_s,
+                    s1.wet_filament_warning,
+                    s1.moisture_pop_count,
+                    Some(s1.chute_pa_k0),
+                )
+            } else {
+                let exp_fb = if prior.prior_pa_exponent >= 0.45 {
+                    prior.prior_pa_exponent.clamp(0.45, 1.0)
+                } else {
+                    1.0
+                };
+                let vc_fb = if prior.prior_pa_ref_vel >= 0.5 {
+                    prior.prior_pa_ref_vel.clamp(0.5, 10.0)
+                } else {
+                    2.0
+                };
+                (
+                    false,
+                    exp_fb,
+                    vc_fb,
+                    prior.prior_pa_k0.clamp(0.008, 0.160),
+                    s1.melt_ceiling_mm3_s,
+                    s1.wet_filament_warning,
+                    s1.moisture_pop_count,
+                    None,
+                )
+            }
+        } else {
+            let exp_fb = if prior.prior_pa_exponent >= 0.45 {
+                prior.prior_pa_exponent.clamp(0.45, 1.0)
+            } else {
+                1.0
+            };
+            let vc_fb = if prior.prior_pa_ref_vel >= 0.5 {
+                prior.prior_pa_ref_vel.clamp(0.5, 10.0)
+            } else {
+                2.0
+            };
+            (
+                false,
+                exp_fb,
+                vc_fb,
+                prior.prior_pa_k0.clamp(0.008, 0.160),
+                None,
+                false,
+                0,
+                None,
+            )
+        };
+
+    // Frame 1: Flow + Z
+    let (stage2_flow_ok, measured_flow, active_m221_pct, learned_flow, z_adjust, est_z_err) =
+        if let Some(f1) = stage2_flow {
+            if f1.ok && f1.confidence >= 0.45 {
+                let m0 = f1.best_flow_ratio.clamp(0.75, 1.25);
+                // Slicer already multiplied G-code E by `m_prior`, so active print M221 is relative!
+                let rel_pct = round_n((100.0 * (m0 / m_prior)).clamp(90.0, 110.0), 1);
+                let ema_m = round_n((0.65 * m0 + 0.35 * m_prior).clamp(0.75, 1.25), 4);
+                let z_adj = if f1.confidence >= 0.50 {
+                    round_n(f1.recommended_z_adjust_mm.clamp(-0.035, 0.035), 4)
+                } else {
+                    0.0
+                };
+                (true, m0, rel_pct, ema_m, z_adj, f1.est_z_error_mm)
+            } else {
+                (false, m_prior, 100.0, m_prior, 0.0, 0.0)
+            }
+        } else {
+            (false, m_prior, 100.0, m_prior, 0.0, 0.0)
+        };
+
+    // Frame 2: Non-Linear PA + High-Flow Droop
+    let (stage2_pa_ok, app_k0, app_exp, app_vc, app_droop, learned_scale) =
+        if let Some(p2) = stage2_pa {
+            if p2.ok && p2.confidence >= 0.45 {
+                let k0 = round_n(p2.best_pa_k0.clamp(0.008, 0.180), 4);
+                let exp = round_n(p2.best_pa_exponent.clamp(0.45, 1.0), 3);
+                let vc = round_n(p2.pa_ref_vel.clamp(0.5, 10.0), 3);
+                let droop = if p2.confidence >= 0.50 {
+                    round_n(p2.flow_droop_beta.clamp(0.0, 0.0012), 7)
+                } else {
+                    round_n(prior.prior_flow_droop.clamp(0.0, 0.0012), 7)
+                };
+                let new_scale = if let Some(chute_k) = raw_chute_k0.filter(|&ck| ck > 0.005) {
+                    let emp = (k0 / chute_k).clamp(0.55, 1.85);
+                    round_n(0.50 * emp + 0.50 * scale_prior, 3)
+                } else {
+                    round_n(scale_prior, 3)
+                };
+                (true, k0, exp, vc, droop, new_scale)
+            } else {
+                (
+                    false,
+                    round_n(s1_bed_k0, 4),
+                    round_n(s1_exp, 3),
+                    round_n(s1_vc, 3),
+                    round_n(prior.prior_flow_droop.clamp(0.0, 0.0012), 7),
+                    round_n(scale_prior, 3),
+                )
+            }
+        } else {
+            (
+                false,
+                round_n(s1_bed_k0, 4),
+                round_n(s1_exp, 3),
+                round_n(s1_vc, 3),
+                round_n(prior.prior_flow_droop.clamp(0.0, 0.0012), 7),
+                round_n(scale_prior, 3),
+            )
+        };
+
+    let learned_pa_k0 = if stage2_pa_ok || stage1_ok {
+        let w_new = if stage2_pa_ok { 0.65 } else { 0.45 };
+        if prior.prior_pa_k0 > 0.005 {
+            round_n(w_new * app_k0 + (1.0 - w_new) * prior.prior_pa_k0, 4)
+        } else {
+            app_k0
+        }
+    } else {
+        prior.prior_pa_k0
+    };
+
+    let learned_pa_exponent = if stage2_pa_ok || stage1_ok {
+        if prior.prior_pa_exponent >= 0.45 {
+            round_n(0.60 * app_exp + 0.40 * prior.prior_pa_exponent, 3)
+        } else {
+            app_exp
+        }
+    } else {
+        prior.prior_pa_exponent
+    };
+
+    let learned_flow_droop_beta = if stage2_pa_ok {
+        if prior.prior_flow_droop > 0.0 {
+            round_n(0.60 * app_droop + 0.40 * prior.prior_flow_droop, 7)
+        } else {
+            app_droop
+        }
+    } else {
+        prior.prior_flow_droop
+    };
+
+    SmartPrimeCalSummary {
+        stage1_ok,
+        stage2_flow_ok,
+        stage2_pa_ok,
+        optical_used: stage2_flow_ok || stage2_pa_ok,
+        active_m221_pct,
+        measured_flow_ratio: measured_flow,
+        learned_flow_ratio: learned_flow,
+        z_adjust_mm: z_adjust,
+        est_z_error_mm: est_z_err,
+        applied_pa_k0: app_k0,
+        applied_pa_exponent: app_exp,
+        applied_pa_ref_vel: app_vc,
+        applied_flow_droop_beta: app_droop,
+        learned_pa_k0,
+        learned_pa_exponent,
+        learned_flow_droop_beta,
+        learned_pa_scale: learned_scale,
+        melt_ceiling_mm3_s: melt_ceiling,
+        wet_filament_warning: wet_warn,
+        moisture_pop_count: pop_cnt,
     }
 }
 
@@ -4573,6 +5434,8 @@ pub const K2_DRIVER_GCODE_COMMANDS: &[&str] = &[
     "NOZZLE_CAM_PA_CAL",
     "NOZZLE_CAM_PA_FUSED",
     "NOZZLE_CAM_FLOW_CAL",
+    "SMART_PRIME_PLAN",
+    "SMART_PRIME_CAL",
     "BELT_TENSION_STATUS",
     "BELT_TENSION",
     "BELT_TENSION_MOVE",
@@ -5701,5 +6564,193 @@ mod tests {
         let status_lines = drv.cmd_belt_tension_status(&mut bus).unwrap();
         assert_eq!(status_lines.len(), 2);
         assert!(status_lines[1].contains("Y belt:"));
+    }
+
+    #[test]
+    fn smart_prime_zone_planning_gcode_and_2stage_fusion() {
+        use k2vision::synth::{render_smart_flow_frame, render_smart_pa_frame};
+
+        let cam_cfg = K2NozzleCamConfig::default();
+        let centered_obj = vec![vec![
+            [120.0, 120.0],
+            [230.0, 120.0],
+            [230.0, 230.0],
+            [120.0, 230.0],
+        ]];
+
+        // 1. Normal centered model on K2 Plus: selects front optical zone (y0 >= 26.5)
+        //    so `camera_nozzle_xy` stays well above `bed_min_y = 5.0`, and expands adaptive mesh!
+        let plan = plan_smart_prime_zone(
+            &centered_obj,
+            None,
+            (5.0, 5.0),
+            (345.0, 345.0),
+            (9, 9),
+            5.0,
+            337.0,
+            0.0,
+            true,
+            Some(&cam_cfg),
+        );
+        assert!(plan.optical);
+        assert!(plan.zone_y0 >= 26.5);
+        assert!((plan.zone_x1 - plan.zone_x0 - 42.0).abs() < 1e-6);
+        assert!((plan.zone_y1 - plan.zone_y0 - 16.0).abs() < 1e-6);
+        assert!(plan.mesh_area_arg.starts_with("MESH_MIN="));
+        assert!(plan.mesh_area_arg.contains("PROBE_COUNT="));
+
+        // Verify camera optical reachability over both Zone A and Zone B without clamping
+        let mut drv = K2NozzleCamDriver::new(cam_cfg.clone());
+        let (_, cam_ay) = drv.camera_nozzle_xy(plan.zone_a_center.0, plan.zone_a_center.1);
+        let (_, cam_by) = drv.camera_nozzle_xy(plan.zone_b_center.0, plan.zone_b_center.1);
+        assert!(cam_ay > cam_cfg.bed_min_y + 1.0);
+        assert!(cam_by > cam_cfg.bed_min_y + 1.0);
+
+        // 2. Full-bed plate gracefully falls back to `optical = false` (Stage 1 + legacy prime line)
+        let full_plate = vec![vec![
+            [6.0, 6.0],
+            [344.0, 6.0],
+            [344.0, 336.0],
+            [6.0, 336.0],
+        ]];
+        let full_plan = plan_smart_prime_zone(
+            &full_plate,
+            None,
+            (5.0, 5.0),
+            (345.0, 345.0),
+            (9, 9),
+            5.0,
+            337.0,
+            0.0,
+            true,
+            Some(&cam_cfg),
+        );
+        assert!(!full_plan.optical);
+        assert_eq!(full_plan.mesh_area_arg, "ADAPTIVE=1");
+
+        // 3. Base K2 without `[k2_nozzle_cam]` gracefully uses Stage-1 only
+        let k2_plan = plan_smart_prime_zone(
+            &centered_obj,
+            None,
+            (5.0, 5.0),
+            (255.0, 255.0),
+            (7, 7),
+            5.0,
+            252.0,
+            0.0,
+            true,
+            None,
+        );
+        assert!(!k2_plan.optical);
+        assert_eq!(k2_plan.mesh_area_arg, "ADAPTIVE=1");
+
+        // 4. Verify Zone A & Zone B G-code builders + 2-frame synthetic capture & Stage 1+2 fusion
+        let flow_cfg = SmartFlowFrameConfig::for_nozzle_and_prior(0.4, 0.98, 48.5);
+        let pa_cfg = SmartPaFrameConfig::for_prior(0.044, 0.72, 2.0, 0.4, Some(21.0), 48.5, false);
+        let gcode_a = build_smart_prime_zone_a_gcode(plan.zone_a_center, &flow_cfg);
+        let gcode_b = build_smart_prime_zone_b_gcode(plan.zone_b_center, &pa_cfg, 0.4, 1.00, 0.025);
+        assert!(gcode_a.len() > 25);
+        assert!(gcode_b
+            .iter()
+            .any(|l| l.contains("EXPONENT=0.7200") && l.contains("REF_VELOCITY=2.000")));
+
+        struct TwoFrameSynthSource {
+            frames: Vec<RgbImage>,
+            idx: usize,
+        }
+        impl NozzleCamFrameSource for TwoFrameSynthSource {
+            fn capture_rgb_at(
+                &mut self,
+                _bed_x: f64,
+                _bed_y: f64,
+                _z_mm: f64,
+                _opts: &CaptureOptions,
+                _out_jpeg_path: Option<&Path>,
+            ) -> Result<RgbImage, String> {
+                let im = self.frames[self.idx].clone();
+                self.idx += 1;
+                Ok(im)
+            }
+        }
+
+        let img1 = render_smart_flow_frame(
+            1200,
+            760,
+            &flow_cfg,
+            1.02,
+            0.020,
+            49.0,
+            0.6,
+            [38.0, 36.0, 34.0],
+            [215.0, 212.0, 206.0],
+            77,
+        );
+        let img2 = render_smart_pa_frame(
+            1200,
+            760,
+            &pa_cfg,
+            0.047,
+            0.68,
+            0.00024,
+            49.0,
+            [38.0, 36.0, 34.0],
+            [215.0, 212.0, 206.0],
+            88,
+        );
+        let mut src = TwoFrameSynthSource {
+            frames: vec![img1, img2],
+            idx: 0,
+        };
+        let tmp_out = std::env::temp_dir().join("k2klippy_smart_prime_test");
+        drv.cfg.output_dir = tmp_out.clone();
+        drv.cfg.gpio_value_path = tmp_out.join("nonexistent_gpio");
+        let mut visited = Vec::new();
+        let (f_res, p_res) = drv
+            .capture_and_analyze_smart_prime_with_move(
+                &mut src,
+                plan.zone_a_center,
+                plan.zone_b_center,
+                &flow_cfg,
+                &pa_cfg,
+                Some(12.0),
+                None,
+                true,
+                |x, y, z| {
+                    visited.push((x, y, z));
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(visited.len(), 2);
+        assert!(f_res.ok);
+        assert!(p_res.ok);
+
+        let st_plan = build_smart_staircase_plan(90.0, 5.0, 0.4, 0.0);
+        assert!((st_plan.total_extrude_mm - 95.0).abs() < 1e-6);
+
+        let prior = SmartPrimePrior {
+            material: "PLA".into(),
+            nozzle_d: 0.4,
+            prior_flow_ratio: 0.98,
+            prior_pa_k0: 0.040,
+            prior_pa_exponent: 0.75,
+            prior_pa_ref_vel: 2.0,
+            prior_flow_droop: 0.0,
+            prior_pa_scale: 1.34,
+        };
+        let fused = fuse_smart_prime_results(&prior, None, Some(&f_res), Some(&p_res));
+        assert!(fused.optical_used);
+        // Active M221 is relative to `prior_flow_ratio = 0.98` (~103-104%), not 102%!
+        assert!(
+            fused.active_m221_pct >= 101.0 && fused.active_m221_pct <= 107.0,
+            "unexpected active_m221_pct={} (f_res={:?})",
+            fused.active_m221_pct,
+            f_res
+        );
+        assert!(fused.z_adjust_mm < -0.004 && fused.z_adjust_mm >= -0.035);
+        assert!((fused.applied_pa_k0 - 0.047).abs() < 0.008);
+        assert!(fused.applied_pa_exponent >= 0.55 && fused.applied_pa_exponent <= 0.85);
+        assert!(fused.applied_flow_droop_beta > 0.00010);
+        let _ = fs::remove_dir_all(&tmp_out);
     }
 }

@@ -9,6 +9,7 @@
     dual_carriage_set_sk;
     dual_carriage_set_transform;
     extruder_set_pressure_advance;
+    extruder_set_pressure_advance_nl;
     extruder_stepper_alloc;
     extruder_stepper_free;
     fd_set_non_blocking;

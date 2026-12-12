@@ -17,7 +17,8 @@ use std::time::{Duration, Instant};
 
 use k2chelper::{
     cartesian_stepper_alloc, corexy_stepper_alloc, corexz_stepper_alloc, delta_stepper_alloc,
-    extruder_set_pressure_advance, extruder_stepper_alloc, extruder_stepper_free, get_monotonic,
+    extruder_set_pressure_advance, extruder_set_pressure_advance_nl, extruder_stepper_alloc,
+    extruder_stepper_free, get_monotonic,
     input_shaper_alloc, input_shaper_set_shaper_params, input_shaper_set_sk,
     itersolve_calc_position_from_coord, itersolve_get_commanded_pos,
     itersolve_get_gen_steps_post_active, itersolve_get_gen_steps_pre_active,
@@ -35,12 +36,12 @@ use k2chelper::{
 use k2fast::arcs::{k2fast_plan_arc, K2FAST_ARC_PLANE_XY, K2FAST_ARC_PLANE_XZ, K2FAST_ARC_PLANE_YZ};
 use k2fast::engine::{
     k2fast_engine_configure, k2fast_engine_create, k2fast_engine_destroy,
-    k2fast_engine_flush_to_trapq, k2fast_engine_get_state, k2fast_engine_pending_ring_time,
-    k2fast_engine_process_block, k2fast_engine_push_gcode_move, k2fast_engine_push_toolhead_move,
-    k2fast_engine_reset_queue, k2fast_engine_set_flush_time, k2fast_engine_set_mesh,
-    k2fast_engine_set_objects, k2fast_engine_set_state, K2FastBlockResult, K2FastEngine,
-    K2FastEngineConfig, K2FastSyncState, K2TrapqSeg, TrapqAppendFn, TrapqAppendSegsFn,
-    K2FAST_LOOKAHEAD_FLUSH_TIME, K2FAST_MODAL_ALL,
+    k2fast_engine_flush_to_trapq, k2fast_engine_get_flow_droop, k2fast_engine_get_state,
+    k2fast_engine_pending_ring_time, k2fast_engine_process_block, k2fast_engine_push_gcode_move,
+    k2fast_engine_push_toolhead_move, k2fast_engine_reset_queue, k2fast_engine_set_flow_droop,
+    k2fast_engine_set_flush_time, k2fast_engine_set_mesh, k2fast_engine_set_objects,
+    k2fast_engine_set_state, K2FastBlockResult, K2FastEngine, K2FastEngineConfig, K2FastSyncState,
+    K2TrapqSeg, TrapqAppendFn, TrapqAppendSegsFn, K2FAST_LOOKAHEAD_FLUSH_TIME, K2FAST_MODAL_ALL,
 };
 use k2fast::mesh::{
     k2fast_mesh_interpolate_bicubic, k2fast_mesh_interpolate_lagrange, mesh_calc_z_slice,
@@ -653,6 +654,28 @@ impl McuStepper {
         if matches!(self.kin_spec, StepperKinSpec::Extruder) {
             unsafe {
                 extruder_set_pressure_advance(self.base_sk, print_time, pa, smooth_time);
+            }
+        }
+    }
+
+    pub fn set_pressure_advance_nl(
+        &mut self,
+        print_time: f64,
+        pa: f64,
+        smooth_time: f64,
+        exponent: f64,
+        ref_vel: f64,
+    ) {
+        if matches!(self.kin_spec, StepperKinSpec::Extruder) {
+            unsafe {
+                extruder_set_pressure_advance_nl(
+                    self.base_sk,
+                    print_time,
+                    pa,
+                    smooth_time,
+                    exponent,
+                    ref_vel,
+                );
             }
         }
     }
@@ -1270,6 +1293,9 @@ pub struct ExtruderKinConfig {
     pub instant_corner_v: f64,
     pub pressure_advance: f64,
     pub pressure_advance_smooth_time: f64,
+    pub pa_exponent: f64,
+    pub pa_ref_velocity: f64,
+    pub flow_droop_beta: f64,
     pub max_flow: f64,
 }
 
@@ -1285,6 +1311,9 @@ impl Default for ExtruderKinConfig {
             instant_corner_v: 1.0,
             pressure_advance: 0.038,
             pressure_advance_smooth_time: 0.060,
+            pa_exponent: 1.0,
+            pa_ref_velocity: 2.0,
+            flow_droop_beta: 0.0,
             max_flow: 0.0,
         }
     }
@@ -1480,10 +1509,12 @@ impl Toolhead {
                 self.ext_trapq,
             )?
         };
-        st.set_pressure_advance(
+        st.set_pressure_advance_nl(
             0.0,
             ext_cfg.pressure_advance,
             ext_cfg.pressure_advance_smooth_time,
+            ext_cfg.pa_exponent,
+            ext_cfg.pa_ref_velocity,
         );
         self.stepper_enable
             .register_stepper(&stepper_cfg.name, enable_pin);
@@ -1672,6 +1703,12 @@ impl Toolhead {
         };
 
         k2fast_engine_configure(self.engine, &ecfg);
+        let droop_beta = self
+            .extruder_cfg
+            .as_ref()
+            .map(|ec| ec.flow_droop_beta)
+            .unwrap_or(0.0);
+        k2fast_engine_set_flow_droop(self.engine, droop_beta);
         if !self.engine.is_null() {
             let mut st = self.get_engine_state();
             st.th_max_velocity = self.cfg.max_velocity;
@@ -1805,16 +1842,63 @@ impl Toolhead {
     }
 
     pub fn set_pressure_advance(&mut self, pa: f64, smooth_time: f64) -> Result<(), McuError> {
+        let (exp, vc) = self
+            .extruder_cfg
+            .as_ref()
+            .map(|ec| (ec.pa_exponent, ec.pa_ref_velocity))
+            .unwrap_or((1.0, 2.0));
+        self.set_pressure_advance_nl(pa, smooth_time, exp, vc)
+    }
+
+    pub fn set_pressure_advance_nl(
+        &mut self,
+        pa: f64,
+        smooth_time: f64,
+        exponent: f64,
+        ref_vel: f64,
+    ) -> Result<(), McuError> {
         let pt = self.get_last_move_time()?;
+        let clean_pa = pa.max(0.0);
+        let clean_st = smooth_time.clamp(0.0, 0.200);
+        let clean_exp = if exponent.is_finite() && exponent > 0.0 {
+            exponent.clamp(0.25, 1.0)
+        } else {
+            1.0
+        };
+        let clean_vc = if ref_vel.is_finite() && ref_vel >= 0.0 {
+            ref_vel
+        } else {
+            0.0
+        };
         if let Some(ref mut ec) = self.extruder_cfg {
-            ec.pressure_advance = pa.max(0.0);
-            ec.pressure_advance_smooth_time = smooth_time.clamp(0.0, 0.200);
+            ec.pressure_advance = clean_pa;
+            ec.pressure_advance_smooth_time = clean_st;
+            ec.pa_exponent = clean_exp;
+            ec.pa_ref_velocity = clean_vc;
         }
         if let Some(ref mut es) = self.extruder_stepper {
-            es.set_pressure_advance(pt, pa.max(0.0), smooth_time.clamp(0.0, 0.200));
+            es.set_pressure_advance_nl(pt, clean_pa, clean_st, clean_exp, clean_vc);
         }
         self.recalc_kin_flush_delay();
         Ok(())
+    }
+
+    pub fn set_flow_droop(&mut self, beta: f64) -> Result<(), McuError> {
+        self.flush_lookahead(false)?;
+        let clean_beta = if beta.is_finite() {
+            beta.clamp(-1.0e-3, 5.0e-3)
+        } else {
+            0.0
+        };
+        if let Some(ref mut ec) = self.extruder_cfg {
+            ec.flow_droop_beta = clean_beta;
+        }
+        k2fast_engine_set_flow_droop(self.engine, clean_beta);
+        Ok(())
+    }
+
+    pub fn flow_droop(&self) -> f64 {
+        k2fast_engine_get_flow_droop(self.engine)
     }
 
     pub fn load_bed_mesh_profile(&mut self, profile: BedMeshProfile) -> Result<(), McuError> {

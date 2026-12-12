@@ -642,6 +642,17 @@ class HarkCfsSlots:
                 value = gcmd.get_float(param, None, minval=0., maxval=10.)
             if value is not None:
                 rec[key] = value
+        for key, param, lo, hi in (
+                ('pa_exponent', 'PA_EXP', 0.0, 1.0),
+                ('pa_ref_velocity', 'PA_VC', 0.0, 50.0),
+                ('flow_droop', 'FLOW_DROOP', -1e-3, 5e-3),
+                ('pa_scale', 'PA_SCALE', 0.0, 5.0)):
+            val = gcmd.get_float(param, None, minval=lo, maxval=hi)
+            if val is not None:
+                if abs(val) > 1e-12:
+                    rec[key] = val
+                else:
+                    rec.pop(key, None)
 
     def _types(self):
         present = sorted({m['type'] for m in self._all_filaments()
@@ -732,11 +743,28 @@ class HarkCfsSlots:
         slot = self._slot_param(gcmd)
         rec = self.slots[slot]
         pa = rec.get('pressure_advance') or 0
+        pa_exp = rec.get('pa_exponent') or 0
+        pa_vc = rec.get('pa_ref_velocity') or 2.0
         if rec.get('loaded') and pa > 0:
-            self.gcode.run_script_from_command(
-                "SET_PRESSURE_ADVANCE ADVANCE=%.4f" % pa)
-            gcmd.respond_info("CFS slot %s: pressure advance %.4f (%s)"
-                              % (slot, pa, rec['name']))
+            if pa_exp > 0:
+                self.gcode.run_script_from_command(
+                    "SET_PRESSURE_ADVANCE ADVANCE=%.4f EXPONENT=%.4f REF_VELOCITY=%.3f"
+                    % (pa, pa_exp, pa_vc))
+                gcmd.respond_info(
+                    "CFS slot %s: pressure advance %.4f (n=%.2f, vc=%.1f, %s)"
+                    % (slot, pa, pa_exp, pa_vc, rec['name']))
+            else:
+                self.gcode.run_script_from_command(
+                    "SET_PRESSURE_ADVANCE ADVANCE=%.4f" % pa)
+                gcmd.respond_info("CFS slot %s: pressure advance %.4f (%s)"
+                                  % (slot, pa, rec['name']))
+        droop = rec.get('flow_droop') or 0
+        if rec.get('loaded') and abs(droop) > 1e-12:
+            handlers = getattr(self.gcode, 'gcode_handlers',
+                               getattr(self.gcode, 'commands', None))
+            if handlers is None or 'SET_FLOW_DROOP' in handlers:
+                self.gcode.run_script_from_command(
+                    "SET_FLOW_DROOP BETA=%.6f" % droop)
         # Same for G10/G11 firmware retraction; 0 means "not set", which
         # keeps the [firmware_retraction] defaults.
         length = rec.get('retract_length') or 0

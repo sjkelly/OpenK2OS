@@ -3967,6 +3967,10 @@ impl Default for FilamentProfile {
     }
 }
 
+fn is_zero_f64(v: &f64) -> bool {
+    v.abs() <= 1.0e-12
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct CfsSlotRecord {
@@ -3998,6 +4002,14 @@ pub struct CfsSlotRecord {
     pub bed_temp: i64,
     #[serde(deserialize_with = "de_lenient_f64")]
     pub pressure_advance: f64,
+    #[serde(default, skip_serializing_if = "is_zero_f64", deserialize_with = "de_lenient_f64")]
+    pub pa_exponent: f64,
+    #[serde(default, skip_serializing_if = "is_zero_f64", deserialize_with = "de_lenient_f64")]
+    pub pa_ref_velocity: f64,
+    #[serde(default, skip_serializing_if = "is_zero_f64", deserialize_with = "de_lenient_f64")]
+    pub flow_droop: f64,
+    #[serde(default, skip_serializing_if = "is_zero_f64", deserialize_with = "de_lenient_f64")]
+    pub pa_scale: f64,
     #[serde(deserialize_with = "de_lenient_f64")]
     pub flow_ratio: f64,
     #[serde(deserialize_with = "de_lenient_f64")]
@@ -4029,6 +4041,10 @@ impl Default for CfsSlotRecord {
             max_temp: 0,
             bed_temp: 0,
             pressure_advance: 0.0,
+            pa_exponent: 0.0,
+            pa_ref_velocity: 0.0,
+            flow_droop: 0.0,
+            pa_scale: 0.0,
             flow_ratio: 0.0,
             retract_length: 0.0,
             retract_speed: 0.0,
@@ -4662,6 +4678,18 @@ impl HarkCfsSlots {
         if let Some(v) = gcmd.get_f64("PA", None)? {
             rec.pressure_advance = v.clamp(0.0, 10.0);
         }
+        if let Some(v) = gcmd.get_f64("PA_EXP", None)? {
+            rec.pa_exponent = if v > 0.0 { v.clamp(0.25, 1.0) } else { 0.0 };
+        }
+        if let Some(v) = gcmd.get_f64("PA_VC", None)? {
+            rec.pa_ref_velocity = v.clamp(0.0, 50.0);
+        }
+        if let Some(v) = gcmd.get_f64("FLOW_DROOP", None)? {
+            rec.flow_droop = v.clamp(-1.0e-3, 5.0e-3);
+        }
+        if let Some(v) = gcmd.get_f64("PA_SCALE", None)? {
+            rec.pa_scale = v.clamp(0.0, 5.0);
+        }
         if let Some(v) = gcmd.get_f64("FLOW", None)? {
             rec.flow_ratio = v.clamp(0.0, 10.0);
         }
@@ -5002,14 +5030,33 @@ impl HarkCfsSlots {
             return Ok(());
         }
         if rec.pressure_advance > 0.0 {
-            host.run_gcode(&format!(
-                "SET_PRESSURE_ADVANCE ADVANCE={:.4}",
-                rec.pressure_advance
-            ))?;
-            host.respond_info(&format!(
-                "CFS slot {slot}: pressure advance {:.4} ({})",
-                rec.pressure_advance, rec.name
-            ));
+            if rec.pa_exponent > 0.0 {
+                let vc = if rec.pa_ref_velocity > 0.0 {
+                    rec.pa_ref_velocity
+                } else {
+                    2.0
+                };
+                host.run_gcode(&format!(
+                    "SET_PRESSURE_ADVANCE ADVANCE={:.4} EXPONENT={:.4} REF_VELOCITY={:.3}",
+                    rec.pressure_advance, rec.pa_exponent, vc
+                ))?;
+                host.respond_info(&format!(
+                    "CFS slot {slot}: pressure advance {:.4} (n={:.2}, vc={:.1}, {})",
+                    rec.pressure_advance, rec.pa_exponent, vc, rec.name
+                ));
+            } else {
+                host.run_gcode(&format!(
+                    "SET_PRESSURE_ADVANCE ADVANCE={:.4}",
+                    rec.pressure_advance
+                ))?;
+                host.respond_info(&format!(
+                    "CFS slot {slot}: pressure advance {:.4} ({})",
+                    rec.pressure_advance, rec.name
+                ));
+            }
+        }
+        if rec.flow_droop.abs() > 1.0e-12 {
+            host.run_gcode(&format!("SET_FLOW_DROOP BETA={:.6}", rec.flow_droop))?;
         }
         if rec.retract_length > 0.0 {
             let mut cmd = format!("SET_RETRACTION RETRACT_LENGTH={:.3}", rec.retract_length);

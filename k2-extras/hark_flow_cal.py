@@ -198,6 +198,53 @@ class HarkFlowCal:
         self.gcode.register_command(
             'FLOW_CAL_RUN', self.cmd_FLOW_CAL_RUN,
             desc="Step the flow up at the chute and find the melt limit")
+        self.printer.register_event_handler(
+            'klippy:connect', self._register_smart_prime_fallback)
+
+    def _register_smart_prime_fallback(self):
+        # On camera-less base K2 (F021), `[k2_nozzle_cam]` is absent; expose
+        # Stage-1 chute staircase `SMART_PRIME_PLAN` + `SMART_PRIME_CAL` here.
+        if self.printer.lookup_object('k2_nozzle_cam', None) is not None:
+            return
+        handlers = getattr(self.gcode, 'ready_gcode_handlers', {})
+        if 'SMART_PRIME_PLAN' not in handlers:
+            self.gcode.register_command(
+                'SMART_PRIME_PLAN', self.cmd_SMART_PRIME_PLAN_FALLBACK,
+                desc="Stage-1 Smart Prime planner for camera-less K2")
+        if 'SMART_PRIME_CAL' not in handlers:
+            self.gcode.register_command(
+                'SMART_PRIME_CAL', self.cmd_SMART_PRIME_CAL_FALLBACK,
+                desc="Stage-1 Smart Prime chute staircase + prime line")
+
+    def cmd_SMART_PRIME_PLAN_FALLBACK(self, gcmd):
+        if self.printer.lookup_object('gcode_macro _MESH_ATTEMPT', None) is not None:
+            self.gcode.run_script_from_command(
+                'SET_GCODE_VARIABLE MACRO=_MESH_ATTEMPT VARIABLE=area VALUE="\'ADAPTIVE=1\'"')
+        gcmd.respond_info(
+            "SmartPrime: Stage-1 chute calibration only (nozzle camera not configured)")
+
+    def cmd_SMART_PRIME_CAL_FALLBACK(self, gcmd):
+        length_mm = gcmd.get_float('LENGTH', 90.0, minval=20.0)
+        pre_mm = gcmd.get_float('PRE', 5.0, minval=0.0)
+        fan_pwm = gcmd.get_int('FAN', 180, minval=0, maxval=255)
+        flow_cap = gcmd.get_float('FLOW_CAP', 0.0, minval=0.0)
+        if flow_cap > 0.0:
+            self.gcode.run_script_from_command(
+                "_CREALITY_FLUSH LENGTH=%.1f PRE=%.1f FAN=%d FAN_AFTER=0 SPEED=%.3f\n"
+                "_CREALITY_PRIME_LINE FLOW=%.1f"
+                % (length_mm, pre_mm, fan_pwm, flow_cap / 2.405, flow_cap))
+            return
+        from . import k2_nozzle_cam as _nc
+        stair = _nc.plan_staircase_flush(length_mm, pre_mm, 0.4, 0.0)
+        self.gcode.run_script_from_command("CFS_PURGE_POSITION\nM83")
+        if fan_pwm > 0:
+            self.gcode.run_script_from_command("M106 S%d" % fan_pwm)
+        for seg in stair['segments']:
+            self.gcode.run_script_from_command(
+                "G1 E%.5f F%d" % (seg['length_mm'], max(6, round(seg['speed_mm_s'] * 60.0))))
+        self.gcode.run_script_from_command(
+            "M400\nM106 S255\nG4 P5000\nG1 E-2.0 F1800\nM400\nM106 S0\n"
+            "NOZZLE_WIPE CONFIRM=1\n_CREALITY_PRIME_LINE")
 
     def get_status(self, eventtime):
         return {'last': dict(self.last)}

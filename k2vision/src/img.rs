@@ -145,13 +145,16 @@ impl RgbImage {
         let bg_cr = (bg_r - bg_y) as f32;
         let bg_cb = (bg_b - bg_y) as f32;
 
-        // Fit a single halo-free 2-pass 2D quadratic surface to `open_luma` (the lower envelope
-        // of the bed texture). Because `open_luma <= close_luma` everywhere on the bare bed,
-        // `(open_luma - bg_open)+` isolates solid bright filaments (including smooth matte black
-        // filament over textured-PEI valleys) while `(bg_open - close_luma)+` isolates solid
-        // dark filaments on light/gold PEI — with ZERO false positives in dark PEI pits or
-        // dim outer LED vignette corners!
+        // Fit halo-free 2-pass 2D quadratic surfaces to BOTH `open_luma` (lower envelope of bed
+        // texture) AND `close_luma` (upper specular envelope of textured PEI).
+        // - `(open_luma - bg_open)+` isolates bright/colored filaments and specular crowns.
+        // - `(bg_close - close_luma)+` isolates matte/dark Black PLA occluding textured-PEI glints
+        //   (as well as dark filaments on smooth light/gold PEI).
+        // - Closing the combined foreground by `r_open` bridges the internal `<= 2*r_open` transition
+        //   moat between a glossy dark bead's matte flanks and its coaxial specular crown without
+        //   shifting outer bead edges (morphological closing preserves outer peak support).
         let bg_open_coeffs = fit_surface_2pass(&open_luma);
+        let bg_close_coeffs = fit_surface_2pass(&close_luma);
 
         // Border-neutralized chroma map, lightly opened to reject 1-2 px color noise
         let mut raw_chroma = Vec::with_capacity(w * h);
@@ -170,16 +173,40 @@ impl RgbImage {
         }
         .open_gray((r_open / 2).max(1));
 
-        let mut data = Vec::with_capacity(w * h);
+        let mut bright_map = Vec::with_capacity(w * h);
+        let mut dark_map = Vec::with_capacity(w * h);
         for y in 0..h {
             for x in 0..w {
                 let i = y * w + x;
                 let bg_o = eval_quad2d(&bg_open_coeffs, x, y, w, h) as f32;
-                let bright_fg = (open_luma.data[i] - bg_o).max(0.0);
-                let dark_fg = (bg_o - close_luma.data[i]).max(0.0);
-                let ch_fg = 0.90 * chroma_img.data[i];
-                data.push(bright_fg.max(dark_fg).max(ch_fg));
+                let bg_c = eval_quad2d(&bg_close_coeffs, x, y, w, h) as f32;
+                bright_map.push((open_luma.data[i] - bg_o).max(0.0));
+                dark_map.push((bg_c - close_luma.data[i]).max(0.0));
             }
+        }
+        let b_dil = GrayF32 {
+            width: w,
+            height: h,
+            data: bright_map.clone(),
+        }
+        .extrema_oct(r_open, true);
+        let d_dil = GrayF32 {
+            width: w,
+            height: h,
+            data: dark_map.clone(),
+        }
+        .extrema_oct(r_open, true);
+
+        let mut data = Vec::with_capacity(w * h);
+        for i in 0..(w * h) {
+            let seam_bridge = b_dil.data[i].min(d_dil.data[i]);
+            let ch_fg = 0.90 * chroma_img.data[i];
+            data.push(
+                bright_map[i]
+                    .max(dark_map[i])
+                    .max(seam_bridge)
+                    .max(ch_fg),
+            );
         }
         GrayF32 {
             width: w,

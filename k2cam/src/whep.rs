@@ -258,7 +258,8 @@ fn handle_client(mut stream: TcpStream, hub: Arc<CameraHub>) {
             }
         },
         "GET" => {
-            if req.path == "/" || req.path == "/index.html" || req.path == "/webcam/" || req.path == "/webcam" {
+            let clean_path = req.path.split('?').next().unwrap_or(&req.path);
+            if clean_path == "/" || clean_path == "/index.html" || clean_path == "/webcam/" || clean_path == "/webcam" {
                 write_response(
                     &mut stream,
                     200,
@@ -267,6 +268,29 @@ fn handle_client(mut stream: TcpStream, hub: Arc<CameraHub>) {
                     &[],
                     TEST_PAGE.as_bytes(),
                 );
+            } else if clean_path == "/snapshot.h264" || clean_path == "/webcam/snapshot.h264" {
+                match hub.snapshot_keyframe(Duration::from_secs(5)) {
+                    Some(kf) => {
+                        write_response(
+                            &mut stream,
+                            200,
+                            "OK",
+                            Some("video/H264"),
+                            &[("Cache-Control", "no-store")],
+                            &kf,
+                        );
+                    }
+                    None => {
+                        write_response(
+                            &mut stream,
+                            504,
+                            "Gateway Timeout",
+                            Some("text/plain"),
+                            &[],
+                            b"keyframe timeout",
+                        );
+                    }
+                }
             } else {
                 write_response(&mut stream, 404, "Not Found", Some("text/plain"), &[], b"not found");
             }

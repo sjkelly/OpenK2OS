@@ -706,6 +706,11 @@ fn eq_ignore_ascii_case(a: &[u8], b_upper: &[u8]) -> bool {
 pub struct K2FastEngine {
     cfg: K2FastEngineConfig,
     state: K2FastSyncState,
+    /// Optional high-flow hobbed-gear slip ("flow droop") quadratic coefficient `\beta`
+    /// (`(s/mm^3)^2`, default `0.0` = disabled / 0-ULP bit-exact).
+    flow_droop_beta: f64,
+    /// Cumulative physical motor E advance (`ext_actual - th_commanded_e`) from flow-droop boost.
+    droop_e_accum: f64,
     mesh_grid: Vec<f64>,
     mesh_x_cnt: usize,
     mesh_y_cnt: usize,
@@ -723,6 +728,40 @@ pub struct K2FastEngine {
     overflow_cbs: Vec<(u32, f64)>,
 }
 
+/// Apply instantaneous segment-level high-flow slip compensation
+/// `s(\bar{Q}) = 1 + clamp(\beta * \bar{Q}^2, -0.10, +0.25)` onto `ext_trapq` segments
+/// while keeping G-code `gm_last_pos` / `G92` / `M82` coordinates 100% drift-free.
+#[inline(always)]
+fn apply_flow_droop_to_esegs(
+    beta: f64,
+    fil_area: f64,
+    droop_e_accum: &mut f64,
+    esegs: &mut [K2TrapqSeg],
+    count: usize,
+) {
+    if beta == 0.0 && *droop_e_accum == 0.0 {
+        return;
+    }
+    for seg in esegs.iter_mut().take(count) {
+        seg.start_x += *droop_e_accum;
+        let dt = seg.move_t;
+        if beta != 0.0 && seg.axes_r_y > 0.0 && dt > 1.0e-12 && fil_area > 0.0 {
+            let v_e_mean = seg.c1 + (seg.c2 + seg.c3 * dt) * dt;
+            if v_e_mean > 0.0 {
+                let q_mean = v_e_mean * fil_area;
+                let extra_frac = m_min(m_max(beta * q_mean * q_mean, -0.10), 0.25);
+                if extra_frac != 0.0 {
+                    let scale = 1.0 + extra_frac;
+                    seg.c1 *= scale;
+                    seg.c2 *= scale;
+                    seg.c3 *= scale;
+                    *droop_e_accum += extra_frac * (v_e_mean * dt);
+                }
+            }
+        }
+    }
+}
+
 impl K2FastEngine {
     fn new() -> Self {
         let mut ring = Vec::with_capacity(INITIAL_RING_CAP);
@@ -738,6 +777,8 @@ impl K2FastEngine {
         Self {
             cfg: K2FastEngineConfig::default(),
             state,
+            flow_droop_beta: 0.0,
+            droop_e_accum: 0.0,
             mesh_grid: Vec::new(),
             mesh_x_cnt: 0,
             mesh_y_cnt: 0,
@@ -1145,7 +1186,7 @@ impl K2FastEngine {
                         0.0
                     };
                     if !ext_tq.is_null() {
-                        let (esegs, en) = build_trapezoid_segs(
+                        let (mut esegs, en) = build_trapezoid_segs(
                             next_move_time,
                             m.s_accel_t,
                             m.s_cruise_t,
@@ -1161,12 +1202,48 @@ impl K2FastEngine {
                             e_accel,
                         );
                         if en != 0 {
+                            apply_flow_droop_to_esegs(
+                                self.flow_droop_beta,
+                                self.cfg.filament_area,
+                                &mut self.droop_e_accum,
+                                &mut esegs,
+                                en,
+                            );
                             unsafe {
                                 append_segs(ext_tq, esegs.as_ptr(), en as i32);
                             }
                         }
+                    } else if self.flow_droop_beta != 0.0 || self.droop_e_accum != 0.0 {
+                        let (mut esegs, en) = build_trapezoid_segs(
+                            next_move_time,
+                            m.s_accel_t,
+                            m.s_cruise_t,
+                            m.s_decel_t,
+                            m.start_pos[3],
+                            0.0,
+                            0.0,
+                            1.0,
+                            can_pa,
+                            0.0,
+                            e_start_v,
+                            e_cruise_v,
+                            e_accel,
+                        );
+                        if en != 0 {
+                            apply_flow_droop_to_esegs(
+                                self.flow_droop_beta,
+                                self.cfg.filament_area,
+                                &mut self.droop_e_accum,
+                                &mut esegs,
+                                en,
+                            );
+                        }
                     }
-                    self.state.ext_last_pos = m.end_pos[3];
+                    self.state.ext_last_pos = if self.droop_e_accum == 0.0 {
+                        m.end_pos[3]
+                    } else {
+                        m.end_pos[3] + self.droop_e_accum
+                    };
                 }
             } else if let Some(append) = trapq_fn {
                 if m.is_kinematic && !xyz_tq.is_null() {
@@ -1454,7 +1531,7 @@ impl K2FastEngine {
                 };
 
                 if m_cnt > 0 {
-                    let (xyz_segs, e_segs, seg_cnt, end_pt) = slice_master_for_submove(
+                    let (xyz_segs, mut e_segs, seg_cnt, end_pt) = slice_master_for_submove(
                         &master,
                         m_cnt,
                         &mut cursor,
@@ -1478,16 +1555,29 @@ impl K2FastEngine {
                                 append_segs(xyz_tq, xyz_segs.as_ptr(), seg_cnt as i32);
                             }
                         }
-                        if emit_e && !ext_tq.is_null() {
-                            unsafe {
-                                append_segs(ext_tq, e_segs.as_ptr(), seg_cnt as i32);
+                        if emit_e {
+                            apply_flow_droop_to_esegs(
+                                self.flow_droop_beta,
+                                self.cfg.filament_area,
+                                &mut self.droop_e_accum,
+                                &mut e_segs,
+                                seg_cnt,
+                            );
+                            if !ext_tq.is_null() {
+                                unsafe {
+                                    append_segs(ext_tq, e_segs.as_ptr(), seg_cnt as i32);
+                                }
                             }
                         }
                     }
                     next_move_time = end_pt;
                 }
                 if emit_e {
-                    self.state.ext_last_pos = m.end_pos[3];
+                    self.state.ext_last_pos = if self.droop_e_accum == 0.0 {
+                        m.end_pos[3]
+                    } else {
+                        m.end_pos[3] + self.droop_e_accum
+                    };
                 }
 
                 if m.cb_slot != 0 {
@@ -2292,8 +2382,37 @@ pub extern "C" fn k2fast_engine_set_state(
         st.th_junction_deviation = eng.cfg.junction_deviation;
         st.th_mcr_pseudo_accel = eng.cfg.mcr_pseudo_accel;
     }
+    if eng.flow_droop_beta == 0.0 || m_fabs(st.ext_last_pos - st.th_commanded_pos[3]) < 1.0e-12 {
+        eng.droop_e_accum = 0.0;
+    } else {
+        eng.droop_e_accum = st.ext_last_pos - st.th_commanded_pos[3];
+    }
     eng.state = st;
     0
+}
+
+/// Configure high-flow extruder slip ("flow droop") quadratic compensation coefficient `\beta`
+/// (`(s/mm^3)^2`; `0.0` disables compensation with exact 0-ULP parity).
+#[no_mangle]
+pub extern "C" fn k2fast_engine_set_flow_droop(engine: *mut K2FastEngine, beta: f64) -> i32 {
+    if engine.is_null() {
+        return -1;
+    }
+    let eng = unsafe { &mut *engine };
+    eng.flow_droop_beta = if beta.is_finite() {
+        m_min(m_max(beta, -0.005), 0.005)
+    } else {
+        0.0
+    };
+    0
+}
+
+#[no_mangle]
+pub extern "C" fn k2fast_engine_get_flow_droop(engine: *const K2FastEngine) -> f64 {
+    if engine.is_null() {
+        return 0.0;
+    }
+    unsafe { (*engine).flow_droop_beta }
 }
 
 #[no_mangle]
@@ -3966,6 +4085,95 @@ G1 X120 Y40 Z0.2 E2.0 F18000\n";
         assert_eq!(rc2, 0);
         assert!(res2.mesh_splits > 0);
         assert!((st.th_commanded_pos[2] - 0.2).abs() > 1e-4);
+
+        k2fast_engine_destroy(eng);
+    }
+
+    #[test]
+    fn high_flow_droop_compensation_boosts_cruise_preserves_continuity_and_zero_drift() {
+        RECORDED_SEGS.with(|r| r.borrow_mut().clear());
+        let eng = k2fast_engine_create();
+        assert!(!eng.is_null());
+
+        let mut cfg = base_test_config();
+        cfg.trapq_append_segs_fn = mock_trapq_append_segs as *const () as usize as u64;
+        cfg.ext_trapq = 0x2002;
+        cfg.max_jerk = 4_000_000.0;
+        cfg.bed_mesh_active = 0;
+        cfg.has_z_mesh = 0;
+        assert_eq!(k2fast_engine_configure(eng, &cfg), 0);
+        // beta = 1.0e-4 (s/mm^3)^2 -> at Q = 20 mm^3/s, extra_frac = +4.0%
+        assert_eq!(k2fast_engine_set_flow_droop(eng, 1.0e-4), 0);
+
+        let mut st = K2FastSyncState::default();
+        st.th_commanded_pos = [10.0, 10.0, 0.2, 0.0];
+        st.gm_last_pos = [10.0, 10.0, 0.2, 0.0];
+        st.bm_last_pos = [10.0, 10.0, 0.2, 0.0];
+        st.gm_speed = 250.0;
+        st.gm_speed_factor = 1.0 / 60.0;
+        st.gm_extrude_factor = 1.0;
+        st.gm_absolute_coord = 1;
+        st.gm_absolute_extrude = 0; // M83 relative E
+        st.junction_flush = 0.250;
+        assert_eq!(k2fast_engine_set_state(eng, &st), 0);
+
+        // 100 mm fast extrusion move (dE = 3.326 mm -> 0.03326 * 2.405 * 250 ~= 20 mm^3/s)
+        // followed by a 0.8 mm retraction and a slow 20 mm move (dE = 0.665 mm @ 20 mm/s ~= 1.6 mm^3/s)
+        let gcode = b"G1 X110 Y10 E3.326 F15000\nG1 E-0.800 F2400\nG1 X130 Y10 E0.665 F1200\n";
+        let mut res = K2FastBlockResult::default();
+        assert_eq!(
+            k2fast_engine_process_block(
+                eng,
+                gcode.as_ptr(),
+                gcode.len(),
+                1,
+                0,
+                0.0,
+                100.0,
+                &mut st,
+                &mut res,
+            ),
+            0
+        );
+        let mut flush_res = K2FastBlockResult::default();
+        let flushed = k2fast_engine_flush_to_trapq(eng, 0, 0.0, &mut st, &mut flush_res);
+        assert!(flushed >= 0);
+        assert_eq!(res.trapq_moves_emitted + flush_res.trapq_moves_emitted, 3);
+
+        // Commanded G-code E position stays strictly equal to 3.326 - 0.800 + 0.665 = 3.191 mm!
+        let cmd_e = 3.326 - 0.800 + 0.665;
+        assert!((st.gm_last_pos[3] - cmd_e).abs() < 1.0e-12);
+        assert!((st.th_commanded_pos[3] - cmd_e).abs() < 1.0e-12);
+        // Physical motor E position (`ext_last_pos`) includes positive slip boost (> +0.08 mm)
+        assert!(
+            st.ext_last_pos > cmd_e + 0.08,
+            "expected flow droop boost, got ext_last_pos={} vs cmd_e={}",
+            st.ext_last_pos,
+            cmd_e
+        );
+
+        // Verify exact C^0 continuity across every single emitted `ext_trapq` segment (including retract)!
+        RECORDED_SEGS.with(|r| {
+            let ext_segs: Vec<K2TrapqSeg> = r
+                .borrow()
+                .iter()
+                .filter(|(tq, _)| *tq == 0x2002)
+                .map(|(_, s)| *s)
+                .collect();
+            assert!(ext_segs.len() >= 5);
+            for w in ext_segs.windows(2) {
+                let a = &w[0];
+                let b = &w[1];
+                let dt = a.move_t;
+                let end_x = a.start_x + (a.c1 + (a.c2 + a.c3 * dt) * dt) * dt;
+                assert!(
+                    (b.start_x - end_x).abs() < 1.0e-11,
+                    "ext_trapq discontinuity: {} -> {}",
+                    end_x,
+                    b.start_x
+                );
+            }
+        });
 
         k2fast_engine_destroy(eng);
     }
