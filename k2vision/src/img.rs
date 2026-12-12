@@ -84,11 +84,8 @@ impl RgbImage {
 
     pub fn to_luma(&self) -> GrayF32 {
         let n = self.width * self.height;
-        let mut out = Vec::with_capacity(n);
-        for chunk in self.data.chunks_exact(3) {
-            let y = 0.299 * chunk[0] as f32 + 0.587 * chunk[1] as f32 + 0.114 * chunk[2] as f32;
-            out.push(y);
-        }
+        let mut out = vec![0.0f32; n];
+        rgb_to_luma_slice(&self.data[..n * 3], &mut out);
         GrayF32 {
             width: self.width,
             height: self.height,
@@ -375,7 +372,61 @@ impl GrayF32 {
         }
     }
 
-    /// Separable square erosion/dilation (`[-r, +r]^2`) in O(W*H).
+    /// Exact O(N) 1D sliding minimum (`is_max = false`) or maximum (`is_max = true`)
+    /// along a contiguous horizontal row slice (zero index-buffer indirection).
+    fn slide_1d_contiguous(
+        src: &[f32],
+        dst: &mut [f32],
+        radius: usize,
+        is_max: bool,
+        deq: &mut VecDeque<usize>,
+    ) {
+        let n = src.len();
+        if n == 0 {
+            return;
+        }
+        deq.clear();
+        let better = |a: f32, b: f32| if is_max { a >= b } else { a <= b };
+        let pre = radius.min(n);
+        for k in 0..pre {
+            let vk = src[k];
+            while let Some(&back) = deq.back() {
+                if better(vk, src[back]) {
+                    deq.pop_back();
+                } else {
+                    break;
+                }
+            }
+            deq.push_back(k);
+        }
+        for i in 0..n {
+            let right = i + radius;
+            if right < n {
+                let vr = src[right];
+                while let Some(&back) = deq.back() {
+                    if better(vr, src[back]) {
+                        deq.pop_back();
+                    } else {
+                        break;
+                    }
+                }
+                deq.push_back(right);
+            }
+            let left = i.saturating_sub(radius);
+            while let Some(&front) = deq.front() {
+                if front < left {
+                    deq.pop_front();
+                } else {
+                    break;
+                }
+            }
+            let best_k = *deq.front().unwrap();
+            dst[i] = src[best_k];
+        }
+    }
+
+    /// Separable square erosion/dilation (`[-r, +r]^2`) with contiguous horizontal
+    /// sliding extrema and L1-resident row-major SIMD (`vmin.f32`/`vmax.f32`) vertical reduction.
     fn extrema_square(&self, radius: usize, is_max: bool) -> GrayF32 {
         if radius == 0 || self.width == 0 || self.height == 0 {
             return self.clone();
@@ -384,24 +435,40 @@ impl GrayF32 {
         let h = self.height;
         let mut tmp = vec![0.0f32; w * h];
         let mut out = vec![0.0f32; w * h];
-        let mut idx_buf = Vec::with_capacity(w.max(h));
         let mut deq = VecDeque::with_capacity(2 * radius + 2);
 
         for y in 0..h {
-            idx_buf.clear();
             let base = y * w;
-            for x in 0..w {
-                idx_buf.push(base + x);
-            }
-            Self::slide_1d_into(&self.data, &mut tmp, &idx_buf, radius, is_max, &mut deq);
+            Self::slide_1d_contiguous(
+                &self.data[base..base + w],
+                &mut tmp[base..base + w],
+                radius,
+                is_max,
+                &mut deq,
+            );
         }
-        for x in 0..w {
-            idx_buf.clear();
+
+        if radius <= 16 {
             for y in 0..h {
-                idx_buf.push(y * w + x);
+                let y_lo = y.saturating_sub(radius);
+                let y_hi = (y + radius + 1).min(h);
+                let dst_row = &mut out[y * w..(y + 1) * w];
+                dst_row.copy_from_slice(&tmp[y_lo * w..(y_lo + 1) * w]);
+                for yy in (y_lo + 1)..y_hi {
+                    row_minmax_inplace(dst_row, &tmp[yy * w..(yy + 1) * w], is_max);
+                }
             }
-            Self::slide_1d_into(&tmp, &mut out, &idx_buf, radius, is_max, &mut deq);
+        } else {
+            let mut idx_buf = Vec::with_capacity(h);
+            for x in 0..w {
+                idx_buf.clear();
+                for y in 0..h {
+                    idx_buf.push(y * w + x);
+                }
+                Self::slide_1d_into(&tmp, &mut out, &idx_buf, radius, is_max, &mut deq);
+            }
         }
+
         GrayF32 {
             width: w,
             height: h,
@@ -1056,4 +1123,212 @@ pub fn load_image<P: AsRef<Path>>(path: P) -> io::Result<RgbImage> {
             path.as_ref().display()
         ),
     ))
+}
+
+/// Convert packed 24-bit `RGB` bytes into `f32` BT.601 luma (`0.299 R + 0.587 G + 0.114 B`).
+/// Uses 8-pixel-per-iteration ARMv7 Cortex-A7 NEON `vld3.8` deinterleaving + `vmla.f32` on target.
+#[inline]
+fn rgb_to_luma_slice(rgb: &[u8], out: &mut [f32]) {
+    let n = out.len();
+    debug_assert_eq!(rgb.len(), n * 3);
+
+    #[cfg(target_arch = "arm")]
+    let done = {
+        let count8 = n / 8;
+        if count8 > 0 {
+            let weights: [f32; 4] = [0.299, 0.587, 0.114, 0.0];
+            let wp = weights.as_ptr();
+            let mut p = rgb.as_ptr();
+            let mut dst = out.as_mut_ptr();
+            unsafe {
+                for _ in 0..count8 {
+                    core::arch::asm!(
+                        "vld1.32 {{d6, d7}}, [{wp}]",
+                        "vld3.8 {{d16, d17, d18}}, [{p}]!",
+                        "vmovl.u8 q10, d16",
+                        "vmovl.u8 q11, d17",
+                        "vmovl.u8 q12, d18",
+                        "vmovl.u16 q13, d20",
+                        "vmovl.u16 q10, d21",
+                        "vcvt.f32.u32 q13, q13",
+                        "vcvt.f32.u32 q10, q10",
+                        "vmul.f32 q13, q13, d6[0]",
+                        "vmul.f32 q10, q10, d6[0]",
+                        "vmovl.u16 q14, d22",
+                        "vmovl.u16 q11, d23",
+                        "vcvt.f32.u32 q14, q14",
+                        "vcvt.f32.u32 q11, q11",
+                        "vmla.f32 q13, q14, d6[1]",
+                        "vmla.f32 q10, q11, d6[1]",
+                        "vmovl.u16 q15, d24",
+                        "vmovl.u16 q12, d25",
+                        "vcvt.f32.u32 q15, q15",
+                        "vcvt.f32.u32 q12, q12",
+                        "vmla.f32 q13, q15, d7[0]",
+                        "vmla.f32 q10, q12, d7[0]",
+                        "vst1.32 {{d26, d27}}, [{dst}]!",
+                        "vst1.32 {{d20, d21}}, [{dst}]!",
+                        wp = in(reg) wp,
+                        p = inout(reg) p,
+                        dst = inout(reg) dst,
+                        out("d6") _, out("d7") _,
+                        out("d16") _, out("d17") _, out("d18") _,
+                        out("q10") _, out("q11") _, out("q12") _,
+                        out("q13") _, out("q14") _, out("q15") _,
+                        options(nostack),
+                    );
+                }
+            }
+            count8 * 8
+        } else {
+            0usize
+        }
+    };
+    #[cfg(not(target_arch = "arm"))]
+    let done = 0usize;
+
+    for (dst_slot, chunk) in out[done..].iter_mut().zip(rgb[done * 3..].chunks_exact(3)) {
+        *dst_slot = 0.299 * chunk[0] as f32 + 0.587 * chunk[1] as f32 + 0.114 * chunk[2] as f32;
+    }
+}
+
+/// Elementwise `dst[i] = min(dst[i], src[i])` (`is_max == false`) or `max(dst[i], src[i])` (`is_max == true`),
+/// accelerated with 8-wide ARMv7 NEON `vmin.f32` / `vmax.f32` on Cortex-A7.
+#[inline]
+fn row_minmax_inplace(dst: &mut [f32], src: &[f32], is_max: bool) {
+    let n = dst.len().min(src.len());
+
+    #[cfg(target_arch = "arm")]
+    let done = {
+        let count8 = n / 8;
+        if count8 > 0 {
+            let mut dp = dst.as_mut_ptr();
+            let mut sp = src.as_ptr();
+            unsafe {
+                if is_max {
+                    for _ in 0..count8 {
+                        core::arch::asm!(
+                            "vld1.32 {{d16, d17, d18, d19}}, [{sp}]!",
+                            "vld1.32 {{d20, d21, d22, d23}}, [{dp}]",
+                            "vmax.f32 q10, q10, q8",
+                            "vmax.f32 q11, q11, q9",
+                            "vst1.32 {{d20, d21, d22, d23}}, [{dp}]!",
+                            sp = inout(reg) sp,
+                            dp = inout(reg) dp,
+                            out("q8") _, out("q9") _, out("q10") _, out("q11") _,
+                            options(nostack),
+                        );
+                    }
+                } else {
+                    for _ in 0..count8 {
+                        core::arch::asm!(
+                            "vld1.32 {{d16, d17, d18, d19}}, [{sp}]!",
+                            "vld1.32 {{d20, d21, d22, d23}}, [{dp}]",
+                            "vmin.f32 q10, q10, q8",
+                            "vmin.f32 q11, q11, q9",
+                            "vst1.32 {{d20, d21, d22, d23}}, [{dp}]!",
+                            sp = inout(reg) sp,
+                            dp = inout(reg) dp,
+                            out("q8") _, out("q9") _, out("q10") _, out("q11") _,
+                            options(nostack),
+                        );
+                    }
+                }
+            }
+            count8 * 8
+        } else {
+            0usize
+        }
+    };
+    #[cfg(not(target_arch = "arm"))]
+    let done = 0usize;
+
+    if is_max {
+        for (d, &s) in dst[done..n].iter_mut().zip(src[done..n].iter()) {
+            if s > *d {
+                *d = s;
+            }
+        }
+    } else {
+        for (d, &s) in dst[done..n].iter_mut().zip(src[done..n].iter()) {
+            if s < *d {
+                *d = s;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn luma_and_extrema_square_match_reference_across_odd_widths_and_radii() {
+        for &w in &[1usize, 7, 8, 15, 23, 37, 65] {
+            let h = 19usize;
+            let mut rgb = Vec::with_capacity(w * h * 3);
+            for i in 0..(w * h) {
+                let r = ((i * 73 + 19) & 0xff) as u8;
+                let g = ((i * 151 + 43) & 0xff) as u8;
+                let b = ((i * 199 + 97) & 0xff) as u8;
+                rgb.extend_from_slice(&[r, g, b]);
+            }
+            let img = RgbImage {
+                width: w,
+                height: h,
+                data: rgb.clone(),
+            };
+            let luma = img.to_luma();
+            assert_eq!(luma.data.len(), w * h);
+            for (idx, &val) in luma.data.iter().enumerate() {
+                let c = &rgb[idx * 3..idx * 3 + 3];
+                let expected = 0.299 * c[0] as f32 + 0.587 * c[1] as f32 + 0.114 * c[2] as f32;
+                assert!(
+                    (val - expected).abs() <= 1e-4,
+                    "luma mismatch at w={w} idx={idx}: got {val}, expected {expected}"
+                );
+            }
+        }
+
+        let w = 37usize;
+        let h = 29usize;
+        let mut data = Vec::with_capacity(w * h);
+        for y in 0..h {
+            for x in 0..w {
+                let v = (((x * 31 + y * 57) ^ (x * y + 13)) % 1021) as f32 * 0.25 - 40.0;
+                data.push(v);
+            }
+        }
+        let gray = GrayF32 {
+            width: w,
+            height: h,
+            data,
+        };
+
+        for &r in &[0usize, 1, 3, 16, 17, 25] {
+            for &is_max in &[false, true] {
+                let got = gray.extrema_square(r, is_max);
+                for y in 0..h {
+                    let y0 = y.saturating_sub(r);
+                    let y1 = (y + r).min(h - 1);
+                    for x in 0..w {
+                        let x0 = x.saturating_sub(r);
+                        let x1 = (x + r).min(w - 1);
+                        let mut best = gray.data[y * w + x];
+                        for yy in y0..=y1 {
+                            for xx in x0..=x1 {
+                                let v = gray.data[yy * w + xx];
+                                best = if is_max { best.max(v) } else { best.min(v) };
+                            }
+                        }
+                        assert_eq!(
+                            got.data[y * w + x],
+                            best,
+                            "extrema_square(r={r}, is_max={is_max}) mismatch at ({x}, {y})"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

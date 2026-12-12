@@ -2095,12 +2095,22 @@ impl Toolhead {
         k2fast_engine_pending_ring_time(self.engine)
     }
 
+    /// Return `(trapq_ahead_sec, ring_sec, ring_len)` ahead of `est_pt` so `step_virtual_sdcard`
+    /// can pace arbitrarily large G-code streams in strictly `O(1)` RAM while allowing un-flushed
+    /// lookahead acceleration ramps in `ring` to reach a cruise plateau and flush into `TrapQ`.
+    #[inline]
+    pub fn buffered_ahead_split(&self, est_pt: f64) -> (f64, f64, usize) {
+        let st = self.get_engine_state();
+        let (ring_len, ring_t) = self.pending_ring_time();
+        let trapq_ahead = (st.print_time.max(est_pt) - est_pt).max(0.0);
+        (trapq_ahead, ring_t, ring_len)
+    }
+
     /// Total motion duration (`TrapQ` + lookahead ring, in seconds) currently buffered ahead of `est_pt`.
     #[inline]
     pub fn buffered_ahead_time(&self, est_pt: f64) -> f64 {
-        let st = self.get_engine_state();
-        let (_, ring_t) = self.pending_ring_time();
-        (st.print_time.max(est_pt) - est_pt) + ring_t
+        let (trapq_ahead, ring_t, _) = self.buffered_ahead_split(est_pt);
+        trapq_ahead + ring_t
     }
 
     /// Schedule time for non-blocking lookahead-synchronized commands (`M106` / `M107` / `SET_FAN_SPEED`)
@@ -3523,12 +3533,29 @@ impl ZTilt {
         }
     }
 
+    pub fn has_valid_saved(&self, max_limit: f64) -> bool {
+        self.load_saved().is_some_and(|adj| {
+            let worst = adj.iter().map(|a| a.abs()).fold(0.0f64, f64::max);
+            worst <= max_limit
+        })
+    }
+
     /// `Z_TILT_APPLY_SAVED` (`0005-z-tilt-save-apply.patch`).
     pub fn apply_saved(
         &mut self,
         toolhead: &mut Toolhead,
         max_limit: f64,
         lift_speed: f64,
+    ) -> Result<Vec<f64>, McuError> {
+        self.apply_saved_with_status(toolhead, max_limit, lift_speed, false)
+    }
+
+    pub fn apply_saved_with_status(
+        &mut self,
+        toolhead: &mut Toolhead,
+        max_limit: f64,
+        lift_speed: f64,
+        mark_applied: bool,
     ) -> Result<Vec<f64>, McuError> {
         let adj = self.load_saved().ok_or_else(|| {
             McuError::ConfigError("No saved Z tilt (run Z_TILT_ADJUST first)".into())
@@ -3540,7 +3567,7 @@ impl ZTilt {
             )));
         }
         self.adjust_steppers(toolhead, &adj, lift_speed, false)?;
-        self.applied = false; // Matches `0005-z-tilt-save-apply.patch:69` (`self.z_status.reset()`)
+        self.applied = mark_applied;
         Ok(adj)
     }
 

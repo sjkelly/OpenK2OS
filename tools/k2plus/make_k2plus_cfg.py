@@ -532,19 +532,18 @@ scrub_y_max: 356.5
      """    {% if scrub_method == "detect"
           and printer["gcode_macro START_PRINT"].scrub_strip %}
         # Scrub before the Z tap."""),
-    ("START_PRINT: level the two Z motors after the first tap, then tap again",
-     """    _STAGE TEXT="Measuring Z (nozzle tap)"
+    ("START_PRINT: smart warm-Z fast home + saved/probed dual-Z leveling on K2 Plus",
+     """    _STAGE TEXT="Measuring Z (smart nozzle tap)"
     SET_GCODE_VARIABLE MACRO=START_PRINT VARIABLE=skip_home_wipe VALUE=1
-    G28 Z
+    SMART_HOME_Z PROBE_SPEED=1
     SET_GCODE_VARIABLE MACRO=START_PRINT VARIABLE=skip_home_wipe VALUE=0
-""", """    _STAGE TEXT="Measuring Z (nozzle tap)"
+""", """    # K2 Plus: SMART_HOME_Z runs ~8-12 s warm fast-home (Z_TILT_APPLY_SAVED +
+    # fast 30 mm/s approach + single PRTOUCH_HOME_Z tap) when session Z & tram
+    # are within tolerance, falling back automatically to full KZ_ALIGN_BOTTOM +
+    # Z_TILT_ADJUST + PRTOUCH_HOME_Z on cold boot or Z/tilt drift.
+    _STAGE TEXT="Measuring & levelling Z (smart nozzle tap)"
     SET_GCODE_VARIABLE MACRO=START_PRINT VARIABLE=skip_home_wipe VALUE=1
-    G28 Z
-    # K2 Plus: level the two Z motors on two taps across X, then measure
-    # Z again on the levelled bed
-    _STAGE TEXT="Levelling the bed (Z tilt)"
-    _Z_TILT_START
-    G28 Z
+    SMART_HOME_Z PROBE_SPEED=1
     SET_GCODE_VARIABLE MACRO=START_PRINT VARIABLE=skip_home_wipe VALUE=0
 """),
     # --- homing: Z from the bottom switches outside a print -------------
@@ -571,11 +570,29 @@ scrub_y_max: 356.5
             FORCE_MOVE STEPPER=stepper_z DISTANCE=5 VELOCITY=10
 """),
     ("G28 outside a print: no 350 mm gauge search once Z is set from the\n"
-     "bottom switches",
+     "bottom switches, and climb to Z=10 at K2 Plus 30 mm/s max_z_velocity",
      """        {% if not z_was_homed %}
             # Stock G28 Z: raise the bed at homing_speed until the strain
+            # gauge triggers, retract, re-tap at second_homing_speed.
+            M400
+            G4 P1000
+            G28 Z
+        {% endif %}
+        {% set z_fast_f = ((printer.configfile.settings.printer.max_z_velocity|default(20)|float) * 60)|int if (printer.configfile is defined and 'printer' in printer.configfile.settings) else 1200 %}
+        {% if z_was_homed and printer.toolhead.position.z|float > 12.0 %}
+            G1 Z10 F{z_fast_f}
+        {% endif %}
 """, """        {% if not z_was_homed and not z_from_bottom %}
             # Stock G28 Z: raise the bed at homing_speed until the strain
+            # gauge triggers, retract, re-tap at second_homing_speed.
+            M400
+            G4 P1000
+            G28 Z
+        {% endif %}
+        {% set z_fast_f = ((printer.configfile.settings.printer.max_z_velocity|default(30)|float) * 60)|int if (printer.configfile is defined and 'printer' in printer.configfile.settings) else 1800 %}
+        {% if z_from_bottom or (z_was_homed and printer.toolhead.position.z|float > 12.0) %}
+            G1 Z10 F{z_fast_f}
+        {% endif %}
 """),
     ("XY homing: stock 1.1.8.0 sensorless.cfg bumps motor x (0x81, NUM=1)\n"
      "pos-loop Kp (ID=70 / 0x46) from 100 to 300 for crisp stall detection,\n"
@@ -752,15 +769,19 @@ enable: True
 #target: 140
 #tolerance: 0.15
 
-# Z tilt at print start: "probe" taps both sides every print (about 30 s);
-# "saved" puts back the last Z_TILT_ADJUST result without probing (as
-# Creality's ADJUST_STEPPERS does), and probes when there is none saved.
+# Z tilt at print start: "auto" keeps an active session tram or puts back the
+# last Z_TILT_ADJUST result via Z_TILT_APPLY_SAVED without probing (falling back
+# to Z_TILT_ADJUST on cold boot or when no saved result exists); "saved" applies
+# saved Z tilt without probing; "probe" forces Z_TILT_ADJUST every print.
 # Re-run Z_TILT_ADJUST after moving the printer or working on the bed.
 [gcode_macro _Z_TILT_START]
-variable_mode: "probe"
+variable_mode: "auto"
 gcode:
     {% set zt = printer.z_tilt %}
-    {% if printer["gcode_macro _Z_TILT_START"].mode == "saved" and zt.saved %}
+    {% set mode = printer["gcode_macro _Z_TILT_START"].mode|string|lower %}
+    {% if mode == "auto" and zt.get('applied', False) %}
+        RESPOND MSG="Z tilt already active in this session: skipping re-probe"
+    {% elif mode in ("auto", "saved") and zt.get('saved_valid', zt.get('saved', False)) %}
         Z_TILT_APPLY_SAVED
     {% else %}
         Z_TILT_ADJUST

@@ -1024,7 +1024,7 @@ fn eval_shaper_dist<const CUBIC: bool>(c1: f64, c2: f64, c3: f64, t: f64) -> f64
     }
 }
 
-const SHAPER_WIN_RADIUS: usize = 24;
+const SHAPER_WIN_RADIUS: usize = 64;
 const SHAPER_WIN_CAP: usize = SHAPER_WIN_RADIUS * 2 + 1;
 
 #[derive(Clone, Copy)]
@@ -1375,7 +1375,7 @@ impl ShaperCoreXYPlan {
     }
 }
 
-const MAX_PA_WIN: usize = 64;
+const MAX_PA_WIN: usize = 128;
 
 #[derive(Clone, Copy)]
 struct PaSegHot {

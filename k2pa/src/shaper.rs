@@ -115,26 +115,37 @@ impl FftPlan {
                 im.swap(i, j);
             }
         }
-        let mut half = 1usize;
+        // Stage 0 (`half == 1`, `len == 2`, twiddle `(1, 0)` — zero multiplications!)
+        if n >= 2 {
+            for (r_pair, m_pair) in re.chunks_exact_mut(2).zip(im.chunks_exact_mut(2)) {
+                let r0 = r_pair[0];
+                let r1 = r_pair[1];
+                let m0 = m_pair[0];
+                let m1 = m_pair[1];
+                r_pair[0] = r0 + r1;
+                r_pair[1] = r0 - r1;
+                m_pair[0] = m0 + m1;
+                m_pair[1] = m0 - m1;
+            }
+        }
+        let mut half = 2usize;
         while half < n {
             let len = half * 2;
             let tw = &self.twiddles[(half - 1)..(len - 1)];
-            let mut base = 0usize;
-            while base < n {
+            for (r_blk, m_blk) in re.chunks_exact_mut(len).zip(im.chunks_exact_mut(len)) {
+                let (r_lo, r_hi) = r_blk.split_at_mut(half);
+                let (m_lo, m_hi) = m_blk.split_at_mut(half);
                 for j in 0..half {
                     let (wr, wi) = tw[j];
-                    let i0 = base + j;
-                    let i1 = i0 + half;
-                    let r1 = re[i1];
-                    let m1 = im[i1];
+                    let r1 = r_hi[j];
+                    let m1 = m_hi[j];
                     let tr = wr * r1 - wi * m1;
                     let ti = wr * m1 + wi * r1;
-                    re[i1] = re[i0] - tr;
-                    im[i1] = im[i0] - ti;
-                    re[i0] += tr;
-                    im[i0] += ti;
+                    r_hi[j] = r_lo[j] - tr;
+                    m_hi[j] = m_lo[j] - ti;
+                    r_lo[j] += tr;
+                    m_lo[j] += ti;
                 }
-                base += len;
             }
             half = len;
         }

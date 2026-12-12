@@ -278,6 +278,26 @@ impl MoveRing {
         let phys = (self.head + self.len) & self.mask;
         self.buf[phys]
     }
+
+    #[inline(always)]
+    fn maybe_shrink(&mut self, max_burst_cap: usize, steady_cap: usize) {
+        let cap = self.mask + 1;
+        if cap > max_burst_cap && self.len <= steady_cap / 4 {
+            self.shrink_to(steady_cap);
+        }
+    }
+
+    #[cold]
+    fn shrink_to(&mut self, new_cap: usize) {
+        debug_assert!(new_cap.is_power_of_two() && new_cap >= self.len.max(4));
+        let mut new_buf = vec![MoveSeg::default(); new_cap];
+        for i in 0..self.len {
+            new_buf[i] = self.buf[(self.head + i) & self.mask];
+        }
+        self.buf = new_buf;
+        self.head = 0;
+        self.mask = new_cap - 1;
+    }
 }
 
 /// Contiguous zero-alloc movement queue.
@@ -696,6 +716,8 @@ impl TrapQ {
             }
             let _ = self.history.pop_front();
         }
+        self.moves.maybe_shrink(8_192, 4_096);
+        self.history.maybe_shrink(16_384, 8_192);
     }
 
     /// Mirrors `trapq_set_position` in `trapq.c`.
@@ -1098,5 +1120,44 @@ mod tests {
             trapq_free(tq_single);
             trapq_free(tq_batch);
         }
+    }
+
+    #[test]
+    fn test_trapq_movering_compaction_after_burst() {
+        let mut tq = TrapQ::new();
+        let mut pt = 10.0;
+        let mut x = 0.0;
+        for _ in 0..8000 {
+            tq.append(pt, 0.002, 0.004, 0.002, x, 0.0, 0.0, 1.0, 0.0, 0.0, 20.0, 100.0, 10000.0);
+            pt += 0.008;
+            x += 0.6;
+        }
+        assert!(
+            tq.moves.buf.capacity() > 16384,
+            "expected burst capacity > 16384, got {}",
+            tq.moves.buf.capacity()
+        );
+        // Drain almost all moves into history, then clear history too.
+        tq.finalize_moves(pt - 0.040, pt - 200.0);
+        assert!(
+            tq.history.buf.capacity() > 16384,
+            "expected history burst capacity > 16384, got {}",
+            tq.history.buf.capacity()
+        );
+        tq.finalize_moves(pt - 0.020, pt - 0.100);
+        assert_eq!(
+            tq.moves.buf.capacity(),
+            4096,
+            "expected moves ring to compact back to 4096 after burst"
+        );
+        assert_eq!(
+            tq.history.buf.capacity(),
+            8192,
+            "expected history ring to compact back to 8192 after burst"
+        );
+        // Remaining tail moves & sentinels remain intact.
+        assert!(tq.moves.len() >= 3);
+        assert_eq!(tq.moves.get(0).print_time, -1.0);
+        assert_eq!(tq.moves.get(tq.moves.len() - 1).move_t, NEVER_TIME);
     }
 }

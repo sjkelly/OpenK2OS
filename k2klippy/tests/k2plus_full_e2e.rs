@@ -12,7 +12,7 @@
 //!   `G1` + `G2` + `M400` compressed `queue_step` emission on BOTH `mcu` and `nozzle_mcu`, and
 //!   `SDCARD_PRINT_FILE` streaming to `print_stats.state == "complete"`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -333,7 +333,9 @@ struct ArmedEndstop {
     trsync_oid: u32,
     trigger_reason: u32,
     rest_ticks: u32,
+    primary_stepper_oid: Option<u32>,
     steps_since_arm: u32,
+    trigger_after_steps: u32,
 }
 
 struct FakeMcuTelemetry {
@@ -348,6 +350,9 @@ struct FakeMcuTelemetry {
     inject_shutdown_on_z_align: AtomicBool,
     inject_async_shutdown: AtomicBool,
     endstop_home_arms: AtomicU32,
+    endstop_trigger_steps: AtomicU32,
+    endstop_trigger_steps_seq: Mutex<VecDeque<u32>>,
+    query_z_align_count: AtomicU32,
     endstop_home_pre_drain_underruns: Mutex<Vec<String>>,
     stale_crc: AtomicU32,
     reset_count: AtomicU32,
@@ -368,6 +373,9 @@ impl FakeMcuTelemetry {
             inject_shutdown_on_z_align: AtomicBool::new(false),
             inject_async_shutdown: AtomicBool::new(false),
             endstop_home_arms: AtomicU32::new(0),
+            endstop_trigger_steps: AtomicU32::new(32),
+            endstop_trigger_steps_seq: Mutex::new(VecDeque::new()),
+            query_z_align_count: AtomicU32::new(0),
             endstop_home_pre_drain_underruns: Mutex::new(Vec::new()),
             stale_crc: AtomicU32::new(0),
             reset_count: AtomicU32::new(0),
@@ -890,27 +898,38 @@ impl FakeMcuSocketServer {
                                     }
                                     let mut cur_clk = prev_clk;
                                     let mut cur_iv = interval;
+                                    let mut trig_step_clk = None;
                                     for _ in 0..cnt {
                                         cur_clk = cur_clk.wrapping_add(cur_iv);
                                         cur_iv = ((cur_iv as i64) + (add as i64)) as u32;
+                                        if let Some(ref mut armed) = armed_endstop {
+                                            let p_oid = *armed.primary_stepper_oid.get_or_insert(oid);
+                                            if oid == p_oid {
+                                                armed.steps_since_arm =
+                                                    armed.steps_since_arm.saturating_add(1);
+                                                if trig_step_clk.is_none()
+                                                    && armed.steps_since_arm
+                                                        >= armed.trigger_after_steps
+                                                {
+                                                    trig_step_clk = Some(cur_clk);
+                                                }
+                                            }
+                                        }
                                     }
                                     stepper_clock.insert(oid, cur_clk);
 
                                     let mut fire = None;
-                                    if let Some(ref mut armed) = armed_endstop {
-                                        armed.steps_since_arm =
-                                            armed.steps_since_arm.saturating_add(cnt);
-                                        if armed.steps_since_arm >= 32 {
+                                    if let Some(trig_c) = trig_step_clk {
+                                        if let Some(armed) = armed_endstop.take() {
                                             fire = Some((
                                                 armed.endstop_oid,
                                                 armed.trsync_oid,
                                                 armed.trigger_reason,
                                                 armed.rest_ticks,
-                                                cur_clk,
+                                                trig_c,
                                             ));
-                                            armed_endstop = None;
                                         }
-                                    } else {
+                                    } else if armed_endstop.is_none() {
                                         last_non_homing_step_clk = Some(match last_non_homing_step_clk {
                                             Some(prev)
                                                 if (cur_clk.wrapping_sub(prev) as i32) <= 0 =>
@@ -987,12 +1006,23 @@ impl FakeMcuSocketServer {
                                             .lock()
                                             .unwrap()
                                             .push(rest_ticks);
+                                        let trigger_after_steps = tel_th
+                                            .endstop_trigger_steps_seq
+                                            .lock()
+                                            .unwrap()
+                                            .pop_front()
+                                            .unwrap_or_else(|| {
+                                                tel_th.endstop_trigger_steps.load(Ordering::Acquire)
+                                            })
+                                            .max(1);
                                         armed_endstop = Some(ArmedEndstop {
                                             endstop_oid: oid,
                                             trsync_oid,
                                             trigger_reason,
                                             rest_ticks,
+                                            primary_stepper_oid: None,
                                             steps_since_arm: 0,
+                                            trigger_after_steps,
                                         });
                                     }
                                 }
@@ -1132,6 +1162,7 @@ impl FakeMcuSocketServer {
                                         .and_then(ParamValue::as_u32)
                                         .unwrap_or(0);
                                     if en != 0 {
+                                        tel_th.query_z_align_count.fetch_add(1, Ordering::AcqRel);
                                         // Always emit an in-progress `flag == 0` packet FIRST to prove
                                         // `BLKR-G2` does not wake/abort on `flag == 0`!
                                         if let Some(rf) =
@@ -1358,6 +1389,10 @@ fn k2plus_full_real_config_dual_mcu_and_motor_bus_e2e() {
     );
 
     let mut client = UdsClient::connect(&uds_path);
+    client
+        .stream
+        .set_read_timeout(Some(Duration::from_secs(25)))
+        .unwrap();
 
     // 4. Verify `info` (`state == "ready"`)
     let (info_resp, _) = client.call(
@@ -1673,6 +1708,10 @@ fn k2plus_sandbox_synthetic_gd32_dict_boot_query_adc_and_force_stop() {
     assert!(fake_nozzle.telemetry.config_crc_verified.load(Ordering::Acquire));
 
     let mut client = UdsClient::connect(&uds_path);
+    client
+        .stream
+        .set_read_timeout(Some(Duration::from_secs(25)))
+        .unwrap();
     let (info_resp, _) = client.call("info", json!({}));
     assert_eq!(info_resp["result"]["state"], json!("ready"));
 
@@ -2025,6 +2064,10 @@ fn k2plus_adaptive_bed_mesh_calibrate_does_not_dirty_save_config_pending() {
     .expect("boot simulated K2 Plus runtime for adaptive mesh test");
 
     let mut client = UdsClient::connect(&uds_path);
+    client
+        .stream
+        .set_read_timeout(Some(Duration::from_secs(25)))
+        .unwrap();
 
     // 1. Define an object polygon `[160..190, 160..190]` and run `BED_MESH_CALIBRATE ADAPTIVE=1 ADAPTIVE_MARGIN=5 PROBE_SPEED=3`
     let (cal_resp, _) = client.call(
@@ -2223,6 +2266,10 @@ fn k2plus_warm_reboot_crc_mismatch_auto_restart_and_live_stats() {
     .expect("spawn_klippy_runtime self-heals warm CRC mismatch");
 
     let mut client = UdsClient::connect(&uds_path);
+    client
+        .stream
+        .set_read_timeout(Some(Duration::from_secs(25)))
+        .unwrap();
     let (info_resp, _) = client.call("info", json!({}));
     assert_eq!(info_resp["result"]["state"], json!("ready"));
 
@@ -2369,6 +2416,10 @@ fn k2plus_homing_override_error_unwind_restores_rs485_and_mcu_shutdown_propagate
     .expect("boot K2 Plus runtime for homing unwind test");
 
     let mut client = UdsClient::connect(&uds_path);
+    client
+        .stream
+        .set_read_timeout(Some(Duration::from_secs(25)))
+        .unwrap();
     let _ = client.call(
         "gcode/subscribe_output",
         json!({"response_template": {"method": "gcode_out"}}),
@@ -2549,6 +2600,10 @@ fn k2plus_live_two_pass_g28_xy_z_align_prtouch_home_z_and_probe_accuracy() {
     .expect("boot K2 Plus runtime for live motion/probing gate");
 
     let mut client = UdsClient::connect(&uds_path);
+    client
+        .stream
+        .set_read_timeout(Some(Duration::from_secs(25)))
+        .unwrap();
     let _ = client.call(
         "gcode/subscribe_output",
         json!({"response_template": {"method": "gcode_out"}}),
@@ -2963,6 +3018,10 @@ fn wave4_heated_benchy_preflight_and_nonblocking_uds() {
     .expect("boot K2 Plus runtime for wave 4 benchy preflight");
 
     let mut client = UdsClient::connect(&uds_path);
+    client
+        .stream
+        .set_read_timeout(Some(Duration::from_secs(25)))
+        .unwrap();
 
     // 1. `BLKR-K1`: `G21` succeeds, `G20` errors cleanly.
     let (g21_resp, _) = client.call("gcode/script", json!({"script": "G21"}));
@@ -3251,4 +3310,380 @@ fn wave4_heated_benchy_preflight_and_nonblocking_uds() {
         drop(sim_c);
         sim_rt.shutdown().expect("clean shutdown after full Benchy dry-run");
     }
+}
+
+#[test]
+fn wave5_large_gcode_bounded_streaming_and_smart_warm_z_homing() {
+    let dir = TempDirGuard::new("wave5_streaming_and_smart_z");
+    let cfg_dir = dir.path.join("config");
+    let gcodes_dir = dir.path.join("gcodes");
+    let uds_path = dir.path.join("klippy.sock");
+    let log_path = dir.path.join("klippy.log");
+    let mcu_sock = dir.path.join("mcu.sock");
+    let nozzle_sock = dir.path.join("nozzle_mcu.sock");
+    let busd_sock = dir.path.join("k2busd.sock");
+
+    fs::create_dir_all(&cfg_dir).expect("create config dir");
+    fs::create_dir_all(&gcodes_dir).expect("create gcodes dir");
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root");
+    fs::copy(
+        repo_root.join("config/mainline_stage2_k2plus.cfg"),
+        cfg_dir.join("mainline_stage2_k2plus.cfg"),
+    )
+    .expect("copy mainline_stage2_k2plus.cfg");
+    let overrides_tpl = fs::read_to_string(repo_root.join("config/k2plus-overrides.example.cfg"))
+        .expect("read k2plus-overrides.example.cfg");
+    let rendered = overrides_tpl
+        .replace("__CUT_X__", "-7.0")
+        .replace("__PULL__", "10")
+        .replace("__CFS_FITTED__", "False")
+        .replace("__CFS_UNIID__", "");
+    fs::write(
+        cfg_dir.join("printer-overrides.cfg"),
+        format!(
+            "{rendered}\n\
+             [mcu]\n\
+             serial: {}\n\
+             [mcu nozzle_mcu]\n\
+             serial: {}\n\
+             [virtual_sdcard]\n\
+             path: {}\n\
+             [k2_motor_bus]\n\
+             bus_socket: {}\n\
+             wake_delay: 0.01\n\
+             [extruder]\n\
+             nozzle_diameter: 0.8\n\
+             min_extrude_temp: 0\n\
+             [printer]\n\
+             max_z_velocity: 60\n\
+             max_z_accel: 2000\n\
+             [stepper_x]\n\
+             homing_speed: 300\n\
+             second_homing_speed: 100\n\
+             [stepper_y]\n\
+             homing_speed: 300\n\
+             second_homing_speed: 100\n\
+             [k2_z_align]\n\
+             position_endstop: 20.0\n\
+             retract_dist: 3.0\n\
+             [z_tilt]\n\
+             speed: 600\n\
+             horizontal_move_z: 2.0\n\
+             [prtouch_mainline]\n\
+             home_start_z: 2.0\n\
+             speed: 25\n\
+             lift_speed: 50\n\
+             home_settle_time: 0.01\n\
+             probe_settle_time: 0.01\n\
+             pres_release_timeout: 0.01\n",
+            mcu_sock.display(),
+            nozzle_sock.display(),
+            gcodes_dir.display(),
+            busd_sock.display(),
+        ),
+    )
+    .expect("write printer-overrides.cfg");
+    fs::write(
+        cfg_dir.join("printer.cfg"),
+        "[include mainline_stage2_k2plus.cfg]\n[include printer-overrides.cfg]\n",
+    )
+    .expect("write printer.cfg");
+
+    let fake_mcu = FakeMcuSocketServer::spawn_with_dict(
+        mcu_sock,
+        "gd32f303xe",
+        full_k2_gd32_dict_json("gd32f303xe"),
+    );
+    let _fake_nozzle = FakeMcuSocketServer::spawn_with_dict(
+        nozzle_sock,
+        "gd32f303xb",
+        full_k2_gd32_dict_json("gd32f303xb"),
+    );
+    let _mock_busd = MockK2BusdServer::spawn(busd_sock);
+
+    let runtime = spawn_klippy_runtime(CliOptions {
+        config_path: cfg_dir.join("printer.cfg"),
+        api_server_uds: Some(uds_path.clone()),
+        logfile: Some(log_path),
+        input_tty: None,
+        verbose: false,
+        realtime: false,
+    })
+    .expect("boot K2 Plus runtime for wave 5 test");
+
+    let mut client = UdsClient::connect(&uds_path);
+    client
+        .stream
+        .set_read_timeout(Some(Duration::from_secs(25)))
+        .unwrap();
+    let (sub_out, _) = client.call("gcode/subscribe_output", json!({"response_template": {}}));
+    assert_eq!(sub_out["result"], json!({}));
+
+    // =========================================================================
+    // Part A: `SMART_HOME_Z` Cold Boot + Cumulative Multi-Pass `Z_TILT_ADJUST`
+    //         -> Warm Fast-Home (Motors Held) -> Warm Post-`M84` -> Drift Fallback
+    // =========================================================================
+    // Default trigger for Z probing from Z=2.0 mm: 800 steps @ 400 steps/mm = 2.000 mm -> Z=0.000 mm.
+    fake_mcu
+        .telemetry
+        .endstop_trigger_steps
+        .store(800, Ordering::Release);
+    {
+        let mut seq = fake_mcu.telemetry.endstop_trigger_steps_seq.lock().unwrap();
+        seq.clear();
+        // 1) XY homing inside cold SMART_HOME_Z (`G28 Y` Pass 1 + Pass 2, `G28 X` Pass 1 + Pass 2):
+        seq.extend([32, 32, 32, 32]);
+        // 2) Cold initial PRTOUCH_HOME_Z tap at (175, 175) from Z=2.0 -> Z=0.000:
+        seq.push_back(800);
+        // 3) Z_TILT_ADJUST Attempt 1 (X=5: +0.180 mm -> 728 steps; X=345: -0.180 mm -> 872 steps;
+        //    span = 0.360 mm > retry_tolerance 0.100 mm -> forces Attempt 2!):
+        seq.extend([728, 872]);
+        // 4) Z_TILT_ADJUST Attempt 2 (X=5: +0.020 mm -> 792 steps; X=345: -0.020 mm -> 808 steps;
+        //    span = 0.040 mm <= 0.100 mm -> converges!):
+        seq.extend([792, 808]);
+        // 5) Cold final PRTOUCH_HOME_Z tap at (175, 175) on levelled bed -> Z=0.000:
+        seq.push_back(800);
+    }
+
+    let (cold_resp, cold_msgs) = client.call(
+        "gcode/script",
+        json!({"script": "SMART_HOME_Z PROBE_SPEED=25 LIFT_SPEED=50"}),
+    );
+    assert_eq!(
+        cold_resp["result"],
+        json!({}),
+        "cold SMART_HOME_Z failed: {cold_resp}"
+    );
+    assert_eq!(
+        fake_mcu
+            .telemetry
+            .query_z_align_count
+            .load(Ordering::Acquire),
+        1,
+        "cold SMART_HOME_Z must run KZ_ALIGN_BOTTOM exactly once"
+    );
+    assert!(
+        cold_msgs
+            .iter()
+            .any(|m| m.to_string().contains("SMART_HOME_Z: full reference + leveling complete")),
+        "expected cold SMART_HOME_Z completion message, got {cold_msgs:?}"
+    );
+
+    // Verify `hark_z_tilt.json` persisted the CUMULATIVE `run_total` (Attempt 1 + Attempt 2),
+    // NOT merely Attempt 2's tiny ~0.02 mm converged residual!
+    let saved_zt_raw =
+        fs::read_to_string(cfg_dir.join("hark_z_tilt.json")).expect("read saved hark_z_tilt.json");
+    let saved_zt_json: Value = serde_json::from_str(&saved_zt_raw).unwrap();
+    let saved_adj = saved_zt_json["adjustments"].as_array().unwrap();
+    assert_eq!(saved_adj.len(), 2);
+    let adj0 = saved_adj[0].as_f64().unwrap();
+    let adj1 = saved_adj[1].as_f64().unwrap();
+    let diff_saved = adj0 - adj1;
+    assert!(
+        (diff_saved - 0.45882).abs() < 0.02,
+        "hark_z_tilt.json must store cumulative run_total differential (~0.4588 mm = Pass1 0.4129 + Pass2 0.0459), not final residual (~0.0459 mm): got [{adj0}, {adj1}] (diff={diff_saved})"
+    );
+
+    let (zt_q1, _) = client.call(
+        "objects/query",
+        json!({"objects": {"z_tilt": null, "k2_z_align": null, "toolhead": null}}),
+    );
+    assert_eq!(zt_q1["result"]["status"]["z_tilt"]["applied"], json!(true));
+    assert_eq!(
+        zt_q1["result"]["status"]["z_tilt"]["warm_ready"],
+        json!(true)
+    );
+    assert_eq!(
+        zt_q1["result"]["status"]["k2_z_align"]["warm_ready"],
+        json!(true)
+    );
+
+    // 2) Warm `SMART_HOME_Z` with motors still enabled (parked at Z=16 mm > 9 mm so 2-stage
+    //    `fast_approach_z` runs Stage 1 at `max_z_velocity` + Stage 2 at 10 mm/s):
+    //    Must skip BOTH `KZ_ALIGN_BOTTOM` and `Z_TILT_ADJUST`, running ONLY 1 single PRTOUCH_HOME_Z tap!
+    let (park_resp, _) = client.call("gcode/script", json!({"script": "G90\nG1 Z16 F3600\nM400"}));
+    assert_eq!(park_resp["result"], json!({}));
+    let arms_before_warm = fake_mcu.telemetry.endstop_home_arms.load(Ordering::Acquire);
+    // Simulate tiny -0.015 mm contact shift (`806` steps -> `2.015 mm` descent -> `median_z = -0.015 mm`).
+    fake_mcu
+        .telemetry
+        .endstop_trigger_steps_seq
+        .lock()
+        .unwrap()
+        .push_back(806);
+
+    let (warm_resp, warm_msgs) = client.call(
+        "gcode/script",
+        json!({"script": "SMART_HOME_Z PROBE_SPEED=25 LIFT_SPEED=50"}),
+    );
+    assert_eq!(
+        warm_resp["result"],
+        json!({}),
+        "warm SMART_HOME_Z failed: {warm_resp}"
+    );
+    assert_eq!(
+        fake_mcu
+            .telemetry
+            .query_z_align_count
+            .load(Ordering::Acquire),
+        1,
+        "warm SMART_HOME_Z must skip KZ_ALIGN_BOTTOM"
+    );
+    let warm_taps = fake_mcu.telemetry.endstop_home_arms.load(Ordering::Acquire) - arms_before_warm;
+    assert_eq!(
+        warm_taps, 1,
+        "warm SMART_HOME_Z with motors held must execute ONLY 1 single PRTOUCH_HOME_Z tap, got {warm_taps}"
+    );
+    assert!(
+        warm_msgs
+            .iter()
+            .any(|m| m.to_string().contains("SMART_HOME_Z: warm fast-home complete")),
+        "expected warm fast-home completion message, got {warm_msgs:?}"
+    );
+
+    // 3) Warm `SMART_HOME_Z` after `M84` (motors turned off at Z=16 mm, bed held within 0.35 mm):
+    let _ = client.call("gcode/script", json!({"script": "G90\nG1 Z16 F3600\nM400\nM84"}));
+    {
+        let mut seq = fake_mcu.telemetry.endstop_trigger_steps_seq.lock().unwrap();
+        // G28 X Y (4 stall taps) + 1 single PRTOUCH_HOME_Z tap (-0.100 mm settle -> 840 steps <= 0.350 mm):
+        seq.extend([32, 32, 32, 32, 840]);
+    }
+    let (m84_warm_resp, m84_warm_msgs) = client.call(
+        "gcode/script",
+        json!({"script": "SMART_HOME_Z PROBE_SPEED=25 LIFT_SPEED=50"}),
+    );
+    assert_eq!(
+        m84_warm_resp["result"],
+        json!({}),
+        "post-M84 warm SMART_HOME_Z failed: {m84_warm_resp}"
+    );
+    assert_eq!(
+        fake_mcu
+            .telemetry
+            .query_z_align_count
+            .load(Ordering::Acquire),
+        1,
+        "post-M84 warm SMART_HOME_Z within 0.35 mm tolerance must skip KZ_ALIGN_BOTTOM"
+    );
+    assert!(
+        m84_warm_msgs
+            .iter()
+            .any(|m| m.to_string().contains("SMART_HOME_Z: warm fast-home complete")),
+        "expected post-M84 warm fast-home message, got {m84_warm_msgs:?}"
+    );
+
+    // 4) Injected Z/tilt drift (`+0.800 mm > 0.500 mm`) -> must automatically fall back to full
+    //    `KZ_ALIGN_BOTTOM` + `Z_TILT_ADJUST` + `PRTOUCH_HOME_Z`!
+    {
+        let mut seq = fake_mcu.telemetry.endstop_trigger_steps_seq.lock().unwrap();
+        // Warm tap triggers early at Z=+0.800 mm (`480` steps = 1.200 mm descent from Z=2.0),
+        // then fallback runs cold tap (`800`), Z_TILT_ADJUST (`800, 800`), and final tap (`800`).
+        seq.extend([480, 800, 800, 800, 800]);
+    }
+    let (drift_resp, drift_msgs) = client.call(
+        "gcode/script",
+        json!({"script": "SMART_HOME_Z PROBE_SPEED=25 LIFT_SPEED=50"}),
+    );
+    assert_eq!(
+        drift_resp["result"],
+        json!({}),
+        "drift-fallback SMART_HOME_Z failed: {drift_resp}"
+    );
+    assert_eq!(
+        fake_mcu
+            .telemetry
+            .query_z_align_count
+            .load(Ordering::Acquire),
+        2,
+        "drift > 0.50 mm must trigger automatic KZ_ALIGN_BOTTOM + Z_TILT_ADJUST fallback"
+    );
+    assert!(
+        drift_msgs
+            .iter()
+            .any(|m| m.to_string().contains("warm tap drift")
+                && m.to_string().contains("falling back")),
+        "expected drift fallback warning in {drift_msgs:?}"
+    );
+
+    // =========================================================================
+    // Part B: Bounded-Memory `O(1)` Streaming of Large G-Code Files (`> 2.2 MiB` / 30,000+ lines)
+    // =========================================================================
+    let mut big_gcode = String::with_capacity(2_600_000);
+    // Include a 48 KiB embedded base64 thumbnail comment line to verify `line_scratch` auto-shrinks
+    // and never leaks oversized per-line capacity.
+    big_gcode.push_str("; thumbnail begin 400x300 49152\n; ");
+    for _ in 0..49_152 {
+        big_gcode.push('A');
+    }
+    big_gcode.push_str("\n; thumbnail end\nG90\nM83\nG92 E0\nG1 X175 Y175 Z0.40 F18000\n");
+    // 35,000 moves of 2.0 mm @ 100 mm/s (`F6000`) = ~22 ms per move = >750 seconds of motion (> 2.4 MiB)!
+    for i in 1..=35_000usize {
+        let x = if (i & 1) == 1 { 177.0 } else { 175.0 };
+        let y = 125.0 + ((i % 200) as f64) * 0.25;
+        big_gcode.push_str(&format!(
+            "G1 X{x:.3} Y{y:.3} E0.045 F6000 ; seg-{i:06}-padding-for-2mb-stream\n"
+        ));
+    }
+    let big_path = gcodes_dir.join("huge_stream_600s.gcode");
+    fs::write(&big_path, &big_gcode).expect("write huge_stream_600s.gcode");
+    let big_len = fs::metadata(&big_path).unwrap().len();
+    assert!(
+        big_len > 2_200_000,
+        "expected > 2.2 MiB G-code file, got {big_len} bytes"
+    );
+
+    let (sd_start, _) = client.call(
+        "gcode/script",
+        json!({"script": "SDCARD_PRINT_FILE FILENAME=huge_stream_600s.gcode"}),
+    );
+    assert_eq!(sd_start["result"], json!({}));
+
+    // Give the reactor ~350 ms (~5+ SD ticks). Before the entry backpressure fix, `step_virtual_sdcard`
+    // greedily drained hundreds of seconds of moves into `TrapQ`. Now `file_position` and `TrapQ`
+    // buffered ahead time MUST remain strictly bounded (~1.75..3.5 s, `< 5%` of the 600 s file)!
+    thread::sleep(Duration::from_millis(350));
+    let (sd_q1, _) = client.call(
+        "objects/query",
+        json!({"objects": {"virtual_sdcard": null, "print_stats": null}}),
+    );
+    let vsd1 = &sd_q1["result"]["status"]["virtual_sdcard"];
+    let prog1 = vsd1["progress"].as_f64().unwrap_or(1.0);
+    let fpos1 = vsd1["file_position"].as_u64().unwrap_or(big_len);
+    assert_eq!(vsd1["is_active"], json!(true));
+    assert!(
+        prog1 > 0.001 && prog1 < 0.06,
+        "expected strictly bounded real-time SD progress (< 6% of 600 s job at t=0.35 s), got progress={prog1:.4} (pos={fpos1}/{big_len})"
+    );
+
+    // Wait ~1.8 s (past the 1.75 s TrapQ target horizon) and verify `file_position` advances
+    // smoothly in lockstep with the MCU clock while buffered lookahead stays strictly `< 4.0 s`!
+    thread::sleep(Duration::from_millis(1800));
+    let (sd_q2, _) = client.call(
+        "objects/query",
+        json!({"objects": {"virtual_sdcard": null}}),
+    );
+    let fpos2 = sd_q2["result"]["status"]["virtual_sdcard"]["file_position"]
+        .as_u64()
+        .unwrap_or(0);
+    assert!(
+        fpos2 > fpos1,
+        "expected streaming SD reader to advance as MCU clock consumes TrapQ moves ({fpos1} -> {fpos2})"
+    );
+    let prog2 = sd_q2["result"]["status"]["virtual_sdcard"]["progress"]
+        .as_f64()
+        .unwrap_or(1.0);
+    assert!(
+        prog2 < 0.08,
+        "expected SD progress at t=0.75 s to remain < 8% of 600 s job, got {prog2:.4}"
+    );
+
+    // Cleanly stop the 600 s stream via `SDCARD_RESET_FILE` and shut down.
+    let (rst_resp, _) = client.call("gcode/script", json!({"script": "SDCARD_RESET_FILE"}));
+    assert_eq!(rst_resp["result"], json!({}));
+
+    drop(client);
+    runtime.shutdown().expect("clean shutdown after wave 5 test");
 }

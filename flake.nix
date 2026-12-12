@@ -89,11 +89,11 @@
               args=()
               for a in "$@"; do
                 case "$a" in
-                  --target=*|-march=*) ;;
+                  --target=*|-march=*|-mfpu=*) ;;
                   *) args+=("$a") ;;
                 esac
               done
-              exec ${pkgs.zig}/bin/zig ${mode} -target arm-linux-musleabihf -mcpu=cortex_a7 "''${args[@]}" -fno-sanitize=all
+              exec ${pkgs.zig}/bin/zig ${mode} -target arm-linux-musleabihf -mcpu=cortex_a7 -mfpu=neon-vfpv4 "''${args[@]}" -fno-sanitize=all
             '';
 
           zigArmMuslCc = mkZigArmWrapper "zig-arm-musl-cc" "cc";
@@ -200,7 +200,7 @@
                   -- -C target-cpu=cortex-a7 -C relocation-model=pic
                 zig cc \
                   -target arm-linux-gnueabihf.2.28 \
-                  -mcpu=cortex_a7 \
+                  -mcpu=cortex_a7 -mfpu=neon-vfpv4 \
                   -O3 -shared -fPIC \
                   -Wl,-s -Wl,--gc-sections \
                   -Wl,--version-script="$lib/exports.map" \

@@ -21,18 +21,23 @@ pub fn apply_triplet_min(src: &[f64], dst: &mut [f64]) {
         dst[..n].copy_from_slice(src);
         return;
     }
-    for i in 0..(n - 2) {
-        let a0 = m_fabs(src[i]);
-        let a1 = m_fabs(src[i + 1]);
-        let a2 = m_fabs(src[i + 2]);
-        let min_offset = if a0 <= a1 && a0 <= a2 {
-            0
+    let mut s0 = src[0];
+    let mut s1 = src[1];
+    let mut a0 = m_fabs(s0);
+    let mut a1 = m_fabs(s1);
+    for (out_slot, &s2) in dst[..(n - 2)].iter_mut().zip(src[2..n].iter()) {
+        let a2 = m_fabs(s2);
+        *out_slot = if a0 <= a1 && a0 <= a2 {
+            s0
         } else if a1 <= a2 {
-            1
+            s1
         } else {
-            2
+            s2
         };
-        dst[i] = src[i + min_offset];
+        s0 = s1;
+        a0 = a1;
+        s1 = s2;
+        a1 = a2;
     }
     dst[n - 2] = src[n - 2];
     dst[n - 1] = src[n - 1];
@@ -120,15 +125,47 @@ fn finalize_channels(
     let len0 = ch_slices[0].len();
     let start0 = len0.saturating_sub(cut_len);
     let out_len = len0 - start0;
-    for k in 0..out_len {
-        let idx = start0 + k;
-        let mut sum = 0.0;
-        for ch in ch_slices.iter().take(s_count) {
-            if idx < ch.len() {
-                sum += m_fabs(ch[idx]);
+    let all_cover = ch_slices[..s_count].iter().all(|c| c.len() >= len0);
+    if all_cover {
+        let dst = &mut out_vals[..out_len];
+        match s_count {
+            4 => {
+                let c0 = &ch_slices[0][start0..len0];
+                let c1 = &ch_slices[1][start0..len0];
+                let c2 = &ch_slices[2][start0..len0];
+                let c3 = &ch_slices[3][start0..len0];
+                for k in 0..out_len {
+                    dst[k] = m_fabs(c0[k]) + m_fabs(c1[k]) + m_fabs(c2[k]) + m_fabs(c3[k]);
+                }
+            }
+            1 => {
+                let c0 = &ch_slices[0][start0..len0];
+                for k in 0..out_len {
+                    dst[k] = m_fabs(c0[k]);
+                }
+            }
+            _ => {
+                for k in 0..out_len {
+                    let idx = start0 + k;
+                    let mut sum = 0.0;
+                    for ch in ch_slices.iter().take(s_count) {
+                        sum += m_fabs(ch[idx]);
+                    }
+                    dst[k] = sum;
+                }
             }
         }
-        out_vals[k] = sum;
+    } else {
+        for k in 0..out_len {
+            let idx = start0 + k;
+            let mut sum = 0.0;
+            for ch in ch_slices.iter().take(s_count) {
+                if idx < ch.len() {
+                    sum += m_fabs(ch[idx]);
+                }
+            }
+            out_vals[k] = sum;
+        }
     }
     *out_vals_len = out_len;
 

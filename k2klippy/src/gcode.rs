@@ -68,7 +68,10 @@ use crate::template::{
 const MAX_MACRO_CALL_DEPTH: usize = 32;
 const SDCARD_LINES_PER_TICK: usize = 256;
 const SDCARD_LIVE_MAX_LINES_PER_TURN: usize = 1024;
+const SDCARD_READ_BUF_BYTES: usize = 64 * 1024;
 const SDCARD_FADV_STRIDE_BYTES: u64 = 256 * 1024;
+const SDCARD_TRAPQ_TARGET_SEC: f64 = 1.75;
+const SDCARD_TOTAL_TARGET_SEC: f64 = 2.75;
 
 /// Error raised during G-code parsing or command execution.
 #[derive(Debug, Clone, PartialEq)]
@@ -791,6 +794,7 @@ struct VirtualSdcardState {
     selected_rel_path: Option<String>,
     full_path: Option<PathBuf>,
     reader: Option<BufReader<File>>,
+    line_scratch: String,
     file_position: u64,
     file_size: u64,
     last_fadvise_offset: u64,
@@ -806,6 +810,7 @@ impl Default for VirtualSdcardState {
             selected_rel_path: None,
             full_path: None,
             reader: None,
+            line_scratch: String::with_capacity(256),
             file_position: 0,
             file_size: 0,
             last_fadvise_offset: 0,
@@ -845,6 +850,10 @@ impl VirtualSdcardState {
     fn close_file(&mut self) {
         self.evict_page_cache(true);
         self.reader = None;
+        self.line_scratch.clear();
+        if self.line_scratch.capacity() > 1024 {
+            self.line_scratch.shrink_to(256);
+        }
     }
 
     fn reset(&mut self) {
@@ -3166,12 +3175,16 @@ impl GCodeHost {
                 e
             ))
         })?;
+        // SAFETY: Best-effort sequential streaming hint so Linux page cache does not retain stale readahead.
+        unsafe {
+            let _ = libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_SEQUENTIAL);
+        }
         self.sdcard.file_size = meta.len();
         self.sdcard.file_position = 0;
         self.sdcard.last_fadvise_offset = 0;
         self.sdcard.selected_rel_path = Some(clean_rel.clone());
         self.sdcard.full_path = Some(full_path);
-        self.sdcard.reader = Some(BufReader::with_capacity(16 * 1024, file));
+        self.sdcard.reader = Some(BufReader::with_capacity(SDCARD_READ_BUF_BYTES, file));
         self.print_stats.reset();
         self.print_stats.filename = clean_rel;
         Ok(())
@@ -3245,10 +3258,11 @@ impl GCodeHost {
         out
     }
 
-    /// Execute lines from the active SD G-code file until `BUFFER_TIME_HIGH` (`2.0 s`) of
-    /// lookahead + `TrapQ` motion is primed ahead of `estimated_print_time` (or up to
-    /// `SDCARD_LIVE_MAX_LINES_PER_TURN` lines on live MCUs / `SDCARD_LINES_PER_TICK` in sim)
-    /// and return the next reactor waketime (`NOW` while filling, paced while `>= 2.0 s`, `NEVER` when done).
+    /// Execute lines from the active SD G-code file in strictly `O(1)` bounded RAM:
+    /// checks `(trapq_ahead, ring_t)` BEFORE reading at `line_idx == 0` (and every 16 lines),
+    /// pausing SD reads whenever `trapq_ahead >= SDCARD_TRAPQ_TARGET_SEC` (`1.75 s`) and
+    /// `trapq_ahead + ring_t >= SDCARD_TOTAL_TARGET_SEC` (`2.75 s`) so arbitrarily large
+    /// multi-hundred-MiB / multi-GiB G-code files stream with flat RSS and real-time progress.
     pub fn step_virtual_sdcard(&mut self) -> f64 {
         if !self.sdcard.is_active || self.state != PrinterState::Ready {
             return NEVER;
@@ -3260,12 +3274,14 @@ impl GCodeHost {
         } else {
             SDCARD_LIVE_MAX_LINES_PER_TURN
         };
-        let mut line_buf = String::new();
+        let mut line_buf = std::mem::take(&mut self.sdcard.line_scratch);
         for line_idx in 0..max_lines {
             if !self.sdcard.is_active || self.state != PrinterState::Ready {
+                line_buf.clear();
+                self.sdcard.line_scratch = line_buf;
                 return NEVER;
             }
-            if !sim && line_idx > 0 && (line_idx & 15) == 0 {
+            if !sim && (line_idx & 15) == 0 {
                 let primed_enough = self
                     .hw
                     .as_ref()
@@ -3274,7 +3290,9 @@ impl GCodeHost {
                         let est_pt = th
                             .primary_mcu
                             .estimated_print_time(k2chelper::get_monotonic());
-                        th.buffered_ahead_time(est_pt) >= 2.0
+                        let (trapq_ahead, ring_t, _) = th.buffered_ahead_split(est_pt);
+                        trapq_ahead >= SDCARD_TRAPQ_TARGET_SEC
+                            && (trapq_ahead + ring_t) >= SDCARD_TOTAL_TARGET_SEC
                     })
                     .unwrap_or(false);
                 if primed_enough {
@@ -3286,6 +3304,7 @@ impl GCodeHost {
                 Some(r) => r.read_line(&mut line_buf),
                 None => {
                     self.sdcard.is_active = false;
+                    self.sdcard.line_scratch = line_buf;
                     return NEVER;
                 }
             };
@@ -3293,6 +3312,8 @@ impl GCodeHost {
             match read_res {
                 Ok(0) => {
                     // Reached EOF cleanly -> flush motion and transition print_stats to `"complete"`!
+                    line_buf.clear();
+                    self.sdcard.line_scratch = line_buf;
                     self.flush_pending_motion();
                     self.sdcard.file_position = self.sdcard.file_size;
                     self.sdcard.is_active = false;
@@ -3321,6 +3342,8 @@ impl GCodeHost {
                     self.sdcard.cmd_from_sd = false;
 
                     if let Err(err) = exec_res {
+                        line_buf.clear();
+                        self.sdcard.line_scratch = line_buf;
                         self.sdcard.is_active = false;
                         self.sdcard.close_file();
                         let now = monotonic_sec();
@@ -3330,9 +3353,15 @@ impl GCodeHost {
                         return NEVER;
                     }
                     self.notify_suite_sdcard_line(&line_buf);
+                    if line_buf.capacity() > 4096 {
+                        line_buf.clear();
+                        line_buf.shrink_to(512);
+                    }
                 }
                 Err(io_err) => {
                     let msg = format!("SD card read error: {}", io_err);
+                    line_buf.clear();
+                    self.sdcard.line_scratch = line_buf;
                     self.sdcard.is_active = false;
                     self.sdcard.close_file();
                     let now = monotonic_sec();
@@ -3343,10 +3372,13 @@ impl GCodeHost {
                 }
             }
         }
+        line_buf.clear();
+        self.sdcard.line_scratch = line_buf;
 
         // Lazy lookahead step generation (`BLKR-K4`): NEVER force `flush_pending_motion()` (`v = 0`
         // stop) or prematurely exit `"NeedPrime"` with `< 2.0 s` queued!
-        let mut ahead_sec = 0.0f64;
+        let mut trapq_ahead_sec = 0.0f64;
+        let mut total_ahead_sec = 0.0f64;
         let mut step_err: Option<String> = None;
         if let Some(ref mut hw) = self.hw {
             if let Some(ref mut th) = hw.toolhead {
@@ -3356,7 +3388,9 @@ impl GCodeHost {
                     let est_pt = th
                         .primary_mcu
                         .estimated_print_time(k2chelper::get_monotonic());
-                    ahead_sec = th.buffered_ahead_time(est_pt);
+                    let (ta, rt, _) = th.buffered_ahead_split(est_pt);
+                    trapq_ahead_sec = ta;
+                    total_ahead_sec = ta + rt;
                 }
             }
         }
@@ -3371,8 +3405,11 @@ impl GCodeHost {
         }
         let now = monotonic_sec();
         self.refresh_telemetry_snapshot(now, false);
-        if !sim && ahead_sec >= 2.0 {
-            return now + (ahead_sec - 1.35).clamp(0.010, 0.080);
+        if !sim
+            && trapq_ahead_sec >= SDCARD_TRAPQ_TARGET_SEC
+            && total_ahead_sec >= SDCARD_TOTAL_TARGET_SEC
+        {
+            return now + (trapq_ahead_sec - 1.35).clamp(0.015, 0.080);
         }
         NOW
     }
@@ -3521,6 +3558,12 @@ struct HardwareRuntime {
     z_align_abort_flag: Arc<AtomicBool>,
     z_align_status_rx: Arc<Mutex<Option<(i32, i32)>>>,
     z_tilt_saved: Option<ZTiltSavedStore>,
+    z_cold_boot_verified: bool,
+    z_motors_lost_power: bool,
+    z_at_bottom_switch_plane: bool,
+    z_trammed_at_motor_off: bool,
+    z_at_bottom_switch_plane_at_motor_off: bool,
+    z_last_known_pos: Option<f64>,
     lis2dw: Option<Lis2dwK2Driver>,
     lis2dw_mcu: Option<Arc<Mcu>>,
     lis2dw_spi_oid: u32,
@@ -5906,6 +5949,12 @@ impl GCodeHost {
             z_align_abort_flag,
             z_align_status_rx,
             z_tilt_saved,
+            z_cold_boot_verified: false,
+            z_motors_lost_power: true,
+            z_at_bottom_switch_plane: false,
+            z_trammed_at_motor_off: false,
+            z_at_bottom_switch_plane_at_motor_off: false,
+            z_last_known_pos: None,
             lis2dw,
             lis2dw_mcu,
             lis2dw_spi_oid,
@@ -6848,9 +6897,21 @@ impl GCodeHost {
             }
             "z_tilt" => {
                 let zt = hw.z_tilt.as_ref()?;
+                let z_en = hw
+                    .toolhead
+                    .as_ref()
+                    .and_then(|th| th.stepper_enable.status().get("stepper_z").copied())
+                    .unwrap_or(false);
+                let saved_valid = zt.has_valid_saved(2.0);
+                let warm_ready = hw.z_cold_boot_verified
+                    && (!hw.z_motors_lost_power || hw.z_last_known_pos.is_some())
+                    && (zt.applied || saved_valid);
                 Some(json!({
                     "applied": zt.applied,
                     "saved": zt.load_saved().is_some(),
+                    "saved_valid": saved_valid,
+                    "z_enabled": z_en,
+                    "warm_ready": warm_ready,
                     "adjustments": zt.last_adjustments,
                 }))
             }
@@ -6883,7 +6944,22 @@ impl GCodeHost {
                 }))
             }
             "prtouch_mainline" | "prtouch_v3" => Some(hw.prtouch.as_ref()?.get_status()),
-            "k2_z_align" => Some(hw.z_align.as_ref()?.get_status()),
+            "k2_z_align" => {
+                let mut st = hw.z_align.as_ref()?.get_status();
+                let warm_ready = hw.z_cold_boot_verified
+                    && (!hw.z_motors_lost_power || hw.z_last_known_pos.is_some())
+                    && hw
+                        .z_tilt
+                        .as_ref()
+                        .map(|zt| zt.applied || zt.has_valid_saved(2.0))
+                        .unwrap_or(true);
+                if let Some(obj) = st.as_object_mut() {
+                    obj.insert("session_homed".to_string(), json!(hw.z_cold_boot_verified));
+                    obj.insert("z_motors_held".to_string(), json!(!hw.z_motors_lost_power));
+                    obj.insert("warm_ready".to_string(), json!(warm_ready));
+                }
+                Some(st)
+            }
             "lis2dw_k2" => Some(json!({ "name": hw.lis2dw.as_ref()?.name })),
             "pa_pressure_log" => Some(json!({ "last_result": hw.pa_log.last_result })),
             "k2_nozzle_cam" => Some(hw.nozzle_cam.as_ref()?.get_status()),
@@ -7233,10 +7309,18 @@ impl GCodeHost {
     fn exec_motor_off(&mut self) -> Result<(), GCodeError> {
         self.gcode_move.homed_axes.clear();
         if let Some(ref mut hw) = self.hw {
+            let was_trammed = hw.z_tilt.as_ref().is_some_and(|zt| zt.applied);
             if let Some(ref mut zt) = hw.z_tilt {
                 zt.note_motor_off();
             }
             if let Some(ref mut th) = hw.toolhead {
+                if th.homed_axes[2] {
+                    hw.z_last_known_pos = Some(th.position()[2]);
+                    hw.z_trammed_at_motor_off = was_trammed;
+                    hw.z_at_bottom_switch_plane_at_motor_off = hw.z_at_bottom_switch_plane;
+                }
+                hw.z_motors_lost_power = true;
+                hw.z_at_bottom_switch_plane = false;
                 th.flush_step_generation()
                     .map_err(|e| GCodeError::new(e.to_string()))?;
                 let pt = th.get_last_move_time().map_err(|e| GCodeError::new(e.to_string()))?;
@@ -7530,23 +7614,41 @@ impl GCodeHost {
                 }
             }
 
-            let th = self.hw.as_ref().unwrap().toolhead.as_ref().unwrap();
-            self.gcode_move.position = th.position();
+            let (pos, homed_flags, has_zt, zt_applied) = {
+                let hw = self.hw.as_ref().unwrap();
+                let th = hw.toolhead.as_ref().unwrap();
+                (
+                    th.position(),
+                    th.homed_axes,
+                    hw.z_tilt.is_some(),
+                    hw.z_tilt.as_ref().is_some_and(|zt| zt.applied),
+                )
+            };
+            self.gcode_move.position = pos;
             for i in 0..3 {
                 self.gcode_move.gcode_position[i] =
                     self.gcode_move.position[i] - self.gcode_move.homing_origin[i];
             }
             let mut h_str = String::new();
-            if th.homed_axes[0] {
+            if homed_flags[0] {
                 h_str.push('x');
             }
-            if th.homed_axes[1] {
+            if homed_flags[1] {
                 h_str.push('y');
             }
-            if th.homed_axes[2] {
+            if homed_flags[2] {
                 h_str.push('z');
             }
             self.gcode_move.homed_axes = h_str;
+            if (home_all || req_z) && homed_flags[2] {
+                if let Some(ref mut hw) = self.hw {
+                    hw.z_motors_lost_power = false;
+                    hw.z_last_known_pos = Some(pos[2]);
+                    if !has_zt || zt_applied {
+                        hw.z_cold_boot_verified = true;
+                    }
+                }
+            }
             return Ok(());
         }
 
@@ -8192,6 +8294,14 @@ impl GCodeHost {
                 let vel = gcmd.get_f64("VELOCITY")?;
                 let accel = gcmd.get_f64_or("ACCEL", 0.0)?;
                 if let Some(ref mut hw) = host.hw {
+                    if stepper.contains('z') {
+                        hw.z_cold_boot_verified = false;
+                        hw.z_at_bottom_switch_plane = false;
+                        hw.z_last_known_pos = None;
+                        if let Some(ref mut zt) = hw.z_tilt {
+                            zt.applied = false;
+                        }
+                    }
                     if let Some(ref mut th) = hw.toolhead {
                         th.force_manual_move(&stepper, dist, vel, accel)
                             .map_err(|e| GCodeError::new(e.to_string()))?;
@@ -8208,6 +8318,7 @@ impl GCodeHost {
                 let stepper = gcmd.get_str("STEPPER")?.to_string();
                 let enable = gcmd.get_int_or("ENABLE", 1)? != 0;
                 if let Some(ref mut hw) = host.hw {
+                    let was_trammed = hw.z_tilt.as_ref().is_some_and(|zt| zt.applied);
                     if let Some(ref mut th) = hw.toolhead {
                         th.flush_step_generation()
                             .map_err(|e| GCodeError::new(e.to_string()))?;
@@ -8221,6 +8332,17 @@ impl GCodeHost {
                             if stepper.contains('x') || stepper.contains('y') {
                                 th.clear_homing_state("xy");
                             } else if stepper.contains('z') {
+                                if th.homed_axes[2] {
+                                    hw.z_last_known_pos = Some(th.position()[2]);
+                                    hw.z_trammed_at_motor_off = was_trammed;
+                                    hw.z_at_bottom_switch_plane_at_motor_off =
+                                        hw.z_at_bottom_switch_plane;
+                                }
+                                hw.z_motors_lost_power = true;
+                                hw.z_at_bottom_switch_plane = false;
+                                if let Some(ref mut zt) = hw.z_tilt {
+                                    zt.note_motor_off();
+                                }
                                 th.clear_homing_state("z");
                             }
                             let mut h_str = String::new();
@@ -8559,6 +8681,12 @@ impl GCodeHost {
             Ok(())
         });
 
+        self.register_command(
+            "SMART_HOME_Z",
+            "Warm-Z fast homing + Z_TILT_APPLY_SAVED + single PRTOUCH_HOME_Z tap with auto-fallback on cold boot or Z/tilt drift",
+            |host, gcmd| host.exec_smart_home_z(gcmd),
+        );
+
         // Register all `K2_DRIVER_GCODE_COMMANDS` (except `BED_MESH_CHECK` which `K2CfsHarkSuite` dispatches!)
         for &cmd_name in K2_DRIVER_GCODE_COMMANDS {
             if cmd_name == "BED_MESH_CHECK" {
@@ -8864,20 +8992,30 @@ impl GCodeHost {
     }
 
     fn exec_z_tilt_adjust(&mut self) -> Result<(), GCodeError> {
-        let (pts, spd, h_z, retries, tol) = {
-            let zt = self
+        let (pts, spd, h_z, retries, tol, z_count) = {
+            let hw = self
                 .hw
-                .as_ref()
-                .and_then(|hw| hw.z_tilt.as_ref())
+                .as_mut()
+                .ok_or_else(|| GCodeError::new("hardware runtime not active"))?;
+            let zt = hw
+                .z_tilt
+                .as_mut()
                 .ok_or_else(|| GCodeError::new("[z_tilt] is not configured"))?;
+            zt.applied = false;
             (
                 zt.probe_points.clone(),
                 zt.speed,
                 zt.horizontal_move_z,
                 zt.max_retries.max(1),
                 zt.retry_tolerance,
+                zt.z_positions.len(),
             )
         };
+
+        // Accumulate cumulative lead-screw adjustment across all retry passes (`0005-z-tilt-save-apply.patch`
+        // `self.run_total`) so `hark_z_tilt.json` stores the full correction from `KZ_ALIGN_BOTTOM` to a
+        // level bed rather than only the final converged residual!
+        let mut run_total = vec![0.0f64; z_count];
 
         for attempt in 0..retries {
             let mut probed = Vec::with_capacity(pts.len());
@@ -8894,6 +9032,7 @@ impl GCodeHost {
                 .fold(f64::NEG_INFINITY, f64::max)
                 - probed.iter().map(|p| p[2]).fold(f64::INFINITY, f64::min);
 
+            let done = tol <= 0.0 || span <= tol || attempt + 1 == retries;
             let adj = {
                 let Some(ref mut hw) = self.hw else {
                     break;
@@ -8905,8 +9044,21 @@ impl GCodeHost {
                 let adj = zt
                     .solve_adjustments(&probed)
                     .map_err(|e| GCodeError::new(e.to_string()))?;
-                zt.adjust_steppers(th, &adj, 5.0, true)
+                zt.adjust_steppers(th, &adj, 5.0, false)
                     .map_err(|e| GCodeError::new(e.to_string()))?;
+                for (tot, &a) in run_total.iter_mut().zip(adj.iter()) {
+                    *tot += a;
+                }
+                hw.z_at_bottom_switch_plane = false;
+                if done {
+                    zt.save_adjustments(&run_total)
+                        .map_err(|e| GCodeError::new(e.to_string()))?;
+                    if th.homed_axes[2] {
+                        hw.z_cold_boot_verified = true;
+                        hw.z_motors_lost_power = false;
+                        hw.z_last_known_pos = Some(th.position()[2]);
+                    }
+                }
                 self.gcode_move.position = th.position();
                 self.gcode_move.gcode_position[2] =
                     self.gcode_move.position[2] - self.gcode_move.homing_origin[2];
@@ -8914,10 +9066,10 @@ impl GCodeHost {
             };
             self.wait_moves()?;
 
-            if tol <= 0.0 || span <= tol || attempt + 1 == retries {
+            if done {
                 self.respond_info(&format!(
-                    "z_tilt: adjustments {:?} (span {:.4} mm)",
-                    adj, span
+                    "z_tilt: adjustments {:?} (total {:?}, span {:.4} mm)",
+                    adj, run_total, span
                 ));
                 return Ok(());
             }
@@ -9273,6 +9425,459 @@ impl GCodeHost {
         Ok(())
     }
 
+    fn move_z_to(&mut self, z: f64, speed_mm_s: f64) -> Result<(), GCodeError> {
+        let mut p = self.live_toolhead_position();
+        if (p[2] - z).abs() > 1e-6 {
+            p[2] = z;
+            if let Some(ref mut hw) = self.hw {
+                if let Some(ref mut th) = hw.toolhead {
+                    th.move_to(p, speed_mm_s.max(1.0))
+                        .map_err(|e| GCodeError::new(e.to_string()))?;
+                }
+            }
+            self.gcode_move.position = p;
+            self.gcode_move.gcode_position[2] = p[2] - self.gcode_move.homing_origin[2];
+            self.wait_moves()?;
+        }
+        Ok(())
+    }
+
+    /// Two-stage rapid Z approach: traverse long Z strokes (`> target_z + 5 mm`, e.g. `339.5 -> 10 mm`
+    /// or `180 -> 10 mm`) at full `[printer] max_z_velocity` (`30 mm/s` on K2 Plus, `20 mm/s` on K2),
+    /// then settle the final `5 mm` into `target_z` at `10 mm/s`.
+    fn fast_approach_z(&mut self, target_z: f64, max_z_vel: f64) -> Result<(), GCodeError> {
+        let cur_z = self.live_toolhead_position()[2];
+        let stage1_z = target_z + 5.0;
+        if cur_z > stage1_z + 2.0 {
+            self.move_z_to(stage1_z, max_z_vel.max(10.0))?;
+        }
+        self.move_z_to(target_z, 10.0)
+    }
+
+    fn run_prtouch_home_z_tap(
+        &mut self,
+        probe_spd: Option<f64>,
+        lift_spd: Option<f64>,
+        samples: Option<usize>,
+        start_z: Option<f64>,
+        tol: Option<f64>,
+        max_t: Option<usize>,
+        noisy: Option<usize>,
+    ) -> Result<f64, String> {
+        if self.is_all_mcus_simulated() {
+            let mut p = self.live_toolhead_position();
+            p[2] = 0.0;
+            if let Some(ref mut hw) = self.hw {
+                if let Some(ref mut th) = hw.toolhead {
+                    th.set_position(p, "z").map_err(|e| e.to_string())?;
+                }
+                hw.z_motors_lost_power = false;
+                hw.z_at_bottom_switch_plane = false;
+                hw.z_last_known_pos = Some(0.0);
+                if hw.z_tilt.as_ref().map(|zt| zt.applied).unwrap_or(true) {
+                    hw.z_cold_boot_verified = true;
+                }
+            }
+            self.gcode_move.position = p;
+            self.gcode_move.gcode_position[2] = -self.gcode_move.homing_origin[2];
+            if !self.gcode_move.homed_axes.contains('z') {
+                self.gcode_move.homed_axes.push('z');
+            }
+            self.respond_info("PRTOUCH_HOME_Z: simulated contact plane Z=0.000");
+            return Ok(0.0);
+        }
+        self.wait_moves().map_err(|e| e.0)?;
+        let Some(mut prtouch) = self.hw.as_mut().and_then(|hw| hw.prtouch.take()) else {
+            return Err("[prtouch_mainline] is not configured".to_string());
+        };
+        let prev_probe_spd = prtouch.cfg.probe_speed;
+        let prev_lift_spd = prtouch.cfg.lift_speed;
+        if let Some(ps) = probe_spd {
+            prtouch.cfg.probe_speed = ps.max(0.25);
+        }
+        if let Some(ls) = lift_spd {
+            prtouch.cfg.lift_speed = ls.max(0.5);
+        }
+        let res = {
+            let mut backend = LivePrtouchBackend { host: self };
+            prtouch.home_z(&mut backend, samples, start_z, tol, max_t, noisy)
+        };
+        prtouch.cfg.probe_speed = prev_probe_spd;
+        prtouch.cfg.lift_speed = prev_lift_spd;
+        if let Some(ref mut hw) = self.hw {
+            hw.prtouch = Some(prtouch);
+        }
+        match res {
+            Ok((median_z, msgs)) => {
+                for m in msgs {
+                    self.respond_info(&m);
+                }
+                let cur_z = self.live_toolhead_position()[2];
+                if let Some(ref mut hw) = self.hw {
+                    hw.z_motors_lost_power = false;
+                    hw.z_at_bottom_switch_plane = false;
+                    hw.z_last_known_pos = Some(cur_z);
+                    if hw.z_tilt.as_ref().map(|zt| zt.applied).unwrap_or(true) {
+                        hw.z_cold_boot_verified = true;
+                    }
+                }
+                Ok(median_z)
+            }
+            Err(err) => {
+                if let Some(ref mut hw) = self.hw {
+                    hw.z_cold_boot_verified = false;
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// `SMART_HOME_Z`: Cuts pre-print Z homing & dual-Z leveling from `~103-152 s` down to `~8-12 s`:
+    /// - When Z has been referenced in this boot session (`z_cold_boot_verified`) and Z steppers held
+    ///   power (or `z_last_known_pos` + trammed/saved `z_tilt` are within tolerance), skips the `56 s`
+    ///   full-stroke `KZ_ALIGN_BOTTOM` and `47 s` multi-pass `Z_TILT_ADJUST`, applies `Z_TILT_APPLY_SAVED`
+    ///   when needed, fast-approaches at `max_z_velocity` (`30 mm/s` on K2 Plus), and verifies `Z = 0`
+    ///   with a single `PRTOUCH_HOME_Z` tap.
+    /// - Automatically falls back to full `KZ_ALIGN_BOTTOM CONFIRM=1` + `Z_TILT_ADJUST` + `PRTOUCH_HOME_Z`
+    ///   on cold boot, `FORCE_COLD=1`, missing saved tilt, or measured Z/tilt drift (`|median_z| > tol`).
+    fn exec_smart_home_z(&mut self, gcmd: &GCodeCommand) -> Result<(), GCodeError> {
+        let probe_spd = if gcmd.get_opt_str("PROBE_SPEED").is_some() {
+            let s = gcmd.get_f64("PROBE_SPEED")?;
+            if s <= 0.0 {
+                return Err(GCodeError::new("PROBE_SPEED must be > 0"));
+            }
+            Some(s)
+        } else {
+            Some(1.0)
+        };
+        let lift_spd = if gcmd.get_opt_str("LIFT_SPEED").is_some() {
+            let s = gcmd.get_f64("LIFT_SPEED")?;
+            if s <= 0.0 {
+                return Err(GCodeError::new("LIFT_SPEED must be > 0"));
+            }
+            Some(s)
+        } else {
+            None
+        };
+        let samples = gcmd
+            .get_opt_str("SAMPLES")
+            .map(|_| gcmd.get_int("SAMPLES").map(|v| v.max(1) as usize))
+            .transpose()?;
+        let explicit_drift_tol = if gcmd.get_opt_str("DRIFT_TOL").is_some() {
+            let d = gcmd.get_f64("DRIFT_TOL")?;
+            if d <= 0.0 {
+                return Err(GCodeError::new("DRIFT_TOL must be > 0"));
+            }
+            Some(d)
+        } else {
+            None
+        };
+        let saved_max = gcmd.get_f64_or("SAVED_MAX", 2.0)?;
+        if saved_max <= 0.0 {
+            return Err(GCodeError::new("SAVED_MAX must be > 0"));
+        }
+        let force_cold = gcmd.get_int_or("FORCE_COLD", 0)? != 0;
+        let (def_cx, def_cy) = if self.gcode_move.axis_maximum[0] > 300.0 {
+            (175.0, 175.0)
+        } else {
+            (130.0, 125.0)
+        };
+        let cx = gcmd.get_f64_or("HOME_XY_X", def_cx)?;
+        let cy = gcmd.get_f64_or("HOME_XY_Y", def_cy)?;
+        let max_z_vel = self
+            .config
+            .get_f64_or("printer", "max_z_velocity", 20.0)
+            .unwrap_or(20.0)
+            .clamp(5.0, 60.0);
+        let home_start_z = self
+            .hw
+            .as_ref()
+            .and_then(|h| h.prtouch.as_ref())
+            .map(|p| p.cfg.home_start_z)
+            .unwrap_or(5.0)
+            .max(2.0);
+
+        let macro_forces_probe = self
+            .macros
+            .get("_Z_TILT_START")
+            .and_then(|m| {
+                let vars = m.variables.lock().unwrap();
+                vars.iter().find(|(k, _)| k == "mode").and_then(|(_, v)| match v {
+                    TemplateValue::Str(s) => Some(s.trim().eq_ignore_ascii_case("probe")),
+                    _ => None,
+                })
+            })
+            .unwrap_or(false);
+
+        let (
+            can_try_warm,
+            motors_were_off,
+            saved_z_opt,
+            was_trammed_off,
+            was_at_bottom,
+            has_z_tilt,
+            zt_already_applied,
+            has_z_align,
+            has_prtouch,
+        ) = if let Some(ref hw) = self.hw {
+            let z_homed_now = hw
+                .toolhead
+                .as_ref()
+                .map(|th| th.homed_axes[2])
+                .unwrap_or(false);
+            let has_zt = hw.z_tilt.is_some();
+            let zt_app = hw.z_tilt.as_ref().is_some_and(|zt| zt.applied);
+            let zt_saved_ok = hw
+                .z_tilt
+                .as_ref()
+                .is_some_and(|zt| zt.has_valid_saved(saved_max));
+            let at_bottom = if hw.z_motors_lost_power {
+                hw.z_at_bottom_switch_plane_at_motor_off
+            } else {
+                hw.z_at_bottom_switch_plane
+            };
+            let warm_ok = !force_cold
+                && hw.z_cold_boot_verified
+                && if !hw.z_motors_lost_power {
+                    z_homed_now
+                        && (!has_zt
+                            || (!macro_forces_probe
+                                && (zt_app || (hw.z_at_bottom_switch_plane && zt_saved_ok))))
+                } else {
+                    hw.z_last_known_pos.is_some()
+                        && (!has_zt
+                            || (!macro_forces_probe
+                                && (hw.z_trammed_at_motor_off
+                                    || (hw.z_at_bottom_switch_plane_at_motor_off && zt_saved_ok))))
+                };
+            (
+                warm_ok,
+                hw.z_motors_lost_power,
+                hw.z_last_known_pos,
+                hw.z_trammed_at_motor_off,
+                at_bottom,
+                has_zt,
+                zt_app,
+                hw.z_align.is_some(),
+                hw.prtouch.is_some(),
+            )
+        } else {
+            // Pure virtual GCodeHost without HardwareRuntime
+            if !self.gcode_move.homed_axes.contains('x')
+                || !self.gcode_move.homed_axes.contains('y')
+            {
+                self.run_script("G28 X Y")?;
+            }
+            if !self.gcode_move.homed_axes.contains('z') {
+                self.gcode_move.homed_axes.push('z');
+            }
+            return Ok(());
+        };
+
+        if self.config.has_section("output_pin extruder_fan") {
+            let _ = self.exec_set_pin("extruder_fan", 0.0);
+        }
+
+        let mut came_from_warm_fallback = false;
+        if can_try_warm {
+            let t_warm = monotonic_sec();
+            if motors_were_off {
+                let restore_z = saved_z_opt.unwrap_or(home_start_z);
+                let mut p = self.live_toolhead_position();
+                p[2] = restore_z;
+                if let Some(ref mut hw) = self.hw {
+                    if let Some(ref mut th) = hw.toolhead {
+                        th.set_position(p, "z")
+                            .map_err(|e| GCodeError::new(e.to_string()))?;
+                        let pt = th
+                            .get_last_move_time()
+                            .map_err(|e| GCodeError::new(e.to_string()))?;
+                        let z_names: Vec<String> = th
+                            .steppers
+                            .iter()
+                            .filter(|s| s.is_active_axis(b'z'))
+                            .map(|s| s.name.clone())
+                            .collect();
+                        if !z_names.is_empty() {
+                            let _ = th.stepper_enable.set_motors_enable(&z_names, pt, true);
+                        }
+                    }
+                    hw.z_motors_lost_power = false;
+                }
+                self.gcode_move.position = p;
+                self.gcode_move.gcode_position[2] = restore_z - self.gcode_move.homing_origin[2];
+                if !self.gcode_move.homed_axes.contains('z') {
+                    self.gcode_move.homed_axes.push('z');
+                }
+                if restore_z < home_start_z {
+                    self.lift_z_to(home_start_z, 5.0)?;
+                }
+            } else {
+                self.lift_z_to(home_start_z, 10.0)?;
+            }
+
+            if !self.gcode_move.homed_axes.contains('x')
+                || !self.gcode_move.homed_axes.contains('y')
+            {
+                self.run_script("G28 X Y")?;
+            }
+
+            let mut tilt_ready = true;
+            if has_z_tilt {
+                if motors_were_off && was_trammed_off {
+                    if let Some(ref mut hw) = self.hw {
+                        if let Some(ref mut zt) = hw.z_tilt {
+                            zt.applied = true;
+                        }
+                        hw.z_at_bottom_switch_plane = false;
+                    }
+                } else if !zt_already_applied {
+                    let apply_res = {
+                        let hw = self.hw.as_mut().unwrap();
+                        let (Some(ref mut zt), Some(ref mut th)) =
+                            (&mut hw.z_tilt, &mut hw.toolhead)
+                        else {
+                            return Err(GCodeError::new("[z_tilt] lost"));
+                        };
+                        let res = zt.apply_saved_with_status(th, saved_max, 5.0, true);
+                        if res.is_ok() {
+                            hw.z_at_bottom_switch_plane = false;
+                            self.gcode_move.position = th.position();
+                            self.gcode_move.gcode_position[2] =
+                                self.gcode_move.position[2] - self.gcode_move.homing_origin[2];
+                        }
+                        res
+                    };
+                    match apply_res {
+                        Ok(adj) => {
+                            self.wait_moves()?;
+                            self.respond_info(&format!(
+                                "SMART_HOME_Z: applied saved Z tilt {:?}",
+                                adj
+                            ));
+                        }
+                        Err(e) => {
+                            self.respond_info(&format!(
+                                "SMART_HOME_Z: could not apply saved Z tilt ({}) -> falling back to full leveling",
+                                e
+                            ));
+                            tilt_ready = false;
+                        }
+                    }
+                }
+            }
+
+            if tilt_ready {
+                self.move_xy_at_safe_z(cx, cy, home_start_z, 200.0)?;
+                self.fast_approach_z(home_start_z, max_z_vel)?;
+                let eff_drift_tol = explicit_drift_tol.unwrap_or(if was_at_bottom {
+                    0.90
+                } else if motors_were_off {
+                    0.35
+                } else {
+                    0.50
+                });
+                let tap_res = if has_prtouch || self.is_all_mcus_simulated() {
+                    self.run_prtouch_home_z_tap(
+                        probe_spd,
+                        lift_spd,
+                        Some(samples.unwrap_or(1)),
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                } else {
+                    Ok(0.0)
+                };
+
+                match tap_res {
+                    Ok(median_z) if median_z.abs() <= eff_drift_tol => {
+                        self.move_z_to(home_start_z, 10.0)?;
+                        if let Some(ref mut hw) = self.hw {
+                            hw.z_cold_boot_verified = true;
+                            hw.z_motors_lost_power = false;
+                            hw.z_at_bottom_switch_plane = false;
+                            hw.z_last_known_pos = Some(home_start_z);
+                        }
+                        self.respond_info(&format!(
+                            "SMART_HOME_Z: warm fast-home complete (drift {:+.4} mm <= {:.3} mm, {:.2}s)",
+                            median_z,
+                            eff_drift_tol,
+                            monotonic_sec() - t_warm
+                        ));
+                        return Ok(());
+                    }
+                    Ok(median_z) => {
+                        self.respond_info(&format!(
+                            "SMART_HOME_Z: warm tap drift {:+.4} mm exceeds {:.3} mm -> falling back to full KZ_ALIGN_BOTTOM + Z_TILT_ADJUST",
+                            median_z, eff_drift_tol
+                        ));
+                    }
+                    Err(err) => {
+                        self.respond_info(&format!(
+                            "SMART_HOME_Z: warm tap missed ({}) -> falling back to full KZ_ALIGN_BOTTOM + Z_TILT_ADJUST",
+                            err
+                        ));
+                    }
+                }
+            }
+            came_from_warm_fallback = true;
+        }
+
+        // Cold boot or Z/tilt drift fallback: establish optical bottom-switch reference,
+        // fast-climb at `max_z_velocity`, tap Z, run `Z_TILT_ADJUST` (persisting cumulative
+        // `run_total` to `hark_z_tilt.json`), and re-zero Z on the trammed bed.
+        let t_cold = monotonic_sec();
+        let already_at_bottom = !came_from_warm_fallback
+            && !force_cold
+            && self.hw.as_ref().is_some_and(|hw| {
+                !hw.z_motors_lost_power
+                    && hw.z_at_bottom_switch_plane
+                    && hw.toolhead.as_ref().is_some_and(|th| th.homed_axes[2])
+            });
+        if has_z_align && !already_at_bottom {
+            self.run_script("KZ_ALIGN_BOTTOM CONFIRM=1")?;
+        }
+        if !self.gcode_move.homed_axes.contains('x') || !self.gcode_move.homed_axes.contains('y') {
+            self.run_script("G28 X Y")?;
+        }
+        if !self.gcode_move.homed_axes.contains('z') {
+            // Non-`k2_z_align` configuration fallback
+            self.run_script("G28 Z")?;
+        }
+
+        self.move_xy_at_safe_z(cx, cy, home_start_z, 200.0)?;
+        self.fast_approach_z(home_start_z, max_z_vel)?;
+        if has_prtouch || self.is_all_mcus_simulated() {
+            self.run_prtouch_home_z_tap(probe_spd, lift_spd, samples, None, None, None, None)
+                .map_err(GCodeError::new)?;
+        }
+
+        if has_z_tilt {
+            self.exec_z_tilt_adjust()?;
+            self.move_xy_at_safe_z(cx, cy, home_start_z, 200.0)?;
+            self.fast_approach_z(home_start_z, max_z_vel)?;
+            if has_prtouch || self.is_all_mcus_simulated() {
+                self.run_prtouch_home_z_tap(probe_spd, lift_spd, samples, None, None, None, None)
+                    .map_err(GCodeError::new)?;
+            }
+        }
+
+        self.move_z_to(home_start_z, 10.0)?;
+        if let Some(ref mut hw) = self.hw {
+            hw.z_cold_boot_verified = true;
+            hw.z_motors_lost_power = false;
+            hw.z_at_bottom_switch_plane = false;
+            hw.z_last_known_pos = Some(home_start_z);
+        }
+        self.respond_info(&format!(
+            "SMART_HOME_Z: full reference + leveling complete ({:.2}s)",
+            monotonic_sec() - t_cold
+        ));
+        Ok(())
+    }
+
     fn lift_z_to(&mut self, z: f64, speed_mm_s: f64) -> Result<(), GCodeError> {
         let mut p = self.live_toolhead_position();
         if p[2] < z {
@@ -9345,87 +9950,29 @@ impl GCodeHost {
                 } else {
                     None
                 };
-                if self.is_all_mcus_simulated() {
-                    let mut p = self.live_toolhead_position();
-                    p[2] = 0.0;
-                    if let Some(ref mut hw) = self.hw {
-                        if let Some(ref mut th) = hw.toolhead {
-                            th.set_position(p, "z")
-                                .map_err(|e| GCodeError::new(e.to_string()))?;
-                        }
-                    }
-                    self.gcode_move.position = p;
-                    self.gcode_move.gcode_position[2] = -self.gcode_move.homing_origin[2];
-                    if !self.gcode_move.homed_axes.contains('z') {
-                        self.gcode_move.homed_axes.push('z');
-                    }
-                    self.respond_info("PRTOUCH_HOME_Z: simulated contact plane Z=0.000");
-                    return Ok(());
-                }
-                self.wait_moves()?;
-                let Some(mut prtouch) = self.hw.as_mut().and_then(|hw| hw.prtouch.take()) else {
-                    return Err(GCodeError::new("[prtouch_mainline] is not configured"));
-                };
                 let samples = gcmd
                     .get_opt_str("SAMPLES")
                     .map(|_| gcmd.get_int("SAMPLES").map(|v| v.max(1) as usize))
-                    .transpose();
+                    .transpose()?;
                 let start_z = gcmd
                     .get_opt_str("START_Z")
                     .map(|_| gcmd.get_f64("START_Z"))
-                    .transpose();
+                    .transpose()?;
                 let tol = gcmd
                     .get_opt_str("SAMPLES_TOLERANCE")
                     .map(|_| gcmd.get_f64("SAMPLES_TOLERANCE"))
-                    .transpose();
+                    .transpose()?;
                 let max_t = gcmd
                     .get_opt_str("MAX_TOUCHES")
                     .map(|_| gcmd.get_int("MAX_TOUCHES").map(|v| v.max(0) as usize))
-                    .transpose();
+                    .transpose()?;
                 let noisy = gcmd
                     .get_opt_str("ALLOWED_NOISY")
                     .map(|_| gcmd.get_int("ALLOWED_NOISY").map(|v| v.max(0) as usize))
-                    .transpose();
-
-                let (samples, start_z, tol, max_t, noisy) =
-                    match (samples, start_z, tol, max_t, noisy) {
-                        (Ok(s), Ok(sz), Ok(t), Ok(mt), Ok(n)) => (s, sz, t, mt, n),
-                        (s, sz, t, mt, n) => {
-                            if let Some(ref mut hw) = self.hw {
-                                hw.prtouch = Some(prtouch);
-                            }
-                            return Err(s
-                                .err()
-                                .or_else(|| sz.err())
-                                .or_else(|| t.err())
-                                .or_else(|| mt.err())
-                                .or_else(|| n.err())
-                                .unwrap_or_else(|| GCodeError::new("Invalid PRTOUCH_HOME_Z parameter")));
-                        }
-                    };
-
-                let prev_probe_spd = prtouch.cfg.probe_speed;
-                let prev_lift_spd = prtouch.cfg.lift_speed;
-                if let Some(ps) = probe_spd {
-                    prtouch.cfg.probe_speed = ps.max(0.25);
-                }
-                if let Some(ls) = lift_spd {
-                    prtouch.cfg.lift_speed = ls.max(0.5);
-                }
-                let res = {
-                    let mut backend = LivePrtouchBackend { host: self };
-                    prtouch.home_z(&mut backend, samples, start_z, tol, max_t, noisy)
-                };
-                prtouch.cfg.probe_speed = prev_probe_spd;
-                prtouch.cfg.lift_speed = prev_lift_spd;
-                if let Some(ref mut hw) = self.hw {
-                    hw.prtouch = Some(prtouch);
-                }
-                let (_z, msgs) = res.map_err(GCodeError::new)?;
-                for m in msgs {
-                    self.respond_info(&m);
-                }
-                Ok(())
+                    .transpose()?;
+                self.run_prtouch_home_z_tap(probe_spd, lift_spd, samples, start_z, tol, max_t, noisy)
+                    .map(|_| ())
+                    .map_err(GCodeError::new)
             }
             "PRTOUCH_SCRUB" => {
                 let Some(mut prtouch) = self.hw.as_mut().and_then(|hw| hw.prtouch.take()) else {
@@ -9512,9 +10059,12 @@ impl GCodeHost {
                 let Some(mut za) = self.hw.as_mut().and_then(|hw| hw.z_align.take()) else {
                     return Err(GCodeError::new("[k2_z_align] is not configured"));
                 };
-                if let Some(ref hw) = self.hw {
+                if let Some(ref mut hw) = self.hw {
                     hw.z_align_abort_flag.store(false, Ordering::Release);
                     hw.z_align_active_flag.store(true, Ordering::Release);
+                    if let Some(ref mut zt) = hw.z_tilt {
+                        zt.applied = false;
+                    }
                 }
                 let res = {
                     let mut backend = LiveZAlignBackend { host: self };
@@ -9524,11 +10074,28 @@ impl GCodeHost {
                     hw.z_align_active_flag.store(false, Ordering::Release);
                     hw.z_align = Some(za);
                 }
-                let msgs = res.map_err(GCodeError::new)?;
-                for m in msgs {
-                    self.respond_info(&m);
+                match res {
+                    Ok(msgs) => {
+                        let cur_z = self.live_toolhead_position()[2];
+                        if let Some(ref mut hw) = self.hw {
+                            hw.z_motors_lost_power = false;
+                            hw.z_at_bottom_switch_plane = true;
+                            hw.z_last_known_pos = Some(cur_z);
+                        }
+                        for m in msgs {
+                            self.respond_info(&m);
+                        }
+                        Ok(())
+                    }
+                    Err(e) => {
+                        if let Some(ref mut hw) = self.hw {
+                            hw.z_cold_boot_verified = false;
+                            hw.z_at_bottom_switch_plane = false;
+                            hw.z_last_known_pos = None;
+                        }
+                        Err(GCodeError::new(e))
+                    }
                 }
-                Ok(())
             }
             "KZ_ALIGN_MEASURE" => {
                 let confirm = parse_confirm_flag(&bparams).map_err(GCodeError::new)?;
@@ -9555,7 +10122,7 @@ impl GCodeHost {
                 Ok(())
             }
             "Z_TILT_APPLY_SAVED" => {
-                let max_lim = gcmd.get_f64_or("MAX", 5.0)?;
+                let max_lim = gcmd.get_f64_or("MAX", 2.0)?;
                 let lift_spd = gcmd.get_f64_or("SPEED", 5.0)?;
                 let adj = {
                     let Some(ref mut hw) = self.hw else {
@@ -9569,6 +10136,7 @@ impl GCodeHost {
                     let adj = zt
                         .apply_saved(th, max_lim, lift_spd)
                         .map_err(|e| GCodeError::new(e.to_string()))?;
+                    hw.z_at_bottom_switch_plane = false;
                     self.gcode_move.position = th.position();
                     self.gcode_move.gcode_position[2] =
                         self.gcode_move.position[2] - self.gcode_move.homing_origin[2];

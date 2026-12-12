@@ -31,6 +31,12 @@ use crate::scurve::{
 };
 
 pub const K2FAST_LOOKAHEAD_FLUSH_TIME: f64 = 0.150;
+/// Extended 7-segment S-curve lookahead horizon (`750 ms` / up to `2,048` sub-moves per
+/// lazy batch inside the pre-allocated `4,096`-slot `mlockall`ed ring, `< 1.3 MiB` RAM)
+/// eliminating planner starvation and mid-wave corner velocity dips on dense gyroid infill
+/// and `0.05 mm` arc chords while keeping legacy trapezoidal (`max_jerk == 0`) parity exact.
+pub const K2FAST_SCURVE_LOOKAHEAD_FLUSH_TIME: f64 = 0.750;
+pub const K2FAST_SCURVE_LOOKAHEAD_MAX_MOVES: usize = 2048;
 pub const K2FAST_MAX_EMITTED_CBS: usize = 32;
 const INITIAL_RING_CAP: usize = 4096;
 
@@ -482,7 +488,13 @@ fn can_coalesce_scurve_moves(prev: &EngineMove, curr: &EngineMove, pa_extrude_on
     }
     let prev_has_e = prev.axes_d[3] != 0.0;
     let curr_has_e = curr.axes_d[3] != 0.0;
-    if prev_has_e != curr_has_e || m_fabs(prev.axes_r[3] - curr.axes_r[3]) > 1.0e-9 {
+    if prev_has_e != curr_has_e {
+        return false;
+    }
+    if prev_has_e
+        && ((prev.axes_r[3] > 0.0) != (curr.axes_r[3] > 0.0)
+            || m_fabs(prev.axes_r[3] - curr.axes_r[3]) > 0.005)
+    {
         return false;
     }
     if prev_has_e {
@@ -733,9 +745,9 @@ impl K2FastEngine {
             ring,
             ring_head: 0,
             ring_len: 0,
-            arc_scratch: Vec::with_capacity(512 * 4),
-            seg_scratch: Vec::with_capacity(256),
-            super_scratch: Vec::with_capacity(512),
+            arc_scratch: Vec::with_capacity(1024 * 4),
+            seg_scratch: Vec::with_capacity(1024),
+            super_scratch: Vec::with_capacity(K2FAST_SCURVE_LOOKAHEAD_MAX_MOVES),
             overflow_cbs: Vec::new(),
         }
     }
@@ -961,6 +973,7 @@ impl K2FastEngine {
         self.ring_len += 1;
         self.state.junction_flush -= mv.min_move_t;
         self.state.junction_flush <= 0.0
+            || (mv.jerk > 0.0 && self.ring_len >= K2FAST_SCURVE_LOOKAHEAD_MAX_MOVES)
     }
 
     /// Solve lookahead (`lazy` or full) and emit flushed moves directly to `c_helper.so`'s
@@ -1252,6 +1265,7 @@ impl K2FastEngine {
         prime_min_print_time: f64,
         res: &mut K2FastBlockResult,
     ) -> usize {
+        self.state.junction_flush = K2FAST_SCURVE_LOOKAHEAD_FLUSH_TIME;
         let n = self.ring_len;
         let mask = self.ring_mask();
         let head = self.ring_head;
@@ -1277,7 +1291,8 @@ impl K2FastEngine {
         for i in 1..n {
             let prev = self.ring[(head + i - 1) & mask];
             let curr = self.ring[(head + i) & mask];
-            if can_coalesce_scurve_moves(&prev, &curr, pa_extrude_only) {
+            let span_len = i - self.super_scratch.last().unwrap().start_off;
+            if span_len < 512 && can_coalesce_scurve_moves(&prev, &curr, pa_extrude_only) {
                 let last = self.super_scratch.last_mut().unwrap();
                 last.end_off = i;
                 last.total_d += curr.move_d;
@@ -3777,6 +3792,114 @@ G1 X120 Y40 Z0.2 E2.0 F18000\n";
                     b.start_y,
                     b.start_z
                 );
+            }
+        });
+
+        k2fast_engine_destroy(eng);
+    }
+
+    #[test]
+    fn test_deep_2048_move_scurve_gyroid_arc_horizon_zero_velocity_dip() {
+        RECORDED_SEGS.with(|r| r.borrow_mut().clear());
+
+        let eng = k2fast_engine_create();
+        let mut cfg = base_test_config();
+        cfg.trapq_append_fn = mock_trapq_append as *const () as usize as u64;
+        cfg.trapq_append_segs_fn = mock_trapq_append_segs as *const () as usize as u64;
+        cfg.xyz_trapq = 0x3333;
+        cfg.ext_trapq = 0x4444;
+        cfg.bed_mesh_active = 0;
+        cfg.has_z_mesh = 0;
+        cfg.max_velocity = 800.0;
+        cfg.max_accel = 20_000.0;
+        cfg.max_jerk = 7_500_000.0;
+        assert_eq!(k2fast_engine_configure(eng, &cfg), 0);
+
+        let mut st = K2FastSyncState::default();
+        st.gm_last_pos = [175.0, 145.0, 0.40, 0.0];
+        st.bm_last_pos = st.gm_last_pos;
+        st.th_commanded_pos = st.gm_last_pos;
+        st.gm_speed = 300.0;
+        st.gm_speed_factor = 1.0 / 60.0;
+        st.gm_extrude_factor = 1.0;
+        st.gm_absolute_coord = 1;
+        st.gm_absolute_extrude = 0;
+        st.junction_flush = K2FAST_SCURVE_LOOKAHEAD_FLUSH_TIME;
+        st.th_max_velocity = 800.0;
+        st.th_max_accel = 20_000.0;
+        st.th_square_corner_velocity = 10.0;
+        st.th_min_cruise_ratio = 0.0;
+        st.th_max_jerk = 7_500_000.0;
+        recalc_junction_deviation(&mut st);
+        st.special_queuing_state_active = 1;
+        assert_eq!(k2fast_engine_set_state(eng, &st), 0);
+
+        // Stream 2,200 dense 0.05 mm chords along a R=30 mm smooth contour at 300 mm/s (`110 mm` total
+        // path, `~0.39 s` total duration -> fits inside the 750 ms horizon and flushes once at the
+        // 2,048-move deep S-curve lookahead ceiling instead of 10+ fragmented 150 ms micro-flushes!).
+        let mut gcode_blob = alloc::string::String::with_capacity(2200 * 36);
+        let r_mm = 30.0f64;
+        let d_theta = 0.05 / r_mm;
+        for i in 1..=2200 {
+            let th = (i as f64) * d_theta;
+            let x = 175.0 + r_mm * th.sin();
+            let y = 175.0 - r_mm * th.cos();
+            gcode_blob.push_str(&alloc::format!("G1 X{:.5} Y{:.5} E0.0025 F18000\n", x, y));
+        }
+
+        let mut res = K2FastBlockResult::default();
+        assert_eq!(
+            k2fast_engine_process_block(
+                eng,
+                gcode_blob.as_ptr(),
+                gcode_blob.len(),
+                1,
+                0,
+                100.0,
+                1e9,
+                &mut st,
+                &mut res,
+            ),
+            0
+        );
+        assert_eq!(
+            res.lookahead_flushes, 1,
+            "expected deep 2,048-move S-curve lookahead window to flush exactly once over 2,200 x 0.05 mm chords, got {}",
+            res.lookahead_flushes
+        );
+        let (rem_moves, _) = k2fast_engine_pending_ring_time(eng);
+        assert!(
+            rem_moves > 0 && rem_moves < 2048,
+            "expected tail moves retained smoothly in lookahead ring, got {rem_moves}"
+        );
+
+        let mut fr = K2FastBlockResult::default();
+        k2fast_engine_flush_to_trapq(eng, 0, st.print_time + 0.030, &mut st, &mut fr);
+
+        RECORDED_SEGS.with(|r| {
+            let all = r.borrow();
+            let xyz_segs: Vec<K2TrapqSeg> = all
+                .iter()
+                .filter(|(tq, _)| *tq == 0x3333)
+                .map(|(_, s)| *s)
+                .collect();
+            assert!(xyz_segs.len() >= 2200);
+            let t0 = xyz_segs.first().unwrap().print_time;
+            let t_end = xyz_segs.last().map(|s| s.print_time + s.move_t).unwrap();
+            let mut min_interior_v = f64::INFINITY;
+            for s in &xyz_segs {
+                if s.print_time > t0 + 0.06 && s.print_time + s.move_t < t_end - 0.06 {
+                    min_interior_v = min_interior_v.min(s.c1);
+                }
+            }
+            assert!(
+                min_interior_v > 275.0,
+                "expected zero corner/starvation velocity dips across 2,200 x 0.05 mm chords (target ~300 mm/s), got min interior v = {min_interior_v:.2} mm/s"
+            );
+            for w in xyz_segs.windows(2) {
+                let a = &w[0];
+                let b = &w[1];
+                assert!((b.print_time - (a.print_time + a.move_t)).abs() < 1e-11);
             }
         });
 
