@@ -8,18 +8,21 @@ K2-OpenKlipper OS**: mainline Linux `6.18.64-k2plus` (`CONFIG_RCU_NOCB_CPU=y`,
 A/B partition — **`0` Python, `0` Bash, `0` OpenSSL, `0` `s6`/`execline`, `0` `nginx`,
 `0` `iproute2`, `0` `sqlite`**) and **`42.5 MiB`** USB OTA `.img`, powered by HelixScreen
 `v1.1.2`, internal-TLS `wpa_supplicant`, and a single **`~9.0 MiB`** fat-LTO static ARMv7
-musl multi-call binary **`k2bin`** across **12 workspace crates**: `k2init` (`PID 1`
+musl multi-call binary **`k2bin`** (`-mcpu=cortex_a7 -mfpu=neon-vfpv4`) across **12 workspace crates**: `k2init` (`PID 1`
 `s6-svscan` + `s6-svc` + `s6-svstat` + `systemctl`), `k2klippy` on isolated `CPU1`
-(`SCHED_FIFO 50/80` + `mlockall`, 7-tag/17-filter Jinja2 macro AST compiler, linking
-`k2chelper`, `k2fast` 7-segment S-curve planner, `k2prtouch`, `k2pa`, `k2vision`, and
-`k2busd` natively in-process with zero CFFI and zero subprocess forks), `k2raker`
-(Moonraker `API 1.4.0` + `.gz`-only zero-copy `sendfile(2)` Hark Mainsail on
-`:4409`/`:4408` + `/webcam/` WHEP proxy + `POSIX_FADV_DONTNEED` streaming hygiene),
-`k2cam` WebRTC, `k2busd` (`SCHED_FIFO 40` + `mlockall`), `k2gcode`, `k2pa`, and
-`k2vision`; verified across **`293` Cargo tests + `593` Python/OS/kernel/OTA reference
-unit tests + `16` ARMv7 Linux `6.18.64` QEMU Zero-Python system integration checks + live
-K2 Plus multi-bus hardware verification** with `~51.8 MiB` locked in RAM, **`~399 MiB` /
-`82.5%` RAM free**, `0` swap used, and `0` MCU retransmits).
+(`SCHED_FIFO 50/80` + `mlockall`, 7-tag/17-filter Jinja2 macro AST compiler, bounded
+`O(1)` 64 KiB `VirtualSdcard` streaming at `~36.6 MiB` flat RSS, `SMART_HOME_Z`
+`~9.8–15.0s` warm fast-homing, linking `k2chelper`, `k2fast` `2,048`-move 7-segment
+S-curve planner, `k2prtouch`, `k2pa`, `k2vision`, and `k2busd` natively in-process
+with zero CFFI and zero subprocess forks), `k2raker` (Moonraker `API 1.4.0` +
+`.gz`-only zero-copy `sendfile(2)` Hark Mainsail on **`:80`, `:4409`, `:4408`, and
+`:7126`** at `~6.1 MiB` RSS + `/webcam/` WHEP proxy + `POSIX_FADV_DONTNEED` streaming
+hygiene), `k2cam` WebRTC, `k2busd` (`SCHED_FIFO 40` + `mlockall`), `k2gcode`, `k2pa`,
+and `k2vision`; verified across **`301` Cargo tests + `593` Python/OS/kernel/OTA
+reference unit tests + `16` ARMv7 Linux `6.18.64` QEMU Zero-Python system integration
+checks + live K2 Plus heated 150-layer 3DBenchy benchmark (`21m 37.55s` vs `26m 09s+`
+Python, `27.6%` median `CPU1` load, `~387–396 MiB` / `>80%` RAM free, `0` stalls,
+`0` bus errors)**).
 Active feature parity, newly identified gaps, and verification logs are tracked
 in [PARITY-MASTER-PLAN.md](PARITY-MASTER-PLAN.md).
 
@@ -27,11 +30,11 @@ in [PARITY-MASTER-PLAN.md](PARITY-MASTER-PLAN.md).
 
 | Area | Current result |
 | --- | --- |
-| Printer host (`CPU1`) | Pure-Rust `k2klippy` (`SCHED_FIFO 50/80` + `mlockall`, Jinja2 macro AST compiler, in-process `k2chelper` + `k2fast` 7-segment S-curve planner + `k2prtouch`) |
-| Control plane (`CPU0`) | Pure-Rust `k2init` (`PID 1` supervisor) + `k2raker` (Moonraker `API 1.4.0` on `:7126` + `.gz`-only `sendfile(2)` Hark Mainsail on `:4409`/`:4408` + `/webcam/` WHEP proxy) |
+| Printer host (`CPU1`) | Pure-Rust `k2klippy` (`SCHED_FIFO 50/80` + `mlockall`, Jinja2 macro AST compiler, bounded `O(1)` 64 KiB G-code streaming, in-process `k2chelper` + `k2fast` `2,048`-move 7-segment S-curve planner + `k2prtouch`) |
+| Control plane (`CPU0`) | Pure-Rust `k2init` (`PID 1` supervisor) + `k2raker` (Moonraker `API 1.4.0` + `.gz`-only `sendfile(2)` Hark Mainsail on `:80`, `:4409`, `:4408`, and `:7126` + `/webcam/` WHEP proxy) |
 | Cold boot | Motors woken by `k2klippy` + `k2busd` (`SCHED_FIFO 40`); no stock motor init needed |
 | X/Y homing | Closed-loop stall homing with self-healing `x` `Kp` restore |
-| Z reference | `PA15` / `PA8` optical bottom switches + dual-Z alignment (`KZ_ALIGN_BOTTOM`), then strain-gauge tap |
+| Z reference & warm fast-home | `PA15` / `PA8` optical bottom switches (`KZ_ALIGN_BOTTOM`) + cumulative `Z_TILT_ADJUST` (`hark_z_tilt.json`) on cold start (`~100.4s`), then `SMART_HOME_Z` single load-cell tap (`~9.8–15.0s`, `<1 µm` repeatability) across warm prints |
 | Adaptive mesh | Validated, with in-process `K2MeshGuard` contamination guard |
 | CFS | Load, purge, unload, idle slot change, mid-print tool change, ERR8 retry, pre-loading take-up |
 | Full prints | Multiple completed jobs, including PETG functional parts, test towers, and K2 Plus runs |

@@ -8,27 +8,36 @@ The goal is one heat cycle before probing, a clean nozzle for the Z
 measurement and no ooze on the measured bed.
 
 1. **Bed heat starts** immediately; the nozzle holds at 140 °C.
-2. **`KZ_ALIGN_BOTTOM`.** The bed drives down to the PA15 optical switch
-   (Z = 263.13 on F021) and backs off 10 mm. This gives an absolute Z
-   reference on every print, whatever happened to Z before. It takes about
-   50 s.
-   **Warm start:** if the previous print finished or was cancelled
-   normally and the motors stayed on, the printer is still homed, so steps 2
-   and 3 are skipped (like stock). Z is still measured by the tap in step 6.
-   A restart, motors off (`M84`, the idle timeout), a safety-watch stop or a
-   failed start homes in full. `variable_warm_start: False` in
-   `[gcode_macro START_PRINT]` always homes in full.
-3. **`G28 X Y`** only. No Z contact yet, so a crusted nozzle cannot fake a
-   probe trigger.
-4. **CFS load and purge at print temperature over the chute** (with `TOOL`):
-   two 90 mm flush blocks with Creality's cleaning (see below). The bed heats
-   and soaks meanwhile, so no separate soak is needed.
+2. **`KZ_ALIGN_BOTTOM`.** On cold boot (or whenever Z steppers lost holding torque,
+   `M84` / idle timeout fired, or `k2_z_align.warm_ready` is false), the bed drives
+   down to the `PA15` / `PA8` optical bottom switches (`Z = 263.13` on `F021`,
+   `Z = 345.0` on `F008` K2 Plus) and backs off `10 mm`. This gives an absolute Z
+   reference on cold start in ~50–56 s.
+   **Warm start (`k2_z_align.warm_ready`):** if the previous print finished or was
+   cancelled normally and Z steppers remained continuously energized since the last
+   alignment, steps 2 and 3 are skipped automatically (`variable_warm_start: False`
+   in `[gcode_macro START_PRINT]` always forces a full cold home).
+3. **`G28 X Y`** only (on cold start). No Z contact yet, so a crusted nozzle cannot
+   fake a probe trigger.
+4. **CFS load and purge at print temperature over the chute** (with `TOOL`), or
+   external-spool prime: two 90 mm flush blocks with Creality's cleaning (see
+   below). The bed heats and soaks meanwhile, so no separate soak is needed.
 5. **`_COOL_WIPE`.** The fan comes on, the nozzle wipes on the silicone while
    cooling to 180 °C, wipes again at 140 °C, and parks.
-6. **Precise Z home**, with the bed rising to 5 mm from the bottom reference
-   and a strain-gauge tap at the bed centre. On the first print with the
-   bottom reference, the tap landed 0.064 mm from the reference's
-   prediction.
+6. **Smart Warm-Z Home & Level (`SMART_HOME_Z PROBE_SPEED=1`).** Instead of running
+   a ~103 s full-stroke `KZ_ALIGN_BOTTOM` + multi-pass `Z_TILT_ADJUST` before every
+   print, `SMART_HOME_Z` checks whether Z steppers have remained continuously held
+   and a valid cumulative `hark_z_tilt.json` differential is saved:
+   - **Warm fast path (~9.8 s from `Z = 40 mm`, ~15.0 s from `Z = 180 mm`):**
+     Reconciles `Z_TILT_APPLY_SAVED` (cumulative left/right bottom-switch offset,
+     e.g. `~0.895 mm` on K2 Plus), approaches at `max_z_velocity` (`30 mm/s`), and
+     performs a single `PRTOUCH_HOME_Z` load-cell tap at bed centre (`< 1 µm`
+     measured repeatability). If the tap drifts by more than `MAX_DRIFT` (`0.35 mm`
+     warm / `0.50 mm` saved-tilt), it automatically falls back to a full cold
+     `KZ_ALIGN_BOTTOM` + `Z_TILT_ADJUST`.
+   - **Cold fallback (~100.4 s on K2 Plus):** Runs `KZ_ALIGN_BOTTOM`, taps bed
+     centre, executes `Z_TILT_ADJUST` (`_Z_TILT_START` `variable_mode: "auto"`),
+     accumulates all retry passes into `hark_z_tilt.json`, and re-taps Z cleanly.
 7. **`NOZZLE_CLEAR`.** Tap for height left of the rear strip, scrape the
    nozzle on the strip from 180 °C with the fans on, and let it cool to
    140 °C pressed on the strip before lifting. Then go straight into the **adaptive mesh** (covering the

@@ -607,7 +607,7 @@
               pkgs.nodejs_22
             ];
             shellHook = ''
-              echo "K2-OpenKlipper Nix devShell ready (mainline 6.18.64-k2plus + Nix/s6 K2OS)."
+              echo "K2-OpenKlipper Nix devShell ready (mainline 6.18.64-k2plus + Pure-Rust Zero-Python K2OS)."
               echo "  Tests:    nix flake check '.?submodules=1'  |  nix run '.?submodules=1#qemu-test'"
               echo "  USB .img: nix build '.?submodules=1#usb-ota-img'"
               echo "  Deploy:   nix run '.?submodules=1#deploy-os' -- --host 192.168.1.194 --dry-run"

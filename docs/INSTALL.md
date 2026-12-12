@@ -1,6 +1,6 @@
 # Installing K2-OpenKlipper OS (step by step)
 
-K2-OpenKlipper OS (`k2os`) replaces Creality's closed control stack with a declarative ARMv7 Linux `6.18` LTS + SquashFS operating system running upstream Klipper, Moonraker `v0.9.3`, Hark Mainsail (`:4409` / `:4408`), **HelixScreen** on the touchscreen, native Rust closed-loop RS485 motor-bus (`k2busd`) and WebRTC camera (`k2cam`) daemons, and open strain-gauge PRTouch + CFS drivers.
+K2-OpenKlipper OS (`k2os`) replaces Creality's closed control stack with a declarative **`29.8 MiB` Zero-Python Pure-Rust** ARMv7 Linux `6.18` LTS + SquashFS operating system running pure-Rust `k2klippy` + `k2raker` (Moonraker `API 1.4.0`), Hark Mainsail (`:80` / `:4409` / `:4408`), **HelixScreen `v1.1.2`** on the touchscreen, native Rust closed-loop RS485 motor-bus (`k2busd`) and WebRTC camera (`k2cam`) daemons, and open strain-gauge PRTouch + CFS drivers.
 
 It flashes **strictly into the inactive A/B eMMC slot** (`bootB`/`rootfsB` or `bootA`/`rootfsA`):
 - Your existing Creality OS slot is **never overwritten** and remains intact as U-Boot `boot_safe` for a one-command rollback.
@@ -24,11 +24,11 @@ It flashes **strictly into the inactive A/B eMMC slot** (`bootB`/`rootfsB` or `b
    Plug the USB stick into the printer while idle on stock Creality OS (`1.1.7.0` or `1.1.8.0`). Tap **Upgrade** when the firmware dialog appears on the touchscreen.
    - Stock `swupdate` writes the mainline `6.18.64-k2plus` kernel and K2OS SquashFS (including HelixScreen) into the inactive A/B slot, harvests the printer's factory Broadcom Wi-Fi firmware and board identity, migrates your Wi-Fi/SSH/password/timezone into `/overlay/k2os/upper` (leaving stock `/overlay/upper` untouched), sets `boot_safe` to your untouched stock slot, and reboots.
 4. **Open Mainsail:**
-   After reboot (~25 seconds), **HelixScreen** appears on the touchscreen and **Hark Mainsail** is live at:
+   After reboot (~10–15 seconds), **HelixScreen** appears on the touchscreen and **Hark Mainsail** is live directly at:
    ```
-   http://PRINTER-IP:4409/
+   http://PRINTER-IP/
    ```
-   (Port `:4408` also serves Hark Mainsail.)
+   (Ports `:4409` and `:4408` also serve Hark Mainsail, and `:7126` serves Moonraker `API 1.4.0`.)
 
 ---
 

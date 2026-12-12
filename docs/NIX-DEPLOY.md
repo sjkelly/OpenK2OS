@@ -6,41 +6,46 @@ This repository builds, cross-compiles, tests, and deploys K2-OpenKlipper OS (`k
 
 ## Repository Architecture
 
-- `upstream/klipper` — pinned upstream Klipper submodule (`d7cea5bb`)
-- `upstream/mainsail` — pinned Hark K2 Mainsail submodule (`v2.18.2-hark.3`), built from source via `buildNpmPackage`
-- `patches/klipper/` — minimal zero-fuzz numbered patch queue applied by `tools/assemble.py`
-- `k2-extras/` — K2/Hark-specific Klipper extra modules overlaid into `klippy/extras/` during assembly
-- `Cargo.toml` / `Cargo.lock` — unified Rust workspace cross-compiled in a single derivation (`k2-bins`) into 4 static ARMv7 Cortex-A7 musl binaries via `oxalica/rust-overlay` + `zig cc`:
-  - `k2cam/` — V4L2 H.264 → WebRTC (WHEP) camera daemon (`str0m` + `dimpl`)
-  - `k2pa/` — pressure-advance calibration math (`k2pa cal-run`, step-response / overshoot fits) so `klippy` never imports NumPy or forks for PA analysis
-  - `k2busd/` — RS485 motor-bus daemon owning `/dev/ttyS5` (CRC8 framing, retries, `bus_errors`), serving `k2_motor_bus` over `/var/run/k2busd.sock`; `k2busd ctl stats|ping|xfer` for live inspection
-  - `k2vision/` — nozzle-camera capture & optical calibration CLI (PA, flow ratio, focus, offset)
-- `kernel/` (`sun8i-t113i-creality-k2plus.dts`, `k2plus.config`, `mkbootimg.py`), `patches/kernel/` (`cpux` PLL bypass, `pwm-sun20i`, and `brcmfmac` BCM43456 VHT40 cap), & `nix/kernel-k2plus.nix` — cross-compiled monolithic mainline Linux `6.18.64-k2plus` LTS kernel (LZ4, `1200 MHz` DVFS, PWM5 backlight, `RTL8201F` warm-reboot reset timing, `sun8i-ce` crypto, dual-NIC policy routing, BBR + `fq`, WireGuard) compiled once and packaged into both `boot-slotA.img` (`root=/dev/mmcblk0p6`) and `boot-slotB.img` (`root=/dev/mmcblk0p7`)
-- `os/` (`init`, `src/systemctl.c`, `bin/`, `etc/`, `s6/services/`), `nix/helixscreen.nix`, & `nix/rootfs-k2plus.nix` — minimal declarative ARMv7 `zstd` SquashFS OS (BusyBox + `s6-svscan` PID 1 + native C `systemctl` + Dropbear + nginx + Hark Mainsail + HelixScreen `v1.1.2` + Python 3.12 + Klipper + Moonraker v0.9.3 + all 4 static Rust helpers + isolated `/overlay/k2os/upper`)
-- `nix/usb-ota-img.nix` & `nix/mk-usb-ota.py` — Creality USB-stick `swupdate` `.img` builder (`CR0CN240110C10_R_*_ota_img_V1.2.0.0.img`, default flake package) for zero-SSH installation directly from the stock Creality touchscreen
-- `nix/deploy-os.py`, `nix/check-printer.py`, & `tests/test_phase3_qemu.py` — atomic inactive-slot A/B OS deployer (`deploy-os`), read-only printer auditor (`check-printer`), and automated 15-check ARMv7 QEMU integration suite (`qemu-test`)
+- `upstream/klipper` — pinned upstream Klipper submodule (`d7cea5bb`, used as reference oracle by the `593` parity unit tests)
+- `upstream/mainsail` — pinned Hark K2 Mainsail submodule (`v2.18.2-hark.3`), built from source via `buildNpmPackage` and pre-compressed into `.gz`-only SquashFS assets
+- `patches/klipper/` & `k2-extras/` — reference Python parity specifications verified against `upstream/klipper` during `checks.<sys>.unit-tests`
+- `Cargo.toml` / `Cargo.lock` — unified **12-crate pure-Rust workspace** cross-compiled in `k2-bins` (`-C target-cpu=cortex-a7`, `-mcpu=cortex_a7 -mfpu=neon-vfpv4`, fat LTO) into the single **`~9.0 MiB` static ARMv7 musl multi-call binary `k2bin`** via `oxalica/rust-overlay` + `zig cc`:
+  - `k2bin/` — `argv[0]` multi-call dispatcher for all 12 runtime applets (`s6-svscan`, `s6-svc`, `s6-svstat`, `systemctl`, `k2init`, `k2klippy`, `k2raker`, `k2cam`, `k2busd`, `k2gcode`, `k2pa`, `k2vision`, plus `preprocess-cancellation`) sharing one SquashFS inode
+  - `k2init/` — pure-Rust `PID 1` service supervisor (`s6-svscan`) and binary-compatible `s6-svc`, `s6-svstat`, and `systemctl` applets (`0` `skalibs`/`execline` dependency)
+  - `k2klippy/` — pure-Rust Klipper host on isolated `CPU1` (`SCHED_FIFO 50/80` + `mlockall`), 7-tag/17-filter Jinja2 macro AST compiler, bounded `O(1)` 64 KiB `VirtualSdcard` streaming (`~36.6 MiB` flat RSS), `SMART_HOME_Z` warm fast-homing (`~9.8–15.0 s`), linking `k2chelper`, `k2fast`, `k2prtouch`, `k2pa`, `k2vision`, and `k2busd` natively in-process
+  - `k2chelper/`, `k2fast/`, & `k2prtouch/` — `#![no_std]` kinematics / `trapq` (`MoveRing` auto-compaction) / `stepcompress` / `serialqueue`, `2,048`-move 7-segment S-curve planner & arc/exclude-object fastpath, and NEON-accelerated HX711 load-cell + 1600 Hz `lis2dw` DSP
+  - `k2raker/` — pure-Rust Moonraker `v0.9.3` (`API 1.4.0`) + web server on `CPU0` (`~6.1 MiB` RSS): HTTP/WebSocket JSON-RPC on `:7126`, `.gz`-only zero-copy `sendfile(2)` Hark Mainsail on **`:80`, `:4409`, and `:4408`**, `/webcam/*` WHEP proxy to `k2cam`, and `POSIX_FADV_DONTNEED` streaming hygiene (`0` Python, `0` `nginx`, `0` `sqlite`)
+  - `k2gcode/` — constant-memory streaming G-code object preprocessor (`EXCLUDE_OBJECT_DEFINE`), slicer metadata parser, and `.thumbs/` extractor linked into `k2raker`
+  - `k2cam/` — V4L2 `mmap` H.264 → WebRTC (WHEP) camera daemon (`str0m` + `dimpl`)
+  - `k2busd/` — RS485 motor/CFS bus daemon owning `/dev/ttyS5` (`SCHED_FIFO 40` + `mlockall`, CRC-8 framing, TX safety guardrails) over `/var/run/k2busd.sock`
+  - `k2pa/` & `k2vision/` — load-cell pressure-advance + radix-2 FFT Welch PSD input-shaper solver and Cortex-A7 NEON `vld3.8` nozzle-camera optical calibration engine
+- `kernel/` (`sun8i-t113i-creality-k2plus.dts`, `k2plus.config`, `mkbootimg.py`), `patches/kernel/` (`cpux` PLL bypass, `pwm-sun20i`, and `brcmfmac` BCM43456 VHT40 cap), & `nix/kernel-k2plus.nix` — cross-compiled monolithic mainline Linux `6.18.64-k2plus` LTS kernel (`CONFIG_RCU_NOCB_CPU=y`, `irqaffinity=0 rcu_nocbs=1`, LZ4, `1200 MHz` DVFS, PWM5 backlight, `RTL8201F` warm-reboot reset timing, `sun8i-ce` crypto, dual-NIC policy routing, BBR + `fq`, WireGuard) compiled once and packaged into both `boot-slotA.img` (`root=/dev/mmcblk0p6`) and `boot-slotB.img` (`root=/dev/mmcblk0p7`)
+- `os/` (`init`, `bin/`, `etc/`, `s6/services/`), `nix/helixscreen.nix`, & `nix/rootfs-k2plus.nix` — **`29.8 MiB`** declarative Zero-Python ARMv7 `zstd -19` SquashFS OS (`14` `/nix/store` paths: BusyBox + `k2bin` (`k2init`/`k2klippy`/`k2raker`/`k2cam`/`k2busd`/CLI applets) + Dropbear + `.gz`-only Hark Mainsail + HelixScreen `v1.1.2` + internal-TLS `wpa_supplicant` + isolated `/overlay/k2os/upper`)
+- `nix/usb-ota-img.nix` & `nix/mk-usb-ota.py` — Creality USB-stick `swupdate` `.img` builder (`CR0CN240110C10_R_*_ota_img_V1.2.0.0.img`, **`42.5 MiB`**, default flake package) for zero-SSH installation directly from the stock Creality touchscreen
+- `nix/deploy-os.py`, `nix/check-printer.py`, & `tests/test_phase3_qemu.py` — atomic inactive-slot A/B OS deployer (`deploy-os`), read-only printer auditor (`check-printer`), and automated **16-check** ARMv7 QEMU Zero-Python integration suite (`qemu-test`)
 - `config/k2plus-overrides.cfg` — commissioned K2 Plus (`F008`, `CR0CN240319C13`) overrides (stock extruder, no CFS, calibrated Z endstop, belt tensioned shaper, PID tunes)
 
 ## Common Commands
 
 ```bash
-# Run full host test suite (Cargo workspace tests, Python/OS/kernel unit tests, shellcheck)
+# Run full host test suite (301 Cargo workspace tests, 593 Python/OS/kernel/OTA reference tests, shellcheck)
 nix flake check '.?submodules=1'
 
-# Run full 15-check QEMU ARMv7 OS integration suite (boots Linux 6.18 + zstd SquashFS + s6 + Klipper + Moonraker + Dropbear + nginx)
+# Run full 16-check QEMU ARMv7 Zero-Python OS integration suite (boots Linux 6.18.64 + 29.8 MiB SquashFS + k2bin)
 nix run '.?submodules=1#qemu-test'
 
 # Build artifacts locally
-nix build '.?submodules=1#usb-ota-img'     # Creality USB-stick swupdate .img (default package, includes HelixScreen)
-nix build '.?submodules=1#rootfs-k2plus'   # Minimal ARMv7 zstd SquashFS OS (with bundled HelixScreen v1.1.2)
-nix build '.?submodules=1#helixscreen'     # Pinned static ARMv7 HelixScreen v1.1.2 package
+nix build '.?submodules=1#usb-ota-img'     # Creality USB-stick swupdate .img (42.5 MiB, default package)
+nix build '.?submodules=1#rootfs-k2plus'   # 29.8 MiB Zero-Python ARMv7 zstd SquashFS OS (incl. HelixScreen v1.1.2)
+nix build '.?submodules=1#helixscreen'     # Cross-compiled ARMv7 NEON-VFPv4 HelixScreen v1.1.2 package
 nix build '.?submodules=1#kernel-k2plus'   # Mainline 6.18.64-k2plus kernel (boot-slotA.img + boot-slotB.img + zImage + DTBs)
-nix build '.?submodules=1#k2-bins'         # All 4 static ARMv7 musl Rust binaries (k2busd, k2cam, k2pa, k2vision)
-nix build '.?submodules=1#c-helper'        # ARMv7-A Cortex-A7 hard-float c_helper.so via Zig cc
+nix build '.?submodules=1#k2-bins'         # Single ~9.0 MiB static ARMv7 Cortex-A7 NEON musl k2bin + libk2chelper.so
+nix build '.?submodules=1#c-helper'        # Reference Klipper CFFI ABI verification wrapper around libk2chelper.so
 nix build '.?submodules=1#mainsail'        # Hark Mainsail built from source
-nix build '.?submodules=1#moonraker'       # Upstream Moonraker v0.9.3
 nix build '.?submodules=1#bundle'          # Assembled /opt/k2-openklipper runtime tree
+```
 
+```bash
 # Read-only health & pre-flight audit of a live K2 / K2 Plus
 export K2_PASSWORD='<root-password>'  # or configure SSH key auth
 nix run '.?submodules=1#check-printer' -- --host 192.168.1.194
@@ -84,27 +89,29 @@ test "$(fw_printenv -n boot_normal)" = "$PERSIST"
 
 See [HARDWARE-AND-OS.md](HARDWARE-AND-OS.md) for the live K2 Plus hardware inventory, eMMC A/B partition table (`bootA/B` 16 MiB, `rootfsA/B` 300 MiB), mainline kernel details, and Nix SquashFS OS architecture.
 
-## Native Rust Binaries
+## Native Rust Multi-Call Binary (`k2bin`)
 
-All four crates share a root Cargo workspace (`Cargo.toml` + `Cargo.lock`):
+All 12 crates share a root Cargo workspace (`Cargo.toml` + `Cargo.lock`):
 
-- `packages.<sys>.k2-bins` — runs `cargo build --release --workspace --target armv7-unknown-linux-musleabihf`, linked statically by `zig cc -target arm-linux-musleabihf -mcpu=cortex_a7`, and verifies all 4 binaries with [verify-arm-musl.py](../nix/verify-arm-musl.py) (ELF32 ARM EABI5, hard-float VFP args, no `PT_INTERP`, zero `NEEDED` libraries).
-- `checks.<sys>.rust-tests` — runs host `cargo test --workspace --offline` and builds host binaries injected into `checks.<sys>.unit-tests` via `K2BUSD_BIN`, `K2CAM_BIN`, `K2PA_BIN`, and `K2VISION_BIN`.
+- `packages.<sys>.k2-bins` — runs `cargo build --release --workspace --target armv7-unknown-linux-musleabihf` (`-C target-cpu=cortex-a7`), linked statically by `zig cc -target arm-linux-musleabihf -mcpu=cortex_a7 -mfpu=neon-vfpv4`, and verifies `k2bin` with [verify-arm-musl.py](../nix/verify-arm-musl.py) (ELF32 ARM EABI5, hard-float VFPv4/NEON, no `PT_INTERP`, zero `NEEDED` libraries).
+- `checks.<sys>.rust-tests` — runs host `cargo test --workspace --offline` (`301` tests) and builds host binaries injected into `checks.<sys>.unit-tests` (`593` tests).
 
-| Binary | Bundle path (`/opt/k2-openklipper/...`) | K2OS (`/usr/bin/...`) |
-| --- | --- | --- |
-| `k2cam` | `k2cam/k2cam` | `s6` service `k2cam` (CPU0, nice 10) |
-| `k2busd` | `k2busd/k2busd` | `s6` service `k2busd` (CPU0, nice -5) |
-| `k2pa` | `k2pa/k2pa` | spawned on demand by `pa_pressure_log` / `pa_tester` |
-| `k2vision` | `k2vision/k2vision` | spawned on demand by `k2_nozzle_cam` |
+| Applet (`argv[0]` symlink → `/opt/k2-openklipper/k2bin/k2bin`) | Role on K2OS |
+| --- | --- |
+| `/bin/s6-svscan`, `/bin/s6-svc`, `/bin/s6-svstat`, `/usr/bin/systemctl` | `k2init` PID 1 supervisor & service control (`CPU0`, `~72 KiB` `RssAnon`) |
+| `/usr/bin/k2klippy` | Pure-Rust Klipper host + motion planner (`CPU1`, `SCHED_FIFO 50/80` + `mlockall`, `~36.6 MiB` `O(1)` RSS) |
+| `/usr/bin/k2raker` | Pure-Rust Moonraker `API 1.4.0` (`:7126`) + `.gz` `sendfile(2)` Mainsail (`:80`, `:4409`, `:4408`, `~6.1 MiB` RSS) |
+| `/usr/bin/k2busd` | Single-owner `/dev/ttyS5` RS485 motor/CFS daemon (`CPU0`, `SCHED_FIFO 40` + `mlockall`) |
+| `/usr/bin/k2cam` | V4L2 H.264 → WebRTC (WHEP) chamber camera server (`CPU0`, `127.0.0.1:8080`) |
+| `/usr/bin/k2gcode`, `/usr/bin/k2pa`, `/usr/bin/k2vision` | CLI applets (`preprocess-cancellation`, PA/shaper solver, nozzle-camera optical calibration; also linked directly in-process) |
 
 > [!IMPORTANT]
-> `/dev/ttyS5` must only ever have one owner. On K2OS, `s6` supervises `k2busd` directly on CPU0, and `os/s6/services/klipper/run` verifies `/var/run/k2busd.sock` responds to `ping` before launching `klippy.py`.
+> `/dev/ttyS5` must only ever have one owner. On K2OS, `k2init` supervises `k2busd` directly on `CPU0`, and `os/s6/services/klipper/run` verifies `/var/run/k2busd.sock` responds to `ping` before launching `k2klippy` on isolated `CPU1`.
 
 ```bash
 nix develop                        # devShell includes cargo/rustc with the armv7 musl target
-cargo test --workspace             # fast host iteration across all 4 Rust crates
-nix build '.?submodules=1#k2-bins' # build + ABI-verify all 4 static ARMv7 musl binaries
+cargo test --workspace             # fast host iteration across all 12 Rust crates (301 tests)
+nix build '.?submodules=1#k2-bins' # build + ABI-verify static ARMv7 Cortex-A7 NEON k2bin
 ```
 
 ## Updating Upstream Submodules
