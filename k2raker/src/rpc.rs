@@ -16,8 +16,10 @@ use crate::history::{HistoryManager, JobQueueManager};
 use crate::http::{
     parse_query_pairs, percent_decode, HttpApp, HttpRestResponse, RequestAuth, UploadRequest,
 };
-use crate::klippy::{parse_objects_query_string, KlippyBridge, KlippyState, LanesSyncHook};
-use crate::machine::{MachineManager, MachineOptions, ProcStatsSampler};
+use crate::klippy::{
+    parse_objects_query_string, DirectKlippyBackend, KlippyBridge, KlippyState, LanesSyncHook,
+};
+use crate::machine::{InProcessServiceHook, MachineManager, MachineOptions, ProcStatsSampler};
 use crate::mdns::MdnsResponder;
 use crate::octoprint::{parse_select_file_request, OctoJobCommand, OctoprintCompat, OctoprintSettings};
 use crate::stubs::{
@@ -54,7 +56,7 @@ pub const SERVER_COMPONENTS: &[&str] = &[
 ];
 
 /// Runtime construction options for [`AppRouter`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AppOptions {
     pub data_path: PathBuf,
     pub config: MoonrakerConfig,
@@ -65,6 +67,31 @@ pub struct AppOptions {
     pub shim_state_dir: Option<PathBuf>,
     pub s6_service_dir: Option<PathBuf>,
     pub board_identity_path: Option<PathBuf>,
+    /// Optional zero-IPC in-process Klippy backend (`ArcSwap` + typed channels, zero `/tmp/klippy_uds`).
+    pub direct_klippy: Option<Arc<dyn DirectKlippyBackend>>,
+    /// Optional in-process service lifecycle hook for `"klipper"` and embedded `"k2busd"`.
+    pub inprocess_service_hook: Option<Arc<dyn InProcessServiceHook>>,
+}
+
+impl std::fmt::Debug for AppOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AppOptions")
+            .field("data_path", &self.data_path)
+            .field("config", &self.config)
+            .field("enable_inotify", &self.enable_inotify)
+            .field("enable_mdns", &self.enable_mdns)
+            .field("spawn_s6_watcher", &self.spawn_s6_watcher)
+            .field("spawn_proc_stats", &self.spawn_proc_stats)
+            .field("shim_state_dir", &self.shim_state_dir)
+            .field("s6_service_dir", &self.s6_service_dir)
+            .field("board_identity_path", &self.board_identity_path)
+            .field("has_direct_klippy", &self.direct_klippy.is_some())
+            .field(
+                "has_inprocess_service_hook",
+                &self.inprocess_service_hook.is_some(),
+            )
+            .finish()
+    }
 }
 
 impl AppOptions {
@@ -80,6 +107,8 @@ impl AppOptions {
             shim_state_dir: None,
             s6_service_dir: None,
             board_identity_path: None,
+            direct_klippy: None,
+            inprocess_service_hook: None,
         }
     }
 
@@ -94,6 +123,8 @@ impl AppOptions {
             shim_state_dir: None,
             s6_service_dir: None,
             board_identity_path: None,
+            direct_klippy: None,
+            inprocess_service_hook: None,
         }
     }
 }
@@ -208,14 +239,25 @@ impl AppRouter {
             }
         });
 
-        let klippy = KlippyBridge::new_with_hooks(
-            opts.config.server.klippy_uds_address.clone(),
-            Arc::clone(&data_store),
-            klippy_notify,
-            client_notify,
-            Some(history.make_print_stats_hook()),
-            Some(lanes_hook),
-        );
+        let klippy = if let Some(direct_backend) = opts.direct_klippy {
+            KlippyBridge::new_direct_with_hooks(
+                direct_backend,
+                Arc::clone(&data_store),
+                klippy_notify,
+                client_notify,
+                Some(history.make_print_stats_hook()),
+                Some(lanes_hook),
+            )
+        } else {
+            KlippyBridge::new_with_hooks(
+                opts.config.server.klippy_uds_address.clone(),
+                Arc::clone(&data_store),
+                klippy_notify,
+                client_notify,
+                Some(history.make_print_stats_hook()),
+                Some(lanes_hook),
+            )
+        };
 
         // Remove per-client Klippy status subscriptions automatically on WS disconnect
         let klippy_for_disc = Arc::clone(&klippy);
@@ -247,6 +289,7 @@ impl AppRouter {
             s6_service_dir: opts.s6_service_dir,
             board_identity_path: opts.board_identity_path,
             spawn_watcher: opts.spawn_s6_watcher,
+            inprocess_hook: opts.inprocess_service_hook,
         };
         let machine = MachineManager::with_options(mach_opts, Arc::clone(&notify));
 

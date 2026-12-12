@@ -37,9 +37,7 @@ class TestPhase3OsScripts(unittest.TestCase):
             "s6/services/net-wlan0/run",
             "s6/services/dropbear/run",
             "s6/services/ntpd/run",
-            "s6/services/k2busd/run",
-            "s6/services/klipper/run",
-            "s6/services/moonraker/run",
+            "s6/services/k2host/run",
             "s6/services/k2cam/run",
             "s6/services/helixscreen/run",
         ]
@@ -53,10 +51,16 @@ class TestPhase3OsScripts(unittest.TestCase):
                 ln for ln in text.splitlines() if not ln.lstrip().startswith("#")
             )
             self.assertNotIn("python", active_lines.lower(), f"os/{rel} must not invoke python")
+        for alias in ("klipper", "moonraker"):
+            ap = OS_DIR / "s6" / "services" / alias
+            self.assertTrue(ap.is_symlink(), f"os/s6/services/{alias} must symlink to k2host")
+            self.assertEqual(os.readlink(ap), "k2host")
         for retired in (
             "etc/nginx.conf",
             "s6/services/nginx",
             "s6/services/nginx/run",
+            "s6/services/k2busd",
+            "s6/services/k2busd/run",
             "s6/services/tune-irq",
             "s6/services/tune-irq/run",
             "src",
@@ -199,7 +203,7 @@ class TestPhase3OsScripts(unittest.TestCase):
             )
             self.assertTrue((out1 / "k2bin" / "k2bin").is_file())
             self.assertFalse((out1 / "k2bin" / "k2bin").is_symlink())
-            for bname in ("k2busd", "k2cam", "k2gcode", "k2init", "k2klippy", "k2pa", "k2raker", "k2vision"):
+            for bname in ("k2busd", "k2cam", "k2gcode", "k2host", "k2init", "k2klippy", "k2pa", "k2raker", "k2vision"):
                 bp = out1 / bname / bname
                 self.assertTrue(bp.is_symlink(), f"{bname}/{bname} must symlink to ../k2bin/k2bin")
                 self.assertEqual(os.readlink(bp), "../k2bin/k2bin")
@@ -227,7 +231,7 @@ class TestPhase3OsScripts(unittest.TestCase):
             self.assertFalse((out_nopy / "klippy").exists())
             self.assertFalse((out_nopy / "k2fast").exists())
             self.assertFalse((out_nopy / "k2prtouch").exists())
-            for bname in ("k2busd", "k2cam", "k2gcode", "k2init", "k2klippy", "k2pa", "k2raker", "k2vision"):
+            for bname in ("k2busd", "k2cam", "k2gcode", "k2host", "k2init", "k2klippy", "k2pa", "k2raker", "k2vision"):
                 self.assertTrue((out_nopy / bname / bname).is_symlink())
 
             # Standalone --<bname> override fallback still copies directly
@@ -257,11 +261,15 @@ class TestPhase3OsScripts(unittest.TestCase):
             self.assertTrue((out2 / "k2cam" / "k2cam").is_symlink())
 
     def test_klipper_service_pinned_to_cpu1_and_others_to_cpu0(self):
-        klip = (OS_DIR / "s6" / "services" / "klipper" / "run").read_text(encoding="utf-8")
-        self.assertIn('exec taskset 0x2 "$BUNDLE/k2klippy/k2klippy"', klip)
-        self.assertNotIn("klippy.py", klip)
-        self.assertNotIn("python", klip)
-        for svc in ("moonraker", "k2cam", "k2busd", "dropbear", "net-eth0", "net-wlan0", "helixscreen"):
+        khost = (OS_DIR / "s6" / "services" / "k2host" / "run").read_text(encoding="utf-8")
+        self.assertIn('exec "$BUNDLE/k2host/k2host"', khost)
+        # k2host must NOT wrap the entire process in a single-core taskset mask so its
+        # internal threads can pin k2klippy+serialqueue to CPU1 and k2raker+k2busd to CPU0.
+        self.assertNotIn('exec taskset 0x1 "$BUNDLE/k2host/k2host"', khost)
+        self.assertNotIn('exec taskset 0x2 "$BUNDLE/k2host/k2host"', khost)
+        self.assertNotIn("klippy.py", khost)
+        self.assertNotIn("python", khost)
+        for svc in ("k2cam", "dropbear", "net-eth0", "net-wlan0", "helixscreen"):
             txt = (OS_DIR / "s6" / "services" / svc / "run").read_text(encoding="utf-8")
             self.assertIn("taskset 0x1", txt, f"{svc} must be pinned to CPU0 (taskset 0x1)")
         helix = (OS_DIR / "s6" / "services" / "helixscreen" / "run").read_text(encoding="utf-8")
@@ -281,13 +289,10 @@ class TestPhase3OsScripts(unittest.TestCase):
         self.assertIn("127.0.0.1 localhost k2plus k2pro k2", rootfs_nix)
         self.assertIn("-b 131072", rootfs_nix)
 
-        klip = (OS_DIR / "s6" / "services" / "klipper" / "run").read_text(encoding="utf-8")
-        self.assertIn("F021|F012)", klip)
-        self.assertIn("k2plus-overrides.example.cfg", klip)
-        self.assertIn('cp "$OVERRIDES_TMPL" "$CONF/printer-overrides.cfg"', klip)
-
-        mr = (OS_DIR / "s6" / "services" / "moonraker" / "run").read_text(encoding="utf-8")
-        self.assertNotIn("seed-k2cam-webcam", mr)
+        self.assertIn("F021|F012)", khost)
+        self.assertIn("k2plus-overrides.example.cfg", khost)
+        self.assertIn('cp "$OVERRIDES_TMPL" "$CONF/printer-overrides.cfg"', khost)
+        self.assertNotIn("seed-k2cam-webcam", khost)
 
     _cached_cargo_td: "tempfile.TemporaryDirectory | None" = None
     _cached_target_bin: "Path | None" = None
@@ -624,10 +629,11 @@ class TestPhase3OsScripts(unittest.TestCase):
 
     def test_k2raker_cutover_lean_python_env_and_systemctl_pid_status(self):
         mr = (OS_DIR / "s6" / "services" / "moonraker" / "run").read_text(encoding="utf-8")
-        self.assertIn('"$BUNDLE/k2raker/k2raker"', mr)
+        self.assertIn('"$BUNDLE/k2host/k2host"', mr)
         self.assertNotIn("moonraker.py", mr)
 
         rootfs_nix = (REPO_ROOT / "nix" / "rootfs-k2plus.nix").read_text(encoding="utf-8")
+        self.assertIn("opt/k2-openklipper/k2host/k2host", rootfs_nix)
         self.assertIn("opt/k2-openklipper/k2raker/k2raker", rootfs_nix)
         self.assertIn("opt/k2-openklipper/k2klippy/k2klippy", rootfs_nix)
         self.assertIn("opt/k2-openklipper/k2init/k2init", rootfs_nix)

@@ -33,11 +33,11 @@ class MoonrakerBundleTest(unittest.TestCase):
         if not svc.is_file():
             self.skipTest("os/ not present")
         text = svc.read_text(encoding="utf-8")
-        self.assertIn('"$BUNDLE/k2raker/k2raker"', text)
+        self.assertIn('"$BUNDLE/k2host/k2host"', text)
         self.assertNotIn("moonraker.py", text)
         self.assertNotIn("seed-k2cam-webcam", text)
-        self.assertIn("taskset 0x1", text)
-        self.assertIn("cp /etc/moonraker.conf", text)
+        self.assertIn("--ui-ports 80,4409,4408", text)
+        self.assertIn('cp /etc/moonraker.conf "$MOONRAKER_CONF"', text)
 
     def test_conf_uses_systemd_cli_and_drops_deprecated_options(self):
         conf_path = ROOT / "os" / "etc" / "moonraker.conf"

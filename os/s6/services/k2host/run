@@ -1,7 +1,11 @@
 #!/bin/sh
+# Unified single-process zero-IPC host supervisor (k2host inside k2bin):
+#   - k2raker   (CPU0, SCHED_OTHER)       — Moonraker API 1.4.0, Mainsail UI (:80/:7126/:4409/:4408)
+#   - k2busd    (CPU0, SCHED_FIFO 40)     — RS485 closed-loop motor & CFS bus (/var/run/k2busd.sock)
+#   - k2klippy  (CPU1, SCHED_FIFO 50/80)  — Klipper host, k2fast S-curve planner & serialqueue (/tmp/klippy_uds)
 set -u
 mkdir -p /tmp/okl-logs
-exec >>/tmp/okl-logs/klipper-svc.log 2>&1
+exec >>/tmp/okl-logs/k2host-svc.log 2>&1
 
 if [ -r /etc/TZ ]; then
     TZ=$(head -n 1 /etc/TZ 2>/dev/null || true)
@@ -11,10 +15,13 @@ fi
 BUNDLE=/opt/k2-openklipper
 PDATA=/mnt/UDISK/printer_data_mainline
 CONF=$PDATA/config
+MOONRAKER_CONF=$CONF/moonraker.conf
 FLAGS=/mnt/UDISK/.system
 RAM_LOGS=/tmp/okl-logs
+SERIAL=${K2BUSD_SERIAL:-/dev/ttyS5}
+BAUD=${K2BUSD_BAUD:-230400}
 
-mkdir -p "$CONF" "$RAM_LOGS" /mnt/UDISK/printer_data/gcodes
+mkdir -p "$CONF" "$PDATA/database" "$PDATA/comms" "$RAM_LOGS" /mnt/UDISK/printer_data/gcodes
 
 # Maintain RAM-backed logs & shared G-code symlinks
 if [ -x /usr/libexec/storage-links.sh ]; then
@@ -25,6 +32,10 @@ fi
 [ -e "$PDATA/gcodes" ] || ln -sfn /mnt/UDISK/printer_data/gcodes "$PDATA/gcodes"
 [ -e "$PDATA/logs" ] || ln -sfn "$RAM_LOGS" "$PDATA/logs"
 mkdir -p "$PDATA/logs" 2>/dev/null || true
+
+if [ ! -f "$MOONRAKER_CONF" ] && [ -f /etc/moonraker.conf ]; then
+    cp /etc/moonraker.conf "$MOONRAKER_CONF"
+fi
 
 # Select model-appropriate managed Klipper config (F021/F012 K2 vs F008 K2 Plus)
 # and seed printer-overrides.cfg on first boot when no config exists yet.
@@ -72,19 +83,6 @@ elif [ ! -f "$CONF/printer.cfg" ] && [ -f "$BUNDLE/config/$STAGE_CFG" ]; then
     cp "$BUNDLE/config/$STAGE_CFG" "$CONF/printer.cfg"
 fi
 
-# Wait briefly for k2busd socket if /dev/ttyS5 hardware is present (100 ms poll)
-if [ -c /dev/ttyS5 ] && [ -x "$BUNDLE/k2busd/k2busd" ]; then
-    n=0
-    while [ "$n" -lt 50 ]; do
-        if [ -S /var/run/k2busd.sock ] \
-                && "$BUNDLE/k2busd/k2busd" ctl --socket /var/run/k2busd.sock ping >/dev/null 2>&1; then
-            break
-        fi
-        sleep 0.1 2>/dev/null || sleep 1
-        n=$((n + 1))
-    done
-fi
-
 # Bound Klipper's log in RAM (2 x 8 MiB max)
 LOG_REAL=$(readlink -f "$PDATA/logs" 2>/dev/null || echo "$PDATA/logs")
 case "$LOG_REAL" in
@@ -95,8 +93,20 @@ case "$LOG_REAL" in
         ;;
 esac
 
-rm -f /tmp/klippy_uds
-exec taskset 0x2 "$BUNDLE/k2klippy/k2klippy" \
-    "$CONF/printer.cfg" \
-    -l "$PDATA/logs/klippy.log" \
-    -a /tmp/klippy_uds
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+rm -f /tmp/klippy_uds /var/run/k2busd.sock
+
+# k2host pins its own threads directly (CPU0: k2raker + k2busd + klippy-uds; CPU1: k2klippy + serialqueue)
+exec "$BUNDLE/k2host/k2host" \
+    -d "$PDATA" \
+    -c "$MOONRAKER_CONF" \
+    --klippy-config "$CONF/printer.cfg" \
+    --klippy-log "$PDATA/logs/klippy.log" \
+    --klippy-uds /tmp/klippy_uds \
+    --raker-log "$PDATA/logs/moonraker.log" \
+    --ui-ports 80,4409,4408 \
+    --bus-serial "$SERIAL" \
+    --bus-baud "$BAUD" \
+    --bus-socket /var/run/k2busd.sock \
+    --bundle-dir "$BUNDLE" \
+    --flags-dir "$FLAGS"

@@ -55,6 +55,22 @@ pub fn try_set_current_thread_fifo(fifo_prio: i32) -> bool {
     unsafe { libc::pthread_setschedparam(libc::pthread_self(), libc::SCHED_FIFO, &param) == 0 }
 }
 
+/// Best-effort pin the calling thread (`TID`) to a single CPU core (`0` on K2OS for `k2busd`).
+#[cfg(target_os = "linux")]
+pub fn try_pin_current_thread_to_cpu(cpu: usize) -> bool {
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        libc::CPU_ZERO(&mut set);
+        libc::CPU_SET(cpu, &mut set);
+        libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set) == 0
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn try_pin_current_thread_to_cpu(_cpu: usize) -> bool {
+    false
+}
+
 /// Best-effort enable `ASYNC_LOW_LATENCY` (`0x2000`) via `TIOCGSERIAL`/`TIOCSSERIAL` when `fd` is a TTY.
 pub fn try_enable_tty_low_latency(fd: RawFd) -> bool {
     if fd < 0 {

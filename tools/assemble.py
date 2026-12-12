@@ -24,7 +24,17 @@ ROOT_FILES = (
     "COPYING",
 )
 
-NATIVE_BINS = ("k2busd", "k2cam", "k2gcode", "k2init", "k2klippy", "k2pa", "k2raker", "k2vision")
+NATIVE_BINS = (
+    "k2busd",
+    "k2cam",
+    "k2gcode",
+    "k2host",
+    "k2init",
+    "k2klippy",
+    "k2pa",
+    "k2raker",
+    "k2vision",
+)
 NATIVE_LIBS = (
     ("k2fast", "libk2fast.so"),
     ("k2prtouch", "libk2prtouch.so"),

@@ -20,8 +20,9 @@ use std::os::unix::io::{AsRawFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use bytes::{Buf, Bytes};
 use memchr::memchr;
@@ -128,33 +129,401 @@ impl ClientConn {
     }
 }
 
-enum AsyncHostRpc {
-    Script {
-        client_id: usize,
-        req_id: Option<JsonValue>,
-        script: String,
+/// Typed command operations dispatched to the shared `k2klippy-rpc` worker on `CPU0`.
+pub enum DispatcherOp {
+    Script(String),
+    Pause,
+    Resume,
+    Cancel,
+    QueryEndstops,
+    Custom {
+        handler: CustomEndpointHandler,
+        params: JsonMap<String, JsonValue>,
+    },
+}
+
+enum DispatcherJob {
+    Run {
+        op: DispatcherOp,
+        on_done: Box<dyn FnOnce(Result<JsonValue, String>) + Send>,
     },
     EmergencyStopCleanup {
         reason: String,
     },
-    Pause {
-        client_id: usize,
-        req_id: Option<JsonValue>,
+    DelayedScript {
+        delay: Duration,
+        script: String,
+        post_output: Option<String>,
     },
-    Resume {
-        client_id: usize,
-        req_id: Option<JsonValue>,
-    },
-    Cancel {
-        client_id: usize,
-        req_id: Option<JsonValue>,
-    },
-    Custom {
-        client_id: usize,
-        req_id: Option<JsonValue>,
-        handler: CustomEndpointHandler,
-        params: JsonMap<String, JsonValue>,
-    },
+}
+
+/// Shared FIFO command dispatcher (`CPU0`, `SCHED_OTHER`) + wait-free telemetry reader
+/// used simultaneously by in-process `k2raker` (`DirectKlippyHandle`) and `/tmp/klippy_uds`
+/// (`WebhooksServer`).
+pub struct KlippyRpcDispatcher {
+    host: Arc<Mutex<GCodeHost>>,
+    telemetry_bridge: Arc<HostTelemetryBridge>,
+    start_info: HostStartInfo,
+    custom_endpoints: RwLock<FxHashMap<String, CustomEndpointHandler>>,
+    force_stop_handler: RwLock<Option<ForceStopHomingHandler>>,
+    zdown_force_stop_handler: RwLock<Option<ForceStopHomingHandler>>,
+    tx: Mutex<Option<mpsc::Sender<DispatcherJob>>>,
+    join: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl KlippyRpcDispatcher {
+    pub fn new(
+        host: Arc<Mutex<GCodeHost>>,
+        start_info: HostStartInfo,
+        force_stop_handler: Option<ForceStopHomingHandler>,
+        zdown_force_stop_handler: Option<ForceStopHomingHandler>,
+    ) -> io::Result<Arc<Self>> {
+        let telemetry_bridge = host.lock().unwrap().telemetry_bridge();
+        let (tx, rx) = mpsc::channel::<DispatcherJob>();
+        let rpc_host = Arc::clone(&host);
+        let join = thread::Builder::new()
+            .name("k2klippy-rpc".to_string())
+            .spawn(move || {
+                pin_thread_sched_other_on_cpu(0);
+                while let Ok(job) = rx.recv() {
+                    match job {
+                        DispatcherJob::EmergencyStopCleanup { reason } => {
+                            let mut h = rpc_host.lock().unwrap();
+                            if h.state() != crate::gcode::PrinterState::Shutdown {
+                                h.trigger_emergency_stop(&reason);
+                            }
+                        }
+                        DispatcherJob::DelayedScript {
+                            delay,
+                            script,
+                            post_output,
+                        } => {
+                            let h_delayed = Arc::clone(&rpc_host);
+                            let _ = thread::Builder::new()
+                                .name("k2klippy-delay".to_string())
+                                .spawn(move || {
+                                    pin_thread_sched_other_on_cpu(0);
+                                    thread::sleep(delay);
+                                    let mut h = h_delayed.lock().unwrap();
+                                    let _ = h.run_script(&script);
+                                    if let Some(msg) = post_output {
+                                        h.emit_output(&msg);
+                                    }
+                                    h.refresh_telemetry_snapshot(monotonic_sec(), true);
+                                });
+                        }
+                        DispatcherJob::Run { op, on_done } => {
+                            let outcome = match op {
+                                DispatcherOp::Script(script) => {
+                                    let mut h = rpc_host.lock().unwrap();
+                                    let r = h.run_script(&script);
+                                    h.refresh_telemetry_snapshot(monotonic_sec(), true);
+                                    r.map(|()| json!({})).map_err(|e| e.0)
+                                }
+                                DispatcherOp::Pause => {
+                                    let mut h = rpc_host.lock().unwrap();
+                                    let r = h.execute_pause();
+                                    h.refresh_telemetry_snapshot(monotonic_sec(), true);
+                                    r.map(|()| json!({})).map_err(|e| e.0)
+                                }
+                                DispatcherOp::Resume => {
+                                    let mut h = rpc_host.lock().unwrap();
+                                    let r = h.execute_resume();
+                                    h.refresh_telemetry_snapshot(monotonic_sec(), true);
+                                    r.map(|()| json!({})).map_err(|e| e.0)
+                                }
+                                DispatcherOp::Cancel => {
+                                    let mut h = rpc_host.lock().unwrap();
+                                    let r = h.execute_cancel();
+                                    h.refresh_telemetry_snapshot(monotonic_sec(), true);
+                                    r.map(|()| json!({})).map_err(|e| e.0)
+                                }
+                                DispatcherOp::QueryEndstops => {
+                                    let mut h = rpc_host.lock().unwrap();
+                                    match h.run_script("QUERY_ENDSTOPS") {
+                                        Ok(()) => {
+                                            let q = h.query_object_status(
+                                                "query_endstops",
+                                                monotonic_sec(),
+                                            );
+                                            h.refresh_telemetry_snapshot(monotonic_sec(), true);
+                                            let mut out = JsonMap::new();
+                                            if let Some(last) = q
+                                                .as_ref()
+                                                .and_then(|v| v.get("last_query"))
+                                                .and_then(|v| v.as_object())
+                                            {
+                                                for (k, v) in last {
+                                                    let trig = v.as_bool().unwrap_or(false);
+                                                    out.insert(
+                                                        k.clone(),
+                                                        JsonValue::String(
+                                                            if trig { "TRIGGERED" } else { "open" }
+                                                                .to_string(),
+                                                        ),
+                                                    );
+                                                }
+                                            }
+                                            Ok(JsonValue::Object(out))
+                                        }
+                                        Err(e) => Err(e.0),
+                                    }
+                                }
+                                DispatcherOp::Custom { handler, params } => {
+                                    let res = handler(&rpc_host, &params);
+                                    if let Ok(h) = rpc_host.try_lock() {
+                                        h.refresh_telemetry_snapshot(monotonic_sec(), true);
+                                    }
+                                    res
+                                }
+                            };
+                            on_done(outcome);
+                        }
+                    }
+                }
+            })
+            .map_err(|e| io::Error::other(format!("spawn k2klippy-rpc failed: {e}")))?;
+
+        Ok(Arc::new(Self {
+            host,
+            telemetry_bridge,
+            start_info,
+            custom_endpoints: RwLock::new(FxHashMap::default()),
+            force_stop_handler: RwLock::new(force_stop_handler),
+            zdown_force_stop_handler: RwLock::new(zdown_force_stop_handler),
+            tx: Mutex::new(Some(tx)),
+            join: Mutex::new(Some(join)),
+        }))
+    }
+
+    pub fn host(&self) -> &Arc<Mutex<GCodeHost>> {
+        &self.host
+    }
+
+    pub fn telemetry_bridge(&self) -> &Arc<HostTelemetryBridge> {
+        &self.telemetry_bridge
+    }
+
+    pub fn start_info(&self) -> &HostStartInfo {
+        &self.start_info
+    }
+
+    pub fn register_endpoint(&self, path: impl Into<String>, handler: CustomEndpointHandler) {
+        self.custom_endpoints
+            .write()
+            .unwrap()
+            .insert(path.into(), handler);
+    }
+
+    pub fn lookup_endpoint(&self, path: &str) -> Option<CustomEndpointHandler> {
+        self.custom_endpoints.read().unwrap().get(path).cloned()
+    }
+
+    pub fn set_force_stop_handler(&self, handler: ForceStopHomingHandler) {
+        *self.force_stop_handler.write().unwrap() = Some(handler);
+    }
+
+    pub fn set_zdown_force_stop_handler(&self, handler: ForceStopHomingHandler) {
+        *self.zdown_force_stop_handler.write().unwrap() = Some(handler);
+    }
+
+    pub fn list_endpoints(&self) -> Vec<String> {
+        let mut eps = vec![
+            "list_endpoints".to_string(),
+            "info".to_string(),
+            "emergency_stop".to_string(),
+            "force_stop_homing".to_string(),
+            "zdown_force_stop".to_string(),
+            "shakehands".to_string(),
+            "query_endstops/status".to_string(),
+            "register_remote_method".to_string(),
+            "objects/list".to_string(),
+            "objects/query".to_string(),
+            "objects/subscribe".to_string(),
+            "gcode/help".to_string(),
+            "gcode/script".to_string(),
+            "gcode/restart".to_string(),
+            "gcode/firmware_restart".to_string(),
+            "gcode/subscribe_output".to_string(),
+            "pause_resume/pause".to_string(),
+            "pause_resume/resume".to_string(),
+            "pause_resume/cancel".to_string(),
+        ];
+        for extra in self.custom_endpoints.read().unwrap().keys() {
+            if !eps.contains(extra) {
+                eps.push(extra.clone());
+            }
+        }
+        eps
+    }
+
+    pub fn host_info_json(&self) -> JsonValue {
+        let (st, st_msg) = self.telemetry_bridge.state_snapshot();
+        let si = &self.start_info;
+        // SAFETY: Standard POSIX process/user/group ID queries.
+        let (pid, uid, gid) = unsafe { (libc::getpid(), libc::geteuid(), libc::getegid()) };
+        json!({
+            "state": st.as_str(),
+            "state_message": st_msg,
+            "hostname": si.hostname,
+            "klipper_path": si.klipper_path,
+            "python_path": si.python_path,
+            "process_id": pid,
+            "user_id": uid,
+            "group_id": gid,
+            "log_file": si.log_file,
+            "config_file": si.config_file,
+            "software_version": si.software_version,
+            "cpu_info": si.cpu_info,
+        })
+    }
+
+    pub fn shakehands_json(&self) -> JsonValue {
+        let (st, st_msg) = self.telemetry_bridge.state_snapshot();
+        json!({
+            "state": st.as_str(),
+            "state_message": st_msg,
+        })
+    }
+
+    pub fn preempt_active_waits_and_homing(&self) {
+        self.telemetry_bridge.request_cancel_wait();
+        if let Some(cb) = self.force_stop_handler.read().unwrap().clone() {
+            let _ = cb();
+        }
+        if let Some(cb) = self.zdown_force_stop_handler.read().unwrap().clone() {
+            let _ = cb();
+        }
+    }
+
+    /// Trigger lock-free MCU + heater emergency stop immediately; returns `false` if `host` lock
+    /// was busy and cleanup was queued asynchronously to `k2klippy-rpc`.
+    pub fn trigger_instant_estop(&self, reason: &str) -> bool {
+        self.telemetry_bridge.trigger_lockfree_emergency_stop(reason);
+        if let Some(cb) = self.force_stop_handler.read().unwrap().clone() {
+            let _ = cb();
+        }
+        if let Some(cb) = self.zdown_force_stop_handler.read().unwrap().clone() {
+            let _ = cb();
+        }
+        if let Ok(mut h) = self.host.try_lock() {
+            h.trigger_emergency_stop(reason);
+            true
+        } else {
+            if let Some(ref tx) = *self.tx.lock().unwrap() {
+                let _ = tx.send(DispatcherJob::EmergencyStopCleanup {
+                    reason: reason.to_string(),
+                });
+            }
+            false
+        }
+    }
+
+    pub fn request_instant_restart(&self, kind: &'static str) {
+        self.preempt_active_waits_and_homing();
+        self.telemetry_bridge.request_restart_lockfree(kind);
+        if let Ok(mut h) = self.host.try_lock() {
+            h.request_restart(kind);
+        }
+    }
+
+    pub fn force_stop_homing(&self) -> (bool, JsonValue) {
+        let cb_opt = self.force_stop_handler.read().unwrap().clone();
+        let stopped = cb_opt.as_ref().is_some_and(|cb| cb());
+        if stopped {
+            if let Some(ref tx) = *self.tx.lock().unwrap() {
+                let _ = tx.send(DispatcherJob::DelayedScript {
+                    delay: Duration::from_millis(500),
+                    script: "M84".to_string(),
+                    post_output: Some("!! Motors disabled after homing stop".to_string()),
+                });
+            }
+            (
+                true,
+                json!({
+                    "stopped": true,
+                    "message": "Homing stopped",
+                }),
+            )
+        } else {
+            (
+                false,
+                json!({
+                    "stopped": false,
+                    "message": "Not currently homing",
+                }),
+            )
+        }
+    }
+
+    pub fn zdown_force_stop(&self) -> (bool, JsonValue) {
+        let cb_opt = self.zdown_force_stop_handler.read().unwrap().clone();
+        let was_active = cb_opt.as_ref().is_some_and(|cb| cb());
+        let _ = self.submit_async(
+            DispatcherOp::Script("KZ_ALIGN_ABORT".to_string()),
+            |_| {},
+        );
+        (
+            was_active,
+            json!({
+                "result": "success",
+                "was_active": was_active,
+            }),
+        )
+    }
+
+    pub fn submit_async<F>(&self, op: DispatcherOp, on_done: F) -> Result<(), String>
+    where
+        F: FnOnce(Result<JsonValue, String>) + Send + 'static,
+    {
+        if let DispatcherOp::Script(ref s) = op {
+            let trimmed = s.trim();
+            let upper = trimmed.to_ascii_uppercase();
+            if upper == "CANCEL_PRINT" || upper.starts_with("CANCEL_PRINT ") {
+                self.preempt_active_waits_and_homing();
+            }
+        } else if matches!(op, DispatcherOp::Cancel) {
+            self.preempt_active_waits_and_homing();
+        }
+        let guard = self.tx.lock().unwrap();
+        let Some(ref tx) = *guard else {
+            return Err("Klippy Disconnected".to_string());
+        };
+        tx.send(DispatcherJob::Run {
+            op,
+            on_done: Box::new(on_done),
+        })
+        .map_err(|_| "Klippy Disconnected".to_string())
+    }
+
+    pub fn call_blocking(&self, op: DispatcherOp) -> Result<JsonValue, String> {
+        if let DispatcherOp::Script(ref s) = op {
+            if s.trim().eq_ignore_ascii_case("M112") {
+                self.trigger_instant_estop("Shutdown due to M112 command");
+                return Ok(json!({}));
+            }
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.submit_async(op, move |res| {
+            let _ = tx.send(res);
+        })?;
+        rx.recv().map_err(|_| "Klippy Disconnected".to_string())?
+    }
+
+    pub fn shutdown(&self) {
+        let _ = self.tx.lock().unwrap().take();
+        if let Some(jh) = self.join.lock().unwrap().take() {
+            if jh.thread().id() != thread::current().id() {
+                let _ = jh.join();
+            }
+        }
+    }
+}
+
+impl Drop for KlippyRpcDispatcher {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
 }
 
 struct PendingRpcReply {
@@ -170,19 +539,15 @@ struct ServerInner {
     listener_handle: Option<FdHandle>,
     sub_timer: Option<TimerId>,
     notify_fds: Option<(RawFd, RawFd)>,
+    notify_waker: ReactorWaker,
     out_queue: Arc<Mutex<Vec<String>>>,
     remote_queue: Arc<Mutex<Vec<(String, JsonValue)>>>,
     reply_queue: Arc<Mutex<Vec<PendingRpcReply>>>,
-    rpc_tx: Option<mpsc::Sender<AsyncHostRpc>>,
-    rpc_join: Option<JoinHandle<()>>,
-    host: Arc<Mutex<GCodeHost>>,
+    dispatcher: Arc<KlippyRpcDispatcher>,
+    owns_dispatcher: bool,
     telemetry_bridge: Arc<HostTelemetryBridge>,
-    start_info: HostStartInfo,
     clients: Slab<ClientConn>,
     remote_methods: FxHashMap<String, FxHashMap<usize, JsonMap<String, JsonValue>>>,
-    custom_endpoints: FxHashMap<String, CustomEndpointHandler>,
-    force_stop_handler: Option<ForceStopHomingHandler>,
-    zdown_force_stop_handler: Option<ForceStopHomingHandler>,
 }
 
 /// Multi-client `/tmp/klippy_uds` server attached to a [`Reactor`].
@@ -200,6 +565,25 @@ impl WebhooksServer {
         start_info: HostStartInfo,
         reactor: &mut Reactor,
     ) -> io::Result<Self> {
+        let dispatcher = KlippyRpcDispatcher::new(host, start_info, None, None)?;
+        Self::bind_and_attach_internal(uds_path, dispatcher, true, reactor)
+    }
+
+    /// Bind `/tmp/klippy_uds` sharing an existing [`KlippyRpcDispatcher`] with in-process `k2raker`.
+    pub fn bind_and_attach_with_dispatcher(
+        uds_path: impl AsRef<Path>,
+        dispatcher: Arc<KlippyRpcDispatcher>,
+        reactor: &mut Reactor,
+    ) -> io::Result<Self> {
+        Self::bind_and_attach_internal(uds_path, dispatcher, false, reactor)
+    }
+
+    fn bind_and_attach_internal(
+        uds_path: impl AsRef<Path>,
+        dispatcher: Arc<KlippyRpcDispatcher>,
+        owns_dispatcher: bool,
+        reactor: &mut Reactor,
+    ) -> io::Result<Self> {
         let path = uds_path.as_ref().to_path_buf();
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -215,7 +599,8 @@ impl WebhooksServer {
         set_cloexec(listener.as_raw_fd());
         let listener_fd = listener.as_raw_fd();
 
-        let telemetry_bridge = host.lock().unwrap().telemetry_bridge();
+        let telemetry_bridge = Arc::clone(dispatcher.telemetry_bridge());
+        let host = Arc::clone(dispatcher.host());
         let out_queue: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let remote_queue: Arc<Mutex<Vec<(String, JsonValue)>>> = Arc::new(Mutex::new(Vec::new()));
         let reply_queue: Arc<Mutex<Vec<PendingRpcReply>>> = Arc::new(Mutex::new(Vec::new()));
@@ -223,133 +608,21 @@ impl WebhooksServer {
         let (notify_r, notify_w) = create_nonblock_cloexec_pipe()?;
         let waker_out: ReactorWaker = reactor.waker();
 
-        // Spawn dedicated FIFO G-code RPC execution worker so blocking `gcode/script` (`G28`,
-        // `M109`, `Z_TILT_ADJUST`, `BED_MESH_CALIBRATE`) never stalls UDS telemetry or `M112`!
-        let (rpc_tx, rpc_rx) = mpsc::channel::<AsyncHostRpc>();
-        let rpc_host = Arc::clone(&host);
-        let rpc_replies = Arc::clone(&reply_queue);
-        let rpc_waker = waker_out.clone();
-        let rpc_notify_w = notify_w;
-        let rpc_join = thread::Builder::new()
-            .name("k2klippy-rpc".to_string())
-            .spawn(move || {
-                pin_thread_sched_other_on_cpu(0);
-                while let Ok(job) = rpc_rx.recv() {
-                    match job {
-                        AsyncHostRpc::EmergencyStopCleanup { reason } => {
-                            let mut h = rpc_host.lock().unwrap();
-                            if h.state() != crate::gcode::PrinterState::Shutdown {
-                                h.trigger_emergency_stop(&reason);
-                            }
-                        }
-                        AsyncHostRpc::Script {
-                            client_id,
-                            req_id,
-                            script,
-                        } => {
-                            let res = {
-                                let mut h = rpc_host.lock().unwrap();
-                                let r = h.run_script(&script);
-                                h.refresh_telemetry_snapshot(monotonic_sec(), true);
-                                r
-                            };
-                            rpc_replies.lock().unwrap().push(PendingRpcReply {
-                                client_id,
-                                req_id,
-                                outcome: res.map(|()| json!({})).map_err(|e| e.0),
-                                mutated: true,
-                            });
-                            signal_pipe_byte(rpc_notify_w);
-                            rpc_waker.wake();
-                        }
-                        AsyncHostRpc::Pause { client_id, req_id } => {
-                            let res = {
-                                let mut h = rpc_host.lock().unwrap();
-                                let r = h.execute_pause();
-                                h.refresh_telemetry_snapshot(monotonic_sec(), true);
-                                r
-                            };
-                            rpc_replies.lock().unwrap().push(PendingRpcReply {
-                                client_id,
-                                req_id,
-                                outcome: res.map(|()| json!({})).map_err(|e| e.0),
-                                mutated: true,
-                            });
-                            signal_pipe_byte(rpc_notify_w);
-                            rpc_waker.wake();
-                        }
-                        AsyncHostRpc::Resume { client_id, req_id } => {
-                            let res = {
-                                let mut h = rpc_host.lock().unwrap();
-                                let r = h.execute_resume();
-                                h.refresh_telemetry_snapshot(monotonic_sec(), true);
-                                r
-                            };
-                            rpc_replies.lock().unwrap().push(PendingRpcReply {
-                                client_id,
-                                req_id,
-                                outcome: res.map(|()| json!({})).map_err(|e| e.0),
-                                mutated: true,
-                            });
-                            signal_pipe_byte(rpc_notify_w);
-                            rpc_waker.wake();
-                        }
-                        AsyncHostRpc::Cancel { client_id, req_id } => {
-                            let res = {
-                                let mut h = rpc_host.lock().unwrap();
-                                let r = h.execute_cancel();
-                                h.refresh_telemetry_snapshot(monotonic_sec(), true);
-                                r
-                            };
-                            rpc_replies.lock().unwrap().push(PendingRpcReply {
-                                client_id,
-                                req_id,
-                                outcome: res.map(|()| json!({})).map_err(|e| e.0),
-                                mutated: true,
-                            });
-                            signal_pipe_byte(rpc_notify_w);
-                            rpc_waker.wake();
-                        }
-                        AsyncHostRpc::Custom {
-                            client_id,
-                            req_id,
-                            handler,
-                            params,
-                        } => {
-                            let res = handler(&rpc_host, &params);
-                            rpc_replies.lock().unwrap().push(PendingRpcReply {
-                                client_id,
-                                req_id,
-                                outcome: res,
-                                mutated: true,
-                            });
-                            signal_pipe_byte(rpc_notify_w);
-                            rpc_waker.wake();
-                        }
-                    }
-                }
-            })
-            .map_err(|e| io::Error::other(format!("spawn k2klippy-rpc failed: {e}")))?;
-
         let inner = Rc::new(RefCell::new(ServerInner {
             uds_path: path.clone(),
             listener,
             listener_handle: None,
             sub_timer: None,
             notify_fds: Some((notify_r, notify_w)),
+            notify_waker: waker_out.clone(),
             out_queue: Arc::clone(&out_queue),
             remote_queue: Arc::clone(&remote_queue),
             reply_queue: Arc::clone(&reply_queue),
-            rpc_tx: Some(rpc_tx),
-            rpc_join: Some(rpc_join),
-            host: Arc::clone(&host),
+            dispatcher,
+            owns_dispatcher,
             telemetry_bridge,
-            start_info,
             clients: Slab::new(),
             remote_methods: FxHashMap::default(),
-            custom_endpoints: FxHashMap::default(),
-            force_stop_handler: None,
-            zdown_force_stop_handler: None,
         }));
 
         // 1. Register listener accept callback on `reactor`.
@@ -420,9 +693,9 @@ impl WebhooksServer {
             + 'static,
     {
         self.inner
-            .borrow_mut()
-            .custom_endpoints
-            .insert(path.into(), Arc::new(handler));
+            .borrow()
+            .dispatcher
+            .register_endpoint(path, Arc::new(handler));
     }
 
     /// Install a lock-free `force_stop_homing` abort callback (`HomingAbortController`).
@@ -430,7 +703,10 @@ impl WebhooksServer {
     where
         F: Fn() -> bool + Send + Sync + 'static,
     {
-        self.inner.borrow_mut().force_stop_handler = Some(Arc::new(handler));
+        self.inner
+            .borrow()
+            .dispatcher
+            .set_force_stop_handler(Arc::new(handler));
     }
 
     /// Install a lock-free `zdown_force_stop` abort callback (`[k2_z_align]` webhook).
@@ -438,15 +714,17 @@ impl WebhooksServer {
     where
         F: Fn() -> bool + Send + Sync + 'static,
     {
-        self.inner.borrow_mut().zdown_force_stop_handler = Some(Arc::new(handler));
+        self.inner
+            .borrow()
+            .dispatcher
+            .set_zdown_force_stop_handler(Arc::new(handler));
     }
 }
 
 impl Drop for ServerInner {
     fn drop(&mut self) {
-        let _ = self.rpc_tx.take();
-        if let Some(jh) = self.rpc_join.take() {
-            let _ = jh.join();
+        if self.owns_dispatcher {
+            self.dispatcher.shutdown();
         }
         if let Some((rfd, wfd)) = self.notify_fds.take() {
             // SAFETY: Closes owned notify pipe descriptors on server teardown after worker exits.
@@ -737,30 +1015,7 @@ fn process_single_frame(
     let mut mutated = false;
     let outcome: Result<JsonValue, String> = match method {
         "list_endpoints" => {
-            let mut eps = vec![
-                "list_endpoints".to_string(),
-                "info".to_string(),
-                "emergency_stop".to_string(),
-                "force_stop_homing".to_string(),
-                "zdown_force_stop".to_string(),
-                "register_remote_method".to_string(),
-                "objects/list".to_string(),
-                "objects/query".to_string(),
-                "objects/subscribe".to_string(),
-                "gcode/help".to_string(),
-                "gcode/script".to_string(),
-                "gcode/restart".to_string(),
-                "gcode/firmware_restart".to_string(),
-                "gcode/subscribe_output".to_string(),
-                "pause_resume/pause".to_string(),
-                "pause_resume/resume".to_string(),
-                "pause_resume/cancel".to_string(),
-            ];
-            for extra in inner_rc.borrow().custom_endpoints.keys() {
-                if !eps.contains(extra) {
-                    eps.push(extra.clone());
-                }
-            }
+            let eps = inner_rc.borrow().dispatcher.list_endpoints();
             Ok(json!({ "endpoints": eps }))
         }
         "info" => {
@@ -769,38 +1024,16 @@ fn process_single_frame(
                     conn.client_info = Some(ci.clone());
                 }
             }
-            let inner = inner_rc.borrow();
-            let (st, st_msg) = if let Ok(h) = inner.host.try_lock() {
-                (h.state(), h.state_message().to_string())
-            } else {
-                inner.telemetry_bridge.state_snapshot()
-            };
-            let si = &inner.start_info;
-            // SAFETY: Standard POSIX process/user/group ID queries.
-            let (pid, uid, gid) = unsafe { (libc::getpid(), libc::geteuid(), libc::getegid()) };
-            Ok(json!({
-                "state": st.as_str(),
-                "state_message": st_msg,
-                "hostname": si.hostname,
-                "klipper_path": si.klipper_path,
-                "python_path": si.python_path,
-                "process_id": pid,
-                "user_id": uid,
-                "group_id": gid,
-                "log_file": si.log_file,
-                "config_file": si.config_file,
-                "software_version": si.software_version,
-                "cpu_info": si.cpu_info,
-            }))
+            Ok(inner_rc.borrow().dispatcher.host_info_json())
         }
+        "shakehands" => Ok(inner_rc.borrow().dispatcher.shakehands_json()),
         "emergency_stop" => {
             mutated = true;
             trigger_instant_estop(inner_rc, reactor, "Shutdown due to webhooks request");
             Ok(json!({}))
         }
         "force_stop_homing" => {
-            let handler_opt = inner_rc.borrow().force_stop_handler.clone();
-            let stopped = handler_opt.as_ref().is_some_and(|cb| cb());
+            let (stopped, resp) = inner_rc.borrow().dispatcher.force_stop_homing();
             if stopped {
                 mutated = true;
                 broadcast_gcode_output(
@@ -808,40 +1041,15 @@ fn process_single_frame(
                     reactor,
                     "!! Force stop homing triggered - move stopped",
                 );
-                let host_for_off = Arc::clone(&inner_rc.borrow().host);
-                let now_stop = reactor.monotonic();
-                reactor.register_timer(now_stop + 0.5, move |_, _| {
-                    if let Ok(mut h) = host_for_off.try_lock() {
-                        let _ = h.run_script("M84");
-                        h.emit_output("!! Motors disabled after homing stop");
-                    }
-                    crate::reactor::NEVER
-                });
-                Ok(json!({
-                    "stopped": true,
-                    "message": "Homing stopped",
-                }))
-            } else {
-                Ok(json!({
-                    "stopped": false,
-                    "message": "Not currently homing",
-                }))
             }
+            Ok(resp)
         }
         "zdown_force_stop" => {
-            let handler_opt = inner_rc.borrow().zdown_force_stop_handler.clone();
-            let was_active = handler_opt.as_ref().is_some_and(|cb| cb());
-            let host_ref = Arc::clone(&inner_rc.borrow().host);
-            if let Ok(mut h) = host_ref.try_lock() {
-                let _ = h.run_script("KZ_ALIGN_ABORT");
-            }
+            let (was_active, resp) = inner_rc.borrow().dispatcher.zdown_force_stop();
             if was_active {
                 mutated = true;
             }
-            Ok(json!({
-                "result": "success",
-                "was_active": was_active,
-            }))
+            Ok(resp)
         }
         "register_remote_method" => {
             let Some(remote_method) = params.get("remote_method").and_then(|v| v.as_str()) else {
@@ -867,42 +1075,21 @@ fn process_single_frame(
             Ok(json!({}))
         }
         "objects/list" => {
-            let (host, bridge) = {
-                let inner = inner_rc.borrow();
-                (
-                    Arc::clone(&inner.host),
-                    Arc::clone(&inner.telemetry_bridge),
-                )
-            };
-            let objs = if let Ok(h) = host.try_lock() {
-                h.list_objects()
-            } else {
-                bridge.list_objects_cached()
-            };
+            let objs = inner_rc.borrow().telemetry_bridge.list_objects_cached();
             Ok(json!({ "objects": objs }))
         }
         "objects/query" | "objects/subscribe" => {
             let is_sub = method == "objects/subscribe";
             match parse_objects_filter_param(params) {
                 Ok(requested) => {
-                    let now = monotonic_sec().max(eventtime);
-                    let status = {
-                        let (host, bridge) = {
-                            let inner = inner_rc.borrow();
-                            (
-                                Arc::clone(&inner.host),
-                                Arc::clone(&inner.telemetry_bridge),
-                            )
-                        };
-                        let res = if let Ok(h) = host.try_lock() {
-                            let queried = h.query_objects_filtered(&requested, now);
-                            h.refresh_telemetry_snapshot(now, false);
-                            queried
-                        } else {
-                            bridge.query_objects_filtered_cached(&requested)
-                        };
-                        res
+                    let (fast, bridge) = {
+                        let inner = inner_rc.borrow();
+                        let b = Arc::clone(&inner.telemetry_bridge);
+                        (b.load_fast_snapshot(), b)
                     };
+                    let now = monotonic_sec().max(eventtime).max(fast.eventtime);
+                    let status =
+                        bridge.query_objects_filtered_from_snapshot(&fast, &requested, now);
                     if is_sub {
                         let mut tmpl = params
                             .get("response_template")
@@ -937,21 +1124,7 @@ fn process_single_frame(
                 Err(e) => Err(e),
             }
         }
-        "gcode/help" => {
-            let (host, bridge) = {
-                let inner = inner_rc.borrow();
-                (
-                    Arc::clone(&inner.host),
-                    Arc::clone(&inner.telemetry_bridge),
-                )
-            };
-            let help_val = if let Ok(h) = host.try_lock() {
-                h.command_help_map()
-            } else {
-                bridge.help_map_cached()
-            };
-            Ok(help_val)
-        }
+        "gcode/help" => Ok(inner_rc.borrow().telemetry_bridge.help_map_cached()),
         "gcode/script" => {
             let Some(script) = params.get("script").and_then(|v| v.as_str()) else {
                 enqueue_reply(
@@ -968,33 +1141,25 @@ fn process_single_frame(
                 trigger_instant_estop(inner_rc, reactor, "Shutdown due to M112 command");
                 Ok(json!({}))
             } else {
-                let upper = trimmed.to_ascii_uppercase();
-                if upper == "CANCEL_PRINT" || upper.starts_with("CANCEL_PRINT ") {
-                    preempt_active_waits_and_homing(inner_rc);
-                }
-                let tx_opt = inner_rc.borrow().rpc_tx.clone();
-                if let Some(tx) = tx_opt {
-                    let _ = tx.send(AsyncHostRpc::Script {
-                        client_id,
-                        req_id,
-                        script: script.to_string(),
-                    });
-                    return false;
-                }
-                mutated = true;
-                let host = Arc::clone(&inner_rc.borrow().host);
-                let res = host.lock().unwrap().run_script(script);
-                res.map(|()| json!({})).map_err(|e| e.0)
+                return submit_async_client_op(
+                    inner_rc,
+                    client_id,
+                    req_id,
+                    DispatcherOp::Script(script.to_string()),
+                );
             }
         }
         "gcode/restart" => {
             mutated = true;
-            request_instant_restart(inner_rc, "restart");
+            inner_rc.borrow().dispatcher.request_instant_restart("restart");
             Ok(json!({}))
         }
         "gcode/firmware_restart" => {
             mutated = true;
-            request_instant_restart(inner_rc, "firmware_restart");
+            inner_rc
+                .borrow()
+                .dispatcher
+                .request_instant_restart("firmware_restart");
             Ok(json!({}))
         }
         "gcode/subscribe_output" => {
@@ -1015,61 +1180,39 @@ fn process_single_frame(
             Ok(json!({}))
         }
         "pause_resume/pause" => {
-            let tx_opt = inner_rc.borrow().rpc_tx.clone();
-            if let Some(tx) = tx_opt {
-                let _ = tx.send(AsyncHostRpc::Pause { client_id, req_id });
-                return false;
-            }
-            mutated = true;
-            let host = Arc::clone(&inner_rc.borrow().host);
-            let res = host.lock().unwrap().execute_pause();
-            res.map(|()| json!({})).map_err(|e| e.0)
+            return submit_async_client_op(inner_rc, client_id, req_id, DispatcherOp::Pause);
         }
         "pause_resume/resume" => {
-            let tx_opt = inner_rc.borrow().rpc_tx.clone();
-            if let Some(tx) = tx_opt {
-                let _ = tx.send(AsyncHostRpc::Resume { client_id, req_id });
-                return false;
-            }
-            mutated = true;
-            let host = Arc::clone(&inner_rc.borrow().host);
-            let res = host.lock().unwrap().execute_resume();
-            res.map(|()| json!({})).map_err(|e| e.0)
+            return submit_async_client_op(inner_rc, client_id, req_id, DispatcherOp::Resume);
         }
         "pause_resume/cancel" => {
-            preempt_active_waits_and_homing(inner_rc);
-            let tx_opt = inner_rc.borrow().rpc_tx.clone();
-            if let Some(tx) = tx_opt {
-                let _ = tx.send(AsyncHostRpc::Cancel { client_id, req_id });
-                return false;
-            }
-            mutated = true;
-            let host = Arc::clone(&inner_rc.borrow().host);
-            let res = host.lock().unwrap().execute_cancel();
-            res.map(|()| json!({})).map_err(|e| e.0)
+            return submit_async_client_op(inner_rc, client_id, req_id, DispatcherOp::Cancel);
+        }
+        "query_endstops/status" => {
+            return submit_async_client_op(
+                inner_rc,
+                client_id,
+                req_id,
+                DispatcherOp::QueryEndstops,
+            );
         }
         other => {
-            let custom = inner_rc.borrow().custom_endpoints.get(other).cloned();
+            let custom = inner_rc.borrow().dispatcher.lookup_endpoint(other);
             if let Some(handler) = custom {
-                let tx_opt = inner_rc.borrow().rpc_tx.clone();
-                if let Some(tx) = tx_opt {
-                    let _ = tx.send(AsyncHostRpc::Custom {
-                        client_id,
-                        req_id,
+                return submit_async_client_op(
+                    inner_rc,
+                    client_id,
+                    req_id,
+                    DispatcherOp::Custom {
                         handler,
                         params: params.clone(),
-                    });
-                    return false;
-                }
-                mutated = true;
-                let host = Arc::clone(&inner_rc.borrow().host);
-                handler(&host, params)
-            } else {
-                Err(format!(
-                    "webhooks: No registered callback for path '{}'",
-                    other
-                ))
+                    },
+                );
             }
+            Err(format!(
+                "webhooks: No registered callback for path '{}'",
+                other
+            ))
         }
     };
 
@@ -1080,22 +1223,38 @@ fn process_single_frame(
     mutated
 }
 
-fn preempt_active_waits_and_homing(inner_rc: &Rc<RefCell<ServerInner>>) {
-    let (bridge, fs_opt, zd_opt) = {
+fn submit_async_client_op(
+    inner_rc: &Rc<RefCell<ServerInner>>,
+    client_id: usize,
+    req_id: Option<JsonValue>,
+    op: DispatcherOp,
+) -> bool {
+    let (dispatcher, replies, waker, notify_w_opt) = {
         let inner = inner_rc.borrow();
         (
-            Arc::clone(&inner.telemetry_bridge),
-            inner.force_stop_handler.clone(),
-            inner.zdown_force_stop_handler.clone(),
+            Arc::clone(&inner.dispatcher),
+            Arc::clone(&inner.reply_queue),
+            inner.notify_waker.clone(),
+            inner.notify_fds.map(|(_, w)| w),
         )
     };
-    bridge.request_cancel_wait();
-    if let Some(cb) = fs_opt {
-        let _ = cb();
+    let req_id_for_cb = req_id.clone();
+    let send_res = dispatcher.submit_async(op, move |outcome| {
+        replies.lock().unwrap().push(PendingRpcReply {
+            client_id,
+            req_id: req_id_for_cb,
+            outcome,
+            mutated: true,
+        });
+        if let Some(wfd) = notify_w_opt {
+            signal_pipe_byte(wfd);
+        }
+        waker.wake();
+    });
+    if let Err(err) = send_res {
+        enqueue_reply(inner_rc, client_id, req_id, Err(err));
     }
-    if let Some(cb) = zd_opt {
-        let _ = cb();
-    }
+    false
 }
 
 fn trigger_instant_estop(
@@ -1103,48 +1262,10 @@ fn trigger_instant_estop(
     reactor: &mut Reactor,
     reason: &str,
 ) {
-    let (host, bridge, fs_opt, zd_opt, tx_opt) = {
-        let inner = inner_rc.borrow();
-        (
-            Arc::clone(&inner.host),
-            Arc::clone(&inner.telemetry_bridge),
-            inner.force_stop_handler.clone(),
-            inner.zdown_force_stop_handler.clone(),
-            inner.rpc_tx.clone(),
-        )
-    };
-    bridge.trigger_lockfree_emergency_stop(reason);
-    if let Some(cb) = fs_opt {
-        let _ = cb();
-    }
-    if let Some(cb) = zd_opt {
-        let _ = cb();
-    }
-    if let Ok(mut h) = host.try_lock() {
-        h.trigger_emergency_stop(reason);
-    } else {
+    let handled_inline = inner_rc.borrow().dispatcher.trigger_instant_estop(reason);
+    if !handled_inline {
         broadcast_gcode_output(inner_rc, reactor, &format!("!! {reason}"));
-        if let Some(tx) = tx_opt {
-            let _ = tx.send(AsyncHostRpc::EmergencyStopCleanup {
-                reason: reason.to_string(),
-            });
-        }
-    };
-}
-
-fn request_instant_restart(inner_rc: &Rc<RefCell<ServerInner>>, kind: &'static str) {
-    preempt_active_waits_and_homing(inner_rc);
-    let (host, bridge) = {
-        let inner = inner_rc.borrow();
-        (
-            Arc::clone(&inner.host),
-            Arc::clone(&inner.telemetry_bridge),
-        )
-    };
-    bridge.request_restart_lockfree(kind);
-    if let Ok(mut h) = host.try_lock() {
-        h.request_restart(kind);
-    };
+    }
 }
 
 fn drain_console_and_remote_queues(inner_rc: &Rc<RefCell<ServerInner>>, reactor: &mut Reactor) {
@@ -1304,26 +1425,18 @@ fn broadcast_subscription_diffs(
     }
 
     let full_snapshots: FxHashMap<String, JsonMap<String, JsonValue>> = {
-        let (host, bridge) = {
+        let (fast, bridge) = {
             let inner = inner_rc.borrow();
-            (
-                Arc::clone(&inner.host),
-                Arc::clone(&inner.telemetry_bridge),
-            )
+            let b = Arc::clone(&inner.telemetry_bridge);
+            (b.load_fast_snapshot(), b)
         };
+        let now = eventtime.max(fast.eventtime);
         let mut map = FxHashMap::default();
-        if let Ok(h) = host.try_lock() {
-            for name in union_names {
-                if let Some(JsonValue::Object(obj_map)) = h.query_object_status(&name, eventtime) {
-                    map.insert(name, obj_map);
-                }
-            }
-            h.refresh_telemetry_snapshot(eventtime, false);
-        } else {
-            for name in union_names {
-                if let Some(JsonValue::Object(obj_map)) = bridge.query_object_cached(&name) {
-                    map.insert(name, obj_map);
-                }
+        for name in union_names {
+            if let Some(JsonValue::Object(obj_map)) =
+                bridge.query_object_from_snapshot(&fast, &name, now)
+            {
+                map.insert(name, obj_map);
             }
         }
         map
@@ -1433,9 +1546,11 @@ fn dispatch_remote_method(
     let targets: Vec<(usize, JsonMap<String, JsonValue>)> = {
         let inner = inner_rc.borrow();
         let Some(conn_map) = inner.remote_methods.get(method) else {
-            if let Ok(h) = inner.host.try_lock() {
-                h.respond_error(&format!("Remote method '{}' not registered", method));
-            }
+            broadcast_gcode_output(
+                inner_rc,
+                reactor,
+                &format!("!! Remote method '{}' not registered", method),
+            );
             return;
         };
         conn_map

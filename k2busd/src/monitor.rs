@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use crate::arc_swap::ArcSwap;
 use crate::bus::{BusController, CheckMode, XferParams, MAX_TIMEOUT_MS};
 use crate::proto;
 use crate::serial::BusTransport;
@@ -271,7 +272,7 @@ struct StoredCfsSlotEvent {
     captured_at: Instant,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 struct MonitorInner {
     cfg: MonitorConfig,
     seq: u64,
@@ -335,6 +336,7 @@ enum NextStep {
 
 pub struct MonitorController {
     inner: Mutex<MonitorInner>,
+    published: ArcSwap<MonitorInner>,
     wake: Condvar,
 }
 
@@ -346,10 +348,17 @@ impl Default for MonitorController {
 
 impl MonitorController {
     pub fn new() -> Self {
+        let init = MonitorInner::default();
         Self {
-            inner: Mutex::new(MonitorInner::default()),
+            published: ArcSwap::from_pointee(init.clone()),
+            inner: Mutex::new(init),
             wake: Condvar::new(),
         }
+    }
+
+    #[inline]
+    fn publish_locked(&self, inner: &MonitorInner) {
+        self.published.store(Arc::new(inner.clone()));
     }
 
     pub fn notify(&self) {
@@ -549,14 +558,17 @@ impl MonitorController {
             cfs_cmds: guard.cfg.cfs_cmds.iter().map(|c| c.hex.clone()).collect(),
             cfs_grace_ms: guard.cfg.cfs_grace_ms,
         };
+        self.publish_locked(&guard);
         drop(guard);
         self.wake.notify_all();
         Ok(ack)
     }
 
+    /// Build a fresh `MonitorSnapshot` with exact `Instant::now()` ages from the wait-free
+    /// `ArcSwap<MonitorInner>` snapshot (never acquires `self.inner` mutex).
     pub fn snapshot(&self, quiet: bool) -> MonitorSnapshot {
         let now = Instant::now();
-        let guard = self.inner.lock().unwrap();
+        let guard = self.published.load();
         let cfs_grace_active = guard.cfs_grace_remaining(now).is_some();
 
         let mut motors = BTreeMap::new();
@@ -661,6 +673,7 @@ impl MonitorController {
     pub fn note_cfs_actuation(&self) {
         let mut guard = self.inner.lock().unwrap();
         guard.last_cfs_actuation = Some(Instant::now());
+        self.publish_locked(&guard);
     }
 
     /// Whether a foreground `xfer` should trigger the post-CFS-actuation grace window.
@@ -675,7 +688,7 @@ impl MonitorController {
         if addr == 0xFF && payload == [0x00, 0x0B, 0x01] {
             return true;
         }
-        let guard = self.inner.lock().unwrap();
+        let guard = self.published.load();
         let cfs_addr = guard.cfg.cfs_addr;
         if cfs_addr == 0 || addr != cfs_addr {
             return false;
@@ -702,6 +715,7 @@ impl MonitorController {
         }
         if touched {
             guard.seq += 1;
+            self.publish_locked(&guard);
             drop(guard);
             self.wake.notify_all();
         }
@@ -892,6 +906,7 @@ impl MonitorController {
                                     detail,
                                 });
                                 st.protection_failures = 0;
+                                self.publish_locked(&guard);
                                 return true;
                             }
                         }
@@ -903,6 +918,7 @@ impl MonitorController {
                         st.protection_failures += 1;
                     }
                 }
+                self.publish_locked(&guard);
                 true
             }
             PollTask::MotorTemp {
@@ -950,6 +966,7 @@ impl MonitorController {
                                         captured_at: done_at,
                                     });
                                     st.temp_failures = 0;
+                                    self.publish_locked(&guard);
                                     return true;
                                 }
                             }
@@ -962,6 +979,7 @@ impl MonitorController {
                         st.temp_failures += 1;
                     }
                 }
+                self.publish_locked(&guard);
                 true
             }
             PollTask::CfsCmd {
@@ -1059,6 +1077,7 @@ impl MonitorController {
                         st.consecutive_failures += 1;
                     }
                 }
+                self.publish_locked(&guard);
                 true
             }
         }

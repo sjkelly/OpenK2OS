@@ -8,6 +8,7 @@
 //! - `-v` / `--verbose`, `-V` / `--version`, `-h` / `--help`
 //! - `<printer.cfg>` positional configuration file path.
 
+use std::collections::VecDeque;
 use std::ffi::CStr;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -15,15 +16,23 @@ use std::os::unix::fs::symlink;
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use k2busd::arc_swap::ArcSwap;
+use k2busd::bus::BusController;
+use k2busd::serial::LazySerial;
+use rustc_hash::FxHashMap;
+use serde_json::{json, Map as JsonMap, Value as JsonValue};
 
 use crate::config::KlipperConfig;
 use crate::gcode::{parse_gcode_line, GCodeHost};
 use crate::reactor::{
-    enable_realtime, pin_thread_sched_other_on_cpu, Reactor, ReactorWaker, EVENT_READ,
+    enable_realtime, monotonic_sec, pin_current_thread_to_cpu, pin_thread_sched_other_on_cpu,
+    set_current_thread_comm, Reactor, ReactorWaker, EVENT_READ,
 };
-use crate::webhooks::{HostStartInfo, WebhooksServer};
+use crate::webhooks::{DispatcherOp, HostStartInfo, KlippyRpcDispatcher, WebhooksServer};
 
 pub const K2KLIPPY_VERSION: &str = "v0.12.0-k2klippy-rust";
 
@@ -710,6 +719,766 @@ pub fn cli_main_args(args: Vec<String>) -> i32 {
     }
 }
 
+/// Pre-boot hook invoked before each `k2klippy` generation loads `printer.cfg`
+/// (e.g. syncing managed config headers while preserving `SAVE_CONFIG`).
+pub type PreStartHookFn = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
+
+/// Options for spawning `k2klippy` inside the unified single-process `k2host` daemon.
+#[derive(Clone)]
+pub struct UnifiedKlippyOptions {
+    pub cli: CliOptions,
+    /// Pin `k2klippy` reactor and all spawned `serialqueue` real-time threads to `CPU1`.
+    pub pin_cpu1: bool,
+    /// Shared in-process `k2busd` controller (eliminates `/var/run/k2busd.sock` IPC).
+    pub inprocess_bus: Option<Arc<BusController<LazySerial>>>,
+    /// Optional hook run before each initial boot and in-process `RESTART` / `FIRMWARE_RESTART`.
+    pub pre_start_hook: Option<PreStartHookFn>,
+}
+
+/// Asynchronous lifecycle and console events emitted by [`DirectKlippyHandle`] to in-process `k2raker`.
+#[derive(Debug, Clone)]
+pub enum DirectKlippyEvent {
+    GcodeOutput(String),
+    LifecycleChanged { epoch: u64, connected: bool },
+}
+
+struct ActiveKlippyGen {
+    epoch: u64,
+    waker: ReactorWaker,
+    dispatcher: Arc<KlippyRpcDispatcher>,
+}
+
+struct SupervisorControl {
+    desired_running: bool,
+    shutdown: bool,
+    force_restart_ticket: u64,
+}
+
+struct DirectSharedState {
+    active: ArcSwap<Option<Arc<ActiveKlippyGen>>>,
+    events_queue: Mutex<VecDeque<DirectKlippyEvent>>,
+    wake_senders: Mutex<Vec<mpsc::SyncSender<()>>>,
+    ctl: (Mutex<SupervisorControl>, Condvar),
+}
+
+impl DirectSharedState {
+    fn notify_wakers(&self) {
+        if let Ok(mut guard) = self.wake_senders.try_lock() {
+            guard.retain(|tx| match tx.try_send(()) {
+                Ok(()) | Err(mpsc::TrySendError::Full(())) => true,
+                Err(mpsc::TrySendError::Disconnected(())) => false,
+            });
+        }
+    }
+
+    fn push_event(&self, ev: DirectKlippyEvent) {
+        {
+            let mut q = self.events_queue.lock().unwrap();
+            if q.len() >= 8192 {
+                q.pop_front();
+            }
+            q.push_back(ev);
+        }
+        self.notify_wakers();
+    }
+}
+
+/// Zero-IPC in-process handle to `k2klippy` (`CPU1`), providing wait-free `ArcSwap` telemetry
+/// reads, direct typed command channels, and in-process `RESTART` / `FIRMWARE_RESTART` / service
+/// `start`/`stop`/`restart` lifecycle control without dropping `k2raker` or `k2busd`.
+pub struct DirectKlippyHandle {
+    shared: Arc<DirectSharedState>,
+    join: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl DirectKlippyHandle {
+    pub fn is_connected(&self) -> bool {
+        self.shared.active.load().is_some()
+    }
+
+    pub fn current_epoch(&self) -> Option<u64> {
+        let active_arc = self.shared.active.load();
+        (*active_arc).as_ref().map(|g| g.epoch)
+    }
+
+    /// Wait-free `(generation_epoch, fast_seq, eventtime)` probe (`O(1)`, zero heap allocation).
+    pub fn telemetry_seq(&self) -> Option<(u64, u64, f64)> {
+        let active_arc = self.shared.active.load();
+        let gen = (*active_arc).as_ref()?;
+        let fast = gen.dispatcher.telemetry_bridge().load_fast_snapshot();
+        Some((gen.epoch, fast.seq, fast.eventtime))
+    }
+
+    /// Diagnostic counter: number of `SlowTelemetrySnapshot` JSON rebuilds performed on `CPU1`.
+    pub fn cpu1_json_rebuild_count(&self) -> Option<u64> {
+        let active_arc = self.shared.active.load();
+        let gen = (*active_arc).as_ref()?;
+        Some(gen.dispatcher.telemetry_bridge().cpu1_json_rebuild_count())
+    }
+
+    /// Register a coalesced `SyncSender<()>` wakeup receiver notified on telemetry `ArcSwap` stores,
+    /// G-code console output lines, and generation lifecycle transitions.
+    pub fn register_wakeup(&self) -> mpsc::Receiver<()> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.shared.wake_senders.lock().unwrap().push(tx.clone());
+        if let Some(ref gen) = *self.shared.active.load() {
+            gen.dispatcher
+                .telemetry_bridge()
+                .register_telemetry_waker(tx);
+        }
+        rx
+    }
+
+    /// Drain pending console output lines and lifecycle transitions in `O(1)`.
+    pub fn drain_events(&self) -> Vec<DirectKlippyEvent> {
+        let mut q = self.shared.events_queue.lock().unwrap();
+        q.drain(..).collect()
+    }
+
+    fn require_gen(&self) -> Result<Arc<ActiveKlippyGen>, String> {
+        let active_arc = self.shared.active.load();
+        (*active_arc)
+            .as_ref()
+            .cloned()
+            .ok_or_else(|| "Klippy Host not connected".to_string())
+    }
+
+    pub fn host_info(&self) -> Result<JsonValue, String> {
+        Ok(self.require_gen()?.dispatcher.host_info_json())
+    }
+
+    pub fn list_objects(&self) -> Result<Vec<String>, String> {
+        Ok(self
+            .require_gen()?
+            .dispatcher
+            .telemetry_bridge()
+            .list_objects_cached())
+    }
+
+    pub fn gcode_help(&self) -> Result<JsonValue, String> {
+        Ok(self
+            .require_gen()?
+            .dispatcher
+            .telemetry_bridge()
+            .help_map_cached())
+    }
+
+    pub fn list_endpoints(&self) -> Result<Vec<String>, String> {
+        Ok(self.require_gen()?.dispatcher.list_endpoints())
+    }
+
+    /// Materialize requested status objects strictly on `CPU0` from the wait-free
+    /// `ArcSwap<FastTelemetrySnapshot>` + atomic `LiveTelemetryHandles` (`0` `CPU1` locks).
+    pub fn query_objects(
+        &self,
+        requested: &FxHashMap<String, Option<Vec<String>>>,
+    ) -> Result<(f64, JsonMap<String, JsonValue>), String> {
+        let gen = self.require_gen()?;
+        let bridge = gen.dispatcher.telemetry_bridge();
+        let fast = bridge.load_fast_snapshot();
+        let now = monotonic_sec().max(fast.eventtime);
+        let status = bridge.query_objects_filtered_from_snapshot(&fast, requested, now);
+        Ok((now, status))
+    }
+
+    pub fn emergency_stop(&self) -> Result<JsonValue, String> {
+        let gen = self.require_gen()?;
+        let reason = "Shutdown due to webhooks request";
+        let handled_inline = gen.dispatcher.trigger_instant_estop(reason);
+        if !handled_inline {
+            self.shared
+                .push_event(DirectKlippyEvent::GcodeOutput(format!("!! {reason}")));
+        }
+        Ok(json!({}))
+    }
+
+    pub fn restart(&self) -> Result<JsonValue, String> {
+        let gen = self.require_gen()?;
+        gen.dispatcher.request_instant_restart("restart");
+        Ok(json!({}))
+    }
+
+    pub fn firmware_restart(&self) -> Result<JsonValue, String> {
+        let gen = self.require_gen()?;
+        gen.dispatcher.request_instant_restart("firmware_restart");
+        Ok(json!({}))
+    }
+
+    pub fn gcode_script(&self, script: &str) -> Result<JsonValue, String> {
+        let gen = self.require_gen()?;
+        gen.dispatcher
+            .call_blocking(DispatcherOp::Script(script.to_string()))
+    }
+
+    pub fn pause(&self) -> Result<JsonValue, String> {
+        let gen = self.require_gen()?;
+        gen.dispatcher.call_blocking(DispatcherOp::Pause)
+    }
+
+    pub fn resume(&self) -> Result<JsonValue, String> {
+        let gen = self.require_gen()?;
+        gen.dispatcher.call_blocking(DispatcherOp::Resume)
+    }
+
+    pub fn cancel(&self) -> Result<JsonValue, String> {
+        let gen = self.require_gen()?;
+        gen.dispatcher.call_blocking(DispatcherOp::Cancel)
+    }
+
+    pub fn call_endpoint(&self, method: &str, params: JsonValue) -> Result<JsonValue, String> {
+        let gen = self.require_gen()?;
+        match method {
+            "list_endpoints" => Ok(json!({ "endpoints": gen.dispatcher.list_endpoints() })),
+            "info" => Ok(gen.dispatcher.host_info_json()),
+            "shakehands" => Ok(gen.dispatcher.shakehands_json()),
+            "emergency_stop" => self.emergency_stop(),
+            "force_stop_homing" => {
+                let (stopped, resp) = gen.dispatcher.force_stop_homing();
+                if stopped {
+                    self.shared.push_event(DirectKlippyEvent::GcodeOutput(
+                        "!! Force stop homing triggered - move stopped".to_string(),
+                    ));
+                }
+                Ok(resp)
+            }
+            "zdown_force_stop" => Ok(gen.dispatcher.zdown_force_stop().1),
+            "objects/list" => Ok(json!({ "objects": self.list_objects()? })),
+            "gcode/help" => self.gcode_help(),
+            "gcode/restart" => self.restart(),
+            "gcode/firmware_restart" => self.firmware_restart(),
+            "gcode/script" => {
+                let Some(s) = params.get("script").and_then(JsonValue::as_str) else {
+                    return Err("Missing 'script' string parameter".to_string());
+                };
+                self.gcode_script(s)
+            }
+            "pause_resume/pause" => self.pause(),
+            "pause_resume/resume" => self.resume(),
+            "pause_resume/cancel" => self.cancel(),
+            "query_endstops/status" => gen.dispatcher.call_blocking(DispatcherOp::QueryEndstops),
+            other => {
+                let Some(handler) = gen.dispatcher.lookup_endpoint(other) else {
+                    return Err(format!(
+                        "webhooks: No registered callback for path '{}'",
+                        other
+                    ));
+                };
+                let obj = match params {
+                    JsonValue::Null => JsonMap::new(),
+                    JsonValue::Object(m) => m,
+                    _ => return Err("'params' must be a JSON object".to_string()),
+                };
+                gen.dispatcher
+                    .call_blocking(DispatcherOp::Custom { handler, params: obj })
+            }
+        }
+    }
+
+    pub fn is_service_running(&self) -> bool {
+        let (lock, _) = &self.shared.ctl;
+        let ctl = lock.lock().unwrap();
+        ctl.desired_running && !ctl.shutdown
+    }
+
+    pub fn service_stop(&self) {
+        let (lock, cv) = &self.shared.ctl;
+        {
+            let mut ctl = lock.lock().unwrap();
+            ctl.desired_running = false;
+            cv.notify_all();
+        }
+        if let Some(ref gen) = *self.shared.active.load() {
+            gen.dispatcher.preempt_active_waits_and_homing();
+            gen.waker.request_stop();
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while self.shared.active.load().is_some() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    pub fn service_start(&self) {
+        let (lock, cv) = &self.shared.ctl;
+        let already_active = self.shared.active.load().is_some();
+        {
+            let mut ctl = lock.lock().unwrap();
+            ctl.desired_running = true;
+            cv.notify_all();
+        }
+        if !already_active {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while self.shared.active.load().is_none() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+
+    pub fn service_restart(&self) {
+        let prev_epoch = self.current_epoch().unwrap_or(0);
+        let (lock, cv) = &self.shared.ctl;
+        {
+            let mut ctl = lock.lock().unwrap();
+            ctl.desired_running = true;
+            ctl.force_restart_ticket = ctl.force_restart_ticket.wrapping_add(1);
+            cv.notify_all();
+        }
+        if let Some(ref gen) = *self.shared.active.load() {
+            gen.dispatcher.preempt_active_waits_and_homing();
+            gen.waker.request_stop();
+        }
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < deadline {
+            if let Some(cur_epoch) = self.current_epoch() {
+                if cur_epoch > prev_epoch {
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    pub fn shutdown(&self) {
+        let (lock, cv) = &self.shared.ctl;
+        {
+            let mut ctl = lock.lock().unwrap();
+            ctl.shutdown = true;
+            ctl.desired_running = false;
+            cv.notify_all();
+        }
+        if let Some(ref gen) = *self.shared.active.load() {
+            gen.dispatcher.preempt_active_waits_and_homing();
+            gen.waker.request_stop();
+        }
+        if let Some(jh) = self.join.lock().unwrap().take() {
+            if jh.thread().id() != thread::current().id() {
+                let _ = jh.join();
+            }
+        }
+    }
+}
+
+impl Drop for DirectKlippyHandle {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// Spawn `k2klippy` inside the unified `k2host` process (`CPU1`, `SCHED_FIFO 50/80`) with
+/// in-process `RESTART` / `FIRMWARE_RESTART` / `SAVE_CONFIG` lifecycle supervision and
+/// optional `/tmp/klippy_uds` listener (`CPU0`, `SCHED_OTHER`) for HelixScreen and CLI tools.
+pub fn spawn_klippy_unified(opts: UnifiedKlippyOptions) -> Result<Arc<DirectKlippyHandle>, String> {
+    let shared = Arc::new(DirectSharedState {
+        active: ArcSwap::from_pointee(None),
+        events_queue: Mutex::new(VecDeque::with_capacity(256)),
+        wake_senders: Mutex::new(Vec::new()),
+        ctl: (
+            Mutex::new(SupervisorControl {
+                desired_running: true,
+                shutdown: false,
+                force_restart_ticket: 0,
+            }),
+            Condvar::new(),
+        ),
+    });
+
+    let (boot_tx, boot_rx) = mpsc::sync_channel::<Result<(), String>>(1);
+    let sup_shared = Arc::clone(&shared);
+    let join = thread::Builder::new()
+        .name("k2klippy".to_string())
+        .spawn(move || run_unified_supervisor(opts, sup_shared, boot_tx))
+        .map_err(|e| format!("Failed to spawn unified k2klippy thread: {e}"))?;
+
+    match boot_rx.recv() {
+        Ok(Ok(())) => Ok(Arc::new(DirectKlippyHandle {
+            shared,
+            join: Mutex::new(Some(join)),
+        })),
+        Ok(Err(err)) => {
+            let _ = join.join();
+            Err(err)
+        }
+        Err(_) => {
+            let _ = join.join();
+            Err("Unified k2klippy thread exited before signaling initial boot".to_string())
+        }
+    }
+}
+
+fn run_unified_supervisor(
+    opts: UnifiedKlippyOptions,
+    shared: Arc<DirectSharedState>,
+    boot_tx: mpsc::SyncSender<Result<(), String>>,
+) {
+    // Pin `k2klippy` to `CPU1` BEFORE `assemble_hardware()` spawns `serialqueue` `SCHED_FIFO 80`
+    // threads so every real-time motion/MCU thread inherits `CPU1` affinity!
+    set_current_thread_comm("k2klippy");
+    if opts.pin_cpu1 {
+        let _ = pin_current_thread_to_cpu(1);
+    }
+
+    let log_file = match opts.cli.logfile {
+        Some(ref p) => match open_append_log(p) {
+            Ok(lf) => Some(lf),
+            Err(e) => {
+                let _ = boot_tx.send(Err(e));
+                return;
+            }
+        },
+        None => None,
+    };
+
+    let mut boot_signaled = false;
+    let mut next_epoch: u64 = 1;
+
+    loop {
+        let seen_restart_ticket = {
+            let (lock, cv) = &shared.ctl;
+            let mut ctl = lock.lock().unwrap();
+            while !ctl.desired_running && !ctl.shutdown {
+                ctl = cv.wait(ctl).unwrap();
+            }
+            if ctl.shutdown {
+                if !boot_signaled {
+                    let _ = boot_tx.send(Err("k2klippy shut down during boot".to_string()));
+                }
+                return;
+            }
+            ctl.force_restart_ticket
+        };
+
+        if let Some(ref hook) = opts.pre_start_hook {
+            if let Err(hook_err) = hook() {
+                write_log_line(
+                    &log_file,
+                    opts.cli.verbose,
+                    &format!("pre_start_hook warning: {hook_err}"),
+                );
+            }
+        }
+
+        write_log_line(
+            &log_file,
+            opts.cli.verbose,
+            &format!(
+                "Starting unified k2klippy {} (epoch {}) with config '{}'",
+                K2KLIPPY_VERSION,
+                next_epoch,
+                opts.cli.config_path.display()
+            ),
+        );
+
+        if opts.cli.realtime {
+            if let Err(rt_err) = enable_realtime(Some(50), true) {
+                write_log_line(
+                    &log_file,
+                    opts.cli.verbose,
+                    &format!("Real-time scheduling warning (continuing): {rt_err}"),
+                );
+            }
+        }
+
+        let (mut host, cfg_ok) = match KlipperConfig::load(&opts.cli.config_path)
+            .map_err(|e| e.to_string())
+            .and_then(|cfg| GCodeHost::new(cfg).map_err(|e| e.to_string()))
+        {
+            Ok(h) => (h, true),
+            Err(cfg_err) => {
+                write_log_line(
+                    &log_file,
+                    opts.cli.verbose,
+                    &format!("Config initialization error: {cfg_err}"),
+                );
+                let fallback_cfg =
+                    KlipperConfig::parse_str("", None).expect("empty KlipperConfig is valid");
+                let mut h = GCodeHost::new(fallback_cfg).expect("empty GCodeHost is valid");
+                h.set_error(cfg_err);
+                (h, false)
+            }
+        };
+
+        host.set_inprocess_bus(opts.inprocess_bus.clone());
+
+        if let Some(ref lf) = log_file {
+            let lf_cb = Arc::clone(lf);
+            host.add_output_listener(Arc::new(move |line| {
+                if let Ok(mut g) = lf_cb.lock() {
+                    let _ = writeln!(g, "gcode: {}", line);
+                }
+            }));
+        }
+        {
+            let shared_out = Arc::clone(&shared);
+            host.add_output_listener(Arc::new(move |line| {
+                shared_out.push_event(DirectKlippyEvent::GcodeOutput(line.to_string()));
+            }));
+        }
+
+        if cfg_ok {
+            let mut hw_result = host.assemble_hardware();
+            if let Err(ref hw_err) = hw_result {
+                if is_config_crc_mismatch_error(hw_err) {
+                    write_log_line(
+                        &log_file,
+                        opts.cli.verbose,
+                        &format!(
+                            "Config CRC mismatch on warm boot ({hw_err}); resetting MCUs in-process"
+                        ),
+                    );
+                    host.shutdown_hardware(true);
+                    thread::sleep(Duration::from_millis(30));
+                    hw_result = host.assemble_hardware();
+                }
+            }
+            match hw_result {
+                Ok(()) => {
+                    host.set_ready();
+                    if !opts.cli.realtime && !host.is_all_mcus_simulated() {
+                        if let Err(rt_err) = enable_realtime(Some(50), true) {
+                            write_log_line(
+                                &log_file,
+                                opts.cli.verbose,
+                                &format!("Best-effort SCHED_FIFO/mlockall skipped: {rt_err}"),
+                            );
+                        }
+                    }
+                    host.on_ready_suite();
+                }
+                Err(hw_err) => {
+                    write_log_line(
+                        &log_file,
+                        opts.cli.verbose,
+                        &format!("Hardware initialization error: {hw_err}"),
+                    );
+                    host.set_error(hw_err);
+                }
+            }
+        }
+
+        let homing_abort = host
+            .homing_abort_controller()
+            .map(|ctrl| -> crate::webhooks::ForceStopHomingHandler {
+                Arc::new(move || ctrl.force_stop_homing())
+            });
+        let z_align_abort = host
+            .z_align_abort_handler()
+            .map(|cb| -> crate::webhooks::ForceStopHomingHandler { Arc::new(move || cb()) });
+
+        let host_arc = Arc::new(Mutex::new(host));
+        let mut reactor = match Reactor::new() {
+            Ok(r) => r,
+            Err(e) => {
+                let msg = format!("Reactor init failed: {e}");
+                if !boot_signaled {
+                    let _ = boot_tx.send(Err(msg));
+                }
+                return;
+            }
+        };
+        GCodeHost::attach_reactor(&host_arc, &mut reactor);
+
+        let now_boot = reactor.monotonic();
+        let hw_tick_host = Arc::clone(&host_arc);
+        reactor.register_timer(now_boot + 0.100, move |r, eventtime| {
+            let mut h = hw_tick_host.lock().unwrap();
+            if let Some(kind) = h.restart_requested() {
+                h.shutdown_hardware(kind == "firmware_restart");
+                r.request_stop();
+                return crate::reactor::NEVER;
+            }
+            h.periodic_hardware_tick(eventtime);
+            eventtime + 0.100
+        });
+
+        let suite_tick_host = Arc::clone(&host_arc);
+        reactor.register_timer(now_boot + 1.0, move |_, eventtime| {
+            let mut h = suite_tick_host.lock().unwrap();
+            let delay = h.periodic_suite_tick(eventtime);
+            eventtime + delay
+        });
+
+        let start_info = HostStartInfo {
+            config_file: opts.cli.config_path.display().to_string(),
+            log_file: opts
+                .cli
+                .logfile
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
+            software_version: K2KLIPPY_VERSION.to_string(),
+            ..HostStartInfo::default()
+        };
+
+        let dispatcher = match KlippyRpcDispatcher::new(
+            Arc::clone(&host_arc),
+            start_info,
+            homing_abort,
+            z_align_abort,
+        ) {
+            Ok(d) => d,
+            Err(e) => {
+                let msg = format!("Failed to spawn KlippyRpcDispatcher: {e}");
+                if !boot_signaled {
+                    let _ = boot_tx.send(Err(msg));
+                }
+                return;
+            }
+        };
+
+        // Re-attach all registered in-process telemetry wakers to this generation's bridge.
+        {
+            let senders = shared.wake_senders.lock().unwrap();
+            for tx in senders.iter() {
+                dispatcher
+                    .telemetry_bridge()
+                    .register_telemetry_waker(tx.clone());
+            }
+        }
+
+        let uds_guard = match opts.cli.api_server_uds {
+            Some(ref uds) => {
+                let uds_path = uds.clone();
+                let uds_disp = Arc::clone(&dispatcher);
+                let (uds_tx, uds_rx) = mpsc::sync_channel::<Result<ReactorWaker, String>>(1);
+                let uds_join = match thread::Builder::new()
+                    .name("k2klippy-uds".to_string())
+                    .spawn(move || {
+                        pin_thread_sched_other_on_cpu(0);
+                        let mut uds_reactor = match Reactor::new() {
+                            Ok(r) => r,
+                            Err(e) => {
+                                let _ = uds_tx.send(Err(format!(
+                                    "Failed to create webhooks UDS reactor: {e}"
+                                )));
+                                return;
+                            }
+                        };
+                        let wh = match WebhooksServer::bind_and_attach_with_dispatcher(
+                            &uds_path,
+                            uds_disp,
+                            &mut uds_reactor,
+                        ) {
+                            Ok(s) => s,
+                            Err(e) => {
+                                let _ = uds_tx.send(Err(format!(
+                                    "Failed to bind webhooks UDS '{}': {}",
+                                    uds_path.display(),
+                                    e
+                                )));
+                                return;
+                            }
+                        };
+                        let _ = uds_tx.send(Ok(uds_reactor.waker()));
+                        let _ = uds_reactor.run();
+                        drop(wh);
+                    }) {
+                    Ok(jh) => jh,
+                    Err(e) => {
+                        let msg = format!("Failed to spawn k2klippy-uds thread: {e}");
+                        if !boot_signaled {
+                            let _ = boot_tx.send(Err(msg));
+                        }
+                        return;
+                    }
+                };
+                match uds_rx.recv() {
+                    Ok(Ok(uds_waker)) => Some(UdsThreadGuard {
+                        waker: uds_waker,
+                        join: Some(uds_join),
+                    }),
+                    Ok(Err(err)) => {
+                        let _ = uds_join.join();
+                        if !boot_signaled {
+                            let _ = boot_tx.send(Err(err));
+                        }
+                        return;
+                    }
+                    Err(_) => {
+                        let _ = uds_join.join();
+                        if !boot_signaled {
+                            let _ = boot_tx
+                                .send(Err("k2klippy-uds exited during startup".to_string()));
+                        }
+                        return;
+                    }
+                }
+            }
+            None => None,
+        };
+
+        let pty_guard = match opts.cli.input_tty {
+            Some(ref tty_path) => setup_input_pty(tty_path, &host_arc, &mut reactor),
+            None => None,
+        };
+
+        let epoch = next_epoch;
+        next_epoch = next_epoch.wrapping_add(1);
+        let gen_waker = reactor.waker();
+        shared.active.store(Arc::new(Some(Arc::new(ActiveKlippyGen {
+            epoch,
+            waker: gen_waker.clone(),
+            dispatcher: Arc::clone(&dispatcher),
+        }))));
+        shared.push_event(DirectKlippyEvent::LifecycleChanged {
+            epoch,
+            connected: true,
+        });
+
+        // Handle rare race where `service_stop`, `service_restart`, or `shutdown` arrived while booting.
+        {
+            let (lock, _) = &shared.ctl;
+            let ctl = lock.lock().unwrap();
+            if ctl.shutdown
+                || !ctl.desired_running
+                || ctl.force_restart_ticket != seen_restart_ticket
+            {
+                gen_waker.request_stop();
+            }
+        }
+
+        write_log_line(
+            &log_file,
+            opts.cli.verbose,
+            &format!(
+                "Unified k2klippy epoch {} ready: state={}",
+                epoch,
+                dispatcher.telemetry_bridge().state_snapshot().0.as_str()
+            ),
+        );
+
+        if !boot_signaled {
+            boot_signaled = true;
+            let _ = boot_tx.send(Ok(()));
+        }
+
+        let _ = reactor.run();
+
+        // Tear down this generation cleanly before restarting or parking!
+        shared.active.store(Arc::new(None));
+        shared.push_event(DirectKlippyEvent::LifecycleChanged {
+            epoch,
+            connected: false,
+        });
+        drop(pty_guard);
+        drop(uds_guard);
+        dispatcher.shutdown();
+        {
+            let mut h = host_arc.lock().unwrap();
+            if h.restart_requested().is_none() {
+                h.shutdown_hardware(false);
+            }
+        }
+
+        let should_exit = {
+            let (lock, _) = &shared.ctl;
+            lock.lock().unwrap().shutdown
+        };
+        if should_exit {
+            write_log_line(&log_file, opts.cli.verbose, "Unified k2klippy shut down cleanly");
+            return;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -750,5 +1519,192 @@ mod tests {
             Ok(CliParseOutcome::Version(_))
         ));
         assert!(parse_cli_args(&["k2klippy".to_string()]).is_err());
+    }
+
+    #[test]
+    fn unified_klippy_streams_sd_print_with_zero_cpu1_json_and_restarts_in_process() {
+        use std::io::Read;
+        use std::os::unix::net::UnixStream;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "k2klippy_unified_test_{}_{}",
+            std::process::id(),
+            crate::reactor::monotonic_ns()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+        let gcodes_dir = tmp.join("gcodes");
+        fs::create_dir_all(&gcodes_dir).unwrap();
+
+        let cfg_path = tmp.join("printer.cfg");
+        fs::write(
+            &cfg_path,
+            format!(
+                "[mcu]\n\
+                 serial: /dev/null\n\
+                 \n\
+                 [printer]\n\
+                 kinematics: none\n\
+                 max_velocity: 500\n\
+                 max_accel: 10000\n\
+                 \n\
+                 [virtual_sdcard]\n\
+                 path: {}\n\
+                 \n\
+                 [pause_resume]\n\
+                 [display_status]\n\
+                 [exclude_object]\n\
+                 [respond]\n",
+                gcodes_dir.display()
+            ),
+        )
+        .unwrap();
+
+        // Build a 1,200-line print file exercising G0/G1, M104, M106, M73, M117,
+        // SET_PRINT_STATS_INFO, and EXCLUDE_OBJECT_START / EXCLUDE_OBJECT_END.
+        let mut gcode_body = String::with_capacity(64 * 1024);
+        gcode_body.push_str("G90\nM83\nM104 S215\nM106 S128\n");
+        gcode_body.push_str("SET_PRINT_STATS_INFO TOTAL_LAYER=12\n");
+        for i in 0..1200 {
+            if i % 100 == 0 {
+                let layer = (i / 100) + 1;
+                let pct = ((layer * 100) / 12).min(100);
+                gcode_body.push_str(&format!(
+                    "SET_PRINT_STATS_INFO CURRENT_LAYER={layer}\nM73 P{pct}\nM117 Layer {layer}\n\
+                     EXCLUDE_OBJECT_START NAME=part1\n"
+                ));
+            }
+            let x = 10.0 + (i as f64) * 0.05;
+            let y = 20.0 + ((i % 40) as f64) * 0.25;
+            gcode_body.push_str(&format!("G1 X{x:.3} Y{y:.3} E0.025 F9000\n"));
+            if i % 100 == 99 {
+                gcode_body.push_str("EXCLUDE_OBJECT_END NAME=part1\n");
+            }
+        }
+        gcode_body.push_str("M107\nM104 S0\n");
+        fs::write(gcodes_dir.join("zero_json_bench.gcode"), &gcode_body).unwrap();
+
+        let uds_path = tmp.join("klippy_uds.sock");
+        let hook_calls = Arc::new( std::sync::atomic::AtomicUsize::new(0) );
+        let hook_counter = Arc::clone(&hook_calls);
+
+        let handle = spawn_klippy_unified(UnifiedKlippyOptions {
+            cli: CliOptions {
+                config_path: cfg_path.clone(),
+                api_server_uds: Some(uds_path.clone()),
+                logfile: None,
+                input_tty: None,
+                verbose: false,
+                realtime: false,
+            },
+            pin_cpu1: false,
+            inprocess_bus: None,
+            pre_start_hook: Some(Arc::new(move || {
+                hook_counter.fetch_add(1, Ordering::AcqRel);
+                Ok(())
+            })),
+        })
+        .expect("spawn_klippy_unified");
+
+        assert_eq!(handle.current_epoch(), Some(1));
+        assert_eq!(hook_calls.load(Ordering::Acquire), 1);
+        let info = handle.host_info().expect("host_info");
+        assert_eq!(info["state"], "ready");
+
+        // Define an object once before steady-state printing (mirrors slicer header).
+        handle
+            .gcode_script("EXCLUDE_OBJECT_DEFINE NAME=part1 CENTER=50,50")
+            .expect("define exclude_object");
+
+        let rebuilds_before = handle
+            .cpu1_json_rebuild_count()
+            .expect("cpu1_json_rebuild_count before");
+        let (_, seq_before, _) = handle.telemetry_seq().expect("telemetry_seq before");
+
+        // Start SD print (`SDCARD_PRINT_FILE` is a non-fast start command = at most 1 slow rebuild
+        // at print launch, followed by 1,200 streaming print lines with ZERO slow JSON rebuilds!).
+        handle
+            .gcode_script("SDCARD_PRINT_FILE FILENAME=\"zero_json_bench.gcode\"")
+            .expect("start sd print");
+        let rebuilds_at_launch = handle.cpu1_json_rebuild_count().unwrap();
+        assert!(
+            rebuilds_at_launch <= rebuilds_before + 1,
+            "unexpected rebuilds at launch: before={rebuilds_before} launch={rebuilds_at_launch}"
+        );
+
+        // Wait for print completion strictly via wait-free `ArcSwap` queries.
+        let mut req = FxHashMap::default();
+        req.insert("print_stats".to_string(), None);
+        req.insert("virtual_sdcard".to_string(), None);
+        req.insert("display_status".to_string(), None);
+        req.insert("gcode_move".to_string(), None);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut completed = false;
+        while Instant::now() < deadline {
+            let (_, status) = handle.query_objects(&req).expect("query_objects");
+            if status["print_stats"]["state"] == "complete" {
+                assert_eq!(status["print_stats"]["info"]["current_layer"], 12);
+                assert_eq!(status["display_status"]["message"], "Layer 12");
+                assert!((status["virtual_sdcard"]["progress"].as_f64().unwrap() - 1.0).abs() < 1e-6);
+                completed = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(completed, "SD print did not reach 'complete' state in time");
+
+        let rebuilds_after = handle.cpu1_json_rebuild_count().unwrap();
+        assert_eq!(
+            rebuilds_after, rebuilds_at_launch,
+            "CPU1 performed {} unexpected JSON SlowTelemetrySnapshot rebuilds during 1,200-line print!",
+            rebuilds_after - rebuilds_at_launch
+        );
+        let (_, seq_after, _) = handle.telemetry_seq().unwrap();
+        assert!(seq_after > seq_before);
+
+        // Verify external `/tmp/klippy_uds` listener (for HelixScreen/CLI) works concurrently!
+        {
+            let mut stream = UnixStream::connect(&uds_path).expect("connect klippy_uds");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            stream
+                .write_all(b"{\"id\":42,\"method\":\"info\",\"params\":{}}\x03")
+                .unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                let n = stream.read(&mut chunk).unwrap();
+                assert!(n > 0);
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = buf.iter().position(|&b| b == 0x03) {
+                    let reply: JsonValue = serde_json::from_slice(&buf[..pos]).unwrap();
+                    assert_eq!(reply["id"], 42);
+                    assert_eq!(reply["result"]["state"], "ready");
+                    break;
+                }
+            }
+        }
+
+        // Verify in-process `FIRMWARE_RESTART` transitions epoch `1 -> 2` without exiting!
+        handle.firmware_restart().expect("firmware_restart");
+        let restart_deadline = Instant::now() + Duration::from_secs(5);
+        while handle.current_epoch() != Some(2) && Instant::now() < restart_deadline {
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(handle.current_epoch(), Some(2));
+        assert_eq!(hook_calls.load(Ordering::Acquire), 2);
+        assert_eq!(handle.host_info().unwrap()["state"], "ready");
+
+        // Verify in-process service stop -> start transitions epoch `2 -> 3` cleanly!
+        handle.service_stop();
+        assert!(!handle.is_connected());
+        assert!(!handle.is_service_running());
+        handle.service_start();
+        assert!(handle.is_connected());
+        assert_eq!(handle.current_epoch(), Some(3));
+
+        handle.shutdown();
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

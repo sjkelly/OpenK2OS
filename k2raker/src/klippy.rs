@@ -130,12 +130,43 @@ impl Default for BridgeState {
     }
 }
 
-/// Hook invoked whenever `hark_cfs_slots.lanes` updates over `/tmp/klippy_uds`.
+/// Hook invoked whenever `hark_cfs_slots.lanes` updates over `/tmp/klippy_uds` or `ArcSwap`.
 pub type LanesSyncHook = Arc<dyn Fn(&Map<String, Value>) + Send + Sync>;
 
-/// Multiplexed, non-blocking Klippy Unix Domain Socket bridge.
+/// Lifecycle or console event pushed directly from in-process `k2klippy` without UDS serialization.
+#[derive(Debug, Clone)]
+pub enum DirectBackendEvent {
+    GcodeOutput(String),
+    LifecycleChanged { epoch: u64, connected: bool },
+}
+
+/// Zero-IPC in-process Klippy backend trait (implemented in `k2bin` over `k2klippy::DirectKlippyHandle`).
+pub trait DirectKlippyBackend: Send + Sync + 'static {
+    fn is_connected(&self) -> bool;
+    /// Wait-free `(generation_epoch, fast_seq, eventtime)` probe (`None` when stopped/restarting).
+    fn telemetry_seq(&self) -> Option<(u64, u64, f64)>;
+    fn register_wakeup(&self) -> mpsc::Receiver<()>;
+    fn drain_events(&self) -> Vec<DirectBackendEvent>;
+    fn host_info(&self) -> RpcResult<Value>;
+    fn list_objects(&self) -> RpcResult<Vec<String>>;
+    fn gcode_help(&self) -> RpcResult<Value>;
+    fn list_endpoints(&self) -> RpcResult<Vec<String>>;
+    fn query_objects(&self, req: &SubscriptionMap) -> RpcResult<(f64, Map<String, Value>)>;
+    fn emergency_stop(&self) -> RpcResult<Value>;
+    fn restart(&self) -> RpcResult<Value>;
+    fn firmware_restart(&self) -> RpcResult<Value>;
+    fn gcode_script(&self, script: &str) -> RpcResult<Value>;
+    fn pause(&self) -> RpcResult<Value>;
+    fn resume(&self) -> RpcResult<Value>;
+    fn cancel(&self) -> RpcResult<Value>;
+    fn call_endpoint(&self, method: &str, params: Value) -> RpcResult<Value>;
+}
+
+/// Multiplexed, non-blocking Klippy bridge (supports both `/tmp/klippy_uds` and zero-IPC in-process `ArcSwap`).
 pub struct KlippyBridge {
     uds_path: PathBuf,
+    direct: Option<Arc<dyn DirectKlippyBackend>>,
+    direct_last_seq: Mutex<(u64, u64)>,
     data_store: Arc<DataStore>,
     notify: NotifyFn,
     client_notify: ClientNotifyFn,
@@ -183,6 +214,8 @@ impl KlippyBridge {
         let stop_pipe = StopPipe::new().expect("failed to create KlippyBridge StopPipe");
         let bridge = Arc::new(Self {
             uds_path,
+            direct: None,
+            direct_last_seq: Mutex::new((0, 0)),
             data_store,
             notify,
             client_notify,
@@ -206,6 +239,49 @@ impl KlippyBridge {
             .stack_size(256 * 1024)
             .spawn(move || supervisor_loop(weak))
             .expect("failed to spawn k2raker-klippy thread");
+
+        *bridge.sup_handle.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+        bridge
+    }
+
+    /// Create and start `KlippyBridge` in zero-IPC in-process mode backed directly by
+    /// `DirectKlippyBackend` (`ArcSwap` telemetry snapshots + typed Rust channels, zero UDS sockets).
+    pub fn new_direct_with_hooks(
+        direct_backend: Arc<dyn DirectKlippyBackend>,
+        data_store: Arc<DataStore>,
+        notify: NotifyFn,
+        client_notify: ClientNotifyFn,
+        print_stats_hook: Option<PrintStatsHook>,
+        lanes_sync_hook: Option<LanesSyncHook>,
+    ) -> Arc<Self> {
+        let stop_pipe = StopPipe::new().expect("failed to create KlippyBridge StopPipe");
+        let bridge = Arc::new(Self {
+            uds_path: PathBuf::new(),
+            direct: Some(direct_backend),
+            direct_last_seq: Mutex::new((0, 0)),
+            data_store,
+            notify,
+            client_notify,
+            print_stats_hook: RwLock::new(print_stats_hook),
+            lanes_sync_hook: RwLock::new(lanes_sync_hook),
+            state: RwLock::new(BridgeState::default()),
+            subscribe_op_lock: Mutex::new(()),
+            active_writer: Mutex::new(None),
+            pending_requests: Mutex::new(FxHashMap::default()),
+            next_request_id: AtomicU64::new(1),
+            stopped: AtomicBool::new(false),
+            stop_pipe,
+            wake_mu: Mutex::new(false),
+            wake_cv: Condvar::new(),
+            sup_handle: Mutex::new(None),
+        });
+
+        let weak = Arc::downgrade(&bridge);
+        let handle = thread::Builder::new()
+            .name("k2raker-klippy".to_string())
+            .stack_size(256 * 1024)
+            .spawn(move || direct_supervisor_loop(weak))
+            .expect("failed to spawn direct k2raker-klippy thread");
 
         *bridge.sup_handle.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
         bridge
@@ -364,22 +440,34 @@ impl KlippyBridge {
             union_sub
         };
 
-        let params = json!({
-            "objects": subscription_map_to_json(&union_map),
-            "response_template": { "method": "process_status_update" }
-        });
-        let raw = self.send_rpc_raw("objects/subscribe", params, DEFAULT_RPC_TIMEOUT)?;
-        let res_obj = raw
-            .as_object()
-            .ok_or_else(|| RpcError::internal("Invalid objects/subscribe response from Klippy"))?;
-        let eventtime = res_obj
-            .get("eventtime")
-            .and_then(Value::as_f64)
-            .unwrap_or(0.0);
-        let all_status = res_obj
-            .get("status")
-            .and_then(Value::as_object)
-            .ok_or_else(|| RpcError::internal("Missing status in Klippy subscribe response"))?;
+        let (eventtime, all_status_owned);
+        let all_status: &Map<String, Value> = if let Some(ref direct) = self.direct {
+            let (et, map) = direct.query_objects(&union_map)?;
+            eventtime = et;
+            all_status_owned = map;
+            &all_status_owned
+        } else {
+            let params = json!({
+                "objects": subscription_map_to_json(&union_map),
+                "response_template": { "method": "process_status_update" }
+            });
+            let raw = self.send_rpc_raw("objects/subscribe", params, DEFAULT_RPC_TIMEOUT)?;
+            let res_obj = raw.as_object().ok_or_else(|| {
+                RpcError::internal("Invalid objects/subscribe response from Klippy")
+            })?;
+            eventtime = res_obj
+                .get("eventtime")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            all_status_owned = res_obj
+                .get("status")
+                .and_then(Value::as_object)
+                .cloned()
+                .ok_or_else(|| {
+                    RpcError::internal("Missing status in Klippy subscribe response")
+                })?;
+            &all_status_owned
+        };
 
         // Diff against current cache, update cache, store client subscription, and prune snapshot.
         let mut status_diff = Map::new();
@@ -467,7 +555,11 @@ impl KlippyBridge {
 
     /// `GET /printer/info` (`printer.info`)
     pub fn printer_info(&self) -> RpcResult<Value> {
-        let raw = self.send_rpc_raw("info", json!({}), DEFAULT_RPC_TIMEOUT)?;
+        let raw = if let Some(ref direct) = self.direct {
+            direct.host_info()?
+        } else {
+            self.send_rpc_raw("info", json!({}), DEFAULT_RPC_TIMEOUT)?
+        };
         if let Some(obj) = raw.as_object() {
             let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
             st.klippy_info = obj.clone();
@@ -485,9 +577,16 @@ impl KlippyBridge {
     }
 
     /// High-priority `POST /printer/emergency_stop` (`printer.emergency_stop` / `M112`):
+    /// in direct mode, triggers lock-free MCU & heater cutoff directly in memory; in UDS mode,
     /// writes `{"id": ..., "method": "emergency_stop", "params": {}}\x03` IMMEDIATELY to the
     /// UDS writer without queueing behind any long-running `gcode/script` RPC!
     pub fn emergency_stop(&self) -> RpcResult<Value> {
+        if let Some(ref direct) = self.direct {
+            let res = direct.emergency_stop()?;
+            self.drain_direct_events(direct.as_ref());
+            self.poll_direct_telemetry(direct.as_ref());
+            return Ok(empty_obj_to_ok(res));
+        }
         let writer_arc = self
             .active_writer
             .lock()
@@ -557,6 +656,18 @@ impl KlippyBridge {
         if !self.is_connected() {
             return Err(RpcError::klippy_not_ready("Klippy Host not connected"));
         }
+        if let Some(ref direct) = self.direct {
+            let res = if endpoint == "gcode/firmware_restart" {
+                direct.firmware_restart()
+            } else {
+                direct.restart()
+            };
+            return match res {
+                Ok(val) => Ok(empty_obj_to_ok(val)),
+                Err(err) if err.http_status == 503 => Ok(json!("ok")),
+                Err(err) => Err(err),
+            };
+        }
         match self.send_rpc_raw(endpoint, json!({}), DEFAULT_RPC_TIMEOUT) {
             Ok(val) => Ok(empty_obj_to_ok(val)),
             Err(err) if err.http_status == 503 => {
@@ -580,6 +691,10 @@ impl KlippyBridge {
 
     /// `GET /printer/objects/list` (`printer.objects.list`) -> `{"objects": [...]}`
     pub fn objects_list(&self) -> RpcResult<Value> {
+        if let Some(ref direct) = self.direct {
+            let objs = direct.list_objects()?;
+            return Ok(json!({ "objects": objs }));
+        }
         let raw = self.send_rpc_raw("objects/list", json!({}), DEFAULT_RPC_TIMEOUT)?;
         if raw.get("objects").is_some() {
             Ok(raw)
@@ -596,10 +711,18 @@ impl KlippyBridge {
         M: IntoIterator<Item = (String, Option<Vec<String>>)>,
     {
         let map: SubscriptionMap = query_map.into_iter().collect();
-        let params = json!({
-            "objects": subscription_map_to_json(&map),
-        });
-        let raw = self.send_rpc_raw("objects/query", params, DEFAULT_RPC_TIMEOUT)?;
+        let raw = if let Some(ref direct) = self.direct {
+            let (eventtime, status) = direct.query_objects(&map)?;
+            json!({
+                "eventtime": eventtime,
+                "status": Value::Object(status),
+            })
+        } else {
+            let params = json!({
+                "objects": subscription_map_to_json(&map),
+            });
+            self.send_rpc_raw("objects/query", params, DEFAULT_RPC_TIMEOUT)?
+        };
         if let Some(status_obj) = raw.get("status").and_then(Value::as_object) {
             // Preserve read-after-query causality when a client polls `printer.objects.query`
             // between Klippy's 250 ms subscription ticks (e.g. seeing `print_stats.state == "complete"`
@@ -654,6 +777,13 @@ impl KlippyBridge {
             return self.emergency_stop();
         }
 
+        if let Some(ref direct) = self.direct {
+            let raw = direct.gcode_script(script)?;
+            self.drain_direct_events(direct.as_ref());
+            self.poll_direct_telemetry(direct.as_ref());
+            return Ok(empty_obj_to_ok(raw));
+        }
+
         let raw = self.send_rpc_raw(
             "gcode/script",
             json!({ "script": script }),
@@ -664,6 +794,9 @@ impl KlippyBridge {
 
     /// `GET /printer/gcode/help` (`printer.gcode.help`) -> `{ "<CMD>": "<desc>", ... }`
     pub fn gcode_help(&self) -> RpcResult<Value> {
+        if let Some(ref direct) = self.direct {
+            return direct.gcode_help();
+        }
         self.send_rpc_raw("gcode/help", json!({}), DEFAULT_RPC_TIMEOUT)
     }
 
@@ -686,29 +819,54 @@ impl KlippyBridge {
 
     /// `POST /printer/print/pause` (`printer.print.pause`) -> Klippy `pause_resume/pause`
     pub fn print_pause(&self) -> RpcResult<Value> {
+        if let Some(ref direct) = self.direct {
+            let raw = direct.pause()?;
+            self.drain_direct_events(direct.as_ref());
+            self.poll_direct_telemetry(direct.as_ref());
+            return Ok(empty_obj_to_ok(raw));
+        }
         let raw = self.send_rpc_raw("pause_resume/pause", json!({}), DEFAULT_RPC_TIMEOUT)?;
         Ok(empty_obj_to_ok(raw))
     }
 
     /// `POST /printer/print/resume` (`printer.print.resume`) -> Klippy `pause_resume/resume`
     pub fn print_resume(&self) -> RpcResult<Value> {
+        if let Some(ref direct) = self.direct {
+            let raw = direct.resume()?;
+            self.drain_direct_events(direct.as_ref());
+            self.poll_direct_telemetry(direct.as_ref());
+            return Ok(empty_obj_to_ok(raw));
+        }
         let raw = self.send_rpc_raw("pause_resume/resume", json!({}), DEFAULT_RPC_TIMEOUT)?;
         Ok(empty_obj_to_ok(raw))
     }
 
     /// `POST /printer/print/cancel` (`printer.print.cancel`) -> Klippy `pause_resume/cancel`
     pub fn print_cancel(&self) -> RpcResult<Value> {
+        if let Some(ref direct) = self.direct {
+            let raw = direct.cancel()?;
+            self.drain_direct_events(direct.as_ref());
+            self.poll_direct_telemetry(direct.as_ref());
+            return Ok(empty_obj_to_ok(raw));
+        }
         let raw = self.send_rpc_raw("pause_resume/cancel", json!({}), DEFAULT_RPC_TIMEOUT)?;
         Ok(empty_obj_to_ok(raw))
     }
 
     /// `GET /printer/query_endstops/status` (`printer.query_endstops.status`)
     pub fn query_endstops(&self) -> RpcResult<Value> {
+        if let Some(ref direct) = self.direct {
+            return direct.call_endpoint("query_endstops/status", json!({}));
+        }
         self.send_rpc_raw("query_endstops/status", json!({}), DEFAULT_RPC_TIMEOUT)
     }
 
     /// Query registered Klippy webhook endpoints (`list_endpoints`).
     pub fn list_endpoints(&self) -> RpcResult<Value> {
+        if let Some(ref direct) = self.direct {
+            let eps = direct.list_endpoints()?;
+            return Ok(json!({ "endpoints": eps }));
+        }
         self.send_rpc_raw("list_endpoints", json!({}), DEFAULT_RPC_TIMEOUT)
     }
 
@@ -742,6 +900,12 @@ impl KlippyBridge {
                 ));
             }
         };
+        if let Some(ref direct) = self.direct {
+            let raw = direct.call_endpoint(clean, normalized_params)?;
+            self.drain_direct_events(direct.as_ref());
+            self.poll_direct_telemetry(direct.as_ref());
+            return Ok(empty_obj_to_ok(raw));
+        }
         let raw = self.send_rpc_raw(clean, normalized_params, DEFAULT_RPC_TIMEOUT)?;
         Ok(empty_obj_to_ok(raw))
     }
@@ -1004,12 +1168,411 @@ impl KlippyBridge {
             .wait_timeout_while(guard, duration, |_| !self.stopped.load(Ordering::SeqCst));
         !self.stopped.load(Ordering::SeqCst)
     }
+
+    fn note_direct_disconnected(&self) {
+        let was_connected = {
+            let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
+            let prev = st.connected;
+            st.connected = false;
+            st.handshake_complete = false;
+            st.state = KlippyState::Disconnected;
+            st.state_message = "Klippy Disconnected".to_string();
+            st.host_subscriptions.clear();
+            st.subscription_cache.clear();
+            prev
+        };
+        *self
+            .direct_last_seq
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = (0, 0);
+        if was_connected && !self.stopped.load(Ordering::SeqCst) {
+            (self.notify)("notify_klippy_disconnected", Value::Null);
+        }
+    }
+
+    fn drain_direct_events(&self, backend: &dyn DirectKlippyBackend) {
+        for ev in backend.drain_events() {
+            match ev {
+                DirectBackendEvent::GcodeOutput(line) => {
+                    self.data_store.record_response(&line);
+                    (self.notify)("notify_gcode_response", json!([line]));
+                }
+                DirectBackendEvent::LifecycleChanged { epoch, connected } => {
+                    if !connected {
+                        let cur_epoch = self
+                            .direct_last_seq
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .0;
+                        if cur_epoch == 0 || cur_epoch == epoch {
+                            self.note_direct_disconnected();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn poll_direct_telemetry(&self, backend: &dyn DirectKlippyBackend) {
+        let Some((epoch, seq, _)) = backend.telemetry_seq() else {
+            return;
+        };
+        let _op_guard = self
+            .subscribe_op_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        {
+            let last = *self
+                .direct_last_seq
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if last.0 != epoch || last.1 == seq {
+                return;
+            }
+        }
+
+        let union_sub = {
+            let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+            if !st.connected || !st.handshake_complete {
+                return;
+            }
+            let mut u = st.host_subscriptions.clone();
+            for csub in st.client_subscriptions.values() {
+                merge_subscription_maps(&mut u, csub);
+            }
+            u
+        };
+        if union_sub.is_empty() {
+            return;
+        }
+
+        let Ok((eventtime, full_status)) = backend.query_objects(&union_sub) else {
+            return;
+        };
+
+        let status_diff = {
+            let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+            let mut diff = Map::new();
+            for (obj_name, obj_val) in &full_status {
+                let Some(fields_map) = obj_val.as_object() else {
+                    continue;
+                };
+                let comparable = filter_cache_exclusions(obj_name, fields_map);
+                match st
+                    .subscription_cache
+                    .get(obj_name)
+                    .and_then(Value::as_object)
+                {
+                    None => {
+                        if !comparable.is_empty() {
+                            diff.insert(obj_name.clone(), Value::Object(comparable));
+                        }
+                    }
+                    Some(cached_obj) => {
+                        let mut obj_diff = Map::new();
+                        for (field_k, field_v) in &comparable {
+                            if obj_name == "toolhead" && field_k == "estimated_print_time" {
+                                continue;
+                            }
+                            if cached_obj.get(field_k) != Some(field_v) {
+                                obj_diff.insert(field_k.clone(), field_v.clone());
+                            }
+                        }
+                        if !obj_diff.is_empty() {
+                            diff.insert(obj_name.clone(), Value::Object(obj_diff));
+                        }
+                    }
+                }
+            }
+            diff
+        };
+
+        *self
+            .direct_last_seq
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = (epoch, seq);
+        drop(_op_guard);
+
+        if !status_diff.is_empty() {
+            self.handle_status_update(eventtime, &status_diff);
+        }
+    }
 }
 
 impl Drop for KlippyBridge {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+fn direct_supervisor_loop(weak: std::sync::Weak<KlippyBridge>) {
+    let Some(init_bridge) = weak.upgrade() else {
+        return;
+    };
+    let Some(backend) = init_bridge.direct.clone() else {
+        return;
+    };
+    let wake_rx = backend.register_wakeup();
+    drop(init_bridge);
+
+    let mut active_epoch: Option<u64> = None;
+    let mut last_poll_at = Instant::now() - Duration::from_secs(1);
+    let mut next_1hz_tick = Instant::now() + Duration::from_secs(1);
+
+    loop {
+        let Some(bridge) = weak.upgrade() else {
+            return;
+        };
+        if bridge.stopped.load(Ordering::SeqCst) {
+            return;
+        }
+
+        bridge.drain_direct_events(backend.as_ref());
+
+        match backend.telemetry_seq() {
+            None => {
+                if active_epoch.take().is_some() {
+                    bridge.note_direct_disconnected();
+                }
+            }
+            Some((epoch, seq, _)) => {
+                if active_epoch != Some(epoch) {
+                    if active_epoch.take().is_some() {
+                        bridge.note_direct_disconnected();
+                    }
+                    if run_direct_handshake(&bridge, backend.as_ref(), epoch, seq) {
+                        active_epoch = Some(epoch);
+                        last_poll_at = Instant::now();
+                        next_1hz_tick = Instant::now() + Duration::from_secs(1);
+                    }
+                } else {
+                    let now = Instant::now();
+                    if now.duration_since(last_poll_at) >= Duration::from_millis(100) {
+                        bridge.poll_direct_telemetry(backend.as_ref());
+                        last_poll_at = now;
+                    }
+                }
+            }
+        }
+
+        let now = Instant::now();
+        if now >= next_1hz_tick {
+            if bridge.klippy_state() == KlippyState::Ready {
+                bridge.data_store.tick_1hz();
+            }
+            next_1hz_tick = now + Duration::from_secs(1);
+        }
+
+        drop(bridge);
+        let _ = wake_rx.recv_timeout(Duration::from_millis(50));
+    }
+}
+
+fn run_direct_handshake(
+    bridge: &KlippyBridge,
+    backend: &dyn DirectKlippyBackend,
+    epoch: u64,
+    initial_seq: u64,
+) -> bool {
+    let Ok(info_val) = backend.host_info() else {
+        return false;
+    };
+    let Some(info_obj) = info_val.as_object() else {
+        return false;
+    };
+    let klippy_state = info_obj
+        .get("state")
+        .and_then(Value::as_str)
+        .map(KlippyState::from_klippy_str)
+        .unwrap_or(KlippyState::Startup);
+    let state_msg = info_obj
+        .get("state_message")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+
+    if klippy_state == KlippyState::Startup {
+        let mut st = bridge.state.write().unwrap_or_else(|e| e.into_inner());
+        st.connected = true;
+        st.handshake_complete = false;
+        st.klippy_info = info_obj.clone();
+        st.state = KlippyState::Startup;
+        if !state_msg.is_empty() {
+            st.state_message = state_msg;
+        }
+        return false;
+    }
+
+    {
+        let mut st = bridge.state.write().unwrap_or_else(|e| e.into_inner());
+        st.connected = true;
+        st.handshake_complete = false;
+        st.klippy_info = info_obj.clone();
+        if !state_msg.is_empty() {
+            st.state_message = state_msg;
+        }
+        if klippy_state != KlippyState::Ready {
+            st.state = klippy_state;
+        } else {
+            st.state = KlippyState::Startup;
+        }
+        st.host_subscriptions.clear();
+        st.subscription_cache.clear();
+    }
+
+    if klippy_state != KlippyState::Ready {
+        let mut host_sub = FxHashMap::default();
+        host_sub.insert("webhooks".to_string(), None);
+        if let Ok((_, init_status)) = backend.query_objects(&host_sub) {
+            let mut st = bridge.state.write().unwrap_or_else(|e| e.into_inner());
+            st.host_subscriptions = host_sub;
+            for (k, v) in &init_status {
+                if let Some(m) = v.as_object() {
+                    st.subscription_cache
+                        .insert(k.clone(), Value::Object(filter_cache_exclusions(k, m)));
+                }
+            }
+            st.handshake_complete = true;
+        }
+        *bridge
+            .direct_last_seq
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = (epoch, initial_seq);
+        if klippy_state == KlippyState::Shutdown {
+            (bridge.notify)("notify_klippy_shutdown", Value::Null);
+        }
+        return true;
+    }
+
+    let Ok(available_objects) = backend.list_objects() else {
+        return false;
+    };
+    let avail_set: FxHashSet<&str> = available_objects.iter().map(String::as_str).collect();
+    let missing_reqs: Vec<String> = REQUIRED_KLIPPY_OBJECTS
+        .iter()
+        .filter(|&&req| !avail_set.contains(req))
+        .map(|&s| s.to_string())
+        .collect();
+
+    let mut temp_sensors: Vec<String> = Vec::new();
+    let mut temp_monitors: Vec<String> = Vec::new();
+    if avail_set.contains("heaters") {
+        let mut hreq = FxHashMap::default();
+        hreq.insert("heaters".to_string(), None);
+        if let Ok((_, qmap)) = backend.query_objects(&hreq) {
+            if let Some(heaters_obj) = qmap.get("heaters").and_then(Value::as_object) {
+                if let Some(arr) = heaters_obj.get("available_sensors").and_then(Value::as_array) {
+                    temp_sensors = arr
+                        .iter()
+                        .filter_map(|v| v.as_str().map(ToString::to_string))
+                        .collect();
+                }
+                if let Some(arr) = heaters_obj
+                    .get("available_monitors")
+                    .and_then(Value::as_array)
+                {
+                    temp_monitors = arr
+                        .iter()
+                        .filter_map(|v| v.as_str().map(ToString::to_string))
+                        .collect();
+                }
+            }
+        }
+    }
+    if temp_sensors.is_empty() && temp_monitors.is_empty() {
+        for obj in &available_objects {
+            if is_heater_or_temp_sensor_object(obj) {
+                temp_sensors.push(obj.clone());
+            }
+        }
+    }
+
+    let mut host_sub: SubscriptionMap = FxHashMap::default();
+    host_sub.insert("webhooks".to_string(), None);
+    for &core in CORE_HOST_OBJECTS {
+        if avail_set.contains(core) {
+            host_sub.insert(core.to_string(), None);
+        }
+    }
+    for s in &temp_sensors {
+        host_sub.insert(s.clone(), None);
+    }
+    for m in &temp_monitors {
+        host_sub.insert(m.clone(), None);
+    }
+    for obj in &available_objects {
+        if is_temperature_object(obj) || obj.starts_with("heater_fan ") {
+            host_sub.insert(obj.clone(), None);
+        }
+    }
+
+    let _op_guard = bridge
+        .subscribe_op_lock
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let union_sub = {
+        let mut st = bridge.state.write().unwrap_or_else(|e| e.into_inner());
+        st.available_objects = available_objects;
+        st.missing_reqs = missing_reqs;
+        st.host_subscriptions = host_sub.clone();
+        let mut u = host_sub;
+        for csub in st.client_subscriptions.values() {
+            merge_subscription_maps(&mut u, csub);
+        }
+        u
+    };
+
+    let Ok((_, initial_status)) = backend.query_objects(&union_sub) else {
+        return false;
+    };
+
+    let (initial_ps, initial_lanes) = {
+        let mut st = bridge.state.write().unwrap_or_else(|e| e.into_inner());
+        for (obj_name, fields_val) in &initial_status {
+            if let Some(fields_map) = fields_val.as_object() {
+                st.subscription_cache.insert(
+                    obj_name.clone(),
+                    Value::Object(filter_cache_exclusions(obj_name, fields_map)),
+                );
+            }
+        }
+        let ps = st.subscription_cache.get("print_stats").cloned();
+        let lanes = st
+            .subscription_cache
+            .get("hark_cfs_slots")
+            .and_then(Value::as_object)
+            .and_then(|m| m.get("lanes"))
+            .and_then(Value::as_object)
+            .cloned();
+        (ps, lanes)
+    };
+    bridge
+        .data_store
+        .configure_sensors(&temp_sensors, &temp_monitors, &initial_status);
+    *bridge
+        .direct_last_seq
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = (epoch, initial_seq);
+    drop(_op_guard);
+
+    if let Some(ref lanes) = initial_lanes {
+        bridge.invoke_lanes_sync_hook(lanes);
+    }
+    if let Some(ps) = initial_ps {
+        bridge.invoke_print_stats_hook(&ps);
+    }
+
+    (bridge.notify)("notify_klippy_ready", Value::Null);
+    {
+        let mut st = bridge.state.write().unwrap_or_else(|e| e.into_inner());
+        if st.connected {
+            if st.state == KlippyState::Startup {
+                st.state = KlippyState::Ready;
+            }
+            st.handshake_complete = true;
+        }
+    }
+    true
 }
 
 fn supervisor_loop(weak: std::sync::Weak<KlippyBridge>) {

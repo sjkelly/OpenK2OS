@@ -644,7 +644,8 @@ def run_suite(args: argparse.Namespace) -> int:
             check("k2raker Moonraker API 1.4.0 (:7126 + :4409 + :4408) + native K2 Chamber webcam", t_moonraker_api)
 
             def t_k2klippy_cpu_isolation_and_shared_k2bin_inode():
-                # Wait for /tmp/klippy_uds and running k2klippy + k2raker + k2cam daemons
+                # Verify unified single-process k2host (HPID == KPID == MPID), per-thread CPU1 vs CPU0
+                # affinity isolation, zero internal /tmp/klippy_uds connections, and shared k2bin inode!
                 deadline = time.monotonic() + 30.0
                 last_out = ""
                 while time.monotonic() < deadline:
@@ -652,50 +653,53 @@ def run_suite(args: argparse.Namespace) -> int:
                         "test -S /tmp/klippy_uds && "
                         "KINO=$(stat -c '%d:%i' /opt/k2-openklipper/k2bin/k2bin) && "
                         "[ \"$(stat -Lc '%d:%i' /proc/1/exe)\" = \"$KINO\" ] && "
-                        "KPID=$(s6-svstat -o pid /run/service/klipper) && [ \"$KPID\" -gt 1 ] && "
-                        "MPID=$(s6-svstat -o pid /run/service/moonraker) && [ \"$MPID\" -gt 1 ] && "
+                        "HPID=$(s6-svstat -o pid /run/service/k2host) && [ \"$HPID\" -gt 1 ] && "
+                        "KPID=$(s6-svstat -o pid /run/service/klipper) && [ \"$KPID\" = \"$HPID\" ] && "
+                        "MPID=$(s6-svstat -o pid /run/service/moonraker) && [ \"$MPID\" = \"$HPID\" ] && "
                         "CPID=$(s6-svstat -o pid /run/service/k2cam) && [ \"$CPID\" -gt 1 ] && "
-                        "[ \"$(stat -Lc '%d:%i' /proc/$KPID/exe)\" = \"$KINO\" ] && "
-                        "[ \"$(stat -Lc '%d:%i' /proc/$MPID/exe)\" = \"$KINO\" ] && "
+                        "[ \"$(stat -Lc '%d:%i' /proc/$HPID/exe)\" = \"$KINO\" ] && "
                         "[ \"$(stat -Lc '%d:%i' /proc/$CPID/exe)\" = \"$KINO\" ] && "
                         "[ \"$(stat -c '%d:%i' \"$(readlink -f /opt/k2-openklipper/k2busd/k2busd)\")\" = \"$KINO\" ] && "
-                        "printf 'K_COMM=%s K_CPU=%s\\n' \"$(cat /proc/$KPID/comm)\" \"$(awk '/Cpus_allowed_list/{print $2}' /proc/$KPID/status)\" && "
-                        "printf 'M_COMM=%s M_CPU=%s\\n' \"$(cat /proc/$MPID/comm)\" \"$(awk '/Cpus_allowed_list/{print $2}' /proc/$MPID/status)\" && "
+                        "for ts in /proc/$HPID/task/*/status; do "
+                        "  [ -r \"$ts\" ] || continue; "
+                        "  tname=$(awk '/^Name:/{print $2}' \"$ts\"); "
+                        "  tcpu=$(awk '/^Cpus_allowed_list:/{print $2}' \"$ts\"); "
+                        "  printf 'T_%s=%s\\n' \"$tname\" \"$tcpu\"; "
+                        "done && "
                         "printf 'C_COMM=%s C_CPU=%s\\n' \"$(cat /proc/$CPID/comm)\" \"$(awk '/Cpus_allowed_list/{print $2}' /proc/$CPID/status)\" && "
-                        "grep -q 'taskset 0x1' /etc/s6/services/k2busd/run && "
-                        "s6-svstat /run/service/k2busd && "
+                        "UDS_CONNS=$(grep -c '/tmp/klippy_uds' /proc/net/unix || true) && "
+                        "printf 'UDS_CONNS=%s\\n' \"$UDS_CONNS\" && "
                         "echo SHARED_INODE_OK"
                     )
                     last_out = out
-                    if rc == 0 and "SHARED_INODE_OK" in out:
+                    if rc == 0 and "SHARED_INODE_OK" in out and "T_k2klippy=1" in out:
                         break
                     time.sleep(0.5)
-                assert_in(f"shared k2bin inode & /tmp/klippy_uds (out={last_out})", "SHARED_INODE_OK", last_out)
-                assert_in("k2klippy comm + CPU1 isolation", "K_COMM=k2klippy K_CPU=1", last_out)
-                assert_in("k2raker comm + CPU0 pinning", "M_COMM=k2raker M_CPU=0", last_out)
+                assert_in(f"shared k2bin inode & unified k2host (out={last_out})", "SHARED_INODE_OK", last_out)
+                assert_in("k2klippy thread pinned to CPU1", "T_k2klippy=1", last_out)
+                assert_in("k2host (k2raker) thread pinned to CPU0", "T_k2host=0", last_out)
+                assert_in("k2klippy-uds listener thread pinned to CPU0", "T_k2klippy-uds=0", last_out)
+                assert_in("k2klippy-rpc worker thread pinned to CPU0", "T_k2klippy-rpc=0", last_out)
                 assert_in("k2cam comm + CPU0 pinning", "C_COMM=k2cam C_CPU=0", last_out)
-                assert (
-                    ("down (exitcode 0)" in last_out or "down (signal 15)" in last_out)
-                    and "want up" not in last_out
-                ), f"k2busd not cleanly parked when /dev/ttyS5 absent: {last_out}"
+                assert_in("zero internal /tmp/klippy_uds client sockets (1 LISTEN only)", "UDS_CONNS=1", last_out)
 
-            check("Pure-Rust k2klippy (CPU1) + k2raker/k2cam/k2busd (CPU0) sharing single k2bin SquashFS inode", t_k2klippy_cpu_isolation_and_shared_k2bin_inode)
+            check("Unified single-process k2host (k2klippy CPU1 + k2raker/uds CPU0, 0 internal UDS) sharing single k2bin inode", t_k2klippy_cpu_isolation_and_shared_k2bin_inode)
 
             def t_rust_helpers_and_k2cam():
                 rc, out = vm.run_cmd(
                     "/usr/bin/k2bin --version >/dev/null && "
-                    "for app in k2init k2klippy k2raker k2cam k2busd k2gcode k2pa k2vision systemctl s6-svscan s6-svc s6-svstat; do "
+                    "for app in k2host k2init k2klippy k2raker k2cam k2busd k2gcode k2pa k2vision systemctl s6-svscan s6-svc s6-svstat; do "
                     "/usr/bin/k2bin --list | grep -qx \"$app\" || exit 1; done && echo BIN_OK:k2bin && "
                     "(/usr/bin/k2cam --help 2>&1 || true) | grep -q 'usage: k2cam' && echo BIN_OK:k2cam && "
-                    "for b in k2init k2klippy k2busd k2gcode k2pa k2raker k2vision preprocess-cancellation systemctl; do "
+                    "for b in k2host k2init k2klippy k2busd k2gcode k2pa k2raker k2vision preprocess-cancellation systemctl; do "
                     "\"$(command -v $b)\" --version >/dev/null 2>&1 || exit 1; "
                     "echo \"BIN_OK:$b\"; done && "
                     "/bin/s6-svc --version >/dev/null 2>&1 && echo BIN_OK:s6-svc && "
                     "/bin/s6-svstat --version >/dev/null 2>&1 && echo BIN_OK:s6-svstat && "
-                    "for p in /bin/k2init /bin/s6-svscan /bin/s6-svc /bin/s6-svstat /usr/bin/systemctl /usr/bin/k2klippy; do "
+                    "for p in /bin/k2init /bin/s6-svscan /bin/s6-svc /bin/s6-svstat /usr/bin/systemctl /usr/bin/k2klippy /usr/bin/k2host; do "
                     "[ \"$(readlink -f \"$p\")\" = /opt/k2-openklipper/k2bin/k2bin ] || exit 1; "
                     "done && "
-                    "for b in k2init k2klippy k2busd k2cam k2gcode k2pa k2raker k2vision; do "
+                    "for b in k2host k2init k2klippy k2busd k2cam k2gcode k2pa k2raker k2vision; do "
                     "[ \"$(readlink -f /opt/k2-openklipper/$b/$b)\" = /opt/k2-openklipper/k2bin/k2bin ] || exit 1; "
                     "done && echo MULTICALL_SYMLINKS_OK && "
                     "/usr/sbin/wpa_supplicant -v >/dev/null && "
@@ -704,7 +708,7 @@ def run_suite(args: argparse.Namespace) -> int:
                 )
                 assert_eq("Rust bins rc", rc, 0)
                 for b in (
-                    "k2bin", "k2init", "k2klippy", "k2cam", "k2busd", "k2gcode",
+                    "k2bin", "k2host", "k2init", "k2klippy", "k2cam", "k2busd", "k2gcode",
                     "k2pa", "k2raker", "k2vision", "preprocess-cancellation",
                     "systemctl", "s6-svc", "s6-svstat",
                 ):
@@ -713,7 +717,7 @@ def run_suite(args: argparse.Namespace) -> int:
                 assert_in("wpa_supplicant internal TLS (zero OpenSSL)", "WPA_NO_OPENSSL_OK", out)
                 assert_in("k2cam supervised up", "up (pid", out)
 
-            check("Multi-call ARMv7 k2bin (all 12 applets execute cleanly) + wpa_supplicant internal TLS", t_rust_helpers_and_k2cam)
+            check("Multi-call ARMv7 k2bin (all 13 applets execute cleanly) + wpa_supplicant internal TLS", t_rust_helpers_and_k2cam)
 
             def t_k2klippy_macro_gcode_upload_and_virtual_sdcard_print():
                 # 1. Wait for k2raker + k2klippy to reach klippy_state == "ready" over /tmp/klippy_uds

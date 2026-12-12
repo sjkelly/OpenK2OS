@@ -2,6 +2,7 @@
 # Clean shutdown/reboot wrapper for K2OS (k2init / s6-svscan PID 1).
 # Invoked via symlinks /sbin/reboot, /sbin/poweroff, /sbin/halt.
 set -u
+trap '' TERM INT HUP PIPE
 
 ACTION=$(basename "$0")
 FORCE=0
@@ -14,8 +15,8 @@ done
 if [ "$FORCE" = 0 ] && [ -d /run/service ]; then
     echo "[k2os] Stopping services for ${ACTION}..." > /dev/kmsg 2>/dev/null || true
     # Stop user-facing daemons cleanly first (keep getty/dropbear until the end)
-    for svc in helixscreen klipper moonraker k2cam k2busd ntpd net-wlan0 net-eth0; do
-        if [ -d "/run/service/$svc" ] && command -v s6-svc >/dev/null 2>&1; then
+    for svc in helixscreen k2host klipper moonraker k2cam k2busd ntpd net-wlan0 net-eth0; do
+        if [ -d "/run/service/$svc" ] && [ ! -L "/run/service/$svc" ] && command -v s6-svc >/dev/null 2>&1; then
             s6-svc -d "/run/service/$svc" 2>/dev/null || true
         fi
     done

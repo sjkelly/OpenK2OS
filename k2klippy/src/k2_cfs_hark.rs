@@ -14,17 +14,19 @@ use std::f64::consts::PI;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
-use k2busd::bus::CheckMode;
+use k2busd::bus::{BusController, CheckMode, XferParams};
 use k2busd::client::{
     ctl_configure_monitor, ctl_monitor, ctl_quiet, ctl_xfer, CtlXferArgs,
 };
+use k2busd::monitor::{MonitorConfigPatch, MonitorMotorSpec, MonitorSnapshot};
 use k2busd::proto::{
     self as bus_proto, ParamType, ParsedFrame, ProtectionDetail, RejectReason,
     BLOCKED_WRITE_PARAM_IDS, FUNC_GET, FUNC_SYS_PARAM,
     GET_MCU_TEMP, SYS_PARAM_APPLY, SYS_PARAM_READ, SYS_PARAM_UNREADABLE, SYS_PARAM_WRITE,
 };
+use k2busd::serial::LazySerial;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -614,7 +616,13 @@ pub trait MotorBusTransport {
     fn configure_monitor(&mut self, _cfg: &Value) -> bool {
         false
     }
+    fn configure_monitor_typed(&mut self, _patch: MonitorConfigPatch) -> Option<bool> {
+        None
+    }
     fn get_monitor(&mut self) -> Option<Value> {
+        None
+    }
+    fn get_monitor_typed(&mut self) -> Option<MonitorSnapshot> {
         None
     }
 
@@ -781,6 +789,134 @@ impl MotorBusTransport for K2BusdSocketTransport {
             Some(cb) => cb(chip, pin, level & 1),
             None => Err(format!(
                 "wake-pin GPIO update_digital_out not wired on K2BusdSocketTransport for {chip}:{pin}"
+            )),
+        }
+    }
+}
+
+/// Zero-IPC in-process `k2busd` transport sharing `Arc<BusController<LazySerial>>` directly
+/// across `CPU1` (`k2klippy`) and `CPU0` (`k2busd-mon`) with wait-free `ArcSwap` monitor reads,
+/// zero Unix socket syscalls, zero hex string conversions, and zero JSON serialization.
+pub struct K2BusdInProcessTransport {
+    pub bus: Arc<BusController<LazySerial>>,
+    pub e_bridge: Option<TransparentBridgeFn>,
+    pub wake_pin_reader: Option<WakePinReadFn>,
+    pub wake_pin_writer: Option<WakePinWriteFn>,
+}
+
+impl K2BusdInProcessTransport {
+    pub fn new(bus: Arc<BusController<LazySerial>>) -> Self {
+        Self {
+            bus,
+            e_bridge: None,
+            wake_pin_reader: None,
+            wake_pin_writer: None,
+        }
+    }
+
+    pub fn with_e_bridge(mut self, bridge: TransparentBridgeFn) -> Self {
+        self.e_bridge = Some(bridge);
+        self
+    }
+
+    pub fn with_wake_pin_bridge(
+        mut self,
+        reader: WakePinReadFn,
+        writer: WakePinWriteFn,
+    ) -> Self {
+        self.wake_pin_reader = Some(reader);
+        self.wake_pin_writer = Some(writer);
+        self
+    }
+}
+
+impl MotorBusTransport for K2BusdInProcessTransport {
+    fn rs485_xfer(
+        &mut self,
+        addr: u8,
+        payload: &[u8],
+        read_len: usize,
+        timeout_ms: u64,
+        mode: CheckMode,
+        retry: Option<bool>,
+    ) -> Result<BusXferOutcome, String> {
+        bus_proto::validate_motor_tx_safety(addr, payload)?;
+        let out = self
+            .bus
+            .xfer(XferParams {
+                addr,
+                payload: payload.to_vec(),
+                read_len,
+                timeout_ms,
+                mode,
+                retry,
+                force: true,
+                background: false,
+            })
+            .map_err(|e| format!("Motor bus: k2busd: {e}"))?;
+        if out.suppressed {
+            return Ok(BusXferOutcome {
+                suppressed: true,
+                ..Default::default()
+            });
+        }
+        Ok(BusXferOutcome {
+            resp: out.resp,
+            rejects: out.rejects,
+            retried: out.retried,
+            read_failed: out.read_failed,
+            suppressed: false,
+        })
+    }
+
+    fn set_quiet(&mut self, quiet: bool, ttl_ms: Option<u64>) {
+        let _ = self.bus.set_quiet(quiet, ttl_ms);
+    }
+
+    fn configure_monitor(&mut self, cfg: &Value) -> bool {
+        let Ok(patch) = serde_json::from_value::<MonitorConfigPatch>(cfg.clone()) else {
+            return false;
+        };
+        self.bus.configure_monitor(patch).is_ok()
+    }
+
+    fn configure_monitor_typed(&mut self, patch: MonitorConfigPatch) -> Option<bool> {
+        Some(self.bus.configure_monitor(patch).is_ok())
+    }
+
+    fn get_monitor(&mut self) -> Option<Value> {
+        serde_json::to_value(self.bus.get_monitor_lockfree()).ok()
+    }
+
+    fn get_monitor_typed(&mut self) -> Option<MonitorSnapshot> {
+        Some(self.bus.get_monitor_lockfree())
+    }
+
+    fn has_e_bridge(&self) -> bool {
+        self.e_bridge.is_some()
+    }
+
+    fn e_transparent_send(&mut self, write: &[u8], timeout_ms: u32) -> Result<Vec<u8>, String> {
+        match self.e_bridge.as_mut() {
+            Some(cb) => cb(write, timeout_ms),
+            None => Err("no extruder transparent bridge configured".to_string()),
+        }
+    }
+
+    fn read_wake_pin(&mut self, chip: &str, pin: &str) -> Result<u8, String> {
+        match self.wake_pin_reader.as_mut() {
+            Some(cb) => cb(chip, pin),
+            None => Err(format!(
+                "wake-pin GPIO query_gpio_status not wired on K2BusdInProcessTransport for {chip}:{pin}"
+            )),
+        }
+    }
+
+    fn set_wake_pin(&mut self, chip: &str, pin: &str, level: u8) -> Result<(), String> {
+        match self.wake_pin_writer.as_mut() {
+            Some(cb) => cb(chip, pin, level & 1),
+            None => Err(format!(
+                "wake-pin GPIO update_digital_out not wired on K2BusdInProcessTransport for {chip}:{pin}"
             )),
         }
     }
@@ -2385,12 +2521,6 @@ impl K2MotorBus {
     }
 
     pub fn sync_busd_monitor(&mut self, transport: &mut dyn MotorBusTransport) -> bool {
-        let motors: Vec<Value> = self
-            .cfg
-            .bus_motors
-            .iter()
-            .map(|(n, a)| json!({"name": n, "addr": *a}))
-            .collect();
         let temp_interval_ms = if self.cfg.temp_poll_interval_s > 0.0 && self.motors_ready {
             (self.cfg.temp_poll_interval_s * 1000.0).round() as u64
         } else {
@@ -2402,15 +2532,46 @@ impl K2MotorBus {
         let enabled = fault_interval_ms > 0
             || temp_interval_ms > 0
             || (cfs_interval_ms > 0 && !self.monitor_cfs_cmds.is_empty());
-        let ok = transport.configure_monitor(&json!({
-            "enabled": enabled,
-            "motors": motors,
-            "fault_interval_ms": fault_interval_ms,
-            "temp_interval_ms": temp_interval_ms,
-            "cfs_addr": cfs_addr,
-            "cfs_interval_ms": cfs_interval_ms,
-            "cfs_cmds": self.monitor_cfs_cmds,
-        }));
+        let typed_patch = MonitorConfigPatch {
+            enabled: Some(enabled),
+            motors: Some(
+                self.cfg
+                    .bus_motors
+                    .iter()
+                    .map(|(n, a)| MonitorMotorSpec {
+                        name: n.clone(),
+                        addr: *a,
+                    })
+                    .collect(),
+            ),
+            fault_interval_ms: Some(fault_interval_ms),
+            temp_interval_ms: Some(temp_interval_ms),
+            cfs_addr: Some(cfs_addr),
+            cfs_interval_ms: Some(cfs_interval_ms),
+            cfs_cmds: Some(self.monitor_cfs_cmds.clone()),
+            cfs_grace_ms: None,
+            cfs_suppress_ms: None,
+            poll_timeout_ms: None,
+        };
+        let ok = if let Some(typed_ok) = transport.configure_monitor_typed(typed_patch) {
+            typed_ok
+        } else {
+            let motors: Vec<Value> = self
+                .cfg
+                .bus_motors
+                .iter()
+                .map(|(n, a)| json!({"name": n, "addr": *a}))
+                .collect();
+            transport.configure_monitor(&json!({
+                "enabled": enabled,
+                "motors": motors,
+                "fault_interval_ms": fault_interval_ms,
+                "temp_interval_ms": temp_interval_ms,
+                "cfs_addr": cfs_addr,
+                "cfs_interval_ms": cfs_interval_ms,
+                "cfs_cmds": self.monitor_cfs_cmds,
+            }))
+        };
         self.monitor_wanted = true;
         self.monitor_configured = ok && enabled;
         ok
@@ -2592,51 +2753,78 @@ impl K2MotorBus {
         transport: &mut dyn MotorBusTransport,
         max_age_s: f64,
     ) -> Result<bool, String> {
-        let Some(snap) = transport.get_monitor() else {
-            return Ok(false);
-        };
-        if snap
-            .get("temp_interval_ms")
-            .and_then(Value::as_u64)
-            .unwrap_or(0)
-            == 0
-        {
-            return Ok(false);
-        }
         let max_age_ms = max_age_s.max(0.0) * 1000.0;
-        let Some(motors_snap) = snap.get("motors").and_then(Value::as_object) else {
-            return Ok(false);
-        };
         let mut cached: BTreeMap<String, Option<f64>> = BTreeMap::new();
-        for (name, addr) in &self.cfg.bus_motors {
-            let Some(entry) = motors_snap.get(name).and_then(Value::as_object) else {
-                continue;
-            };
-            if entry.get("addr").and_then(Value::as_u64) != Some(u64::from(*addr)) {
-                continue;
+
+        if let Some(tsnap) = transport.get_monitor_typed() {
+            if tsnap.temp_interval_ms == 0 {
+                return Ok(false);
             }
-            let failures = entry
-                .get("temp_failures")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            let attempt_age = entry.get("temp_attempt_age_ms").and_then(Value::as_f64);
-            if failures == 0 {
-                if let Some(tinfo) = entry.get("temp").and_then(Value::as_object) {
-                    if let (Some(tc), Some(age_ms)) = (
-                        tinfo.get("temp_c").and_then(Value::as_f64),
-                        tinfo.get("age_ms").and_then(Value::as_f64),
-                    ) {
-                        if age_ms <= max_age_ms {
-                            cached.insert(name.clone(), Some(round1(tc)));
+            for (name, addr) in &self.cfg.bus_motors {
+                let Some(entry) = tsnap.motors.get(name) else {
+                    continue;
+                };
+                if entry.addr != *addr {
+                    continue;
+                }
+                if entry.temp_failures == 0 {
+                    if let Some(ref tinfo) = entry.temp {
+                        if (tinfo.age_ms as f64) <= max_age_ms {
+                            cached.insert(name.clone(), Some(round1(f64::from(tinfo.temp_c))));
                             continue;
                         }
                     }
+                } else if let Some(a) = entry.temp_attempt_age_ms {
+                    if (a as f64) <= max_age_ms {
+                        cached.insert(name.clone(), None);
+                    }
                 }
             }
-            if failures > 0 {
-                if let Some(a) = attempt_age {
-                    if a <= max_age_ms {
-                        cached.insert(name.clone(), None);
+        } else {
+            let Some(snap) = transport.get_monitor() else {
+                return Ok(false);
+            };
+            if snap
+                .get("temp_interval_ms")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                == 0
+            {
+                return Ok(false);
+            }
+            let Some(motors_snap) = snap.get("motors").and_then(Value::as_object) else {
+                return Ok(false);
+            };
+            for (name, addr) in &self.cfg.bus_motors {
+                let Some(entry) = motors_snap.get(name).and_then(Value::as_object) else {
+                    continue;
+                };
+                if entry.get("addr").and_then(Value::as_u64) != Some(u64::from(*addr)) {
+                    continue;
+                }
+                let failures = entry
+                    .get("temp_failures")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let attempt_age = entry.get("temp_attempt_age_ms").and_then(Value::as_f64);
+                if failures == 0 {
+                    if let Some(tinfo) = entry.get("temp").and_then(Value::as_object) {
+                        if let (Some(tc), Some(age_ms)) = (
+                            tinfo.get("temp_c").and_then(Value::as_f64),
+                            tinfo.get("age_ms").and_then(Value::as_f64),
+                        ) {
+                            if age_ms <= max_age_ms {
+                                cached.insert(name.clone(), Some(round1(tc)));
+                                continue;
+                            }
+                        }
+                    }
+                }
+                if failures > 0 {
+                    if let Some(a) = attempt_age {
+                        if a <= max_age_ms {
+                            cached.insert(name.clone(), None);
+                        }
                     }
                 }
             }
@@ -12192,6 +12380,64 @@ impl HarkSafetyConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SafetyFanSample {
+    pub on: bool,
+    pub tach: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SafetyMotorSample {
+    pub status: u8,
+    pub raw: String,
+    pub errors: Vec<String>,
+    pub warnings: Vec<String>,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SafetyFastSnapshot {
+    pub tripped: bool,
+    pub last_event: Option<Arc<str>>,
+    pub fans: BTreeMap<String, SafetyFanSample>,
+    pub motors: BTreeMap<String, Option<SafetyMotorSample>>,
+}
+
+impl SafetyFastSnapshot {
+    pub fn to_json(&self) -> Value {
+        let mut fans_map = Map::new();
+        for (k, f) in &self.fans {
+            fans_map.insert(k.clone(), json!({ "on": f.on, "tach": f.tach }));
+        }
+        let mut motors_map = Map::new();
+        for (k, m_opt) in &self.motors {
+            match m_opt {
+                None => {
+                    motors_map.insert(k.clone(), Value::Null);
+                }
+                Some(m) => {
+                    motors_map.insert(
+                        k.clone(),
+                        json!({
+                            "status": m.status,
+                            "raw": m.raw,
+                            "errors": m.errors,
+                            "warnings": m.warnings,
+                            "summary": m.summary,
+                        }),
+                    );
+                }
+            }
+        }
+        json!({
+            "tripped": self.tripped,
+            "last_event": self.last_event.as_deref(),
+            "fans": Value::Object(fans_map),
+            "motors": Value::Object(motors_map),
+        })
+    }
+}
+
 pub struct HarkSafety {
     pub cfg: HarkSafetyConfig,
     pub tripped: bool,
@@ -12204,8 +12450,8 @@ pub struct HarkSafety {
     fan_zero_since: FxHashMap<String, f64>,
     motor_bad: FxHashMap<String, u32>,
     motor_warned: FxHashMap<String, Vec<String>>,
-    pub last_fans: BTreeMap<String, Value>,
-    pub last_motors: BTreeMap<String, Value>,
+    pub last_fans: BTreeMap<String, SafetyFanSample>,
+    pub last_motors: BTreeMap<String, Option<SafetyMotorSample>>,
     pub last_event: Option<String>,
 }
 
@@ -12305,7 +12551,7 @@ impl HarkSafety {
             };
             let on = fr.speed >= min_spd;
             self.last_fans
-                .insert(label.into(), json!({"on": on, "tach": rpm}));
+                .insert(label.into(), SafetyFanSample { on, tach: rpm });
             expected.push((label, on, rpm));
         }
         for (label, on, rpm) in expected {
@@ -12351,17 +12597,17 @@ impl HarkSafety {
     fn note_motor_status(&mut self, name: &str, rec_opt: Option<&FaultRecord>) {
         match rec_opt {
             None => {
-                self.last_motors.insert(name.into(), Value::Null);
+                self.last_motors.insert(name.into(), None);
             }
             Some(rec) => {
                 self.last_motors.insert(
                     name.into(),
-                    json!({
-                        "status": rec.detail.status,
-                        "raw": rec.raw_hex,
-                        "errors": rec.detail.errors,
-                        "warnings": rec.detail.warnings,
-                        "summary": describe_protection(&rec.detail),
+                    Some(SafetyMotorSample {
+                        status: rec.detail.status,
+                        raw: rec.raw_hex.clone(),
+                        errors: rec.detail.errors.clone(),
+                        warnings: rec.detail.warnings.clone(),
+                        summary: describe_protection(&rec.detail),
                     }),
                 );
             }
@@ -12375,8 +12621,47 @@ impl HarkSafety {
         transport: &mut dyn MotorBusTransport,
     ) {
         let names = bus.motor_names(transport.has_e_bridge());
+        let mon_snap = transport.get_monitor_typed();
+        let max_fault_age_ms = ((self.cfg.poll_interval.max(0.5) * 3.0) * 1000.0) as u64;
         for name in names {
-            let rec_opt = self.query_motor_status(bus, transport, &name);
+            let rec_opt = if name != "e" {
+                let from_mon = mon_snap.as_ref().and_then(|ms| {
+                    if !ms.enabled || ms.fault_interval_ms == 0 || ms.quiet {
+                        return None;
+                    }
+                    let entry = ms.motors.get(&name)?;
+                    if entry.protection_failures > 0 {
+                        return None;
+                    }
+                    let p = entry.protection.as_ref()?;
+                    if p.age_ms > max_fault_age_ms {
+                        return None;
+                    }
+                    let rec = FaultRecord {
+                        detail: ProtectionDetail {
+                            status: p.status,
+                            stalled: p.stalled,
+                            faulted: p.faulted,
+                            warned: p.warned,
+                            error_code: p.error_code,
+                            warning_code: p.warning_code,
+                            errors: p.errors.clone(),
+                            warnings: p.warnings.clone(),
+                            has_error: p.has_error,
+                        },
+                        raw_hex: p.raw.clone(),
+                    };
+                    bus.last_faults
+                        .insert(name.to_ascii_lowercase(), rec.clone());
+                    Some(rec)
+                });
+                match from_mon {
+                    Some(r) => Some(r),
+                    None => self.query_motor_status(bus, transport, &name),
+                }
+            } else {
+                self.query_motor_status(bus, transport, &name)
+            };
             self.note_motor_status(&name, rec_opt.as_ref());
             let Some(rec) = rec_opt else {
                 // Never trip on a missing or corrupted reply!
@@ -12514,17 +12799,14 @@ impl HarkSafety {
         } else {
             self.last_motors
                 .iter()
-                .map(|(n, v)| {
-                    if v.is_null() {
-                        format!("{} no reply", n.to_ascii_uppercase())
-                    } else {
-                        format!(
-                            "{} {} [{}]",
-                            n.to_ascii_uppercase(),
-                            v.get("summary").and_then(Value::as_str).unwrap_or(""),
-                            v.get("raw").and_then(Value::as_str).unwrap_or("")
-                        )
-                    }
+                .map(|(n, v)| match v {
+                    None => format!("{} no reply", n.to_ascii_uppercase()),
+                    Some(m) => format!(
+                        "{} {} [{}]",
+                        n.to_ascii_uppercase(),
+                        m.summary,
+                        m.raw
+                    ),
                 })
                 .collect::<Vec<_>>()
                 .join(", ")
@@ -12561,13 +12843,17 @@ impl HarkSafety {
         Ok(())
     }
 
+    pub fn fast_snapshot(&self) -> SafetyFastSnapshot {
+        SafetyFastSnapshot {
+            tripped: self.tripped,
+            last_event: self.last_event.as_deref().map(Arc::from),
+            fans: self.last_fans.clone(),
+            motors: self.last_motors.clone(),
+        }
+    }
+
     pub fn get_status(&self) -> Value {
-        json!({
-            "tripped": self.tripped,
-            "last_event": self.last_event,
-            "fans": self.last_fans,
-            "motors": self.last_motors,
-        })
+        self.fast_snapshot().to_json()
     }
 }
 
@@ -13637,6 +13923,18 @@ impl HarkMaintenance {
     }
 
     pub fn poll(&mut self, host: &mut dyn HostAdapter, cfs_total_loads: Option<u64>) {
+        self.poll_with_save_policy(host, cfs_total_loads, true);
+    }
+
+    /// Runtime `CPU1`-friendly poll that accumulates hours/grams in RAM during `"printing"`
+    /// without serializing JSON or writing to eMMC on every 1s tick, flushing immediately
+    /// whenever leaving `"printing"` (`complete` / `cancelled` / `error` / `paused`).
+    pub fn poll_with_save_policy(
+        &mut self,
+        host: &mut dyn HostAdapter,
+        cfs_total_loads: Option<u64>,
+        eager_save_while_printing: bool,
+    ) {
         let ps = host.print_state();
         let printing = ps.state == "printing";
         let mut changed = false;
@@ -13655,17 +13953,22 @@ impl HarkMaintenance {
         self.last_duration = ps.print_duration;
         self.last_filament = ps.filament_used;
 
+        let mut cuts_changed = false;
         if let Some(loads) = cfs_total_loads {
             if let Some(prev) = self.last_loads {
                 if loads > prev {
                     *self.totals.entry("cuts".into()).or_insert(0.0) += (loads - prev) as f64;
                     changed = true;
+                    cuts_changed = true;
                 }
             }
             self.last_loads = Some(loads);
         }
 
-        if changed {
+        let just_left_printing = self.was_printing && !printing;
+        if (changed && (eager_save_while_printing || !printing || cuts_changed))
+            || just_left_printing
+        {
             let _ = self.save();
         }
         if self.was_printing
@@ -13751,8 +14054,29 @@ impl HarkMaintenance {
         Ok(())
     }
 
+    pub fn fast_snapshot(&self) -> MaintenanceFastSnapshot {
+        MaintenanceFastSnapshot {
+            totals: self.totals.clone(),
+            marks: self.marks.clone(),
+            thresholds: self.thresholds.clone(),
+        }
+    }
+
     pub fn get_status(&self) -> Value {
-        let prog = self.progress();
+        self.fast_snapshot().to_json()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct MaintenanceFastSnapshot {
+    pub totals: BTreeMap<String, f64>,
+    pub marks: BTreeMap<String, f64>,
+    pub thresholds: BTreeMap<String, f64>,
+}
+
+impl MaintenanceFastSnapshot {
+    pub fn to_json(&self) -> Value {
+        let prog = maintenance_progress(&self.totals, &self.marks, &self.thresholds);
         let due: Vec<String> = MAINTENANCE_ITEMS
             .iter()
             .filter_map(|&(name, _, _, _)| {
@@ -15347,15 +15671,16 @@ impl K2CfsHarkSuite {
             self.cfs.last_actuation_time,
         );
 
-        // 6. Maintenance counters (hours, grams, CFS loads/cuts)
+        // 6. Maintenance counters (hours, grams, CFS loads/cuts — deferred disk flush while printing)
         let total_cfs_loads: u64 = self.cfs.slot_stats.values().map(|r| r.loads).sum();
-        self.maintenance.poll(
+        self.maintenance.poll_with_save_policy(
             host,
             if self.cfs.fitted {
                 Some(total_cfs_loads)
             } else {
                 None
             },
+            false,
         );
 
         // 7. Power-loss recovery journal follower
@@ -15369,8 +15694,16 @@ impl K2CfsHarkSuite {
         } else {
             None
         };
-        let (z_frame, _area, z_tilt) = host.z_frame_state();
-        let mesh = host.bed_mesh_state();
+        let (z_frame, _area, z_tilt) = if self.plr.cfg.enabled {
+            host.z_frame_state()
+        } else {
+            (None, 0.0, None)
+        };
+        let mesh = if self.plr.cfg.enabled {
+            host.bed_mesh_state()
+        } else {
+            None
+        };
         let _ = self.plr.follow(host, cfs_slot, z_frame, z_tilt, mesh);
 
         if ps.state == "printing" && self.plr.cfg.enabled {

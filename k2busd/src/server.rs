@@ -246,6 +246,31 @@ pub fn serve<T: BusTransport + Send + 'static>(
     stop_flag: Arc<AtomicBool>,
     verbose: bool,
 ) -> io::Result<()> {
+    serve_with_cpu_pin(
+        listener,
+        socket_path,
+        bus,
+        stop_fd,
+        stop_flag,
+        verbose,
+        None,
+    )
+}
+
+/// Serve incoming connections on `listener` with optional explicit CPU affinity (`Some(0)` on K2OS)
+/// and `SCHED_FIFO 40` real-time priority for `k2busd-mon` and client workers.
+pub fn serve_with_cpu_pin<T: BusTransport + Send + 'static>(
+    listener: UnixListener,
+    socket_path: PathBuf,
+    bus: Arc<BusController<T>>,
+    stop_fd: RawFd,
+    stop_flag: Arc<AtomicBool>,
+    verbose: bool,
+    pin_cpu: Option<usize>,
+) -> io::Result<()> {
+    if let Some(cpu) = pin_cpu {
+        let _ = crate::serial::try_pin_current_thread_to_cpu(cpu);
+    }
     let _sock_guard = SocketGuard { path: socket_path };
     let active_clients = Arc::new(AtomicUsize::new(0));
     let mut handles: Vec<thread::JoinHandle<()>> = Vec::new();
@@ -257,6 +282,9 @@ pub fn serve<T: BusTransport + Send + 'static>(
         .name("k2busd-mon".to_string())
         .stack_size(CLIENT_STACK_BYTES)
         .spawn(move || {
+            if let Some(cpu) = pin_cpu {
+                let _ = crate::serial::try_pin_current_thread_to_cpu(cpu);
+            }
             let _ = crate::serial::try_set_current_thread_fifo(crate::serial::RS485_FIFO_PRIORITY);
             run_monitor_loop(mon_bus, mon_stop, verbose);
         })?;
@@ -313,6 +341,9 @@ pub fn serve<T: BusTransport + Send + 'static>(
                             .stack_size(CLIENT_STACK_BYTES)
                             .spawn(move || {
                                 let _g = guard;
+                                if let Some(cpu) = pin_cpu {
+                                    let _ = crate::serial::try_pin_current_thread_to_cpu(cpu);
+                                }
                                 let _ = crate::serial::try_set_current_thread_fifo(
                                     crate::serial::RS485_FIFO_PRIORITY,
                                 );

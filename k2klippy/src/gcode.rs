@@ -24,17 +24,21 @@ use std::os::unix::fs::FileTypeExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use k2busd::arc_swap::ArcSwap;
+use k2busd::bus::BusController;
+use k2busd::serial::LazySerial;
 use rustc_hash::FxHashMap;
 use serde_json::{json, Map as JsonMap, Value as JsonValue};
 
 use crate::config::{ConfigError, KlipperConfig};
 use crate::k2_cfs_hark::{
     resolve_config_dir, FanReading, HarkCalib, HarkCfsSlots, HarkPlr, HarkPlrConfig, HostAdapter,
-    K2BusdSocketTransport, K2CfsHarkSuite, MotorBusTransport, PlrZFrame, PrintStateSnapshot,
-    ToolheadSnapshot, ZMeshData,
+    K2BusdInProcessTransport, K2BusdSocketTransport, K2CfsHarkSuite, MaintenanceFastSnapshot,
+    MotorBusTransport, PlrZFrame, PrintStateSnapshot, SafetyFastSnapshot, ToolheadSnapshot,
+    ZMeshData,
 };
 use crate::k2_drivers::{
     calibrate_shaper_from_samples, parse_confirm_flag, parse_optional_axes, BeltAxis,
@@ -967,7 +971,9 @@ pub struct GCodeHost {
     failed_toolhead: Option<Toolhead>,
     suite: Option<Box<K2CfsHarkSuite>>,
     bus_transport: Option<Box<dyn MotorBusTransport + Send>>,
+    inprocess_bus: Option<Arc<BusController<LazySerial>>>,
     cached_suite_statuses: FxHashMap<String, JsonValue>,
+    slow_telemetry_dirty: AtomicBool,
 
     output_listeners: Vec<OutputListener>,
     remote_method_hook: Option<RemoteMethodHook>,
@@ -977,25 +983,255 @@ pub struct GCodeHost {
 struct LiveTelemetryHandles {
     heaters: FxHashMap<String, Arc<Heater>>,
     passive_sensors: FxHashMap<String, Arc<PassiveTempSensor>>,
+    host_sensors: FxHashMap<String, HostThermalSensor>,
     fans: FxHashMap<String, Arc<CoolingFan>>,
     heater_fans: Vec<Arc<CoolingFan>>,
     mcus: FxHashMap<String, Arc<Mcu>>,
+    inprocess_bus: Option<Arc<BusController<LazySerial>>>,
 }
 
-/// Lock-free / `RwLock`-cached telemetry and preemption bridge between `GCodeHost` (`CPU1`)
-/// and `WebhooksServer` (`CPU0` `k2klippy-uds`), ensuring Mainsail, HelixScreen, and `k2raker`
-/// receive `< 5 ms` responses and live 4 Hz thermal/fan/MCU telemetry even during multi-minute
-/// blocking `START_PRINT`, `G28`, `M109`/`M190`, `Z_TILT_ADJUST`, and `BED_MESH_CALIBRATE` operations.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct GCodeMoveFastSnap {
+    pub speed_factor: f64,
+    pub speed: f64,
+    pub extrude_factor: f64,
+    pub absolute_coordinates: bool,
+    pub absolute_extrude: bool,
+    pub homing_origin: [f64; 4],
+    pub position: [f64; 4],
+    pub gcode_position: [f64; 4],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ToolheadFastSnap {
+    pub homed_axes_mask: u8,
+    pub print_time: f64,
+    pub estimated_print_time: f64,
+    pub stalls: u64,
+    pub position: [f64; 4],
+    pub max_velocity: f64,
+    pub max_accel: f64,
+    pub minimum_cruise_ratio: f64,
+    pub square_corner_velocity: f64,
+    pub max_jerk: f64,
+    pub axis_minimum: [f64; 4],
+    pub axis_maximum: [f64; 4],
+    pub extruder_pa: f64,
+    pub extruder_smooth_time: f64,
+}
+
+impl Default for ToolheadFastSnap {
+    fn default() -> Self {
+        Self {
+            homed_axes_mask: 0,
+            print_time: 0.0,
+            estimated_print_time: 0.0,
+            stalls: 0,
+            position: [0.0; 4],
+            max_velocity: 300.0,
+            max_accel: 3000.0,
+            minimum_cruise_ratio: 0.5,
+            square_corner_velocity: 5.0,
+            max_jerk: 0.0,
+            axis_minimum: [0.0; 4],
+            axis_maximum: [0.0; 4],
+            extruder_pa: 0.038,
+            extruder_smooth_time: 0.06,
+        }
+    }
+}
+
+impl ToolheadFastSnap {
+    pub fn homed_axes_str(&self) -> &'static str {
+        match self.homed_axes_mask & 0x07 {
+            0 => "",
+            1 => "x",
+            2 => "y",
+            3 => "xy",
+            4 => "z",
+            5 => "xz",
+            6 => "yz",
+            _ => "xyz",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PrintStatsFastSnap {
+    pub filename: Arc<str>,
+    pub start_time: Option<f64>,
+    pub total_duration_frozen: f64,
+    pub print_start_time: Option<f64>,
+    pub print_duration_frozen: f64,
+    pub pause_accum: f64,
+    pub last_pause_time: Option<f64>,
+    pub filament_used: f64,
+    pub state: Arc<str>,
+    pub message: Arc<str>,
+    pub total_layer: Option<i64>,
+    pub current_layer: Option<i64>,
+}
+
+impl Default for PrintStatsFastSnap {
+    fn default() -> Self {
+        Self {
+            filename: Arc::from(""),
+            start_time: None,
+            total_duration_frozen: 0.0,
+            print_start_time: None,
+            print_duration_frozen: 0.0,
+            pause_accum: 0.0,
+            last_pause_time: None,
+            filament_used: 0.0,
+            state: Arc::from("standby"),
+            message: Arc::from(""),
+            total_layer: None,
+            current_layer: None,
+        }
+    }
+}
+
+impl PrintStatsFastSnap {
+    pub fn durations(&self, now: f64) -> (f64, f64) {
+        let total = match self.start_time {
+            Some(st) => (now - st).max(0.0),
+            None => self.total_duration_frozen,
+        };
+        let extra_pause = self
+            .last_pause_time
+            .map(|p| (now - p).max(0.0))
+            .unwrap_or(0.0);
+        let print = match self.print_start_time {
+            Some(pst) => ((now - pst) - self.pause_accum - extra_pause).max(0.0),
+            None => self.print_duration_frozen,
+        };
+        (total, print)
+    }
+
+    pub fn to_json(&self, now: f64) -> JsonValue {
+        let (total, print) = self.durations(now);
+        json!({
+            "filename": &*self.filename,
+            "total_duration": total,
+            "print_duration": print,
+            "filament_used": self.filament_used,
+            "state": &*self.state,
+            "message": &*self.message,
+            "info": {
+                "total_layer": self.total_layer,
+                "current_layer": self.current_layer,
+            }
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct VirtualSdcardFastSnap {
+    pub file_path: Option<Arc<str>>,
+    pub progress: f64,
+    pub is_active: bool,
+    pub file_position: u64,
+    pub file_size: u64,
+}
+
+impl VirtualSdcardFastSnap {
+    pub fn to_json(&self) -> JsonValue {
+        json!({
+            "file_path": self.file_path.as_deref(),
+            "progress": self.progress,
+            "is_active": self.is_active,
+            "file_position": self.file_position,
+            "file_size": self.file_size,
+        })
+    }
+}
+
+#[derive(Default)]
+pub struct SlowTelemetrySnapshot {
+    pub epoch: u64,
+    pub objects_list: Vec<String>,
+    pub help_map: JsonValue,
+    pub motion_steppers: Arc<[String]>,
+    pub objects: FxHashMap<String, JsonValue>,
+    pub extra_providers: FxHashMap<String, StatusProvider>,
+}
+
+/// Typed, zero-JSON-on-CPU1 telemetry snapshot published via wait-free `ArcSwap`.
+#[derive(Clone)]
+pub struct FastTelemetrySnapshot {
+    pub seq: u64,
+    pub eventtime: f64,
+    pub state: PrinterState,
+    pub state_message: Arc<str>,
+    pub gcode_move: GCodeMoveFastSnap,
+    pub toolhead: ToolheadFastSnap,
+    pub pause_resume_is_paused: bool,
+    pub display_progress: f64,
+    pub display_message: Option<Arc<str>>,
+    pub idle_state: &'static str,
+    pub idle_printing_time: f64,
+    pub idle_timeout_sec: f64,
+    pub print_stats: PrintStatsFastSnap,
+    pub virtual_sdcard: VirtualSdcardFastSnap,
+    pub exclude_current_object: Option<Arc<str>>,
+    pub virtual_heaters: Option<Arc<Vec<(String, f64, f64, f64)>>>,
+    pub virtual_fans: Option<Arc<Vec<(String, f64)>>>,
+    pub safety: Option<Arc<SafetyFastSnapshot>>,
+    pub maintenance: Option<Arc<MaintenanceFastSnapshot>>,
+    pub slow: Arc<SlowTelemetrySnapshot>,
+}
+
+impl Default for FastTelemetrySnapshot {
+    fn default() -> Self {
+        Self {
+            seq: 0,
+            eventtime: 0.0,
+            state: PrinterState::Startup,
+            state_message: Arc::from("Printer is initializing"),
+            gcode_move: GCodeMoveFastSnap::default(),
+            toolhead: ToolheadFastSnap::default(),
+            pause_resume_is_paused: false,
+            display_progress: 0.0,
+            display_message: None,
+            idle_state: "Ready",
+            idle_printing_time: 0.0,
+            idle_timeout_sec: 600.0,
+            print_stats: PrintStatsFastSnap::default(),
+            virtual_sdcard: VirtualSdcardFastSnap::default(),
+            exclude_current_object: None,
+            virtual_heaters: None,
+            virtual_fans: None,
+            safety: None,
+            maintenance: None,
+            slow: Arc::new(SlowTelemetrySnapshot {
+                epoch: 0,
+                objects_list: Vec::new(),
+                help_map: JsonValue::Object(JsonMap::new()),
+                motion_steppers: Arc::from([]),
+                objects: FxHashMap::default(),
+                extra_providers: FxHashMap::default(),
+            }),
+        }
+    }
+}
+
+/// Wait-free `ArcSwap`-backed telemetry and preemption bridge between `GCodeHost` (`CPU1`)
+/// and `k2raker` / `WebhooksServer` (`CPU0`).
+///
+/// While printing on `CPU1`, `GCodeHost` publishes pure typed `FastTelemetrySnapshot` structs
+/// into `fast_snap` (`ArcSwap`) with zero `serde_json` serialization, zero mutex locks, and
+/// zero Unix socket syscalls; all JSON materialization happens strictly on `CPU0` readers.
 pub struct HostTelemetryBridge {
-    state: RwLock<(PrinterState, String)>,
+    fast_snap: ArcSwap<FastTelemetrySnapshot>,
+    live_hw: ArcSwap<Option<LiveTelemetryHandles>>,
+    next_seq: AtomicU64,
+    next_slow_epoch: AtomicU64,
+    cpu1_json_rebuilds: AtomicU64,
     restart_kind: Mutex<Option<&'static str>>,
     estop_requested: AtomicBool,
     cancel_wait_requested: AtomicBool,
     last_refresh_ns: AtomicU64,
-    objects_list: RwLock<Vec<String>>,
-    help_cache: RwLock<JsonValue>,
-    status_cache: RwLock<FxHashMap<String, JsonValue>>,
-    live_hw: RwLock<Option<LiveTelemetryHandles>>,
+    telemetry_notify: Mutex<Vec<std::sync::mpsc::SyncSender<()>>>,
 }
 
 impl Default for HostTelemetryBridge {
@@ -1007,31 +1243,56 @@ impl Default for HostTelemetryBridge {
 impl HostTelemetryBridge {
     pub fn new() -> Self {
         Self {
-            state: RwLock::new((
-                PrinterState::Startup,
-                "Printer is initializing".to_string(),
-            )),
+            fast_snap: ArcSwap::from_pointee(FastTelemetrySnapshot::default()),
+            live_hw: ArcSwap::from_pointee(None),
+            next_seq: AtomicU64::new(1),
+            next_slow_epoch: AtomicU64::new(1),
+            cpu1_json_rebuilds: AtomicU64::new(0),
             restart_kind: Mutex::new(None),
             estop_requested: AtomicBool::new(false),
             cancel_wait_requested: AtomicBool::new(false),
             last_refresh_ns: AtomicU64::new(0),
-            objects_list: RwLock::new(Vec::new()),
-            help_cache: RwLock::new(JsonValue::Object(JsonMap::new())),
-            status_cache: RwLock::new(FxHashMap::default()),
-            live_hw: RwLock::new(None),
+            telemetry_notify: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Wait-free load of the latest typed `FastTelemetrySnapshot` (`O(1)`, zero heap allocation).
+    #[inline]
+    pub fn load_fast_snapshot(&self) -> Arc<FastTelemetrySnapshot> {
+        self.fast_snap.load()
+    }
+
+    /// Total number of `SlowTelemetrySnapshot` JSON rebuilds performed on `CPU1` (stays flat at
+    /// `0` delta throughout active steady-state G-code printing).
+    pub fn cpu1_json_rebuild_count(&self) -> u64 {
+        self.cpu1_json_rebuilds.load(Ordering::Acquire)
+    }
+
+    /// Register a coalesced `try_send(())` wakeup channel notified whenever `fast_snap` updates.
+    pub fn register_telemetry_waker(&self, tx: std::sync::mpsc::SyncSender<()>) {
+        self.telemetry_notify.lock().unwrap().push(tx);
+    }
+
+    fn notify_telemetry_waiters(&self) {
+        if let Ok(mut guard) = self.telemetry_notify.try_lock() {
+            guard.retain(|tx| match tx.try_send(()) {
+                Ok(()) | Err(std::sync::mpsc::TrySendError::Full(())) => true,
+                Err(std::sync::mpsc::TrySendError::Disconnected(())) => false,
+            });
         }
     }
 
     pub fn state_snapshot(&self) -> (PrinterState, String) {
-        self.state.read().unwrap().clone()
+        let fast = self.fast_snap.load();
+        (fast.state, fast.state_message.to_string())
     }
 
     pub fn list_objects_cached(&self) -> Vec<String> {
-        self.objects_list.read().unwrap().clone()
+        self.fast_snap.load().slow.objects_list.clone()
     }
 
     pub fn help_map_cached(&self) -> JsonValue {
-        self.help_cache.read().unwrap().clone()
+        self.fast_snap.load().slow.help_map.clone()
     }
 
     pub fn request_cancel_wait(&self) {
@@ -1063,10 +1324,9 @@ impl HostTelemetryBridge {
         } else {
             reason.to_string()
         };
-        *self.state.write().unwrap() = (PrinterState::Shutdown, msg.clone());
         self.estop_requested.store(true, Ordering::Release);
         self.cancel_wait_requested.store(true, Ordering::Release);
-        if let Some(ref hw) = *self.live_hw.read().unwrap() {
+        if let Some(ref hw) = *self.live_hw.load() {
             for h in hw.heaters.values() {
                 let _ = h.set_temp(0.0);
             }
@@ -1074,75 +1334,177 @@ impl HostTelemetryBridge {
                 m.send_emergency_stop();
             }
         }
-        if let Ok(mut cache) = self.status_cache.write() {
-            cache.insert(
-                "webhooks".to_string(),
-                json!({
-                    "state": PrinterState::Shutdown.as_str(),
-                    "state_message": msg,
-                    "can_force_stop_homing": true,
-                }),
-            );
-        }
+        let mut next = (*self.fast_snap.load()).clone();
+        next.seq = self.next_seq.fetch_add(1, Ordering::AcqRel);
+        next.eventtime = monotonic_sec();
+        next.state = PrinterState::Shutdown;
+        next.state_message = Arc::from(msg.as_str());
+        self.fast_snap.store(Arc::new(next));
+        self.notify_telemetry_waiters();
     }
 
     pub fn query_object_cached(&self, object_name: &str) -> Option<JsonValue> {
-        if object_name == "webhooks" {
-            let (st, msg) = self.state_snapshot();
-            return Some(json!({
-                "state": st.as_str(),
-                "state_message": msg,
-                "can_force_stop_homing": true,
-            }));
+        self.query_object_from_snapshot(&self.fast_snap.load(), object_name, monotonic_sec())
+    }
+
+    /// Materialize a single Klipper object's status JSON on `CPU0` from a wait-free
+    /// `FastTelemetrySnapshot` + atomic `LiveTelemetryHandles` (zero `CPU1` lock).
+    pub fn query_object_from_snapshot(
+        &self,
+        fast: &FastTelemetrySnapshot,
+        object_name: &str,
+        now: f64,
+    ) -> Option<JsonValue> {
+        if let Some(provider) = fast.slow.extra_providers.get(object_name) {
+            return Some(provider());
         }
-        if object_name == "system_stats" {
-            return Some(read_live_system_stats());
+        match object_name {
+            "webhooks" => {
+                return Some(json!({
+                    "state": fast.state.as_str(),
+                    "state_message": &*fast.state_message,
+                    "can_force_stop_homing": true,
+                }));
+            }
+            "system_stats" => {
+                return Some(read_live_system_stats());
+            }
+            "gcode_move" => {
+                let gm = &fast.gcode_move;
+                return Some(json!({
+                    "speed_factor": gm.speed_factor,
+                    "speed": gm.speed,
+                    "extrude_factor": gm.extrude_factor,
+                    "absolute_coordinates": gm.absolute_coordinates,
+                    "absolute_extrude": gm.absolute_extrude,
+                    "homing_origin": gm.homing_origin,
+                    "position": gm.position,
+                    "gcode_position": gm.gcode_position,
+                }));
+            }
+            "toolhead" => {
+                let th = &fast.toolhead;
+                return Some(json!({
+                    "homed_axes": th.homed_axes_str(),
+                    "print_time": th.print_time,
+                    "stalls": th.stalls,
+                    "estimated_print_time": th.estimated_print_time,
+                    "extruder": "extruder",
+                    "position": th.position,
+                    "max_velocity": th.max_velocity,
+                    "max_accel": th.max_accel,
+                    "minimum_cruise_ratio": th.minimum_cruise_ratio,
+                    "square_corner_velocity": th.square_corner_velocity,
+                    "max_jerk": th.max_jerk,
+                    "axis_minimum": th.axis_minimum,
+                    "axis_maximum": th.axis_maximum,
+                }));
+            }
+            "motion_report" => {
+                return Some(json!({
+                    "live_position": fast.gcode_move.position,
+                    "live_velocity": 0.0,
+                    "live_extruder_velocity": 0.0,
+                    "steppers": &*fast.slow.motion_steppers,
+                    "trapq": ["toolhead", "extruder"],
+                }));
+            }
+            "pause_resume" => {
+                return Some(json!({
+                    "is_paused": fast.pause_resume_is_paused,
+                }));
+            }
+            "display_status" => {
+                return Some(json!({
+                    "progress": fast.display_progress,
+                    "message": fast.display_message.as_deref(),
+                }));
+            }
+            "idle_timeout" => {
+                let (_, print_dur) = fast.print_stats.durations(now);
+                return Some(json!({
+                    "state": fast.idle_state,
+                    "printing_time": print_dur,
+                    "idle_timeout": fast.idle_timeout_sec,
+                }));
+            }
+            "print_stats" => {
+                return Some(fast.print_stats.to_json(now));
+            }
+            "virtual_sdcard" => {
+                return Some(fast.virtual_sdcard.to_json());
+            }
+            "hark_safety" => {
+                if let Some(ref s) = fast.safety {
+                    return Some(s.to_json());
+                }
+            }
+            "hark_maintenance" => {
+                if let Some(ref m) = fast.maintenance {
+                    return Some(m.to_json());
+                }
+            }
+            "exclude_object" => {
+                if let Some(mut base) = fast.slow.objects.get("exclude_object").cloned() {
+                    if let Some(map) = base.as_object_mut() {
+                        map.insert(
+                            "current_object".to_string(),
+                            match fast.exclude_current_object {
+                                Some(ref name) => JsonValue::String(name.to_string()),
+                                None => JsonValue::Null,
+                            },
+                        );
+                    }
+                    return Some(base);
+                }
+            }
+            _ => {}
         }
 
-        let mut base = self.status_cache.read().unwrap().get(object_name).cloned();
-
-        // Overlay live lock-free atomic readings from `Heater`, `PassiveTempSensor`,
-        // `HostThermalSensor`, `CoolingFan`, `HeaterFan`, and `Mcu`!
-        if let Some(ref hw) = *self.live_hw.read().unwrap() {
+        let live_hw_arc = self.live_hw.load();
+        if let Some(ref hw) = *live_hw_arc {
             if let Some(h) = hw.heaters.get(object_name) {
                 let (cur, tgt) = h.get_temp();
                 let pwr = h.last_pwm();
-                let mut map = base
-                    .and_then(|v| match v {
-                        JsonValue::Object(m) => Some(m),
-                        _ => None,
-                    })
-                    .unwrap_or_default();
+                let mut map = JsonMap::with_capacity(7);
                 map.insert("temperature".to_string(), json!(cur));
                 map.insert("target".to_string(), json!(tgt));
                 map.insert("power".to_string(), json!(pwr));
                 if object_name == "extruder" {
                     let sim = h.pwm.as_ref().is_some_and(|p| p.mcu.is_fileoutput());
                     map.insert("can_extrude".to_string(), json!(sim || h.can_extrude()));
+                    map.insert(
+                        "pressure_advance".to_string(),
+                        json!(fast.toolhead.extruder_pa),
+                    );
+                    map.insert(
+                        "smooth_time".to_string(),
+                        json!(fast.toolhead.extruder_smooth_time),
+                    );
+                    map.insert("time_offset".to_string(), json!(0.0));
                 }
                 return Some(JsonValue::Object(map));
             }
             if let Some(s) = hw.passive_sensors.get(object_name) {
-                let mut map = base
-                    .and_then(|v| match v {
-                        JsonValue::Object(m) => Some(m),
-                        _ => None,
-                    })
-                    .unwrap_or_default();
-                map.insert("temperature".to_string(), json!(s.temperature()));
-                return Some(JsonValue::Object(map));
+                let t = s.temperature();
+                return Some(json!({
+                    "temperature": t,
+                    "measured_min_temp": t,
+                    "measured_max_temp": t,
+                }));
+            }
+            if let Some(hs) = hw.host_sensors.get(object_name) {
+                let t = hs.temperature();
+                return Some(json!({
+                    "temperature": t,
+                    "measured_min_temp": t,
+                    "measured_max_temp": t,
+                }));
             }
             if let Some(f) = hw.fans.get(object_name) {
-                let mut map = base
-                    .and_then(|v| match v {
-                        JsonValue::Object(m) => Some(m),
-                        _ => None,
-                    })
-                    .unwrap_or_default();
+                let mut map = JsonMap::with_capacity(2);
                 map.insert("speed".to_string(), json!(f.speed()));
-                if let Some(rpm) = f.rpm() {
-                    map.insert("rpm".to_string(), json!(rpm));
-                }
+                map.insert("rpm".to_string(), json!(f.rpm()));
                 return Some(JsonValue::Object(map));
             }
             for hf_fan in &hw.heater_fans {
@@ -1153,6 +1515,26 @@ impl HostTelemetryBridge {
                     }));
                 }
             }
+            if let Some(axis_raw) = object_name
+                .strip_prefix("temperature_sensor motor_")
+                .and_then(|s| s.strip_suffix("_mcu"))
+            {
+                if let Some(ref bus) = hw.inprocess_bus {
+                    let mon = bus.get_monitor_lockfree();
+                    if let Some(t) = mon
+                        .motors
+                        .get(axis_raw)
+                        .and_then(|m| m.temp.as_ref())
+                        .map(|t| (f64::from(t.temp_c) * 10.0).round() / 10.0)
+                    {
+                        return Some(json!({
+                            "temperature": t,
+                            "measured_min_temp": t,
+                            "measured_max_temp": t,
+                        }));
+                    }
+                }
+            }
             if object_name == "mcu" || object_name.starts_with("mcu ") {
                 let mcu_key = if object_name == "mcu" {
                     "mcu"
@@ -1160,22 +1542,58 @@ impl HostTelemetryBridge {
                     object_name["mcu ".len()..].trim()
                 };
                 if let Some(mcu) = hw.mcus.get(mcu_key) {
-                    if let Some(JsonValue::Object(ref mut map)) = base {
-                        map.insert("last_stats".to_string(), mcu.last_stats_json());
+                    if let Some(mut base) = fast.slow.objects.get(object_name).cloned() {
+                        if let Some(map) = base.as_object_mut() {
+                            map.insert("last_stats".to_string(), parse_mcu_last_stats_json(mcu));
+                        }
+                        return Some(base);
                     }
                 }
             }
+        } else {
+            if let Some(ref vh) = fast.virtual_heaters {
+                if let Some((_, temp, tgt, pwr)) = vh.iter().find(|(n, _, _, _)| n == object_name)
+                {
+                    let mut obj = json!({
+                        "temperature": *temp,
+                        "target": *tgt,
+                        "power": *pwr,
+                    });
+                    if object_name == "extruder" {
+                        obj["can_extrude"] = JsonValue::Bool(*temp >= 170.0 || *tgt == 0.0);
+                        obj["pressure_advance"] = json!(0.04);
+                        obj["smooth_time"] = json!(0.04);
+                    }
+                    return Some(obj);
+                }
+            }
+            if let Some(ref vf) = fast.virtual_fans {
+                if let Some((_, spd)) = vf.iter().find(|(n, _)| n == object_name) {
+                    return Some(json!({ "speed": *spd, "rpm": null }));
+                }
+            }
         }
-        base
+
+        fast.slow.objects.get(object_name).cloned()
     }
 
     pub fn query_objects_filtered_cached(
         &self,
         requested: &FxHashMap<String, Option<Vec<String>>>,
     ) -> JsonMap<String, JsonValue> {
+        let fast = self.fast_snap.load();
+        self.query_objects_filtered_from_snapshot(&fast, requested, monotonic_sec())
+    }
+
+    pub fn query_objects_filtered_from_snapshot(
+        &self,
+        fast: &FastTelemetrySnapshot,
+        requested: &FxHashMap<String, Option<Vec<String>>>,
+        now: f64,
+    ) -> JsonMap<String, JsonValue> {
         let mut status = JsonMap::new();
         for (obj_name, fields_opt) in requested {
-            let Some(full_val) = self.query_object_cached(obj_name) else {
+            let Some(full_val) = self.query_object_from_snapshot(fast, obj_name, now) else {
                 continue;
             };
             match (fields_opt, full_val) {
@@ -1335,7 +1753,9 @@ impl GCodeHost {
             failed_toolhead: None,
             suite: None,
             bus_transport: None,
+            inprocess_bus: None,
             cached_suite_statuses: FxHashMap::default(),
+            slow_telemetry_dirty: AtomicBool::new(true),
             output_listeners: Vec::new(),
             remote_method_hook: None,
             telemetry_bridge: Arc::new(HostTelemetryBridge::new()),
@@ -1421,15 +1841,51 @@ impl GCodeHost {
         Arc::clone(&self.telemetry_bridge)
     }
 
-    /// Refresh the `HostTelemetryBridge` object/help metadata (when `refresh_meta == true`)
-    /// and status snapshot (throttled to `>= 80 ms` unless `force == true`).
-    pub fn refresh_telemetry_snapshot(&self, now: f64, force: bool) {
-        self.refresh_telemetry_metadata_and_snapshot(now, force);
+    /// Attach an in-process `k2busd` `BusController` before calling `assemble_hardware`
+    /// so `K2MotorBus` / `K2Cfs` / `HarkSafety` execute directly in-memory with zero UDS I/O.
+    pub fn set_inprocess_bus(&mut self, bus: Option<Arc<BusController<LazySerial>>>) {
+        self.inprocess_bus = bus;
     }
 
-    fn refresh_telemetry_metadata_and_snapshot(&self, now: f64, force: bool) {
+    /// Refresh the `HostTelemetryBridge` wait-free `ArcSwap<FastTelemetrySnapshot>`
+    /// (throttled to `>= 80 ms` unless `bypass_throttle == true`).
+    ///
+    /// When `!self.slow_telemetry_dirty`, only fixed-size typed Rust fields are copied into
+    /// `FastTelemetrySnapshot` — zero `serde_json` serialization on `CPU1`!
+    pub fn refresh_telemetry_snapshot(&self, now: f64, bypass_throttle: bool) {
+        self.refresh_telemetry_inner(now, bypass_throttle, false);
+    }
+
+    fn is_fast_hotpath_object(name: &str) -> bool {
+        matches!(
+            name,
+            "webhooks"
+                | "system_stats"
+                | "gcode_move"
+                | "toolhead"
+                | "motion_report"
+                | "pause_resume"
+                | "display_status"
+                | "idle_timeout"
+                | "print_stats"
+                | "virtual_sdcard"
+                | "hark_safety"
+                | "hark_maintenance"
+        )
+    }
+
+    fn refresh_telemetry_metadata_and_snapshot(&self, now: f64, force_full_metadata: bool) {
+        self.refresh_telemetry_inner(now, force_full_metadata, force_full_metadata);
+    }
+
+    fn refresh_telemetry_inner(
+        &self,
+        now: f64,
+        bypass_throttle: bool,
+        force_full_metadata: bool,
+    ) {
         let now_ns = crate::reactor::monotonic_ns();
-        if !force {
+        if !bypass_throttle {
             let prev_ns = self.telemetry_bridge.last_refresh_ns.load(Ordering::Acquire);
             if now_ns.saturating_sub(prev_ns) < 80_000_000 {
                 return;
@@ -1438,12 +1894,24 @@ impl GCodeHost {
         self.telemetry_bridge
             .last_refresh_ns
             .store(now_ns, Ordering::Release);
-        *self.telemetry_bridge.state.write().unwrap() =
-            (self.state, self.state_message.clone());
 
-        let objs = self.list_objects();
-        if force {
-            *self.telemetry_bridge.help_cache.write().unwrap() = self.command_help_map();
+        let prev = self.telemetry_bridge.fast_snap.load();
+        let reuse_str = |existing: &Arc<str>, s: &str| -> Arc<str> {
+            if &**existing == s {
+                Arc::clone(existing)
+            } else {
+                Arc::from(s)
+            }
+        };
+        let reuse_opt_str = |existing: &Option<Arc<str>>, s: Option<&str>| -> Option<Arc<str>> {
+            match (existing, s) {
+                (Some(ex), Some(cur)) if &**ex == cur => Some(Arc::clone(ex)),
+                (_, Some(cur)) => Some(Arc::from(cur)),
+                (_, None) => None,
+            }
+        };
+
+        if force_full_metadata {
             if let Some(ref hw) = self.hw {
                 let mut mcus = FxHashMap::default();
                 for (k, m) in hw.registry.iter() {
@@ -1457,6 +1925,10 @@ impl GCodeHost {
                 for (k, s) in &hw.heater_mgr.passive_sensors {
                     passive_sensors.insert(k.clone(), Arc::clone(s));
                 }
+                let mut host_sensors = FxHashMap::default();
+                for (k, hs) in &hw.heater_mgr.host_sensors {
+                    host_sensors.insert(k.clone(), hs.clone());
+                }
                 let mut fans = FxHashMap::default();
                 for (k, f) in &hw.fans {
                     fans.insert(k.clone(), Arc::clone(f));
@@ -1466,36 +1938,232 @@ impl GCodeHost {
                     .iter()
                     .map(|hf| Arc::clone(&hf.fan))
                     .collect();
-                *self.telemetry_bridge.live_hw.write().unwrap() = Some(LiveTelemetryHandles {
+                self.telemetry_bridge.live_hw.store(Arc::new(Some(LiveTelemetryHandles {
                     heaters,
                     passive_sensors,
+                    host_sensors,
                     fans,
                     heater_fans,
                     mcus,
-                });
+                    inprocess_bus: self.inprocess_bus.clone(),
+                })));
+            } else {
+                self.telemetry_bridge.live_hw.store(Arc::new(None));
             }
         }
-        let mut snap = FxHashMap::default();
-        for name in &objs {
-            if name == "configfile" && !force {
-                if let Some(existing) = self
-                    .telemetry_bridge
-                    .status_cache
-                    .read()
-                    .unwrap()
-                    .get("configfile")
-                    .cloned()
+
+        let slow_dirty = self.slow_telemetry_dirty.swap(false, Ordering::AcqRel);
+        let slow_arc = if force_full_metadata || slow_dirty || prev.slow.objects_list.is_empty() {
+            self.telemetry_bridge
+                .cpu1_json_rebuilds
+                .fetch_add(1, Ordering::Relaxed);
+            let objs = self.list_objects();
+            let help_map = if force_full_metadata || prev.slow.epoch == 0 {
+                self.command_help_map()
+            } else {
+                prev.slow.help_map.clone()
+            };
+            let motion_steppers: Arc<[String]> = if let Some(ref hw) = self.hw {
+                if let Some(ref th) = hw.toolhead {
+                    let v: Vec<String> = th
+                        .steppers
+                        .iter()
+                        .map(|s| s.name.clone())
+                        .chain(th.extruder_stepper.iter().map(|e| e.name.clone()))
+                        .collect();
+                    Arc::from(v)
+                } else {
+                    Arc::from([])
+                }
+            } else {
+                Arc::from([])
+            };
+            let mut objects = FxHashMap::default();
+            for name in &objs {
+                if Self::is_fast_hotpath_object(name)
+                    || self.extra_status_providers.contains_key(name)
                 {
-                    snap.insert(name.clone(), existing);
                     continue;
                 }
+                if let Some(val) = self.query_object_status(name, now) {
+                    objects.insert(name.clone(), val);
+                }
             }
-            if let Some(val) = self.query_object_status(name, now) {
-                snap.insert(name.clone(), val);
+            let epoch = self
+                .telemetry_bridge
+                .next_slow_epoch
+                .fetch_add(1, Ordering::AcqRel);
+            Arc::new(SlowTelemetrySnapshot {
+                epoch,
+                objects_list: objs,
+                help_map,
+                motion_steppers,
+                objects,
+                extra_providers: self.extra_status_providers.clone(),
+            })
+        } else {
+            Arc::clone(&prev.slow)
+        };
+
+        let live_pos = self.live_toolhead_position();
+        let (pt, est_pt, homed_mask, stalls, ext_pa, ext_st) = if let Some(ref hw) = self.hw {
+            if let Some(ref th) = hw.toolhead {
+                let mut mask = 0u8;
+                if th.homed_axes[0] {
+                    mask |= 1;
+                }
+                if th.homed_axes[1] {
+                    mask |= 2;
+                }
+                if th.homed_axes[2] {
+                    mask |= 4;
+                }
+                let (pa, st) = th
+                    .extruder_cfg
+                    .as_ref()
+                    .map(|ec| (ec.pressure_advance, ec.pressure_advance_smooth_time))
+                    .unwrap_or((0.038, 0.06));
+                (
+                    th.print_time(),
+                    th.primary_mcu
+                        .estimated_print_time(k2chelper::get_monotonic()),
+                    mask,
+                    0u64,
+                    pa,
+                    st,
+                )
+            } else {
+                (now, now, 0u8, 0u64, 0.038, 0.06)
             }
-        }
-        *self.telemetry_bridge.objects_list.write().unwrap() = objs;
-        *self.telemetry_bridge.status_cache.write().unwrap() = snap;
+        } else {
+            (now, now, 0u8, 0u64, 0.04, 0.04)
+        };
+
+        let exclude_cur_raw: Option<&str> = self
+            .hw
+            .as_ref()
+            .and_then(|hw| hw.toolhead.as_ref())
+            .and_then(|th| th.exclude_object.current_object.as_deref());
+
+        let idle_state = if self.print_stats.state == "printing" {
+            "Printing"
+        } else if self.idle_expired || (now - self.last_activity_time) >= self.idle_timeout_sec {
+            "Idle"
+        } else {
+            "Ready"
+        };
+        let (_, print_dur) = self.print_stats.durations(now);
+
+        let sd_path_arc = match (&self.sdcard.full_path, &prev.virtual_sdcard.file_path) {
+            (None, _) => None,
+            (Some(p), Some(ex)) if !force_full_metadata && p.to_str() == Some(&**ex) => {
+                Some(Arc::clone(ex))
+            }
+            (Some(p), _) => Some(Arc::from(p.display().to_string().as_str())),
+        };
+
+        let (virtual_heaters, virtual_fans) = if self.hw.is_none() {
+            let vh: Vec<(String, f64, f64, f64)> = self
+                .heaters
+                .iter()
+                .map(|(k, h)| (k.clone(), h.temperature, h.target, h.power))
+                .collect();
+            let vf: Vec<(String, f64)> = self.fans.iter().map(|(k, &v)| (k.clone(), v)).collect();
+            (Some(Arc::new(vh)), Some(Arc::new(vf)))
+        } else {
+            (None, None)
+        };
+
+        let (safety_snap, maint_snap) = if let Some(ref suite) = self.suite {
+            let s_cur = suite.safety.fast_snapshot();
+            let s_arc = match prev.safety {
+                Some(ref ps) if **ps == s_cur => Arc::clone(ps),
+                _ => Arc::new(s_cur),
+            };
+            let m_cur = suite.maintenance.fast_snapshot();
+            let m_arc = match prev.maintenance {
+                Some(ref pm) if **pm == m_cur => Arc::clone(pm),
+                _ => Arc::new(m_cur),
+            };
+            (Some(s_arc), Some(m_arc))
+        } else {
+            (prev.safety.clone(), prev.maintenance.clone())
+        };
+
+        let seq = self
+            .telemetry_bridge
+            .next_seq
+            .fetch_add(1, Ordering::AcqRel);
+        let next_fast = FastTelemetrySnapshot {
+            seq,
+            eventtime: now,
+            state: self.state,
+            state_message: reuse_str(&prev.state_message, &self.state_message),
+            gcode_move: GCodeMoveFastSnap {
+                speed_factor: self.gcode_move.speed_factor,
+                speed: self.gcode_move.speed,
+                extrude_factor: self.gcode_move.extrude_factor,
+                absolute_coordinates: self.gcode_move.absolute_coordinates,
+                absolute_extrude: self.gcode_move.absolute_extrude,
+                homing_origin: self.gcode_move.homing_origin,
+                position: live_pos,
+                gcode_position: self.gcode_move.gcode_position,
+            },
+            toolhead: ToolheadFastSnap {
+                homed_axes_mask: homed_mask,
+                print_time: pt,
+                estimated_print_time: est_pt,
+                stalls,
+                position: live_pos,
+                max_velocity: self.gcode_move.max_velocity,
+                max_accel: self.gcode_move.max_accel,
+                minimum_cruise_ratio: self.gcode_move.minimum_cruise_ratio,
+                square_corner_velocity: self.gcode_move.square_corner_velocity,
+                max_jerk: self.gcode_move.max_jerk,
+                axis_minimum: self.gcode_move.axis_minimum,
+                axis_maximum: self.gcode_move.axis_maximum,
+                extruder_pa: ext_pa,
+                extruder_smooth_time: ext_st,
+            },
+            pause_resume_is_paused: self.is_paused,
+            display_progress: self.display_progress,
+            display_message: reuse_opt_str(
+                &prev.display_message,
+                self.display_message.as_deref(),
+            ),
+            idle_state,
+            idle_printing_time: print_dur,
+            idle_timeout_sec: self.idle_timeout_sec,
+            print_stats: PrintStatsFastSnap {
+                filename: reuse_str(&prev.print_stats.filename, &self.print_stats.filename),
+                start_time: self.print_stats.start_time,
+                total_duration_frozen: self.print_stats.total_duration_frozen,
+                print_start_time: self.print_stats.print_start_time,
+                print_duration_frozen: self.print_stats.print_duration_frozen,
+                pause_accum: self.print_stats.pause_accum,
+                last_pause_time: self.print_stats.last_pause_time,
+                filament_used: self.print_stats.filament_used,
+                state: reuse_str(&prev.print_stats.state, &self.print_stats.state),
+                message: reuse_str(&prev.print_stats.message, &self.print_stats.message),
+                total_layer: self.print_stats.total_layer,
+                current_layer: self.print_stats.current_layer,
+            },
+            virtual_sdcard: VirtualSdcardFastSnap {
+                file_path: sd_path_arc,
+                progress: self.sdcard.progress(),
+                is_active: self.sdcard.is_active,
+                file_position: self.sdcard.file_position,
+                file_size: self.sdcard.file_size,
+            },
+            exclude_current_object: reuse_opt_str(&prev.exclude_current_object, exclude_cur_raw),
+            virtual_heaters,
+            virtual_fans,
+            safety: safety_snap,
+            maintenance: maint_snap,
+            slow: slow_arc,
+        };
+        self.telemetry_bridge.fast_snap.store(Arc::new(next_fast));
+        self.telemetry_bridge.notify_telemetry_waiters();
     }
 
     pub fn restart_requested(&self) -> Option<&'static str> {
@@ -1567,6 +2235,7 @@ impl GCodeHost {
 
     pub fn register_status_object(&mut self, name: impl Into<String>, provider: StatusProvider) {
         self.extra_status_providers.insert(name.into(), provider);
+        self.slow_telemetry_dirty.store(true, Ordering::Release);
     }
 
     /// Register a G-code command handler with optional help description.
@@ -1714,6 +2383,7 @@ impl GCodeHost {
         }
         if self.active_macro_stack.is_empty() && !self.sdcard.cmd_from_sd {
             self.flush_pending_motion();
+            self.refresh_telemetry_snapshot(monotonic_sec(), true);
         }
         Ok(())
     }
@@ -1789,6 +2459,49 @@ impl GCodeHost {
         NEVER
     }
 
+    fn is_fast_only_builtin_command(cmd_upper: &str) -> bool {
+        matches!(
+            cmd_upper,
+            "G0"
+                | "G1"
+                | "G2"
+                | "G3"
+                | "G4"
+                | "G90"
+                | "G91"
+                | "G92"
+                | "M82"
+                | "M83"
+                | "M104"
+                | "M105"
+                | "M106"
+                | "M107"
+                | "M109"
+                | "M114"
+                | "M115"
+                | "M117"
+                | "M118"
+                | "M140"
+                | "M190"
+                | "M204"
+                | "M220"
+                | "M221"
+                | "M27"
+                | "M400"
+                | "M73"
+                | "RESPOND"
+                | "ECHO"
+                | "SET_DISPLAY_TEXT"
+                | "SET_PRINT_STATS_INFO"
+                | "SET_VELOCITY_LIMIT"
+                | "SET_PRESSURE_ADVANCE"
+                | "SET_HEATER_TEMPERATURE"
+                | "TEMPERATURE_WAIT"
+                | "EXCLUDE_OBJECT_START"
+                | "EXCLUDE_OBJECT_END"
+        )
+    }
+
     fn dispatch_command(&mut self, gcmd: &GCodeCommand) -> Result<(), GCodeError> {
         // M112 emergency stop is always honored regardless of state!
         if gcmd.command == "M112" {
@@ -1809,13 +2522,24 @@ impl GCodeHost {
             return Err(GCodeError::new(format!("{}: {}", prefix, self.state_message)));
         }
 
+        // Macro wrapper expansion evaluates inner commands through `dispatch_command`; only
+        // non-fast leaf commands need to invalidate `SlowTelemetrySnapshot`. Marking dirty
+        // AFTER `handler` completes ensures mid-command wait/homing refreshes never clear it
+        // before final command state (`k2_z_align`, `z_tilt`, `bed_mesh`, etc.) is stored.
+        let is_slow_dirty_cmd = !self.macros.contains_key(&gcmd.command)
+            && !Self::is_fast_only_builtin_command(&gcmd.command);
+
         let handler = self
             .commands
             .get(&gcmd.command)
             .map(|c| Arc::clone(&c.handler))
             .ok_or_else(|| GCodeError::new(format!("Unknown command:\"{}\"", gcmd.command)))?;
 
-        handler(self, gcmd)
+        let res = handler(self, gcmd);
+        if is_slow_dirty_cmd {
+            self.slow_telemetry_dirty.store(true, Ordering::Release);
+        }
+        res
     }
 
     /// List all queryable status object names (`objects/list`).
@@ -3133,6 +3857,7 @@ impl GCodeHost {
         // Guarantee cancellation state even if custom macro omitted `CANCEL_PRINT_BASE`.
         if matches!(self.print_stats.state, "printing" | "paused") {
             self.builtin_cancel_print();
+            self.refresh_telemetry_snapshot(monotonic_sec(), true);
         }
         Ok(())
     }
@@ -3318,7 +4043,9 @@ impl GCodeHost {
                     self.sdcard.file_position = self.sdcard.file_size;
                     self.sdcard.is_active = false;
                     self.sdcard.close_file();
-                    self.print_stats.note_complete(monotonic_sec());
+                    let now = monotonic_sec();
+                    self.print_stats.note_complete(now);
+                    self.refresh_telemetry_snapshot(now, true);
                     return NEVER;
                 }
                 Ok(n) => {
@@ -5753,24 +6480,17 @@ impl GCodeHost {
                 }
             }
 
-            let bus_sock = self.config.get_str_or(
-                "k2_motor_bus",
-                "bus_socket",
-                "/var/run/k2busd.sock",
-            );
-            let mut transport = K2BusdSocketTransport::new(bus_sock);
-
             let wp_for_read = wake_pins.clone();
             let wp_for_write = wake_pins.clone();
-            transport = transport.with_wake_pin_bridge(
-                Box::new(move |chip, pin| {
-                    let Some((mcu, _oid, chip_oid)) =
-                        wp_for_read.get(&(chip.to_string(), pin.to_string()))
-                    else {
-                        return Err(format!("wake pin {}:{} not configured", chip, pin));
-                    };
-                    query_mcu_gpio_pin(mcu, *chip_oid, pin)
-                }),
+            let wake_reader: crate::k2_cfs_hark::WakePinReadFn = Box::new(move |chip, pin| {
+                let Some((mcu, _oid, chip_oid)) =
+                    wp_for_read.get(&(chip.to_string(), pin.to_string()))
+                else {
+                    return Err(format!("wake pin {}:{} not configured", chip, pin));
+                };
+                query_mcu_gpio_pin(mcu, *chip_oid, pin)
+            });
+            let wake_writer: crate::k2_cfs_hark::WakePinWriteFn =
                 Box::new(move |chip, pin, level| {
                     let Some((mcu, oid, _chip_oid)) =
                         wp_for_write.get(&(chip.to_string(), pin.to_string()))
@@ -5778,9 +6498,9 @@ impl GCodeHost {
                         return Err(format!("wake pin {}:{} not configured", chip, pin));
                     };
                     update_mcu_digital_pin(mcu, *oid, level)
-                }),
-            );
+                });
 
+            let mut e_bridge_opt: Option<crate::k2_cfs_hark::TransparentBridgeFn> = None;
             if let Some(ref e_mcu_name) = loaded_suite.motor_bus.cfg.extruder_motor_mcu {
                 if let Some(emcu) = registry.get(e_mcu_name).cloned() {
                     let has_trans = emcu
@@ -5801,7 +6521,7 @@ impl GCodeHost {
                             );
                             Ok(())
                         });
-                        transport = transport.with_e_bridge(Box::new(move |write, timeout_ms| {
+                        e_bridge_opt = Some(Box::new(move |write, timeout_ms| {
                             if emcu.is_fileoutput() {
                                 return Ok(Vec::new());
                             }
@@ -5838,7 +6558,26 @@ impl GCodeHost {
                 }
             }
 
-            bus_transport = Some(Box::new(transport));
+            bus_transport = Some(if let Some(ref bus) = self.inprocess_bus {
+                let mut tr = K2BusdInProcessTransport::new(Arc::clone(bus))
+                    .with_wake_pin_bridge(wake_reader, wake_writer);
+                if let Some(eb) = e_bridge_opt {
+                    tr = tr.with_e_bridge(eb);
+                }
+                Box::new(tr)
+            } else {
+                let bus_sock = self.config.get_str_or(
+                    "k2_motor_bus",
+                    "bus_socket",
+                    "/var/run/k2busd.sock",
+                );
+                let mut tr = K2BusdSocketTransport::new(bus_sock)
+                    .with_wake_pin_bridge(wake_reader, wake_writer);
+                if let Some(eb) = e_bridge_opt {
+                    tr = tr.with_e_bridge(eb);
+                }
+                Box::new(tr)
+            });
             Some(Box::new(loaded_suite))
         } else {
             None
@@ -5993,6 +6732,8 @@ impl GCodeHost {
         self.suite = Some(suite);
         self.bus_transport = Some(transport);
         self.refresh_cached_suite_statuses();
+        self.slow_telemetry_dirty.store(true, Ordering::Release);
+        self.refresh_telemetry_snapshot(monotonic_sec(), true);
     }
 
     /// Scan all attached MCUs for firmware `is_shutdown` and transition `GCodeHost` to
@@ -6142,13 +6883,22 @@ impl GCodeHost {
         else {
             return 1.0;
         };
+        let was_tripped = suite.safety.tripped;
+        let cfs_fitted = suite.cfs.fitted;
         let next_delay = {
             let mut adapter = LiveHostAdapterMut(self);
             suite.tick(now, &mut adapter, &mut *transport)
         };
+        let tripped_changed = suite.safety.tripped != was_tripped;
         self.suite = Some(suite);
         self.bus_transport = Some(transport);
-        self.refresh_cached_suite_statuses();
+        if self.print_stats.state != "printing" || tripped_changed || cfs_fitted {
+            self.refresh_cached_suite_statuses();
+            if tripped_changed || cfs_fitted {
+                self.slow_telemetry_dirty.store(true, Ordering::Release);
+            }
+        }
+        self.refresh_telemetry_snapshot(now, tripped_changed);
         next_delay.clamp(0.25, 2.0)
     }
 
@@ -7304,6 +8054,7 @@ impl GCodeHost {
         self.suite = Some(suite);
         self.bus_transport = Some(transport);
         self.refresh_cached_suite_statuses();
+        self.slow_telemetry_dirty.store(true, Ordering::Release);
     }
 
     fn exec_motor_off(&mut self) -> Result<(), GCodeError> {

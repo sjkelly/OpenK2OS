@@ -285,7 +285,7 @@ pkgs.stdenvNoCC.mkDerivation {
     # Keep empty docs/ dir so k2raker file_manager registers it with zero warnings (0 bytes)
     mkdir -p "$ROOT/opt/k2-openklipper/docs"
     # Convenience symlinks for multi-call static Rust k2bin & daemons
-    for bin_rel in k2bin/k2bin k2init/k2init k2klippy/k2klippy k2cam/k2cam k2busd/k2busd k2gcode/k2gcode k2pa/k2pa k2raker/k2raker k2vision/k2vision; do
+    for bin_rel in k2bin/k2bin k2host/k2host k2init/k2init k2klippy/k2klippy k2cam/k2cam k2busd/k2busd k2gcode/k2gcode k2pa/k2pa k2raker/k2raker k2vision/k2vision; do
       if [ -x "$ROOT/opt/k2-openklipper/$bin_rel" ]; then
         bname=$(basename "$bin_rel")
         ln -sfn "/opt/k2-openklipper/$bin_rel" "$ROOT/usr/bin/$bname"
@@ -521,6 +521,7 @@ check_bins = [
     "bin/s6-svc",
     "bin/s6-svstat",
     "usr/bin/systemctl",
+    "usr/bin/k2host",
     "usr/bin/k2klippy",
     "usr/sbin/dropbear",
     "usr/sbin/wpa_supplicant",
@@ -530,6 +531,7 @@ check_bins = [
     "sbin/mke2fs",
     "sbin/fw_printenv",
     "opt/k2-openklipper/k2bin/k2bin",
+    "opt/k2-openklipper/k2host/k2host",
     "opt/k2-openklipper/k2init/k2init",
     "opt/k2-openklipper/k2klippy/k2klippy",
     "opt/k2-openklipper/k2cam/k2cam",

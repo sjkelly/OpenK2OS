@@ -710,6 +710,12 @@ fn scan_service_dir(
         if services.contains_key(name) {
             continue;
         }
+        // Skip symlinked service aliases (`klipper -> k2host`, `moonraker -> k2host`) via `lstat`
+        // so `s6-svscan` supervises only the canonical service directory once while `s6-svstat`
+        // and `s6-svc` work transparently through the alias symlinks.
+        if !entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
+            continue;
+        }
         let path = entry.path();
         if !path.is_dir() || !is_executable_file(&path.join("run")) {
             continue;
@@ -1251,6 +1257,7 @@ pub fn strip_service_suffix(raw: &str) -> &str {
 
 pub fn map_s6_service_name(raw_svc: &str) -> Option<&'static str> {
     match strip_service_suffix(raw_svc) {
+        "k2host" => Some("k2host"),
         "klipper" => Some("klipper"),
         "moonraker" => Some("moonraker"),
         "klipper-k2busd" | "k2busd" => Some("k2busd"),
@@ -1273,8 +1280,23 @@ fn is_service_running(raw_svc: &str) -> bool {
     let Some(s6_name) = map_s6_service_name(svc) else {
         return false;
     };
-    let dir = get_svc_root().join(s6_name);
-    read_live_svstatus(&dir).map(|st| st.is_up()).unwrap_or(false)
+    let root = get_svc_root();
+    let dir = root.join(s6_name);
+    if dir.is_dir() {
+        return read_live_svstatus(&dir).map(|st| st.is_up()).unwrap_or(false);
+    }
+    if (s6_name == "k2busd" && Path::new("/var/run/k2busd.sock").exists())
+        || s6_name == "klipper"
+        || s6_name == "moonraker"
+    {
+        let host_dir = root.join("k2host");
+        if host_dir.is_dir() {
+            return read_live_svstatus(&host_dir)
+                .map(|st| st.is_up())
+                .unwrap_or(false);
+        }
+    }
+    false
 }
 
 fn print_unit_line(svc: &str) {
@@ -1306,7 +1328,9 @@ fn systemctl_list_units() -> i32 {
     let root = get_svc_root();
     print_unit_line("klipper");
     print_unit_line("moonraker");
-    if root.join("k2busd").is_dir() {
+    if root.join("k2busd").is_dir()
+        || (root.join("k2host").is_dir() && Path::new("/var/run/k2busd.sock").exists())
+    {
         print_unit_line("klipper-k2busd");
     }
     if root.join("k2cam").is_dir() {
@@ -1439,7 +1463,10 @@ fn systemctl_status(args: &[String]) -> i32 {
                 }
             }
             let cmdline = String::from_utf8_lossy(&buf);
-            if cmdline.contains("klippy.py") || cmdline.contains("k2klippy") {
+            if cmdline.contains("klippy.py")
+                || cmdline.contains("k2klippy")
+                || cmdline.contains("k2host")
+            {
                 unit = "klipper.service".to_string();
             } else if cmdline.contains("k2raker") || cmdline.contains("moonraker") {
                 unit = "moonraker.service".to_string();
@@ -1505,7 +1532,14 @@ fn systemctl_action(action: &str, args: &[String]) -> i32 {
         eprintln!("Unknown service: {svc}");
         return 1;
     };
-    let dir = get_svc_root().join(s6_name);
+    let root = get_svc_root();
+    let mut dir = root.join(s6_name);
+    if !dir.is_dir()
+        && (s6_name == "k2busd" || s6_name == "klipper" || s6_name == "moonraker")
+        && root.join("k2host").is_dir()
+    {
+        dir = root.join("k2host");
+    }
     if !dir.is_dir() {
         eprintln!("Service directory missing: {}", dir.display());
         return 1;

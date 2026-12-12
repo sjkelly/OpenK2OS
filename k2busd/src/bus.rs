@@ -2,7 +2,7 @@
 //! validation, retry logic, error statistics, and homing quiet-mode guard.
 
 use std::os::fd::RawFd;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -152,6 +152,8 @@ pub struct BusController<T: BusTransport = LazySerial> {
     last_bus_io: Mutex<Option<(u8, Instant)>>,
     stats: Mutex<BusStatsInner>,
     quiet: Mutex<QuietState>,
+    quiet_epoch: Instant,
+    quiet_deadline_ns: AtomicU64,
     monitor: MonitorController,
     foreground_active: AtomicUsize,
     serial_open: AtomicBool,
@@ -181,6 +183,8 @@ impl<T: BusTransport> BusController<T> {
             last_bus_io: Mutex::new(None),
             stats: Mutex::new(BusStatsInner::default()),
             quiet: Mutex::new(QuietState::default()),
+            quiet_epoch: Instant::now(),
+            quiet_deadline_ns: AtomicU64::new(0),
             monitor: MonitorController::new(),
             foreground_active: AtomicUsize::new(0),
             serial_open: AtomicBool::new(open),
@@ -208,19 +212,70 @@ impl<T: BusTransport> BusController<T> {
     }
 
     pub fn get_monitor(&self) -> MonitorSnapshot {
-        let (quiet, _) = self.is_quiet();
-        self.monitor.snapshot(quiet)
+        self.monitor.snapshot(self.is_quiet_lockfree())
+    }
+
+    /// Wait-free `MonitorSnapshot` reader backed by `ArcSwap` + atomic quiet deadline.
+    #[inline]
+    pub fn get_monitor_lockfree(&self) -> MonitorSnapshot {
+        self.monitor.snapshot(self.is_quiet_lockfree())
+    }
+
+    #[inline]
+    pub fn is_quiet_lockfree(&self) -> bool {
+        let dl = self.quiet_deadline_ns.load(Ordering::Acquire);
+        if dl == 0 {
+            return false;
+        }
+        if dl == u64::MAX {
+            return true;
+        }
+        let now_ns = Instant::now()
+            .saturating_duration_since(self.quiet_epoch)
+            .as_nanos()
+            .min((u64::MAX - 1) as u128) as u64;
+        if now_ns >= dl {
+            let _ = self.quiet_deadline_ns.compare_exchange(
+                dl,
+                0,
+                Ordering::Release,
+                Ordering::Relaxed,
+            );
+            false
+        } else {
+            true
+        }
     }
 
     pub fn is_quiet(&self) -> (bool, Option<u64>) {
+        let now = Instant::now();
         let mut q = self.quiet.lock().unwrap();
-        q.check(Instant::now())
+        let res = q.check(now);
+        if !res.0 {
+            self.quiet_deadline_ns.store(0, Ordering::Release);
+        }
+        res
     }
 
     pub fn set_quiet(&self, quiet: bool, ttl_ms: Option<u64>) -> (bool, Option<u64>) {
+        let now = Instant::now();
         let res = {
             let mut q = self.quiet.lock().unwrap();
-            q.set(quiet, ttl_ms, Instant::now())
+            let out = q.set(quiet, ttl_ms, now);
+            let encoded_dl = if !out.0 {
+                0
+            } else if let Some(ms) = ttl_ms.filter(|&m| m > 0) {
+                let target = now + Duration::from_millis(ms);
+                let ns = target
+                    .saturating_duration_since(self.quiet_epoch)
+                    .as_nanos()
+                    .clamp(1, (u64::MAX - 1) as u128) as u64;
+                ns
+            } else {
+                u64::MAX
+            };
+            self.quiet_deadline_ns.store(encoded_dl, Ordering::Release);
+            out
         };
         self.monitor.notify();
         res

@@ -308,8 +308,9 @@ def parse_remote_audit(raw: str) -> dict:
                 break
     out["creality_daemons_running"] = daemons
     out["klipper_process"] = (
-        "k2klippy" if "k2klippy" in ps_out
-        else ("klippy.py" if "klippy.py" in ps_out else "none")
+        "k2host" if "k2host" in ps_out
+        else ("k2klippy" if "k2klippy" in ps_out
+              else ("klippy.py" if "klippy.py" in ps_out else "none"))
     )
     out["hosts_sinkhole"] = sections.get("HOSTS_SINKHOLE", "").strip() == "1"
     ak_raw = sections.get("SSH_KEYS", "").strip()

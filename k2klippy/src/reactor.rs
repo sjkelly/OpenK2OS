@@ -218,6 +218,40 @@ pub fn enable_realtime(fifo_priority: Option<i32>, lock_memory: bool) -> Result<
     Ok(())
 }
 
+/// Pin the calling thread (`tid = 0`) to a single CPU core (`1` for `k2klippy` motion on K2OS,
+/// `0` for control-plane threads) without altering its `SCHED_FIFO`/`SCHED_OTHER` policy.
+pub fn pin_current_thread_to_cpu(cpu_id: usize) {
+    if cpu_id < (std::mem::size_of::<usize>() * 8) {
+        let mask: usize = 1usize << cpu_id;
+        // SAFETY: Sets thread-level CPU affinity (`tid = 0`) via direct Linux syscall.
+        unsafe {
+            let _ = libc::syscall(
+                libc::SYS_sched_setaffinity,
+                0 as libc::c_int,
+                std::mem::size_of::<usize>(),
+                &mask as *const usize,
+            );
+        }
+    }
+}
+
+/// Set the calling thread's 15-char Linux `comm` name (`/proc/<pid>/task/<tid>/comm`).
+pub fn set_current_thread_comm(comm: &str) {
+    let mut buf = [0u8; 16];
+    let n = comm.len().min(15);
+    buf[..n].copy_from_slice(&comm.as_bytes()[..n]);
+    // SAFETY: `buf` is a NUL-terminated 16-byte stack array for `PR_SET_NAME`.
+    unsafe {
+        let _ = libc::prctl(
+            libc::PR_SET_NAME,
+            buf.as_ptr() as libc::c_ulong,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+        );
+    }
+}
+
 /// Demote the calling thread to `SCHED_OTHER` and pin its CPU affinity to `cpu_id` (best-effort).
 ///
 /// Used by the dedicated `k2klippy-uds` webhooks reactor thread (`cpu_id = 0`) so `/tmp/klippy_uds`

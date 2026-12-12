@@ -14,6 +14,7 @@ use std::io::Write;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::os::fd::RawFd;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -45,6 +46,7 @@ pub const DEFAULT_SHIM_SERVICES: &[&str] = &[
 
 /// All service names recognized and mapped to `s6` service directories.
 pub const ALLOWED_S6_SERVICES: &[&str] = &[
+    "k2host",
     "klipper",
     "moonraker",
     "klipper-k2busd",
@@ -77,6 +79,7 @@ pub fn strip_service_suffix(raw: &str) -> &str {
 /// (matching `os/src/systemctl.c` `map_s6_dir`).
 pub fn map_s6_service_name(raw_svc: &str) -> Option<&'static str> {
     match strip_service_suffix(raw_svc) {
+        "k2host" => Some("k2host"),
         "klipper" => Some("klipper"),
         "moonraker" => Some("moonraker"),
         "klipper-k2busd" | "k2busd" => Some("k2busd"),
@@ -627,8 +630,18 @@ fn read_sd_info() -> Value {
     })
 }
 
+/// Optional in-process service lifecycle hook used by unified single-process `k2host`
+/// so `"klipper"` service `start`/`stop`/`restart` controls `k2klippy` (`CPU1`) directly
+/// in memory without dropping `k2raker`'s HTTP/WebSocket server or embedded `k2busd`.
+pub trait InProcessServiceHook: Send + Sync + 'static {
+    fn is_klipper_running(&self) -> bool;
+    fn control_klipper(&self, action: &str) -> RpcResult<()>;
+    fn has_embedded_busd(&self) -> bool;
+    fn is_embedded_busd_running(&self) -> bool;
+}
+
 /// Configuration options for [`MachineManager`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct MachineOptions {
     pub data_path: PathBuf,
     pub provider: String,
@@ -641,6 +654,23 @@ pub struct MachineOptions {
     pub board_identity_path: Option<PathBuf>,
     /// Spawn background `inotify` + 2s service watcher thread.
     pub spawn_watcher: bool,
+    /// Optional unified single-process lifecycle hook for `"klipper"` and embedded `"k2busd"`.
+    pub inprocess_hook: Option<Arc<dyn InProcessServiceHook>>,
+}
+
+impl std::fmt::Debug for MachineOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MachineOptions")
+            .field("data_path", &self.data_path)
+            .field("provider", &self.provider)
+            .field("shutdown_action", &self.shutdown_action)
+            .field("shim_state_dir", &self.shim_state_dir)
+            .field("s6_service_dir", &self.s6_service_dir)
+            .field("board_identity_path", &self.board_identity_path)
+            .field("spawn_watcher", &self.spawn_watcher)
+            .field("has_inprocess_hook", &self.inprocess_hook.is_some())
+            .finish()
+    }
 }
 
 impl Default for MachineOptions {
@@ -653,6 +683,7 @@ impl Default for MachineOptions {
             s6_service_dir: None,
             board_identity_path: None,
             spawn_watcher: true,
+            inprocess_hook: None,
         }
     }
 }
@@ -792,11 +823,35 @@ impl MachineManager {
         if let Some(sdir) = self.effective_shim_dir() {
             return sdir.join(format!("{svc}.running")).exists();
         }
+        if let Some(ref hook) = self.opts.inprocess_hook {
+            if svc == "klipper" {
+                return hook.is_klipper_running();
+            }
+            if (svc == "klipper-k2busd" || svc == "k2busd") && hook.has_embedded_busd() {
+                return hook.is_embedded_busd_running();
+            }
+            if svc == "moonraker" {
+                return true;
+            }
+        }
         let Some(s6_name) = map_s6_service_name(svc) else {
             return false;
         };
-        let dir = self.effective_s6_root().join(s6_name);
-        check_s6_dir_up(&dir)
+        let root = self.effective_s6_root();
+        let dir = root.join(s6_name);
+        if dir.is_dir() {
+            return check_s6_dir_up(&dir);
+        }
+        if (s6_name == "k2busd" && Path::new("/var/run/k2busd.sock").exists())
+            || s6_name == "klipper"
+            || s6_name == "moonraker"
+        {
+            let host_dir = root.join("k2host");
+            if host_dir.is_dir() {
+                return check_s6_dir_up(&host_dir);
+            }
+        }
+        false
     }
 
     fn discover_service_list(&self) -> Vec<String> {
@@ -822,7 +877,14 @@ impl MachineManager {
 
         let root = self.effective_s6_root();
         let mut svcs = vec!["klipper".to_string(), "moonraker".to_string()];
-        if root.join("k2busd").is_dir() {
+        let has_busd = root.join("k2busd").is_dir()
+            || self
+                .opts
+                .inprocess_hook
+                .as_ref()
+                .is_some_and(|h| h.has_embedded_busd())
+            || (root.join("k2host").is_dir() && Path::new("/var/run/k2busd.sock").exists());
+        if has_busd {
             svcs.push("klipper-k2busd".to_string());
         }
         if root.join("k2cam").is_dir() {
@@ -973,12 +1035,26 @@ impl MachineManager {
             return Ok(json!("ok"));
         }
 
+        if let Some(ref hook) = self.opts.inprocess_hook {
+            if svc == "klipper" {
+                hook.control_klipper(&action)?;
+                self.refresh_service_states(true);
+                return Ok(json!("ok"));
+            }
+        }
+
         let Some(s6_name) = map_s6_service_name(svc) else {
             return Err(RpcError::bad_request(format!(
                 "Service '{svc}' not allowed"
             )));
         };
-        let svc_dir = self.effective_s6_root().join(s6_name);
+        let s6_root = self.effective_s6_root();
+        let svc_dir = if (svc == "moonraker" || svc == "klipper") && s6_root.join("k2host").is_dir()
+        {
+            s6_root.join("k2host")
+        } else {
+            s6_root.join(s6_name)
+        };
 
         if svc == "moonraker" {
             // Detached delayed restart so HTTP/WS response flushes cleanly first.
@@ -990,6 +1066,7 @@ impl MachineManager {
                         let res = Command::new("s6-svc")
                             .arg("-r")
                             .arg(&svc_dir)
+                            .process_group(0)
                             .stdin(Stdio::null())
                             .stdout(Stdio::null())
                             .stderr(Stdio::null())
@@ -1065,6 +1142,7 @@ impl MachineManager {
             .spawn(move || {
                 thread::sleep(Duration::from_millis(500));
                 let _ = Command::new(&target_bin)
+                    .process_group(0)
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())

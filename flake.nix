@@ -215,7 +215,7 @@
               runHook preInstall
               install -Dm755 "target/armv7-unknown-linux-musleabihf/release/k2bin" "$out/bin/k2bin"
               python3 ${./nix/verify-arm-musl.py} "$out/bin/k2bin"
-              for bin in ${pkgs.lib.concatStringsSep " " k2RustBinCrates}; do
+              for bin in k2host ${pkgs.lib.concatStringsSep " " k2RustBinCrates}; do
                 ln -s k2bin "$out/bin/$bin"
               done
 
@@ -511,10 +511,8 @@
               ${./os/s6/services/dropbear/run} \
               ${./os/s6/services/getty/run} \
               ${./os/s6/services/helixscreen/run} \
-              ${./os/s6/services/k2busd/run} \
               ${./os/s6/services/k2cam/run} \
-              ${./os/s6/services/klipper/run} \
-              ${./os/s6/services/moonraker/run} \
+              ${./os/s6/services/k2host/run} \
               ${./os/s6/services/net-eth0/run} \
               ${./os/s6/services/net-wlan0/run} \
               ${./os/s6/services/ntpd/run}

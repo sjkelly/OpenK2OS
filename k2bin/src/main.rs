@@ -1,3 +1,5 @@
+mod unified;
+
 use std::ffi::OsStr;
 use std::path::Path;
 
@@ -7,6 +9,7 @@ const SUPPORTED_APPLETS: &[&str] = &[
     "k2busd",
     "k2cam",
     "k2gcode",
+    "k2host",
     "k2init",
     "k2klippy",
     "k2pa",
@@ -44,6 +47,7 @@ APPLETS:
   k2busd                    RS485 closed-loop motor & CFS bus daemon and CLI
   k2cam                     V4L2 H.264 to WebRTC (WHEP) camera streamer
   k2gcode                   Streaming G-code object preprocessor, metadata & thumbnail extractor
+  k2host                    Unified single-process zero-IPC daemon (k2klippy + k2raker + k2busd)
   k2init (s6-*/systemctl)   PID 1 supervisor and service control CLI
   k2klippy (klippy)         Pure-Rust Klipper host daemon
   k2pa                      Pressure advance & input shaper calibration math CLI
@@ -123,6 +127,7 @@ fn dispatch_args(mut args: Vec<String>, update_comm: bool) -> i32 {
         "k2gcode" | "preprocess-cancellation" | "preprocess_cancellation" => {
             k2gcode::cli_main_args(args)
         }
+        "k2host" => unified::cli_main_args(args),
         "k2init" | "s6-svscan" | "s6-svc" | "s6-svstat" | "systemctl" => {
             k2init::cli_main_args(args)
         }
@@ -182,12 +187,14 @@ mod tests {
         assert_eq!(dispatch_args(s(&["k2bin", "k2busd", "--version"]), false), 0);
         assert_eq!(dispatch_args(s(&["k2bin", "k2cam", "--version"]), false), 0);
         assert_eq!(dispatch_args(s(&["k2bin", "k2gcode", "--version"]), false), 0);
+        assert_eq!(dispatch_args(s(&["k2bin", "k2host", "--version"]), false), 0);
         assert_eq!(dispatch_args(s(&["k2bin", "k2pa", "--version"]), false), 0);
         assert_eq!(dispatch_args(s(&["k2bin", "k2raker", "--version"]), false), 0);
         assert_eq!(dispatch_args(s(&["k2bin", "k2vision", "--version"]), false), 0);
 
         // Symlinked `argv[0]` invocation (including aliases)
         assert_eq!(dispatch_args(s(&["/usr/bin/k2busd", "--help"]), false), 0);
+        assert_eq!(dispatch_args(s(&["/usr/bin/k2host", "--help"]), false), 0);
         assert_eq!(dispatch_args(s(&["/usr/bin/k2cam", "--version"]), false), 0);
         assert_eq!(dispatch_args(s(&["/usr/bin/k2cam", "--help"]), false), 2);
         assert_eq!(

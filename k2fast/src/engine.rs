@@ -1549,7 +1549,8 @@ impl K2FastEngine {
         next_pos: &[f64; 4],
         speed: f64,
     ) -> Result<(u32, Option<f64>), ()> {
-        if self.cfg.bed_mesh_active == 0 {
+        let z_is_homed = self.cfg.limits_min[2] <= self.cfg.limits_max[2];
+        if self.cfg.bed_mesh_active == 0 || !z_is_homed {
             let mv_opt = self.build_checked_move(prev_th_pos, next_pos, speed)?;
             if let Some(ref mv) = mv_opt {
                 *prev_th_pos = mv.end_pos;
@@ -3902,6 +3903,69 @@ G1 X120 Y40 Z0.2 E2.0 F18000\n";
                 assert!((b.print_time - (a.print_time + a.move_t)).abs() < 1e-11);
             }
         });
+
+        k2fast_engine_destroy(eng);
+    }
+
+    #[test]
+    fn unhomed_z_skips_bed_mesh_compensation_during_xy_homing_moves() {
+        RECORDED_SEGS.with(|r| r.borrow_mut().clear());
+        let eng = k2fast_engine_create();
+        assert!(!eng.is_null());
+
+        let mut cfg = base_test_config();
+        cfg.trapq_append_segs_fn = mock_trapq_append_segs as *const () as usize as u64;
+        // Simulate `G28 X Y` when `[bed_mesh default]` was loaded from `SAVE_CONFIG`:
+        // Y is homed (`[-6.2, 400.0]`), while X and Z are still unhomed (`1.0 > -1.0`).
+        cfg.limits_min = [1.0, -6.2, 1.0];
+        cfg.limits_max = [-1.0, 400.0, -1.0];
+        assert_eq!(k2fast_engine_configure(eng, &cfg), 0);
+
+        let grid = [0.15f64, -0.20, 0.05, 0.30, -0.10, 0.25, -0.35, 0.10, 0.0];
+        assert_eq!(k2fast_engine_set_mesh(eng, grid.as_ptr(), 3, 3), 0);
+
+        let mut st = K2FastSyncState::default();
+        st.th_commanded_pos = [0.0, -6.2, 0.0, 0.0];
+        st.gm_last_pos = [0.0, -6.2, 0.0, 0.0];
+        st.bm_last_pos = [0.0, -6.2, 0.0, 0.0];
+        st.gm_speed = 60.0;
+        st.gm_speed_factor = 1.0 / 60.0;
+        st.gm_extrude_factor = 1.0;
+        st.gm_absolute_coord = 1;
+        st.junction_flush = 0.250;
+        assert_eq!(k2fast_engine_set_state(eng, &st), 0);
+
+        let target = [0.0, 3.8, 0.0, 0.0];
+        let mut res = K2FastBlockResult::default();
+        let rc = k2fast_engine_push_gcode_move(
+            eng,
+            target.as_ptr(),
+            60.0,
+            0.0,
+            &mut st,
+            &mut res,
+        );
+        assert_eq!(rc, 0, "G1 Y10 with unhomed Z and loaded bed_mesh must succeed");
+        assert_eq!(res.mesh_splits, 0);
+        assert!((st.th_commanded_pos[2] - 0.0).abs() < 1e-12);
+
+        // Once X and Z are homed, bed_mesh Z compensation resumes immediately.
+        cfg.limits_min = [0.0, -6.2, -5.0];
+        cfg.limits_max = [350.0, 400.0, 350.0];
+        assert_eq!(k2fast_engine_configure(eng, &cfg), 0);
+        let target2 = [175.0, 175.0, 0.2, 0.0];
+        let mut res2 = K2FastBlockResult::default();
+        let rc2 = k2fast_engine_push_gcode_move(
+            eng,
+            target2.as_ptr(),
+            100.0,
+            0.0,
+            &mut st,
+            &mut res2,
+        );
+        assert_eq!(rc2, 0);
+        assert!(res2.mesh_splits > 0);
+        assert!((st.th_commanded_pos[2] - 0.2).abs() > 1e-4);
 
         k2fast_engine_destroy(eng);
     }

@@ -1,3 +1,4 @@
+pub mod arc_swap;
 pub mod bus;
 pub mod client;
 pub mod monitor;
@@ -19,7 +20,123 @@ use crate::client::{
     parse_u8_id, CtlXferArgs,
 };
 use crate::proto::{default_param_type, parse_param_type, ParamType};
-use crate::server::{bind_unix_socket, serve, StopPipe, DEFAULT_SOCKET_PATH};
+use crate::serial::LazySerial;
+use crate::server::{
+    bind_unix_socket, serve_with_cpu_pin, StopPipe, DEFAULT_SOCKET_PATH,
+};
+
+/// Options for running `k2busd` in-process inside unified `k2host` (`CPU0`, `SCHED_FIFO 40`)
+/// while keeping `/var/run/k2busd.sock` listening for CLI diagnostics (`k2busd ctl ...`).
+#[derive(Debug, Clone)]
+pub struct EmbeddedBusdOptions {
+    pub serial: String,
+    pub baud: u32,
+    pub socket_path: PathBuf,
+    pub pin_cpu: Option<usize>,
+    pub verbose: bool,
+}
+
+impl Default for EmbeddedBusdOptions {
+    fn default() -> Self {
+        Self {
+            serial: DEFAULT_SERIAL.to_string(),
+            baud: DEFAULT_BAUD,
+            socket_path: PathBuf::from(DEFAULT_SOCKET_PATH),
+            pin_cpu: Some(0),
+            verbose: false,
+        }
+    }
+}
+
+/// Handle to an in-process `k2busd` instance sharing its `Arc<BusController>` directly in RAM.
+pub struct EmbeddedBusdHandle {
+    bus: Arc<BusController<LazySerial>>,
+    stop_flag: Arc<AtomicBool>,
+    stop_pipe: StopPipe,
+    uds_join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl EmbeddedBusdHandle {
+    pub fn bus(&self) -> &Arc<BusController<LazySerial>> {
+        &self.bus
+    }
+
+    pub fn shutdown(&mut self) {
+        self.stop_flag.store(true, Ordering::SeqCst);
+        self.stop_pipe.trigger();
+        self.bus.notify_monitor();
+        if let Some(jh) = self.uds_join.take() {
+            let _ = jh.join();
+        }
+    }
+}
+
+impl Drop for EmbeddedBusdHandle {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// Spawn `k2busd` (`k2busd-mon` + `k2busd-uds` listener) as affinity-pinned threads inside
+/// the current process and return its shared `Arc<BusController<LazySerial>>` handle.
+pub fn spawn_embedded_daemon(opts: EmbeddedBusdOptions) -> Result<EmbeddedBusdHandle, String> {
+    crate::serial::baud_to_speed(opts.baud).map_err(|e| e.to_string())?;
+    let stop_pipe = StopPipe::new().map_err(|e| format!("failed to create stop pipe: {e}"))?;
+    let listener = bind_unix_socket(&opts.socket_path)
+        .map_err(|e| format!("failed to bind {}: {}", opts.socket_path.display(), e))?;
+
+    if crate::serial::is_tty_s5_path(&opts.serial) {
+        let _ = crate::serial::try_steer_uart5_irq_cpu0();
+    }
+
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let stop_fd = stop_pipe.read_fd();
+    let bus = Arc::new(BusController::new(
+        opts.serial.clone(),
+        opts.baud,
+        Some(stop_fd),
+    ));
+
+    eprintln!(
+        "k2busd {VERSION}: embedded in-process on {} (serial {} @ {}, CPU={:?})",
+        opts.socket_path.display(),
+        opts.serial,
+        opts.baud,
+        opts.pin_cpu
+    );
+
+    let bus_srv = Arc::clone(&bus);
+    let sock_srv = opts.socket_path.clone();
+    let stop_srv = Arc::clone(&stop_flag);
+    let pin_cpu = opts.pin_cpu;
+    let verbose = opts.verbose;
+    let uds_join = std::thread::Builder::new()
+        .name("k2busd-uds".to_string())
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            if let Some(cpu) = pin_cpu {
+                let _ = crate::serial::try_pin_current_thread_to_cpu(cpu);
+            }
+            let _ = crate::serial::try_set_current_thread_fifo(crate::serial::RS485_FIFO_PRIORITY);
+            let _ = serve_with_cpu_pin(
+                listener,
+                sock_srv,
+                bus_srv,
+                stop_fd,
+                stop_srv,
+                verbose,
+                pin_cpu,
+            );
+        })
+        .map_err(|e| format!("failed to spawn k2busd-uds thread: {e}"))?;
+
+    Ok(EmbeddedBusdHandle {
+        bus,
+        stop_flag,
+        stop_pipe,
+        uds_join: Some(uds_join),
+    })
+}
 
 const DEFAULT_SERIAL: &str = "/dev/ttyS5";
 const DEFAULT_BAUD: u32 = 230400;
@@ -189,13 +306,14 @@ fn run_daemon(args: &[String]) -> Result<(), String> {
         baud
     );
 
-    let res = serve(
+    let res = serve_with_cpu_pin(
         listener,
         socket,
         bus,
         stop_pipe.read_fd(),
         stop_arc,
         verbose,
+        Some(0),
     );
 
     STOP_PIPE_WR.store(-1, Ordering::SeqCst);

@@ -9,6 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use bytes as _;
 use k2busd as _;
 use serde::{Deserialize, Serialize};
+pub use serde_json;
 use serde_json::Value;
 use slab as _;
 
@@ -271,7 +272,7 @@ fn next_cli_arg<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<&'a
         .ok_or_else(|| format!("missing value for {flag}"))
 }
 
-fn parse_ports_csv(raw: &str) -> Result<Vec<u16>, String> {
+pub fn parse_ports_csv(raw: &str) -> Result<Vec<u16>, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
         return Ok(Vec::new());
@@ -476,6 +477,30 @@ fn run_cli_with_args(args: Vec<String>) -> Result<(), String> {
     log_startup_line(effective_log.as_ref(), "k2raker: shutdown complete");
 
     serve_res.map_err(|e| e.to_string())
+}
+
+/// Install `SIGPIPE=IGN` and `SIGINT`/`SIGTERM` handlers wired to `stop_pipe` so
+/// unified `k2host` and standalone `k2raker` wake `serve_http_multi` cleanly on exit.
+pub fn install_cli_stop_pipe_signals(stop_pipe: &StopPipe) {
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+    }
+    CLI_STOP_FLAG.store(false, std::sync::atomic::Ordering::SeqCst);
+    CLI_STOP_PIPE_WR.store(stop_pipe.write_fd(), std::sync::atomic::Ordering::SeqCst);
+    unsafe {
+        libc::signal(
+            libc::SIGTERM,
+            handle_cli_signal as *const () as libc::sighandler_t,
+        );
+        libc::signal(
+            libc::SIGINT,
+            handle_cli_signal as *const () as libc::sighandler_t,
+        );
+    }
+}
+
+pub fn clear_cli_stop_pipe_signals() {
+    CLI_STOP_PIPE_WR.store(-1, std::sync::atomic::Ordering::SeqCst);
 }
 
 /// Multi-call library CLI entrypoint (`args[0]` is the invoked program/applet name).
