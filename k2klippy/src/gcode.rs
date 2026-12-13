@@ -48,10 +48,11 @@ use crate::k2_drivers::{
     ExtrusionHealthDecision, ExtrusionHealthMonitor, K2BeltTensionConfig, K2BeltTensionDriver,
     K2MeshGuardConfig, K2NozzleCamConfig, K2NozzleCamDriver, K2ZAlignConfig, K2ZAlignDriver,
     Lis2dwBackend, Lis2dwK2Driver, Lis2dwRawBlock, Lis2dwStatusReply, MechanicalHealthConfig,
-    MechanicalHealthMonitor, PaPressureLogDriver, PrtouchAck, PrtouchBackend, PrtouchConfig,
-    PrtouchDriver, PrtouchPresPacket, PrtouchStepPacket, SmartPrimeCalSummary, SmartPrimePlan,
-    SmartPrimePrior, StartPresParams, V4l2NozzleCamSource, ZAlignBackend, ZAlignMotorConfig,
-    ZAlignQueryOutcome, ZAlignTimings, ZTiltSavedStore, K2_DRIVER_GCODE_COMMANDS,
+    MechanicalHealthMonitor, PaPressureLogDriver, PrintTelemetryContext, PrtouchAck,
+    PrtouchBackend, PrtouchConfig, PrtouchDriver, PrtouchPresPacket, PrtouchStepPacket,
+    SmartPrimeCalSummary, SmartPrimePlan, SmartPrimePrior, StartPresParams, V4l2NozzleCamSource,
+    ZAlignBackend, ZAlignMotorConfig, ZAlignQueryOutcome, ZAlignTimings, ZTiltSavedStore,
+    K2_DRIVER_GCODE_COMMANDS,
 };
 use k2pa::smart_flush::{StaircaseFlushPlan, StaircaseRheologyResult, StaircaseStepWindow};
 use k2vision::gpio::{wait_for_sub_camera, NozzleCamPower};
@@ -1515,6 +1516,7 @@ impl HostTelemetryBridge {
                         json!(fast.toolhead.extruder_max_flow),
                     );
                     let (cur_q, pred_q, ff_pwm) = h.volumetric_flow_telemetry();
+                    let th_snap = h.thermal_model_snapshot();
                     map.insert(
                         "current_flow".to_string(),
                         json!((cur_q * 100.0).round() / 100.0),
@@ -1526,6 +1528,16 @@ impl HostTelemetryBridge {
                     map.insert(
                         "flow_feedforward_pwm".to_string(),
                         json!((ff_pwm * 10000.0).round() / 10000.0),
+                    );
+                    map.insert(
+                        "fan_feedforward_gain".to_string(),
+                        json!((th_snap.active_fan_gain * 10000.0).round() / 10000.0),
+                    );
+                    map.insert("thermal_rms_err_c".to_string(), json!(th_snap.rms_err_c));
+                    map.insert("thermal_max_droop_c".to_string(), json!(th_snap.max_droop_c));
+                    map.insert(
+                        "thermal_max_overshoot_c".to_string(),
+                        json!(th_snap.max_overshoot_c),
                     );
                     map.insert("time_offset".to_string(), json!(0.0));
                 }
@@ -2457,8 +2469,15 @@ impl GCodeHost {
             }
         }
         if self.active_macro_stack.is_empty() && !self.sdcard.cmd_from_sd {
-            self.flush_pending_motion();
-            self.refresh_telemetry_snapshot(monotonic_sec(), true);
+            if !self.sdcard.is_active {
+                self.flush_pending_motion();
+                self.refresh_telemetry_snapshot(monotonic_sec(), true);
+            } else {
+                // Never force a `v = 0` lookahead flush (`flush_pending_motion`) when a background
+                // `[delayed_gcode]` timer (e.g. `_CHAMBER_FAN_LOOP` every 10 s) or Moonraker RPC
+                // runs during continuous `virtual_sdcard` streaming.
+                self.refresh_telemetry_snapshot(monotonic_sec(), false);
+            }
         }
         Ok(())
     }
@@ -3720,10 +3739,12 @@ impl GCodeHost {
             let _ = gcmd.get_f64_or("BETA", 0.0)?;
             Ok(())
         });
-        self.register_command("SET_HEATER_FEEDFORWARD", "Configure predictive volumetric-flow thermal feedforward", |_, gcmd| {
+        self.register_command("SET_HEATER_FEEDFORWARD", "Configure predictive volumetric-flow & part-fan thermal feedforward", |_, gcmd| {
             let _ = gcmd.get_f64_or("GAIN", 0.0065)?;
+            let _ = gcmd.get_f64_or("FAN_GAIN", 0.045)?;
             let _ = gcmd.get_f64_or("LEAD", 1.2)?;
             let _ = gcmd.get_f64_or("MAX", 0.35)?;
+            let _ = gcmd.get_int_or("ADAPT", 1)?;
             Ok(())
         });
         self.register_command("SET_Z_KINEMATICS_TAPER", "Configure Z-height-adaptive S-curve jerk/accel/SCV tapering", |_, gcmd| {
@@ -3740,6 +3761,12 @@ impl GCodeHost {
             Ok(())
         });
         self.register_command("SET_EXTRUSION_HEALTH", "Configure in-print extrusion health monitor", |_, _| {
+            Ok(())
+        });
+        self.register_command("PRINT_MODEL_REPORT", "Report in-print rheology, hotend energy balance, CoreXY FOC & surface audit", |_, _| {
+            Ok(())
+        });
+        self.register_command("POST_PRINT_SURFACE_AUDIT", "Capture post-print down-facing microscope top-surface fusion audit", |_, _| {
             Ok(())
         });
     }
@@ -4747,6 +4774,20 @@ impl GCodeHost {
         })
     }
 
+    /// True when `assemble_hardware` failed on a physical hardware UART MCU (`path != "/dev/null"`)
+    /// retained in `failed_registry` (e.g. stale `is_shutdown=1` watchdog after a warm OS reboot).
+    pub fn failed_registry_has_real_uart(&self) -> bool {
+        let Some(ref reg) = self.failed_registry else {
+            return false;
+        };
+        reg.iter().any(|(_, mcu)| {
+            matches!(
+                mcu.transport,
+                McuTransport::Uart { ref path, .. } if path != "/dev/null"
+            )
+        })
+    }
+
     /// Cloneable lock-free handle for `webhooks` `force_stop_homing`.
     pub fn homing_abort_controller(&self) -> Option<HomingAbortController> {
         self.hw
@@ -5161,10 +5202,16 @@ impl GCodeHost {
                 control,
                 verify,
             );
-            let default_ff_gain = if sec == "extruder" { 0.0065 } else { 0.0 };
+            let is_extruder = sec == "extruder";
+            let default_ff_gain = if is_extruder { 0.0065 } else { 0.0 };
+            let default_fan_gain = if is_extruder { 0.045 } else { 0.0 };
             let ff_gain = self
                 .config
                 .get_f64_or(&sec, "flow_feedforward_gain", default_ff_gain)
+                .map_err(|e| e.to_string())?;
+            let ff_fan_gain = self
+                .config
+                .get_f64_or(&sec, "flow_feedforward_fan_gain", default_fan_gain)
                 .map_err(|e| e.to_string())?;
             let ff_lead = self
                 .config
@@ -5178,11 +5225,17 @@ impl GCodeHost {
                 .config
                 .get_f64_or(&sec, "flow_feedforward_max", 0.35)
                 .map_err(|e| e.to_string())?;
+            let ff_adapt = self
+                .config
+                .get_bool_or(&sec, "flow_feedforward_adaptive", is_extruder)
+                .map_err(|e| e.to_string())?;
             heater.set_flow_feedforward_config(HeaterFlowFeedforwardConfig {
                 gain_pwm_per_mm3_s: ff_gain,
+                fan_gain_pwm: ff_fan_gain,
                 lead_time_s: ff_lead,
                 window_s: ff_win,
                 max_pwm_boost: ff_max,
+                adaptive: ff_adapt,
             });
             let (min_adc, max_adc) = heater.adc_range();
             let adc = adc_pool.get_or_create(&smcu, &spin_pp.pin, min_adc, max_adc);
@@ -7094,6 +7147,7 @@ impl GCodeHost {
                 if th.pending_ring_time().0 > 0 || th.need_step_gen_time > th.last_step_gen_time {
                     let _ = th.note_lookahead_step_generation(is_idle_tick);
                 }
+                let part_fan = hw.fans.get("fan").map(|f| f.speed()).unwrap_or(0.0);
                 if let Some(ext_h) = hw.heater_mgr.heaters.get("extruder") {
                     let ff_cfg = ext_h.flow_feedforward_config();
                     let est_now = th.primary_mcu.estimated_print_time(raw_now);
@@ -7102,7 +7156,7 @@ impl GCodeHost {
                         ff_cfg.lead_time_s,
                         ff_cfg.window_s,
                     );
-                    ext_h.set_volumetric_flow_telemetry(cur_q, pred_q);
+                    ext_h.set_thermal_load_telemetry(cur_q, pred_q, part_fan);
                 }
             }
         }
@@ -7780,6 +7834,7 @@ impl GCodeHost {
                     })
                     .unwrap_or((0.038, 0.06, 1.0, 2.0, 0.0, 0.0));
                 let (cur_q, pred_q, ff_pwm) = h.volumetric_flow_telemetry();
+                let th_snap = h.thermal_model_snapshot();
                 obj["can_extrude"] = JsonValue::Bool(
                     h.can_extrude() || h.pwm.as_ref().is_some_and(|p| p.mcu.is_fileoutput()),
                 );
@@ -7792,6 +7847,11 @@ impl GCodeHost {
                 obj["current_flow"] = json!((cur_q * 100.0).round() / 100.0);
                 obj["predicted_flow"] = json!((pred_q * 100.0).round() / 100.0);
                 obj["flow_feedforward_pwm"] = json!((ff_pwm * 10000.0).round() / 10000.0);
+                obj["fan_feedforward_gain"] =
+                    json!((th_snap.active_fan_gain * 10000.0).round() / 10000.0);
+                obj["thermal_rms_err_c"] = json!(th_snap.rms_err_c);
+                obj["thermal_max_droop_c"] = json!(th_snap.max_droop_c);
+                obj["thermal_max_overshoot_c"] = json!(th_snap.max_overshoot_c);
                 obj["time_offset"] = json!(0.0);
             }
             return Some(obj);
@@ -8808,12 +8868,13 @@ impl GCodeHost {
                     }
                 }
                 if let Some(ref th) = hw.toolhead {
+                    let part_fan = hw.fans.get("fan").map(|f| f.speed()).unwrap_or(0.0);
                     if let Some(ext_h) = hw.heater_mgr.heaters.get("extruder") {
                         let ff_cfg = ext_h.flow_feedforward_config();
                         let est_now = th.primary_mcu.estimated_print_time(raw_now);
                         let (cur_q, pred_q) =
                             th.sample_volumetric_flow(est_now, ff_cfg.lead_time_s, ff_cfg.window_s);
-                        ext_h.set_volumetric_flow_telemetry(cur_q, pred_q);
+                        ext_h.set_thermal_load_telemetry(cur_q, pred_q, part_fan);
                     }
                 }
             }
@@ -9112,8 +9173,8 @@ impl GCodeHost {
         };
         if let Some(ref mut hw) = self.hw {
             if let Some(pin) = hw.output_pins.get(&key) {
-                let pt = if let Some(ref mut th) = hw.toolhead {
-                    th.get_last_move_time().unwrap_or(0.0)
+                let pt = if let Some(ref th) = hw.toolhead {
+                    th.nonblocking_fan_print_time()
                 } else {
                     hw.registry
                         .primary_mcu()
@@ -9742,7 +9803,7 @@ impl GCodeHost {
 
         self.register_command(
             "SET_HEATER_FEEDFORWARD",
-            "Configure predictive volumetric-flow hotend PWM feedforward (GAIN, LEAD, WINDOW, MAX)",
+            "Configure predictive volumetric-flow & part-fan hotend PWM feedforward (GAIN, FAN_GAIN, LEAD, WINDOW, MAX, ADAPT, RESET_STATS)",
             |host, gcmd| {
                 let heater_name = gcmd.get_str_or("HEATER", "extruder").trim();
                 let Some(h) = host
@@ -9759,6 +9820,10 @@ impl GCodeHost {
                     cfg.gain_pwm_per_mm3_s = gcmd.get_f64("GAIN")?.clamp(0.0, 0.10);
                     changed = true;
                 }
+                if gcmd.get_opt_str("FAN_GAIN").is_some() {
+                    cfg.fan_gain_pwm = gcmd.get_f64("FAN_GAIN")?.clamp(0.0, 0.25);
+                    changed = true;
+                }
                 if gcmd.get_opt_str("LEAD").is_some() {
                     cfg.lead_time_s = gcmd.get_f64("LEAD")?.clamp(0.0, 5.0);
                     changed = true;
@@ -9771,21 +9836,34 @@ impl GCodeHost {
                     cfg.max_pwm_boost = gcmd.get_f64("MAX")?.clamp(0.0, h.max_power);
                     changed = true;
                 }
+                if gcmd.get_opt_str("ADAPT").is_some() {
+                    cfg.adaptive = gcmd.get_int("ADAPT")? != 0;
+                    changed = true;
+                }
                 if changed {
                     h.set_flow_feedforward_config(cfg);
                     cfg = h.flow_feedforward_config();
                 }
+                if gcmd.get_int_or("RESET_STATS", 0)? != 0 {
+                    h.reset_thermal_model_stats();
+                }
                 let (cur_q, pred_q, last_ff) = h.volumetric_flow_telemetry();
+                let snap = h.thermal_model_snapshot();
                 host.respond_info(&format!(
-                    "Heater {} flow feedforward: gain={:.5} pwm/(mm^3/s) lead={:.2}s window={:.2}s max_boost={:.2} (cur_Q={:.2} pred_Q={:.2} mm^3/s ff_pwm={:.4})",
+                    "Heater {} feedforward: gain={:.5} pwm/(mm^3/s) fan_gain={:.4} lead={:.2}s window={:.2}s max_boost={:.2} adapt={} (cur_Q={:.2} pred_Q={:.2} mm^3/s ff_pwm={:.4} samples={} rms_err={:.3}C max_droop={:.2}C)",
                     heater_name,
                     cfg.gain_pwm_per_mm3_s,
+                    cfg.fan_gain_pwm,
                     cfg.lead_time_s,
                     cfg.window_s,
                     cfg.max_pwm_boost,
+                    cfg.adaptive,
                     cur_q,
                     pred_q,
-                    last_ff
+                    last_ff,
+                    snap.sample_count,
+                    snap.rms_err_c,
+                    snap.max_droop_c
                 ));
                 Ok(())
             },
@@ -11649,6 +11727,7 @@ impl GCodeHost {
             }
             "SMART_PRIME_PLAN" => self.exec_smart_prime_plan(gcmd),
             "SMART_PRIME_CAL" => self.exec_smart_prime_cal(gcmd),
+            "POST_PRINT_SURFACE_AUDIT" => self.exec_post_print_surface_audit(gcmd),
             "EXTRUSION_HEALTH_STATUS" => {
                 let Some(ref hw) = self.hw else {
                     return Err(GCodeError::new("hardware not initialized"));
@@ -11657,6 +11736,7 @@ impl GCodeHost {
                 Ok(())
             }
             "SET_EXTRUSION_HEALTH" => self.exec_set_extrusion_health(gcmd),
+            "PRINT_MODEL_REPORT" => self.exec_print_model_report(gcmd),
             "MECHANICAL_HEALTH_CHECK" => self.exec_mechanical_health_check(gcmd),
             "MECHANICAL_HEALTH_STATUS" => {
                 let Some(ref hw) = self.hw else {
@@ -12480,12 +12560,23 @@ impl GCodeHost {
             }
         }
         let _ = self.run_script(&format!(
-            "SET_VELOCITY_LIMIT ACCEL={orig_accel:.0} SQUARE_CORNER_VELOCITY={orig_scv:.2} MINIMUM_CRUISE_RATIO={orig_mcr:.2}"
+            "M106 S0\nSET_VELOCITY_LIMIT ACCEL={orig_accel:.0} SQUARE_CORNER_VELOCITY={orig_scv:.2} MINIMUM_CRUISE_RATIO={orig_mcr:.2}"
         ));
 
         let (s2_flow, s2_pa) = post_flush_res?;
-        let summary =
-            fuse_smart_prime_results(&prior, stage1_res.as_ref(), s2_flow.as_ref(), s2_pa.as_ref());
+        // When `fresh_optical_cached` reused a recent down-facing camera profile (`REUSE_HOURS`),
+        // keep the cached optical `(PA, n, vc, flow_droop, flow_ratio)` intact instead of
+        // overwriting them with Stage-1 free-air chute `chute_pa_k0 * pa_scale`.
+        let stage1_for_pa = if fresh_optical_cached && s2_flow.is_none() && s2_pa.is_none() {
+            None
+        } else {
+            stage1_res.as_ref()
+        };
+        let mut summary =
+            fuse_smart_prime_results(&prior, stage1_for_pa, s2_flow.as_ref(), s2_pa.as_ref());
+        if stage1_res.as_ref().is_some_and(|s| s.ok) {
+            summary.stage1_ok = true;
+        }
 
         if let Some(ref mut hw) = self.hw {
             if let Some(ref mut nc) = hw.nozzle_cam {
@@ -12495,6 +12586,8 @@ impl GCodeHost {
                 hw.slot_optical_cal_mono
                     .insert(slot.clone(), (monotonic_sec(), target_temp, nozzle_d));
             }
+            hw.extrusion_health
+                .sync_active_pa_exponent(summary.applied_pa_exponent);
             hw.last_smart_prime = Some(summary.clone());
         }
 
@@ -12535,16 +12628,20 @@ impl GCodeHost {
                     }
                 }))
                 .unwrap_or(0.0);
-            let mut slot_cmd = format!(
-                "CFS_SLOT_SET SLOT={} PA={:.4} FLOW={:.4} PA_EXP={:.3} PA_VC={:.3} FLOW_DROOP={:.7} PA_SCALE={:.3}",
-                slot,
-                summary.learned_pa_k0,
-                summary.learned_flow_ratio,
-                summary.learned_pa_exponent,
-                summary.applied_pa_ref_vel,
-                summary.learned_flow_droop_beta,
-                summary.learned_pa_scale
-            );
+            let mut slot_cmd = if fresh_optical_cached && !summary.optical_used {
+                format!("CFS_SLOT_SET SLOT={slot}")
+            } else {
+                format!(
+                    "CFS_SLOT_SET SLOT={} PA={:.4} FLOW={:.4} PA_EXP={:.3} PA_VC={:.3} FLOW_DROOP={:.7} PA_SCALE={:.3}",
+                    slot,
+                    summary.learned_pa_k0,
+                    summary.learned_flow_ratio,
+                    summary.learned_pa_exponent,
+                    summary.applied_pa_ref_vel,
+                    summary.learned_flow_droop_beta,
+                    summary.learned_pa_scale
+                )
+            };
             if max_q_save > 0.0 {
                 slot_cmd.push_str(&format!(" MAX_FLOW={max_q_save:.2}"));
             }
@@ -12553,7 +12650,9 @@ impl GCodeHost {
                     " CAL_TS={now_unix:.0} CAL_TEMP={target_temp:.1} CAL_NOZZLE={nozzle_d:.3}"
                 ));
             }
-            let _ = self.run_script(&slot_cmd);
+            if slot_cmd.contains('=') && slot_cmd != format!("CFS_SLOT_SET SLOT={slot}") {
+                let _ = self.run_script(&slot_cmd);
+            }
         }
 
         self.respond_info(&format!(
@@ -12568,31 +12667,45 @@ impl GCodeHost {
             summary.z_adjust_mm
         ));
 
-        if strip_printed {
-            // Re-pressurize nozzle tip with an 8 mm micro-prime under Zone A's front margin after
-            // the 2-frame Z=12 mm inspection lift so Layer 1 starts with zero retract deficit!
-            let rx0 = (plan.zone_x0 + 11.5).min(plan.zone_x1 - 9.5);
-            let rx1 = (rx0 + 8.0).min(plan.zone_x1 - 1.5);
-            let ry = plan.zone_y0 + 0.40;
-            let rz = (0.50 * nozzle_d).clamp(0.20, 0.32);
-            let e_recover = (0.55 * (nozzle_d / 0.40).clamp(0.8, 1.8)).min(1.10);
-            let e_line = ((rx1 - rx0).max(4.0)
-                * crate::k2_drivers::line_e_per_mm((1.12 * nozzle_d).max(0.45), rz, 1.0))
-            .min(1.40);
-            self.run_script(&format!(
-                "G90\nM83\nG1 X{rx0:.2} Y{ry:.2} F15000\nG1 Z{rz:.2} F900\n\
-                 G1 E{e_recover:.3} F1800\nG1 X{rx1:.2} Y{ry:.2} E{e_line:.3} F1800\n\
-                 G92 E0\nG1 Z2.0 F3000"
-            ))?;
-        } else if mode != "chute_only" {
-            self.run_script("_CREALITY_PRIME_LINE")?;
+        let run_prime_line =
+            gcmd.get_int_or("PRIME_LINE", if mode == "chute_only" { 0 } else { 1 })? != 0;
+        if run_prime_line {
+            let prime_recover =
+                crate::k2_drivers::smart_prime_post_camera_prime_mm(nozzle_d, strip_printed);
+            let active_cap = self
+                .hw
+                .as_ref()
+                .and_then(|h| h.toolhead.as_ref())
+                .and_then(|th| th.extruder_cfg.as_ref())
+                .map(|ec| ec.max_flow)
+                .unwrap_or(0.0);
+            let mut prime_flow = (12.0 * (nozzle_d / 0.4).clamp(1.0, 1.5)).min(18.0);
+            if active_cap > 1.0 {
+                prime_flow = prime_flow.min(0.85 * active_cap).max(4.0);
+            }
+            if self.commands.contains_key("_CREALITY_PRIME_LINE") {
+                self.run_script(&format!(
+                    "_CREALITY_PRIME_LINE PRIME={prime_recover:.2} FLOW={prime_flow:.1}"
+                ))?;
+            } else {
+                let pre_takeup = (prime_recover - 0.8).max(0.0);
+                let tip_tack = prime_recover.min(0.8);
+                let f_anchor = ((prime_flow / 1.2) * 60.0).max(300.0);
+                self.run_script(&format!(
+                    "G90\nM83\nG1 Z3.0 F600\nG1 X105.0 Y-1.0 F30000\n\
+                     G1 E{pre_takeup:.3} F1200\nG1 Z0.3 F1200\nG1 E{tip_tack:.3} F300\n\
+                     G1 X130.0 E9.0 F{f_anchor:.0}\nG91\nG1 X1.0 Z-0.3\nG1 X4.0\n\
+                     G1 Z1.0 F600\nG90\nG92 E0"
+                ))?;
+            }
         }
 
         Ok(())
     }
 
-    /// Read closed-loop FOC q-axis torque current `iq` (Amperes) for `"x"`, `"y"`, `"z"`, `"z1"`, or `"e"`.
-    fn read_motor_iq_amps(&mut self, motor_name: &str) -> Option<f64> {
+    /// Read any closed-loop FOC 32-bit float register (`GET_POSITION=0x05`, `GET_SPEED=0x06`,
+    /// `GET_ID=0x07`, `GET_IQ=0x08`) for `"x"`, `"y"`, `"z"`, `"z1"`, or `"e"` without lookahead flush.
+    fn read_motor_reg_value(&mut self, motor_name: &str, reg: u8) -> Option<f64> {
         if self.is_all_mcus_simulated() {
             return None;
         }
@@ -12601,34 +12714,67 @@ impl GCodeHost {
         else {
             return None;
         };
-        let iq = if motor_name == "e" && !transport.has_e_bridge() {
+        let val = if motor_name == "e" && !transport.has_e_bridge() {
             None
         } else {
             suite
                 .motor_bus
-                .read_value(&mut *transport, motor_name, crate::k2_cfs_hark::GET_IQ)
+                .read_value(&mut *transport, motor_name, reg)
                 .ok()
                 .flatten()
         };
         self.suite = Some(suite);
         self.bus_transport = Some(transport);
-        iq
+        val
     }
 
-    /// Non-blocking 2-phase (`Arm -> Harvest`) in-print extrusion health supervisor fusing
-    /// `nozzle_mcu` raw 24-bit HX711 melt-zone force + Extruder closed-loop FOC `iq` current
-    /// against `ext_trapq` instantaneous volumetric flow `Q(t)`.
+    /// Read closed-loop FOC q-axis torque current `iq` (Amperes) for `"x"`, `"y"`, `"z"`, `"z1"`, or `"e"`.
+    #[inline]
+    fn read_motor_iq_amps(&mut self, motor_name: &str) -> Option<f64> {
+        self.read_motor_reg_value(motor_name, crate::k2_cfs_hark::GET_IQ)
+    }
+
+    #[inline]
+    fn read_cached_motor_temp(&self, motor_name: &str) -> Option<f64> {
+        self.suite
+            .as_ref()
+            .and_then(|s| s.motor_bus.temps.get(motor_name).copied())
+    }
+
+    fn default_print_model_log_path(&self) -> PathBuf {
+        resolve_config_dir(&self.config)
+            .parent()
+            .map(|p| p.join("logs").join("print_model_telemetry.jsonl"))
+            .unwrap_or_else(|| {
+                PathBuf::from("/mnt/UDISK/printer_data_mainline/logs/print_model_telemetry.jsonl")
+            })
+    }
+
+    /// Non-blocking 2-phase (`Arm -> Harvest`) in-print extrusion health supervisor + multi-physics
+    /// model telemetry collector (`#1` rheology/encoder/tare + `#2` thermal FF + `#3` CoreXY FOC).
     fn tick_extrusion_health(&mut self, now: f64) -> Option<f64> {
         let printing = self.print_stats.state == "printing";
-        let was_armed = self
+        let (was_armed, started_edge, finished_edge) = self
             .hw
             .as_mut()
             .map(|hw| {
                 let prev = hw.extrusion_health.armed_at_monotonic;
                 hw.extrusion_health.on_print_state(printing);
-                prev
+                let st = std::mem::replace(&mut hw.extrusion_health.just_started_print, false);
+                let fin = std::mem::replace(&mut hw.extrusion_health.just_finished_print, false);
+                (prev, st, fin)
             })
-            .unwrap_or(None);
+            .unwrap_or((None, false, false));
+
+        if started_edge {
+            if let Some(ext_h) = self
+                .hw
+                .as_ref()
+                .and_then(|hw| hw.heater_mgr.heaters.get("extruder"))
+            {
+                ext_h.reset_thermal_model_stats();
+            }
+        }
 
         if !printing {
             if was_armed.is_some() {
@@ -12642,6 +12788,39 @@ impl GCodeHost {
                     let _ = backend.stop_prtouch_pres(pres_oid, 1);
                 }
             }
+            if finished_edge {
+                let fname = self.print_stats.filename.clone();
+                let log_path = self.default_print_model_log_path();
+                let simulated = self.is_all_mcus_simulated();
+                let unix_ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let msg_opt = self.hw.as_mut().map(|hw| {
+                    let th_snap = hw
+                        .heater_mgr
+                        .heaters
+                        .get("extruder")
+                        .map(|h| h.thermal_model_snapshot());
+                    let sa_snap = hw
+                        .nozzle_cam
+                        .as_ref()
+                        .and_then(|nc| nc.last_surface_audit.clone());
+                    let rep = hw
+                        .extrusion_health
+                        .build_model_report(&fname, th_snap, sa_snap);
+                    if !simulated {
+                        let _ = hw
+                            .extrusion_health
+                            .flush_model_report_jsonl(&rep, &log_path, unix_ts);
+                    }
+                    ExtrusionHealthMonitor::format_model_report(&rep)
+                });
+                if let Some(msg) = msg_opt {
+                    self.slow_telemetry_dirty.store(true, Ordering::Release);
+                    self.respond_info(&msg);
+                }
+            }
             return None;
         }
 
@@ -12653,7 +12832,17 @@ impl GCodeHost {
             .suite
             .as_ref()
             .is_some_and(|s| s.safety.homing > 0 || s.motor_bus.stall_armed);
-        let (enabled, armed_at, last_poll, poll_iv, min_flow, homing_or_shallow, has_prtouch) = {
+        let (
+            enabled,
+            armed_at,
+            last_poll,
+            poll_iv,
+            min_flow,
+            homing_or_shallow,
+            has_prtouch,
+            buf_ahead,
+            next_poll_idx,
+        ) = {
             let Some(ref hw) = self.hw else {
                 return None;
             };
@@ -12661,11 +12850,10 @@ impl GCodeHost {
                 return None;
             };
             let est_pt = th.primary_mcu.estimated_print_time(k2chelper::get_monotonic());
+            let ahead = th.buffered_ahead_time(est_pt);
             // Skip below Z = 1.0 mm (first 2-3 layers) where upward PEI bed-squish reaction
             // force opposes downward internal melt-drag force on the nozzle strain gauge.
-            let shallow = th.is_homing_active()
-                || th.position()[2] < 1.0
-                || th.buffered_ahead_time(est_pt) < 0.85;
+            let shallow = th.is_homing_active() || th.position()[2] < 1.0 || ahead < 0.85;
             (
                 hw.extrusion_health.cfg.enabled && !hw.extrusion_health.tripped_this_print,
                 hw.extrusion_health.armed_at_monotonic,
@@ -12674,6 +12862,8 @@ impl GCodeHost {
                 hw.extrusion_health.cfg.min_eval_flow_mm3_s,
                 shallow,
                 hw.prtouch.is_some() && hw.prtouch_pres_mcu.is_some(),
+                ahead,
+                hw.extrusion_health.poll_counter,
             )
         };
 
@@ -12735,18 +12925,105 @@ impl GCodeHost {
             } else {
                 None
             };
+            let speed_e = if flow_q >= min_flow {
+                self.read_motor_reg_value("e", crate::k2_cfs_hark::GET_SPEED)
+            } else {
+                None
+            };
+            // Every 4th harvest (~8 s cadence), when >= 1.50 s of lookahead is buffered, sample
+            // CoreXY Motor A (`x`) & Motor B (`y`) closed-loop FOC torque current (`GET_IQ`).
+            let (iq_x, iq_y) = if buf_ahead >= 1.50 && (next_poll_idx % 4) == 0 {
+                (self.read_motor_iq_amps("x"), self.read_motor_iq_amps("y"))
+            } else {
+                (None, None)
+            };
+            let temp_x = self.read_cached_motor_temp("x");
+            let temp_y = self.read_cached_motor_temp("y");
+            let temp_e = self.read_cached_motor_temp("e");
+            let cur_layer = self
+                .print_stats
+                .current_layer
+                .and_then(|c| u32::try_from(c).ok());
 
             let decision = self
                 .hw
                 .as_mut()
                 .map(|hw| {
-                    hw.extrusion_health.evaluate_observation(
+                    let dec = hw.extrusion_health.evaluate_observation(
                         pt_med,
                         flow_q,
                         prev_q,
                         Some(raw_med),
                         foc_iq,
-                    )
+                    );
+                    let (pos, eff_acc, zt_start) = hw
+                        .toolhead
+                        .as_ref()
+                        .map(|th| {
+                            let p = th.position();
+                            let zt = th.cfg.z_taper;
+                            let scale = if zt.enabled
+                                && p[2] > zt.start_z_mm
+                                && zt.end_z_mm > zt.start_z_mm
+                            {
+                                let f = ((p[2] - zt.start_z_mm) / (zt.end_z_mm - zt.start_z_mm))
+                                    .clamp(0.0, 1.0);
+                                1.0 - f * (1.0 - zt.min_accel_scale.clamp(0.1, 1.0))
+                            } else {
+                                1.0
+                            };
+                            (
+                                p,
+                                Some(th.cfg.max_accel * scale),
+                                if zt.enabled { zt.start_z_mm } else { 20.0 },
+                            )
+                        })
+                        .unwrap_or(([0.0, 0.0, 0.0, 0.0], None, 20.0));
+                    let (nt, ntarget, hpwm, ffpwm) = hw
+                        .heater_mgr
+                        .heaters
+                        .get("extruder")
+                        .map(|h| {
+                            let (t, tgt) = h.get_temp();
+                            let (_, _, ff) = h.volumetric_flow_telemetry();
+                            (t, tgt, h.last_pwm(), ff)
+                        })
+                        .unwrap_or((0.0, 0.0, 0.0, 0.0));
+                    let ch_temp = hw
+                        .heater_mgr
+                        .passive_sensors
+                        .get("temperature_sensor chamber_temperature")
+                        .map(|s| s.temperature());
+                    let pfan = hw.fans.get("fan").map(|f| f.speed()).unwrap_or(0.0);
+                    let ctx = PrintTelemetryContext {
+                        x_mm: pos[0],
+                        y_mm: pos[1],
+                        z_mm: pos[2],
+                        layer: cur_layer,
+                        nozzle_temp_c: nt,
+                        nozzle_target_c: ntarget,
+                        heater_pwm: hpwm,
+                        ff_pwm: ffpwm,
+                        chamber_temp_c: ch_temp,
+                        part_fan_speed: pfan,
+                        speed_e_raw: speed_e,
+                        iq_x_a: iq_x,
+                        iq_y_a: iq_y,
+                        temp_x_c: temp_x,
+                        temp_y_c: temp_y,
+                        temp_e_c: temp_e,
+                        eff_accel_mm_s2: eff_acc,
+                        z_taper_start_mm: zt_start,
+                    };
+                    hw.extrusion_health.record_print_telemetry(
+                        pt_med,
+                        flow_q,
+                        prev_q,
+                        Some(raw_med),
+                        foc_iq,
+                        &ctx,
+                    );
+                    dec
                 })
                 .unwrap_or(ExtrusionHealthDecision::Healthy);
 
@@ -12855,12 +13132,258 @@ impl GCodeHost {
             hw.extrusion_health.force_polarity = -1.0;
             hw.extrusion_health.force_k_counts = 0.0;
             hw.extrusion_health.iq_k_a = 0.0;
+            hw.extrusion_health.layer_squeeze_adapt_remaining = 0;
             hw.extrusion_health.learn_force_samples.clear();
             hw.extrusion_health.learn_iq_samples.clear();
         }
         let summary = hw.extrusion_health.format_status();
         self.slow_telemetry_dirty.store(true, Ordering::Release);
         self.respond_info(&summary);
+        Ok(())
+    }
+
+    /// `PRINT_MODEL_REPORT`: Summarize in-print rheology power-law fits (`|iq_e|` & `F_nozzle` vs `Q`),
+    /// closed-loop extruder encoder velocity tracking (`GET_SPEED`), zero-flow load-cell thermal tare
+    /// drift, `10 Hz` hotend feedforward accuracy, CoreXY Z-band FOC torque/temp envelope, and any
+    /// post-print down-facing microscope top-surface audit.
+    fn exec_print_model_report(&mut self, gcmd: &GCodeCommand) -> Result<(), GCodeError> {
+        let do_save = gcmd.get_int_or("SAVE", 0)? != 0;
+        let apply_ema = gcmd.get_int_or("APPLY_EMA", 0)? != 0;
+        let custom_path = gcmd
+            .get_opt_str("PATH")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.default_print_model_log_path());
+        let fname = self.print_stats.filename.clone();
+        let unix_ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+
+        let (report, save_err) = {
+            let Some(ref mut hw) = self.hw else {
+                return Err(GCodeError::new("hardware not initialized"));
+            };
+            let th_snap = hw
+                .heater_mgr
+                .heaters
+                .get("extruder")
+                .map(|h| h.thermal_model_snapshot());
+            let sa_snap = hw
+                .nozzle_cam
+                .as_ref()
+                .and_then(|nc| nc.last_surface_audit.clone());
+            let rep = if hw.extrusion_health.telemetry_rows.is_empty() {
+                if let Some(mut cached) = hw.extrusion_health.last_model_report.clone() {
+                    if cached.surface_audit.is_none() && sa_snap.is_some() {
+                        cached.surface_audit = sa_snap;
+                        hw.extrusion_health.last_model_report = Some(cached.clone());
+                    }
+                    if cached.hotend_thermal.is_none() && th_snap.is_some() {
+                        cached.hotend_thermal = th_snap;
+                        hw.extrusion_health.last_model_report = Some(cached.clone());
+                    }
+                    cached
+                } else {
+                    hw.extrusion_health
+                        .build_model_report(&fname, th_snap, sa_snap)
+                }
+            } else {
+                hw.extrusion_health
+                    .build_model_report(&fname, th_snap, sa_snap)
+            };
+            let serr = if do_save {
+                hw.extrusion_health
+                    .flush_model_report_jsonl(&rep, &custom_path, unix_ts)
+                    .err()
+            } else {
+                None
+            };
+            (rep, serr)
+        };
+
+        self.slow_telemetry_dirty.store(true, Ordering::Release);
+        self.respond_info(&ExtrusionHealthMonitor::format_model_report(&report));
+        if let Some(err) = save_err {
+            self.respond_info(&format!("PRINT_MODEL_REPORT: JSONL save skipped ({err})"));
+        } else if do_save {
+            self.respond_info(&format!(
+                "PRINT_MODEL_REPORT: saved telemetry record to {}",
+                custom_path.display()
+            ));
+        }
+
+        if apply_ema {
+            if let Some(new_n) = report.recommended_pa_exponent_ema {
+                if let Some(ref mut hw) = self.hw {
+                    hw.extrusion_health.pa_exponent = new_n;
+                }
+                let _ = self.run_script(&format!("SET_PRESSURE_ADVANCE EXPONENT={new_n:.3}"));
+                let active_slot = self.suite.as_ref().and_then(|s| {
+                    s.cfs_slots
+                        .slots
+                        .iter()
+                        .find(|(_, rec)| rec.loaded)
+                        .map(|(k, _)| k.clone())
+                });
+                if let Some(slot) = active_slot {
+                    let _ = self.run_script(&format!(
+                        "CFS_SLOT_SET SLOT={slot} PA_EXP={new_n:.3}"
+                    ));
+                }
+                self.respond_info(&format!(
+                    "PRINT_MODEL_REPORT: applied EMA-refined pa_exponent={new_n:.3}"
+                ));
+            } else {
+                self.respond_info(
+                    "PRINT_MODEL_REPORT: APPLY_EMA skipped (insufficient steady flow span or R^2 < 0.72)",
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// `POST_PRINT_SURFACE_AUDIT`: Non-invasive post-print (`END_PRINT`) down-facing nozzle camera
+    /// microscope inspection (`1600x1200`, `~48.5 px/mm` at `Z_cam = top_z + 12.0 mm`) scoring
+    /// top-surface inter-track gap fraction, over-extrusion ridge glare, and overall track fusion.
+    fn exec_post_print_surface_audit(&mut self, gcmd: &GCodeCommand) -> Result<(), GCodeError> {
+        let name = gcmd.get_str_or("NAME", "post_print_audit").to_string();
+        let exp = gcmd
+            .get_opt_str("EXPOSURE")
+            .map(|_| gcmd.get_int("EXPOSURE").map(|v| v as i32))
+            .transpose()?;
+        let explicit_dev = gcmd.get_opt_str("DEVICE").map(ToString::to_string);
+
+        let (
+            all_homed,
+            axis_max_z,
+            tracked_top_z,
+            top_centroid,
+            eo_center,
+            cam_focal_z,
+            cam_off_x,
+            cam_off_y,
+            bed_bounds,
+            by_id_dir,
+            gpio_p,
+        ) = {
+            let Some(ref hw) = self.hw else {
+                return Err(GCodeError::new("hardware not initialized"));
+            };
+            let Some(ref nc) = hw.nozzle_cam else {
+                self.respond_info("POST_PRINT_SURFACE_AUDIT: skipped ([k2_nozzle_cam] not configured)");
+                return Ok(());
+            };
+            let (homed, max_z, eo_c) = hw
+                .toolhead
+                .as_ref()
+                .map(|th| {
+                    let c = th
+                        .exclude_object
+                        .objects
+                        .iter()
+                        .find(|o| !th.exclude_object.excluded_objects.contains(&o.name))
+                        .and_then(|o| o.center.map(|[cx, cy]| (cx, cy)));
+                    (th.homed_axes == [true, true, true], th.cfg.limits_max[2], c)
+                })
+                .unwrap_or((false, 350.0, None));
+            (
+                homed,
+                max_z,
+                hw.extrusion_health.max_printed_z,
+                hw.extrusion_health.top_layer_centroid(),
+                eo_c,
+                nc.cfg.capture_z.max(10.0),
+                nc.cfg.offset_x,
+                nc.cfg.offset_y,
+                (
+                    nc.cfg.bed_min_x,
+                    nc.cfg.bed_max_x,
+                    nc.cfg.bed_min_y,
+                    nc.cfg.bed_max_y,
+                ),
+                hw.nozzle_cam_by_id_dir.clone(),
+                nc.cfg.gpio_value_path.clone(),
+            )
+        };
+
+        if !all_homed && !self.is_all_mcus_simulated() {
+            self.respond_info("POST_PRINT_SURFACE_AUDIT: skipped (XYZ axes not homed)");
+            return Ok(());
+        }
+
+        let cur_pos = self.live_toolhead_position();
+        let arg_top_z = gcmd.get_f64_or("TOP_Z", tracked_top_z.max(0.20))?;
+        let top_z = arg_top_z.max(tracked_top_z).max(0.20);
+        let capture_z = gcmd.get_f64_or("Z", top_z + cam_focal_z)?;
+        if capture_z < top_z + 8.5 || capture_z > axis_max_z - 1.0 {
+            self.respond_info(&format!(
+                "POST_PRINT_SURFACE_AUDIT: skipped (capture_z={capture_z:.2}mm out of safe range for top_z={top_z:.2}mm, max_z={axis_max_z:.1}mm)"
+            ));
+            return Ok(());
+        }
+
+        let default_xy = top_centroid.or(eo_center).unwrap_or((175.0, 175.0));
+        let raw_bx = gcmd.get_f64_or("X", default_xy.0)?;
+        let raw_by = gcmd.get_f64_or("Y", default_xy.1)?;
+        // Clamp target bed XY so camera nozzle XY stays strictly within `[bed_min+2, bed_max-2]`
+        let min_bx = (bed_bounds.0 + 2.0 - cam_off_x).max(bed_bounds.0 + 5.0);
+        let max_bx = (bed_bounds.1 - 2.0 - cam_off_x).min(bed_bounds.1 - 5.0);
+        let min_by = (bed_bounds.2 + 2.0 - cam_off_y).max(bed_bounds.2 + 5.0);
+        let max_by = (bed_bounds.3 - 2.0 - cam_off_y).min(bed_bounds.3 - 5.0);
+        let bx = raw_bx.clamp(min_bx.min(max_bx), min_bx.max(max_bx));
+        let by = raw_by.clamp(min_by.min(max_by), min_by.max(max_by));
+
+        // Lift Z BEFORE moving XY so the nozzle can never clip any taller part feature!
+        let safe_travel_z = cur_pos[2].max(capture_z).min(axis_max_z - 0.5);
+        if cur_pos[2] < safe_travel_z - 0.02 {
+            let _ = self.run_script(&format!("G90\nG1 Z{safe_travel_z:.3} F1800\nM400"));
+        }
+
+        let Some(mut nc) = self.hw.as_mut().and_then(|hw| hw.nozzle_cam.take()) else {
+            return Ok(());
+        };
+        let (cam_x, cam_y) = nc.camera_nozzle_xy(bx, by);
+        let _ = self.move_xy_at_safe_z(cam_x, cam_y, safe_travel_z, 180.0);
+        if (self.live_toolhead_position()[2] - capture_z).abs() > 0.02 {
+            let _ = self.run_script(&format!("G90\nG1 Z{capture_z:.3} F900\nM400"));
+        }
+
+        let mut src = V4l2NozzleCamSource {
+            gpio_value_path: gpio_p,
+            v4l_by_id_dir: by_id_dir,
+            explicit_device: explicit_dev,
+        };
+        let audit_res =
+            nc.post_print_surface_audit(&mut src, bx, by, top_z, capture_z, &name, exp);
+        let _ = nc.power_off();
+        if let Some(ref mut hw) = self.hw {
+            hw.nozzle_cam = Some(nc);
+        }
+        self.slow_telemetry_dirty.store(true, Ordering::Release);
+
+        match audit_res {
+            Ok(res) => {
+                self.respond_info(&format!(
+                    "POST_PRINT_SURFACE_AUDIT: verdict={} fusion={:.3} gap={:.2}% ridge={:.2}% sharp={:.2} fg={:.1}% at ({:.1},{:.1}) Z_top={:.2}->Z_cam={:.2}mm ({})",
+                    res.verdict,
+                    res.fusion_score,
+                    res.dark_gap_fraction * 100.0,
+                    res.specular_ridge_fraction * 100.0,
+                    res.gradient_sharpness,
+                    res.foreground_coverage * 100.0,
+                    res.bed_x_mm,
+                    res.bed_y_mm,
+                    res.top_z_mm,
+                    res.capture_z_mm,
+                    res.image_path
+                ));
+            }
+            Err(err) => {
+                self.respond_info(&format!(
+                    "POST_PRINT_SURFACE_AUDIT: camera capture skipped ({err})"
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -14969,5 +15492,154 @@ gcode:
             .unwrap()
             .iter()
             .any(|l| l.contains("Invalid M204 command")));
+    }
+
+    #[test]
+    fn delayed_gcode_and_set_pin_during_sdcard_print_never_flush_lookahead_to_zero_velocity() {
+        let tmp = std::env::temp_dir().join(format!(
+            "k2_sdcard_no_flush_test_{}_{}",
+            std::process::id(),
+            monotonic_sec().to_bits()
+        ));
+        let _ = fs::create_dir_all(&tmp);
+        let gcode_file = tmp.join("hull.gcode");
+        // Queue 30 continuous 10mm perimeter moves (~3.0s at 100 mm/s) so `k2fast` enters
+        // continuous streaming (`special_queuing_state_active == 0`) with un-flushed moves in `ring`.
+        let mut gcode_body = String::from("G90\nM83\n");
+        for i in 1..=30 {
+            let x = 20.0 + (i as f64) * 5.0;
+            gcode_body.push_str(&format!("G1 X{x:.2} Y50.00 F6000\n"));
+        }
+        fs::write(&gcode_file, gcode_body).unwrap();
+
+        let cfg = KlipperConfig::parse_str(
+            &format!(
+                r#"[mcu]
+serial: /dev/null
+
+[printer]
+kinematics: cartesian
+max_velocity: 500
+max_accel: 5000
+square_corner_velocity: 5.0
+
+[stepper_x]
+step_pin: PC1
+dir_pin: PC2
+enable_pin: !PC3
+microsteps: 16
+rotation_distance: 40
+endstop_pin: ^PC4
+position_endstop: 0
+position_max: 350
+
+[stepper_y]
+step_pin: PC5
+dir_pin: PC6
+enable_pin: !PC7
+microsteps: 16
+rotation_distance: 40
+endstop_pin: ^PC8
+position_endstop: 0
+position_max: 350
+
+[stepper_z]
+step_pin: PB0
+dir_pin: PB1
+enable_pin: !PB2
+microsteps: 16
+rotation_distance: 8
+endstop_pin: ^PB4
+position_endstop: 0
+position_max: 350
+
+[output_pin chamber_led]
+pin: PC0
+pwm: false
+value: 0
+
+[virtual_sdcard]
+path: {}
+
+[delayed_gcode _CHAMBER_FAN_LOOP]
+gcode:
+    UPDATE_DELAYED_GCODE ID=_CHAMBER_FAN_LOOP DURATION=10
+"#,
+                tmp.display()
+            ),
+            None,
+        )
+        .unwrap();
+
+        let mut host = GCodeHost::new(cfg).unwrap();
+        host.assemble_hardware().unwrap();
+        host.set_ready();
+        let host_arc = Arc::new(Mutex::new(host));
+        let mut reactor = Reactor::new().unwrap();
+        GCodeHost::attach_reactor(&host_arc, &mut reactor);
+
+        let mut host = host_arc.lock().unwrap();
+        host.run_script("SET_KINEMATIC_POSITION X=10 Y=50 Z=5").unwrap();
+        host.run_script("SDCARD_PRINT_FILE FILENAME=\"hull.gcode\"")
+            .unwrap();
+        assert!(host.sdcard.is_active);
+
+        // Stream the first batch of moves from `virtual_sdcard` without hitting EOF
+        // by feeding 12 moves via `cmd_from_sd = true` while `sdcard.is_active == true`.
+        host.sdcard.cmd_from_sd = true;
+        for i in 1..=12 {
+            let x = 20.0 + (i as f64) * 10.0;
+            let gcmd = parse_gcode_line(&format!("G1 X{x:.2} Y50.00 F3000"))
+                .unwrap()
+                .unwrap();
+            host.dispatch_command(&gcmd).unwrap();
+        }
+        host.sdcard.cmd_from_sd = false;
+
+        let ring_before = host
+            .hw
+            .as_ref()
+            .unwrap()
+            .toolhead
+            .as_ref()
+            .unwrap()
+            .pending_ring_time()
+            .0;
+        assert!(
+            ring_before > 0,
+            "expected un-flushed moves in lookahead ring before delayed_gcode tick"
+        );
+
+        // Firing `_CHAMBER_FAN_LOOP` AND `SET_PIN PIN=chamber_led VALUE=1` via background
+        // `run_script` while `sdcard.is_active == true` MUST leave the lookahead ring intact!
+        host.fire_delayed_gcode("_CHAMBER_FAN_LOOP");
+        host.run_script("SET_PIN PIN=chamber_led VALUE=1").unwrap();
+
+        let ring_after = host
+            .hw
+            .as_ref()
+            .unwrap()
+            .toolhead
+            .as_ref()
+            .unwrap()
+            .pending_ring_time()
+            .0;
+        assert_eq!(
+            ring_after, ring_before,
+            "background delayed_gcode / SET_PIN must NEVER drain lookahead ring to v=0 during active SD print"
+        );
+
+        // And an explicit mid-print `SET_PRESSURE_ADVANCE` must flush step generation all the way
+        // up to `need_step_gen_time` so no `TrapQ` move is stranded behind `special_queuing_state_active = 1`.
+        host.run_script("SET_PRESSURE_ADVANCE ADVANCE=0.020 EXPONENT=0.78 REF_VELOCITY=2.0")
+            .unwrap();
+        let th = host.hw.as_ref().unwrap().toolhead.as_ref().unwrap();
+        assert!(
+            th.last_step_gen_time + 1.0e-9 >= th.need_step_gen_time,
+            "expected SET_PRESSURE_ADVANCE to advance last_step_gen_time ({}) >= need_step_gen_time ({})",
+            th.last_step_gen_time,
+            th.need_step_gen_time
+        );
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

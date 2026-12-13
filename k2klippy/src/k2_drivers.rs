@@ -3551,6 +3551,192 @@ impl Default for K2NozzleCamConfig {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PostPrintSurfaceAuditResult {
+    pub ok: bool,
+    pub image_path: String,
+    pub bed_x_mm: f64,
+    pub bed_y_mm: f64,
+    pub top_z_mm: f64,
+    pub capture_z_mm: f64,
+    pub foreground_coverage: f64,
+    pub mean_luma: f64,
+    pub rms_contrast: f64,
+    pub gradient_sharpness: f64,
+    pub dark_gap_fraction: f64,
+    pub specular_ridge_fraction: f64,
+    pub fusion_score: f64,
+    pub verdict: String,
+}
+
+/// Analyze a `1600x1200` coaxial-LED down-facing microscope image of a finished top surface
+/// (`Z_cam = top_z + 12.0 mm`), isolating illuminated top-surface plastic from surrounding air/holes
+/// via morphological envelope gating so narrow top features (e.g. Benchy chimney) and wide flat
+/// skins are scored consistently.
+pub fn analyze_post_print_top_surface(
+    img: &RgbImage,
+    bed_x_mm: f64,
+    bed_y_mm: f64,
+    top_z_mm: f64,
+    capture_z_mm: f64,
+    image_path: &str,
+) -> PostPrintSurfaceAuditResult {
+    let w = img.width;
+    let h = img.height;
+    if w < 32 || h < 32 {
+        return PostPrintSurfaceAuditResult {
+            ok: false,
+            image_path: image_path.to_string(),
+            bed_x_mm: round_n(bed_x_mm, 2),
+            bed_y_mm: round_n(bed_y_mm, 2),
+            top_z_mm: round_n(top_z_mm, 2),
+            capture_z_mm: round_n(capture_z_mm, 2),
+            foreground_coverage: 0.0,
+            mean_luma: 0.0,
+            rms_contrast: 0.0,
+            gradient_sharpness: 0.0,
+            dark_gap_fraction: 0.0,
+            specular_ridge_fraction: 0.0,
+            fusion_score: 0.0,
+            verdict: "invalid_frame".to_string(),
+        };
+    }
+
+    let luma = img.to_luma();
+    let r_morph = (w.min(h) / 140).clamp(3, 9);
+    let close_env = luma.close_gray(r_morph);
+    let open_env = luma.open_gray(r_morph);
+
+    let x0 = w / 5;
+    let x1 = w - w / 5;
+    let y0 = h / 5;
+    let y1 = h - h / 5;
+    let roi_total = ((x1 - x0) * (y1 - y0)).max(1);
+
+    let mut env_vals = Vec::with_capacity(roi_total / 4 + 16);
+    for y in (y0..y1).step_by(2) {
+        for x in (x0..x1).step_by(2) {
+            env_vals.push(close_env.data[y * w + x]);
+        }
+    }
+    env_vals.sort_by(|a, b| a.total_cmp(b));
+    let p95_env = env_vals
+        .get((env_vals.len() * 19) / 20)
+        .copied()
+        .unwrap_or(0.0);
+    // Coaxial ring LEDs at `Z_cam = top_z + 12 mm` illuminate the in-focus `top_z` plane >2x brighter
+    // than lower stepped decks/roofs (`>= 18 mm` away); `0.76 * p95_env` isolates the true top plane.
+    let fg_thresh = (0.76 * p95_env).max(32.0);
+
+    // Build foreground mask and erode by `r_edge` so outer perimeter edges / intentional holes
+    // are not misclassified as inter-track under-extrusion trenches.
+    let mut fg_mask = vec![false; w * h];
+    let mut fg_raw_count = 0usize;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            if close_env.data[y * w + x] >= fg_thresh {
+                fg_mask[y * w + x] = true;
+                fg_raw_count += 1;
+            }
+        }
+    }
+    let r_edge = (r_morph / 2).max(2);
+    let mut interior_pts = Vec::with_capacity(fg_raw_count);
+    for y in (y0 + r_edge)..(y1.saturating_sub(r_edge)) {
+        for x in (x0 + r_edge)..(x1.saturating_sub(r_edge)) {
+            let idx = y * w + x;
+            if fg_mask[idx]
+                && fg_mask[idx - r_edge]
+                && fg_mask[idx + r_edge]
+                && fg_mask[(y - r_edge) * w + x]
+                && fg_mask[(y + r_edge) * w + x]
+            {
+                interior_pts.push((x, y));
+            }
+        }
+    }
+
+    let coverage = (fg_raw_count as f64) / (roi_total as f64);
+    if interior_pts.len() < 80 || p95_env < 32.0 {
+        let stats = luma.frame_stats();
+        return PostPrintSurfaceAuditResult {
+            ok: false,
+            image_path: image_path.to_string(),
+            bed_x_mm: round_n(bed_x_mm, 2),
+            bed_y_mm: round_n(bed_y_mm, 2),
+            top_z_mm: round_n(top_z_mm, 2),
+            capture_z_mm: round_n(capture_z_mm, 2),
+            foreground_coverage: round_n(coverage, 4),
+            mean_luma: round_n(stats.mean_luma, 2),
+            rms_contrast: 0.0,
+            gradient_sharpness: 0.0,
+            dark_gap_fraction: 0.0,
+            specular_ridge_fraction: 0.0,
+            fusion_score: 0.0,
+            verdict: "low_contrast_or_out_of_fov".to_string(),
+        };
+    }
+
+    let n = interior_pts.len() as f64;
+    let mut sum_l = 0.0f64;
+    let mut sum_l2 = 0.0f64;
+    let mut sum_grad = 0.0f64;
+    let mut gap_cnt = 0usize;
+    let mut ridge_cnt = 0usize;
+
+    for &(x, y) in &interior_pts {
+        let idx = y * w + x;
+        let v = luma.data[idx] as f64;
+        let ce = (close_env.data[idx] as f64).max(26.0);
+        let oe = (open_env.data[idx] as f64).max(26.0);
+        sum_l += v;
+        sum_l2 += v * v;
+        let gx = (luma.data[idx + 1] - luma.data[idx - 1]).abs() as f64 * 0.5;
+        let gy = (luma.data[(y + 1) * w + x] - luma.data[(y - 1) * w + x]).abs() as f64 * 0.5;
+        sum_grad += gx.hypot(gy);
+
+        let trench_rel = (ce - v) / ce;
+        let ridge_rel = (v - oe) / oe;
+        if trench_rel >= 0.28 {
+            gap_cnt += 1;
+        }
+        if ridge_rel >= 0.34 && v >= 175.0 {
+            ridge_cnt += 1;
+        }
+    }
+
+    let mean_luma = sum_l / n;
+    let rms_contrast = ((sum_l2 / n) - mean_luma * mean_luma).max(0.0).sqrt();
+    let grad_sharp = sum_grad / n;
+    let gap_frac = (gap_cnt as f64) / n;
+    let ridge_frac = (ridge_cnt as f64) / n;
+    let fusion_score = (1.0 - (3.2 * gap_frac + 1.8 * ridge_frac)).clamp(0.0, 1.0);
+    let verdict = if gap_frac >= 0.10 {
+        "under_extruded_gaps"
+    } else if ridge_frac >= 0.14 {
+        "over_extruded_ridges"
+    } else {
+        "well_fused"
+    };
+
+    PostPrintSurfaceAuditResult {
+        ok: true,
+        image_path: image_path.to_string(),
+        bed_x_mm: round_n(bed_x_mm, 2),
+        bed_y_mm: round_n(bed_y_mm, 2),
+        top_z_mm: round_n(top_z_mm, 2),
+        capture_z_mm: round_n(capture_z_mm, 2),
+        foreground_coverage: round_n(coverage, 4),
+        mean_luma: round_n(mean_luma, 2),
+        rms_contrast: round_n(rms_contrast, 2),
+        gradient_sharpness: round_n(grad_sharp, 3),
+        dark_gap_fraction: round_n(gap_frac, 4),
+        specular_ridge_fraction: round_n(ridge_frac, 4),
+        fusion_score: round_n(fusion_score, 3),
+        verdict: verdict.to_string(),
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct K2NozzleCamDriver {
     pub cfg: K2NozzleCamConfig,
@@ -3561,6 +3747,7 @@ pub struct K2NozzleCamDriver {
     pub last_flow: Option<FlowSweepResult>,
     pub smart_prime_plan: Option<SmartPrimePlan>,
     pub last_smart_prime: Option<SmartPrimeCalSummary>,
+    pub last_surface_audit: Option<PostPrintSurfaceAuditResult>,
 }
 
 impl K2NozzleCamDriver {
@@ -3574,6 +3761,7 @@ impl K2NozzleCamDriver {
             last_flow: None,
             smart_prime_plan: None,
             last_smart_prime: None,
+            last_surface_audit: None,
         }
     }
 
@@ -3590,6 +3778,7 @@ impl K2NozzleCamDriver {
             "last_flow": self.last_flow,
             "smart_prime_plan": self.smart_prime_plan,
             "last_smart_prime": self.last_smart_prime,
+            "last_surface_audit": self.last_surface_audit,
         })
     }
 
@@ -3660,6 +3849,46 @@ impl K2NozzleCamDriver {
         let stats = img.to_luma().frame_stats();
         self.last_snapshot = Some(stats.clone());
         Ok((stats, out_path))
+    }
+
+    /// `POST_PRINT_SURFACE_AUDIT`: capture 1 down-facing microscope frame at `capture_z_mm`
+    /// (`top_z_mm + 12.0 mm`), score top-surface track fusion / gap / ridge fractions, save
+    /// `<name>.jpg`, and power `PF2` immediately OFF via RAII guard.
+    pub fn post_print_surface_audit(
+        &mut self,
+        source: &mut dyn NozzleCamFrameSource,
+        bed_x: f64,
+        bed_y: f64,
+        top_z_mm: f64,
+        capture_z_mm: f64,
+        name: &str,
+        exposure: Option<i32>,
+    ) -> Result<PostPrintSurfaceAuditResult, String> {
+        if name.is_empty() || name.contains('/') || name.contains("..") {
+            return Err(format!("Invalid NAME '{name}'"));
+        }
+        if capture_z_mm < top_z_mm + 8.0 {
+            return Err(format!(
+                "Refusing surface audit: capture_z ({capture_z_mm:.2} mm) must stay >= top_z + 8.0 mm ({:.2} mm)",
+                top_z_mm + 8.0
+            ));
+        }
+        let _power = self.acquire_power_guard(false)?;
+        let out_path = self.cfg.output_dir.join(format!("{name}.jpg"));
+        let opts = self.capture_opts(None, exposure);
+        let img = source.capture_rgb_at(bed_x, bed_y, capture_z_mm, &opts, Some(&out_path))?;
+        let stats = img.to_luma().frame_stats();
+        self.last_snapshot = Some(stats);
+        let res = analyze_post_print_top_surface(
+            &img,
+            bed_x,
+            bed_y,
+            top_z_mm,
+            capture_z_mm,
+            &out_path.to_string_lossy(),
+        );
+        self.last_surface_audit = Some(res.clone());
+        Ok(res)
     }
 
     /// `NOZZLE_CAM_FOCUS_SWEEP`: sweep `zs`, capture frames with single `PF2` power session,
@@ -4248,8 +4477,8 @@ pub fn build_smart_prime_zone_a_gcode(
         "G1 Z2.000 F1500".to_string(),
         format!("G1 X{x_p0:.3} Y{y_anchor:.3} F15000"),
         format!("G1 Z{h1:.3} F900"),
-        // Recover post-wipe retract and pressurize hotend along the front anchor edge.
-        "G1 E1.60000 F1200".to_string(),
+        // Recover full 2.0 mm Stage-1 post-wipe retract and pressurize hotend along front anchor edge.
+        "G1 E2.10000 F1500".to_string(),
         format!(
             "G1 X{x_p1:.3} Y{y_anchor:.3} E{:.5} F1200",
             anchor_len * e_l1 * 1.20
@@ -4492,9 +4721,35 @@ pub fn build_smart_prime_zone_b_gcode(
         prev_y_hi = y_hi;
     }
 
-    cmds.push("G1 E-0.50000 F2400".to_string());
-    cmds.push("G1 Z3.000 F1500".to_string());
+    let cam_ret = smart_prime_camera_retract_mm(nd);
+    // Anti-ooze pull + 1.5 mm wipe-detach + tip-freeze cooling puff before lifting to Z=12 mm
+    // for the 2-frame camera inspection so no molten strand drools onto the strip or part.
+    cmds.push(format!("G1 E-{cam_ret:.5} F2400"));
+    cmds.push(format!("G1 X{:.3} Y{prev_y_hi:.3} F9000", x_l + 1.5));
+    cmds.push("M106 S180".to_string());
+    cmds.push("G1 Z3.000 F1800".to_string());
     cmds
+}
+
+/// Anti-ooze retraction (mm) executed before lifting to `Z = 12 mm` for the 2-frame
+/// down-facing nozzle camera inspection (`2.4 mm` on `0.4 mm` nozzle, `3.0 mm` on `0.8 mm`).
+pub fn smart_prime_camera_retract_mm(nozzle_d: f64) -> f64 {
+    round_n((1.8 + 1.5 * nozzle_d.clamp(0.2, 1.0)).clamp(2.2, 3.2), 3)
+}
+
+/// Post-calibration `PRIME=` recovery distance (mm) fed into `_CREALITY_PRIME_LINE` right before
+/// Layer 1 to refill both the pre-inspection / post-wipe retraction and any thermal dwell ooze.
+pub fn smart_prime_post_camera_prime_mm(nozzle_d: f64, strip_printed: bool) -> f64 {
+    let nd = nozzle_d.clamp(0.2, 1.0);
+    if strip_printed {
+        round_n(
+            smart_prime_camera_retract_mm(nd) + (0.5 + 0.5 * nd).clamp(0.6, 1.0),
+            2,
+        )
+    } else {
+        // Stage-1 wipe retracted 2.0 mm over the rear chute (`Y=378 -> Y=-1` travel)
+        round_n(2.0 + (0.4 + 0.5 * nd).clamp(0.5, 0.9), 2)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -5500,6 +5755,109 @@ pub struct ExtrusionHealthSample {
     pub verdict: ExtrusionFaultKind,
 }
 
+pub const MAX_PRINT_TELEMETRY_ROWS: usize = 2048;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PrintTelemetryContext {
+    pub x_mm: f64,
+    pub y_mm: f64,
+    pub z_mm: f64,
+    pub layer: Option<u32>,
+    pub nozzle_temp_c: f64,
+    pub nozzle_target_c: f64,
+    pub heater_pwm: f64,
+    pub ff_pwm: f64,
+    pub chamber_temp_c: Option<f64>,
+    pub part_fan_speed: f64,
+    pub speed_e_raw: Option<f64>,
+    pub iq_x_a: Option<f64>,
+    pub iq_y_a: Option<f64>,
+    pub temp_x_c: Option<f64>,
+    pub temp_y_c: Option<f64>,
+    pub temp_e_c: Option<f64>,
+    pub eff_accel_mm_s2: Option<f64>,
+    pub z_taper_start_mm: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrintTelemetryRow {
+    pub print_time: f64,
+    pub z_mm: f64,
+    pub layer: Option<u32>,
+    pub flow_mm3_s: f64,
+    pub prev_flow_mm3_s: f64,
+    pub steady: bool,
+    pub nozzle_temp_c: f64,
+    pub nozzle_target_c: f64,
+    pub heater_pwm: f64,
+    pub ff_pwm: f64,
+    pub chamber_temp_c: Option<f64>,
+    pub part_fan_speed: f64,
+    pub raw_hx711: Option<f64>,
+    pub rest_raw_counts: Option<f64>,
+    pub nozzle_force_counts: Option<f64>,
+    pub iq_e_a: Option<f64>,
+    pub net_iq_e_a: Option<f64>,
+    pub speed_e_raw: Option<f64>,
+    pub iq_x_a: Option<f64>,
+    pub iq_y_a: Option<f64>,
+    pub temp_x_c: Option<f64>,
+    pub temp_y_c: Option<f64>,
+    pub temp_e_c: Option<f64>,
+    pub eff_accel_mm_s2: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PowerLawFitSummary {
+    pub sample_count: usize,
+    pub flow_min_mm3_s: f64,
+    pub flow_max_mm3_s: f64,
+    pub exponent_n: f64,
+    pub scale_k: f64,
+    pub r2: f64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CoreXyTorqueBandSummary {
+    pub sample_count: usize,
+    pub mean_eff_accel_mm_s2: f64,
+    pub rms_iq_x_a: f64,
+    pub rms_iq_y_a: f64,
+    pub peak_iq_x_a: f64,
+    pub peak_iq_y_a: f64,
+    pub ab_rms_ratio: Option<f64>,
+    pub peak_temp_x_c: Option<f64>,
+    pub peak_temp_y_c: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrintModelReport {
+    pub filename: String,
+    pub total_rows: usize,
+    pub steady_extrude_rows: usize,
+    pub zero_flow_rows: usize,
+    pub max_printed_z_mm: f64,
+    pub active_pa_exponent: f64,
+    pub motor_iq_power_law: Option<PowerLawFitSummary>,
+    pub nozzle_force_power_law: Option<PowerLawFitSummary>,
+    pub recommended_pa_exponent_ema: Option<f64>,
+    pub encoder_speed_samples: usize,
+    pub encoder_speed_per_mm3_s: Option<f64>,
+    pub encoder_mean_speed_ratio: Option<f64>,
+    pub encoder_min_speed_ratio: Option<f64>,
+    pub encoder_droop_per_mm3_s: Option<f64>,
+    pub tare_start_counts: Option<f64>,
+    pub tare_end_counts: Option<f64>,
+    pub tare_drift_counts: Option<f64>,
+    pub tare_slope_counts_per_c: Option<f64>,
+    pub tare_fan_delta_counts: Option<f64>,
+    pub corexy_low_z: CoreXyTorqueBandSummary,
+    pub corexy_high_z_tapered: CoreXyTorqueBandSummary,
+    pub peak_extruder_temp_c: Option<f64>,
+    pub hotend_thermal: Option<crate::mcu::HeaterThermalModelSnapshot>,
+    pub surface_audit: Option<PostPrintSurfaceAuditResult>,
+}
+
 #[derive(Debug, Clone)]
 pub struct ExtrusionHealthMonitor {
     pub cfg: ExtrusionHealthConfig,
@@ -5516,17 +5874,29 @@ pub struct ExtrusionHealthMonitor {
     pub armed_at_monotonic: Option<f64>,
     pub last_poll_monotonic: Option<f64>,
     pub was_printing: bool,
+    pub just_started_print: bool,
+    pub just_finished_print: bool,
+    pub poll_counter: u64,
     pub derated_this_print: bool,
     pub tripped_this_print: bool,
     pub clog_streak: u32,
     pub tangle_streak: u32,
     pub slip_streak: u32,
     pub polarity_flip_streak: u32,
+    pub layer_squeeze_adapt_remaining: u8,
     pub learn_force_samples: Vec<(f64, f64)>,
     pub learn_iq_samples: Vec<(f64, f64)>,
     pub last_sample: Option<ExtrusionHealthSample>,
     pub last_event: Option<String>,
     pub fault_counts: BTreeMap<String, u64>,
+    /// Bounded (`<= 2,048` rows) in-print multi-physics model validation buffer.
+    pub telemetry_rows: Vec<PrintTelemetryRow>,
+    pub telemetry_decimate_stride: u32,
+    pub z_taper_start_mm: f64,
+    pub max_printed_z: f64,
+    pub top_layer_xy_sum: (f64, f64),
+    pub top_layer_xy_count: u32,
+    pub last_model_report: Option<PrintModelReport>,
 }
 
 impl Default for ExtrusionHealthMonitor {
@@ -5549,17 +5919,28 @@ impl ExtrusionHealthMonitor {
             armed_at_monotonic: None,
             last_poll_monotonic: None,
             was_printing: false,
+            just_started_print: false,
+            just_finished_print: false,
+            poll_counter: 0,
             derated_this_print: false,
             tripped_this_print: false,
             clog_streak: 0,
             tangle_streak: 0,
             slip_streak: 0,
             polarity_flip_streak: 0,
+            layer_squeeze_adapt_remaining: 0,
             learn_force_samples: Vec::new(),
             learn_iq_samples: Vec::new(),
             last_sample: None,
             last_event: None,
             fault_counts: BTreeMap::new(),
+            telemetry_rows: Vec::new(),
+            telemetry_decimate_stride: 1,
+            z_taper_start_mm: 20.0,
+            max_printed_z: 0.0,
+            top_layer_xy_sum: (0.0, 0.0),
+            top_layer_xy_count: 0,
+            last_model_report: None,
         }
     }
 
@@ -5569,12 +5950,17 @@ impl ExtrusionHealthMonitor {
         s1: &StaircaseRheologyResult,
         foc_iq_rest_and_high: Option<(f64, f64, f64)>,
     ) {
-        if s1.ok && s1.force_k_counts > 10.0 {
+        if s1.rest_raw_counts.is_finite() && s1.rest_raw_counts.abs() > 1.0 {
             self.rest_raw_counts = Some(s1.rest_raw_counts);
             self.force_polarity = if s1.force_polarity < 0.0 { -1.0 } else { 1.0 };
+            if s1.noise_counts > 0.0 {
+                self.noise_counts = s1.noise_counts.max(50.0);
+            }
+        }
+        if s1.ok && s1.force_k_counts > 10.0 {
             self.force_k_counts = s1.force_k_counts;
             self.pa_exponent = s1.pa_exponent.clamp(0.45, 1.0);
-            self.noise_counts = s1.noise_counts.max(50.0);
+            self.layer_squeeze_adapt_remaining = 4;
             self.learn_force_samples.clear();
         }
         if let Some((iq_rest, q_high, iq_high)) = foc_iq_rest_and_high {
@@ -5587,6 +5973,25 @@ impl ExtrusionHealthMonitor {
             }
         }
         self.reset_streaks();
+    }
+
+    /// Synchronize `pa_exponent` with the active fused optical/slot `SET_PRESSURE_ADVANCE EXPONENT=`
+    /// while preserving expected force & `iq` scale at `Q_ref = 12.0 mm^3/s`.
+    pub fn sync_active_pa_exponent(&mut self, new_exp: f64) {
+        if !new_exp.is_finite() {
+            return;
+        }
+        let clamped = new_exp.clamp(0.45, 1.0);
+        if (clamped - self.pa_exponent).abs() > 1.0e-3 {
+            let scale_12 = 12.0_f64.powf(self.pa_exponent - clamped);
+            if self.iq_k_a > 0.0 {
+                self.iq_k_a = (self.iq_k_a * scale_12).clamp(0.005, 0.50);
+            }
+            if self.force_k_counts > 10.0 {
+                self.force_k_counts *= scale_12;
+            }
+            self.pa_exponent = clamped;
+        }
     }
 
     pub fn reset_streaks(&mut self) {
@@ -5602,7 +6007,18 @@ impl ExtrusionHealthMonitor {
             self.derated_this_print = false;
             self.tripped_this_print = false;
             self.armed_at_monotonic = None;
+            self.just_started_print = true;
+            self.just_finished_print = false;
+            self.poll_counter = 0;
+            self.telemetry_rows.clear();
+            self.telemetry_decimate_stride = 1;
+            self.max_printed_z = 0.0;
+            self.top_layer_xy_sum = (0.0, 0.0);
+            self.top_layer_xy_count = 0;
         } else if !printing {
+            if self.was_printing && !self.telemetry_rows.is_empty() {
+                self.just_finished_print = true;
+            }
             self.armed_at_monotonic = None;
         }
         self.was_printing = printing;
@@ -5624,8 +6040,9 @@ impl ExtrusionHealthMonitor {
                 match self.rest_raw_counts {
                     None => self.rest_raw_counts = Some(raw),
                     Some(prev_rest) => {
-                        // Reject bed-contact spikes (> 25,000 counts) from corrupting thermal drift EMA
-                        if (raw - prev_rest).abs() < 25_000.0 {
+                        // Reject bed-contact spikes (> 90,000 counts) while allowing 100%-fan
+                        // strain-gauge thermal drift (~30,000-45,000 counts over 10+ min) to re-zero.
+                        if (raw - prev_rest).abs() < 90_000.0 {
                             self.rest_raw_counts = Some(0.75 * prev_rest + 0.25 * raw);
                         }
                     }
@@ -5705,6 +6122,23 @@ impl ExtrusionHealthMonitor {
                         self.iq_k_a =
                             (sum_k / (self.learn_iq_samples.len() as f64)).clamp(0.005, 0.50);
                     }
+                }
+            }
+        }
+
+        if self.layer_squeeze_adapt_remaining > 0 && self.force_k_counts > 10.0 {
+            if let Some(nf) = nozzle_force {
+                let ef0 = (self.force_k_counts * q_pow).max(3.0 * self.noise_counts);
+                let prev_rem = self.layer_squeeze_adapt_remaining;
+                self.layer_squeeze_adapt_remaining -= 1;
+                let motor_ok = foc_iq_opt.map_or(true, |iq| iq.abs() < 0.60);
+                if nf > 2.2 * ef0 && motor_ok && q_pow > 0.5 {
+                    let obs_k = nf / q_pow;
+                    self.force_k_counts = if prev_rem == 4 {
+                        obs_k
+                    } else {
+                        0.45 * self.force_k_counts + 0.55 * obs_k
+                    };
                 }
             }
         }
@@ -5884,10 +6318,595 @@ impl ExtrusionHealthMonitor {
             "iq_k_a": round_n(self.iq_k_a, 4),
             "derated": self.derated_this_print,
             "tripped": self.tripped_this_print,
+            "telemetry_rows": self.telemetry_rows.len(),
+            "max_printed_z": round_n(self.max_printed_z, 2),
             "last_sample": self.last_sample,
             "last_event": self.last_event,
             "fault_counts": self.fault_counts,
+            "last_model_report": self.last_model_report,
         })
+    }
+
+    /// Record a multi-physics print telemetry observation into the bounded (`<= 2,048` rows)
+    /// validation buffer. If a long print exceeds `2,048` rows (~68 minutes at 2 s cadence),
+    /// existing rows are decimated 2:1 in place so Layer 1 through the final layer remain covered.
+    pub fn record_print_telemetry(
+        &mut self,
+        print_time: f64,
+        flow_mm3_s: f64,
+        prev_flow_mm3_s: f64,
+        raw_hx711: Option<f64>,
+        iq_e_a: Option<f64>,
+        ctx: &PrintTelemetryContext,
+    ) {
+        if ctx.z_taper_start_mm > 0.5 {
+            self.z_taper_start_mm = ctx.z_taper_start_mm;
+        }
+        // Track highest extruded Z and the XY centroid of the top-most extruded layer for #4 surface audit
+        if flow_mm3_s >= 0.5 && ctx.z_mm.is_finite() && ctx.z_mm > 0.05 {
+            if ctx.z_mm > self.max_printed_z + 0.30 {
+                self.max_printed_z = ctx.z_mm;
+                self.top_layer_xy_sum = (ctx.x_mm, ctx.y_mm);
+                self.top_layer_xy_count = 1;
+            } else if ctx.z_mm >= self.max_printed_z - 0.35 {
+                if ctx.z_mm > self.max_printed_z {
+                    self.max_printed_z = ctx.z_mm;
+                }
+                self.top_layer_xy_sum.0 += ctx.x_mm;
+                self.top_layer_xy_sum.1 += ctx.y_mm;
+                self.top_layer_xy_count = self.top_layer_xy_count.saturating_add(1);
+            }
+        }
+
+        self.poll_counter = self.poll_counter.saturating_add(1);
+        if self.telemetry_decimate_stride > 1
+            && (self.poll_counter % (self.telemetry_decimate_stride as u64)) != 0
+            && ctx.iq_x_a.is_none()
+        {
+            return;
+        }
+
+        if self.telemetry_rows.len() >= MAX_PRINT_TELEMETRY_ROWS {
+            let mut keep = Vec::with_capacity(MAX_PRINT_TELEMETRY_ROWS / 2 + 1);
+            for (i, row) in self.telemetry_rows.drain(..).enumerate() {
+                if i % 2 == 0 || row.iq_x_a.is_some() {
+                    keep.push(row);
+                }
+            }
+            if keep.len() >= MAX_PRINT_TELEMETRY_ROWS {
+                keep.truncate(MAX_PRINT_TELEMETRY_ROWS / 2);
+            }
+            self.telemetry_rows = keep;
+            self.telemetry_decimate_stride = (self.telemetry_decimate_stride * 2).min(32);
+        }
+
+        let steady = flow_mm3_s >= self.cfg.min_eval_flow_mm3_s
+            && prev_flow_mm3_s >= 0.78 * flow_mm3_s
+            && prev_flow_mm3_s <= 1.25 * flow_mm3_s;
+        let nozzle_force = match (raw_hx711, self.rest_raw_counts) {
+            (Some(raw), Some(rest)) if raw.is_finite() && flow_mm3_s >= 0.5 => {
+                Some((self.force_polarity * (raw - rest)).max(0.0))
+            }
+            _ => None,
+        };
+        let net_iq_e = iq_e_a
+            .filter(|v| v.is_finite())
+            .map(|v| (v.abs() - self.iq_rest_a).max(0.0));
+
+        self.telemetry_rows.push(PrintTelemetryRow {
+            print_time: round_n(print_time, 2),
+            z_mm: round_n(ctx.z_mm, 3),
+            layer: ctx.layer,
+            flow_mm3_s: round_n(flow_mm3_s, 3),
+            prev_flow_mm3_s: round_n(prev_flow_mm3_s, 3),
+            steady,
+            nozzle_temp_c: round_n(ctx.nozzle_temp_c, 2),
+            nozzle_target_c: round_n(ctx.nozzle_target_c, 1),
+            heater_pwm: round_n(ctx.heater_pwm, 4),
+            ff_pwm: round_n(ctx.ff_pwm, 4),
+            chamber_temp_c: ctx.chamber_temp_c.map(|v| round_n(v, 2)),
+            part_fan_speed: round_n(ctx.part_fan_speed, 3),
+            raw_hx711: raw_hx711.map(|v| round_n(v, 1)),
+            rest_raw_counts: self.rest_raw_counts.map(|v| round_n(v, 1)),
+            nozzle_force_counts: nozzle_force.map(|v| round_n(v, 1)),
+            iq_e_a: iq_e_a.map(|v| round_n(v, 4)),
+            net_iq_e_a: net_iq_e.map(|v| round_n(v, 4)),
+            speed_e_raw: ctx.speed_e_raw.map(|v| round_n(v, 3)),
+            iq_x_a: ctx.iq_x_a.map(|v| round_n(v, 4)),
+            iq_y_a: ctx.iq_y_a.map(|v| round_n(v, 4)),
+            temp_x_c: ctx.temp_x_c.map(|v| round_n(v, 1)),
+            temp_y_c: ctx.temp_y_c.map(|v| round_n(v, 1)),
+            temp_e_c: ctx.temp_e_c.map(|v| round_n(v, 1)),
+            eff_accel_mm_s2: ctx.eff_accel_mm_s2.map(|v| round_n(v, 0)),
+        });
+    }
+
+    pub fn top_layer_centroid(&self) -> Option<(f64, f64)> {
+        if self.top_layer_xy_count > 0 {
+            let c = self.top_layer_xy_count as f64;
+            Some((self.top_layer_xy_sum.0 / c, self.top_layer_xy_sum.1 / c))
+        } else {
+            None
+        }
+    }
+
+    /// Fit `ln(y) = ln(K) + n * ln(Q)` across steady print segments when `Q_max / Q_min >= 1.55`.
+    fn fit_power_law_pairs(pairs: &[(f64, f64)]) -> Option<PowerLawFitSummary> {
+        if pairs.len() < 6 {
+            return None;
+        }
+        let mut q_min = f64::INFINITY;
+        let mut q_max = 0.0f64;
+        for &(q, y) in pairs {
+            if !q.is_finite() || !y.is_finite() || q <= 0.5 || y <= 1.0e-6 {
+                continue;
+            }
+            q_min = q_min.min(q);
+            q_max = q_max.max(q);
+        }
+        if !q_min.is_finite() || q_max / q_min < 1.55 {
+            return None;
+        }
+        let valid: Vec<(f64, f64)> = pairs
+            .iter()
+            .copied()
+            .filter(|&(q, y)| q.is_finite() && y.is_finite() && q > 0.5 && y > 1.0e-6)
+            .map(|(q, y)| (q.ln(), y.ln()))
+            .collect();
+        if valid.len() < 6 {
+            return None;
+        }
+        let nf = valid.len() as f64;
+        let mx = valid.iter().map(|(x, _)| *x).sum::<f64>() / nf;
+        let my = valid.iter().map(|(_, y)| *y).sum::<f64>() / nf;
+        let mut sxx = 0.0;
+        let mut sxy = 0.0;
+        let mut syy = 0.0;
+        for &(x, y) in &valid {
+            let dx = x - mx;
+            let dy = y - my;
+            sxx += dx * dx;
+            sxy += dx * dy;
+            syy += dy * dy;
+        }
+        if sxx < 1.0e-6 {
+            return None;
+        }
+        let n_slope = sxy / sxx;
+        let ln_k = my - n_slope * mx;
+        let r2 = if syy > 1.0e-9 {
+            ((sxy * sxy) / (sxx * syy)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if !(0.15..=1.65).contains(&n_slope) {
+            return None;
+        }
+        Some(PowerLawFitSummary {
+            sample_count: valid.len(),
+            flow_min_mm3_s: round_n(q_min, 2),
+            flow_max_mm3_s: round_n(q_max, 2),
+            exponent_n: round_n(n_slope, 3),
+            scale_k: round_n(ln_k.exp(), 4),
+            r2: round_n(r2, 3),
+        })
+    }
+
+    fn summarize_corexy_band(rows: &[&PrintTelemetryRow]) -> CoreXyTorqueBandSummary {
+        let mut n = 0usize;
+        let mut sum_acc = 0.0;
+        let mut acc_cnt = 0usize;
+        let mut sum_ix2 = 0.0;
+        let mut sum_iy2 = 0.0;
+        let mut pk_ix = 0.0f64;
+        let mut pk_iy = 0.0f64;
+        let mut pk_tx: Option<f64> = None;
+        let mut pk_ty: Option<f64> = None;
+
+        for r in rows {
+            if let (Some(ix), Some(iy)) = (r.iq_x_a, r.iq_y_a) {
+                if ix.is_finite() && iy.is_finite() {
+                    n += 1;
+                    sum_ix2 += ix * ix;
+                    sum_iy2 += iy * iy;
+                    pk_ix = pk_ix.max(ix.abs());
+                    pk_iy = pk_iy.max(iy.abs());
+                    if let Some(a) = r.eff_accel_mm_s2.filter(|v| v.is_finite() && *v > 0.0) {
+                        sum_acc += a;
+                        acc_cnt += 1;
+                    }
+                }
+            }
+            if let Some(tx) = r.temp_x_c.filter(|v| v.is_finite()) {
+                pk_tx = Some(pk_tx.map_or(tx, |p| p.max(tx)));
+            }
+            if let Some(ty) = r.temp_y_c.filter(|v| v.is_finite()) {
+                pk_ty = Some(pk_ty.map_or(ty, |p| p.max(ty)));
+            }
+        }
+        if n == 0 {
+            return CoreXyTorqueBandSummary {
+                peak_temp_x_c: pk_tx.map(|v| round_n(v, 1)),
+                peak_temp_y_c: pk_ty.map(|v| round_n(v, 1)),
+                ..CoreXyTorqueBandSummary::default()
+            };
+        }
+        let rms_x = (sum_ix2 / (n as f64)).sqrt();
+        let rms_y = (sum_iy2 / (n as f64)).sqrt();
+        let ab_ratio = (rms_y > 0.03).then(|| round_n(rms_x / rms_y, 3));
+        CoreXyTorqueBandSummary {
+            sample_count: n,
+            mean_eff_accel_mm_s2: if acc_cnt > 0 {
+                round_n(sum_acc / (acc_cnt as f64), 0)
+            } else {
+                0.0
+            },
+            rms_iq_x_a: round_n(rms_x, 3),
+            rms_iq_y_a: round_n(rms_y, 3),
+            peak_iq_x_a: round_n(pk_ix, 3),
+            peak_iq_y_a: round_n(pk_iy, 3),
+            ab_rms_ratio: ab_ratio,
+            peak_temp_x_c: pk_tx.map(|v| round_n(v, 1)),
+            peak_temp_y_c: pk_ty.map(|v| round_n(v, 1)),
+        }
+    }
+
+    /// Build the complete 4-pillar in-print + post-print model validation report.
+    pub fn build_model_report(
+        &mut self,
+        filename: &str,
+        hotend_thermal: Option<crate::mcu::HeaterThermalModelSnapshot>,
+        surface_audit: Option<PostPrintSurfaceAuditResult>,
+    ) -> PrintModelReport {
+        let mut iq_pairs = Vec::new();
+        let mut force_pairs = Vec::new();
+        let mut speed_rows = Vec::new();
+        let mut zero_rows = Vec::new();
+        let mut steady_cnt = 0usize;
+        let mut pk_te: Option<f64> = None;
+
+        for r in &self.telemetry_rows {
+            if let Some(te) = r.temp_e_c.filter(|v| v.is_finite()) {
+                pk_te = Some(pk_te.map_or(te, |p| p.max(te)));
+            }
+            if r.flow_mm3_s <= 0.20 && r.prev_flow_mm3_s <= 0.20 {
+                zero_rows.push(r);
+            }
+            if r.steady {
+                steady_cnt += 1;
+                if let Some(net_iq) = r.net_iq_e_a.filter(|&v| v >= 0.035) {
+                    iq_pairs.push((r.flow_mm3_s, net_iq));
+                }
+                if r.z_mm >= 1.5 {
+                    if let Some(nf) = r
+                        .nozzle_force_counts
+                        .filter(|&v| v >= (3.5 * self.noise_counts).max(400.0))
+                    {
+                        force_pairs.push((r.flow_mm3_s, nf));
+                    }
+                }
+                if let Some(spd) = r.speed_e_raw.filter(|v| v.is_finite() && v.abs() > 1.0e-3) {
+                    speed_rows.push((r.flow_mm3_s, spd.abs()));
+                }
+            }
+        }
+
+        let iq_fit = Self::fit_power_law_pairs(&iq_pairs);
+        let force_fit = Self::fit_power_law_pairs(&force_pairs);
+        let rec_ema_exp = iq_fit
+            .as_ref()
+            .filter(|f| {
+                f.sample_count >= 12
+                    && f.r2 >= 0.72
+                    && (f.flow_max_mm3_s / f.flow_min_mm3_s.max(0.5)) >= 1.75
+            })
+            .map(|f| {
+                round_n(
+                    (0.80 * self.pa_exponent + 0.20 * f.exponent_n.clamp(0.45, 1.0))
+                        .clamp(0.45, 1.0),
+                    3,
+                )
+            });
+
+        // Closed-loop extruder encoder velocity (`GET_SPEED` 0x06) vs commanded flow Q
+        let (enc_scale, enc_mean_ratio, enc_min_ratio, enc_droop) = if speed_rows.len() >= 3 {
+            let mut ref_scales: Vec<f64> = speed_rows
+                .iter()
+                .filter(|&&(q, _)| (3.5..=10.5).contains(&q))
+                .map(|&(q, s)| s / q)
+                .collect();
+            if ref_scales.len() < 2 {
+                ref_scales = speed_rows.iter().map(|&(q, s)| s / q).collect();
+            }
+            ref_scales.sort_by(|a, b| a.total_cmp(b));
+            let s0 = ref_scales[ref_scales.len() / 2];
+            if s0 > 1.0e-6 {
+                let ratios: Vec<(f64, f64)> = speed_rows
+                    .iter()
+                    .map(|&(q, s)| (q, (s / q) / s0))
+                    .collect();
+                let mean_r = ratios.iter().map(|(_, r)| *r).sum::<f64>() / (ratios.len() as f64);
+                let min_r = ratios
+                    .iter()
+                    .map(|(_, r)| *r)
+                    .fold(f64::INFINITY, f64::min);
+                // Fit `ratio(Q) = a - droop * Q` when flow span >= 4 mm^3/s
+                let q_lo = ratios.iter().map(|(q, _)| *q).fold(f64::INFINITY, f64::min);
+                let q_hi = ratios.iter().map(|(q, _)| *q).fold(0.0f64, f64::max);
+                let droop_opt = if ratios.len() >= 6 && (q_hi - q_lo) >= 4.0 {
+                    let nf = ratios.len() as f64;
+                    let mq = ratios.iter().map(|(q, _)| *q).sum::<f64>() / nf;
+                    let mr = mean_r;
+                    let mut sqq = 0.0;
+                    let mut sqr = 0.0;
+                    for &(q, r) in &ratios {
+                        sqq += (q - mq) * (q - mq);
+                        sqr += (q - mq) * (r - mr);
+                    }
+                    (sqq > 1.0e-3).then(|| round_n(-(sqr / sqq), 6))
+                } else {
+                    None
+                };
+                (
+                    Some(round_n(s0, 4)),
+                    Some(round_n(mean_r, 4)),
+                    Some(round_n(min_r, 4)),
+                    droop_opt,
+                )
+            } else {
+                (None, None, None, None)
+            }
+        } else {
+            (None, None, None, None)
+        };
+
+        // Zero-flow load-cell thermal & part-fan tare drift analysis
+        let tare_vals: Vec<(f64, Option<f64>, f64)> = zero_rows
+            .iter()
+            .filter_map(|r| {
+                let raw = r.raw_hx711.or(r.rest_raw_counts)?;
+                if let Some(rest) = r.rest_raw_counts {
+                    if (raw - rest).abs() >= 90_000.0 {
+                        return None;
+                    }
+                }
+                Some((raw, r.chamber_temp_c, r.part_fan_speed))
+            })
+            .collect();
+        let tare_start = tare_vals.first().map(|v| round_n(v.0, 1));
+        let tare_end = tare_vals.last().map(|v| round_n(v.0, 1));
+        let tare_drift = match (tare_start, tare_end) {
+            (Some(s), Some(e)) => Some(round_n(e - s, 1)),
+            _ => None,
+        };
+        let tare_temp_pts: Vec<(f64, f64)> = tare_vals
+            .iter()
+            .filter_map(|&(raw, tc_opt, _)| Some((tc_opt?, raw)))
+            .collect();
+        let tare_slope = if tare_temp_pts.len() >= 4 {
+            let t_min = tare_temp_pts
+                .iter()
+                .map(|(t, _)| *t)
+                .fold(f64::INFINITY, f64::min);
+            let t_max = tare_temp_pts
+                .iter()
+                .map(|(t, _)| *t)
+                .fold(f64::NEG_INFINITY, f64::max);
+            if (t_max - t_min) >= 0.8 {
+                let nf = tare_temp_pts.len() as f64;
+                let mt = tare_temp_pts.iter().map(|(t, _)| *t).sum::<f64>() / nf;
+                let mr = tare_temp_pts.iter().map(|(_, r)| *r).sum::<f64>() / nf;
+                let mut stt = 0.0;
+                let mut str_ = 0.0;
+                for &(t, r) in &tare_temp_pts {
+                    stt += (t - mt) * (t - mt);
+                    str_ += (t - mt) * (r - mr);
+                }
+                (stt > 1.0e-3).then(|| round_n(str_ / stt, 1))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let low_fan_tares: Vec<f64> = tare_vals
+            .iter()
+            .filter(|&&(_, _, f)| f < 0.20)
+            .map(|&(r, _, _)| r)
+            .collect();
+        let high_fan_tares: Vec<f64> = tare_vals
+            .iter()
+            .filter(|&&(_, _, f)| f >= 0.70)
+            .map(|&(r, _, _)| r)
+            .collect();
+        let tare_fan_delta = if !low_fan_tares.is_empty() && !high_fan_tares.is_empty() {
+            let ml = low_fan_tares.iter().sum::<f64>() / (low_fan_tares.len() as f64);
+            let mh = high_fan_tares.iter().sum::<f64>() / (high_fan_tares.len() as f64);
+            Some(round_n(mh - ml, 1))
+        } else {
+            None
+        };
+
+        let z_split = self.z_taper_start_mm.max(1.0);
+        let low_z_rows: Vec<&PrintTelemetryRow> = self
+            .telemetry_rows
+            .iter()
+            .filter(|r| r.z_mm < z_split)
+            .collect();
+        let high_z_rows: Vec<&PrintTelemetryRow> = self
+            .telemetry_rows
+            .iter()
+            .filter(|r| r.z_mm >= z_split)
+            .collect();
+
+        let report = PrintModelReport {
+            filename: filename.to_string(),
+            total_rows: self.telemetry_rows.len(),
+            steady_extrude_rows: steady_cnt,
+            zero_flow_rows: zero_rows.len(),
+            max_printed_z_mm: round_n(self.max_printed_z, 2),
+            active_pa_exponent: round_n(self.pa_exponent, 3),
+            motor_iq_power_law: iq_fit,
+            nozzle_force_power_law: force_fit,
+            recommended_pa_exponent_ema: rec_ema_exp,
+            encoder_speed_samples: speed_rows.len(),
+            encoder_speed_per_mm3_s: enc_scale,
+            encoder_mean_speed_ratio: enc_mean_ratio,
+            encoder_min_speed_ratio: enc_min_ratio,
+            encoder_droop_per_mm3_s: enc_droop,
+            tare_start_counts: tare_start,
+            tare_end_counts: tare_end,
+            tare_drift_counts: tare_drift,
+            tare_slope_counts_per_c: tare_slope,
+            tare_fan_delta_counts: tare_fan_delta,
+            corexy_low_z: Self::summarize_corexy_band(&low_z_rows),
+            corexy_high_z_tapered: Self::summarize_corexy_band(&high_z_rows),
+            peak_extruder_temp_c: pk_te.map(|v| round_n(v, 1)),
+            hotend_thermal,
+            surface_audit,
+        };
+        self.last_model_report = Some(report.clone());
+        report
+    }
+
+    /// Persist `PrintModelReport` + up to 256 evenly spaced telemetry trace points to
+    /// `log_path` (`/mnt/UDISK/printer_data_mainline/logs/print_model_telemetry.jsonl`),
+    /// rotating to `.jsonl.1` if the file exceeds 4 MiB.
+    pub fn flush_model_report_jsonl(
+        &self,
+        report: &PrintModelReport,
+        log_path: &Path,
+        unix_ts: u64,
+    ) -> Result<(), String> {
+        if let Some(parent) = log_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(meta) = std::fs::metadata(log_path) {
+            if meta.len() > 4 * 1024 * 1024 {
+                let bak = log_path.with_extension("jsonl.1");
+                let _ = std::fs::rename(log_path, bak);
+            }
+        }
+        let step = (self.telemetry_rows.len() / 256).max(1);
+        let trace: Vec<&PrintTelemetryRow> =
+            self.telemetry_rows.iter().step_by(step).collect();
+        let entry = json!({
+            "ts": unix_ts,
+            "report": report,
+            "trace_sample_count": trace.len(),
+            "trace": trace,
+        });
+        let mut line = serde_json::to_string(&entry).map_err(|e| e.to_string())?;
+        line.push('\n');
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log_path)
+            .map_err(|e| format!("failed to open {}: {e}", log_path.display()))?;
+        f.write_all(line.as_bytes())
+            .map_err(|e| format!("failed to write {}: {e}", log_path.display()))?;
+        Ok(())
+    }
+
+    pub fn format_model_report(report: &PrintModelReport) -> String {
+        let mut lines = Vec::new();
+        lines.push(format!(
+            "[ModelAudit] file='{}' rows={} (steady={} zero_Q={}) top_z={:.2}mm active_n={:.3}",
+            report.filename,
+            report.total_rows,
+            report.steady_extrude_rows,
+            report.zero_flow_rows,
+            report.max_printed_z_mm,
+            report.active_pa_exponent
+        ));
+        let iq_str = match &report.motor_iq_power_law {
+            Some(f) => format!(
+                "iq_fit: n={:.3} K={:.4} R^2={:.3} ({}pts, Q={:.1}..{:.1})",
+                f.exponent_n, f.scale_k, f.r2, f.sample_count, f.flow_min_mm3_s, f.flow_max_mm3_s
+            ),
+            None => "iq_fit: insufficient Q-span".to_string(),
+        };
+        let f_str = match &report.nozzle_force_power_law {
+            Some(f) => format!(
+                "F_fit: n={:.3} K={:.0} R^2={:.3} ({}pts)",
+                f.exponent_n, f.scale_k, f.r2, f.sample_count
+            ),
+            None => "F_fit: insufficient Q-span".to_string(),
+        };
+        lines.push(format!(
+            "  Rheology: {iq_str} | {f_str} | rec_n_ema={:?}",
+            report.recommended_pa_exponent_ema
+        ));
+        lines.push(format!(
+            "  Encoder & Tare: speed_pts={} scale={:?} ratio_mean={:?} ratio_min={:?} rotor_droop={:?}/(mm^3/s) | tare_drift={:?}cts slope={:?}cts/C fan_delta={:?}cts",
+            report.encoder_speed_samples,
+            report.encoder_speed_per_mm3_s,
+            report.encoder_mean_speed_ratio,
+            report.encoder_min_speed_ratio,
+            report.encoder_droop_per_mm3_s,
+            report.tare_drift_counts,
+            report.tare_slope_counts_per_c,
+            report.tare_fan_delta_counts
+        ));
+        if let Some(ref th) = report.hotend_thermal {
+            lines.push(format!(
+                "  Hotend FF: samples={} rms_err={:.3}C mean_err={:+.3}C max_droop={:.2}C max_overshoot={:.2}C K_flow={:.5}->{:.5} K_fan={:.4}->{:.4} (low_fan={:?}C high_fan={:?}C)",
+                th.sample_count,
+                th.rms_err_c,
+                th.mean_err_c,
+                th.max_droop_c,
+                th.max_overshoot_c,
+                th.base_flow_gain,
+                th.active_flow_gain,
+                th.base_fan_gain,
+                th.active_fan_gain,
+                th.low_fan_mean_err_c,
+                th.high_fan_mean_err_c
+            ));
+        }
+        lines.push(format!(
+            "  CoreXY FOC: lowZ({}pts acc={:.0}) rms=({:.3},{:.3})A pk=({:.3},{:.3})A A/B={:?} | highZ({}pts acc={:.0}) rms=({:.3},{:.3})A pk=({:.3},{:.3})A A/B={:?} Tmax=({:?},{:?},{:?})C",
+            report.corexy_low_z.sample_count,
+            report.corexy_low_z.mean_eff_accel_mm_s2,
+            report.corexy_low_z.rms_iq_x_a,
+            report.corexy_low_z.rms_iq_y_a,
+            report.corexy_low_z.peak_iq_x_a,
+            report.corexy_low_z.peak_iq_y_a,
+            report.corexy_low_z.ab_rms_ratio,
+            report.corexy_high_z_tapered.sample_count,
+            report.corexy_high_z_tapered.mean_eff_accel_mm_s2,
+            report.corexy_high_z_tapered.rms_iq_x_a,
+            report.corexy_high_z_tapered.rms_iq_y_a,
+            report.corexy_high_z_tapered.peak_iq_x_a,
+            report.corexy_high_z_tapered.peak_iq_y_a,
+            report.corexy_high_z_tapered.ab_rms_ratio,
+            report
+                .corexy_high_z_tapered
+                .peak_temp_x_c
+                .or(report.corexy_low_z.peak_temp_x_c),
+            report
+                .corexy_high_z_tapered
+                .peak_temp_y_c
+                .or(report.corexy_low_z.peak_temp_y_c),
+            report.peak_extruder_temp_c
+        ));
+        if let Some(ref sa) = report.surface_audit {
+            lines.push(format!(
+                "  SurfaceAudit: verdict={} fusion={:.3} gap={:.2}% ridge={:.2}% sharp={:.2} at ({:.1},{:.1}) Z_top={:.2}->Z_cam={:.2}mm ({})",
+                sa.verdict,
+                sa.fusion_score,
+                sa.dark_gap_fraction * 100.0,
+                sa.specular_ridge_fraction * 100.0,
+                sa.gradient_sharpness,
+                sa.bed_x_mm,
+                sa.bed_y_mm,
+                sa.top_z_mm,
+                sa.capture_z_mm,
+                sa.image_path
+            ));
+        }
+        lines.join("\n")
     }
 
     pub fn format_status(&self) -> String {
@@ -6284,8 +7303,10 @@ pub const K2_DRIVER_GCODE_COMMANDS: &[&str] = &[
     "NOZZLE_CAM_FLOW_CAL",
     "SMART_PRIME_PLAN",
     "SMART_PRIME_CAL",
+    "POST_PRINT_SURFACE_AUDIT",
     "EXTRUSION_HEALTH_STATUS",
     "SET_EXTRUSION_HEALTH",
+    "PRINT_MODEL_REPORT",
     "MECHANICAL_HEALTH_CHECK",
     "MECHANICAL_HEALTH_STATUS",
     "BELT_TENSION_STATUS",
@@ -7505,6 +8526,11 @@ mod tests {
         assert!(gcode_b
             .iter()
             .any(|l| l.contains("EXPONENT=0.7200") && l.contains("REF_VELOCITY=2.000")));
+        assert!(gcode_b.iter().any(|l| l == "G1 E-2.40000 F2400"));
+        assert!(gcode_b.iter().any(|l| l == "M106 S180"));
+        assert!((smart_prime_camera_retract_mm(0.8) - 3.0).abs() < 1e-6);
+        assert!((smart_prime_post_camera_prime_mm(0.8, true) - 3.90).abs() < 1e-6);
+        assert!((smart_prime_post_camera_prime_mm(0.8, false) - 2.80).abs() < 1e-6);
 
         struct TwoFrameSynthSource {
             frames: Vec<RgbImage>,
@@ -7739,6 +8765,62 @@ mod tests {
     }
 
     #[test]
+    fn extrusion_health_adapts_stage1_chute_force_to_in_print_layer_squeeze_without_false_clog() {
+        let mut mon = ExtrusionHealthMonitor::new(ExtrusionHealthConfig::default());
+        let s1 = StaircaseRheologyResult {
+            ok: true,
+            reason: None,
+            pa_exponent: 0.78,
+            pa_ref_vel: 1.996,
+            chute_pa_k0: 0.0808,
+            tau_high_s: Some(0.032),
+            melt_ceiling_mm3_s: None,
+            cold_core_knee_mm3_s: Some(19.7),
+            max_clean_flow_mm3_s: 36.0,
+            r_squared: 0.99,
+            confidence: 0.99,
+            drift_rate_counts_per_s: 20.0,
+            rest_raw_counts: -3_170_618.0,
+            force_polarity: -1.0,
+            force_k_counts: 1_280.0, // Free-air chute K (`P_exit = 0`)
+            noise_counts: 200.0,
+            moisture_pop_count: 0,
+            wet_filament_warning: false,
+            steps: Vec::new(),
+        };
+        mon.seed_from_stage1(&s1, Some((0.044, 19.2, -0.36)));
+        mon.on_print_state(true);
+
+        // In-print 0.32mm layer squeeze-film force is ~13,500 * Q^0.78 (~70,000 counts at Q=8.2)
+        // while extruder FOC motor current remains normal (`|iq| = 0.38 A < 0.60 A`).
+        let q = 8.2_f64;
+        let k_layer = 13_500.0_f64;
+        let f_layer = k_layer * q.powf(0.78);
+        for t in [10.0, 12.0, 14.0, 16.0, 18.0, 20.0] {
+            let dec = mon.evaluate_observation(
+                t,
+                q,
+                q,
+                Some(-3_170_618.0 - f_layer),
+                Some(-0.38),
+            );
+            assert_eq!(dec, ExtrusionHealthDecision::Healthy, "unexpected trip at t={t}: {dec:?}");
+        }
+        assert_eq!(mon.clog_streak, 0);
+        assert!(!mon.derated_this_print);
+        assert!((mon.force_k_counts - k_layer).abs() / k_layer < 0.12);
+
+        // Once adapted, a genuine in-print partial clog (`2.0x` layer baseline + elevated `iq = 0.72 A`) still auto-derates!
+        let _ = mon.evaluate_observation(22.0, q, q, Some(-3_170_618.0 - 2.0 * f_layer), Some(-0.72));
+        let d_clog =
+            mon.evaluate_observation(24.0, q, q, Some(-3_170_618.0 - 2.0 * f_layer), Some(-0.74));
+        assert!(
+            matches!(d_clog, ExtrusionHealthDecision::DerateMaxFlow { .. }),
+            "expected DerateMaxFlow on genuine in-print clog after layer-squeeze adaptation, got {d_clog:?}"
+        );
+    }
+
+    #[test]
     fn mechanical_health_evaluates_belt_skew_foc_friction_damped_shaper_and_freshness() {
         let dir = temp_test_dir("mech_health");
         let store = dir.join("hark_mech_health.json");
@@ -7791,5 +8873,137 @@ mod tests {
         assert!(bad_rep.resonance_drift_warning);
         assert_eq!(bad_rep.applied_freq_x_hz, None, "harmonic mis-lock must not apply");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn print_model_report_recovers_power_law_encoder_droop_tare_slope_and_corexy_bands() {
+        let mut mon = ExtrusionHealthMonitor::default();
+        mon.rest_raw_counts = Some(-10_000.0);
+        mon.force_polarity = -1.0;
+        mon.noise_counts = 120.0;
+        mon.pa_exponent = 0.78;
+        mon.iq_rest_a = 0.08;
+        mon.on_print_state(true);
+
+        let true_n = 0.76_f64;
+        for step in 0..24 {
+            let pt = 10.0 + (step as f64) * 2.0;
+            let z = 2.0 + (step as f64) * 2.0;
+            // Alternate 6 zero-flow travels across rising chamber temperature (26..36 C) and 18 steady flows (4..24 mm^3/s)
+            if step % 4 == 0 {
+                let tc = 26.0 + (step as f64) * 0.5;
+                let fan = if step >= 12 { 1.0 } else { 0.0 };
+                let raw = -10_000.0 - 150.0 * (tc - 26.0) + if fan > 0.5 { 400.0 } else { 0.0 };
+                let _ = mon.evaluate_observation(pt, 0.0, 0.0, Some(raw), Some(0.08));
+                let ctx = PrintTelemetryContext {
+                    x_mm: 175.0,
+                    y_mm: 175.0,
+                    z_mm: z,
+                    layer: Some((step + 1) as u32),
+                    nozzle_temp_c: 220.0,
+                    nozzle_target_c: 220.0,
+                    heater_pwm: 0.32,
+                    ff_pwm: 0.045 * fan,
+                    chamber_temp_c: Some(tc),
+                    part_fan_speed: fan,
+                    z_taper_start_mm: 20.0,
+                    ..PrintTelemetryContext::default()
+                };
+                mon.record_print_telemetry(pt, 0.0, 0.0, Some(raw), Some(0.08), &ctx);
+            } else {
+                let q = 4.0 + ((step % 7) as f64) * 3.2; // 4.0 .. 23.2 mm^3/s
+                let net_iq = 0.025 * q.powf(true_n);
+                let iq_e = 0.08 + net_iq;
+                let force = 2200.0 * q.powf(true_n);
+                let raw = mon.rest_raw_counts.unwrap() - force; // force_polarity = -1
+                let spd_e = 12.0 * q * (1.0 - 0.0005 * q);
+                let _ = mon.evaluate_observation(pt, q, q, Some(raw), Some(iq_e));
+                let is_high_z = z >= 20.0;
+                let ctx = PrintTelemetryContext {
+                    x_mm: 172.0,
+                    y_mm: 178.0,
+                    z_mm: z,
+                    layer: Some((step + 1) as u32),
+                    nozzle_temp_c: 219.8,
+                    nozzle_target_c: 220.0,
+                    heater_pwm: 0.45,
+                    ff_pwm: 0.14,
+                    chamber_temp_c: Some(30.0),
+                    part_fan_speed: 1.0,
+                    speed_e_raw: Some(spd_e),
+                    iq_x_a: Some(if is_high_z { 0.36 } else { 0.52 }),
+                    iq_y_a: Some(if is_high_z { 0.35 } else { 0.50 }),
+                    temp_x_c: Some(46.5),
+                    temp_y_c: Some(47.0),
+                    temp_e_c: Some(52.0),
+                    eff_accel_mm_s2: Some(if is_high_z { 9500.0 } else { 12000.0 }),
+                    z_taper_start_mm: 20.0,
+                };
+                mon.record_print_telemetry(pt, q, q, Some(raw), Some(iq_e), &ctx);
+            }
+        }
+
+        let rep = mon.build_model_report("benchy_test.gcode", None, None);
+        let iq_fit = rep.motor_iq_power_law.as_ref().expect("iq power law fit");
+        assert!((iq_fit.exponent_n - true_n).abs() < 0.03, "iq_fit={iq_fit:?}");
+        assert!(iq_fit.r2 > 0.98);
+        let f_fit = rep.nozzle_force_power_law.as_ref().expect("force power law fit");
+        assert!((f_fit.exponent_n - true_n).abs() < 0.05, "f_fit={f_fit:?}");
+        assert!(rep.encoder_droop_per_mm3_s.unwrap() > 0.0003);
+        assert!(rep.tare_slope_counts_per_c.is_some());
+        assert!(rep.corexy_high_z_tapered.rms_iq_x_a < rep.corexy_low_z.rms_iq_x_a);
+        assert_eq!(mon.top_layer_centroid(), Some((172.0, 178.0)));
+
+        let tmp_log = std::env::temp_dir().join("k2_test_print_model_telemetry.jsonl");
+        let _ = fs::remove_file(&tmp_log);
+        mon.flush_model_report_jsonl(&rep, &tmp_log, 1_700_000_000)
+            .expect("flush jsonl");
+        let txt = fs::read_to_string(&tmp_log).unwrap();
+        assert!(txt.contains("benchy_test.gcode"));
+        let _ = fs::remove_file(&tmp_log);
+    }
+
+    #[test]
+    fn post_print_top_surface_audit_scores_fused_vs_gapped_tracks_and_chimney_ring() {
+        let w = 320usize;
+        let h = 240usize;
+        // 1. Well-fused illuminated chimney ring on dark out-of-focus background
+        let mut fused = RgbImage::new(w, h, [0, 0, 0]);
+        for y in 0..h {
+            for x in 0..w {
+                let dx = (x as f64) - 160.0;
+                let dy = (y as f64) - 120.0;
+                let r = dx.hypot(dy);
+                let v = if (24.0..=68.0).contains(&r) {
+                    (195.0 + 6.0 * ((x as f64) * 0.4).sin()).round() as u8
+                } else if (70.0..=115.0).contains(&r) {
+                    // Simulate 6 mm-lower stepped cabin roof (dimmer by inverse-square law with shingle steps)
+                    if (x % 18) < 4 { 75u8 } else { 125u8 }
+                } else {
+                    12u8
+                };
+                fused.set(x, y, [v, v, v]);
+            }
+        }
+        let res_ok =
+            analyze_post_print_top_surface(&fused, 175.0, 175.0, 48.0, 60.0, "/tmp/fused.jpg");
+        assert!(res_ok.ok, "res_ok={res_ok:?}");
+        assert_eq!(res_ok.verdict, "well_fused");
+        assert!(res_ok.fusion_score > 0.88, "fusion={}", res_ok.fusion_score);
+
+        // 2. Under-extruded surface with periodic deep dark inter-track trenches
+        let mut gapped = RgbImage::new(w, h, [0, 0, 0]);
+        for y in 0..h {
+            for x in 0..w {
+                let is_gap = (y % 14) < 3;
+                let v = if is_gap { 45u8 } else { 170u8 };
+                gapped.set(x, y, [v, v, v]);
+            }
+        }
+        let res_gap =
+            analyze_post_print_top_surface(&gapped, 175.0, 175.0, 48.0, 60.0, "/tmp/gap.jpg");
+        assert!(res_gap.ok);
+        assert_eq!(res_gap.verdict, "under_extruded_gaps");
+        assert!(res_gap.dark_gap_fraction >= 0.12);
     }
 }

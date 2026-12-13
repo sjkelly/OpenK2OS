@@ -412,6 +412,17 @@ fn is_config_crc_mismatch_error(err: &str) -> bool {
     err.to_ascii_lowercase().contains("config crc mismatch")
 }
 
+/// True when an MCU remained powered across a warm Linux OS reboot and its host-heartbeat
+/// digital-out / timer scheduling watchdog expired while U-Boot and the kernel were booting
+/// (excluding physical safety faults such as `ADC out of range`).
+fn is_warm_boot_watchdog_shutdown_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("is shutdown:")
+        && (lower.contains("missed scheduling of next ")
+            || lower.contains("rescheduled timer in the past")
+            || lower.contains("stepper too far in past"))
+}
+
 struct UdsThreadGuard {
     waker: ReactorWaker,
     join: Option<JoinHandle<()>>,
@@ -485,6 +496,7 @@ fn run_klippy_internal(
         // On warm-reboot `ConfigCrcMismatch` (`check_restart_on_crc_mismatch`), reset ALL connected
         // MCUs via `shutdown_hardware(true)` (`force_reset_all()`) and either exit `0` for `k2init`
         // supervisor respawn (`is_supervisor_daemon`) or retry once in-process (`spawn_klippy_runtime`).
+        static COLD_WATCHDOG_CLEARED: AtomicBool = AtomicBool::new(false);
         let mut hw_result = host.assemble_hardware();
         if let Err(ref hw_err) = hw_result {
             if is_config_crc_mismatch_error(hw_err) {
@@ -500,7 +512,22 @@ fn run_klippy_internal(
                 if is_supervisor_daemon {
                     return Ok(InitOutcome::ExitForFirmwareRestart(log_file));
                 }
-                thread::sleep(std::time::Duration::from_millis(30));
+                thread::sleep(std::time::Duration::from_millis(120));
+                hw_result = host.assemble_hardware();
+            } else if host.failed_registry_has_real_uart()
+                && is_warm_boot_watchdog_shutdown_error(hw_err)
+                && !COLD_WATCHDOG_CLEARED.swap(true, Ordering::AcqRel)
+            {
+                write_log_line(
+                    &log_file,
+                    opts.verbose,
+                    &format!(
+                        "Warm-boot MCU watchdog shutdown on cold start ({}); resetting all MCUs in-process",
+                        hw_err
+                    ),
+                );
+                host.shutdown_hardware(true);
+                thread::sleep(std::time::Duration::from_millis(150));
                 hw_result = host.assemble_hardware();
             }
         }
@@ -1215,27 +1242,31 @@ fn run_unified_supervisor(
 
         if cfg_ok {
             let mut hw_result = host.assemble_hardware();
-            if let Err(ref hw_err) = hw_result {
-                if is_config_crc_mismatch_error(hw_err) {
-                    write_log_line(
-                        &log_file,
-                        opts.cli.verbose,
-                        &format!(
-                            "Config CRC mismatch on warm boot ({hw_err}); resetting MCUs in-process"
-                        ),
-                    );
-                    host.shutdown_hardware(true);
-                    thread::sleep(Duration::from_millis(30));
-                    hw_result = host.assemble_hardware();
-                }
-            } else if next_epoch == 1 && host.has_real_uart_attached_existing_config() {
-                write_log_line(
-                    &log_file,
-                    opts.cli.verbose,
-                    "Warm MCU state detected on epoch-1 cold process boot; resetting MCUs for clean hardware sync",
-                );
+            for _ in 0..2 {
+                let retry_reason = match hw_result {
+                    Err(ref hw_err) if is_config_crc_mismatch_error(hw_err) => Some(format!(
+                        "Config CRC mismatch on warm boot ({hw_err}); resetting MCUs in-process"
+                    )),
+                    Err(ref hw_err)
+                        if next_epoch == 1
+                            && host.failed_registry_has_real_uart()
+                            && is_warm_boot_watchdog_shutdown_error(hw_err) =>
+                    {
+                        Some(format!(
+                            "Warm-boot MCU watchdog shutdown on epoch-1 ({hw_err}); resetting MCUs in-process"
+                        ))
+                    }
+                    Ok(()) if next_epoch == 1 && host.has_real_uart_attached_existing_config() => {
+                        Some("Warm MCU state detected on epoch-1 cold process boot; resetting MCUs for clean hardware sync".to_string())
+                    }
+                    _ => None,
+                };
+                let Some(msg) = retry_reason else {
+                    break;
+                };
+                write_log_line(&log_file, opts.cli.verbose, &msg);
                 host.shutdown_hardware(true);
-                thread::sleep(Duration::from_millis(30));
+                thread::sleep(Duration::from_millis(200));
                 hw_result = host.assemble_hardware();
             }
             match hw_result {
@@ -1717,5 +1748,21 @@ mod tests {
 
         handle.shutdown();
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn warm_boot_watchdog_shutdown_classifier_accepts_digital_out_watchdog_and_rejects_adc_fault() {
+        assert!(is_warm_boot_watchdog_shutdown_error(
+            "MCU 'mcu' is shutdown: Missed scheduling of next digital out event"
+        ));
+        assert!(is_warm_boot_watchdog_shutdown_error(
+            "MCU 'nozzle_mcu' is shutdown: Rescheduled timer in the past"
+        ));
+        assert!(!is_warm_boot_watchdog_shutdown_error(
+            "MCU 'nozzle_mcu' is shutdown: ADC out of range"
+        ));
+        assert!(!is_warm_boot_watchdog_shutdown_error(
+            "MCU 'mcu' is shutdown: Command request"
+        ));
     }
 }

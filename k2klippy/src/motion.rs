@@ -1925,7 +1925,7 @@ impl Toolhead {
     }
 
     pub fn set_flow_droop(&mut self, beta: f64) -> Result<(), McuError> {
-        self.flush_lookahead(false)?;
+        self.flush_step_generation()?;
         let clean_beta = if beta.is_finite() {
             beta.clamp(-1.0e-3, 5.0e-3)
         } else {
@@ -1943,7 +1943,7 @@ impl Toolhead {
     }
 
     pub fn load_bed_mesh_profile(&mut self, profile: BedMeshProfile) -> Result<(), McuError> {
-        self.flush_lookahead(false)?;
+        self.flush_step_generation()?;
         self.bed_mesh.load_profile(profile)?;
         self.sync_engine_config();
         Ok(())
@@ -2148,14 +2148,8 @@ impl Toolhead {
     }
 
     pub fn get_last_move_time(&mut self) -> Result<f64, McuError> {
-        self.flush_lookahead(false)?;
-        let min_pt = self.prime_min_print_time();
-        let mut st = self.get_engine_state();
-        if min_pt > st.print_time {
-            st.print_time = min_pt;
-            self.set_engine_state(&st);
-        }
-        Ok(st.print_time)
+        self.flush_step_generation()?;
+        Ok(self.get_engine_state().print_time)
     }
 
     pub fn dwell(&mut self, delay: f64) -> Result<f64, McuError> {
@@ -2318,15 +2312,13 @@ impl Toolhead {
         let est_pt = self.primary_mcu.estimated_print_time(get_monotonic());
 
         if st.special_queuing_state_active != 0 {
-            if is_idle_tick {
-                if ring_n > 0 {
-                    self.flush_lookahead(false)?;
-                }
-                let want_flush = (est_pt + 1.000).min(self.need_flush_time);
-                let want_sg = (est_pt + 1.250).min(self.need_step_gen_time);
-                if want_flush > self.last_flush_time || want_sg > self.last_step_gen_time {
-                    self.advance_flush_time(want_flush, want_sg)?;
-                }
+            if is_idle_tick && ring_n > 0 {
+                self.flush_lookahead(false)?;
+            }
+            let want_flush = (est_pt + 1.000).min(self.need_flush_time);
+            let want_sg = (est_pt + 1.250).min(self.need_step_gen_time);
+            if want_flush > self.last_flush_time || want_sg > self.last_step_gen_time {
+                self.advance_flush_time(want_flush, want_sg)?;
             }
             return Ok(());
         }

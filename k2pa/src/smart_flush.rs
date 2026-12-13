@@ -87,11 +87,11 @@ pub fn plan_staircase_flush(cfg: &StaircasePlanConfig) -> StaircaseFlushPlan {
     ];
 
     // Fixed fractions of `total_flush` summing strictly to `1.000000`:
-    //   anchor: 0.04, 4 x (pulse + dwell_return):
-    //   p1=0.14, d1=0.015, p2=0.20, d2=0.015, p3=0.26, d3=0.015, p4=0.30, d4=0.015
-    //   0.04 + (0.14 + 0.20 + 0.26 + 0.30) + 4 * 0.015 = 0.04 + 0.90 + 0.06 = 1.00!
-    let anchor_len = pre + 0.04 * total_flush;
-    let pulse_fracs = [0.14, 0.20, 0.26, 0.30];
+    //   anchor: 0.12 (15.8 mm with PRE=5, refilling ~14 mm post-wipe/M109 ooze cavity before pulse_1),
+    //   p1=0.14, d1=0.015, p2=0.20, d2=0.015, p3=0.22, d3=0.015, p4=0.26, d4=0.015
+    //   0.12 + (0.14 + 0.20 + 0.22 + 0.26) + 4 * 0.015 = 0.12 + 0.82 + 0.06 = 1.00!
+    let anchor_len = pre + 0.12 * total_flush;
+    let pulse_fracs = [0.14, 0.20, 0.22, 0.26];
     let dwell_len = 0.015 * total_flush;
 
     let mut segments = Vec::with_capacity(9);
@@ -414,6 +414,7 @@ pub fn analyze_staircase_flush(input: &StaircaseAnalyzeInput) -> StaircaseRheolo
     let noise_floor = noise_sd.max(1.0);
     let mut summaries = Vec::with_capacity(input.windows.len());
     let mut fit_points: Vec<(f64, f64)> = Vec::new(); // (Q, steady_force)
+    let mut has_low_anchor = false;
     let mut tau_lows: Vec<f64> = Vec::new();
     let mut tau_highs: Vec<f64> = Vec::new();
     let mut total_pops = 0usize;
@@ -575,8 +576,9 @@ pub fn analyze_staircase_flush(input: &StaircaseAnalyzeInput) -> StaircaseRheolo
                 prev_steady_force = steady_force;
             }
         } else {
-            if steady_force > 1.8 * noise_floor && fit_points.is_empty() {
+            if steady_force > 1.8 * noise_floor && !has_low_anchor {
                 fit_points.push((win.flow_mm3_s, steady_force));
+                has_low_anchor = true;
             }
             prev_steady_force = steady_force.max(0.0);
             if prev_clean_q == 0.0 {
@@ -596,6 +598,7 @@ pub fn analyze_staircase_flush(input: &StaircaseAnalyzeInput) -> StaircaseRheolo
         });
     }
 
+    fit_points.sort_by(|a, b| a.0.total_cmp(&b.0));
     if fit_points.len() < 2 {
         return fail(format!(
             "need at least 2 clean force plateaus to fit rheology (got {})",
@@ -655,13 +658,26 @@ pub fn analyze_staircase_flush(input: &StaircaseAnalyzeInput) -> StaircaseRheolo
     // laminar fully-molten subset (`Q <= 20 mm^3/s`) for shear-thinning `n` and detect the
     // cold-core knee where F(Q) exceeds laminar `K * Q^n` by > 35%.
     let mut cold_core_knee: Option<f64> = None;
-    let laminar_pts: Vec<(f64, f64)> = fit_points
+    let mut laminar_pts: Vec<(f64, f64)> = fit_points
         .iter()
         .copied()
         .filter(|&(q, _)| q <= 20.0)
         .collect();
     if laminar_pts.len() >= 2 {
-        if let Some((lam_ln_k, lam_n, lam_r2)) = fit_log_log(&laminar_pts) {
+        if let Some((mut lam_ln_k, mut lam_n, mut lam_r2)) = fit_log_log(&laminar_pts) {
+            // Right after a cold-to-hot `M109`, unmelted core can already bend `pulse_2` (`~19 mm^3/s`)
+            // super-linearly (`lam_n > 1.15`). Refine on the lowest-flow pair (`Q <= 14 mm^3/s`) when available.
+            if lam_n > 1.15 && laminar_pts.len() >= 3 {
+                let sub_low = &laminar_pts[..2];
+                if let Some((sub_ln_k, sub_n, sub_r2)) = fit_log_log(sub_low) {
+                    if sub_r2 >= 0.70 && sub_n <= lam_n {
+                        laminar_pts.truncate(2);
+                        lam_ln_k = sub_ln_k;
+                        lam_n = sub_n;
+                        lam_r2 = sub_r2;
+                    }
+                }
+            }
             if lam_r2 >= 0.70 {
                 let lam_k = lam_ln_k.exp();
                 let lam_exp = lam_n.clamp(0.45, 1.0);
@@ -676,16 +692,19 @@ pub fn analyze_staircase_flush(input: &StaircaseAnalyzeInput) -> StaircaseRheolo
                     }
                 }
                 let anchored_k = if sw > 0.0 { sk / sw } else { lam_k };
-                let mut sorted_fp = fit_points.clone();
-                sorted_fp.sort_by(|a, b| a.0.total_cmp(&b.0));
+                let max_lam_q = laminar_pts
+                    .iter()
+                    .map(|p| p.0)
+                    .fold(14.0_f64, f64::min)
+                    .max(10.0);
                 const COLD_CORE_EXCESS_THRESH: f64 = 0.35;
                 let mut prev_pt: Option<(f64, f64)> = None;
-                for (idx, &(q, f)) in sorted_fp.iter().enumerate() {
+                for (idx, &(q, f)) in fit_points.iter().enumerate() {
                     let f_pred = (anchored_k * q.powf(lam_exp)).max(noise_floor);
                     let excess = (f - f_pred) / f_pred;
-                    if q > 14.0 && excess > COLD_CORE_EXCESS_THRESH {
-                        let confirmed = idx + 1 >= sorted_fp.len() || {
-                            let (qn, fn_next) = sorted_fp[idx + 1];
+                    if q > max_lam_q && excess > COLD_CORE_EXCESS_THRESH {
+                        let confirmed = idx + 1 >= fit_points.len() || {
+                            let (qn, fn_next) = fit_points[idx + 1];
                             let fp_next = (anchored_k * qn.powf(lam_exp)).max(noise_floor);
                             (fn_next - fp_next) / fp_next > COLD_CORE_EXCESS_THRESH
                         };
@@ -710,7 +729,7 @@ pub fn analyze_staircase_flush(input: &StaircaseAnalyzeInput) -> StaircaseRheolo
                 if raw_n > 1.05 || cold_core_knee.is_some() {
                     ln_k_fit = anchored_k.max(1.0e-6).ln();
                     raw_n = lam_n;
-                    r2 = r2.max(lam_r2);
+                    r2 = lam_r2;
                 }
             }
         }
@@ -1099,5 +1118,80 @@ mod tests {
         );
         assert!((res.pa_exponent - true_n).abs() < 0.06);
         assert!((res.force_k_counts - k_scale).abs() / k_scale < 0.15);
+    }
+
+    #[test]
+    fn staircase_solver_recovers_laminar_sub_knee_fit_when_cold_core_starts_below_20() {
+        // Reproduces live K2 Plus post-M109 0.8mm PLA trace where `base_anchor` was still
+        // refilling ooze (`665 <= 1.8 * noise`), `return_1@3.6` (`1499`) + `pulse_1@10.7` (`4265`)
+        // were laminar, and cold-core super-linear bend already started by `pulse_2@19.2` (`21476`).
+        let cfg = StaircasePlanConfig {
+            nozzle_diameter_mm: 0.8,
+            ..StaircasePlanConfig::default()
+        };
+        let plan = plan_staircase_flush(&cfg);
+        let mut windows = Vec::new();
+        let mut t_cur = 1.0_f64;
+        for seg in &plan.segments {
+            windows.push(StaircaseStepWindow {
+                label: seg.label.clone(),
+                flow_mm3_s: seg.flow_mm3_s,
+                t_start: t_cur,
+                t_end: t_cur + seg.duration_s,
+                is_step_pulse: seg.is_step_pulse,
+            });
+            t_cur += seg.duration_s;
+        }
+        let target_by_label = |lbl: &str| -> f64 {
+            match lbl {
+                "base_anchor" => 665.0,
+                "pulse_1" => 4_265.0,
+                "return_1" => 1_499.0,
+                "pulse_2" => 21_476.0,
+                "return_2" => 5_811.0,
+                "pulse_3" => 71_634.0,
+                "return_3" => 9_879.0,
+                "pulse_4" => 149_004.0,
+                "return_4" => 22_039.0,
+                _ => 0.0,
+            }
+        };
+        let rest_base = -3_157_000.0_f64;
+        let mut samples = Vec::new();
+        let mut t = 0.2_f64;
+        while t <= t_cur + 1.0 {
+            let mut f = 0.0_f64;
+            for w in &windows {
+                if t >= w.t_start && t <= w.t_end {
+                    f = target_by_label(&w.label);
+                    break;
+                }
+            }
+            let noise = ((t * 151.0).sin()) * 520.0;
+            samples.push((t, rest_base - f + noise));
+            t += 0.005;
+        }
+        let res = analyze_staircase_flush(&StaircaseAnalyzeInput {
+            samples,
+            windows,
+            rest_before: Some((0.25, 0.90)),
+            rest_after: Some((t_cur + 0.60, t_cur + 0.94)),
+            filament_area_mm2: cfg.filament_area_mm2,
+            ref_flow_mm3_s: 4.8,
+        });
+        assert!(res.ok, "expected sub-knee laminar solve to succeed, got {:?}", res.reason);
+        assert!(
+            (0.45..=1.0).contains(&res.pa_exponent),
+            "expected clamped laminar exponent in [0.45, 1.0], got {}",
+            res.pa_exponent
+        );
+        let knee = res
+            .cold_core_knee_mm3_s
+            .expect("expected cold_core_knee_mm3_s below 20 mm^3/s");
+        assert!(
+            (10.5..=19.5).contains(&knee),
+            "expected early cold-core knee in [10.5, 19.5], got {knee}"
+        );
+        assert!(res.force_k_counts > 300.0 && res.force_k_counts < 1200.0);
     }
 }

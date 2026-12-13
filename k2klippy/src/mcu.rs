@@ -4173,29 +4173,37 @@ impl VerifyHeater {
     }
 }
 
-/// Predictive volumetric-flow thermal feedforward configuration for hotend heaters (`[extruder]`).
+/// Predictive volumetric-flow + part-fan convective thermal feedforward configuration for hotend heaters (`[extruder]`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HeaterFlowFeedforwardConfig {
     /// PWM duty fraction added per `1.0 mm^3/s` of scheduled volumetric flow at `ref_delta_temp_c`
     /// (`195 K` = `220 C - 25 C`). For a ~65 W ceramic hotend melting polymer (`~0.0022 J/(mm^3*K)`),
     /// `0.0065` supplies `~10.6 W` (`16.25%` PWM) immediately ahead of a `25 mm^3/s` burst.
-    /// `0.0` disables feedforward.
+    /// `0.0` disables flow feedforward.
     pub gain_pwm_per_mm3_s: f64,
+    /// PWM duty fraction added at `100%` part-cooling fan (`s_fan = 1.0`) at `ref_delta_temp_c`
+    /// (`195 K` = `220 C - 25 C`). Compensates convective heat loss (`~2.9 W` = `0.045` PWM) across
+    /// the nozzle tip and silicone sock when `M106` ramps up.
+    pub fan_gain_pwm: f64,
     /// Lookahead prediction horizon ahead of `estimated_print_time` (seconds, default `1.2`).
     pub lead_time_s: f64,
     /// Integration window width around `t + lead_time_s` (seconds, default `0.8`).
     pub window_s: f64,
     /// Maximum PWM fraction added by feedforward alone (default `0.35`).
     pub max_pwm_boost: f64,
+    /// Online adaptation of `(gain_pwm_per_mm3_s, fan_gain_pwm)` within `[0.5x .. 1.8x]` base bounds.
+    pub adaptive: bool,
 }
 
 impl Default for HeaterFlowFeedforwardConfig {
     fn default() -> Self {
         Self {
             gain_pwm_per_mm3_s: 0.0,
+            fan_gain_pwm: 0.0,
             lead_time_s: 1.2,
             window_s: 0.8,
             max_pwm_boost: 0.35,
+            adaptive: false,
         }
     }
 }
@@ -4204,13 +4212,15 @@ impl HeaterFlowFeedforwardConfig {
     pub fn for_k2_extruder_default() -> Self {
         Self {
             gain_pwm_per_mm3_s: 0.0065,
+            fan_gain_pwm: 0.045,
             lead_time_s: 1.2,
             window_s: 0.8,
             max_pwm_boost: 0.35,
+            adaptive: true,
         }
     }
 
-    /// Compute temperature-scaled & overshoot-tapered feedforward PWM boost in `[0, max_power]`.
+    /// Compute temperature-scaled & overshoot-tapered flow-only feedforward PWM boost in `[0, max_power]`.
     pub fn compute_pwm_boost(
         &self,
         predicted_flow_mm3_s: f64,
@@ -4218,11 +4228,43 @@ impl HeaterFlowFeedforwardConfig {
         target_temp: f64,
         max_power: f64,
     ) -> f64 {
-        if self.gain_pwm_per_mm3_s <= 0.0
-            || target_temp <= AMBIENT_TEMP + 10.0
-            || !predicted_flow_mm3_s.is_finite()
-            || predicted_flow_mm3_s <= 0.05
+        self.compute_pwm_boost_with_fan(
+            predicted_flow_mm3_s,
+            0.0,
+            current_temp,
+            target_temp,
+            max_power,
+        )
+    }
+
+    /// Compute temperature-scaled & overshoot-tapered combined volumetric-flow + part-fan
+    /// convective feedforward PWM boost in `[0, max_power]`.
+    pub fn compute_pwm_boost_with_fan(
+        &self,
+        predicted_flow_mm3_s: f64,
+        part_fan_speed: f64,
+        current_temp: f64,
+        target_temp: f64,
+        max_power: f64,
+    ) -> f64 {
+        if target_temp <= AMBIENT_TEMP + 10.0 {
+            return 0.0;
+        }
+        let q = if self.gain_pwm_per_mm3_s > 0.0
+            && predicted_flow_mm3_s.is_finite()
+            && predicted_flow_mm3_s > 0.05
         {
+            predicted_flow_mm3_s
+        } else {
+            0.0
+        };
+        let fan = if self.fan_gain_pwm > 0.0 && part_fan_speed.is_finite() && part_fan_speed > 0.02
+        {
+            part_fan_speed.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if q <= 0.0 && fan <= 0.0 {
             return 0.0;
         }
         // Taper to 0 between `target + 0.5 C` and `target + 2.0 C` so feedforward can never
@@ -4237,8 +4279,93 @@ impl HeaterFlowFeedforwardConfig {
             ((2.0 - overshoot_c) / 1.5).clamp(0.0, 1.0)
         };
         let dt_scale = ((target_temp - AMBIENT_TEMP) / 195.0).clamp(0.35, 1.85);
-        let raw = self.gain_pwm_per_mm3_s * predicted_flow_mm3_s * dt_scale * taper;
+        let raw = (self.gain_pwm_per_mm3_s * q + self.fan_gain_pwm * fan) * dt_scale * taper;
         raw.clamp(0.0, self.max_pwm_boost.min(max_power).max(0.0))
+    }
+}
+
+/// Read-only snapshot of `10 Hz` in-print hotend energy-balance & feedforward performance.
+#[derive(Debug, Clone, Copy, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct HeaterThermalModelSnapshot {
+    pub sample_count: u64,
+    pub base_flow_gain: f64,
+    pub active_flow_gain: f64,
+    pub base_fan_gain: f64,
+    pub active_fan_gain: f64,
+    pub adaptive: bool,
+    pub mean_err_c: f64,
+    pub rms_err_c: f64,
+    pub max_droop_c: f64,
+    pub max_overshoot_c: f64,
+    pub low_fan_mean_err_c: Option<f64>,
+    pub high_fan_mean_err_c: Option<f64>,
+    pub high_flow_mean_err_c: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct HeaterThermalModelTracker {
+    base_flow_gain: f64,
+    base_fan_gain: f64,
+    tracked_target_c: f64,
+    settled_at_target: bool,
+    sample_count: u64,
+    sum_err_c: f64,
+    sum_sq_err_c2: f64,
+    max_droop_c: f64,
+    max_overshoot_c: f64,
+    low_fan_err_sum: f64,
+    low_fan_count: u64,
+    high_fan_err_sum: f64,
+    high_fan_count: u64,
+    high_flow_err_sum: f64,
+    high_flow_count: u64,
+}
+
+impl HeaterThermalModelTracker {
+    fn reset_counters(&mut self) {
+        self.settled_at_target = false;
+        self.sample_count = 0;
+        self.sum_err_c = 0.0;
+        self.sum_sq_err_c2 = 0.0;
+        self.max_droop_c = 0.0;
+        self.max_overshoot_c = 0.0;
+        self.low_fan_err_sum = 0.0;
+        self.low_fan_count = 0;
+        self.high_fan_err_sum = 0.0;
+        self.high_fan_count = 0;
+        self.high_flow_err_sum = 0.0;
+        self.high_flow_count = 0;
+    }
+
+    fn snapshot(&self, ff: &HeaterFlowFeedforwardConfig) -> HeaterThermalModelSnapshot {
+        let n = self.sample_count;
+        let (mean_err, rms_err) = if n > 0 {
+            let nf = n as f64;
+            (self.sum_err_c / nf, (self.sum_sq_err_c2 / nf).sqrt())
+        } else {
+            (0.0, 0.0)
+        };
+        HeaterThermalModelSnapshot {
+            sample_count: n,
+            base_flow_gain: self.base_flow_gain,
+            active_flow_gain: ff.gain_pwm_per_mm3_s,
+            base_fan_gain: self.base_fan_gain,
+            active_fan_gain: ff.fan_gain_pwm,
+            adaptive: ff.adaptive,
+            mean_err_c: (mean_err * 1000.0).round() / 1000.0,
+            rms_err_c: (rms_err * 1000.0).round() / 1000.0,
+            max_droop_c: (self.max_droop_c * 1000.0).round() / 1000.0,
+            max_overshoot_c: (self.max_overshoot_c * 1000.0).round() / 1000.0,
+            low_fan_mean_err_c: (self.low_fan_count >= 5).then(|| {
+                ((self.low_fan_err_sum / (self.low_fan_count as f64)) * 1000.0).round() / 1000.0
+            }),
+            high_fan_mean_err_c: (self.high_fan_count >= 5).then(|| {
+                ((self.high_fan_err_sum / (self.high_fan_count as f64)) * 1000.0).round() / 1000.0
+            }),
+            high_flow_mean_err_c: (self.high_flow_count >= 5).then(|| {
+                ((self.high_flow_err_sum / (self.high_flow_count as f64)) * 1000.0).round() / 1000.0
+            }),
+        }
     }
 }
 
@@ -4253,6 +4380,7 @@ struct HeaterState {
     control: HeaterControl,
     verify: Option<VerifyHeater>,
     flow_ff: HeaterFlowFeedforwardConfig,
+    thermal_tracker: HeaterThermalModelTracker,
 }
 
 /// Complete closed-loop heater (`extruder`, `heater_bed`, `heater_generic` chamber PTC).
@@ -4272,6 +4400,7 @@ pub struct Heater {
     fan_listeners: Mutex<Vec<Arc<dyn Fn() + Send + Sync>>>,
     predicted_flow_bits: AtomicU64,
     current_flow_bits: AtomicU64,
+    part_fan_speed_bits: AtomicU64,
     last_ff_pwm_bits: AtomicU64,
 }
 
@@ -4315,22 +4444,31 @@ impl Heater {
                 control,
                 verify,
                 flow_ff: HeaterFlowFeedforwardConfig::default(),
+                thermal_tracker: HeaterThermalModelTracker::default(),
             }),
             fan_listeners: Mutex::new(Vec::new()),
             predicted_flow_bits: AtomicU64::new(0.0_f64.to_bits()),
             current_flow_bits: AtomicU64::new(0.0_f64.to_bits()),
+            part_fan_speed_bits: AtomicU64::new(0.0_f64.to_bits()),
             last_ff_pwm_bits: AtomicU64::new(0.0_f64.to_bits()),
         })
     }
 
     pub fn set_flow_feedforward_config(&self, cfg: HeaterFlowFeedforwardConfig) {
         let mut st = self.state.lock().unwrap();
+        let flow_g = if cfg.gain_pwm_per_mm3_s.is_finite() {
+            cfg.gain_pwm_per_mm3_s.clamp(0.0, 0.10)
+        } else {
+            0.0
+        };
+        let fan_g = if cfg.fan_gain_pwm.is_finite() {
+            cfg.fan_gain_pwm.clamp(0.0, 0.25)
+        } else {
+            0.0
+        };
         st.flow_ff = HeaterFlowFeedforwardConfig {
-            gain_pwm_per_mm3_s: if cfg.gain_pwm_per_mm3_s.is_finite() {
-                cfg.gain_pwm_per_mm3_s.clamp(0.0, 0.10)
-            } else {
-                0.0
-            },
+            gain_pwm_per_mm3_s: flow_g,
+            fan_gain_pwm: fan_g,
             lead_time_s: if cfg.lead_time_s.is_finite() {
                 cfg.lead_time_s.clamp(0.0, 5.0)
             } else {
@@ -4346,14 +4484,27 @@ impl Heater {
             } else {
                 0.35
             },
+            adaptive: cfg.adaptive,
         };
-        if st.flow_ff.gain_pwm_per_mm3_s <= 0.0 {
+        st.thermal_tracker.base_flow_gain = flow_g;
+        st.thermal_tracker.base_fan_gain = fan_g;
+        if st.flow_ff.gain_pwm_per_mm3_s <= 0.0 && st.flow_ff.fan_gain_pwm <= 0.0 {
             self.last_ff_pwm_bits.store(0.0_f64.to_bits(), Ordering::Relaxed);
         }
     }
 
     pub fn flow_feedforward_config(&self) -> HeaterFlowFeedforwardConfig {
         self.state.lock().unwrap().flow_ff
+    }
+
+    pub fn reset_thermal_model_stats(&self) {
+        let mut st = self.state.lock().unwrap();
+        st.thermal_tracker.reset_counters();
+    }
+
+    pub fn thermal_model_snapshot(&self) -> HeaterThermalModelSnapshot {
+        let st = self.state.lock().unwrap();
+        st.thermal_tracker.snapshot(&st.flow_ff)
     }
 
     /// Lock-free update of lookahead-predicted and instantaneous volumetric flow (`mm^3/s`)
@@ -4374,6 +4525,24 @@ impl Heater {
         self.predicted_flow_bits.store(pq.to_bits(), Ordering::Relaxed);
     }
 
+    /// Lock-free update of instantaneous/predicted volumetric flow (`mm^3/s`) AND active
+    /// part-cooling fan duty (`[0.0, 1.0]`) from the main motion thread (`CPU1`).
+    #[inline]
+    pub fn set_thermal_load_telemetry(
+        &self,
+        current_q_mm3_s: f64,
+        predicted_q_mm3_s: f64,
+        part_fan_speed: f64,
+    ) {
+        self.set_volumetric_flow_telemetry(current_q_mm3_s, predicted_q_mm3_s);
+        let fs = if part_fan_speed.is_finite() {
+            part_fan_speed.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.part_fan_speed_bits.store(fs.to_bits(), Ordering::Relaxed);
+    }
+
     /// Return `(current_flow_mm3_s, predicted_flow_mm3_s, last_feedforward_pwm)`.
     #[inline]
     pub fn volumetric_flow_telemetry(&self) -> (f64, f64, f64) {
@@ -4382,6 +4551,11 @@ impl Heater {
             f64::from_bits(self.predicted_flow_bits.load(Ordering::Relaxed)),
             f64::from_bits(self.last_ff_pwm_bits.load(Ordering::Relaxed)),
         )
+    }
+
+    #[inline]
+    pub fn part_fan_speed_telemetry(&self) -> f64 {
+        f64::from_bits(self.part_fan_speed_bits.load(Ordering::Relaxed))
     }
 
     pub fn add_fan_listener(&self, cb: Arc<dyn Fn() + Send + Sync>) {
@@ -4476,10 +4650,17 @@ impl Heater {
             st.can_extrude = st.smoothed_temp >= self.min_extrude_temp;
 
             let target = st.target_temp;
+            let cur_q = f64::from_bits(self.current_flow_bits.load(Ordering::Relaxed));
             let pred_q = f64::from_bits(self.predicted_flow_bits.load(Ordering::Relaxed));
+            let fan_spd = f64::from_bits(self.part_fan_speed_bits.load(Ordering::Relaxed));
             let ff_pwm = if target > 0.0 && matches!(st.control, HeaterControl::Pid(_)) {
-                st.flow_ff
-                    .compute_pwm_boost(pred_q, temp, target, self.max_power)
+                st.flow_ff.compute_pwm_boost_with_fan(
+                    pred_q,
+                    fan_spd,
+                    temp,
+                    target,
+                    self.max_power,
+                )
             } else {
                 0.0
             };
@@ -4511,6 +4692,66 @@ impl Heater {
                     p
                 }
             };
+
+            // Track `10 Hz` in-print hotend energy-balance accuracy & gently adapt `(K_flow, K_fan)`
+            // within `[0.5x .. 1.8x]` configured base bounds once settled at printing temperature.
+            if target >= 150.0 && matches!(st.control, HeaterControl::Pid(_)) {
+                if (target - st.thermal_tracker.tracked_target_c).abs() > 1.5 {
+                    st.thermal_tracker.reset_counters();
+                    st.thermal_tracker.tracked_target_c = target;
+                }
+                let err_c = temp - target;
+                if err_c.abs() <= 2.0 {
+                    st.thermal_tracker.settled_at_target = true;
+                }
+                if st.thermal_tracker.settled_at_target && err_c.abs() <= 8.0 {
+                    st.thermal_tracker.sample_count += 1;
+                    st.thermal_tracker.sum_err_c += err_c;
+                    st.thermal_tracker.sum_sq_err_c2 += err_c * err_c;
+                    if err_c < 0.0 {
+                        st.thermal_tracker.max_droop_c =
+                            st.thermal_tracker.max_droop_c.max(-err_c);
+                    } else {
+                        st.thermal_tracker.max_overshoot_c =
+                            st.thermal_tracker.max_overshoot_c.max(err_c);
+                    }
+                    if fan_spd < 0.20 {
+                        st.thermal_tracker.low_fan_err_sum += err_c;
+                        st.thermal_tracker.low_fan_count += 1;
+                    } else if fan_spd >= 0.70 {
+                        st.thermal_tracker.high_fan_err_sum += err_c;
+                        st.thermal_tracker.high_fan_count += 1;
+                    }
+                    if cur_q >= 8.0 {
+                        st.thermal_tracker.high_flow_err_sum += err_c;
+                        st.thermal_tracker.high_flow_count += 1;
+                    }
+
+                    // Gentle online gain adaptation when PWM is unsaturated and error is within +-6 C
+                    let unsaturated =
+                        desired_pwm > 0.02 && desired_pwm < (self.max_power - 0.02).max(0.10);
+                    if st.flow_ff.adaptive && unsaturated && time_diff > 0.0 && err_c.abs() <= 6.0 {
+                        let under_temp = -err_c;
+                        let base_fg = st.thermal_tracker.base_flow_gain;
+                        if base_fg > 0.0 && cur_q >= 4.0 {
+                            let dq_weight = (cur_q / 25.0).clamp(0.15, 1.0);
+                            let next_fg = st.flow_ff.gain_pwm_per_mm3_s
+                                + 0.000018 * time_diff * under_temp * dq_weight;
+                            st.flow_ff.gain_pwm_per_mm3_s =
+                                next_fg.clamp(0.50 * base_fg, 1.80 * base_fg);
+                        }
+                        let base_fan = st.thermal_tracker.base_fan_gain;
+                        if base_fan > 0.0 && fan_spd >= 0.35 {
+                            let next_fan = st.flow_ff.fan_gain_pwm
+                                + 0.00015 * time_diff * under_temp * fan_spd;
+                            st.flow_ff.fan_gain_pwm =
+                                next_fan.clamp(0.40 * base_fan, (1.80 * base_fan).max(0.08));
+                        }
+                    }
+                }
+            } else {
+                st.thermal_tracker.settled_at_target = false;
+            }
 
             // `Heater.set_pwm` (`klippy/extras/heaters.py:72-83`): only suppress an update when it
             // is both "not yet due" (or the heater is already off) AND smaller than
@@ -4967,5 +5208,47 @@ mod tests {
         let _ = pid_ff.temperature_update_with_feedforward(1.0, 220.0, 220.0, 0.0);
         let pwm_with_ff = pid_ff.temperature_update_with_feedforward(2.5, 220.0, 220.0, boost_220);
         assert!((pwm_with_ff - boost_220).abs() < 1.0e-6);
+
+        // 7. Part-fan convective feedforward + online `(K_flow, K_fan)` adaptation & snapshot preservation
+        let boost_with_fan = ff_cfg.compute_pwm_boost_with_fan(25.0, 1.0, 220.0, 220.0, 1.0);
+        assert!(
+            (boost_with_fan - (0.1625 + 0.045)).abs() < 1.0e-6,
+            "boost_with_fan={boost_with_fan}"
+        );
+        let h_test = Heater::new(
+            "extruder",
+            "T0",
+            0.0,
+            320.0,
+            170.0,
+            1.0,
+            1.0,
+            0.1,
+            None,
+            Box::new(
+                LinearAdcTemperature::from_adc_points(vec![(0.0, 0.0), (1.0, 320.0)]).unwrap(),
+            ),
+            HeaterControl::Pid(ControlPid::new(1.0, 1.0, 14.296, 1.271, 40.206, 280.0, None)),
+            None,
+        );
+        h_test.set_flow_feedforward_config(ff_cfg);
+        h_test.set_temp(220.0).unwrap();
+        h_test.set_thermal_load_telemetry(16.0, 16.0, 1.0);
+        // Settle at 220.0 C, then simulate sustained -1.5 C droop under high flow + 100% fan
+        let _ = h_test.handle_temperature_sample(1.0, 220.0).unwrap();
+        for i in 1..=50 {
+            let _ = h_test
+                .handle_temperature_sample(1.0 + (i as f64) * 0.1, 218.5)
+                .unwrap();
+        }
+        let snap = h_test.thermal_model_snapshot();
+        assert!(snap.sample_count >= 50);
+        assert!(snap.active_flow_gain > snap.base_flow_gain);
+        assert!(snap.active_fan_gain > snap.base_fan_gain);
+        assert!((snap.max_droop_c - 1.5).abs() < 1.0e-3);
+        // Turning heater off (`TURN_OFF_HEATERS`) preserves the completed print's thermal stats!
+        h_test.set_temp(0.0).unwrap();
+        let _ = h_test.handle_temperature_sample(7.0, 215.0).unwrap();
+        assert_eq!(h_test.thermal_model_snapshot().sample_count, snap.sample_count);
     }
 }
