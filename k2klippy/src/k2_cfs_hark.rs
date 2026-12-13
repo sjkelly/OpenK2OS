@@ -4010,6 +4010,14 @@ pub struct CfsSlotRecord {
     pub flow_droop: f64,
     #[serde(default, skip_serializing_if = "is_zero_f64", deserialize_with = "de_lenient_f64")]
     pub pa_scale: f64,
+    #[serde(default, skip_serializing_if = "is_zero_f64", deserialize_with = "de_lenient_f64")]
+    pub smart_prime_ts: f64,
+    #[serde(default, skip_serializing_if = "is_zero_f64", deserialize_with = "de_lenient_f64")]
+    pub smart_prime_temp: f64,
+    #[serde(default, skip_serializing_if = "is_zero_f64", deserialize_with = "de_lenient_f64")]
+    pub smart_prime_nozzle: f64,
+    #[serde(default, skip_serializing_if = "is_zero_f64", deserialize_with = "de_lenient_f64")]
+    pub max_clean_flow: f64,
     #[serde(deserialize_with = "de_lenient_f64")]
     pub flow_ratio: f64,
     #[serde(deserialize_with = "de_lenient_f64")]
@@ -4045,6 +4053,10 @@ impl Default for CfsSlotRecord {
             pa_ref_velocity: 0.0,
             flow_droop: 0.0,
             pa_scale: 0.0,
+            smart_prime_ts: 0.0,
+            smart_prime_temp: 0.0,
+            smart_prime_nozzle: 0.0,
+            max_clean_flow: 0.0,
             flow_ratio: 0.0,
             retract_length: 0.0,
             retract_speed: 0.0,
@@ -4689,6 +4701,18 @@ impl HarkCfsSlots {
         }
         if let Some(v) = gcmd.get_f64("PA_SCALE", None)? {
             rec.pa_scale = v.clamp(0.0, 5.0);
+        }
+        if let Some(v) = gcmd.get_f64("CAL_TS", None)? {
+            rec.smart_prime_ts = v.max(0.0);
+        }
+        if let Some(v) = gcmd.get_f64("CAL_TEMP", None)? {
+            rec.smart_prime_temp = v.clamp(0.0, 500.0);
+        }
+        if let Some(v) = gcmd.get_f64("CAL_NOZZLE", None)? {
+            rec.smart_prime_nozzle = v.clamp(0.0, 4.0);
+        }
+        if let Some(v) = gcmd.get_f64("MAX_FLOW", None)? {
+            rec.max_clean_flow = v.clamp(0.0, 200.0);
         }
         if let Some(v) = gcmd.get_f64("FLOW", None)? {
             rec.flow_ratio = v.clamp(0.0, 10.0);

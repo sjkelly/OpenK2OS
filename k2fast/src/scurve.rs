@@ -8,9 +8,15 @@ use crate::engine::K2TrapqSeg;
 use crate::math::{m_fabs, m_max, m_min, m_sqrt};
 
 /// Cosine of 5 degrees (`cos(5 * pi / 180)`): maximum deflection angle across
-/// which consecutive collinear / smooth-curve sub-segments (`bed_mesh` Z-splits
-/// and fine `G2`/`G3` arc chords) coalesce into one continuous tangential S-curve.
+/// which consecutive collinear / unconstrained sub-segments (`bed_mesh` Z-splits
+/// and wide curves) coalesce into one continuous tangential S-curve.
 pub const SCURVE_COALESCE_COS_MIN: f64 = 0.996_194_698_091_745_5;
+
+/// Cosine of 15 degrees (`cos(15 * pi / 180)`): maximum chord-to-chord deflection
+/// across which short constant-curvature `G2`/`G3` arc chords (`<= 2.5 mm`) coalesce
+/// into one smooth tangential S-curve cruising at the arc's centripetal speed limit.
+pub const SCURVE_ARC_COALESCE_COS_MIN: f64 = 0.965_925_826_289_068_3;
+pub const SCURVE_ARC_COALESCE_MAX_CHORD_MM: f64 = 2.5;
 
 /// Master 1D path-distance cubic polynomial segment `s(tau) = s0 + (c1 + (c2 + c3*tau)*tau)*tau`
 /// for `tau in [0, dt]`, covering `[s0, s1]`.

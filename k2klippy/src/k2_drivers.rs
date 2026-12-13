@@ -5398,6 +5398,854 @@ impl K2BeltTensionDriver {
 }
 
 // ============================================================================
+// In-Print Extrusion Health & Fault Attribution (HX711 Load Cell + FOC `iq`)
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExtrusionHealthAction {
+    Log,
+    Derate,
+    Pause,
+}
+
+impl ExtrusionHealthAction {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "log" | "warn" => Ok(Self::Log),
+            "derate" | "slow" => Ok(Self::Derate),
+            "pause" => Ok(Self::Pause),
+            other => Err(format!(
+                "invalid extrusion health ACTION={other:?} (expected log, derate, or pause)"
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Log => "log",
+            Self::Derate => "derate",
+            Self::Pause => "pause",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExtrusionFaultKind {
+    Healthy,
+    PartialClog,
+    UpstreamTangle,
+    FilamentSlip,
+}
+
+impl ExtrusionFaultKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Healthy => "healthy",
+            Self::PartialClog => "partial_clog",
+            Self::UpstreamTangle => "upstream_tangle",
+            Self::FilamentSlip => "filament_slip",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExtrusionHealthConfig {
+    pub enabled: bool,
+    pub action: ExtrusionHealthAction,
+    pub poll_interval_s: f64,
+    pub min_eval_flow_mm3_s: f64,
+    pub clog_force_ratio: f64,
+    pub severe_clog_force_ratio: f64,
+    pub tangle_iq_ratio: f64,
+    pub grind_force_ratio: f64,
+    pub confirm_count: u32,
+}
+
+impl Default for ExtrusionHealthConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            action: ExtrusionHealthAction::Pause,
+            poll_interval_s: 2.0,
+            min_eval_flow_mm3_s: 3.5,
+            clog_force_ratio: 1.70,
+            severe_clog_force_ratio: 2.35,
+            tangle_iq_ratio: 1.80,
+            grind_force_ratio: 0.28,
+            confirm_count: 3,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ExtrusionHealthDecision {
+    Healthy,
+    Warning(String),
+    DerateMaxFlow { new_max_flow_mm3_s: f64, reason: String },
+    PausePrint { fault: ExtrusionFaultKind, reason: String },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExtrusionHealthSample {
+    pub print_time: f64,
+    pub flow_mm3_s: f64,
+    pub nozzle_force_counts: Option<f64>,
+    pub expected_force_counts: Option<f64>,
+    pub force_ratio: Option<f64>,
+    pub motor_iq_a: Option<f64>,
+    pub expected_net_iq_a: Option<f64>,
+    pub iq_ratio: Option<f64>,
+    pub verdict: ExtrusionFaultKind,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExtrusionHealthMonitor {
+    pub cfg: ExtrusionHealthConfig,
+    /// Calibrated Carreau nozzle force model: `F_hat(Q) = force_k_counts * Q^pa_exponent`.
+    pub rest_raw_counts: Option<f64>,
+    pub force_polarity: f64,
+    pub force_k_counts: f64,
+    pub pa_exponent: f64,
+    pub noise_counts: f64,
+    /// Calibrated Extruder FOC motor torque current model: `|iq|_hat(Q) = iq_rest_a + iq_k_a * Q^pa_exponent`.
+    pub iq_rest_a: f64,
+    pub iq_k_a: f64,
+    /// Non-blocking 2-phase HX711 capture state (`None` = idle, `Some(t)` = armed at monotonic `t`).
+    pub armed_at_monotonic: Option<f64>,
+    pub last_poll_monotonic: Option<f64>,
+    pub was_printing: bool,
+    pub derated_this_print: bool,
+    pub tripped_this_print: bool,
+    pub clog_streak: u32,
+    pub tangle_streak: u32,
+    pub slip_streak: u32,
+    pub polarity_flip_streak: u32,
+    pub learn_force_samples: Vec<(f64, f64)>,
+    pub learn_iq_samples: Vec<(f64, f64)>,
+    pub last_sample: Option<ExtrusionHealthSample>,
+    pub last_event: Option<String>,
+    pub fault_counts: BTreeMap<String, u64>,
+}
+
+impl Default for ExtrusionHealthMonitor {
+    fn default() -> Self {
+        Self::new(ExtrusionHealthConfig::default())
+    }
+}
+
+impl ExtrusionHealthMonitor {
+    pub fn new(cfg: ExtrusionHealthConfig) -> Self {
+        Self {
+            cfg,
+            rest_raw_counts: None,
+            force_polarity: -1.0,
+            force_k_counts: 0.0,
+            pa_exponent: 0.68,
+            noise_counts: 200.0,
+            iq_rest_a: 0.08,
+            iq_k_a: 0.0,
+            armed_at_monotonic: None,
+            last_poll_monotonic: None,
+            was_printing: false,
+            derated_this_print: false,
+            tripped_this_print: false,
+            clog_streak: 0,
+            tangle_streak: 0,
+            slip_streak: 0,
+            polarity_flip_streak: 0,
+            learn_force_samples: Vec::new(),
+            learn_iq_samples: Vec::new(),
+            last_sample: None,
+            last_event: None,
+            fault_counts: BTreeMap::new(),
+        }
+    }
+
+    /// Seed the Carreau nozzle-force & FOC motor-torque curves directly from `SMART_PRIME_CAL` Stage 1.
+    pub fn seed_from_stage1(
+        &mut self,
+        s1: &StaircaseRheologyResult,
+        foc_iq_rest_and_high: Option<(f64, f64, f64)>,
+    ) {
+        if s1.ok && s1.force_k_counts > 10.0 {
+            self.rest_raw_counts = Some(s1.rest_raw_counts);
+            self.force_polarity = if s1.force_polarity < 0.0 { -1.0 } else { 1.0 };
+            self.force_k_counts = s1.force_k_counts;
+            self.pa_exponent = s1.pa_exponent.clamp(0.45, 1.0);
+            self.noise_counts = s1.noise_counts.max(50.0);
+            self.learn_force_samples.clear();
+        }
+        if let Some((iq_rest, q_high, iq_high)) = foc_iq_rest_and_high {
+            let rest_abs = iq_rest.abs().clamp(0.01, 0.45);
+            self.iq_rest_a = rest_abs;
+            if q_high >= 2.0 && iq_high.abs() > rest_abs + 0.03 {
+                let net = iq_high.abs() - rest_abs;
+                self.iq_k_a = (net / q_high.powf(self.pa_exponent)).clamp(0.005, 0.50);
+                self.learn_iq_samples.clear();
+            }
+        }
+        self.reset_streaks();
+    }
+
+    pub fn reset_streaks(&mut self) {
+        self.clog_streak = 0;
+        self.tangle_streak = 0;
+        self.slip_streak = 0;
+        self.polarity_flip_streak = 0;
+    }
+
+    pub fn on_print_state(&mut self, printing: bool) {
+        if printing && !self.was_printing {
+            self.reset_streaks();
+            self.derated_this_print = false;
+            self.tripped_this_print = false;
+            self.armed_at_monotonic = None;
+        } else if !printing {
+            self.armed_at_monotonic = None;
+        }
+        self.was_printing = printing;
+    }
+
+    /// Evaluate a paired `(print_time, commanded_flow_mm3_s, raw_hx711_median, foc_iq_amps)`
+    /// observation during active printing or travel.
+    pub fn evaluate_observation(
+        &mut self,
+        print_time: f64,
+        flow_mm3_s: f64,
+        prev_flow_mm3_s: f64,
+        raw_hx711_opt: Option<f64>,
+        foc_iq_opt: Option<f64>,
+    ) -> ExtrusionHealthDecision {
+        // 1. Zero-flow travel / retract window: track thermal strain-gauge rest drift & idle FOC current!
+        if flow_mm3_s <= 0.20 && prev_flow_mm3_s <= 0.20 {
+            if let Some(raw) = raw_hx711_opt.filter(|v| v.is_finite()) {
+                match self.rest_raw_counts {
+                    None => self.rest_raw_counts = Some(raw),
+                    Some(prev_rest) => {
+                        // Reject bed-contact spikes (> 25,000 counts) from corrupting thermal drift EMA
+                        if (raw - prev_rest).abs() < 25_000.0 {
+                            self.rest_raw_counts = Some(0.75 * prev_rest + 0.25 * raw);
+                        }
+                    }
+                }
+            }
+            if let Some(iq) = foc_iq_opt.filter(|v| v.is_finite()) {
+                let iq_abs = iq.abs();
+                if iq_abs < 0.35 {
+                    self.iq_rest_a = 0.80 * self.iq_rest_a + 0.20 * iq_abs;
+                }
+            }
+            return ExtrusionHealthDecision::Healthy;
+        }
+
+        if !self.cfg.enabled || self.tripped_this_print || flow_mm3_s < self.cfg.min_eval_flow_mm3_s {
+            return ExtrusionHealthDecision::Healthy;
+        }
+
+        // Require quasi-steady extrusion across the 300 ms lookback so deretraction / PA corner
+        // acceleration torque spikes and 80 ms melt-chamber lag never corrupt self-learning or
+        // masquerade as clogs, tangles, or slips.
+        if prev_flow_mm3_s < 0.70 * flow_mm3_s || prev_flow_mm3_s > 1.35 * flow_mm3_s {
+            return ExtrusionHealthDecision::Healthy;
+        }
+
+        let q_pow = flow_mm3_s.powf(self.pa_exponent.clamp(0.45, 1.0));
+        let nozzle_force = match (raw_hx711_opt, self.rest_raw_counts) {
+            (Some(raw), Some(rest)) if raw.is_finite() => {
+                let signed = self.force_polarity * (raw - rest);
+                // If unseeded polarity was inverted on a manual print, require 3 consecutive
+                // strong steady-flow observations before flipping so single transients cannot invert it.
+                if self.force_k_counts <= 0.0 && signed < -8.0 * self.noise_counts {
+                    self.polarity_flip_streak += 1;
+                    if self.polarity_flip_streak >= 3 {
+                        self.force_polarity = -self.force_polarity;
+                        self.polarity_flip_streak = 0;
+                        Some((-signed).max(0.0))
+                    } else {
+                        Some(0.0)
+                    }
+                } else {
+                    self.polarity_flip_streak = 0;
+                    Some(signed.max(0.0))
+                }
+            }
+            _ => None,
+        };
+
+        // Self-learn baseline if print started without Stage-1 SmartPrime (`force_k_counts == 0` / `iq_k_a == 0`)
+        if self.force_k_counts <= 0.0 {
+            if let Some(nf) = nozzle_force {
+                if nf > 4.0 * self.noise_counts && q_pow > 0.5 {
+                    self.learn_force_samples.push((q_pow, nf));
+                    if self.learn_force_samples.len() >= 3 {
+                        let sum_k: f64 = self
+                            .learn_force_samples
+                            .iter()
+                            .map(|&(qp, f)| f / qp)
+                            .sum();
+                        self.force_k_counts =
+                            sum_k / (self.learn_force_samples.len() as f64);
+                    }
+                }
+            }
+        }
+        if self.iq_k_a <= 0.0 {
+            if let Some(iq) = foc_iq_opt.filter(|v| v.is_finite()) {
+                let net = (iq.abs() - self.iq_rest_a).max(0.0);
+                if net > 0.04 && q_pow > 0.5 {
+                    self.learn_iq_samples.push((q_pow, net));
+                    if self.learn_iq_samples.len() >= 3 {
+                        let sum_k: f64 = self
+                            .learn_iq_samples
+                            .iter()
+                            .map(|&(qp, niq)| niq / qp)
+                            .sum();
+                        self.iq_k_a =
+                            (sum_k / (self.learn_iq_samples.len() as f64)).clamp(0.005, 0.50);
+                    }
+                }
+            }
+        }
+
+        let exp_force = if self.force_k_counts > 10.0 {
+            Some((self.force_k_counts * q_pow).max(3.0 * self.noise_counts))
+        } else {
+            None
+        };
+        let force_ratio = match (nozzle_force, exp_force) {
+            (Some(nf), Some(ef)) if ef > 0.0 => Some(nf / ef),
+            _ => None,
+        };
+
+        let exp_net_iq = if self.iq_k_a > 0.0 {
+            Some((self.iq_k_a * q_pow).max(0.12))
+        } else {
+            None
+        };
+        let iq_ratio = match (foc_iq_opt, exp_net_iq) {
+            (Some(iq), Some(eiq)) if iq.is_finite() && eiq > 0.0 => {
+                Some((iq.abs() - self.iq_rest_a).max(0.0) / eiq)
+            }
+            _ => None,
+        };
+
+        // 2. Orthogonal 3-Way Fault Attribution
+        let is_tangle = match (iq_ratio, foc_iq_opt, force_ratio) {
+            (Some(riq), Some(iq), Some(rf)) => {
+                riq >= self.cfg.tangle_iq_ratio
+                    && (iq.abs() - self.iq_rest_a) >= 0.42
+                    && rf <= 0.82
+            }
+            _ => false,
+        };
+
+        let is_clog = !is_tangle
+            && match (force_ratio, iq_ratio) {
+                (Some(rf), Some(riq)) => rf >= self.cfg.clog_force_ratio && riq >= 1.10,
+                (Some(rf), None) => rf >= self.cfg.clog_force_ratio,
+                _ => false,
+            };
+
+        let is_slip = !is_tangle
+            && !is_clog
+            && flow_mm3_s >= self.cfg.min_eval_flow_mm3_s.max(4.5)
+            && match (force_ratio, iq_ratio) {
+                (Some(rf), Some(riq)) => rf <= self.cfg.grind_force_ratio && riq <= 0.48,
+                (Some(rf), None) => rf <= self.cfg.grind_force_ratio * 0.80,
+                _ => false,
+            };
+
+        let mut verdict = ExtrusionFaultKind::Healthy;
+        if is_clog {
+            self.clog_streak += 1;
+            self.tangle_streak = 0;
+            self.slip_streak = 0;
+            verdict = ExtrusionFaultKind::PartialClog;
+        } else if is_tangle {
+            self.tangle_streak += 1;
+            self.clog_streak = 0;
+            self.slip_streak = 0;
+            verdict = ExtrusionFaultKind::UpstreamTangle;
+        } else if is_slip {
+            self.slip_streak += 1;
+            self.clog_streak = 0;
+            self.tangle_streak = 0;
+            verdict = ExtrusionFaultKind::FilamentSlip;
+        } else {
+            self.clog_streak = self.clog_streak.saturating_sub(1);
+            self.tangle_streak = self.tangle_streak.saturating_sub(1);
+            self.slip_streak = self.slip_streak.saturating_sub(1);
+        }
+
+        self.last_sample = Some(ExtrusionHealthSample {
+            print_time: round_n(print_time, 2),
+            flow_mm3_s: round_n(flow_mm3_s, 2),
+            nozzle_force_counts: nozzle_force.map(|v| round_n(v, 1)),
+            expected_force_counts: exp_force.map(|v| round_n(v, 1)),
+            force_ratio: force_ratio.map(|v| round_n(v, 3)),
+            motor_iq_a: foc_iq_opt.map(|v| round_n(v, 3)),
+            expected_net_iq_a: exp_net_iq.map(|v| round_n(v, 3)),
+            iq_ratio: iq_ratio.map(|v| round_n(v, 3)),
+            verdict,
+        });
+
+        let need = self.cfg.confirm_count.max(2);
+
+        if self.clog_streak >= 2 {
+            let rf = force_ratio.unwrap_or(self.cfg.clog_force_ratio);
+            let iq_disp = foc_iq_opt.unwrap_or(0.0);
+            if !self.derated_this_print
+                && self.cfg.action != ExtrusionHealthAction::Log
+                && (self.clog_streak < need || rf < self.cfg.severe_clog_force_ratio)
+            {
+                self.derated_this_print = true;
+                let new_cap = (0.75 * flow_mm3_s).max(4.0);
+                let msg = format!(
+                    "Extrusion health: elevated melt backpressure ({rf:.2}x baseline, iq={iq_disp:.2}A at Q={flow_mm3_s:.1} mm^3/s) -> auto-derating SET_MAX_FLOW to {new_cap:.1} mm^3/s"
+                );
+                self.note_event(ExtrusionFaultKind::PartialClog, &msg);
+                return ExtrusionHealthDecision::DerateMaxFlow {
+                    new_max_flow_mm3_s: round_n(new_cap, 2),
+                    reason: msg,
+                };
+            }
+            if self.clog_streak >= need && rf >= self.cfg.severe_clog_force_ratio {
+                let msg = format!(
+                    "Extrusion health: partial nozzle clog or heat-creep ({rf:.2}x expected melt force, extruder iq={iq_disp:.2}A at Q={flow_mm3_s:.1} mm^3/s)"
+                );
+                self.note_event(ExtrusionFaultKind::PartialClog, &msg);
+                if self.cfg.action == ExtrusionHealthAction::Pause {
+                    self.tripped_this_print = true;
+                    return ExtrusionHealthDecision::PausePrint {
+                        fault: ExtrusionFaultKind::PartialClog,
+                        reason: msg,
+                    };
+                }
+                return ExtrusionHealthDecision::Warning(msg);
+            }
+        }
+
+        if self.tangle_streak >= need {
+            let riq = iq_ratio.unwrap_or(self.cfg.tangle_iq_ratio);
+            let rf = force_ratio.unwrap_or(0.0);
+            let iq_disp = foc_iq_opt.unwrap_or(0.0);
+            let msg = format!(
+                "Extrusion health: upstream spool tangle or PTFE drag (extruder torque iq={iq_disp:.2}A is {riq:.2}x baseline while nozzle melt force is {rf:.2}x at Q={flow_mm3_s:.1} mm^3/s)"
+            );
+            self.note_event(ExtrusionFaultKind::UpstreamTangle, &msg);
+            if self.cfg.action == ExtrusionHealthAction::Pause {
+                self.tripped_this_print = true;
+                return ExtrusionHealthDecision::PausePrint {
+                    fault: ExtrusionFaultKind::UpstreamTangle,
+                    reason: msg,
+                };
+            }
+            return ExtrusionHealthDecision::Warning(msg);
+        }
+
+        if self.slip_streak >= need {
+            let rf = force_ratio.unwrap_or(0.0);
+            let riq = iq_ratio.unwrap_or(0.0);
+            let msg = format!(
+                "Extrusion health: filament slip/grind or air-printing (melt force {rf:.2}x & motor torque {riq:.2}x collapsed while commanding Q={flow_mm3_s:.1} mm^3/s)"
+            );
+            self.note_event(ExtrusionFaultKind::FilamentSlip, &msg);
+            if self.cfg.action == ExtrusionHealthAction::Pause {
+                self.tripped_this_print = true;
+                return ExtrusionHealthDecision::PausePrint {
+                    fault: ExtrusionFaultKind::FilamentSlip,
+                    reason: msg,
+                };
+            }
+            return ExtrusionHealthDecision::Warning(msg);
+        }
+
+        ExtrusionHealthDecision::Healthy
+    }
+
+    fn note_event(&mut self, kind: ExtrusionFaultKind, msg: &str) {
+        *self.fault_counts.entry(kind.as_str().to_string()).or_insert(0) += 1;
+        self.last_event = Some(msg.to_string());
+    }
+
+    pub fn get_status(&self) -> JsonValue {
+        json!({
+            "enabled": self.cfg.enabled,
+            "action": self.cfg.action.as_str(),
+            "poll_interval": self.cfg.poll_interval_s,
+            "calibrated_force": self.force_k_counts > 10.0,
+            "calibrated_iq": self.iq_k_a > 0.0,
+            "rest_raw_counts": self.rest_raw_counts,
+            "force_k_counts": round_n(self.force_k_counts, 2),
+            "pa_exponent": round_n(self.pa_exponent, 3),
+            "iq_rest_a": round_n(self.iq_rest_a, 3),
+            "iq_k_a": round_n(self.iq_k_a, 4),
+            "derated": self.derated_this_print,
+            "tripped": self.tripped_this_print,
+            "last_sample": self.last_sample,
+            "last_event": self.last_event,
+            "fault_counts": self.fault_counts,
+        })
+    }
+
+    pub fn format_status(&self) -> String {
+        let mut out = format!(
+            "Extrusion health: enabled={} action={} poll={:.1}s model_F(Q)={:.0}*Q^{:.3} (rest={:?}) model_iq(Q)={:.3}+{:.4}*Q^{:.3}A derated={}",
+            self.cfg.enabled,
+            self.cfg.action.as_str(),
+            self.cfg.poll_interval_s,
+            self.force_k_counts,
+            self.pa_exponent,
+            self.rest_raw_counts.map(|v| v.round() as i64),
+            self.iq_rest_a,
+            self.iq_k_a,
+            self.pa_exponent,
+            self.derated_this_print
+        );
+        if let Some(ref s) = self.last_sample {
+            out.push_str(&format!(
+                " | last: Q={:.1} mm^3/s F_ratio={:?} iq={:?}A (iq_ratio={:?}) verdict={}",
+                s.flow_mm3_s,
+                s.force_ratio,
+                s.motor_iq_a,
+                s.iq_ratio,
+                s.verdict.as_str()
+            ));
+        }
+        if let Some(ref ev) = self.last_event {
+            out.push_str(&format!(" | last_event: {ev}"));
+        }
+        out
+    }
+}
+
+// ============================================================================
+// Closed-Loop CoreXY Mechanical Health (Belt Tension + FOC Friction + Shaper)
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MechanicalHealthConfig {
+    pub max_belt_skew_n: f64,
+    pub max_cruise_iq_a: f64,
+    pub max_ab_friction_ratio: f64,
+    pub shaper_drift_apply_min_hz: f64,
+    pub shaper_drift_warn_hz: f64,
+    pub shaper_ema_alpha: f64,
+}
+
+impl Default for MechanicalHealthConfig {
+    fn default() -> Self {
+        Self {
+            max_belt_skew_n: 15.0,
+            max_cruise_iq_a: 1.35,
+            max_ab_friction_ratio: 2.20,
+            shaper_drift_apply_min_hz: 1.5,
+            shaper_drift_warn_hz: 5.5,
+            shaper_ema_alpha: 0.50,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MechanicalHealthReport {
+    pub timestamp_unix: f64,
+    pub ok: bool,
+    pub tension_x_n: Option<f64>,
+    pub tension_y_n: Option<f64>,
+    pub belt_delta_n: Option<f64>,
+    pub belt_skew_warning: bool,
+    pub motor_a_iq_a: Option<f64>,
+    pub motor_b_iq_a: Option<f64>,
+    pub friction_asymmetry: Option<f64>,
+    pub friction_warning: bool,
+    pub baseline_freq_x_hz: f64,
+    pub baseline_freq_y_hz: f64,
+    pub measured_freq_x_hz: Option<f64>,
+    pub measured_freq_y_hz: Option<f64>,
+    pub applied_freq_x_hz: Option<f64>,
+    pub applied_freq_y_hz: Option<f64>,
+    pub shaper_type_x: Option<String>,
+    pub shaper_type_y: Option<String>,
+    pub resonance_drift_warning: bool,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct MechanicalHealthMonitor {
+    pub cfg: MechanicalHealthConfig,
+    pub store_path: Option<PathBuf>,
+    pub last_report: Option<MechanicalHealthReport>,
+    pub last_recorded_monotonic: Option<f64>,
+}
+
+impl Default for MechanicalHealthMonitor {
+    fn default() -> Self {
+        Self::new(MechanicalHealthConfig::default(), None)
+    }
+}
+
+impl MechanicalHealthMonitor {
+    pub fn new(cfg: MechanicalHealthConfig, store_path: Option<PathBuf>) -> Self {
+        let mut mon = Self {
+            cfg,
+            store_path,
+            last_report: None,
+            last_recorded_monotonic: None,
+        };
+        mon.load_persisted();
+        mon
+    }
+
+    pub fn load_persisted(&mut self) {
+        let Some(ref p) = self.store_path else {
+            return;
+        };
+        if let Ok(bytes) = fs::read(p) {
+            if let Ok(rep) = serde_json::from_slice::<MechanicalHealthReport>(&bytes) {
+                self.last_report = Some(rep);
+            }
+        }
+    }
+
+    pub fn save_persisted(&self) -> Result<(), String> {
+        let (Some(ref p), Some(ref rep)) = (&self.store_path, &self.last_report) else {
+            return Ok(());
+        };
+        if let Some(parent) = p.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let body = serde_json::to_vec_pretty(rep).map_err(|e| e.to_string())?;
+        let tmp = p.with_extension("json.tmp");
+        fs::write(&tmp, body).map_err(|e| e.to_string())?;
+        fs::rename(&tmp, p).map_err(|e| e.to_string())
+    }
+
+    /// Whether a healthy mechanical check already completed within `max_age_hours`.
+    /// Uses in-session `CLOCK_MONOTONIC` when available (immune to un-synced `1970-01-01`
+    /// offline boot clocks or Nix build sandboxes), falling back to persisted `timestamp_unix`
+    /// across reboots when `CLOCK_REALTIME` is valid.
+    pub fn is_fresh(&self, now_unix: f64, max_age_hours: f64) -> bool {
+        self.is_fresh_with_monotonic(now_unix, None, max_age_hours)
+    }
+
+    pub fn is_fresh_with_monotonic(
+        &self,
+        now_unix: f64,
+        now_monotonic: Option<f64>,
+        max_age_hours: f64,
+    ) -> bool {
+        if max_age_hours <= 0.0 {
+            return false;
+        }
+        let Some(ref rep) = self.last_report else {
+            return false;
+        };
+        if !rep.ok {
+            return false;
+        }
+        let max_age_s = max_age_hours * 3600.0;
+        if let (Some(now_m), Some(rec_m)) = (now_monotonic, self.last_recorded_monotonic) {
+            if now_m >= rec_m {
+                return (now_m - rec_m) <= max_age_s;
+            }
+        }
+        rep.timestamp_unix > 1.0
+            && now_unix >= rep.timestamp_unix
+            && (now_unix - rep.timestamp_unix) <= max_age_s
+    }
+
+    /// Evaluate belt tensions, CoreXY diagonal Motor-A/B FOC currents, and measured shaper peaks,
+    /// computing damped shaper updates (bounded against harmonic mis-locks) and persisting report.
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_and_record(
+        &mut self,
+        now_unix: f64,
+        tension_x_n: Option<f64>,
+        tension_y_n: Option<f64>,
+        belt_target_n: f64,
+        belt_tol_frac: f64,
+        motor_a_iq_a: Option<f64>,
+        motor_b_iq_a: Option<f64>,
+        base_shaper_x: (&str, f64),
+        base_shaper_y: (&str, f64),
+        meas_shaper_x: Option<(&str, f64)>,
+        meas_shaper_y: Option<(&str, f64)>,
+        allow_apply_shaper: bool,
+    ) -> MechanicalHealthReport {
+        let mut warnings = Vec::new();
+        let mut belt_skew_warning = false;
+        let belt_delta_n = match (tension_x_n, tension_y_n) {
+            (Some(tx), Some(ty)) => {
+                let d = (tx - ty).abs();
+                if d > self.cfg.max_belt_skew_n {
+                    belt_skew_warning = true;
+                    warnings.push(format!(
+                        "CoreXY A/B belt tension differential {:.1} N exceeds {:.1} N (X={:.1} N, Y={:.1} N; run BELT_TENSION CONFIRM=1)",
+                        d, self.cfg.max_belt_skew_n, tx, ty
+                    ));
+                }
+                Some(round_n(d, 1))
+            }
+            _ => None,
+        };
+        for (label, t_opt) in [("X", tension_x_n), ("Y", tension_y_n)] {
+            if let Some(t) = t_opt {
+                if (t - belt_target_n).abs() > belt_target_n * belt_tol_frac {
+                    belt_skew_warning = true;
+                    warnings.push(format!(
+                        "{label} belt tension {t:.1} N outside target {belt_target_n:.0} N +-{:.0}%",
+                        belt_tol_frac * 100.0
+                    ));
+                }
+            }
+        }
+
+        let mut friction_warning = false;
+        let friction_asymmetry = match (motor_a_iq_a, motor_b_iq_a) {
+            (Some(ia), Some(ib)) => {
+                let a = ia.abs();
+                let b = ib.abs();
+                if a > self.cfg.max_cruise_iq_a || b > self.cfg.max_cruise_iq_a {
+                    friction_warning = true;
+                    warnings.push(format!(
+                        "elevated CoreXY rail/pulley friction current (Motor A={a:.2}A, Motor B={b:.2}A > {:.2}A; check linear rail lubrication)",
+                        self.cfg.max_cruise_iq_a
+                    ));
+                }
+                let lo = a.min(b).max(0.05);
+                let hi = a.max(b);
+                let ratio = hi / lo;
+                if hi >= 0.22 && ratio > self.cfg.max_ab_friction_ratio {
+                    friction_warning = true;
+                    warnings.push(format!(
+                        "CoreXY A/B motor friction asymmetry {ratio:.2}x (Motor A={a:.2}A vs Motor B={b:.2}A; check idler bearings or gantry squareness)"
+                    ));
+                }
+                Some(round_n(ratio, 2))
+            }
+            _ => None,
+        };
+
+        let mut resonance_drift_warning = false;
+        let mut eval_axis = |axis_label: &str,
+                             base_ty: &str,
+                             base_f: f64,
+                             meas: Option<(&str, f64)>,
+                             bounds: (f64, f64)|
+         -> (Option<f64>, Option<String>, Option<f64>) {
+            let Some((m_ty, m_f)) = meas else {
+                return (None, None, None);
+            };
+            if !(bounds.0..=bounds.1).contains(&m_f) {
+                warnings.push(format!(
+                    "{axis_label} resonance peak {m_f:.1} Hz outside physical window [{:.0}, {:.0}] Hz (ignored)",
+                    bounds.0, bounds.1
+                ));
+                return (Some(round_n(m_f, 1)), None, None);
+            }
+            // Guard against 2x harmonic mis-locks (> 35% jump from configured baseline)
+            if base_f > 5.0 && ((m_f - base_f).abs() / base_f) > 0.35 {
+                resonance_drift_warning = true;
+                warnings.push(format!(
+                    "{axis_label} resonance shifted >35% ({base_f:.1} -> {m_f:.1} Hz); run full SHAPER_CALIBRATE AXIS={axis_label}"
+                ));
+                return (Some(round_n(m_f, 1)), None, None);
+            }
+            let diff = (m_f - base_f).abs();
+            if diff >= self.cfg.shaper_drift_warn_hz {
+                resonance_drift_warning = true;
+                warnings.push(format!(
+                    "{axis_label} resonant frequency drifted by {:+.1} Hz ({base_f:.1} -> {m_f:.1} Hz)",
+                    m_f - base_f
+                ));
+            }
+            if allow_apply_shaper && (base_f <= 0.0 || diff >= self.cfg.shaper_drift_apply_min_hz) {
+                let blended = if base_f > 5.0 {
+                    let a = self.cfg.shaper_ema_alpha.clamp(0.1, 1.0);
+                    (1.0 - a) * base_f + a * m_f
+                } else {
+                    m_f
+                };
+                let chosen_ty = if base_ty.is_empty() { m_ty } else { base_ty };
+                return (
+                    Some(round_n(m_f, 1)),
+                    Some(chosen_ty.to_string()),
+                    Some(round_n(blended, 1)),
+                );
+            }
+            (Some(round_n(m_f, 1)), None, None)
+        };
+
+        let (mf_x, sty_x, app_x) =
+            eval_axis("X", base_shaper_x.0, base_shaper_x.1, meas_shaper_x, (18.0, 95.0));
+        let (mf_y, sty_y, app_y) =
+            eval_axis("Y", base_shaper_y.0, base_shaper_y.1, meas_shaper_y, (12.0, 68.0));
+
+        let rep = MechanicalHealthReport {
+            timestamp_unix: round_n(now_unix, 1),
+            ok: !belt_skew_warning && !friction_warning && !resonance_drift_warning,
+            tension_x_n: tension_x_n.map(|v| round_n(v, 1)),
+            tension_y_n: tension_y_n.map(|v| round_n(v, 1)),
+            belt_delta_n,
+            belt_skew_warning,
+            motor_a_iq_a: motor_a_iq_a.map(|v| round_n(v.abs(), 3)),
+            motor_b_iq_a: motor_b_iq_a.map(|v| round_n(v.abs(), 3)),
+            friction_asymmetry,
+            friction_warning,
+            baseline_freq_x_hz: round_n(base_shaper_x.1, 1),
+            baseline_freq_y_hz: round_n(base_shaper_y.1, 1),
+            measured_freq_x_hz: mf_x,
+            measured_freq_y_hz: mf_y,
+            applied_freq_x_hz: app_x,
+            applied_freq_y_hz: app_y,
+            shaper_type_x: sty_x,
+            shaper_type_y: sty_y,
+            resonance_drift_warning,
+            warnings,
+        };
+        self.last_report = Some(rep.clone());
+        let _ = self.save_persisted();
+        rep
+    }
+
+    pub fn get_status(&self) -> JsonValue {
+        match self.last_report {
+            Some(ref r) => serde_json::to_value(r).unwrap_or_else(|_| json!({})),
+            None => json!({"ok": null, "calibrated": false}),
+        }
+    }
+
+    pub fn format_status(&self) -> String {
+        let Some(ref r) = self.last_report else {
+            return "Mechanical health: no check recorded yet (run MECHANICAL_HEALTH_CHECK)".into();
+        };
+        format!(
+            "Mechanical health (ok={}): belts X={:?}N Y={:?}N (delta={:?}N) | FOC cruise A={:?}A B={:?}A (asym={:?}x) | shaper X={:?}Hz (base {:.1}Hz, applied={:?}) Y={:?}Hz (base {:.1}Hz, applied={:?}){}",
+            r.ok,
+            r.tension_x_n,
+            r.tension_y_n,
+            r.belt_delta_n,
+            r.motor_a_iq_a,
+            r.motor_b_iq_a,
+            r.friction_asymmetry,
+            r.measured_freq_x_hz,
+            r.baseline_freq_x_hz,
+            r.applied_freq_x_hz,
+            r.measured_freq_y_hz,
+            r.baseline_freq_y_hz,
+            r.applied_freq_y_hz,
+            if r.warnings.is_empty() {
+                String::new()
+            } else {
+                format!(" | warnings: {}", r.warnings.join("; "))
+            }
+        )
+    }
+}
+
+// ============================================================================
 // Unified G-Code Command Registry Surface for Wave 2 Host Wiring
 // ============================================================================
 
@@ -5436,6 +6284,10 @@ pub const K2_DRIVER_GCODE_COMMANDS: &[&str] = &[
     "NOZZLE_CAM_FLOW_CAL",
     "SMART_PRIME_PLAN",
     "SMART_PRIME_CAL",
+    "EXTRUSION_HEALTH_STATUS",
+    "SET_EXTRUSION_HEALTH",
+    "MECHANICAL_HEALTH_CHECK",
+    "MECHANICAL_HEALTH_STATUS",
     "BELT_TENSION_STATUS",
     "BELT_TENSION",
     "BELT_TENSION_MOVE",
@@ -6752,5 +7604,192 @@ mod tests {
         assert!(fused.applied_pa_exponent >= 0.55 && fused.applied_pa_exponent <= 0.85);
         assert!(fused.applied_flow_droop_beta > 0.00010);
         let _ = fs::remove_dir_all(&tmp_out);
+    }
+
+    #[test]
+    fn extrusion_health_distinguishes_partial_clog_upstream_tangle_and_filament_slip() {
+        let mut mon = ExtrusionHealthMonitor::new(ExtrusionHealthConfig::default());
+        let s1 = StaircaseRheologyResult {
+            ok: true,
+            reason: None,
+            pa_exponent: 0.65,
+            pa_ref_vel: 2.0,
+            chute_pa_k0: 0.038,
+            tau_high_s: Some(0.025),
+            melt_ceiling_mm3_s: None,
+            cold_core_knee_mm3_s: Some(24.0),
+            max_clean_flow_mm3_s: 36.0,
+            r_squared: 0.98,
+            confidence: 0.96,
+            drift_rate_counts_per_s: 12.0,
+            rest_raw_counts: -1_630_000.0,
+            force_polarity: -1.0,
+            force_k_counts: 2500.0,
+            noise_counts: 180.0,
+            moisture_pop_count: 0,
+            wet_filament_warning: false,
+            steps: Vec::new(),
+        };
+        // Seed HX711 + FOC baseline: rest iq = 0.08 A, at Q = 16 mm^3/s (16^0.65 = 6.063) iq = 0.38 A -> K_iq ~ 0.0495
+        mon.seed_from_stage1(&s1, Some((0.08, 16.0, 0.38)));
+        mon.on_print_state(true);
+
+        // 1. Zero-flow travel window tracks thermal rest drift (-1_630_000 -> -1_632_000)
+        assert_eq!(
+            mon.evaluate_observation(10.0, 0.0, 0.0, Some(-1_632_000.0), Some(0.08)),
+            ExtrusionHealthDecision::Healthy
+        );
+        let rest_now = mon.rest_raw_counts.unwrap();
+        assert!(rest_now < -1_630_000.0 && rest_now > -1_632_000.0);
+
+        // Nominal at Q = 16 mm^3/s: F_hat = 2500 * 16^0.65 = 15,157 counts, net_iq_hat = 0.30 A (total 0.38 A)
+        let f_nom = 2500.0 * 16.0_f64.powf(0.65);
+        assert_eq!(
+            mon.evaluate_observation(12.0, 16.0, 16.0, Some(rest_now - f_nom), Some(0.38)),
+            ExtrusionHealthDecision::Healthy
+        );
+
+        // 2. Partial clog: 2nd elevated-force poll triggers closed-loop SET_MAX_FLOW auto-derate rescue;
+        //    3rd severe-force poll (2.6x) pauses print with PartialClog attribution!
+        let _ = mon.evaluate_observation(14.0, 16.0, 16.0, Some(rest_now - 1.85 * f_nom), Some(0.62));
+        let d2 = mon.evaluate_observation(16.0, 16.0, 16.0, Some(rest_now - 1.90 * f_nom), Some(0.64));
+        assert!(
+            matches!(d2, ExtrusionHealthDecision::DerateMaxFlow { new_max_flow_mm3_s, .. } if (new_max_flow_mm3_s - 12.0).abs() < 0.1),
+            "expected auto-derate on 2nd clog poll, got {d2:?}"
+        );
+        let d3 = mon.evaluate_observation(18.0, 16.0, 16.0, Some(rest_now - 2.60 * f_nom), Some(0.82));
+        assert!(
+            matches!(d3, ExtrusionHealthDecision::PausePrint { fault: ExtrusionFaultKind::PartialClog, .. }),
+            "expected PartialClog pause on 3rd severe poll, got {d3:?}"
+        );
+
+        // 3. New print: Upstream spool tangle (high FOC iq = 0.78 A, normal/low nozzle force = 0.70x)
+        mon.on_print_state(false);
+        mon.on_print_state(true);
+        for t in [20.0, 22.0] {
+            assert_eq!(
+                mon.evaluate_observation(t, 16.0, 16.0, Some(rest_now - 0.70 * f_nom), Some(0.78)),
+                ExtrusionHealthDecision::Healthy
+            );
+        }
+        let dtangle =
+            mon.evaluate_observation(24.0, 16.0, 16.0, Some(rest_now - 0.68 * f_nom), Some(0.80));
+        assert!(
+            matches!(dtangle, ExtrusionHealthDecision::PausePrint { fault: ExtrusionFaultKind::UpstreamTangle, .. }),
+            "expected UpstreamTangle pause, got {dtangle:?}"
+        );
+
+        // 4. New print: Filament slip / air-printing (commanded Q = 16 mm^3/s, both force 0.12x & net iq 0.10x collapsed)
+        mon.on_print_state(false);
+        mon.on_print_state(true);
+        for t in [30.0, 32.0] {
+            assert_eq!(
+                mon.evaluate_observation(t, 16.0, 16.0, Some(rest_now - 0.12 * f_nom), Some(0.10)),
+                ExtrusionHealthDecision::Healthy
+            );
+        }
+        let dslip =
+            mon.evaluate_observation(34.0, 16.0, 16.0, Some(rest_now - 0.10 * f_nom), Some(0.09));
+        assert!(
+            matches!(dslip, ExtrusionHealthDecision::PausePrint { fault: ExtrusionFaultKind::FilamentSlip, .. }),
+            "expected FilamentSlip pause, got {dslip:?}"
+        );
+    }
+
+    #[test]
+    fn extrusion_health_ignores_flow_ramps_healthy_pa_cornering_and_single_polarity_spikes() {
+        let mut mon = ExtrusionHealthMonitor::new(ExtrusionHealthConfig::default());
+        mon.rest_raw_counts = Some(-3_157_000.0);
+        mon.on_print_state(true);
+
+        // Single upward bed-squish spike (+21,000 counts) on an unseeded monitor must NOT invert polarity (-1.0)
+        assert_eq!(
+            mon.evaluate_observation(1.0, 5.6, 5.6, Some(-3_136_000.0), Some(-0.37)),
+            ExtrusionHealthDecision::Healthy
+        );
+        assert_eq!(mon.force_polarity, -1.0);
+
+        // Seed realistic K2 Plus 0.8mm PLA baseline (`force_k = 1280`, `iq_rest = 0.044`, `iq_k = 0.016`)
+        mon.force_k_counts = 1280.0;
+        mon.pa_exponent = 0.78;
+        mon.iq_rest_a = 0.044;
+        mon.iq_k_a = 0.016;
+
+        let q = 5.61_f64;
+        let f_exp = 1280.0 * q.powf(0.78);
+
+        // Flow ramp after travel/deretraction (`prev_flow = 0.0 -> flow = 5.61`) with PA spike `iq = -0.55 A`
+        for t in [10.0, 12.0, 14.0, 16.0] {
+            assert_eq!(
+                mon.evaluate_observation(t, q, 0.0, Some(-3_157_000.0), Some(-0.55)),
+                ExtrusionHealthDecision::Healthy
+            );
+        }
+        assert_eq!(mon.tangle_streak, 0);
+
+        // Steady-flow curved Benchy hull (`iq = -0.37 A`, healthy nozzle melt force `0.95 * f_exp`)
+        for t in [20.0, 22.0, 24.0, 26.0] {
+            assert_eq!(
+                mon.evaluate_observation(t, q, q, Some(-3_157_000.0 - 0.95 * f_exp), Some(-0.37)),
+                ExtrusionHealthDecision::Healthy
+            );
+        }
+        assert_eq!(mon.tangle_streak, 0);
+        assert!(!mon.tripped_this_print);
+    }
+
+    #[test]
+    fn mechanical_health_evaluates_belt_skew_foc_friction_damped_shaper_and_freshness() {
+        let dir = temp_test_dir("mech_health");
+        let store = dir.join("hark_mech_health.json");
+        let mut mon = MechanicalHealthMonitor::new(MechanicalHealthConfig::default(), Some(store.clone()));
+        assert!(!mon.is_fresh(1_700_000_000.0, 12.0));
+
+        // Healthy belts (141 N / 138 N), balanced FOC cruise friction (0.42 A / 0.45 A),
+        // X shaper drifted +3.0 Hz (50.8 -> 53.8 Hz -> 50% EMA = 52.3 Hz), Y unchanged (23.6 -> 24.0 Hz < 1.5 Hz)
+        let rep = mon.evaluate_and_record(
+            1_700_000_000.0,
+            Some(141.0),
+            Some(138.0),
+            140.0,
+            0.15,
+            Some(0.42),
+            Some(-0.45),
+            ("mzv", 50.8),
+            ("mzv", 23.6),
+            Some(("mzv", 53.8)),
+            Some(("mzv", 24.0)),
+            true,
+        );
+        assert!(rep.ok, "expected healthy report: {:?}", rep.warnings);
+        assert_eq!(rep.belt_delta_n, Some(3.0));
+        assert_eq!(rep.applied_freq_x_hz, Some(52.3));
+        assert_eq!(rep.applied_freq_y_hz, None);
+        assert!(mon.is_fresh(1_700_000_000.0 + 3600.0, 12.0));
+        assert!(!mon.is_fresh(1_700_000_000.0 + 13.0 * 3600.0, 12.0));
+
+        // Reload from disk & verify persistence + 2x harmonic rejection + belt skew detection
+        let mut reloaded = MechanicalHealthMonitor::new(MechanicalHealthConfig::default(), Some(store));
+        assert!(reloaded.is_fresh(1_700_000_100.0, 12.0));
+        let bad_rep = reloaded.evaluate_and_record(
+            1_700_050_000.0,
+            Some(156.0),
+            Some(131.0), // 25 N differential > 15 N!
+            140.0,
+            0.15,
+            Some(1.55), // > 1.35 A rail friction!
+            Some(0.45),
+            ("mzv", 50.8),
+            ("mzv", 23.6),
+            Some(("mzv", 92.0)), // >35% harmonic jump -> rejected!
+            Some(("mzv", 23.8)),
+            true,
+        );
+        assert!(!bad_rep.ok);
+        assert!(bad_rep.belt_skew_warning);
+        assert!(bad_rep.friction_warning);
+        assert!(bad_rep.resonance_drift_warning);
+        assert_eq!(bad_rep.applied_freq_x_hz, None, "harmonic mis-lock must not apply");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

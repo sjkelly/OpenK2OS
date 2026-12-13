@@ -27,7 +27,8 @@ use crate::math::{m_fabs, m_max, m_min, m_sqrt};
 use crate::mesh::{isclose_zero, lerp, mesh_calc_z_slice};
 use crate::scurve::{
     build_master_scurve, calc_move_jerk, scurve_lookahead_v2, slice_master_for_submove,
-    MasterSliceCursor, SCURVE_COALESCE_COS_MIN,
+    MasterSliceCursor, SCURVE_ARC_COALESCE_COS_MIN, SCURVE_ARC_COALESCE_MAX_CHORD_MM,
+    SCURVE_COALESCE_COS_MIN,
 };
 
 pub const K2FAST_LOOKAHEAD_FLUSH_TIME: f64 = 0.150;
@@ -432,8 +433,10 @@ struct EngineMove {
     s_accel_t: f64,
     s_cruise_t: f64,
     s_decel_t: f64,
+    req_flow_mm3_s: f64,
     cb_slot: u32,
     is_kinematic: bool,
+    flow_capped: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -451,6 +454,7 @@ struct SuperMoveSpan {
     s_cruise_v2: f64,
     s_end_v2: f64,
     has_cruise: bool,
+    arc_clamped: bool,
 }
 
 impl EngineMove {
@@ -470,7 +474,7 @@ impl EngineMove {
 }
 
 #[inline(always)]
-fn can_coalesce_scurve_moves(prev: &EngineMove, curr: &EngineMove, pa_extrude_only: bool) -> bool {
+fn can_coalesce_scurve_base(prev: &EngineMove, curr: &EngineMove, pa_extrude_only: bool) -> bool {
     if prev.jerk <= 0.0 || curr.jerk <= 0.0 {
         return false;
     }
@@ -484,6 +488,9 @@ fn can_coalesce_scurve_moves(prev: &EngineMove, curr: &EngineMove, pa_extrude_on
         return false;
     }
     if m_fabs(prev.max_cruise_v2 - curr.max_cruise_v2) > 1.0e-6 * prev.max_cruise_v2 {
+        return false;
+    }
+    if prev.next_junction_v2 < prev.max_cruise_v2 * (1.0 - 1.0e-9) {
         return false;
     }
     let prev_has_e = prev.axes_d[3] != 0.0;
@@ -506,15 +513,60 @@ fn can_coalesce_scurve_moves(prev: &EngineMove, curr: &EngineMove, pa_extrude_on
             return false;
         }
     }
-    if prev.is_kinematic {
-        let dot = prev.axes_r[0] * curr.axes_r[0]
-            + prev.axes_r[1] * curr.axes_r[1]
-            + prev.axes_r[2] * curr.axes_r[2];
-        if dot < SCURVE_COALESCE_COS_MIN {
+    true
+}
+
+#[inline(always)]
+fn try_coalesce_scurve_into_span(
+    span: &mut SuperMoveSpan,
+    prev: &EngineMove,
+    curr: &EngineMove,
+    pa_extrude_only: bool,
+    is_committed_head: bool,
+) -> bool {
+    if !can_coalesce_scurve_base(prev, curr, pa_extrude_only) {
+        return false;
+    }
+    if !prev.is_kinematic {
+        return curr.corner_v2 >= span.max_cruise_v2 * (1.0 - 1.0e-9);
+    }
+    let dot = prev.axes_r[0] * curr.axes_r[0]
+        + prev.axes_r[1] * curr.axes_r[1]
+        + prev.axes_r[2] * curr.axes_r[2];
+
+    // 1. Collinear / unconstrained coalescing (`bed_mesh` Z-splits & gentle curves):
+    if dot >= SCURVE_COALESCE_COS_MIN && curr.corner_v2 >= span.max_cruise_v2 * (1.0 - 1.0e-9) {
+        return true;
+    }
+
+    // 2. Smooth constant-curvature short-chord arc coalescing (`G2`/`G3` circles, fillets, holes):
+    // Coalesces chords `<= 2.5 mm` turning by `<= 15 deg` into a single smooth tangential S-curve
+    // cruising at the arc's centripetal speed limit (`min(corner_v2)`), eliminating per-chord
+    // 6-segment cubic S-curve sawtooth oscillations and `stepcompress` packet floods.
+    if prev.move_d <= SCURVE_ARC_COALESCE_MAX_CHORD_MM
+        && curr.move_d <= SCURVE_ARC_COALESCE_MAX_CHORD_MM
+        && dot >= SCURVE_ARC_COALESCE_COS_MIN
+        && curr.corner_v2 > 0.0
+    {
+        if is_committed_head && curr.corner_v2 < span.max_start_v2 * (1.0 - 1.0e-9) {
             return false;
         }
+        let curvature_compatible = if !span.arc_clamped {
+            span.total_d <= SCURVE_ARC_COALESCE_MAX_CHORD_MM
+        } else {
+            curr.corner_v2 >= 0.75 * span.max_cruise_v2
+                && curr.corner_v2 <= 1.35 * span.max_cruise_v2
+        };
+        if curvature_compatible {
+            let new_ceil = m_min(span.max_cruise_v2, curr.corner_v2);
+            span.arc_clamped = true;
+            span.max_cruise_v2 = new_ceil;
+            span.max_start_v2 = m_min(span.max_start_v2, new_ceil);
+            span.max_mcr_start_v2 = m_min(span.max_mcr_start_v2, span.max_start_v2);
+            return true;
+        }
     }
-    curr.corner_v2 >= prev.max_cruise_v2 * (1.0 - 1.0e-9)
+    false
 }
 
 #[inline(always)]
@@ -711,6 +763,17 @@ pub struct K2FastEngine {
     flow_droop_beta: f64,
     /// Cumulative physical motor E advance (`ext_actual - th_commanded_e`) from flow-droop boost.
     droop_e_accum: f64,
+    /// Optional Z-height-adaptive kinematics taper (`SET_Z_KINEMATICS_TAPER`) scaling XY
+    /// acceleration, S-curve jerk, and square-corner velocity smoothly over `[z_start, z_end]`.
+    z_taper_enabled: bool,
+    z_taper_start_mm: f64,
+    z_taper_end_mm: f64,
+    z_taper_min_accel_scale: f64,
+    z_taper_min_jerk_scale: f64,
+    z_taper_min_scv_scale: f64,
+    /// Telemetry counters for dynamic volumetric flow ceiling (`SET_MAX_FLOW`).
+    flow_capped_moves: u64,
+    peak_requested_flow_mm3_s: f64,
     mesh_grid: Vec<f64>,
     mesh_x_cnt: usize,
     mesh_y_cnt: usize,
@@ -779,6 +842,14 @@ impl K2FastEngine {
             state,
             flow_droop_beta: 0.0,
             droop_e_accum: 0.0,
+            z_taper_enabled: false,
+            z_taper_start_mm: 50.0,
+            z_taper_end_mm: 350.0,
+            z_taper_min_accel_scale: 1.0,
+            z_taper_min_jerk_scale: 1.0,
+            z_taper_min_scv_scale: 1.0,
+            flow_capped_moves: 0,
+            peak_requested_flow_mm3_s: 0.0,
             mesh_grid: Vec::new(),
             mesh_x_cnt: 0,
             mesh_y_cnt: 0,
@@ -854,7 +925,7 @@ impl K2FastEngine {
         newpos: &[f64; 4],
         speed: f64,
     ) -> Result<Option<EngineMove>, ()> {
-        let (max_vel, max_acc, max_jerk, junc_dev, mcr_acc) = self.active_limits();
+        let (max_vel, mut max_acc, mut max_jerk, mut junc_dev, mut mcr_acc) = self.active_limits();
         let mut end_pos = *newpos;
         let mut accel = max_acc;
         let mut velocity = m_min(speed, max_vel);
@@ -886,6 +957,26 @@ impl K2FastEngine {
             is_kinematic = false;
         } else {
             inv_move_d = 1.0 / move_d;
+            if self.z_taper_enabled && (axes_d[0] != 0.0 || axes_d[1] != 0.0) {
+                let z = m_max(start_pos[2], end_pos[2]);
+                if z > self.z_taper_start_mm && self.z_taper_end_mm > self.z_taper_start_mm {
+                    let t = m_min(
+                        1.0,
+                        (z - self.z_taper_start_mm)
+                            / (self.z_taper_end_mm - self.z_taper_start_mm),
+                    );
+                    // C^1 cubic Hermite smoothstep (`du/dz = 0` at both z_start and z_end)
+                    let u = t * t * (3.0 - 2.0 * t);
+                    let s_a = 1.0 - u * (1.0 - self.z_taper_min_accel_scale);
+                    let s_j = 1.0 - u * (1.0 - self.z_taper_min_jerk_scale);
+                    let s_scv = 1.0 - u * (1.0 - self.z_taper_min_scv_scale);
+                    max_acc *= s_a;
+                    mcr_acc *= s_a;
+                    max_jerk *= s_j;
+                    junc_dev *= (s_scv * s_scv) / m_max(s_a, 1.0e-6);
+                    accel = max_acc;
+                }
+            }
         }
 
         let axes_r = [
@@ -925,8 +1016,10 @@ impl K2FastEngine {
             s_accel_t: 0.0,
             s_cruise_t: 0.0,
             s_decel_t: 0.0,
+            req_flow_mm3_s: 0.0,
             cb_slot: 0,
             is_kinematic,
+            flow_capped: false,
         };
 
         // 1. CoreXY / Cartesian kinematic check (`kin.check_move`)
@@ -973,11 +1066,14 @@ impl K2FastEngine {
                     self.cfg.max_e_accel * inv_extrude_r,
                 );
             } else {
+                let req_v = m_sqrt(mv.max_cruise_v2);
+                mv.req_flow_mm3_s = req_v * axis_r * self.cfg.filament_area;
                 if self.cfg.max_flow > 0.0 {
-                    mv.limit_speed(
-                        self.cfg.max_flow / (axis_r * self.cfg.filament_area),
-                        mv.accel,
-                    );
+                    let cap_v = self.cfg.max_flow / (axis_r * self.cfg.filament_area);
+                    if cap_v * cap_v + 1.0e-9 < mv.max_cruise_v2 {
+                        mv.flow_capped = true;
+                    }
+                    mv.limit_speed(cap_v, mv.accel);
                 }
                 if axis_r > self.cfg.max_extrude_ratio
                     && axis_d > self.cfg.nozzle_diameter * self.cfg.max_extrude_ratio
@@ -992,6 +1088,12 @@ impl K2FastEngine {
 
     #[inline(always)]
     fn push_ring_move(&mut self, mut mv: EngineMove) -> bool {
+        if mv.req_flow_mm3_s > self.peak_requested_flow_mm3_s {
+            self.peak_requested_flow_mm3_s = mv.req_flow_mm3_s;
+        }
+        if mv.flow_capped {
+            self.flow_capped_moves += 1;
+        }
         if self.ring_len == self.ring.len() {
             self.grow_ring();
         }
@@ -1365,15 +1467,31 @@ impl K2FastEngine {
                 ..SuperMoveSpan::default()
             });
         }
+        let active_stream = self.state.special_queuing_state_active == 0;
         for i in 1..n {
             let prev = self.ring[(head + i - 1) & mask];
             let curr = self.ring[(head + i) & mask];
-            let span_len = i - self.super_scratch.last().unwrap().start_off;
-            if span_len < 512 && can_coalesce_scurve_moves(&prev, &curr, pa_extrude_only) {
+            let is_committed_head = active_stream && self.super_scratch.len() == 1;
+            let coalesced = {
                 let last = self.super_scratch.last_mut().unwrap();
-                last.end_off = i;
-                last.total_d += curr.move_d;
-            } else {
+                let span_len = i - last.start_off;
+                if span_len < 512
+                    && try_coalesce_scurve_into_span(
+                        last,
+                        &prev,
+                        &curr,
+                        pa_extrude_only,
+                        is_committed_head,
+                    )
+                {
+                    last.end_off = i;
+                    last.total_d += curr.move_d;
+                    true
+                } else {
+                    false
+                }
+            };
+            if !coalesced {
                 let prev_sp = *self.super_scratch.last().unwrap();
                 let fwd_reach = scurve_lookahead_v2(
                     prev_sp.max_start_v2,
@@ -2382,10 +2500,14 @@ pub extern "C" fn k2fast_engine_set_state(
         st.th_junction_deviation = eng.cfg.junction_deviation;
         st.th_mcr_pseudo_accel = eng.cfg.mcr_pseudo_accel;
     }
-    if eng.flow_droop_beta == 0.0 || m_fabs(st.ext_last_pos - st.th_commanded_pos[3]) < 1.0e-12 {
+    // Only reset `droop_e_accum` when the lookahead ring is empty AND the caller explicitly
+    // resynchronized physical extruder position (`Toolhead::set_position`, where
+    // `st.ext_last_pos == st.th_commanded_pos[3]`). Never recompute `droop_e_accum` from
+    // `st.ext_last_pos - st.th_commanded_pos[3]` while `eng.ring_len > 0` (e.g. non-blocking
+    // `M204` / `SET_VELOCITY_LIMIT` -> `sync_engine_config`), and never zero `droop_e_accum`
+    // merely because `flow_droop_beta` was toggled back to `0.0` without `set_position`.
+    if eng.ring_len == 0 && m_fabs(st.ext_last_pos - st.th_commanded_pos[3]) < 1.0e-12 {
         eng.droop_e_accum = 0.0;
-    } else {
-        eng.droop_e_accum = st.ext_last_pos - st.th_commanded_pos[3];
     }
     eng.state = st;
     0
@@ -2413,6 +2535,67 @@ pub extern "C" fn k2fast_engine_get_flow_droop(engine: *const K2FastEngine) -> f
         return 0.0;
     }
     unsafe { (*engine).flow_droop_beta }
+}
+
+/// Configure Z-height-adaptive kinematics tapering (`SET_Z_KINEMATICS_TAPER`) for XY moves.
+/// When `enabled != 0` and `end_z > start_z`, smoothly scales XY `accel`, `jerk`, and effective
+/// `square_corner_velocity` using a C^1 cubic Hermite smoothstep across `[start_z, end_z]`.
+#[no_mangle]
+pub extern "C" fn k2fast_engine_set_z_taper(
+    engine: *mut K2FastEngine,
+    enabled: i32,
+    start_z: f64,
+    end_z: f64,
+    min_accel_scale: f64,
+    min_jerk_scale: f64,
+    min_scv_scale: f64,
+) -> i32 {
+    if engine.is_null() {
+        return -1;
+    }
+    let eng = unsafe { &mut *engine };
+    let sa = if min_accel_scale.is_finite() {
+        m_min(m_max(min_accel_scale, 0.05), 1.0)
+    } else {
+        1.0
+    };
+    let sj = if min_jerk_scale.is_finite() {
+        m_min(m_max(min_jerk_scale, 0.05), 1.0)
+    } else {
+        1.0
+    };
+    let sscv = if min_scv_scale.is_finite() {
+        m_min(m_max(min_scv_scale, 0.10), 1.0)
+    } else {
+        1.0
+    };
+    let sz = if start_z.is_finite() { m_max(start_z, 0.0) } else { 50.0 };
+    let ez = if end_z.is_finite() { m_max(end_z, sz + 1.0) } else { sz + 300.0 };
+    eng.z_taper_start_mm = sz;
+    eng.z_taper_end_mm = ez;
+    eng.z_taper_min_accel_scale = sa;
+    eng.z_taper_min_jerk_scale = sj;
+    eng.z_taper_min_scv_scale = sscv;
+    eng.z_taper_enabled = enabled != 0 && (sa < 0.999_999 || sj < 0.999_999 || sscv < 0.999_999);
+    0
+}
+
+/// Read `(flow_capped_moves, peak_requested_flow_mm3_s)` accumulated by `SET_MAX_FLOW`.
+pub fn k2fast_engine_flow_cap_stats(engine: *const K2FastEngine) -> (u64, f64) {
+    if engine.is_null() {
+        return (0, 0.0);
+    }
+    let eng = unsafe { &*engine };
+    (eng.flow_capped_moves, eng.peak_requested_flow_mm3_s)
+}
+
+#[no_mangle]
+pub extern "C" fn k2fast_engine_reset_flow_cap_stats(engine: *mut K2FastEngine) {
+    if !engine.is_null() {
+        let eng = unsafe { &mut *engine };
+        eng.flow_capped_moves = 0;
+        eng.peak_requested_flow_mm3_s = 0.0;
+    }
 }
 
 #[no_mangle]
@@ -3095,6 +3278,29 @@ pub fn k2fast_engine_pending_ring_time(engine: *const K2FastEngine) -> (usize, f
         sum_t += eng.ring[(head + i) & mask].min_move_t;
     }
     (n, sum_t)
+}
+
+/// Return `(net_filament_mm, sum_min_move_t)` across un-flushed moves in `K2FastEngine`'s
+/// lookahead ring so thermal feedforward sees queued extrusion before `trapq` flush.
+pub fn k2fast_engine_pending_ring_flow_mm(engine: *const K2FastEngine) -> (f64, f64) {
+    if engine.is_null() {
+        return (0.0, 0.0);
+    }
+    let eng = unsafe { &*engine };
+    let n = eng.ring_len;
+    if n == 0 {
+        return (0.0, 0.0);
+    }
+    let mask = eng.ring_mask();
+    let head = eng.ring_head;
+    let mut net_e = 0.0;
+    let mut sum_t = 0.0;
+    for i in 0..n {
+        let m = &eng.ring[(head + i) & mask];
+        net_e += m.axes_d[3];
+        sum_t += m.min_move_t;
+    }
+    (net_e, sum_t)
 }
 
 #[cfg(test)]
@@ -4170,6 +4376,339 @@ G1 X120 Y40 Z0.2 E2.0 F18000\n";
                     (b.start_x - end_x).abs() < 1.0e-11,
                     "ext_trapq discontinuity: {} -> {}",
                     end_x,
+                    b.start_x
+                );
+            }
+        });
+
+        k2fast_engine_destroy(eng);
+    }
+
+    #[test]
+    fn test_z_height_kinematics_taper_scales_accel_jerk_and_exact_scv() {
+        let run_corner_at_z = |z: f64, enable_taper: bool| -> (f64, f64, f64) {
+            RECORDED_SEGS.with(|r| r.borrow_mut().clear());
+            let eng = k2fast_engine_create();
+            let mut cfg = base_test_config();
+            cfg.bed_mesh_active = 0;
+            cfg.has_z_mesh = 0;
+            cfg.trapq_append_segs_fn = (mock_trapq_append_segs as TrapqAppendSegsFn as usize) as u64;
+            cfg.max_accel = 30_000.0;
+            cfg.max_jerk = 7_500_000.0;
+            let scv = 10.0;
+            cfg.junction_deviation = (scv * scv * (core::f64::consts::SQRT_2 - 1.0)) / cfg.max_accel;
+            cfg.mcr_pseudo_accel = cfg.max_accel;
+            k2fast_engine_configure(eng, &cfg);
+            k2fast_engine_set_z_taper(
+                eng,
+                enable_taper as i32,
+                50.0,
+                350.0,
+                0.40,
+                0.30,
+                0.50,
+            );
+            let mut st = K2FastSyncState::default();
+            st.gm_speed = 300.0;
+            st.gm_speed_factor = 1.0 / 60.0;
+            st.gm_extrude_factor = 1.0;
+            st.gm_absolute_coord = 1;
+            st.gm_absolute_extrude = 0;
+            st.junction_flush = 10.0;
+            st.th_commanded_pos = [50.0, 50.0, z, 0.0];
+            st.gm_last_pos = [50.0, 50.0, z, 0.0];
+            st.bm_last_pos = [50.0, 50.0, z, 0.0];
+            st.th_max_velocity = cfg.max_velocity;
+            st.th_max_accel = cfg.max_accel;
+            st.th_max_jerk = cfg.max_jerk;
+            st.th_junction_deviation = cfg.junction_deviation;
+            st.th_mcr_pseudo_accel = cfg.mcr_pseudo_accel;
+            k2fast_engine_set_state(eng, &st);
+
+            // 90-degree corner at Z: (50,50) -> (150,50) -> (150,150)
+            let gcode = b"G1 X150 Y50 F18000\nG1 X150 Y150 F18000\n";
+            let mut res = K2FastBlockResult::default();
+            assert_eq!(
+                k2fast_engine_process_block(
+                    eng,
+                    gcode.as_ptr(),
+                    gcode.len(),
+                    0,
+                    0,
+                    0.0,
+                    1000.0,
+                    &mut st,
+                    &mut res,
+                ),
+                0
+            );
+            let e_ref = unsafe { &*eng };
+            let m0 = e_ref.ring[e_ref.ring_idx(0)];
+            let m1 = e_ref.ring[e_ref.ring_idx(1)];
+            let corner_v = m1.max_start_v2.sqrt();
+            k2fast_engine_destroy(eng);
+            (m0.accel, m0.jerk, corner_v)
+        };
+
+        // Below z_start (Z = 20 mm): identical to untapered (30000, 7.5e6, SCV = 10.0 mm/s)
+        let (a_low, j_low, v_low) = run_corner_at_z(20.0, true);
+        let (a_off, j_off, v_off) = run_corner_at_z(350.0, false);
+        assert!((a_low - 30_000.0).abs() < 1.0e-9);
+        assert!((j_low - 7_500_000.0).abs() < 1.0e-6);
+        assert!((v_low - 10.0).abs() < 1.0e-6);
+        assert!((a_off - a_low).abs() < 1.0e-12 && (j_off - j_low).abs() < 1.0e-12 && (v_off - v_low).abs() < 1.0e-12);
+
+        // Midpoint (Z = 200 mm -> t = 0.5 -> smoothstep u = 0.5):
+        // s_a = 0.70, s_j = 0.65, s_scv = 0.75 -> corner_v = 7.5 mm/s
+        let (a_mid, j_mid, v_mid) = run_corner_at_z(200.0, true);
+        assert!((a_mid - 21_000.0).abs() < 1.0e-6, "a_mid={a_mid}");
+        assert!((j_mid - 4_875_000.0).abs() < 1.0e-3, "j_mid={j_mid}");
+        assert!((v_mid - 7.5).abs() < 1.0e-6, "v_mid={v_mid}");
+
+        // Top of travel (Z = 350 mm -> u = 1.0): s_a = 0.40, s_j = 0.30, s_scv = 0.50 -> corner_v = 5.0 mm/s
+        let (a_top, j_top, v_top) = run_corner_at_z(350.0, true);
+        assert!((a_top - 12_000.0).abs() < 1.0e-6, "a_top={a_top}");
+        assert!((j_top - 2_250_000.0).abs() < 1.0e-3, "j_top={j_top}");
+        assert!((v_top - 5.0).abs() < 1.0e-6, "v_top={v_top}");
+    }
+
+    #[test]
+    fn test_flow_cap_stats_and_pending_ring_flow_mm() {
+        let eng = k2fast_engine_create();
+        let mut cfg = base_test_config();
+        cfg.bed_mesh_active = 0;
+        cfg.has_z_mesh = 0;
+        cfg.max_flow = 20.0; // 20 mm^3/s ceiling
+        k2fast_engine_configure(eng, &cfg);
+
+        let mut st = K2FastSyncState::default();
+        st.gm_speed = 200.0;
+        st.gm_speed_factor = 1.0 / 60.0;
+        st.gm_extrude_factor = 1.0;
+        st.gm_absolute_coord = 1;
+        st.gm_absolute_extrude = 0;
+        st.junction_flush = 10.0;
+        st.th_commanded_pos = [50.0, 50.0, 0.2, 0.0];
+        st.gm_last_pos = [50.0, 50.0, 0.2, 0.0];
+        st.bm_last_pos = [50.0, 50.0, 0.2, 0.0];
+        k2fast_engine_set_state(eng, &st);
+
+        // Move 1: 100 mm in XY with E=5.0 mm at F12000 (200 mm/s -> E=10 mm/s -> Q=24.05 mm^3/s > 20.0 -> capped!)
+        // Move 2: 50 mm in XY with E=1.0 mm at F6000 (100 mm/s -> E=2 mm/s -> Q=4.81 mm^3/s < 20.0 -> uncapped)
+        let gcode = b"G1 X150 Y50 E5.0 F12000\nG1 X200 Y50 E1.0 F6000\n";
+        let mut res = K2FastBlockResult::default();
+        assert_eq!(
+            k2fast_engine_process_block(
+                eng,
+                gcode.as_ptr(),
+                gcode.len(),
+                0,
+                0,
+                0.0,
+                1000.0,
+                &mut st,
+                &mut res,
+            ),
+            0
+        );
+
+        let (capped, peak_q) = k2fast_engine_flow_cap_stats(eng);
+        assert_eq!(capped, 1);
+        assert!((peak_q - 5.0 / 100.0 * 200.0 * cfg.filament_area).abs() < 1.0e-6);
+
+        let (ring_e, ring_t) = k2fast_engine_pending_ring_flow_mm(eng);
+        assert!((ring_e - 6.0).abs() < 1.0e-9);
+        assert!(ring_t > 0.9);
+
+        k2fast_engine_reset_flow_cap_stats(eng);
+        assert_eq!(k2fast_engine_flow_cap_stats(eng), (0, 0.0));
+        k2fast_engine_destroy(eng);
+    }
+
+    #[test]
+    fn test_scurve_constant_curvature_g2_g3_arc_coalescing_eliminates_sawtooth() {
+        RECORDED_SEGS.with(|r| r.borrow_mut().clear());
+        let eng = k2fast_engine_create();
+        let mut cfg = base_test_config();
+        cfg.trapq_append_segs_fn = (mock_trapq_append_segs as *const () as usize) as u64;
+        cfg.xyz_trapq = 0x5555;
+        cfg.ext_trapq = 0x6666;
+        cfg.limits_max = [360.0, 400.0, 360.0];
+        cfg.bed_mesh_active = 0;
+        cfg.has_z_mesh = 0;
+        cfg.mm_per_arc_segment = 2.0;
+        cfg.arc_max_deviation = 0.01;
+        cfg.max_velocity = 500.0;
+        cfg.max_accel = 5_000.0;
+        cfg.max_jerk = 5_000_000.0;
+        assert_eq!(k2fast_engine_configure(eng, &cfg), 0);
+
+        let mut st = K2FastSyncState::default();
+        st.gm_last_pos = [217.0, 364.5, 10.0, 0.0];
+        st.bm_last_pos = st.gm_last_pos;
+        st.th_commanded_pos = st.gm_last_pos;
+        st.gm_speed = 166.666_666_666_666_66;
+        st.gm_speed_factor = 1.0 / 60.0;
+        st.gm_extrude_factor = 1.0;
+        st.gm_absolute_coord = 1;
+        st.gm_absolute_extrude = 0;
+        st.junction_flush = 10.0;
+        st.th_max_velocity = 500.0;
+        st.th_max_accel = 5_000.0;
+        st.th_square_corner_velocity = 5.0;
+        st.th_min_cruise_ratio = 0.5;
+        st.th_max_jerk = 5_000_000.0;
+        recalc_junction_deviation(&mut st);
+        st.special_queuing_state_active = 1;
+        assert_eq!(k2fast_engine_set_state(eng, &st), 0);
+
+        // Exact `NOZZLE_WIPE` R=4 mm circle pair (`G2 I4 J0 F10000` + linear + `G3 I-4 J0 F10000`)
+        let gcode = b"G2 I4 J0 F10000\nG1 X233 Y364.5 F15000\nG3 I-4 J0 F10000\n";
+        let mut res = K2FastBlockResult::default();
+        assert_eq!(
+            k2fast_engine_process_block(
+                eng,
+                gcode.as_ptr(),
+                gcode.len(),
+                1,
+                0,
+                0.250,
+                1e9,
+                &mut st,
+                &mut res,
+            ),
+            0
+        );
+        let mut fr = K2FastBlockResult::default();
+        let flushed = k2fast_engine_flush_to_trapq(eng, 0, 0.250, &mut st, &mut fr);
+        assert!(flushed >= 90, "expected >= 90 arc chords, got {flushed}");
+
+        RECORDED_SEGS.with(|r| {
+            let all = r.borrow();
+            let xyz_segs: Vec<K2TrapqSeg> = all
+                .iter()
+                .filter(|(tq, _)| *tq == 0x5555)
+                .map(|(_, s)| *s)
+                .collect();
+            // Coalesced circles emit ~1 constant-velocity segment per chord (~110 total)
+            // instead of 6 oscillating cubic segments per chord (540+ segments)!
+            assert!(
+                xyz_segs.len() <= 140,
+                "expected coalesced G2/G3 circles to emit <= 140 TrapQ segments, got {}",
+                xyz_segs.len()
+            );
+            let cruise_segs = xyz_segs
+                .iter()
+                .filter(|s| s.c2 == 0.0 && s.c3 == 0.0)
+                .count();
+            assert!(
+                cruise_segs >= 70,
+                "expected smooth constant-velocity (c2=0, c3=0) arc cruise segments, got {cruise_segs}"
+            );
+            for w in xyz_segs.windows(2) {
+                let a = &w[0];
+                let b = &w[1];
+                assert!(((a.print_time + a.move_t) - b.print_time).abs() < 1e-11);
+                let v_end = a.c1 + (2.0 * a.c2 + 3.0 * a.c3 * a.move_t) * a.move_t;
+                assert!(
+                    (v_end - b.c1).abs() < 1e-7,
+                    "velocity discontinuity: {v_end} -> {}",
+                    b.c1
+                );
+            }
+        });
+
+        k2fast_engine_destroy(eng);
+    }
+
+    #[test]
+    fn test_flow_droop_preserves_e_continuity_across_mid_ring_m204_and_beta_zero_toggle() {
+        RECORDED_SEGS.with(|r| r.borrow_mut().clear());
+        let eng = k2fast_engine_create();
+        let mut cfg = base_test_config();
+        cfg.trapq_append_segs_fn = (mock_trapq_append_segs as *const () as usize) as u64;
+        cfg.xyz_trapq = 0x7777;
+        cfg.ext_trapq = 0x8888;
+        cfg.bed_mesh_active = 0;
+        cfg.has_z_mesh = 0;
+        cfg.max_jerk = 7_500_000.0;
+        assert_eq!(k2fast_engine_configure(eng, &cfg), 0);
+        assert_eq!(k2fast_engine_set_flow_droop(eng, 0.000101), 0);
+
+        let mut st = K2FastSyncState::default();
+        st.th_commanded_pos = [150.0, 170.0, 0.4, 280.0];
+        st.gm_last_pos = st.th_commanded_pos;
+        st.bm_last_pos = st.th_commanded_pos;
+        st.ext_last_pos = 280.0;
+        st.gm_speed = 200.0;
+        st.gm_speed_factor = 1.0 / 60.0;
+        st.gm_extrude_factor = 1.0;
+        st.gm_absolute_coord = 1;
+        st.gm_absolute_extrude = 0;
+        st.junction_flush = 10.0;
+        st.th_max_velocity = 800.0;
+        st.th_max_accel = 2000.0;
+        st.th_square_corner_velocity = 10.0;
+        st.th_max_jerk = 7_500_000.0;
+        recalc_junction_deviation(&mut st);
+        st.special_queuing_state_active = 1;
+        assert_eq!(k2fast_engine_set_state(eng, &st), 0);
+
+        let mut res = K2FastBlockResult::default();
+        // 1. Flush initial extrusion move so `droop_e_accum > 0`
+        let p1 = [190.0, 170.0, 0.4, 283.0];
+        assert_eq!(k2fast_engine_push_gcode_move(eng, p1.as_ptr(), 200.0, 0.250, &mut st, &mut res), 0);
+        assert!(k2fast_engine_flush_to_trapq(eng, 0, 0.250, &mut st, &mut res) > 0);
+        assert!(st.ext_last_pos > 283.005);
+
+        // 2. Queue multiple un-flushed Layer-1 moves (`ring_len > 0`), then simulate `M204 S500` +
+        //    `SET_VELOCITY_LIMIT SQUARE_CORNER_VELOCITY=9` (`get_state` -> `set_state` mid-ring!)
+        st.junction_flush = 10.0;
+        st.special_queuing_state_active = 1;
+        assert_eq!(k2fast_engine_set_state(eng, &st), 0);
+        let p2 = [190.0, 185.0, 0.4, 284.5];
+        let p3 = [170.0, 185.0, 0.4, 286.2];
+        assert_eq!(k2fast_engine_push_gcode_move(eng, p2.as_ptr(), 60.0, 1.0, &mut st, &mut res), 0);
+        assert_eq!(k2fast_engine_push_gcode_move(eng, p3.as_ptr(), 60.0, 1.0, &mut st, &mut res), 0);
+        assert_eq!(k2fast_engine_queue_len(eng), 2);
+
+        let mut cur = K2FastSyncState::default();
+        k2fast_engine_get_state(eng, &mut cur);
+        cur.th_max_accel = 500.0;
+        cur.th_square_corner_velocity = 9.0;
+        recalc_junction_deviation(&mut cur);
+        assert_eq!(k2fast_engine_set_state(eng, &cur), 0);
+
+        let p4 = [170.0, 171.0, 0.4, 287.8];
+        assert_eq!(k2fast_engine_push_gcode_move(eng, p4.as_ptr(), 40.0, 1.0, &mut st, &mut res), 0);
+        assert!(k2fast_engine_flush_to_trapq(eng, 0, 1.0, &mut st, &mut res) > 0);
+
+        // 3. Toggle `SET_FLOW_DROOP BETA=0` without `set_position` and emit one more extrusion move
+        assert_eq!(k2fast_engine_set_flow_droop(eng, 0.0), 0);
+        st.junction_flush = 10.0;
+        st.special_queuing_state_active = 1;
+        assert_eq!(k2fast_engine_set_state(eng, &st), 0);
+        let p5 = [160.0, 171.0, 0.4, 288.8];
+        assert_eq!(k2fast_engine_push_gcode_move(eng, p5.as_ptr(), 40.0, 2.5, &mut st, &mut res), 0);
+        assert!(k2fast_engine_flush_to_trapq(eng, 0, 2.5, &mut st, &mut res) > 0);
+
+        // Verify strict C0 position continuity across EVERY emitted `ext_trapq` segment (`0` jumps!)
+        RECORDED_SEGS.with(|r| {
+            let all = r.borrow();
+            let e_segs: Vec<K2TrapqSeg> = all
+                .iter()
+                .filter(|(tq, _)| *tq == 0x8888)
+                .map(|(_, s)| *s)
+                .collect();
+            assert!(e_segs.len() >= 5);
+            for w in e_segs.windows(2) {
+                let a = &w[0];
+                let b = &w[1];
+                let dt = a.move_t;
+                let a_end_e = a.start_x + (a.c1 + (a.c2 + a.c3 * dt) * dt) * dt * a.axes_r_x;
+                assert!(
+                    (a_end_e - b.start_x).abs() < 1.0e-10,
+                    "ext_trapq E position jump across segment boundary: {a_end_e} -> {}",
                     b.start_x
                 );
             }

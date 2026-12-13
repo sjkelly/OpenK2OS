@@ -796,6 +796,85 @@ impl TrapQ {
 
         res as c_int
     }
+
+    /// Integrate signed `X`-axis displacement (`ext_trapq` filament travel in mm) across
+    /// `[start_time, end_time]` over both `history` and active `moves`, and return
+    /// `(signed_dx, queued_horizon_end_time)` with zero heap allocations.
+    pub fn integrate_axis_x(&self, start_time: f64, end_time: f64) -> (f64, f64) {
+        let mut horizon_end = 0.0_f64;
+        let tail_idx = self.moves.len().saturating_sub(1);
+        if tail_idx > 1 {
+            let last_m = self.moves.get(tail_idx - 1);
+            let mend = last_m.print_time + last_m.move_t;
+            if mend > horizon_end && mend < NEVER_TIME * 0.5 {
+                horizon_end = mend;
+            }
+        }
+        if !self.history.is_empty() {
+            let last_h = self.history.get(self.history.len() - 1);
+            let hend = last_h.print_time + last_h.move_t;
+            if hend > horizon_end && hend < NEVER_TIME * 0.5 {
+                horizon_end = hend;
+            }
+        }
+        if !(end_time > start_time) {
+            return (0.0, horizon_end);
+        }
+
+        let mut net_dx = 0.0_f64;
+        for idx in 1..tail_idx {
+            let m = self.moves.get(idx);
+            let m_start = m.print_time;
+            if m_start >= end_time {
+                break;
+            }
+            let m_end = m_start + m.move_t;
+            if m_end <= start_time || !m.is_moving() || m.axes_r.x == 0.0 {
+                continue;
+            }
+            let t0 = if start_time > m_start {
+                start_time - m_start
+            } else {
+                0.0
+            };
+            let t1 = if end_time < m_end {
+                end_time - m_start
+            } else {
+                m.move_t
+            };
+            if t1 > t0 {
+                net_dx += m.axes_r.x * (m.get_distance(t1) - m.get_distance(t0));
+            }
+        }
+
+        let mut h_idx = self.history.len();
+        while h_idx > 0 {
+            h_idx -= 1;
+            let m = self.history.get(h_idx);
+            let m_end = m.print_time + m.move_t;
+            if m_end <= start_time {
+                break;
+            }
+            if m.print_time >= end_time || !m.is_moving() || m.axes_r.x == 0.0 {
+                continue;
+            }
+            let t0 = if start_time > m.print_time {
+                start_time - m.print_time
+            } else {
+                0.0
+            };
+            let t1 = if end_time < m_end {
+                end_time - m.print_time
+            } else {
+                m.move_t
+            };
+            if t1 > t0 {
+                net_dx += m.axes_r.x * (m.get_distance(t1) - m.get_distance(t0));
+            }
+        }
+
+        (net_dx, horizon_end)
+    }
 }
 
 /// Update `TrapQ` sentinels before step generation.
@@ -904,6 +983,26 @@ pub unsafe extern "C" fn trapq_extract_old(
         return 0;
     }
     (*tq).extract_old(p, max, start_time, end_time)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn trapq_integrate_axis_x(
+    tq: *mut TrapQ,
+    start_time: f64,
+    end_time: f64,
+    out_horizon_end: *mut f64,
+) -> f64 {
+    if tq.is_null() {
+        if !out_horizon_end.is_null() {
+            *out_horizon_end = 0.0;
+        }
+        return 0.0;
+    }
+    let (dx, horizon) = (*tq).integrate_axis_x(start_time, end_time);
+    if !out_horizon_end.is_null() {
+        *out_horizon_end = horizon;
+    }
+    dx
 }
 
 #[cfg(test)]
@@ -1159,5 +1258,49 @@ mod tests {
         assert!(tq.moves.len() >= 3);
         assert_eq!(tq.moves.get(0).print_time, -1.0);
         assert_eq!(tq.moves.get(tq.moves.len() - 1).move_t, NEVER_TIME);
+    }
+
+    #[test]
+    fn test_trapq_integrate_axis_x_scurve_history_and_retract_cancel() {
+        unsafe {
+            let tq = trapq_alloc();
+            // 1. Extrude +10.0 mm over [10.0, 11.0] (constant v = 10 mm/s)
+            trapq_append(
+                tq, 10.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 10.0, 10.0, 0.0,
+            );
+            // 2. Retract -0.8 mm over [11.0, 11.1] and unretract +0.8 mm over [11.2, 11.3]
+            trapq_append(
+                tq, 11.0, 0.0, 0.1, 0.0, 10.0, 0.0, 0.0, -1.0, 0.0, 0.0, 8.0, 8.0, 0.0,
+            );
+            trapq_append(
+                tq, 11.2, 0.0, 0.1, 0.0, 9.2, 0.0, 0.0, 1.0, 0.0, 0.0, 8.0, 8.0, 0.0,
+            );
+            // 3. Cubic S-curve segment over [11.3, 11.8] (dt = 0.5: d = c1*t + c2*t^2 + c3*t^3)
+            let seg = MoveSeg {
+                print_time: 11.3,
+                move_t: 0.5,
+                c1: 4.0,
+                c2: 6.0,
+                c3: 8.0,
+                start_pos: Coord::new(10.0, 0.0, 0.0),
+                axes_r: Coord::new(1.0, 1.0, 0.0),
+            };
+            trapq_append_segs(tq, &seg, 1);
+
+            let mut horizon = 0.0;
+            // Retract + unretract over [11.0, 11.3] cancels to 0.0 net fresh filament!
+            let dx_hop = trapq_integrate_axis_x(tq, 11.0, 11.3, &mut horizon);
+            assert!(dx_hop.abs() < 1.0e-12, "dx_hop={dx_hop}");
+            assert!((horizon - 11.8).abs() < 1.0e-12, "horizon={horizon}");
+
+            // Move first segment partly into history (`finalize_moves` at 10.5)
+            trapq_finalize_moves(tq, 11.05, 5.0);
+            // Integrate across history + active moves [10.25, 11.8]:
+            // 0.75 * 10.0 (= 7.5) + 0.0 (retract/unretract) + (4*0.5 + 6*0.25 + 8*0.125 = 4.5) = 12.0 mm
+            let dx_total = trapq_integrate_axis_x(tq, 10.25, 11.8, &mut horizon);
+            assert!((dx_total - 12.0).abs() < 1.0e-9, "dx_total={dx_total}");
+
+            trapq_free(tq);
+        }
     }
 }

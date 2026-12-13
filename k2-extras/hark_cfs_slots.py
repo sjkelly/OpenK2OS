@@ -646,7 +646,11 @@ class HarkCfsSlots:
                 ('pa_exponent', 'PA_EXP', 0.0, 1.0),
                 ('pa_ref_velocity', 'PA_VC', 0.0, 50.0),
                 ('flow_droop', 'FLOW_DROOP', -1e-3, 5e-3),
-                ('pa_scale', 'PA_SCALE', 0.0, 5.0)):
+                ('pa_scale', 'PA_SCALE', 0.0, 5.0),
+                ('smart_prime_ts', 'CAL_TS', 0.0, 1e13),
+                ('smart_prime_temp', 'CAL_TEMP', 0.0, 500.0),
+                ('smart_prime_nozzle', 'CAL_NOZZLE', 0.0, 4.0),
+                ('max_clean_flow', 'MAX_FLOW', 0.0, 200.0)):
             val = gcmd.get_float(param, None, minval=lo, maxval=hi)
             if val is not None:
                 if abs(val) > 1e-12:

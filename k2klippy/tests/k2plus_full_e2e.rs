@@ -3680,10 +3680,362 @@ fn wave5_large_gcode_bounded_streaming_and_smart_warm_z_homing() {
         "expected SD progress at t=0.75 s to remain < 8% of 600 s job, got {prog2:.4}"
     );
 
-    // Cleanly stop the 600 s stream via `SDCARD_RESET_FILE` and shut down.
+    // Verify lookahead volumetric-flow thermal feedforward telemetry (`predicted_flow > 0`)
+    // plus `extrusion_health` & `mechanical_health` live objects during active SD streaming!
+    let (ff_q, _) = client.call(
+        "objects/query",
+        json!({"objects": {"extruder": null, "extrusion_health": null, "mechanical_health": null}}),
+    );
+    let ext_st = &ff_q["result"]["status"]["extruder"];
+    let pred_flow = ext_st["predicted_flow"].as_f64().unwrap_or(0.0);
+    assert!(
+        pred_flow > 2.0,
+        "expected extruder.predicted_flow > 2.0 mm^3/s during active SD extrusion, got {ext_st}"
+    );
+    assert_eq!(
+        ff_q["result"]["status"]["extrusion_health"]["enabled"],
+        json!(true)
+    );
+
+    // Cleanly stop the 600 s stream via `SDCARD_RESET_FILE` and exercise the new runtime commands.
     let (rst_resp, _) = client.call("gcode/script", json!({"script": "SDCARD_RESET_FILE"}));
     assert_eq!(rst_resp["result"], json!({}));
 
+    let (cmd_resp, cmd_msgs) = client.call(
+        "gcode/script",
+        json!({
+            "script": "SET_HEATER_FEEDFORWARD HEATER=extruder GAIN=0.0070 LEAD=1.4 MAX=0.32\n\
+                       SET_Z_KINEMATICS_TAPER ENABLE=1 START_Z=45 END_Z=350 MIN_ACCEL_SCALE=0.42 MIN_JERK_SCALE=0.32 MIN_SCV_SCALE=0.60\n\
+                       SET_EXTRUSION_HEALTH ENABLE=1 ACTION=pause CLOG_RATIO=1.75 TANGLE_RATIO=1.85 GRIND_RATIO=0.26\n\
+                       EXTRUSION_HEALTH_STATUS\n\
+                       MECHANICAL_HEALTH_CHECK FAST=1 SKIP_FRICTION=1 SKIP_RESONANCE=1\n\
+                       MECHANICAL_HEALTH_CHECK FAST=1 SKIP_FRICTION=1 SKIP_RESONANCE=1 MAX_AGE_HOURS=12\n\
+                       FASTPATH_STATUS"
+        }),
+    );
+    assert_eq!(
+        cmd_resp["result"],
+        json!({}),
+        "new feedforward/taper/health commands failed: {cmd_resp}"
+    );
+    let joined_msgs = cmd_msgs
+        .iter()
+        .map(|m| m.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        joined_msgs.contains("gain=0.00700")
+            && joined_msgs.contains("Z kinematics taper: enabled=true start_z=45.0mm")
+            && joined_msgs.contains("Mechanical health check is fresh (< 12.0h): skipping")
+            && joined_msgs.contains("z_taper=true(45..350mm)"),
+        "unexpected command output: {joined_msgs}"
+    );
+
     drop(client);
     runtime.shutdown().expect("clean shutdown after wave 5 test");
+}
+
+#[test]
+fn test_unload_filament_and_nozzle_wipe_stepper_c_audit() {
+    let dir = TempDirGuard::new("unload_filament_stepper_audit");
+    let cfg_dir = dir.path.join("config");
+    let gcodes_dir = dir.path.join("gcodes");
+    let uds_path = dir.path.join("klippy.sock");
+    let log_path = dir.path.join("klippy.log");
+    let mcu_sock = dir.path.join("mcu.sock");
+    let nozzle_sock = dir.path.join("nozzle_mcu.sock");
+    let busd_sock = dir.path.join("k2busd.sock");
+
+    fs::create_dir_all(&cfg_dir).expect("create config dir");
+    fs::create_dir_all(&gcodes_dir).expect("create gcodes dir");
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root");
+    fs::copy(
+        repo_root.join("config/mainline_stage2_k2plus.cfg"),
+        cfg_dir.join("mainline_stage2_k2plus.cfg"),
+    )
+    .expect("copy mainline_stage2_k2plus.cfg");
+    fs::write(
+        cfg_dir.join("printer-overrides.cfg"),
+        format!(
+            "[mcu]\n\
+             serial: {}\n\
+             [mcu nozzle_mcu]\n\
+             serial: {}\n\
+             [virtual_sdcard]\n\
+             path: {}\n\
+             [k2_motor_bus]\n\
+             bus_socket: {}\n\
+             wake_delay: 0.01\n\
+             cfs_uniid:\n\
+             [k2_cfs]\n\
+             cutter_cut_x: -7.00\n\
+             unload_pull_length: 10\n\
+             cfs_fitted: False\n\
+             [k2_z_align]\n\
+             position_endstop: 349.55\n\
+             [input_shaper]\n\
+             shaper_type_x: 3hump_ei\n\
+             shaper_freq_x: 84.8\n\
+             shaper_type_y: mzv\n\
+             shaper_freq_y: 40.2\n\
+             [extruder]\n\
+             nozzle_diameter: 0.8\n\
+             min_extrude_temp: 0\n",
+            mcu_sock.display(),
+            nozzle_sock.display(),
+            gcodes_dir.display(),
+            busd_sock.display(),
+        ),
+    )
+    .expect("write printer-overrides.cfg");
+    fs::write(
+        cfg_dir.join("printer.cfg"),
+        "[include mainline_stage2_k2plus.cfg]\n\
+         [include printer-overrides.cfg]\n\n\
+         #*# <---------------------- SAVE_CONFIG ---------------------->\n\
+         #*# DO NOT EDIT THIS BLOCK OR BELOW. The contents are auto-generated.\n\
+         #*#\n\
+         #*# [bed_mesh default]\n\
+         #*# version = 1\n\
+         #*# points =\n\
+         #*# \t  -0.094338, -0.021838, 0.043162, 0.053162, 0.053162, -0.006838, -0.111838, -0.226838, -0.304338\n\
+         #*# \t  -0.171838, -0.071838, -0.081838, -0.029338, 0.005662, -0.061838, -0.209338, -0.251838, -0.419338\n\
+         #*# \t  -0.269338, -0.176838, -0.061838, -0.061838, -0.021838, -0.061838, -0.164338, -0.259338, -0.409338\n\
+         #*# \t  -0.336838, -0.166838, -0.124338, -0.084338, 0.013162, -0.009338, -0.121838, -0.269338, -0.394338\n\
+         #*# \t  -0.381838, -0.229338, -0.126838, -0.024338, 0.018162, -0.046838, -0.161838, -0.244338, -0.376838\n\
+         #*# \t  -0.384338, -0.229338, -0.089338, -0.016838, 0.053162, -0.019338, -0.074338, -0.219338, -0.356838\n\
+         #*# \t  -0.341838, -0.221838, -0.084338, 0.035662, 0.088162, 0.028162, -0.089338, -0.176838, -0.269338\n\
+         #*# \t  -0.306838, -0.151838, -0.074338, 0.020662, 0.033162, 0.055662, -0.021838, -0.106838, -0.246838\n\
+         #*# \t  -0.256838, -0.126838, -0.019338, 0.090662, 0.140662, 0.153162, 0.010662, -0.081838, -0.194338\n\
+         #*# x_count = 9\n\
+         #*# y_count = 9\n\
+         #*# mesh_x_pps = 2\n\
+         #*# mesh_y_pps = 2\n\
+         #*# algo = bicubic\n\
+         #*# tension = 0.2\n\
+         #*# min_x = 5.0\n\
+         #*# max_x = 345.0\n\
+         #*# min_y = 5.0\n\
+         #*# max_y = 345.0\n",
+    )
+    .expect("write printer.cfg");
+
+    let fake_mcu = FakeMcuSocketServer::spawn_with_dict(
+        mcu_sock,
+        "gd32f303xe",
+        full_k2_gd32_dict_json("gd32f303xe"),
+    );
+    let fake_nozzle = FakeMcuSocketServer::spawn_with_dict(
+        nozzle_sock,
+        "gd32f303xb",
+        full_k2_gd32_dict_json("gd32f303xb"),
+    );
+    let _mock_busd = MockK2BusdServer::spawn(busd_sock);
+
+    let runtime = spawn_klippy_runtime(CliOptions {
+        config_path: cfg_dir.join("printer.cfg"),
+        api_server_uds: Some(uds_path.clone()),
+        logfile: Some(log_path),
+        input_tty: None,
+        verbose: false,
+        realtime: false,
+    })
+    .expect("boot K2 Plus runtime");
+
+    let mut client = UdsClient::connect(&uds_path);
+    client
+        .stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    let _ = client.call("gcode/subscribe_output", json!({"response_template": {}}));
+
+    fake_mcu
+        .telemetry
+        .endstop_trigger_steps
+        .store(32, Ordering::Release);
+    fake_mcu
+        .telemetry
+        .min_step_lead_ticks
+        .store(i32::MAX, Ordering::Release);
+
+    // Run exact UNLOAD_FILAMENT kinematic sequence up to BEFORE NOZZLE_WIPE first:
+    let pre_wipe_script = "\
+        KZ_ALIGN_BOTTOM CONFIRM=1\n\
+        G28 X Y\n\
+        _CFS_SAFE_Z\n\
+        CFS_PURGE_POSITION CONFIRM=1\n\
+        SET_FILAMENT_SENSOR SENSOR=filament_sensor ENABLE=0\n\
+        M83\n\
+        G1 E-2 F360\n\
+        G90\n\
+        G1 Y12 F12000\n\
+        G1 X12 F12000\n\
+        M400\n\
+        SET_VELOCITY_LIMIT ACCEL=1000\n\
+        G1 X-7.0 Y12 F2400\n\
+        G1 X12 Y12 F6000\n\
+        M400\n\
+        SET_VELOCITY_LIMIT ACCEL=500\n\
+        M83\n\
+        G1 E-2 F360\n\
+        G1 E4 F600\n\
+        G1 E-4 F3000\n\
+        G1 E-10 F1200\n\
+        G1 E-10 F1200\n\
+        G1 E-10 F1200\n\
+        G1 E-10 F1200\n\
+        M400\n\
+        CFS_PURGE_POSITION CONFIRM=1\n";
+    let (resp0, _) = client.call("gcode/script", json!({"script": pre_wipe_script}));
+    assert_eq!(resp0["result"], json!({}));
+    let pre_qs_len = fake_mcu.telemetry.queue_steps.lock().unwrap().len();
+
+    fake_mcu
+        .telemetry
+        .min_step_lead_ticks
+        .store(i32::MAX, Ordering::Release);
+    let (resp, _) = client.call(
+        "gcode/script",
+        json!({"script": "M104 S0\nM106 S255\nNOZZLE_WIPE CONFIRM=1\n"}),
+    );
+    assert_eq!(resp["result"], json!({}));
+    let post_qs_len = fake_mcu.telemetry.queue_steps.lock().unwrap().len();
+    let wipe_queue_steps = post_qs_len - pre_qs_len;
+    assert!(
+        wipe_queue_steps <= 1250,
+        "expected coalesced G2/G3 NOZZLE_WIPE to stay <= 1,250 queue_step packets (230,400-baud safe), got {wipe_queue_steps}"
+    );
+
+    let min_lead = fake_mcu.telemetry.min_step_lead_ticks.load(Ordering::Acquire);
+    assert!(
+        min_lead >= 120 * 120_000,
+        "expected >= 120 ms step lead cushion during NOZZLE_WIPE, got {} ticks ({:.2} ms)",
+        min_lead,
+        (min_lead as f64) / 120_000.0
+    );
+
+    // Replay `received_cmds` on BOTH primary `mcu` and secondary `nozzle_mcu` through exact 2024
+    // `stepper.c` (`stepper_event_full`, `step_pulse_ticks=240`).
+    #[derive(Default, Clone, Debug)]
+    struct SimStepper {
+        next_step_time: u32,
+        curtime: u32,
+        pulse_ticks: u32,
+        active: bool,
+        min_diff: i32,
+        min_iv: u32,
+        moves: usize,
+    }
+    for (mcu_label, srv) in [("mcu", &fake_mcu), ("nozzle_mcu", &fake_nozzle)] {
+        let mut steppers: BTreeMap<u32, SimStepper> = BTreeMap::new();
+        let cmds = srv.telemetry.received_cmds.lock().unwrap().clone();
+        for line in &cmds {
+            if line.starts_with("config_stepper ") {
+                let mut oid = 0u32;
+                let mut pt = 240u32;
+                for tok in line.split_whitespace().skip(1) {
+                    if let Some(v) = tok.strip_prefix("oid=") {
+                        oid = v.parse().unwrap_or(0);
+                    } else if let Some(v) = tok.strip_prefix("step_pulse_ticks=") {
+                        pt = v.parse().unwrap_or(240);
+                    }
+                }
+                steppers.insert(
+                    oid,
+                    SimStepper {
+                        pulse_ticks: pt,
+                        min_diff: i32::MAX,
+                        min_iv: u32::MAX,
+                        ..Default::default()
+                    },
+                );
+            } else if line.starts_with("reset_step_clock ") {
+                let mut oid = 0u32;
+                let mut clk = 0u32;
+                for tok in line.split_whitespace().skip(1) {
+                    if let Some(v) = tok.strip_prefix("oid=") {
+                        oid = v.parse().unwrap_or(0);
+                    } else if let Some(v) = tok.strip_prefix("clock=") {
+                        clk = v.parse().unwrap_or(0);
+                    }
+                }
+                if let Some(s) = steppers.get_mut(&oid) {
+                    s.next_step_time = clk;
+                    s.curtime = clk;
+                    s.active = false;
+                }
+            } else if line.starts_with("queue_step ") {
+                let mut oid = 0u32;
+                let mut iv = 0u32;
+                let mut cnt = 0u32;
+                let mut add = 0i32;
+                for tok in line.split_whitespace().skip(1) {
+                    if let Some(v) = tok.strip_prefix("oid=") {
+                        oid = v.parse().unwrap_or(0);
+                    } else if let Some(v) = tok.strip_prefix("interval=") {
+                        iv = v.parse().unwrap_or(0);
+                    } else if let Some(v) = tok.strip_prefix("count=") {
+                        cnt = v.parse().unwrap_or(0);
+                    } else if let Some(v) = tok.strip_prefix("add=") {
+                        add = v.parse().unwrap_or(0);
+                    }
+                }
+                if let Some(s) = steppers.get_mut(&oid) {
+                    s.moves += 1;
+                    if s.active {
+                        let min_next = s.curtime.wrapping_add(s.pulse_ticks);
+                        let next_st = s.next_step_time.wrapping_add(iv);
+                        let diff = next_st.wrapping_sub(min_next) as i32;
+                        if diff < s.min_diff {
+                            s.min_diff = diff;
+                        }
+                        assert!(
+                            diff >= -120_000,
+                            "STEPPER TOO FAR IN PAST on {mcu_label} oid={oid} move#{}: diff={} iv={iv} cnt={cnt} add={add}",
+                            s.moves,
+                            diff,
+                        );
+                    }
+                    s.next_step_time = s.next_step_time.wrapping_add(iv);
+                    if !s.active {
+                        s.curtime = s.next_step_time;
+                        s.active = true;
+                    } else if (s.next_step_time.wrapping_sub(s.curtime.wrapping_add(s.pulse_ticks))
+                        as i32)
+                        < 0
+                    {
+                        s.curtime = s.curtime.wrapping_add(s.pulse_ticks);
+                    } else {
+                        s.curtime = s.next_step_time;
+                    }
+                    s.curtime = s.curtime.wrapping_add(s.pulse_ticks);
+                    let mut cur_iv = (iv as i64 + add as i64) as u32;
+                    for _ in 1..cnt {
+                        if cur_iv < s.min_iv {
+                            s.min_iv = cur_iv;
+                        }
+                        s.next_step_time = s.next_step_time.wrapping_add(cur_iv);
+                        let min_next = s.curtime.wrapping_add(s.pulse_ticks);
+                        if (s.next_step_time.wrapping_sub(min_next) as i32) < 0 {
+                            s.curtime = min_next;
+                        } else {
+                            s.curtime = s.next_step_time;
+                        }
+                        s.curtime = s.curtime.wrapping_add(s.pulse_ticks);
+                        cur_iv = (cur_iv as i64 + add as i64) as u32;
+                    }
+                }
+            }
+        }
+        assert!(
+            steppers.values().any(|s| s.moves > 0),
+            "expected stepper activity on {mcu_label}"
+        );
+    }
+
+    drop(client);
+    runtime.shutdown().expect("clean shutdown");
 }

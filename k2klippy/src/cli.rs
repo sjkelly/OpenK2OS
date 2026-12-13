@@ -1272,6 +1272,7 @@ fn run_unified_supervisor(
             .z_align_abort_handler()
             .map(|cb| -> crate::webhooks::ForceStopHomingHandler { Arc::new(move || cb()) });
 
+        let realtime_rpc_cpu1 = opts.pin_cpu1 && !host.is_all_mcus_simulated();
         let host_arc = Arc::new(Mutex::new(host));
         let mut reactor = match Reactor::new() {
             Ok(r) => r,
@@ -1317,11 +1318,12 @@ fn run_unified_supervisor(
             ..HostStartInfo::default()
         };
 
-        let dispatcher = match KlippyRpcDispatcher::new(
+        let dispatcher = match KlippyRpcDispatcher::new_with_affinity(
             Arc::clone(&host_arc),
             start_info,
             homing_abort,
             z_align_abort,
+            realtime_rpc_cpu1,
         ) {
             Ok(d) => d,
             Err(e) => {

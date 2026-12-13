@@ -79,6 +79,7 @@
     trapq_extract_old;
     trapq_finalize_moves;
     trapq_free;
+    trapq_integrate_axis_x;
     trapq_set_position;
     trdispatch_alloc;
     trdispatch_mcu_alloc;

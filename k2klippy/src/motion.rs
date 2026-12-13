@@ -29,19 +29,22 @@ use k2chelper::{
     steppersyncmgr_alloc_steppersync, steppersyncmgr_free, steppersyncmgr_gen_steps,
     syncemitter_get_stepcompress, syncemitter_queue_msg, syncemitter_set_stepper_kinematics,
     trapq_alloc, trapq_append, trapq_append_segs, trapq_finalize_moves, trapq_free,
-    trapq_set_position, trdispatch_alloc, trdispatch_mcu_alloc, trdispatch_mcu_setup,
-    trdispatch_start, trdispatch_stop, MoveSeg, PullHistorySteps, StepCompress, StepperKinematics,
-    StepperSync, StepperSyncMgr, SyncEmitter, TrDispatch, TrDispatchMcu, TrapQ,
+    trapq_integrate_axis_x, trapq_set_position, trdispatch_alloc, trdispatch_mcu_alloc,
+    trdispatch_mcu_setup, trdispatch_start, trdispatch_stop, MoveSeg, PullHistorySteps,
+    StepCompress, StepperKinematics, StepperSync, StepperSyncMgr, SyncEmitter, TrDispatch,
+    TrDispatchMcu, TrapQ,
 };
 use k2fast::arcs::{k2fast_plan_arc, K2FAST_ARC_PLANE_XY, K2FAST_ARC_PLANE_XZ, K2FAST_ARC_PLANE_YZ};
 use k2fast::engine::{
     k2fast_engine_configure, k2fast_engine_create, k2fast_engine_destroy,
-    k2fast_engine_flush_to_trapq, k2fast_engine_get_flow_droop, k2fast_engine_get_state,
-    k2fast_engine_pending_ring_time, k2fast_engine_process_block, k2fast_engine_push_gcode_move,
-    k2fast_engine_push_toolhead_move, k2fast_engine_reset_queue, k2fast_engine_set_flow_droop,
+    k2fast_engine_flow_cap_stats, k2fast_engine_flush_to_trapq, k2fast_engine_get_flow_droop,
+    k2fast_engine_get_state, k2fast_engine_pending_ring_flow_mm, k2fast_engine_pending_ring_time,
+    k2fast_engine_process_block, k2fast_engine_push_gcode_move, k2fast_engine_push_toolhead_move,
+    k2fast_engine_reset_flow_cap_stats, k2fast_engine_reset_queue, k2fast_engine_set_flow_droop,
     k2fast_engine_set_flush_time, k2fast_engine_set_mesh, k2fast_engine_set_objects,
-    k2fast_engine_set_state, K2FastBlockResult, K2FastEngine, K2FastEngineConfig, K2FastSyncState,
-    K2TrapqSeg, TrapqAppendFn, TrapqAppendSegsFn, K2FAST_LOOKAHEAD_FLUSH_TIME, K2FAST_MODAL_ALL,
+    k2fast_engine_set_state, k2fast_engine_set_z_taper, K2FastBlockResult, K2FastEngine,
+    K2FastEngineConfig, K2FastSyncState, K2TrapqSeg, TrapqAppendFn, TrapqAppendSegsFn,
+    K2FAST_LOOKAHEAD_FLUSH_TIME, K2FAST_MODAL_ALL,
 };
 use k2fast::mesh::{
     k2fast_mesh_interpolate_bicubic, k2fast_mesh_interpolate_lagrange, mesh_calc_z_slice,
@@ -49,7 +52,7 @@ use k2fast::mesh::{
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
-use crate::clocksync::McuClockSync;
+use crate::clocksync::{McuClockSync, CLOCK_POLL_INTERVAL};
 use crate::mcu::{Mcu, McuDigitalOut, McuError, PinParams};
 
 pub const MIN_BOTH_EDGE_DURATION: f64 = 0.000_000_500;
@@ -1249,6 +1252,29 @@ pub enum KinematicsKind {
     Cartesian,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ZKinematicsTaperConfig {
+    pub enabled: bool,
+    pub start_z_mm: f64,
+    pub end_z_mm: f64,
+    pub min_accel_scale: f64,
+    pub min_jerk_scale: f64,
+    pub min_scv_scale: f64,
+}
+
+impl Default for ZKinematicsTaperConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            start_z_mm: 50.0,
+            end_z_mm: 350.0,
+            min_accel_scale: 0.45,
+            min_jerk_scale: 0.35,
+            min_scv_scale: 0.65,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ToolheadConfig {
     pub kinematics: KinematicsKind,
@@ -1262,6 +1288,7 @@ pub struct ToolheadConfig {
     pub buffer_headroom: f64,
     pub limits_min: [f64; 3],
     pub limits_max: [f64; 3],
+    pub z_taper: ZKinematicsTaperConfig,
 }
 
 impl Default for ToolheadConfig {
@@ -1278,6 +1305,7 @@ impl Default for ToolheadConfig {
             buffer_headroom: 0.0,
             limits_min: [-10.0, -6.2, -10.0],
             limits_max: [352.5, 400.0, 360.0],
+            z_taper: ZKinematicsTaperConfig::default(),
         }
     }
 }
@@ -1405,6 +1433,7 @@ pub struct Toolhead {
     pub need_flush_time: f64,
     pub need_step_gen_time: f64,
     pub last_drip_max_jerk: f64,
+    last_clock_calibrate_mono: f64,
     active_drip: Arc<Mutex<Option<Arc<DripAbortHandle>>>>,
 }
 
@@ -1458,6 +1487,7 @@ impl Toolhead {
                 need_flush_time: 0.0,
                 need_step_gen_time: 0.0,
                 last_drip_max_jerk: 0.0,
+                last_clock_calibrate_mono: 0.0,
                 active_drip: Arc::new(Mutex::new(None)),
             };
             th.sync_engine_config();
@@ -1557,6 +1587,7 @@ impl Toolhead {
                 };
                 steppersync_set_time(*ss, off, freq);
             }
+            self.last_clock_calibrate_mono = now;
             for st in &mut self.steppers {
                 stepcompress_reset(st.stepcompress, 0);
             }
@@ -1709,6 +1740,16 @@ impl Toolhead {
             .map(|ec| ec.flow_droop_beta)
             .unwrap_or(0.0);
         k2fast_engine_set_flow_droop(self.engine, droop_beta);
+        let zt = self.cfg.z_taper;
+        k2fast_engine_set_z_taper(
+            self.engine,
+            zt.enabled as i32,
+            zt.start_z_mm,
+            zt.end_z_mm,
+            zt.min_accel_scale,
+            zt.min_jerk_scale,
+            zt.min_scv_scale,
+        );
         if !self.engine.is_null() {
             let mut st = self.get_engine_state();
             st.th_max_velocity = self.cfg.max_velocity;
@@ -2136,21 +2177,30 @@ impl Toolhead {
         let sg_time = want_step_gen_time.max(self.last_step_gen_time).max(flush_time);
         let clear_history_time = (flush_time - MOVE_HISTORY_EXPIRE).max(0.0);
 
-        // Refresh `steppersync_set_time` across all MCUs (both Primary and Secondary) from their
-        // latest thread-safe `ClockSync` / `SecondarySync` snapshots on the Toolhead thread
-        // right before `steppersyncmgr_gen_steps` flushes `steppersync`.
+        // Refresh `steppersync_set_time` across all MCUs at `CLOCK_POLL_INTERVAL` (~1 Hz)
+        // using `sync_time = self.last_step_gen_time` (`motion_queuing.py:stats`) — never
+        // `flush_time`! Pivoting `SecondarySync` at `self.last_step_gen_time` (the exact seam
+        // between already-queued 32-bit ticks in `StepCompress.queue` and steps about to be
+        // generated over `[last_step_gen_time, sg_time]`) guarantees strict clock monotonicity
+        // regardless of whether `adjusted_freq` increases or decreases.
         let now = get_monotonic();
+        let sync_time = self.last_step_gen_time;
+        let need_clock_cal = self.last_clock_calibrate_mono == 0.0
+            || now >= self.last_clock_calibrate_mono + CLOCK_POLL_INTERVAL;
         unsafe {
-            for (mcu, ss) in &self.mcu_steppersyncs {
-                let (off, freq) = match &mcu.clocksync {
-                    McuClockSync::Primary(prim) => {
-                        prim.read().unwrap().calibrate_clock(flush_time, now)
-                    }
-                    McuClockSync::Secondary(sec) => {
-                        sec.write().unwrap().calibrate_clock(flush_time, now)
-                    }
-                };
-                steppersync_set_time(*ss, off, freq);
+            if need_clock_cal {
+                for (mcu, ss) in &self.mcu_steppersyncs {
+                    let (off, freq) = match &mcu.clocksync {
+                        McuClockSync::Primary(prim) => {
+                            prim.read().unwrap().calibrate_clock(sync_time, now)
+                        }
+                        McuClockSync::Secondary(sec) => {
+                            sec.write().unwrap().calibrate_clock(sync_time, now)
+                        }
+                    };
+                    steppersync_set_time(*ss, off, freq);
+                }
+                self.last_clock_calibrate_mono = now;
             }
 
             let failed =
@@ -2443,6 +2493,97 @@ impl Toolhead {
         HomingAbortController {
             inner: Arc::clone(&self.active_drip),
         }
+    }
+
+    #[inline]
+    pub fn filament_area_mm2(&self) -> f64 {
+        if let Some(ref ec) = self.extruder_cfg {
+            let r = 0.5 * ec.filament_diameter;
+            (std::f64::consts::PI * r * r).max(0.5)
+        } else {
+            2.405_281_875
+        }
+    }
+
+    /// Evaluate instantaneous volumetric flow `Q(t_sample)` (`mm^3/s`) directly from `ext_trapq`.
+    pub fn flow_at_print_time(&self, t_sample: f64) -> f64 {
+        if self.ext_trapq.is_null() {
+            return 0.0;
+        }
+        let area = self.filament_area_mm2();
+        let mut horizon = 0.0;
+        let dx = unsafe {
+            trapq_integrate_axis_x(self.ext_trapq, t_sample - 0.14, t_sample + 0.06, &mut horizon)
+        };
+        (dx / 0.20).max(0.0) * area
+    }
+
+    /// Sample `(current_flow_mm3_s, predicted_flow_mm3_s)` across `ext_trapq` and `k2fast`'s
+    /// pending lookahead ring so hotend thermal feedforward sees upcoming extrusion bursts
+    /// `lead_s` seconds ahead of the nozzle thermistor.
+    pub fn sample_volumetric_flow(
+        &self,
+        est_print_time: f64,
+        lead_s: f64,
+        window_s: f64,
+    ) -> (f64, f64) {
+        if self.ext_trapq.is_null() {
+            return (0.0, 0.0);
+        }
+        let area = self.filament_area_mm2();
+        let mut horizon = 0.0;
+        let cur_dx = unsafe {
+            trapq_integrate_axis_x(
+                self.ext_trapq,
+                est_print_time - 0.15,
+                est_print_time + 0.05,
+                &mut horizon,
+            )
+        };
+        let cur_q = (cur_dx / 0.20).max(0.0) * area;
+
+        let win = window_s.clamp(0.10, 3.0);
+        let lead = lead_s.clamp(0.0, 5.0);
+        let (ring_e, ring_dt) = k2fast_engine_pending_ring_flow_mm(self.engine);
+        let total_horizon = horizon.max(est_print_time) + ring_dt.max(0.0);
+        if total_horizon <= est_print_time + 0.02 {
+            return (cur_q, 0.0);
+        }
+
+        let ideal_end = est_print_time + lead + 0.5 * win;
+        let eval_end = ideal_end.min(total_horizon);
+        let eval_start = (eval_end - win).max(est_print_time);
+        let eval_dur = eval_end - eval_start;
+        if eval_dur <= 0.02 {
+            return (cur_q, cur_q);
+        }
+
+        // 1. Portion covered by flushed `ext_trapq` segments `[eval_start, min(eval_end, horizon)]`
+        let tq_end = eval_end.min(horizon.max(eval_start));
+        let mut net_e = 0.0;
+        if tq_end > eval_start {
+            let mut h2 = 0.0;
+            net_e += unsafe {
+                trapq_integrate_axis_x(self.ext_trapq, eval_start, tq_end, &mut h2)
+            };
+        }
+        // 2. Portion extending into un-flushed `k2fast` lookahead ring
+        if eval_end > horizon && ring_dt > 1.0e-4 {
+            let ring_start = eval_start.max(horizon.max(est_print_time));
+            let ring_overlap = (eval_end - ring_start).clamp(0.0, ring_dt);
+            net_e += ring_e * (ring_overlap / ring_dt);
+        }
+
+        let pred_q = (net_e / eval_dur).max(0.0) * area;
+        (cur_q, pred_q)
+    }
+
+    pub fn flow_cap_stats(&self) -> (u64, f64) {
+        k2fast_engine_flow_cap_stats(self.engine)
+    }
+
+    pub fn reset_flow_cap_stats(&mut self) {
+        k2fast_engine_reset_flow_cap_stats(self.engine);
     }
 }
 

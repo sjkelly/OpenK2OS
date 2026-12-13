@@ -197,6 +197,10 @@ pub struct StaircaseRheologyResult {
     pub tau_high_s: Option<f64>,
     /// Detected safe continuous volumetric flow ceiling (mm^3/s) if slip or melt knee occurred.
     pub melt_ceiling_mm3_s: Option<f64>,
+    /// Detected cold-core super-linear melt knee (mm^3/s) where nozzle force bends >35% above
+    /// laminar shear-thinning `K * Q^n` due to unmelted filament core reaching the orifice.
+    #[serde(default)]
+    pub cold_core_knee_mm3_s: Option<f64>,
     /// Highest non-slipped tested volumetric flow rate (mm^3/s).
     pub max_clean_flow_mm3_s: f64,
     /// Log-log power-law goodness of fit `R^2 in [0, 1]`.
@@ -205,10 +209,26 @@ pub struct StaircaseRheologyResult {
     pub confidence: f64,
     /// Baseline thermal drift rate (counts/s) subtracted across the staircase.
     pub drift_rate_counts_per_s: f64,
+    /// Resting load-cell baseline at staircase start (raw 24-bit HX711 counts).
+    #[serde(default)]
+    pub rest_raw_counts: f64,
+    /// Sign multiplier (`+1.0` or `-1.0`) mapping `polarity * (raw - rest)` to positive compression counts.
+    #[serde(default = "default_polarity")]
+    pub force_polarity: f64,
+    /// Fitted Ostwald-de Waele force scale `K` in raw HX711 counts (`F_hat(Q) = K * Q^pa_exponent`).
+    #[serde(default)]
+    pub force_k_counts: f64,
+    /// Resting RMS noise floor in raw HX711 counts.
+    #[serde(default)]
+    pub noise_counts: f64,
     /// Total sharp negative pressure-drop transients (steam pops from wet filament).
     pub moisture_pop_count: usize,
     pub wet_filament_warning: bool,
     pub steps: Vec<StaircaseStepSummary>,
+}
+
+fn default_polarity() -> f64 {
+    1.0
 }
 
 fn median_in_window(samples: &[(f64, f64)], t0: f64, t1: f64) -> Option<(f64, f64, f64)> {
@@ -223,7 +243,14 @@ fn median_in_window(samples: &[(f64, f64)], t0: f64, t1: f64) -> Option<(f64, f6
     if vals.len() < 3 {
         return None;
     }
-    Some((median(&ts), median(&vals), std_dev(&vals)))
+    let med = median(&vals);
+    let robust_sd = mad(&vals, med);
+    let sd = if robust_sd > 0.0 {
+        robust_sd
+    } else {
+        std_dev(&vals)
+    };
+    Some((median(&ts), med, sd))
 }
 
 fn mad(vals: &[f64], med: f64) -> f64 {
@@ -290,10 +317,15 @@ pub fn analyze_staircase_flush(input: &StaircaseAnalyzeInput) -> StaircaseRheolo
         chute_pa_k0: 0.040,
         tau_high_s: None,
         melt_ceiling_mm3_s: None,
+        cold_core_knee_mm3_s: None,
         max_clean_flow_mm3_s: 0.0,
         r_squared: 0.0,
         confidence: 0.0,
         drift_rate_counts_per_s: 0.0,
+        rest_raw_counts: 0.0,
+        force_polarity: 1.0,
+        force_k_counts: 0.0,
+        noise_counts: 0.0,
         moisture_pop_count: 0,
         wet_filament_warning: false,
         steps: Vec::new(),
@@ -333,18 +365,27 @@ pub fn analyze_staircase_flush(input: &StaircaseAnalyzeInput) -> StaircaseRheolo
         .or_else(|| median_in_window(&sorted, win_end, last_t));
 
     let (t0_base, v0_base, noise_sd, drift_rate) = match (rb, ra) {
-        (Some((tb, vb, sdb)), Some((ta, va, sda))) if (ta - tb).abs() > 0.5 => (
-            tb,
-            vb,
-            0.5 * (sdb + sda),
-            (va - vb) / (ta - tb),
-        ),
+        (Some((tb, vb, sdb)), Some((ta, va, sda))) if (ta - tb).abs() > 0.5 => {
+            let rest_sd = if sdb > 0.0 && sda > 0.0 {
+                sdb.min(sda)
+            } else {
+                sdb.max(sda)
+            };
+            (tb, vb, rest_sd, (va - vb) / (ta - tb))
+        }
         (Some((tb, vb, sdb)), _) => (tb, vb, sdb, 0.0),
         (None, Some((ta, va, sda))) => (ta, va, sda, 0.0),
         (None, None) => {
             let n_head = (sorted.len() / 10).max(3);
             let head_vals: Vec<f64> = sorted[..n_head].iter().map(|s| s.1).collect();
-            (first_t, median(&head_vals), std_dev(&head_vals), 0.0)
+            let med = median(&head_vals);
+            let r_sd = mad(&head_vals, med);
+            (
+                first_t,
+                med,
+                if r_sd > 0.0 { r_sd } else { std_dev(&head_vals) },
+                0.0,
+            )
         }
     };
 
@@ -563,7 +604,7 @@ pub fn analyze_staircase_flush(input: &StaircaseAnalyzeInput) -> StaircaseRheolo
     }
 
     // Weighted log-log regression: ln(F) = ln(K) + n * ln(Q)
-    let fit_log_log = |pts: &[(f64, f64)]| -> Option<(f64, f64)> {
+    let fit_log_log = |pts: &[(f64, f64)]| -> Option<(f64, f64, f64)> {
         let mut sw = 0.0;
         let mut sx = 0.0;
         let mut sy = 0.0;
@@ -597,29 +638,77 @@ pub fn analyze_staircase_flush(input: &StaircaseAnalyzeInput) -> StaircaseRheolo
             return None;
         }
         let n_slope = sxy / sxx;
+        let ln_k = my - n_slope * mx;
         let r2_val = if syy > 1.0e-9 {
             ((sxy * sxy) / (sxx * syy)).clamp(0.0, 1.0)
         } else {
             0.0
         };
-        Some((n_slope, r2_val))
+        Some((ln_k, n_slope, r2_val))
     };
 
-    let Some((mut raw_n, mut r2)) = fit_log_log(&fit_points) else {
+    let Some((mut ln_k_fit, mut raw_n, mut r2)) = fit_log_log(&fit_points) else {
         return fail("non-increasing force vs flow in chute staircase".into());
     };
     // Above ~20 mm^3/s, unmelted cold-core filament entering the melt zone bends F(Q) upward
     // super-linearly (`n_raw > 1.0`, matching `hark_flow_cal.py` `fit_max_flow`); prefer the
-    // laminar fully-molten subset (`Q <= 20 mm^3/s`) for shear-thinning `n` when super-linear.
-    if raw_n > 1.05 {
-        let laminar_pts: Vec<(f64, f64)> = fit_points
-            .iter()
-            .copied()
-            .filter(|&(q, _)| q <= 20.0)
-            .collect();
-        if laminar_pts.len() >= 2 {
-            if let Some((lam_n, lam_r2)) = fit_log_log(&laminar_pts) {
-                if lam_r2 >= 0.70 {
+    // laminar fully-molten subset (`Q <= 20 mm^3/s`) for shear-thinning `n` and detect the
+    // cold-core knee where F(Q) exceeds laminar `K * Q^n` by > 35%.
+    let mut cold_core_knee: Option<f64> = None;
+    let laminar_pts: Vec<(f64, f64)> = fit_points
+        .iter()
+        .copied()
+        .filter(|&(q, _)| q <= 20.0)
+        .collect();
+    if laminar_pts.len() >= 2 {
+        if let Some((lam_ln_k, lam_n, lam_r2)) = fit_log_log(&laminar_pts) {
+            if lam_r2 >= 0.70 {
+                let lam_k = lam_ln_k.exp();
+                let lam_exp = lam_n.clamp(0.45, 1.0);
+                // Re-anchor K to laminar points using clamped `lam_exp` so prediction is exact
+                let mut sw = 0.0;
+                let mut sk = 0.0;
+                for &(q, f) in &laminar_pts {
+                    if q > 0.1 && f > 0.0 {
+                        let w = f.sqrt().max(1.0);
+                        sw += w;
+                        sk += w * (f / q.powf(lam_exp));
+                    }
+                }
+                let anchored_k = if sw > 0.0 { sk / sw } else { lam_k };
+                let mut sorted_fp = fit_points.clone();
+                sorted_fp.sort_by(|a, b| a.0.total_cmp(&b.0));
+                const COLD_CORE_EXCESS_THRESH: f64 = 0.35;
+                let mut prev_pt: Option<(f64, f64)> = None;
+                for (idx, &(q, f)) in sorted_fp.iter().enumerate() {
+                    let f_pred = (anchored_k * q.powf(lam_exp)).max(noise_floor);
+                    let excess = (f - f_pred) / f_pred;
+                    if q > 14.0 && excess > COLD_CORE_EXCESS_THRESH {
+                        let confirmed = idx + 1 >= sorted_fp.len() || {
+                            let (qn, fn_next) = sorted_fp[idx + 1];
+                            let fp_next = (anchored_k * qn.powf(lam_exp)).max(noise_floor);
+                            (fn_next - fp_next) / fp_next > COLD_CORE_EXCESS_THRESH
+                        };
+                        if confirmed {
+                            let knee_q = if let Some((pq, pex)) = prev_pt {
+                                if excess > pex {
+                                    let frac = ((COLD_CORE_EXCESS_THRESH - pex) / (excess - pex))
+                                        .clamp(0.0, 1.0);
+                                    pq + frac * (q - pq)
+                                } else {
+                                    q
+                                }
+                            } else {
+                                q
+                            };
+                            cold_core_knee = Some(py_round(knee_q, 2));
+                            break;
+                        }
+                    }
+                    prev_pt = Some((q, excess));
+                }
+                if raw_n > 1.05 || cold_core_knee.is_some() {
+                    ln_k_fit = anchored_k.max(1.0e-6).ln();
                     raw_n = lam_n;
                     r2 = r2.max(lam_r2);
                 }
@@ -627,6 +716,22 @@ pub fn analyze_staircase_flush(input: &StaircaseAnalyzeInput) -> StaircaseRheolo
         }
     }
     let pa_exponent = py_round(raw_n.clamp(0.45, 1.0), 4);
+    // Re-anchor force scale `K` against the non-cold-core subset at clamped `pa_exponent`
+    let mut k_sw = 0.0;
+    let mut k_sum = 0.0;
+    let k_cutoff = cold_core_knee.unwrap_or(f64::INFINITY);
+    for &(q, f) in &fit_points {
+        if q > 0.1 && f > 0.0 && (q <= k_cutoff || k_sw == 0.0) {
+            let w = f.sqrt().max(1.0);
+            k_sw += w;
+            k_sum += w * (f / q.powf(pa_exponent));
+        }
+    }
+    let force_k_counts = if k_sw > 0.0 {
+        k_sum / k_sw
+    } else {
+        ln_k_fit.exp()
+    };
 
     let chute_pa_k0 = if !tau_lows.is_empty() {
         median(&tau_lows)
@@ -660,10 +765,15 @@ pub fn analyze_staircase_flush(input: &StaircaseAnalyzeInput) -> StaircaseRheolo
         chute_pa_k0: py_round(chute_pa_k0.clamp(0.008, 0.250), 4),
         tau_high_s,
         melt_ceiling_mm3_s: melt_ceiling,
+        cold_core_knee_mm3_s: cold_core_knee,
         max_clean_flow_mm3_s: py_round(max_clean_q, 2),
         r_squared: py_round(r2, 4),
         confidence: conf,
         drift_rate_counts_per_s: py_round(drift_rate, 3),
+        rest_raw_counts: py_round(v0_base, 1),
+        force_polarity: sign,
+        force_k_counts: py_round(force_k_counts, 2),
+        noise_counts: py_round(noise_floor, 2),
         moisture_pop_count: total_pops,
         wet_filament_warning: total_pops >= 3,
         steps: summaries,
@@ -845,5 +955,149 @@ mod tests {
         assert!(res.steps.iter().any(|s| s.label == "pulse_4" && s.step_released));
         assert!(res.moisture_pop_count >= 3, "pops={}", res.moisture_pop_count);
         assert!(res.wet_filament_warning);
+    }
+
+    #[test]
+    fn staircase_solver_detects_cold_core_superlinear_knee_and_force_curve() {
+        let cfg = StaircasePlanConfig {
+            nozzle_diameter_mm: 0.8,
+            ..StaircasePlanConfig::default()
+        };
+        let plan = plan_staircase_flush(&cfg);
+        let true_n = 0.65_f64;
+        let k_scale = 2600.0_f64;
+        let rest_base = -1_630_000.0_f64;
+
+        let mut windows = Vec::new();
+        let mut t_cur = 1.0_f64;
+        for seg in &plan.segments {
+            windows.push(StaircaseStepWindow {
+                label: seg.label.clone(),
+                flow_mm3_s: seg.flow_mm3_s,
+                t_start: t_cur,
+                t_end: t_cur + seg.duration_s,
+                is_step_pulse: seg.is_step_pulse,
+            });
+            t_cur += seg.duration_s;
+        }
+
+        let mut samples = Vec::new();
+        let dt = 0.005_f64;
+        let mut t = 0.2_f64;
+        while t <= t_cur + 0.8 {
+            let mut f = 0.0_f64;
+            for w in &windows {
+                if t >= w.t_start && t <= w.t_end {
+                    let lam = k_scale * w.flow_mm3_s.powf(true_n);
+                    // Above 20 mm^3/s, unmelted cold core bends force sharply upward!
+                    let cold_extra = if w.flow_mm3_s > 20.0 {
+                        lam * 0.055 * (w.flow_mm3_s - 20.0).powf(1.45)
+                    } else {
+                        0.0
+                    };
+                    f = lam + cold_extra;
+                    break;
+                }
+            }
+            let noise = ((t * 173.0).sin()) * 120.0;
+            samples.push((t, rest_base - f + noise));
+            t += dt;
+        }
+
+        let res = analyze_staircase_flush(&StaircaseAnalyzeInput {
+            samples,
+            windows,
+            rest_before: Some((0.25, 0.90)),
+            rest_after: Some((t_cur + 0.20, t_cur + 0.75)),
+            filament_area_mm2: cfg.filament_area_mm2,
+            ref_flow_mm3_s: 4.8,
+        });
+
+        assert!(res.ok, "cold-core solve failed: {:?}", res.reason);
+        assert!(
+            (res.pa_exponent - true_n).abs() < 0.05,
+            "expected laminar n~{true_n}, got {}",
+            res.pa_exponent
+        );
+        let knee = res
+            .cold_core_knee_mm3_s
+            .expect("expected cold_core_knee_mm3_s on >20 mm^3/s cold-core bend");
+        assert!(
+            (19.5..=26.5).contains(&knee),
+            "unexpected cold_core_knee_mm3_s={knee}"
+        );
+        assert!((res.force_polarity - (-1.0)).abs() < 1.0e-9);
+        assert!(
+            (res.force_k_counts - k_scale).abs() / k_scale < 0.15,
+            "expected K~{k_scale}, got {}",
+            res.force_k_counts
+        );
+    }
+
+    #[test]
+    fn staircase_solver_resists_raw_hx711_bit_glitches_in_rest_windows() {
+        let cfg = StaircasePlanConfig {
+            nozzle_diameter_mm: 0.8,
+            ..StaircasePlanConfig::default()
+        };
+        let plan = plan_staircase_flush(&cfg);
+        let mut windows = Vec::new();
+        let mut t_cur = 1.0_f64;
+        for seg in &plan.segments {
+            windows.push(StaircaseStepWindow {
+                label: seg.label.clone(),
+                flow_mm3_s: seg.flow_mm3_s,
+                t_start: t_cur,
+                t_end: t_cur + seg.duration_s,
+                is_step_pulse: seg.is_step_pulse,
+            });
+            t_cur += seg.duration_s;
+        }
+
+        let rest_base = -3_157_000.0_f64;
+        let k_scale = 1280.0_f64;
+        let true_n = 0.72_f64;
+        let mut samples = Vec::new();
+        let mut t = 0.2_f64;
+        let mut idx = 0usize;
+        while t <= t_cur + 1.0 {
+            let mut f = 0.0_f64;
+            for w in &windows {
+                if t >= w.t_start && t <= w.t_end {
+                    f = k_scale * w.flow_mm3_s.powf(true_n);
+                    break;
+                }
+            }
+            let noise = ((t * 137.0).sin()) * 160.0;
+            // Inject single raw HX711 ready-edge bit glitches (`0.0` and `+8_388_607.0`) into
+            // `rest_before` and `rest_after` when `ned_tftr=0`.
+            let raw = if idx == 12 {
+                0.0
+            } else if t > t_cur + 0.65 && t < t_cur + 0.656 {
+                8_388_607.0
+            } else {
+                rest_base - f + noise
+            };
+            samples.push((t, raw));
+            t += 0.005;
+            idx += 1;
+        }
+
+        let res = analyze_staircase_flush(&StaircaseAnalyzeInput {
+            samples,
+            windows,
+            rest_before: Some((0.25, 0.90)),
+            rest_after: Some((t_cur + 0.60, t_cur + 0.94)),
+            filament_area_mm2: cfg.filament_area_mm2,
+            ref_flow_mm3_s: 4.8,
+        });
+        assert!(res.ok, "expected glitch-resistant fit, got {:?}", res.reason);
+        assert!(
+            res.noise_counts < 400.0,
+            "expected MAD noise_counts < 400 despite 3.1M glitch, got {}",
+            res.noise_counts
+        );
+        assert!((res.pa_exponent - true_n).abs() < 0.06);
+        assert!((res.force_k_counts - k_scale).abs() / k_scale < 0.15);
     }
 }

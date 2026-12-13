@@ -416,6 +416,15 @@ int32_t k2fast_engine_process_block(
 );
 int32_t k2fast_engine_set_flow_droop(K2FastEngine *engine, double beta);
 double k2fast_engine_get_flow_droop(const K2FastEngine *engine);
+int32_t k2fast_engine_set_z_taper(
+    K2FastEngine *engine,
+    int32_t enabled,
+    double start_z,
+    double end_z,
+    double min_accel_scale,
+    double min_jerk_scale,
+    double min_scv_scale
+);
 """
 
 _FFI = None

@@ -32,8 +32,8 @@ use slab::Slab;
 
 use crate::gcode::{GCodeHost, HostTelemetryBridge};
 use crate::reactor::{
-    monotonic_sec, pin_thread_sched_other_on_cpu, FdHandle, Reactor, ReactorWaker, TimerId,
-    EVENT_READ, EVENT_WRITE,
+    enable_realtime, monotonic_sec, pin_current_thread_to_cpu, pin_thread_sched_other_on_cpu,
+    FdHandle, Reactor, ReactorWaker, TimerId, EVENT_READ, EVENT_WRITE,
 };
 
 const SUBSCRIPTION_REFRESH_SEC: f64 = 0.250;
@@ -155,11 +155,21 @@ enum DispatcherJob {
         script: String,
         post_output: Option<String>,
     },
+    ExecDelayed {
+        script: String,
+        post_output: Option<String>,
+    },
+    Shutdown,
 }
 
-/// Shared FIFO command dispatcher (`CPU0`, `SCHED_OTHER`) + wait-free telemetry reader
-/// used simultaneously by in-process `k2raker` (`DirectKlippyHandle`) and `/tmp/klippy_uds`
-/// (`WebhooksServer`).
+/// Shared FIFO command dispatcher + wait-free telemetry reader used simultaneously by
+/// in-process `k2raker` (`DirectKlippyHandle`) and `/tmp/klippy_uds` (`WebhooksServer`).
+///
+/// When `realtime_cpu1` is enabled on hardware (`k2host`), `k2klippy-rpc` executes on
+/// isolated `CPU1` at `SCHED_FIFO 45` (strictly below `serialqueue` `80`, `mcu` `60`, and
+/// `k2klippy` reactor `50`) so interactive macros (`UNLOAD_FILAMENT`, `LOAD_FILAMENT`,
+/// `NOZZLE_WIPE`, `G28`) never suffer `CPU0` `SCHED_OTHER` preemption or priority inversion
+/// on `Mutex<GCodeHost>` while generating real-time `stepcompress` packets.
 pub struct KlippyRpcDispatcher {
     host: Arc<Mutex<GCodeHost>>,
     telemetry_bridge: Arc<HostTelemetryBridge>,
@@ -167,7 +177,7 @@ pub struct KlippyRpcDispatcher {
     custom_endpoints: RwLock<FxHashMap<String, CustomEndpointHandler>>,
     force_stop_handler: RwLock<Option<ForceStopHomingHandler>>,
     zdown_force_stop_handler: RwLock<Option<ForceStopHomingHandler>>,
-    tx: Mutex<Option<mpsc::Sender<DispatcherJob>>>,
+    tx: Arc<Mutex<Option<mpsc::Sender<DispatcherJob>>>>,
     join: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -178,15 +188,39 @@ impl KlippyRpcDispatcher {
         force_stop_handler: Option<ForceStopHomingHandler>,
         zdown_force_stop_handler: Option<ForceStopHomingHandler>,
     ) -> io::Result<Arc<Self>> {
+        Self::new_with_affinity(
+            host,
+            start_info,
+            force_stop_handler,
+            zdown_force_stop_handler,
+            false,
+        )
+    }
+
+    pub fn new_with_affinity(
+        host: Arc<Mutex<GCodeHost>>,
+        start_info: HostStartInfo,
+        force_stop_handler: Option<ForceStopHomingHandler>,
+        zdown_force_stop_handler: Option<ForceStopHomingHandler>,
+        realtime_cpu1: bool,
+    ) -> io::Result<Arc<Self>> {
         let telemetry_bridge = host.lock().unwrap().telemetry_bridge();
         let (tx, rx) = mpsc::channel::<DispatcherJob>();
+        let tx_slot = Arc::new(Mutex::new(Some(tx)));
+        let tx_weak = Arc::downgrade(&tx_slot);
         let rpc_host = Arc::clone(&host);
         let join = thread::Builder::new()
             .name("k2klippy-rpc".to_string())
             .spawn(move || {
-                pin_thread_sched_other_on_cpu(0);
+                if realtime_cpu1 {
+                    pin_current_thread_to_cpu(1);
+                    let _ = enable_realtime(Some(45), false);
+                } else {
+                    pin_thread_sched_other_on_cpu(0);
+                }
                 while let Ok(job) = rx.recv() {
                     match job {
+                        DispatcherJob::Shutdown => break,
                         DispatcherJob::EmergencyStopCleanup { reason } => {
                             let mut h = rpc_host.lock().unwrap();
                             if h.state() != crate::gcode::PrinterState::Shutdown {
@@ -198,19 +232,32 @@ impl KlippyRpcDispatcher {
                             script,
                             post_output,
                         } => {
-                            let h_delayed = Arc::clone(&rpc_host);
+                            let delay_weak = tx_weak.clone();
                             let _ = thread::Builder::new()
                                 .name("k2klippy-delay".to_string())
                                 .spawn(move || {
                                     pin_thread_sched_other_on_cpu(0);
                                     thread::sleep(delay);
-                                    let mut h = h_delayed.lock().unwrap();
-                                    let _ = h.run_script(&script);
-                                    if let Some(msg) = post_output {
-                                        h.emit_output(&msg);
+                                    if let Some(slot) = delay_weak.upgrade() {
+                                        if let Some(ref sender) = *slot.lock().unwrap() {
+                                            let _ = sender.send(DispatcherJob::ExecDelayed {
+                                                script,
+                                                post_output,
+                                            });
+                                        }
                                     }
-                                    h.refresh_telemetry_snapshot(monotonic_sec(), true);
                                 });
+                        }
+                        DispatcherJob::ExecDelayed {
+                            script,
+                            post_output,
+                        } => {
+                            let mut h = rpc_host.lock().unwrap();
+                            let _ = h.run_script(&script);
+                            if let Some(msg) = post_output {
+                                h.emit_output(&msg);
+                            }
+                            h.refresh_telemetry_snapshot(monotonic_sec(), true);
                         }
                         DispatcherJob::Run { op, on_done } => {
                             let outcome = match op {
@@ -291,7 +338,7 @@ impl KlippyRpcDispatcher {
             custom_endpoints: RwLock::new(FxHashMap::default()),
             force_stop_handler: RwLock::new(force_stop_handler),
             zdown_force_stop_handler: RwLock::new(zdown_force_stop_handler),
-            tx: Mutex::new(Some(tx)),
+            tx: tx_slot,
             join: Mutex::new(Some(join)),
         }))
     }
@@ -511,7 +558,9 @@ impl KlippyRpcDispatcher {
     }
 
     pub fn shutdown(&self) {
-        let _ = self.tx.lock().unwrap().take();
+        if let Some(tx) = self.tx.lock().unwrap().take() {
+            let _ = tx.send(DispatcherJob::Shutdown);
+        }
         if let Some(jh) = self.join.lock().unwrap().take() {
             if jh.thread().id() != thread::current().id() {
                 let _ = jh.join();

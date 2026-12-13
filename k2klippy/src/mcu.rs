@@ -3843,6 +3843,16 @@ impl ControlPid {
     }
 
     pub fn temperature_update(&mut self, read_time: f64, temp: f64, target_temp: f64) -> f64 {
+        self.temperature_update_with_feedforward(read_time, temp, target_temp, 0.0)
+    }
+
+    pub fn temperature_update_with_feedforward(
+        &mut self,
+        read_time: f64,
+        temp: f64,
+        target_temp: f64,
+        feedforward_pwm: f64,
+    ) -> f64 {
         let time_diff = (read_time - self.prev_temp_time).max(0.0);
         let temp_diff = temp - self.prev_temp;
         let temp_deriv = if time_diff >= self.min_deriv_time {
@@ -3855,13 +3865,21 @@ impl ControlPid {
         let (kp, ki, kd, integ_max) = self.active_gains(target_temp);
         let temp_err = target_temp - temp;
         let temp_integ = (self.prev_temp_integ + temp_err * time_diff).clamp(0.0, integ_max);
-        let co = kp * temp_err + ki * temp_integ - kd * temp_deriv;
+        let ff = if feedforward_pwm.is_finite() {
+            feedforward_pwm.max(0.0)
+        } else {
+            0.0
+        };
+        let pid_co = kp * temp_err + ki * temp_integ - kd * temp_deriv;
+        let co = pid_co + ff;
         let bounded_co = co.clamp(0.0, self.max_power);
 
         self.prev_temp = temp;
         self.prev_temp_time = read_time;
         self.prev_temp_deriv = temp_deriv;
-        if (co - bounded_co).abs() <= 1.0e-12 {
+        // Anti-windup: freeze positive integration when PID + feedforward saturates max_power,
+        // while always allowing negative error (`temp_err < 0`) to unwind the integrator.
+        if (co - bounded_co).abs() <= 1.0e-12 || temp_err < 0.0 {
             self.prev_temp_integ = temp_integ;
         }
         bounded_co
@@ -4155,6 +4173,75 @@ impl VerifyHeater {
     }
 }
 
+/// Predictive volumetric-flow thermal feedforward configuration for hotend heaters (`[extruder]`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HeaterFlowFeedforwardConfig {
+    /// PWM duty fraction added per `1.0 mm^3/s` of scheduled volumetric flow at `ref_delta_temp_c`
+    /// (`195 K` = `220 C - 25 C`). For a ~65 W ceramic hotend melting polymer (`~0.0022 J/(mm^3*K)`),
+    /// `0.0065` supplies `~10.6 W` (`16.25%` PWM) immediately ahead of a `25 mm^3/s` burst.
+    /// `0.0` disables feedforward.
+    pub gain_pwm_per_mm3_s: f64,
+    /// Lookahead prediction horizon ahead of `estimated_print_time` (seconds, default `1.2`).
+    pub lead_time_s: f64,
+    /// Integration window width around `t + lead_time_s` (seconds, default `0.8`).
+    pub window_s: f64,
+    /// Maximum PWM fraction added by feedforward alone (default `0.35`).
+    pub max_pwm_boost: f64,
+}
+
+impl Default for HeaterFlowFeedforwardConfig {
+    fn default() -> Self {
+        Self {
+            gain_pwm_per_mm3_s: 0.0,
+            lead_time_s: 1.2,
+            window_s: 0.8,
+            max_pwm_boost: 0.35,
+        }
+    }
+}
+
+impl HeaterFlowFeedforwardConfig {
+    pub fn for_k2_extruder_default() -> Self {
+        Self {
+            gain_pwm_per_mm3_s: 0.0065,
+            lead_time_s: 1.2,
+            window_s: 0.8,
+            max_pwm_boost: 0.35,
+        }
+    }
+
+    /// Compute temperature-scaled & overshoot-tapered feedforward PWM boost in `[0, max_power]`.
+    pub fn compute_pwm_boost(
+        &self,
+        predicted_flow_mm3_s: f64,
+        current_temp: f64,
+        target_temp: f64,
+        max_power: f64,
+    ) -> f64 {
+        if self.gain_pwm_per_mm3_s <= 0.0
+            || target_temp <= AMBIENT_TEMP + 10.0
+            || !predicted_flow_mm3_s.is_finite()
+            || predicted_flow_mm3_s <= 0.05
+        {
+            return 0.0;
+        }
+        // Taper to 0 between `target + 0.5 C` and `target + 2.0 C` so feedforward can never
+        // drive overshoot if the heater block is already above setpoint.
+        let overshoot_c = current_temp - target_temp;
+        if overshoot_c >= 2.0 {
+            return 0.0;
+        }
+        let taper = if overshoot_c <= 0.5 {
+            1.0
+        } else {
+            ((2.0 - overshoot_c) / 1.5).clamp(0.0, 1.0)
+        };
+        let dt_scale = ((target_temp - AMBIENT_TEMP) / 195.0).clamp(0.35, 1.85);
+        let raw = self.gain_pwm_per_mm3_s * predicted_flow_mm3_s * dt_scale * taper;
+        raw.clamp(0.0, self.max_pwm_boost.min(max_power).max(0.0))
+    }
+}
+
 struct HeaterState {
     last_temp: f64,
     smoothed_temp: f64,
@@ -4165,6 +4252,7 @@ struct HeaterState {
     can_extrude: bool,
     control: HeaterControl,
     verify: Option<VerifyHeater>,
+    flow_ff: HeaterFlowFeedforwardConfig,
 }
 
 /// Complete closed-loop heater (`extruder`, `heater_bed`, `heater_generic` chamber PTC).
@@ -4182,6 +4270,9 @@ pub struct Heater {
     converter: Box<dyn TemperatureConverter>,
     state: Mutex<HeaterState>,
     fan_listeners: Mutex<Vec<Arc<dyn Fn() + Send + Sync>>>,
+    predicted_flow_bits: AtomicU64,
+    current_flow_bits: AtomicU64,
+    last_ff_pwm_bits: AtomicU64,
 }
 
 impl Heater {
@@ -4223,9 +4314,74 @@ impl Heater {
                 can_extrude: min_extrude_temp <= AMBIENT_TEMP,
                 control,
                 verify,
+                flow_ff: HeaterFlowFeedforwardConfig::default(),
             }),
             fan_listeners: Mutex::new(Vec::new()),
+            predicted_flow_bits: AtomicU64::new(0.0_f64.to_bits()),
+            current_flow_bits: AtomicU64::new(0.0_f64.to_bits()),
+            last_ff_pwm_bits: AtomicU64::new(0.0_f64.to_bits()),
         })
+    }
+
+    pub fn set_flow_feedforward_config(&self, cfg: HeaterFlowFeedforwardConfig) {
+        let mut st = self.state.lock().unwrap();
+        st.flow_ff = HeaterFlowFeedforwardConfig {
+            gain_pwm_per_mm3_s: if cfg.gain_pwm_per_mm3_s.is_finite() {
+                cfg.gain_pwm_per_mm3_s.clamp(0.0, 0.10)
+            } else {
+                0.0
+            },
+            lead_time_s: if cfg.lead_time_s.is_finite() {
+                cfg.lead_time_s.clamp(0.0, 5.0)
+            } else {
+                1.2
+            },
+            window_s: if cfg.window_s.is_finite() {
+                cfg.window_s.clamp(0.10, 3.0)
+            } else {
+                0.8
+            },
+            max_pwm_boost: if cfg.max_pwm_boost.is_finite() {
+                cfg.max_pwm_boost.clamp(0.0, self.max_power)
+            } else {
+                0.35
+            },
+        };
+        if st.flow_ff.gain_pwm_per_mm3_s <= 0.0 {
+            self.last_ff_pwm_bits.store(0.0_f64.to_bits(), Ordering::Relaxed);
+        }
+    }
+
+    pub fn flow_feedforward_config(&self) -> HeaterFlowFeedforwardConfig {
+        self.state.lock().unwrap().flow_ff
+    }
+
+    /// Lock-free update of lookahead-predicted and instantaneous volumetric flow (`mm^3/s`)
+    /// from the main motion thread (`CPU1`).
+    #[inline]
+    pub fn set_volumetric_flow_telemetry(&self, current_q_mm3_s: f64, predicted_q_mm3_s: f64) {
+        let cq = if current_q_mm3_s.is_finite() {
+            current_q_mm3_s.max(0.0)
+        } else {
+            0.0
+        };
+        let pq = if predicted_q_mm3_s.is_finite() {
+            predicted_q_mm3_s.max(0.0)
+        } else {
+            0.0
+        };
+        self.current_flow_bits.store(cq.to_bits(), Ordering::Relaxed);
+        self.predicted_flow_bits.store(pq.to_bits(), Ordering::Relaxed);
+    }
+
+    /// Return `(current_flow_mm3_s, predicted_flow_mm3_s, last_feedforward_pwm)`.
+    #[inline]
+    pub fn volumetric_flow_telemetry(&self) -> (f64, f64, f64) {
+        (
+            f64::from_bits(self.current_flow_bits.load(Ordering::Relaxed)),
+            f64::from_bits(self.predicted_flow_bits.load(Ordering::Relaxed)),
+            f64::from_bits(self.last_ff_pwm_bits.load(Ordering::Relaxed)),
+        )
     }
 
     pub fn add_fan_listener(&self, cb: Arc<dyn Fn() + Send + Sync>) {
@@ -4320,6 +4476,15 @@ impl Heater {
             st.can_extrude = st.smoothed_temp >= self.min_extrude_temp;
 
             let target = st.target_temp;
+            let pred_q = f64::from_bits(self.predicted_flow_bits.load(Ordering::Relaxed));
+            let ff_pwm = if target > 0.0 && matches!(st.control, HeaterControl::Pid(_)) {
+                st.flow_ff
+                    .compute_pwm_boost(pred_q, temp, target, self.max_power)
+            } else {
+                0.0
+            };
+            self.last_ff_pwm_bits
+                .store(ff_pwm.to_bits(), Ordering::Relaxed);
             let desired_pwm = match &mut st.control {
                 HeaterControl::Pid(pid) => {
                     if target <= 0.0 {
@@ -4329,7 +4494,7 @@ impl Heater {
                         pid.prev_temp_integ = 0.0;
                         0.0
                     } else {
-                        pid.temperature_update(read_time, temp, target)
+                        pid.temperature_update_with_feedforward(read_time, temp, target, ff_pwm)
                     }
                 }
                 HeaterControl::Watermark(bb) => {
@@ -4785,5 +4950,22 @@ mod tests {
         assert!(vh.check_event(20.0, 25.2, 220.0).is_ok()); // still within 20s
         let err = vh.check_event(30.5, 25.3, 220.0); // > 20s without +2.0C gain!
         assert!(matches!(err, Err(McuError::ThermalFault { .. })));
+
+        // 6. Volumetric-flow thermal feedforward pre-boosts PWM ahead of burst & tapers above target
+        let ff_cfg = HeaterFlowFeedforwardConfig::for_k2_extruder_default();
+        // At 220 C (dt = 195 K) and Q = 25 mm^3/s -> 0.0065 * 25 = 0.1625 PWM boost!
+        let boost_220 = ff_cfg.compute_pwm_boost(25.0, 220.0, 220.0, 1.0);
+        assert!((boost_220 - 0.1625).abs() < 1.0e-6, "boost_220={boost_220}");
+        // At 280 C (dt = 255 K) -> scaled by 255/195 = 1.3077x -> ~0.2125 PWM boost
+        let boost_280 = ff_cfg.compute_pwm_boost(25.0, 280.0, 280.0, 1.0);
+        assert!(boost_280 > boost_220 * 1.25);
+        // Overshoot guard: +2.1 C above target -> 0.0 boost!
+        assert_eq!(ff_cfg.compute_pwm_boost(25.0, 222.1, 220.0, 1.0), 0.0);
+
+        let mut pid_ff = ControlPid::new(1.0, 1.0, 14.296, 1.271, 40.206, 280.0, None);
+        // Exact setpoint (error = 0, deriv = 0 after smooth_time=1.0s): pure PID outputs 0.0, with feedforward outputs 0.1625!
+        let _ = pid_ff.temperature_update_with_feedforward(1.0, 220.0, 220.0, 0.0);
+        let pwm_with_ff = pid_ff.temperature_update_with_feedforward(2.5, 220.0, 220.0, boost_220);
+        assert!((pwm_with_ff - boost_220).abs() < 1.0e-6);
     }
 }

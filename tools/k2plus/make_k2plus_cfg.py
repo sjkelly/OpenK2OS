@@ -160,6 +160,9 @@ max_z_accel: 1000  # stock K2 Plus
     ("START_PRINT velocity limit: match K2 Plus stock 30000 accel ceiling",
      "    SET_VELOCITY_LIMIT ACCEL=20000 MINIMUM_CRUISE_RATIO=0.0\n",
      "    SET_VELOCITY_LIMIT ACCEL=30000 MINIMUM_CRUISE_RATIO=0.0\n"),
+    ("Z-height kinematics taper ceiling: K2 Plus 350 mm build height",
+     "z_taper_end: 260\n",
+     "z_taper_end: 350\n"),
     ("extruder PID: stock K2 Plus (its below-280C set; mainline Klipper has\n"
      "one set, Creality switches to 16.443/1.370/49.329 above 280C).\n"
      "Reviewed against a live K2 Plus by nur00's Claude, 11-02",
