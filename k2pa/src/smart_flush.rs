@@ -195,6 +195,19 @@ pub struct StaircaseRheologyResult {
     pub chute_pa_k0: f64,
     /// High-flow chute pressure relaxation time constant `\tau_{high}` (s), if available.
     pub tau_high_s: Option<f64>,
+    /// Step-down / post-flush pressure decompression time constant `\tau_{decay}` (s), if available.
+    #[serde(default)]
+    pub tau_decay_s: Option<f64>,
+    /// Recommended 2-state viscoelastic slow PA smoothing window (s, `in [0.065, 0.160]`) when
+    /// bi-exponential Maxwell relaxation significantly outperforms single-exponential decay.
+    #[serde(default)]
+    pub ve_slow_smooth_s: Option<f64>,
+    /// Slow viscoelastic PA mode weight `\alpha_{ve} in [0.0, 0.40]` (`0.0` = single-state PA).
+    #[serde(default)]
+    pub ve_slow_weight: f64,
+    /// Viscoelastic decompression lead/lag time `\delta t_{ve}` (s, `in [-0.022, +0.022]`).
+    #[serde(default)]
+    pub ve_lead_s: f64,
     /// Detected safe continuous volumetric flow ceiling (mm^3/s) if slip or melt knee occurred.
     pub melt_ceiling_mm3_s: Option<f64>,
     /// Detected cold-core super-linear melt knee (mm^3/s) where nozzle force bends >35% above
@@ -261,7 +274,25 @@ fn mad(vals: &[f64], med: f64) -> f64 {
     1.4826 * median(&mut devs)
 }
 
-/// Fit first-order exponential rise with dead-time `t_d`:
+/// Reject isolated raw HX711 ready-edge bit-glitches (`0` / `8_388_607`) inside a step transient
+/// without distorting genuine exponential rise/decay or polymer overshoot.
+fn sanitize_transient_pts(
+    pts: &[(f64, f64)],
+    y0: f64,
+    y1: f64,
+    noise_floor: f64,
+) -> Vec<(f64, f64)> {
+    let amp = (y1 - y0).abs();
+    let y_lo = y0.min(y1);
+    let y_hi = y0.max(y1);
+    let margin = (0.75 * amp).max(8.0 * noise_floor);
+    pts.iter()
+        .copied()
+        .filter(|&(_, y)| y >= y_lo - margin && y <= y_hi + margin)
+        .collect()
+}
+
+/// Fit first-order exponential rise or decay with dead-time `t_d`:
 /// `y(t) = y0 + (y1 - y0) * (1 - exp(-(dt - t_d) / tau))` for `dt > t_d`
 /// over `pts` (`(t - t_start, force)`) using bounded Brent optimization on `tau in [0.006, 0.300]`.
 fn fit_step_tau(pts: &[(f64, f64)], y0: f64, y1: f64) -> Option<f64> {
@@ -306,6 +337,136 @@ fn fit_step_tau(pts: &[(f64, f64)], y0: f64, y1: f64) -> Option<f64> {
     }
 }
 
+/// Fit 2-state Maxwell viscoelastic step-down relaxation:
+/// `y(dt) = y1 + (y0 - y1) * [(1 - alpha) * exp(-u / tau_fast) + alpha * exp(-u / tau_slow)]`
+/// solving `alpha in [0.0, 0.40]` in closed form and requiring >= 10% SSE improvement over the
+/// best single-exponential decay to avoid overfitting noise on 1-mode Newtonian melts.
+fn fit_biexp_viscoelastic_decay(
+    pts: &[(f64, f64)],
+    y0: f64,
+    y1: f64,
+    tau_fast_anchor: f64,
+) -> Option<(f64, f64)> {
+    let amp = y0 - y1;
+    if pts.len() < 12 || amp <= 1.0e-3 {
+        return None;
+    }
+    let span_dt = pts.last().map(|p| p.0).unwrap_or(0.0) - pts.first().map(|p| p.0).unwrap_or(0.0);
+    if span_dt < 0.32 {
+        return None;
+    }
+
+    // Normalized relaxation fraction `r_i = (y_i - y1) / (y0 - y1)` decaying `1.0 -> 0.0`
+    let norm_pts: Vec<(f64, f64)> = pts.iter().map(|&(dt, y)| (dt, (y - y1) / amp)).collect();
+    let tds = [-0.005, 0.0, 0.005, 0.012, 0.020];
+
+    // 1. Best single-exponential normalized SSE baseline
+    let mut sse_1 = f64::INFINITY;
+    for &t_d in &tds {
+        let (_, sse_cand, _) = brent_minimize_bounded(
+            |tau: f64| {
+                let inv_tau = 1.0 / tau.max(1.0e-4);
+                let mut sse = 0.0;
+                for &(dt, r) in &norm_pts {
+                    let pred = if dt <= t_d {
+                        1.0
+                    } else {
+                        (-(dt - t_d) * inv_tau).exp()
+                    };
+                    let e = r - pred;
+                    sse += e * e;
+                }
+                sse
+            },
+            0.006,
+            0.300,
+            1.0e-4,
+            60,
+        );
+        if sse_cand < sse_1 {
+            sse_1 = sse_cand;
+        }
+    }
+
+    // 2. Bi-exponential Maxwell search with exact closed-form bounded `alpha in [0.0, 0.40]`
+    let anchor = tau_fast_anchor.clamp(0.010, 0.055);
+    let fast_cands = [
+        (0.60 * anchor).clamp(0.008, 0.050),
+        (0.80 * anchor).clamp(0.008, 0.052),
+        anchor,
+        (1.20 * anchor).clamp(0.010, 0.058),
+    ];
+
+    let eval_alpha_and_sse = |t_d: f64, tau_f: f64, tau_s: f64| -> (f64, f64) {
+        let inv_f = 1.0 / tau_f.max(1.0e-4);
+        let inv_s = 1.0 / tau_s.max(1.0e-4);
+        let mut num = 0.0;
+        let mut den = 0.0;
+        for &(dt, r) in &norm_pts {
+            if dt > t_d {
+                let u = dt - t_d;
+                let ef = (-u * inv_f).exp();
+                let es = (-u * inv_s).exp();
+                let diff = es - ef;
+                num += (r - ef) * diff;
+                den += diff * diff;
+            }
+        }
+        let alpha = if den > 1.0e-12 {
+            (num / den).clamp(0.0, 0.40)
+        } else {
+            0.0
+        };
+        let mut sse = 0.0;
+        for &(dt, r) in &norm_pts {
+            let pred = if dt <= t_d {
+                1.0
+            } else {
+                let u = dt - t_d;
+                let ef = (-u * inv_f).exp();
+                let es = (-u * inv_s).exp();
+                ef + alpha * (es - ef)
+            };
+            let e = r - pred;
+            sse += e * e;
+        }
+        (alpha, sse)
+    };
+
+    let mut best_sse_2 = f64::INFINITY;
+    let mut best_tau_slow = 0.100;
+    let mut best_alpha = 0.0;
+
+    for &t_d in &tds {
+        for &tau_f in &fast_cands {
+            let slow_lo = (2.2 * tau_f).max(0.055);
+            if slow_lo >= 0.230 {
+                continue;
+            }
+            let (tau_s_cand, sse_cand, _) = brent_minimize_bounded(
+                |tau_s: f64| eval_alpha_and_sse(t_d, tau_f, tau_s).1,
+                slow_lo,
+                0.240,
+                1.0e-4,
+                50,
+            );
+            if sse_cand < best_sse_2 {
+                let (alpha_cand, sse_exact) = eval_alpha_and_sse(t_d, tau_f, tau_s_cand);
+                best_sse_2 = sse_exact;
+                best_tau_slow = tau_s_cand;
+                best_alpha = alpha_cand;
+            }
+        }
+    }
+
+    let rms_2 = (best_sse_2 / (norm_pts.len() as f64)).sqrt();
+    if best_alpha >= 0.06 && best_sse_2 < 0.90 * sse_1 && rms_2 < 0.35 {
+        Some((best_tau_slow, best_alpha))
+    } else {
+        None
+    }
+}
+
 pub fn analyze_staircase_flush(input: &StaircaseAnalyzeInput) -> StaircaseRheologyResult {
     let area = input.filament_area_mm2.max(0.5);
     let pa_ref_vel = py_round((input.ref_flow_mm3_s.max(0.5)) / area, 4);
@@ -316,6 +477,10 @@ pub fn analyze_staircase_flush(input: &StaircaseAnalyzeInput) -> StaircaseRheolo
         pa_ref_vel,
         chute_pa_k0: 0.040,
         tau_high_s: None,
+        tau_decay_s: None,
+        ve_slow_smooth_s: None,
+        ve_slow_weight: 0.0,
+        ve_lead_s: 0.0,
         melt_ceiling_mm3_s: None,
         cold_core_knee_mm3_s: None,
         max_clean_flow_mm3_s: 0.0,
@@ -417,6 +582,10 @@ pub fn analyze_staircase_flush(input: &StaircaseAnalyzeInput) -> StaircaseRheolo
     let mut has_low_anchor = false;
     let mut tau_lows: Vec<f64> = Vec::new();
     let mut tau_highs: Vec<f64> = Vec::new();
+    // Candidate step-down relaxation windows: `(q_prev, y0_high, y1_low, sanitized_pts, single_exp_tau)`
+    let mut decay_candidates: Vec<(f64, f64, f64, Vec<(f64, f64)>, Option<f64>)> = Vec::new();
+    let mut last_clean_pulse: Option<(f64, f64)> = None;
+    let mut last_win_flow_and_force: Option<(f64, f64)> = None;
     let mut total_pops = 0usize;
     let mut melt_ceiling: Option<f64> = None;
     let mut max_clean_q = 0.0f64;
@@ -532,16 +701,17 @@ pub fn analyze_staircase_flush(input: &StaircaseAnalyzeInput) -> StaircaseRheolo
             total_pops += pop_spikes;
         }
 
-        // Fit exponential rise time constant `\tau` on step-up pulses
+        // Fit exponential rise time constant `\tau` on step-up pulses and step-down relaxation on `return_*` dwells
         let tau_s = if win.is_step_pulse && !step_released && steady_force > prev_steady_force + 4.0 * noise_floor {
             let rise_end = (win.t_start + 0.90).min(win.t_end);
-            let mut rise_pts: Vec<(f64, f64)> = detrended
+            let raw_rise_pts: Vec<(f64, f64)> = detrended
                 .iter()
                 .filter(|&&(t, _)| t >= win.t_start - 0.04 && t <= rise_end)
                 .map(|&(t, v)| (t - win.t_start, v))
                 .collect();
+            let rise_pts = sanitize_transient_pts(&raw_rise_pts, prev_steady_force, steady_force, noise_floor);
             if rise_pts.len() >= 5 {
-                let tau = fit_step_tau(&mut rise_pts, prev_steady_force, steady_force);
+                let tau = fit_step_tau(&rise_pts, prev_steady_force, steady_force);
                 if let Some(tv) = tau {
                     if win.flow_mm3_s <= 13.5 {
                         tau_lows.push(tv);
@@ -553,12 +723,38 @@ pub fn analyze_staircase_flush(input: &StaircaseAnalyzeInput) -> StaircaseRheolo
             } else {
                 None
             }
+        } else if !win.is_step_pulse {
+            if let Some((q_prev, f_prev)) = last_clean_pulse.take() {
+                if f_prev > steady_force + 6.0 * noise_floor {
+                    let decay_end = (win.t_start + 0.95).min(win.t_end - 0.01);
+                    let raw_decay_pts: Vec<(f64, f64)> = detrended
+                        .iter()
+                        .filter(|&&(t, _)| t >= win.t_start - 0.03 && t <= decay_end)
+                        .map(|&(t, v)| (t - win.t_start, v))
+                        .collect();
+                    let clean_pts = sanitize_transient_pts(&raw_decay_pts, f_prev, steady_force, noise_floor);
+                    let tau_d = if clean_pts.len() >= 5 {
+                        fit_step_tau(&clean_pts, f_prev, steady_force)
+                    } else {
+                        None
+                    };
+                    if clean_pts.len() >= 8 {
+                        decay_candidates.push((q_prev, f_prev, steady_force, clean_pts, tau_d));
+                    }
+                    tau_d
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
         } else {
             None
         };
 
         if win.is_step_pulse {
             if step_released {
+                last_clean_pulse = None;
                 if melt_ceiling.is_none() {
                     let safe_q = if max_clean_q > 0.0 {
                         0.88 * max_clean_q
@@ -574,8 +770,12 @@ pub fn analyze_staircase_flush(input: &StaircaseAnalyzeInput) -> StaircaseRheolo
                 }
                 prev_clean_q = win.flow_mm3_s;
                 prev_steady_force = steady_force;
+                last_clean_pulse = Some((win.flow_mm3_s, steady_force));
+            } else {
+                last_clean_pulse = None;
             }
         } else {
+            last_clean_pulse = None;
             if steady_force > 1.8 * noise_floor && !has_low_anchor {
                 fit_points.push((win.flow_mm3_s, steady_force));
                 has_low_anchor = true;
@@ -584,6 +784,9 @@ pub fn analyze_staircase_flush(input: &StaircaseAnalyzeInput) -> StaircaseRheolo
             if prev_clean_q == 0.0 {
                 prev_clean_q = win.flow_mm3_s;
             }
+        }
+        if !step_released {
+            last_win_flow_and_force = Some((win.flow_mm3_s, steady_force));
         }
 
         summaries.push(StaircaseStepSummary {
@@ -752,17 +955,129 @@ pub fn analyze_staircase_flush(input: &StaircaseAnalyzeInput) -> StaircaseRheolo
         ln_k_fit.exp()
     };
 
-    let chute_pa_k0 = if !tau_lows.is_empty() {
-        median(&tau_lows)
-    } else if !tau_highs.is_empty() {
-        median(&tau_highs) * 1.15
+    let tau_high_med = if !tau_highs.is_empty() {
+        Some(median(&tau_highs))
+    } else {
+        None
+    };
+    let tau_high_s = tau_high_med.map(|t| py_round(t, 4));
+
+    // Also include post-flush `[win_end -> rest_after]` step-down relaxation to 0 force when SNR >= 6x noise
+    if let Some((q_last, f_last)) = last_win_flow_and_force {
+        if f_last > 6.0 * noise_floor && last_t > win_end + 0.18 {
+            let post_end = (win_end + 0.95).min(last_t);
+            let raw_post_pts: Vec<(f64, f64)> = detrended
+                .iter()
+                .filter(|&&(t, _)| t >= win_end - 0.03 && t <= post_end)
+                .map(|&(t, v)| (t - win_end, v))
+                .collect();
+            let clean_post = sanitize_transient_pts(&raw_post_pts, f_last, 0.0, noise_floor);
+            let tau_post = if clean_post.len() >= 5 {
+                fit_step_tau(&clean_post, f_last, 0.0)
+            } else {
+                None
+            };
+            if clean_post.len() >= 8 {
+                decay_candidates.push((q_last, f_last, 0.0, clean_post, tau_post));
+            }
+        }
+    }
+
+    // Prefer laminar molten step-down transitions (`q_prev <= 1.15 * cold_core_knee`) so unmelted
+    // cold-core plug springback at extreme flows doesn't inflate normal-print viscoelastic PA.
+    let lam_q_limit = cold_core_knee.map(|k| 1.15 * k).unwrap_or(f64::INFINITY);
+    let has_lam_decay = decay_candidates.iter().any(|c| c.0 <= lam_q_limit);
+
+    let mut tau_decays: Vec<f64> = Vec::new();
+    for (q_prev, _, _, _, tau_d_opt) in &decay_candidates {
+        if has_lam_decay && *q_prev > lam_q_limit {
+            continue;
+        }
+        if let Some(td) = *tau_d_opt {
+            tau_decays.push(td);
+        }
+    }
+    let tau_decay_raw = if !tau_decays.is_empty() {
+        Some(median(&tau_decays))
+    } else {
+        None
+    };
+    let tau_decay_s = tau_decay_raw.map(|t| py_round(t, 4));
+
+    // Reject ooze-headspace refill outliers on `pulse_1`: after a cold-to-hot `M109`, `pulse_1`
+    // can spend 150-280 ms refilling thermal-ooze headspace while subsequent full-nozzle pulses
+    // (`tau_high_med`) and step-down relaxations (`tau_decay_raw`, guaranteed 100% full orifice)
+    // relax in ~30-60 ms.
+    let full_nozzle_ref_tau = match (tau_high_med, tau_decay_raw) {
+        (Some(th), Some(td)) => Some(th.min(td)),
+        (Some(th), None) => Some(th),
+        (None, Some(td)) => Some(td),
+        (None, None) => None,
+    };
+    let clean_tau_lows: Vec<f64> = if let Some(ref_tau) = full_nozzle_ref_tau {
+        let max_plausible_rise = (1.85 * ref_tau).max(ref_tau + 0.035);
+        tau_lows
+            .iter()
+            .copied()
+            .filter(|&tl| tl <= max_plausible_rise)
+            .collect()
+    } else {
+        tau_lows.clone()
+    };
+
+    let chute_pa_k0 = if !clean_tau_lows.is_empty() {
+        median(&clean_tau_lows)
+    } else if let Some(th) = tau_high_med {
+        if let Some(td) = tau_decay_raw {
+            (th * 1.15).min(1.25 * td)
+        } else {
+            th * 1.15
+        }
+    } else if let Some(td) = tau_decay_raw {
+        0.92 * td
     } else {
         0.040
     };
-    let tau_high_s = if !tau_highs.is_empty() {
-        Some(py_round(median(&tau_highs), 4))
+
+    let mut ve_tau_slows: Vec<f64> = Vec::new();
+    let mut ve_alphas: Vec<f64> = Vec::new();
+    for (q_prev, y0_hi, y1_lo, clean_pts, _) in &decay_candidates {
+        if has_lam_decay && *q_prev > lam_q_limit {
+            continue;
+        }
+        if let Some((ts_slow, alpha_s)) =
+            fit_biexp_viscoelastic_decay(clean_pts, *y0_hi, *y1_lo, chute_pa_k0)
+        {
+            ve_tau_slows.push(ts_slow);
+            ve_alphas.push(alpha_s);
+        }
+    }
+
+    let (ve_slow_smooth_s, ve_slow_weight) = if !ve_tau_slows.is_empty() && !ve_alphas.is_empty() {
+        let med_ts = median(&ve_tau_slows);
+        let med_alpha = median(&ve_alphas).clamp(0.0, 0.40);
+        if med_alpha >= 0.06 {
+            (
+                Some(py_round((1.38 * med_ts).clamp(0.065, 0.160), 4)),
+                py_round(med_alpha, 4),
+            )
+        } else {
+            (None, 0.0)
+        }
     } else {
-        None
+        (None, 0.0)
+    };
+    // Viscoelastic polymer decompression cannot physically precede elastic compression; clamp
+    // `ve_lead_s` to `[0.0, 0.018]` so residual step-up slack never injects negative PA lag.
+    let ve_lead_s = if let Some(td) = tau_decay_raw {
+        let raw_lead = 0.30 * (td - chute_pa_k0);
+        if raw_lead >= 0.0015 {
+            py_round(raw_lead.clamp(0.0, 0.018), 4)
+        } else {
+            0.0
+        }
+    } else {
+        0.0
     };
 
     let n_factor = ((fit_points.len() as f64 - 1.0) / 3.0).clamp(0.35, 1.0);
@@ -783,6 +1098,10 @@ pub fn analyze_staircase_flush(input: &StaircaseAnalyzeInput) -> StaircaseRheolo
         pa_ref_vel,
         chute_pa_k0: py_round(chute_pa_k0.clamp(0.008, 0.250), 4),
         tau_high_s,
+        tau_decay_s,
+        ve_slow_smooth_s,
+        ve_slow_weight,
+        ve_lead_s,
         melt_ceiling_mm3_s: melt_ceiling,
         cold_core_knee_mm3_s: cold_core_knee,
         max_clean_flow_mm3_s: py_round(max_clean_q, 2),
@@ -821,6 +1140,22 @@ pub fn run_cli(input: StaircaseAnalyzeInput) -> Result<Json, String> {
                 None => Json::Null,
             },
         ),
+        (
+            "tau_decay_s",
+            match res.tau_decay_s {
+                Some(t) => Json::Float(t),
+                None => Json::Null,
+            },
+        ),
+        (
+            "ve_slow_smooth_s",
+            match res.ve_slow_smooth_s {
+                Some(s) => Json::Float(s),
+                None => Json::Null,
+            },
+        ),
+        ("ve_slow_weight", Json::Float(res.ve_slow_weight)),
+        ("ve_lead_s", Json::Float(res.ve_lead_s)),
         (
             "melt_ceiling_mm3_s",
             match res.melt_ceiling_mm3_s {
@@ -1193,5 +1528,186 @@ mod tests {
             "expected early cold-core knee in [10.5, 19.5], got {knee}"
         );
         assert!(res.force_k_counts > 300.0 && res.force_k_counts < 1200.0);
+    }
+
+    #[test]
+    fn staircase_solver_identifies_2state_viscoelastic_relaxation_and_asymmetric_decay_lead() {
+        let cfg = StaircasePlanConfig::default();
+        let plan = plan_staircase_flush(&cfg);
+
+        // 2-mode Maxwell viscoelastic polymer:
+        // - Step-up compression develops fast (`tau_rise = 0.025 s`),
+        // - Step-down decompression relaxes via `74%` fast mode (`tau_fast = 0.024 s`) +
+        //   `26%` slow entanglement/die-swell mode (`tau_slow = 0.115 s`), plus a raw HX711
+        //   single-sample bit-glitch inside `return_1`!
+        let true_n = 0.68_f64;
+        let k_scale = 1100.0_f64;
+        let alpha_true = 0.26_f64;
+        let tau_fast = 0.024_f64;
+        let tau_slow = 0.115_f64;
+        let rest_base = -2_450_000.0_f64;
+
+        let mut windows = Vec::new();
+        let mut t_cur = 1.0_f64;
+        for seg in &plan.segments {
+            windows.push(StaircaseStepWindow {
+                label: seg.label.clone(),
+                flow_mm3_s: seg.flow_mm3_s,
+                t_start: t_cur,
+                t_end: t_cur + seg.duration_s,
+                is_step_pulse: seg.is_step_pulse,
+            });
+            t_cur += seg.duration_s;
+        }
+        let t_post_end = t_cur + 0.96;
+
+        let mut samples = Vec::new();
+        let dt = 0.005_f64; // 200 Hz effective stream
+        let mut t = 0.25_f64;
+        let mut f_fast = 0.0_f64;
+        let mut f_slow = 0.0_f64;
+        let mut idx = 0usize;
+        while t <= t_post_end {
+            let active_win = windows.iter().find(|w| t >= w.t_start && t < w.t_end);
+            let target_total = match active_win {
+                Some(w) => k_scale * w.flow_mm3_s.powf(true_n),
+                None => 0.0,
+            };
+            let target_f = (1.0 - alpha_true) * target_total;
+            let target_s = alpha_true * target_total;
+            let cur_tot = f_fast + f_slow;
+            let stepping_up = target_total > cur_tot;
+            let tf_eff = if stepping_up { 0.025 } else { tau_fast };
+            let ts_eff = if stepping_up { 0.025 } else { tau_slow };
+
+            let noise = ((t * 197.0).sin()) * 25.0;
+            // Inject a raw HX711 0-count glitch early in `return_1` to verify `sanitize_transient_pts`!
+            let is_ret1_glitch = active_win
+                .is_some_and(|w| w.label == "return_1" && (t - (w.t_start + 0.075)).abs() < 0.0024);
+            let raw = if is_ret1_glitch {
+                0.0
+            } else {
+                rest_base - (f_fast + f_slow) + noise
+            };
+            samples.push((t, raw));
+
+            f_fast += (target_f - f_fast) * (1.0 - (-dt / tf_eff).exp());
+            f_slow += (target_s - f_slow) * (1.0 - (-dt / ts_eff).exp());
+            t += dt;
+            idx += 1;
+        }
+        assert!(idx > 400);
+
+        let res = analyze_staircase_flush(&StaircaseAnalyzeInput {
+            samples,
+            windows,
+            rest_before: Some((0.30, 0.92)),
+            rest_after: Some((t_cur + 0.58, t_cur + 0.94)),
+            filament_area_mm2: cfg.filament_area_mm2,
+            ref_flow_mm3_s: 4.8,
+        });
+
+        assert!(res.ok, "2-state VE solve failed: {:?}", res.reason);
+        let td = res.tau_decay_s.expect("expected tau_decay_s");
+        assert!(
+            td > res.chute_pa_k0 + 0.006,
+            "expected step-down tau_decay ({td}) > step-up chute_pa_k0 ({})",
+            res.chute_pa_k0
+        );
+        let ve_st = res
+            .ve_slow_smooth_s
+            .expect("expected 2-state ve_slow_smooth_s on Maxwell relaxation");
+        assert!(
+            (0.115..=0.160).contains(&ve_st),
+            "expected ve_slow_smooth_s ~ 0.158, got {ve_st}"
+        );
+        assert!(
+            (res.ve_slow_weight - alpha_true).abs() < 0.08,
+            "expected ve_slow_weight ~ {alpha_true}, got {}",
+            res.ve_slow_weight
+        );
+        assert!(
+            res.ve_lead_s > 0.0015,
+            "expected positive decompression lead ve_lead_s, got {}",
+            res.ve_lead_s
+        );
+    }
+
+    #[test]
+    fn staircase_solver_rejects_post_m109_ooze_headspace_tau_outlier_on_pulse1() {
+        // Reproduces live K2 Plus 0.8mm PLA trace right after cold-to-hot `M109 S220`:
+        // `pulse_1` (`10.7 mm^3/s`, the sole `<= 13.5` pulse on 0.8mm) takes ~0.26s to refill
+        // ooze headspace, whereas already-primed `pulse_2..4` rise in `0.036s` and `return_1..4`
+        // relax with `tau_fast = 0.036s` + `16%` slow tail (`tau_slow = 0.115s`).
+        let cfg = StaircasePlanConfig {
+            nozzle_diameter_mm: 0.8,
+            ..StaircasePlanConfig::default()
+        };
+        let plan = plan_staircase_flush(&cfg);
+        let mut windows = Vec::new();
+        let mut t_cur = 1.0_f64;
+        for seg in &plan.segments {
+            windows.push(StaircaseStepWindow {
+                label: seg.label.clone(),
+                flow_mm3_s: seg.flow_mm3_s,
+                t_start: t_cur,
+                t_end: t_cur + seg.duration_s,
+                is_step_pulse: seg.is_step_pulse,
+            });
+            t_cur += seg.duration_s;
+        }
+        let t_post_end = t_cur + 0.95;
+        let k_scale = 1400.0_f64;
+        let true_n = 0.82_f64;
+        let alpha = 0.16_f64;
+        let rest_base = -3_160_000.0_f64;
+
+        let mut samples = Vec::new();
+        let dt = 0.005_f64;
+        let mut t = 0.25_f64;
+        let mut f_fast = 0.0_f64;
+        let mut f_slow = 0.0_f64;
+        while t <= t_post_end {
+            let active = windows.iter().find(|w| t >= w.t_start && t < w.t_end);
+            let target = match active {
+                Some(w) if w.label == "base_anchor" => 250.0, // still refilling ooze cavity
+                Some(w) => k_scale * w.flow_mm3_s.powf(true_n),
+                None => 0.0,
+            };
+            let stepping_up = target > (f_fast + f_slow);
+            let (tf, ts) = if active.is_some_and(|w| w.label == "pulse_1") && stepping_up {
+                (0.260, 0.260) // ooze-headspace refill lag on pulse_1!
+            } else if stepping_up {
+                (0.036, 0.036)
+            } else {
+                (0.036, 0.115)
+            };
+            let noise = ((t * 163.0).sin()) * 90.0;
+            samples.push((t, rest_base - (f_fast + f_slow) + noise));
+            f_fast += ((1.0 - alpha) * target - f_fast) * (1.0 - (-dt / tf).exp());
+            f_slow += (alpha * target - f_slow) * (1.0 - (-dt / ts).exp());
+            t += dt;
+        }
+
+        let res = analyze_staircase_flush(&StaircaseAnalyzeInput {
+            samples,
+            windows,
+            rest_before: Some((0.30, 0.92)),
+            rest_after: Some((t_cur + 0.58, t_cur + 0.93)),
+            filament_area_mm2: cfg.filament_area_mm2,
+            ref_flow_mm3_s: 4.8,
+        });
+        assert!(res.ok, "solve failed: {:?}", res.reason);
+        assert!(
+            res.chute_pa_k0 < 0.065,
+            "expected ooze-headspace pulse_1 outlier (0.26s) to be rejected in favor of full-nozzle tau (<0.065s), got {}",
+            res.chute_pa_k0
+        );
+        assert!(
+            res.ve_lead_s >= 0.0,
+            "ve_lead_s must never become negative from ooze-headspace refill: got {}",
+            res.ve_lead_s
+        );
+        assert!(res.ve_slow_weight >= 0.10, "ve_slow_weight={}", res.ve_slow_weight);
     }
 }

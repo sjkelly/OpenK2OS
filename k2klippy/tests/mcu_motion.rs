@@ -4189,3 +4189,105 @@ fn test_layer1_low_accel_bed_mesh_scurve_with_input_shaper_no_stepcompress_inval
     th.flush_step_generation()
         .expect("final step generation flush must succeed");
 }
+
+#[test]
+fn test_shaper_synced_and_2state_viscoelastic_extruder_pa_g92_nonzero_and_step_conservation() {
+    let fake_main = RunningFakeMcu::spawn("gd32f303xe", 120_000_000.0);
+    let fake_nozzle = RunningFakeMcu::spawn("gd32f303xb", 120_000_000.0);
+    let mut registry = McuRegistry::new();
+    let main_cs = McuClockSync::Primary(Arc::clone(registry.primary_clocksync()));
+    let noz_cs = McuClockSync::new_secondary(Arc::clone(registry.primary_clocksync()));
+    let mcu_main = Mcu::with_fast_timeouts(
+        "mcu",
+        McuTransport::RawFd {
+            fd: fake_main.host_fd,
+            fd_type: SQT_UART,
+            client_id: 0,
+            own_fd: true,
+        },
+        main_cs,
+        Duration::from_millis(2),
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    let mcu_nozzle = Mcu::with_fast_timeouts(
+        "nozzle_mcu",
+        McuTransport::RawFd {
+            fd: fake_nozzle.host_fd,
+            fd_type: SQT_UART,
+            client_id: 0,
+            own_fd: true,
+        },
+        noz_cs,
+        Duration::from_millis(2),
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    registry.insert_mcu(Arc::clone(&mcu_main));
+    registry.insert_mcu(Arc::clone(&mcu_nozzle));
+    registry.connect_all_identify().unwrap();
+
+    let mut th_cfg = ToolheadConfig::default();
+    th_cfg.max_velocity = 600.0;
+    th_cfg.max_accel = 12_000.0;
+    th_cfg.minimum_cruise_ratio = 0.0;
+    th_cfg.square_corner_velocity = 8.0;
+    th_cfg.max_jerk = 5_000_000.0;
+    let mut th = Toolhead::new(Arc::clone(&mcu_main), th_cfg).unwrap();
+    let shared_en = PinParams::parse("!PA9", true, false).unwrap();
+    let sx = make_stepper_cfg("stepper_x", "PB8", "!PB7", 40.0, -10.0, 352.5, 352.5);
+    let sy = make_stepper_cfg("stepper_y", "PB10", "PB9", 40.0, -6.2, 400.0, -6.2);
+    let sz = make_stepper_cfg("stepper_z", "PB6", "PB5", 8.0, -10.0, 360.0, 0.0);
+    let se = make_stepper_cfg("extruder", "nozzle_mcu:PB5", "!nozzle_mcu:PB4", 6.9, -1000.0, 1000.0, 0.0);
+    let noz_en = PinParams::parse("!nozzle_mcu:PB2", true, false).unwrap();
+    th.add_kinematic_stepper(&sx, Arc::clone(&mcu_main), Some((Arc::clone(&mcu_main), shared_en.clone())), StepperKinSpec::CoreXY(b'+')).unwrap();
+    th.add_kinematic_stepper(&sy, Arc::clone(&mcu_main), Some((Arc::clone(&mcu_main), shared_en.clone())), StepperKinSpec::CoreXY(b'-')).unwrap();
+    th.add_kinematic_stepper(&sz, Arc::clone(&mcu_main), Some((Arc::clone(&mcu_main), shared_en)), StepperKinSpec::Cartesian(b'z')).unwrap();
+    let mut ec = ExtruderKinConfig::default();
+    ec.nozzle_diameter = 0.8;
+    th.setup_extruder(&se, ec, Arc::clone(&mcu_nozzle), Some((Arc::clone(&mcu_nozzle), noz_en))).unwrap();
+
+    registry.finalize_all(false).unwrap();
+    th.bind_mcu_queues().unwrap();
+    th.set_position([100.0, 100.0, 0.4, 0.0], "xyz").unwrap();
+    th.set_input_shaper(InputShaperConfig {
+        x: AxisShaperParams { shaper_type: ShaperType::ThreeHumpEi, freq: 84.8, damping_ratio: 0.1 },
+        y: AxisShaperParams { shaper_type: ShaperType::Mzv, freq: 40.2, damping_ratio: 0.1 },
+    })
+    .unwrap();
+    th.set_pressure_advance_nl(0.028, 0.040, 0.72, 2.0).unwrap();
+    th.set_pressure_advance_viscoelastic(true, 0.016, 0.115, 0.28, 0.008)
+        .unwrap();
+
+    let step_dist = th.extruder_stepper.as_ref().unwrap().step_dist;
+    let start_steps = th.extruder_stepper.as_ref().unwrap().get_mcu_position();
+
+    // Leg 1: +X (`4.0 mm` E) -> +Y (`4.0 mm` E) -> 45-deg diagonal (`4.0 mm` E) = `+12.0 mm` filament
+    th.move_gcode_to([160.0, 100.0, 0.4, 4.0], 180.0).unwrap();
+    th.move_gcode_to([160.0, 160.0, 0.4, 8.0], 180.0).unwrap();
+    th.move_gcode_to([200.0, 200.0, 0.4, 12.0], 180.0).unwrap();
+    th.flush_step_generation().unwrap();
+
+    // Non-zero `G92 E50.0` coordinate reset must preserve exact `(E_X, E_Y)` split without any step jump!
+    let mid_steps = th.extruder_stepper.as_ref().unwrap().get_mcu_position();
+    th.set_position([200.0, 200.0, 0.4, 50.0], "").unwrap();
+    assert_eq!(
+        th.extruder_stepper.as_ref().unwrap().get_mcu_position(),
+        mid_steps,
+        "non-zero G92 E50.0 must not shift extruder MCU step position"
+    );
+
+    // Leg 2: -X (`+3.0 mm` E) -> -Y (`+3.0 mm` E) -> pure-E retract (`-1.5 mm` E) = `+4.5 mm` filament
+    th.move_gcode_to([140.0, 200.0, 0.4, 53.0], 180.0).unwrap();
+    th.move_gcode_to([140.0, 140.0, 0.4, 56.0], 180.0).unwrap();
+    th.move_gcode_to([140.0, 140.0, 0.4, 54.5], 40.0).unwrap();
+    th.flush_step_generation().unwrap();
+
+    let end_steps = th.extruder_stepper.as_ref().unwrap().get_mcu_position();
+    let expected_net_steps = (16.5_f64 / step_dist).round() as i64;
+    assert_eq!(
+        end_steps - start_steps,
+        expected_net_steps,
+        "expected exact 0-step filament mass conservation across asymmetric Synced PA + 2-state VE + G92 E50.0"
+    );
+}

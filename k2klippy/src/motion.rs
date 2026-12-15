@@ -17,8 +17,9 @@ use std::time::{Duration, Instant};
 
 use k2chelper::{
     cartesian_stepper_alloc, corexy_stepper_alloc, corexz_stepper_alloc, delta_stepper_alloc,
-    extruder_set_pressure_advance, extruder_set_pressure_advance_nl, extruder_stepper_alloc,
-    extruder_stepper_free, get_monotonic,
+    extruder_set_pressure_advance, extruder_set_pressure_advance_nl, extruder_set_shaper_params,
+    extruder_set_viscoelastic_params, extruder_stepper_alloc, extruder_stepper_free,
+    get_monotonic,
     input_shaper_alloc, input_shaper_set_shaper_params, input_shaper_set_sk,
     itersolve_calc_position_from_coord, itersolve_get_commanded_pos,
     itersolve_get_gen_steps_post_active, itersolve_get_gen_steps_pre_active,
@@ -683,6 +684,65 @@ impl McuStepper {
         }
     }
 
+    pub fn set_extruder_shaper_axis(
+        &mut self,
+        axis: u8,
+        pulses_a: &[f64],
+        pulses_t: &[f64],
+    ) -> Result<(), McuError> {
+        if !matches!(self.kin_spec, StepperKinSpec::Extruder) || self.base_sk.is_null() {
+            return Ok(());
+        }
+        let rc = unsafe {
+            if pulses_a.is_empty() {
+                extruder_set_shaper_params(
+                    self.base_sk,
+                    axis as c_char,
+                    0,
+                    ptr::null(),
+                    ptr::null(),
+                )
+            } else {
+                extruder_set_shaper_params(
+                    self.base_sk,
+                    axis as c_char,
+                    pulses_a.len() as i32,
+                    pulses_a.as_ptr(),
+                    pulses_t.as_ptr(),
+                )
+            }
+        };
+        if rc != 0 {
+            return Err(McuError::ConfigError(format!(
+                "Invalid extruder shaper parameters on '{}'",
+                self.name
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn set_extruder_viscoelastic(
+        &mut self,
+        shaper_sync: bool,
+        fast_smooth_time: f64,
+        slow_smooth_time: f64,
+        slow_weight: f64,
+        ve_lead: f64,
+    ) {
+        if matches!(self.kin_spec, StepperKinSpec::Extruder) && !self.base_sk.is_null() {
+            unsafe {
+                extruder_set_viscoelastic_params(
+                    self.base_sk,
+                    if shaper_sync { 1 } else { 0 },
+                    fast_smooth_time,
+                    slow_smooth_time,
+                    slow_weight,
+                    ve_lead,
+                );
+            }
+        }
+    }
+
     pub fn gen_steps_window(&self) -> (f64, f64) {
         unsafe {
             (
@@ -1323,6 +1383,11 @@ pub struct ExtruderKinConfig {
     pub pressure_advance_smooth_time: f64,
     pub pa_exponent: f64,
     pub pa_ref_velocity: f64,
+    pub pa_shaper_sync: bool,
+    pub pa_fast_smooth_time: f64,
+    pub pa_slow_smooth_time: f64,
+    pub pa_slow_weight: f64,
+    pub pa_ve_lead: f64,
     pub flow_droop_beta: f64,
     pub max_flow: f64,
 }
@@ -1341,6 +1406,11 @@ impl Default for ExtruderKinConfig {
             pressure_advance_smooth_time: 0.060,
             pa_exponent: 1.0,
             pa_ref_velocity: 2.0,
+            pa_shaper_sync: true,
+            pa_fast_smooth_time: 0.0,
+            pa_slow_smooth_time: 0.095,
+            pa_slow_weight: 0.0,
+            pa_ve_lead: 0.0,
             flow_droop_beta: 0.0,
             max_flow: 0.0,
         }
@@ -1545,6 +1615,25 @@ impl Toolhead {
             ext_cfg.pressure_advance_smooth_time,
             ext_cfg.pa_exponent,
             ext_cfg.pa_ref_velocity,
+        );
+        let (ax, tx) = self
+            .input_shaper
+            .x
+            .shaper_type
+            .compute_pulses(self.input_shaper.x.freq, self.input_shaper.x.damping_ratio);
+        let (ay, ty) = self
+            .input_shaper
+            .y
+            .shaper_type
+            .compute_pulses(self.input_shaper.y.freq, self.input_shaper.y.damping_ratio);
+        st.set_extruder_shaper_axis(b'x', &ax, &tx)?;
+        st.set_extruder_shaper_axis(b'y', &ay, &ty)?;
+        st.set_extruder_viscoelastic(
+            ext_cfg.pa_shaper_sync,
+            ext_cfg.pa_fast_smooth_time,
+            ext_cfg.pa_slow_smooth_time,
+            ext_cfg.pa_slow_weight,
+            ext_cfg.pa_ve_lead,
         );
         self.stepper_enable
             .register_stepper(&stepper_cfg.name, enable_pin);
@@ -1841,13 +1930,13 @@ impl Toolhead {
         let pt = st.print_time;
         unsafe {
             trapq_set_position(self.xyz_trapq, pt, pos[0], pos[1], pos[2]);
-            trapq_set_position(self.ext_trapq, pt, pos[3], 0.0, 0.0);
+            trapq_set_position(self.ext_trapq, pt, pos[3], 0.0, 0.5 * pos[3]);
         }
         for s in &mut self.steppers {
             s.set_position(pos[0], pos[1], pos[2]);
         }
         if let Some(ref mut es) = self.extruder_stepper {
-            es.set_position(pos[3], 0.0, 0.0);
+            es.set_position(pos[3], 0.0, 0.5 * pos[3]);
         }
 
         st.th_commanded_pos = pos;
@@ -1878,8 +1967,73 @@ impl Toolhead {
             s.set_shaper_axis(b'x', &ax, &tx)?;
             s.set_shaper_axis(b'y', &ay, &ty)?;
         }
+        if let Some(ref mut es) = self.extruder_stepper {
+            es.set_extruder_shaper_axis(b'x', &ax, &tx)?;
+            es.set_extruder_shaper_axis(b'y', &ay, &ty)?;
+        }
         self.input_shaper = cfg;
         self.recalc_kin_flush_delay();
+        let min_pt = self.prime_min_print_time();
+        let mut st = self.get_engine_state();
+        if st.special_queuing_state_active != 0 && min_pt > st.print_time {
+            st.print_time = min_pt;
+            self.set_engine_state(&st);
+        }
+        Ok(())
+    }
+
+    pub fn set_pressure_advance_viscoelastic(
+        &mut self,
+        shaper_sync: bool,
+        fast_smooth_time: f64,
+        slow_smooth_time: f64,
+        slow_weight: f64,
+        ve_lead: f64,
+    ) -> Result<(), McuError> {
+        self.flush_step_generation()?;
+        let clean_fast = if fast_smooth_time.is_finite() {
+            fast_smooth_time.clamp(0.0, 0.200)
+        } else {
+            0.0
+        };
+        let clean_slow = if slow_smooth_time.is_finite() {
+            slow_smooth_time.clamp(0.0, 0.240)
+        } else {
+            0.0
+        };
+        let clean_w = if slow_weight.is_finite() {
+            slow_weight.clamp(0.0, 0.50)
+        } else {
+            0.0
+        };
+        let clean_lead = if ve_lead.is_finite() {
+            ve_lead.clamp(-0.040, 0.040)
+        } else {
+            0.0
+        };
+        if let Some(ref mut ec) = self.extruder_cfg {
+            ec.pa_shaper_sync = shaper_sync;
+            ec.pa_fast_smooth_time = clean_fast;
+            ec.pa_slow_smooth_time = clean_slow;
+            ec.pa_slow_weight = clean_w;
+            ec.pa_ve_lead = clean_lead;
+        }
+        if let Some(ref mut es) = self.extruder_stepper {
+            es.set_extruder_viscoelastic(
+                shaper_sync,
+                clean_fast,
+                clean_slow,
+                clean_w,
+                clean_lead,
+            );
+        }
+        self.recalc_kin_flush_delay();
+        let min_pt = self.prime_min_print_time();
+        let mut st = self.get_engine_state();
+        if st.special_queuing_state_active != 0 && min_pt > st.print_time {
+            st.print_time = min_pt;
+            self.set_engine_state(&st);
+        }
         Ok(())
     }
 
@@ -2738,6 +2892,10 @@ impl<'a> ScopedInputShaperDisable<'a> {
                 let _ = s.set_shaper_axis(b'x', &[], &[]);
                 let _ = s.set_shaper_axis(b'y', &[], &[]);
             }
+            if let Some(ref mut es) = toolhead.extruder_stepper {
+                let _ = es.set_extruder_shaper_axis(b'x', &[], &[]);
+                let _ = es.set_extruder_shaper_axis(b'y', &[], &[]);
+            }
             toolhead.input_shaper = InputShaperConfig::default();
             toolhead.recalc_kin_flush_delay();
             Some(prev)
@@ -2772,6 +2930,10 @@ impl<'a> ScopedInputShaperDisable<'a> {
             for s in &mut self.toolhead.steppers {
                 let _ = s.set_shaper_axis(b'x', &ax, &tx);
                 let _ = s.set_shaper_axis(b'y', &ay, &ty);
+            }
+            if let Some(ref mut es) = self.toolhead.extruder_stepper {
+                let _ = es.set_extruder_shaper_axis(b'x', &ax, &tx);
+                let _ = es.set_extruder_shaper_axis(b'y', &ay, &ty);
             }
             self.toolhead.input_shaper = cfg;
             self.toolhead.recalc_kin_flush_delay();

@@ -4806,6 +4806,14 @@ pub struct SmartPrimeCalSummary {
     pub applied_pa_exponent: f64,
     pub applied_pa_ref_vel: f64,
     pub applied_flow_droop_beta: f64,
+    #[serde(default)]
+    pub tau_decay_s: Option<f64>,
+    #[serde(default)]
+    pub applied_ve_slow_smooth_s: f64,
+    #[serde(default)]
+    pub applied_ve_slow_weight: f64,
+    #[serde(default)]
+    pub applied_ve_lead_s: f64,
     pub learned_pa_k0: f64,
     pub learned_pa_exponent: f64,
     pub learned_flow_droop_beta: f64,
@@ -4981,7 +4989,7 @@ pub fn fuse_smart_prime_results(
         prior.prior_flow_droop
     };
 
-    SmartPrimeCalSummary {
+    let mut summary = SmartPrimeCalSummary {
         stage1_ok,
         stage2_flow_ok,
         stage2_pa_ok,
@@ -4995,6 +5003,10 @@ pub fn fuse_smart_prime_results(
         applied_pa_exponent: app_exp,
         applied_pa_ref_vel: app_vc,
         applied_flow_droop_beta: app_droop,
+        tau_decay_s: None,
+        applied_ve_slow_smooth_s: 0.095,
+        applied_ve_slow_weight: 0.0,
+        applied_ve_lead_s: 0.0,
         learned_pa_k0,
         learned_pa_exponent,
         learned_flow_droop_beta,
@@ -5002,6 +5014,27 @@ pub fn fuse_smart_prime_results(
         melt_ceiling_mm3_s: melt_ceiling,
         wet_filament_warning: wet_warn,
         moisture_pop_count: pop_cnt,
+    };
+    if let Some(s1) = stage1 {
+        summary.apply_stage1_viscoelastic(s1);
+    }
+    summary
+}
+
+impl SmartPrimeCalSummary {
+    /// Populate 2-state viscoelastic relaxation parameters from a clean Stage-1 chute trace
+    /// (also usable when `fresh_optical_cached` keeps cached optical `PA` while running a fresh
+    /// Stage-1 chute rheology check at print start).
+    pub fn apply_stage1_viscoelastic(&mut self, s1: &StaircaseRheologyResult) {
+        if !s1.ok || s1.confidence < 0.35 {
+            return;
+        }
+        self.tau_decay_s = s1.tau_decay_s;
+        if let Some(ve_st) = s1.ve_slow_smooth_s {
+            self.applied_ve_slow_smooth_s = round_n(ve_st.clamp(0.065, 0.160), 4);
+            self.applied_ve_slow_weight = round_n(s1.ve_slow_weight.clamp(0.0, 0.35), 4);
+        }
+        self.applied_ve_lead_s = round_n(s1.ve_lead_s.clamp(-0.018, 0.018), 4);
     }
 }
 
@@ -8687,6 +8720,10 @@ mod tests {
             pa_ref_vel: 2.0,
             chute_pa_k0: 0.038,
             tau_high_s: Some(0.025),
+            tau_decay_s: Some(0.041),
+            ve_slow_smooth_s: None,
+            ve_slow_weight: 0.0,
+            ve_lead_s: 0.0,
             melt_ceiling_mm3_s: None,
             cold_core_knee_mm3_s: Some(24.0),
             max_clean_flow_mm3_s: 36.0,
@@ -8819,6 +8856,10 @@ mod tests {
             pa_ref_vel: 1.996,
             chute_pa_k0: 0.0808,
             tau_high_s: Some(0.032),
+            tau_decay_s: Some(0.086),
+            ve_slow_smooth_s: None,
+            ve_slow_weight: 0.0,
+            ve_lead_s: 0.0,
             melt_ceiling_mm3_s: None,
             cold_core_knee_mm3_s: Some(19.7),
             max_clean_flow_mm3_s: 36.0,

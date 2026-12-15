@@ -1034,6 +1034,11 @@ pub struct ToolheadFastSnap {
     pub extruder_smooth_time: f64,
     pub extruder_pa_exponent: f64,
     pub extruder_pa_ref_velocity: f64,
+    pub extruder_pa_shaper_sync: bool,
+    pub extruder_pa_fast_smooth_time: f64,
+    pub extruder_pa_slow_smooth_time: f64,
+    pub extruder_pa_slow_weight: f64,
+    pub extruder_pa_ve_lead: f64,
     pub extruder_flow_droop_beta: f64,
     pub extruder_max_flow: f64,
 }
@@ -1057,6 +1062,11 @@ impl Default for ToolheadFastSnap {
             extruder_smooth_time: 0.06,
             extruder_pa_exponent: 1.0,
             extruder_pa_ref_velocity: 2.0,
+            extruder_pa_shaper_sync: true,
+            extruder_pa_fast_smooth_time: 0.0,
+            extruder_pa_slow_smooth_time: 0.095,
+            extruder_pa_slow_weight: 0.0,
+            extruder_pa_ve_lead: 0.0,
             extruder_flow_droop_beta: 0.0,
             extruder_max_flow: 0.0,
         }
@@ -1510,6 +1520,26 @@ impl HostTelemetryBridge {
                     map.insert(
                         "pa_ref_velocity".to_string(),
                         json!(fast.toolhead.extruder_pa_ref_velocity),
+                    );
+                    map.insert(
+                        "pa_shaper_sync".to_string(),
+                        json!(fast.toolhead.extruder_pa_shaper_sync),
+                    );
+                    map.insert(
+                        "pa_fast_smooth_time".to_string(),
+                        json!(fast.toolhead.extruder_pa_fast_smooth_time),
+                    );
+                    map.insert(
+                        "pa_slow_smooth_time".to_string(),
+                        json!(fast.toolhead.extruder_pa_slow_smooth_time),
+                    );
+                    map.insert(
+                        "pa_slow_weight".to_string(),
+                        json!(fast.toolhead.extruder_pa_slow_weight),
+                    );
+                    map.insert(
+                        "pa_ve_lead".to_string(),
+                        json!(fast.toolhead.extruder_pa_ve_lead),
                     );
                     map.insert(
                         "flow_droop_beta".to_string(),
@@ -2082,6 +2112,11 @@ impl GCodeHost {
             ext_st,
             ext_pa_exp,
             ext_pa_vc,
+            ext_pa_sync,
+            ext_pa_fast_st,
+            ext_pa_slow_st,
+            ext_pa_slow_w,
+            ext_pa_ve_lead,
             ext_droop,
             ext_max_flow,
         ) = if let Some(ref hw) = self.hw {
@@ -2096,7 +2131,7 @@ impl GCodeHost {
                 if th.homed_axes[2] {
                     mask |= 4;
                 }
-                let (pa, st, exp, vc, droop, mf) = th
+                let (pa, st, exp, vc, sync, fast_st, slow_st, slow_w, ve_lead, droop, mf) = th
                     .extruder_cfg
                     .as_ref()
                     .map(|ec| {
@@ -2105,11 +2140,16 @@ impl GCodeHost {
                             ec.pressure_advance_smooth_time,
                             ec.pa_exponent,
                             ec.pa_ref_velocity,
+                            ec.pa_shaper_sync,
+                            ec.pa_fast_smooth_time,
+                            ec.pa_slow_smooth_time,
+                            ec.pa_slow_weight,
+                            ec.pa_ve_lead,
                             ec.flow_droop_beta,
                             ec.max_flow,
                         )
                     })
-                    .unwrap_or((0.038, 0.06, 1.0, 2.0, 0.0, 0.0));
+                    .unwrap_or((0.038, 0.06, 1.0, 2.0, true, 0.0, 0.095, 0.0, 0.0, 0.0, 0.0));
                 (
                     th.print_time(),
                     th.primary_mcu
@@ -2120,14 +2160,24 @@ impl GCodeHost {
                     st,
                     exp,
                     vc,
+                    sync,
+                    fast_st,
+                    slow_st,
+                    slow_w,
+                    ve_lead,
                     droop,
                     mf,
                 )
             } else {
-                (now, now, 0u8, 0u64, 0.038, 0.06, 1.0, 2.0, 0.0, 0.0)
+                (
+                    now, now, 0u8, 0u64, 0.038, 0.06, 1.0, 2.0, true, 0.0, 0.095, 0.0, 0.0, 0.0,
+                    0.0,
+                )
             }
         } else {
-            (now, now, 0u8, 0u64, 0.04, 0.04, 1.0, 2.0, 0.0, 0.0)
+            (
+                now, now, 0u8, 0u64, 0.04, 0.04, 1.0, 2.0, true, 0.0, 0.095, 0.0, 0.0, 0.0, 0.0,
+            )
         };
 
         let exclude_cur_raw: Option<&str> = self
@@ -2217,6 +2267,11 @@ impl GCodeHost {
                 extruder_smooth_time: ext_st,
                 extruder_pa_exponent: ext_pa_exp,
                 extruder_pa_ref_velocity: ext_pa_vc,
+                extruder_pa_shaper_sync: ext_pa_sync,
+                extruder_pa_fast_smooth_time: ext_pa_fast_st,
+                extruder_pa_slow_smooth_time: ext_pa_slow_st,
+                extruder_pa_slow_weight: ext_pa_slow_w,
+                extruder_pa_ve_lead: ext_pa_ve_lead,
                 extruder_flow_droop_beta: ext_droop,
                 extruder_max_flow: ext_max_flow,
             },
@@ -6040,6 +6095,30 @@ impl GCodeHost {
                         .get_f64_or("extruder", "pressure_advance_ref_velocity", 2.0)
                         .map_err(|e| e.to_string())?
                         .max(0.05),
+                    pa_shaper_sync: self
+                        .config
+                        .get_bool_or("extruder", "pa_shaper_sync", true)
+                        .map_err(|e| e.to_string())?,
+                    pa_fast_smooth_time: self
+                        .config
+                        .get_f64_or("extruder", "pa_fast_smooth_time", 0.0)
+                        .map_err(|e| e.to_string())?
+                        .clamp(0.0, 0.200),
+                    pa_slow_smooth_time: self
+                        .config
+                        .get_f64_or("extruder", "pa_slow_smooth_time", 0.095)
+                        .map_err(|e| e.to_string())?
+                        .clamp(0.0, 0.240),
+                    pa_slow_weight: self
+                        .config
+                        .get_f64_or("extruder", "pa_slow_weight", 0.0)
+                        .map_err(|e| e.to_string())?
+                        .clamp(0.0, 0.50),
+                    pa_ve_lead: self
+                        .config
+                        .get_f64_or("extruder", "pa_ve_lead", 0.0)
+                        .map_err(|e| e.to_string())?
+                        .clamp(-0.040, 0.040),
                     flow_droop_beta: self
                         .config
                         .get_f64_or("extruder", "flow_droop_beta", 0.0)
@@ -7974,21 +8053,28 @@ impl GCodeHost {
                 "power": h.last_pwm(),
             });
             if object_name == "extruder" {
-                let (pa, st, exp, vc, droop, max_flow) = hw
-                    .toolhead
-                    .as_ref()
-                    .and_then(|th| th.extruder_cfg.as_ref())
-                    .map(|ec| {
-                        (
-                            ec.pressure_advance,
-                            ec.pressure_advance_smooth_time,
-                            ec.pa_exponent,
-                            ec.pa_ref_velocity,
-                            ec.flow_droop_beta,
-                            ec.max_flow,
-                        )
-                    })
-                    .unwrap_or((0.038, 0.06, 1.0, 2.0, 0.0, 0.0));
+                let (pa, st, exp, vc, sync, fast_st, slow_st, slow_w, ve_lead, droop, max_flow) =
+                    hw.toolhead
+                        .as_ref()
+                        .and_then(|th| th.extruder_cfg.as_ref())
+                        .map(|ec| {
+                            (
+                                ec.pressure_advance,
+                                ec.pressure_advance_smooth_time,
+                                ec.pa_exponent,
+                                ec.pa_ref_velocity,
+                                ec.pa_shaper_sync,
+                                ec.pa_fast_smooth_time,
+                                ec.pa_slow_smooth_time,
+                                ec.pa_slow_weight,
+                                ec.pa_ve_lead,
+                                ec.flow_droop_beta,
+                                ec.max_flow,
+                            )
+                        })
+                        .unwrap_or((
+                            0.038, 0.06, 1.0, 2.0, true, 0.0, 0.095, 0.0, 0.0, 0.0, 0.0,
+                        ));
                 let (cur_q, pred_q, ff_pwm) = h.volumetric_flow_telemetry();
                 let th_snap = h.thermal_model_snapshot();
                 obj["can_extrude"] = JsonValue::Bool(
@@ -7998,6 +8084,11 @@ impl GCodeHost {
                 obj["smooth_time"] = json!(st);
                 obj["pa_exponent"] = json!(exp);
                 obj["pa_ref_velocity"] = json!(vc);
+                obj["pa_shaper_sync"] = json!(sync);
+                obj["pa_fast_smooth_time"] = json!(fast_st);
+                obj["pa_slow_smooth_time"] = json!(slow_st);
+                obj["pa_slow_weight"] = json!(slow_w);
+                obj["pa_ve_lead"] = json!(ve_lead);
                 obj["flow_droop_beta"] = json!(droop);
                 obj["max_flow"] = json!(max_flow);
                 obj["current_flow"] = json!((cur_q * 100.0).round() / 100.0);
@@ -9419,7 +9510,17 @@ impl GCodeHost {
                 let Some(ref mut th) = hw.toolhead else {
                     return Ok(());
                 };
-                let (cur_pa, cur_st, cur_exp, cur_vc) = th
+                let (
+                    cur_pa,
+                    cur_st,
+                    cur_exp,
+                    cur_vc,
+                    cur_sync,
+                    cur_fast_st,
+                    cur_slow_st,
+                    cur_slow_w,
+                    cur_ve_lead,
+                ) = th
                     .extruder_cfg
                     .as_ref()
                     .map(|ec| {
@@ -9428,15 +9529,34 @@ impl GCodeHost {
                             ec.pressure_advance_smooth_time,
                             ec.pa_exponent,
                             ec.pa_ref_velocity,
+                            ec.pa_shaper_sync,
+                            ec.pa_fast_smooth_time,
+                            ec.pa_slow_smooth_time,
+                            ec.pa_slow_weight,
+                            ec.pa_ve_lead,
                         )
                     })
-                    .unwrap_or((0.0, 0.04, 1.0, 2.0));
+                    .unwrap_or((0.0, 0.04, 1.0, 2.0, true, 0.0, 0.095, 0.0, 0.0));
                 let pa = gcmd.get_f64_or("ADVANCE", cur_pa)?;
                 let st = gcmd.get_f64_or("SMOOTH_TIME", cur_st)?;
                 let has_nl_arg = gcmd.get_opt_str("EXPONENT").is_some()
                     || gcmd.get_opt_str("REF_VELOCITY").is_some();
+                let has_ve_arg = gcmd.get_opt_str("SHAPER_SYNC").is_some()
+                    || gcmd.get_opt_str("FAST_SMOOTH_TIME").is_some()
+                    || gcmd.get_opt_str("SLOW_SMOOTH_TIME").is_some()
+                    || gcmd.get_opt_str("SLOW_WEIGHT").is_some()
+                    || gcmd.get_opt_str("VE_LEAD").is_some();
                 let exp = gcmd.get_f64_or("EXPONENT", cur_exp)?;
                 let vc = gcmd.get_f64_or("REF_VELOCITY", cur_vc)?;
+                let shaper_sync = if gcmd.get_opt_str("SHAPER_SYNC").is_some() {
+                    gcmd.get_int("SHAPER_SYNC")? != 0
+                } else {
+                    cur_sync
+                };
+                let fast_st = gcmd.get_f64_or("FAST_SMOOTH_TIME", cur_fast_st)?;
+                let slow_st = gcmd.get_f64_or("SLOW_SMOOTH_TIME", cur_slow_st)?;
+                let slow_w = gcmd.get_f64_or("SLOW_WEIGHT", cur_slow_w)?;
+                let ve_lead = gcmd.get_f64_or("VE_LEAD", cur_ve_lead)?;
                 if has_nl_arg {
                     if !(0.25..=1.0).contains(&exp) {
                         return Err(GCodeError::new(
@@ -9447,21 +9567,66 @@ impl GCodeHost {
                         return Err(GCodeError::new("REF_VELOCITY must be > 0"));
                     }
                 }
+                if has_ve_arg {
+                    if !(0.0..=0.200).contains(&fast_st) {
+                        return Err(GCodeError::new(
+                            "FAST_SMOOTH_TIME must be within 0.0..=0.200",
+                        ));
+                    }
+                    if !(0.0..=0.240).contains(&slow_st) {
+                        return Err(GCodeError::new(
+                            "SLOW_SMOOTH_TIME must be within 0.0..=0.240",
+                        ));
+                    }
+                    if !(0.0..=0.50).contains(&slow_w) {
+                        return Err(GCodeError::new(
+                            "SLOW_WEIGHT must be within 0.0..=0.50",
+                        ));
+                    }
+                    if !(-0.040..=0.040).contains(&ve_lead) {
+                        return Err(GCodeError::new(
+                            "VE_LEAD must be within -0.040..=0.040",
+                        ));
+                    }
+                }
                 if has_nl_arg || (exp - 1.0).abs() > 1.0e-6 {
                     th.set_pressure_advance_nl(pa, st, exp, vc)
                         .map_err(|e| GCodeError::new(e.to_string()))?;
-                    host.respond_info(&format!(
-                        "pressure_advance: {:.6}\npressure_advance_smooth_time: {:.6}\npressure_advance_exponent: {:.4}\npressure_advance_ref_velocity: {:.4}",
-                        pa, st, exp, vc
-                    ));
                 } else {
                     th.set_pressure_advance(pa, st)
                         .map_err(|e| GCodeError::new(e.to_string()))?;
-                    host.respond_info(&format!(
-                        "pressure_advance: {:.6}\npressure_advance_smooth_time: {:.6}",
-                        pa, st
+                }
+                if has_ve_arg {
+                    th.set_pressure_advance_viscoelastic(
+                        shaper_sync,
+                        fast_st,
+                        slow_st,
+                        slow_w,
+                        ve_lead,
+                    )
+                    .map_err(|e| GCodeError::new(e.to_string()))?;
+                }
+                let mut msg = format!(
+                    "pressure_advance: {:.6}\npressure_advance_smooth_time: {:.6}",
+                    pa, st
+                );
+                if has_nl_arg || (exp - 1.0).abs() > 1.0e-6 {
+                    msg.push_str(&format!(
+                        "\npressure_advance_exponent: {:.4}\npressure_advance_ref_velocity: {:.4}",
+                        exp, vc
                     ));
                 }
+                if has_ve_arg || slow_w > 1.0e-6 || ve_lead.abs() > 1.0e-6 {
+                    msg.push_str(&format!(
+                        "\npa_shaper_sync: {}\npa_fast_smooth_time: {:.4}\npa_slow_smooth_time: {:.4}\npa_slow_weight: {:.4}\npa_ve_lead: {:+.4}",
+                        if shaper_sync { 1 } else { 0 },
+                        fast_st,
+                        slow_st,
+                        slow_w,
+                        ve_lead
+                    ));
+                }
+                host.respond_info(&msg);
                 Ok(())
             },
         );
@@ -12534,8 +12699,12 @@ impl GCodeHost {
                 if s1.ok {
                     let total_n: usize = s1.steps.iter().map(|st| st.sample_count).sum();
                     self.respond_info(&format!(
-                        "SmartPrime Stage 1: chute_k0={:.4}s n={:.3} R^2={:.3} max_clean_Q={:.1} mm^3/s knee={:?} ({} samples)",
+                        "SmartPrime Stage 1: chute_k0={:.4}s tau_decay={:?}s ve_w={:.3} ve_st={:?}s ve_lead={:+.4}s n={:.3} R^2={:.3} max_clean_Q={:.1} mm^3/s knee={:?} ({} samples)",
                         s1.chute_pa_k0,
+                        s1.tau_decay_s,
+                        s1.ve_slow_weight,
+                        s1.ve_slow_smooth_s,
+                        s1.ve_lead_s,
                         s1.pa_exponent,
                         s1.r_squared,
                         s1.max_clean_flow_mm3_s,
@@ -12700,8 +12869,11 @@ impl GCodeHost {
         };
         let mut summary =
             fuse_smart_prime_results(&prior, stage1_for_pa, s2_flow.as_ref(), s2_pa.as_ref());
-        if stage1_res.as_ref().is_some_and(|s| s.ok) {
-            summary.stage1_ok = true;
+        if let Some(ref s1) = stage1_res {
+            if s1.ok {
+                summary.stage1_ok = true;
+                summary.apply_stage1_viscoelastic(s1);
+            }
         }
 
         if let Some(ref mut hw) = self.hw {
@@ -12717,14 +12889,30 @@ impl GCodeHost {
             hw.last_smart_prime = Some(summary.clone());
         }
 
-        // Apply fused non-linear PA, high-flow droop, relative M221, and damped Z_ADJUST
+        // Apply fused non-linear PA (+ Stage-1 2-state viscoelastic melt parameters), high-flow droop,
+        // relative M221, and damped Z_ADJUST:
+        let pa_cmd = if summary.stage1_ok {
+            format!(
+                "SET_PRESSURE_ADVANCE ADVANCE={:.4} SMOOTH_TIME={:.3} EXPONENT={:.3} REF_VELOCITY={:.3} SLOW_SMOOTH_TIME={:.3} SLOW_WEIGHT={:.3} VE_LEAD={:.4}",
+                summary.applied_pa_k0,
+                smooth_time,
+                summary.applied_pa_exponent,
+                summary.applied_pa_ref_vel,
+                summary.applied_ve_slow_smooth_s,
+                summary.applied_ve_slow_weight,
+                summary.applied_ve_lead_s
+            )
+        } else {
+            format!(
+                "SET_PRESSURE_ADVANCE ADVANCE={:.4} SMOOTH_TIME={:.3} EXPONENT={:.3} REF_VELOCITY={:.3}",
+                summary.applied_pa_k0,
+                smooth_time,
+                summary.applied_pa_exponent,
+                summary.applied_pa_ref_vel
+            )
+        };
         self.run_script(&format!(
-            "SET_PRESSURE_ADVANCE ADVANCE={:.4} SMOOTH_TIME={:.3} EXPONENT={:.3} REF_VELOCITY={:.3}\n\
-             SET_FLOW_DROOP BETA={:.7}",
-            summary.applied_pa_k0,
-            smooth_time,
-            summary.applied_pa_exponent,
-            summary.applied_pa_ref_vel,
+            "{pa_cmd}\nSET_FLOW_DROOP BETA={:.7}",
             summary.applied_flow_droop_beta
         ))?;
 
@@ -12782,11 +12970,13 @@ impl GCodeHost {
         }
 
         self.respond_info(&format!(
-            "SmartPrime complete (optical={}): PA k0={:.4}s n={:.3} vc={:.2} droop={:.6} M221={:.1}% (flow={:.3}) Z_adj={:+.3}mm",
+            "SmartPrime complete (optical={}): PA k0={:.4}s n={:.3} vc={:.2} ve_w={:.3} ve_lead={:+.4}s droop={:.6} M221={:.1}% (flow={:.3}) Z_adj={:+.3}mm",
             summary.optical_used,
             summary.applied_pa_k0,
             summary.applied_pa_exponent,
             summary.applied_pa_ref_vel,
+            summary.applied_ve_slow_weight,
+            summary.applied_ve_lead_s,
             summary.applied_flow_droop_beta,
             summary.active_m221_pct,
             summary.measured_flow_ratio,
@@ -15688,6 +15878,24 @@ endstop_pin: ^PB4
 position_endstop: 0
 position_max: 350
 
+[extruder]
+step_pin: PB5
+dir_pin: PB6
+enable_pin: !PB7
+microsteps: 16
+rotation_distance: 6.9
+nozzle_diameter: 0.4
+filament_diameter: 1.75
+heater_pin: PB8
+sensor_type: EPCOS 100K B57560G104F
+sensor_pin: PA0
+control: pid
+pid_Kp: 15.0
+pid_Ki: 1.0
+pid_Kd: 40.0
+min_temp: -30
+max_temp: 320
+
 [output_pin chamber_led]
 pin: PC0
 pwm: false
@@ -15764,10 +15972,12 @@ gcode:
             "background delayed_gcode / SET_PIN must NEVER drain lookahead ring to v=0 during active SD print"
         );
 
-        // And an explicit mid-print `SET_PRESSURE_ADVANCE` must flush step generation all the way
-        // up to `need_step_gen_time` so no `TrapQ` move is stranded behind `special_queuing_state_active = 1`.
-        host.run_script("SET_PRESSURE_ADVANCE ADVANCE=0.020 EXPONENT=0.78 REF_VELOCITY=2.0")
-            .unwrap();
+        // And an explicit mid-print `SET_PRESSURE_ADVANCE` (including 2-state viscoelastic + shaper-sync
+        // flags) must flush step generation all the way up to `need_step_gen_time` and publish telemetry.
+        host.run_script(
+            "SET_PRESSURE_ADVANCE ADVANCE=0.020 EXPONENT=0.78 REF_VELOCITY=2.0 SHAPER_SYNC=1 FAST_SMOOTH_TIME=0.016 SLOW_SMOOTH_TIME=0.115 SLOW_WEIGHT=0.26 VE_LEAD=0.007",
+        )
+        .unwrap();
         let th = host.hw.as_ref().unwrap().toolhead.as_ref().unwrap();
         assert!(
             th.last_step_gen_time + 1.0e-9 >= th.need_step_gen_time,
@@ -15775,6 +15985,18 @@ gcode:
             th.last_step_gen_time,
             th.need_step_gen_time
         );
+        let ec = th.extruder_cfg.as_ref().unwrap();
+        assert!(ec.pa_shaper_sync);
+        assert!((ec.pa_fast_smooth_time - 0.016).abs() < 1.0e-9);
+        assert!((ec.pa_slow_smooth_time - 0.115).abs() < 1.0e-9);
+        assert!((ec.pa_slow_weight - 0.26).abs() < 1.0e-9);
+        assert!((ec.pa_ve_lead - 0.007).abs() < 1.0e-9);
+        let status = host
+            .query_object_status("extruder", monotonic_sec())
+            .unwrap();
+        assert_eq!(status["pa_shaper_sync"], json!(true));
+        assert_eq!(status["pa_slow_weight"], json!(0.26));
+        assert_eq!(status["pa_ve_lead"], json!(0.007));
         let _ = fs::remove_dir_all(&tmp);
     }
 

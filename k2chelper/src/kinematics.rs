@@ -323,6 +323,20 @@ fn resolve_pa_seg_chord<const CUBIC: bool>(seg: &MoveSeg, p: PaParams) -> (f64, 
 pub struct ExtruderData {
     pub half_smooth_time: f64,
     pub inv_half_smooth_time2: f64,
+    /// Explicit fast residual half-window (`<= 0.0` = auto-derive compact residual window from `half_smooth_time`).
+    pub explicit_fast_hst: f64,
+    pub fast_half_smooth_time: f64,
+    pub inv_fast_half_smooth_time2: f64,
+    /// Synchronize X/Y extrusion components directly with active `sp_x` / `sp_y` Input Shaper pulses.
+    pub shaper_sync: bool,
+    pub sp_x: ShaperPulses,
+    pub sp_y: ShaperPulses,
+    /// 2-State viscoelastic slow melt-pool relaxation half-window `h_2` (`0.0` = 1-state).
+    pub slow_half_smooth_time: f64,
+    pub inv_slow_half_smooth_time2: f64,
+    pub slow_weight: f64,
+    /// Asymmetric viscoelastic decompression/pre-charge lead `\delta t_{ve}` (s).
+    pub ve_lead_s: f64,
     pub inline_pa: [PaParams; INLINE_PA_CAP],
     pub heap_pa: *mut PaParams,
     pub pa_len: usize,
@@ -330,6 +344,84 @@ pub struct ExtruderData {
 }
 
 impl ExtruderData {
+    #[inline(always)]
+    pub fn is_synced_or_viscoelastic_active(&self) -> bool {
+        self.half_smooth_time > 0.0
+            && ((self.shaper_sync && (self.sp_x.num_pulses > 0 || self.sp_y.num_pulses > 0))
+                || (self.slow_weight > 0.0 && self.slow_half_smooth_time > 0.0))
+    }
+
+    #[inline(always)]
+    pub fn effective_fast_window(&self) -> (f64, f64) {
+        if self.fast_half_smooth_time > 0.0 && self.inv_fast_half_smooth_time2 > 0.0 {
+            (self.fast_half_smooth_time, self.inv_fast_half_smooth_time2)
+        } else {
+            (self.half_smooth_time, self.inv_half_smooth_time2)
+        }
+    }
+
+    #[inline(always)]
+    pub fn refresh_derived_windows(&mut self) {
+        if self.half_smooth_time <= 0.0 {
+            self.fast_half_smooth_time = 0.0;
+            self.inv_fast_half_smooth_time2 = 0.0;
+            return;
+        }
+        let fh = if self.explicit_fast_hst > 0.0 {
+            self.explicit_fast_hst.min(self.half_smooth_time).max(0.002)
+        } else {
+            let full_st = 2.0 * self.half_smooth_time;
+            let auto_st = (0.40 * full_st).clamp(0.008, 0.022).min(full_st);
+            0.5 * auto_st
+        };
+        self.fast_half_smooth_time = fh;
+        self.inv_fast_half_smooth_time2 = 1.0 / (fh * fh);
+    }
+
+    #[inline(always)]
+    pub fn max_reach_pre_post(&self) -> (f64, f64) {
+        let hst = self.half_smooth_time;
+        if hst <= 0.0 {
+            return (0.0, 0.0);
+        }
+        let mut pre = hst;
+        let mut post = hst;
+        if self.shaper_sync {
+            let (fh, _) = self.effective_fast_window();
+            if self.sp_x.num_pulses > 0 {
+                let x_pre = self.sp_x.t_max + fh;
+                let x_post = -self.sp_x.t_min + fh;
+                if x_pre > pre {
+                    pre = x_pre;
+                }
+                if x_post > post {
+                    post = x_post;
+                }
+            }
+            if self.sp_y.num_pulses > 0 {
+                let y_pre = self.sp_y.t_max + fh;
+                let y_post = -self.sp_y.t_min + fh;
+                if y_pre > pre {
+                    pre = y_pre;
+                }
+                if y_post > post {
+                    post = y_post;
+                }
+            }
+        }
+        if self.slow_weight > 0.0 && self.slow_half_smooth_time > 0.0 {
+            let s_pre = self.slow_half_smooth_time + self.ve_lead_s;
+            let s_post = self.slow_half_smooth_time - self.ve_lead_s;
+            if s_pre > pre {
+                pre = s_pre;
+            }
+            if s_post > post {
+                post = s_post;
+            }
+        }
+        (pre, post)
+    }
+
     #[inline(always)]
     pub fn pa_slice(&self) -> &[PaParams] {
         if self.heap_pa.is_null() {
@@ -1036,6 +1128,9 @@ pub fn extruder_calc_position_fast<const CUBIC: bool>(
         };
         return m.start_pos.x + dist;
     }
+    if es.is_synced_or_viscoelastic_active() {
+        return extruder_calc_position_synced_ve(es, cursor, move_time);
+    }
     if CUBIC {
         return extruder_calc_position_inline(es, cursor, move_time);
     }
@@ -1146,6 +1241,9 @@ pub fn extruder_calc_position_inline(
     if hst == 0.0 {
         return m.start_pos.x + m.get_distance(move_time);
     }
+    if es.is_synced_or_viscoelastic_active() {
+        return extruder_calc_position_synced_ve(es, cursor, move_time);
+    }
     let (tq, pos_init) = match cursor.tq {
         Some(pair) => pair,
         None => return extruder_calc_position_cold(es, cursor, move_time),
@@ -1189,6 +1287,483 @@ pub fn extruder_calc_position_inline(
     }
 
     m.start_pos.x + res * es.inv_half_smooth_time2
+}
+
+// ============================================================================
+// XY-Shaper-Synchronized Extrusion & 2-State Viscoelastic Melt Control
+// ============================================================================
+
+#[derive(Clone, Copy)]
+enum ExtruderSmoothKind {
+    Total { pa_scale: f64 },
+    AxisX { pa_scale: f64 },
+    AxisY { pa_scale: f64 },
+    PaOnly,
+}
+
+#[inline(always)]
+fn seg_nom0(seg: &MoveSeg, kind: ExtruderSmoothKind) -> f64 {
+    match kind {
+        ExtruderSmoothKind::Total { .. } => seg.start_pos.x,
+        ExtruderSmoothKind::AxisX { .. } => seg.start_pos.z,
+        ExtruderSmoothKind::AxisY { .. } => seg.start_pos.x - seg.start_pos.z,
+        ExtruderSmoothKind::PaOnly => 0.0,
+    }
+}
+
+#[inline(always)]
+fn seg_component_poly(
+    seg: &MoveSeg,
+    pa_slice: &[PaParams],
+    anchor_nom0: f64,
+    kind: ExtruderSmoothKind,
+) -> (f64, f64, f64, f64) {
+    let (k_sec, de0) = if seg.axes_r.y != 0.0 && !pa_slice.is_empty() {
+        let mut idx = pa_slice.len() - 1;
+        while idx > 0 && pa_slice[idx].active_print_time > seg.print_time {
+            idx -= 1;
+        }
+        resolve_pa_seg_chord::<true>(seg, pa_slice[idx])
+    } else {
+        (0.0, 0.0)
+    };
+
+    match kind {
+        ExtruderSmoothKind::PaOnly => (
+            de0 + k_sec * seg.c1,
+            2.0 * k_sec * seg.c2,
+            3.0 * k_sec * seg.c3,
+            0.0,
+        ),
+        ExtruderSmoothKind::Total { pa_scale } => {
+            let pa_eff = pa_scale * k_sec;
+            let base = (seg.start_pos.x - anchor_nom0) + pa_scale * de0 + pa_eff * seg.c1;
+            let sv = seg.c1 + pa_eff * 2.0 * seg.c2;
+            let ha = if seg.c3 == 0.0 {
+                seg.c2
+            } else {
+                seg.c2 + pa_eff * 3.0 * seg.c3
+            };
+            (base, sv, ha, seg.c3)
+        }
+        ExtruderSmoothKind::AxisX { pa_scale } => {
+            let w = seg.axes_r.z;
+            let pa_eff = pa_scale * k_sec;
+            let base = (seg.start_pos.z - anchor_nom0) + w * (pa_scale * de0 + pa_eff * seg.c1);
+            let sv = w * (seg.c1 + pa_eff * 2.0 * seg.c2);
+            let ha = w * (if seg.c3 == 0.0 {
+                seg.c2
+            } else {
+                seg.c2 + pa_eff * 3.0 * seg.c3
+            });
+            (base, sv, ha, w * seg.c3)
+        }
+        ExtruderSmoothKind::AxisY { pa_scale } => {
+            let w = 1.0 - seg.axes_r.z;
+            let s_nom0 = seg.start_pos.x - seg.start_pos.z;
+            let pa_eff = pa_scale * k_sec;
+            let base = (s_nom0 - anchor_nom0) + w * (pa_scale * de0 + pa_eff * seg.c1);
+            let sv = w * (seg.c1 + pa_eff * 2.0 * seg.c2);
+            let ha = w * (if seg.c3 == 0.0 {
+                seg.c2
+            } else {
+                seg.c2 + pa_eff * 3.0 * seg.c3
+            });
+            (base, sv, ha, w * seg.c3)
+        }
+    }
+}
+
+#[inline(always)]
+fn integrate_clipped_triangle_on_seg(
+    seg: &MoveSeg,
+    pa_slice: &[PaParams],
+    anchor_nom0: f64,
+    kind: ExtruderSmoothKind,
+    u_center: f64,
+    hst: f64,
+) -> f64 {
+    let mt = seg.move_t;
+    if mt <= 0.0 {
+        return 0.0;
+    }
+    let u_l = u_center - hst;
+    let u_r = u_center + hst;
+    if u_r <= 0.0 || u_l >= mt {
+        return 0.0;
+    }
+    let (base, start_v, ha, c3_eff) = seg_component_poly(seg, pa_slice, anchor_nom0, kind);
+    let mut acc = 0.0;
+    let a1 = if u_l > 0.0 { u_l } else { 0.0 };
+    let b1 = if u_center < mt { u_center } else { mt };
+    if b1 > a1 {
+        let i1 = extruder_integrate(base, start_v, ha, c3_eff, a1, b1);
+        let w1 = extruder_integrate_time(base, start_v, ha, c3_eff, a1, b1);
+        acc += w1 - u_l * i1;
+    }
+    let a2 = if u_center > 0.0 { u_center } else { 0.0 };
+    let b2 = if u_r < mt { u_r } else { mt };
+    if b2 > a2 {
+        let i2 = extruder_integrate(base, start_v, ha, c3_eff, a2, b2);
+        let w2 = extruder_integrate_time(base, start_v, ha, c3_eff, a2, b2);
+        acc -= w2 - u_r * i2;
+    }
+    acc
+}
+
+#[cold]
+#[inline(never)]
+fn eval_component_smooth_cold(
+    es: &ExtruderData,
+    cursor: MoveCursor<'_>,
+    eval_time: f64,
+    hst: f64,
+    inv_hst2: f64,
+    kind: ExtruderSmoothKind,
+) -> f64 {
+    let m = cursor.m;
+    let pa_slice = es.pa_slice();
+    let anchor_nom0 = seg_nom0(m, kind);
+
+    let mut res = integrate_clipped_triangle_on_seg(m, pa_slice, anchor_nom0, kind, eval_time, hst);
+
+    let (tq_opt, pos_init) = match cursor.tq {
+        Some((q, p)) => (Some(q), p),
+        None => (None, 0),
+    };
+
+    let mut back_ref: &MoveSeg = m;
+    let mut back_pos = pos_init;
+    let mut owned_back = MoveSeg::default();
+    let mut use_owned_back = false;
+    let mut hist_cursor: Option<HistoryBackCursor<'_>> = None;
+    let mut u_back = eval_time;
+
+    while u_back - hst < 0.0 {
+        if !use_owned_back && back_pos > 1 {
+            if let Some(tq) = tq_opt {
+                back_pos -= 1;
+                back_ref = tq.move_at(back_pos);
+                u_back += back_ref.move_t;
+                res += integrate_clipped_triangle_on_seg(
+                    back_ref,
+                    pa_slice,
+                    anchor_nom0,
+                    kind,
+                    u_back,
+                    hst,
+                );
+                continue;
+            }
+        }
+        let hc = hist_cursor.get_or_insert_with(|| {
+            let earliest = if use_owned_back { &owned_back } else { back_ref };
+            HistoryBackCursor::new(tq_opt, earliest)
+        });
+        owned_back = hc.prev_seg(u_back - hst);
+        use_owned_back = true;
+        u_back += owned_back.move_t;
+        res += integrate_clipped_triangle_on_seg(
+            &owned_back,
+            pa_slice,
+            anchor_nom0,
+            kind,
+            u_back,
+            hst,
+        );
+    }
+
+    let mut fwd_ref: &MoveSeg = m;
+    let mut fwd_pos = pos_init;
+    let mut fwd_clamp = MoveSeg::TAIL_SENTINEL_INIT;
+    let mut use_fwd_clamp = false;
+    let mut u_fwd = eval_time;
+
+    loop {
+        let cur_mt = if use_fwd_clamp {
+            fwd_clamp.move_t
+        } else {
+            fwd_ref.move_t
+        };
+        if !(u_fwd + hst > cur_mt) {
+            break;
+        }
+        u_fwd -= cur_mt;
+        if let Some(tq) = tq_opt {
+            if !use_fwd_clamp && fwd_pos + 1 < tq.moves_len() {
+                fwd_pos += 1;
+                fwd_ref = tq.move_at(fwd_pos);
+                res += integrate_clipped_triangle_on_seg(
+                    fwd_ref,
+                    pa_slice,
+                    anchor_nom0,
+                    kind,
+                    u_fwd,
+                    hst,
+                );
+                continue;
+            }
+        }
+        let last_seg = if use_fwd_clamp { &fwd_clamp } else { fwd_ref };
+        fwd_clamp = MoveSeg {
+            print_time: last_seg.print_time + last_seg.move_t,
+            move_t: NEVER_TIME,
+            start_pos: last_seg.get_coord(last_seg.move_t),
+            ..MoveSeg::default()
+        };
+        use_fwd_clamp = true;
+        res += integrate_clipped_triangle_on_seg(
+            &fwd_clamp,
+            pa_slice,
+            anchor_nom0,
+            kind,
+            u_fwd,
+            hst,
+        );
+    }
+
+    anchor_nom0 + res * inv_hst2
+}
+
+#[inline(always)]
+fn eval_component_smooth(
+    es: &ExtruderData,
+    cursor: MoveCursor<'_>,
+    eval_time: f64,
+    hst: f64,
+    inv_hst2: f64,
+    kind: ExtruderSmoothKind,
+) -> f64 {
+    let (tq, pos_init) = match cursor.tq {
+        Some(pair) => pair,
+        None => return eval_component_smooth_cold(es, cursor, eval_time, hst, inv_hst2, kind),
+    };
+
+    let (buf_ptr, head, mask, moves_len) = tq.moves_raw_ring();
+    let max_pos = moves_len - 1;
+    let mut center_pos = pos_init;
+    let mut center_seg = cursor.m;
+    let mut lt = eval_time;
+
+    while lt < 0.0 {
+        if center_pos > 1 {
+            center_pos -= 1;
+            center_seg = unsafe { &*buf_ptr.add((head.wrapping_add(center_pos)) & mask) };
+            lt += center_seg.move_t;
+        } else {
+            return eval_component_smooth_cold(es, cursor, eval_time, hst, inv_hst2, kind);
+        }
+    }
+    while lt > center_seg.move_t {
+        if center_pos < max_pos {
+            lt -= center_seg.move_t;
+            center_pos += 1;
+            center_seg = unsafe { &*buf_ptr.add((head.wrapping_add(center_pos)) & mask) };
+        } else {
+            return eval_component_smooth_cold(es, cursor, eval_time, hst, inv_hst2, kind);
+        }
+    }
+
+    let pa_slice = es.pa_slice();
+    let anchor_nom0 = seg_nom0(center_seg, kind);
+    let mut start = lt - hst;
+    let mut end = lt + hst;
+
+    let (base0, sv0, ha0, c3_0) = seg_component_poly(center_seg, pa_slice, anchor_nom0, kind);
+    let s1 = if start < 0.0 { 0.0 } else { start };
+    let e2 = if end > center_seg.move_t {
+        center_seg.move_t
+    } else {
+        end
+    };
+    let mut res = 0.0;
+    if lt > s1 {
+        let i1 = extruder_integrate(base0, sv0, ha0, c3_0, s1, lt);
+        let w1 = extruder_integrate_time(base0, sv0, ha0, c3_0, s1, lt);
+        res += w1 - start * i1;
+    }
+    if e2 > lt {
+        let i2 = extruder_integrate(base0, sv0, ha0, c3_0, lt, e2);
+        let w2 = extruder_integrate_time(base0, sv0, ha0, c3_0, lt, e2);
+        res -= w2 - end * i2;
+    }
+
+    let mut back_pos = center_pos;
+    while start < 0.0 {
+        if back_pos > 1 {
+            back_pos -= 1;
+            let back_ref = unsafe { &*buf_ptr.add((head.wrapping_add(back_pos)) & mask) };
+            start += back_ref.move_t;
+            let s_lo = if start < 0.0 { 0.0 } else { start };
+            let (bb, svb, hab, c3b) = seg_component_poly(back_ref, pa_slice, anchor_nom0, kind);
+            let ib = extruder_integrate(bb, svb, hab, c3b, s_lo, back_ref.move_t);
+            let wb = extruder_integrate_time(bb, svb, hab, c3b, s_lo, back_ref.move_t);
+            res += wb - start * ib;
+        } else {
+            return eval_component_smooth_cold(es, cursor, eval_time, hst, inv_hst2, kind);
+        }
+    }
+
+    let mut fwd_ref = center_seg;
+    let mut fwd_pos = center_pos;
+    while end > fwd_ref.move_t {
+        if fwd_pos < max_pos {
+            end -= fwd_ref.move_t;
+            fwd_pos += 1;
+            fwd_ref = unsafe { &*buf_ptr.add((head.wrapping_add(fwd_pos)) & mask) };
+            let e_hi = if end > fwd_ref.move_t {
+                fwd_ref.move_t
+            } else {
+                end
+            };
+            let (bf, svf, haf, c3f) = seg_component_poly(fwd_ref, pa_slice, anchor_nom0, kind);
+            let inf = extruder_integrate(bf, svf, haf, c3f, 0.0, e_hi);
+            let wf = extruder_integrate_time(bf, svf, haf, c3f, 0.0, e_hi);
+            res -= wf - end * inf;
+        } else {
+            return eval_component_smooth_cold(es, cursor, eval_time, hst, inv_hst2, kind);
+        }
+    }
+
+    anchor_nom0 + res * inv_hst2
+}
+
+#[inline(always)]
+fn shaper_pulses_equal(a: &ShaperPulses, b: &ShaperPulses) -> bool {
+    if a.num_pulses == 0 || a.num_pulses != b.num_pulses {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.num_pulses {
+        if (a.pulses[i].t - b.pulses[i].t).abs() > 1.0e-12
+            || (a.pulses[i].a - b.pulses[i].a).abs() > 1.0e-12
+        {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[inline(always)]
+pub fn extruder_calc_position_synced_ve(
+    es: &ExtruderData,
+    cursor: MoveCursor<'_>,
+    move_time: f64,
+) -> f64 {
+    let slow_w = if es.slow_half_smooth_time > 0.0 {
+        es.slow_weight
+    } else {
+        0.0
+    };
+    let fast_pa_scale = 1.0 - slow_w;
+
+    let fast_val = if es.shaper_sync && (es.sp_x.num_pulses > 0 || es.sp_y.num_pulses > 0) {
+        let (fh, inv_fh2) = es.effective_fast_window();
+        if shaper_pulses_equal(&es.sp_x, &es.sp_y) {
+            let mut acc = 0.0;
+            for k in 0..es.sp_x.num_pulses {
+                let p = es.sp_x.pulses[k];
+                acc += p.a
+                    * eval_component_smooth(
+                        es,
+                        cursor,
+                        move_time + p.t,
+                        fh,
+                        inv_fh2,
+                        ExtruderSmoothKind::Total {
+                            pa_scale: fast_pa_scale,
+                        },
+                    );
+            }
+            acc
+        } else {
+            let x_val = if es.sp_x.num_pulses > 0 {
+                let mut acc = 0.0;
+                for k in 0..es.sp_x.num_pulses {
+                    let p = es.sp_x.pulses[k];
+                    acc += p.a
+                        * eval_component_smooth(
+                            es,
+                            cursor,
+                            move_time + p.t,
+                            fh,
+                            inv_fh2,
+                            ExtruderSmoothKind::AxisX {
+                                pa_scale: fast_pa_scale,
+                            },
+                        );
+                }
+                acc
+            } else {
+                eval_component_smooth(
+                    es,
+                    cursor,
+                    move_time,
+                    es.half_smooth_time,
+                    es.inv_half_smooth_time2,
+                    ExtruderSmoothKind::AxisX {
+                        pa_scale: fast_pa_scale,
+                    },
+                )
+            };
+            let y_val = if es.sp_y.num_pulses > 0 {
+                let mut acc = 0.0;
+                for k in 0..es.sp_y.num_pulses {
+                    let p = es.sp_y.pulses[k];
+                    acc += p.a
+                        * eval_component_smooth(
+                            es,
+                            cursor,
+                            move_time + p.t,
+                            fh,
+                            inv_fh2,
+                            ExtruderSmoothKind::AxisY {
+                                pa_scale: fast_pa_scale,
+                            },
+                        );
+                }
+                acc
+            } else {
+                eval_component_smooth(
+                    es,
+                    cursor,
+                    move_time,
+                    es.half_smooth_time,
+                    es.inv_half_smooth_time2,
+                    ExtruderSmoothKind::AxisY {
+                        pa_scale: fast_pa_scale,
+                    },
+                )
+            };
+            x_val + y_val
+        }
+    } else {
+        eval_component_smooth(
+            es,
+            cursor,
+            move_time,
+            es.half_smooth_time,
+            es.inv_half_smooth_time2,
+            ExtruderSmoothKind::Total {
+                pa_scale: fast_pa_scale,
+            },
+        )
+    };
+
+    if slow_w > 0.0 {
+        let slow_pa = eval_component_smooth(
+            es,
+            cursor,
+            move_time + es.ve_lead_s,
+            es.slow_half_smooth_time,
+            es.inv_slow_half_smooth_time2,
+            ExtruderSmoothKind::PaOnly,
+        );
+        fast_val + slow_w * slow_pa
+    } else {
+        fast_val
+    }
 }
 
 // ============================================================================
@@ -1630,6 +2205,7 @@ fn build_pa_seg<const CUBIC: bool>(seg: &MoveSeg, pa: f64, base_off: f64) -> (Pa
 #[derive(Clone, Copy)]
 enum PaPlanMode {
     Fallback,
+    SyncedVe,
     Unshaped {
         start_x: f64,
         c1: f64,
@@ -1697,6 +2273,10 @@ impl PaMovePlan {
                 c2: m.c2,
                 c3: if CUBIC { m.c3 } else { 0.0 },
             };
+            return;
+        }
+        if es.is_synced_or_viscoelastic_active() {
+            self.mode = PaPlanMode::SyncedVe;
             return;
         }
         let (tq, pos_init) = match cursor.tq {
@@ -1781,6 +2361,13 @@ impl PaMovePlan {
         move_time: f64,
     ) -> f64 {
         match self.mode {
+            PaPlanMode::SyncedVe => {
+                if let KinKind::Extruder(ref es) = sk.kind {
+                    extruder_calc_position_synced_ve(es, cursor, move_time)
+                } else {
+                    0.0
+                }
+            }
             PaPlanMode::Unshaped { start_x, c1, c2, c3 } => {
                 start_x + eval_shaper_dist::<CUBIC>(c1, c2, c3, move_time)
             }
@@ -2439,6 +3026,16 @@ pub unsafe extern "C" fn extruder_stepper_alloc() -> *mut StepperKinematics {
         KinKind::Extruder(ExtruderData {
             half_smooth_time: 0.0,
             inv_half_smooth_time2: 0.0,
+            explicit_fast_hst: 0.0,
+            fast_half_smooth_time: 0.0,
+            inv_fast_half_smooth_time2: 0.0,
+            shaper_sync: false,
+            sp_x: ShaperPulses::default(),
+            sp_y: ShaperPulses::default(),
+            slow_half_smooth_time: 0.0,
+            inv_slow_half_smooth_time2: 0.0,
+            slow_weight: 0.0,
+            ve_lead_s: 0.0,
             inline_pa,
             heap_pa: ptr::null_mut(),
             pa_len: 1,
@@ -2447,6 +3044,90 @@ pub unsafe extern "C" fn extruder_stepper_alloc() -> *mut StepperKinematics {
         AF_X,
         false,
     )
+}
+
+#[inline(always)]
+fn extruder_note_generation_time(sk: &mut StepperKinematics) {
+    if let KinKind::Extruder(ref es) = sk.kind {
+        let (pre, post) = es.max_reach_pre_post();
+        sk.gen_steps_pre_active = pre;
+        sk.gen_steps_post_active = post;
+    }
+}
+
+/// Synchronize the extruder kinematics with active X/Y Input Shaper impulse trains (`axis` = `'x'` or `'y'`).
+#[no_mangle]
+pub unsafe extern "C" fn extruder_set_shaper_params(
+    sk: *mut StepperKinematics,
+    axis: c_char,
+    n: c_int,
+    a: *const f64,
+    t: *const f64,
+) -> c_int {
+    if sk.is_null() {
+        return -1;
+    }
+    let axis_u = axis as u8;
+    let status = if let KinKind::Extruder(ref mut es) = (*sk).kind {
+        match axis_u {
+            b'x' => init_shaper(n, a, t, &mut es.sp_x),
+            b'y' => init_shaper(n, a, t, &mut es.sp_y),
+            _ => return -1,
+        }
+    } else {
+        return -1;
+    };
+    extruder_note_generation_time(&mut *sk);
+    status
+}
+
+/// Configure XY-Shaper-Synchronized Extrusion (`shaper_sync != 0`) and 2-State Viscoelastic
+/// Melt Control (`slow_smooth_time`, `slow_weight in [0, 0.48]`, `ve_lead_s`).
+#[no_mangle]
+pub unsafe extern "C" fn extruder_set_viscoelastic_params(
+    sk: *mut StepperKinematics,
+    shaper_sync: c_int,
+    fast_smooth_time: f64,
+    slow_smooth_time: f64,
+    slow_weight: f64,
+    ve_lead_s: f64,
+) {
+    if sk.is_null() {
+        return;
+    }
+    if let KinKind::Extruder(ref mut es) = (*sk).kind {
+        es.shaper_sync = shaper_sync != 0;
+        es.explicit_fast_hst = if fast_smooth_time > 0.0 {
+            0.5 * fast_smooth_time.clamp(0.004, 0.200)
+        } else {
+            0.0
+        };
+        es.refresh_derived_windows();
+
+        let slow_hst = if slow_smooth_time > 0.0 {
+            (0.5 * slow_smooth_time).clamp(0.005, 0.160)
+        } else {
+            0.0
+        };
+        let sw = if slow_hst > 0.0 && slow_weight > 0.0 {
+            slow_weight.clamp(0.0, 0.48)
+        } else {
+            0.0
+        };
+        es.slow_half_smooth_time = if sw > 0.0 { slow_hst } else { 0.0 };
+        es.inv_slow_half_smooth_time2 = if sw > 0.0 {
+            1.0 / (slow_hst * slow_hst)
+        } else {
+            0.0
+        };
+        es.slow_weight = sw;
+        es.ve_lead_s = if sw > 0.0 {
+            ve_lead_s.clamp(-0.45 * slow_hst, 0.45 * slow_hst)
+        } else {
+            0.0
+        };
+    }
+    extruder_note_generation_time(&mut *sk);
 }
 
 #[no_mangle]
@@ -2487,9 +3168,8 @@ pub unsafe extern "C" fn extruder_set_pressure_advance_nl(
         return;
     }
     let last_flush_time = (*sk).last_flush_time;
+    let old_post = (*sk).gen_steps_post_active;
     let hst = smooth_time * 0.5;
-    (*sk).gen_steps_pre_active = hst;
-    (*sk).gen_steps_post_active = hst;
 
     let norm_exp = if pa_exponent > 0.0 {
         pa_exponent.clamp(0.25, 1.0)
@@ -2505,9 +3185,12 @@ pub unsafe extern "C" fn extruder_set_pressure_advance_nl(
     if let KinKind::Extruder(ref mut es) = (*sk).kind {
         let old_hst = es.half_smooth_time;
         es.half_smooth_time = hst;
+        es.inv_half_smooth_time2 = if hst > 0.0 { 1.0 / (hst * hst) } else { 0.0 };
+        es.refresh_derived_windows();
+        let (_, new_post) = es.max_reach_pre_post();
 
-        let max_hst = if old_hst > hst { old_hst } else { hst };
-        let cleanup_time = last_flush_time - max_hst;
+        let max_post = old_hst.max(hst).max(old_post).max(new_post);
+        let cleanup_time = last_flush_time - max_post;
 
         let slice = es.pa_slice();
         let mut drop_cnt = 0;
@@ -2521,27 +3204,24 @@ pub unsafe extern "C" fn extruder_set_pressure_advance_nl(
             es.drop_front(drop_cnt);
         }
 
-        if hst == 0.0 {
-            return;
-        }
-        es.inv_half_smooth_time2 = 1.0 / (hst * hst);
-
-        let cur_slice = es.pa_slice();
-        if let Some(last) = cur_slice.last() {
-            if last.pressure_advance == pressure_advance
-                && last.pa_exponent == norm_exp
-                && last.pa_ref_vel == norm_vc
-            {
-                return;
+        if hst > 0.0 {
+            let cur_slice = es.pa_slice();
+            let same = cur_slice.last().is_some_and(|last| {
+                last.pressure_advance == pressure_advance
+                    && last.pa_exponent == norm_exp
+                    && last.pa_ref_vel == norm_vc
+            });
+            if !same {
+                es.push_pa(PaParams {
+                    pressure_advance,
+                    active_print_time: print_time,
+                    pa_exponent: norm_exp,
+                    pa_ref_vel: norm_vc,
+                });
             }
         }
-        es.push_pa(PaParams {
-            pressure_advance,
-            active_print_time: print_time,
-            pa_exponent: norm_exp,
-            pa_ref_vel: norm_vc,
-        });
     }
+    extruder_note_generation_time(&mut *sk);
 }
 
 #[cfg(test)]
@@ -2968,6 +3648,156 @@ mod tests {
             extruder_stepper_free(sk_lin);
             extruder_stepper_free(sk_nl1);
             extruder_stepper_free(sk_nl);
+            trapq_free(tq);
+        }
+    }
+
+    #[test]
+    fn test_extruder_shaper_sync_and_2state_viscoelastic_pa() {
+        unsafe {
+            let tq = trapq_alloc();
+            // Sequence across a 90-deg X -> Y corner at v_e = 10 mm/s (t = 1.0 -> 1.3 -> 1.6), then rest:
+            // Move 1 (t=1.0..1.3): pure +X (`w_x = 1.0`), start_e=0.0, start_ex=0.0, dE=3.0
+            trapq_append(tq, 1.0, 0.0, 0.30, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 10.0, 10.0, 0.0);
+            // Move 2 (t=1.3..1.6): pure +Y (`w_x = 0.0`), start_e=3.0, start_ex=3.0, dE=3.0
+            trapq_append(tq, 1.3, 0.0, 0.30, 0.0, 3.0, 0.0, 3.0, 1.0, 1.0, 0.0, 10.0, 10.0, 0.0);
+            // Move 3 (t=1.6..1.9): 45-deg diagonal (`w_x = 0.5`), start_e=6.0, start_ex=3.0, dE=3.0
+            trapq_append(tq, 1.6, 0.0, 0.30, 0.0, 6.0, 0.0, 3.0, 1.0, 1.0, 0.5, 10.0, 10.0, 0.0);
+            // Move 4 (t=1.9..2.3): stationary post-print rest (`E = 9.0`, `E_X = 4.5`)
+            trapq_append(tq, 1.9, 0.0, 0.40, 0.0, 9.0, 0.0, 4.5, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+            trapq_check_sentinels(tq);
+
+            let sk_sync = extruder_stepper_alloc();
+            let sk_asym = extruder_stepper_alloc();
+            let sk_ve = extruder_stepper_alloc();
+            for &sk in &[sk_sync, sk_asym, sk_ve] {
+                itersolve_set_trapq(sk, tq, 0.002);
+                extruder_set_pressure_advance_nl(sk, 0.0, 0.030, 0.040, 0.75, 2.0);
+            }
+
+            // Symmetric MZV-like 3-pulse shaper (`T = 0.020 s` -> pulses at `0, 0.010, 0.020`, `init_shaper` centers centroid)
+            let a_sym = [0.25, 0.50, 0.25];
+            let t_fast = [0.0, 0.006, 0.012]; // ~83 Hz X shaper
+            let t_slow = [0.0, 0.014, 0.028]; // ~36 Hz Y shaper
+
+            // 1. Linearity check: when sp_x == sp_y, AxisX + AxisY equals Total to machine precision across corners!
+            assert_eq!(extruder_set_shaper_params(sk_sync, b'x' as c_char, 3, a_sym.as_ptr(), t_fast.as_ptr()), 0);
+            assert_eq!(extruder_set_shaper_params(sk_sync, b'y' as c_char, 3, a_sym.as_ptr(), t_fast.as_ptr()), 0);
+            extruder_set_viscoelastic_params(sk_sync, 1, 0.016, 0.0, 0.0, 0.0);
+
+            // Perturb sp_y slightly by 0.0 -> compare against explicit AxisX + AxisY path (`sk_asym` with identical pulses except tiny 1e-11 t offset)
+            let t_fast_eps = [0.0, 0.006, 0.012 + 1.0e-10];
+            assert_eq!(extruder_set_shaper_params(sk_asym, b'x' as c_char, 3, a_sym.as_ptr(), t_fast.as_ptr()), 0);
+            assert_eq!(extruder_set_shaper_params(sk_asym, b'y' as c_char, 3, a_sym.as_ptr(), t_fast_eps.as_ptr()), 0);
+            extruder_set_viscoelastic_params(sk_asym, 1, 0.016, 0.0, 0.0, 0.0);
+
+            for seg_idx in 1..=4 {
+                let cur = MoveCursor::from_trapq(&*tq, seg_idx);
+                for k in 0..=10 {
+                    let mt = cur.m.move_t * (k as f64 / 10.0);
+                    let p_tot = (*sk_sync).calc_position(cur, mt);
+                    let p_split = (*sk_asym).calc_position(cur, mt);
+                    assert!(
+                        (p_tot - p_split).abs() < 1.0e-7,
+                        "linearity mismatch at seg={seg_idx} mt={mt}: {p_tot} vs {p_split}"
+                    );
+                }
+            }
+
+            // 2. True asymmetric X (fast 83 Hz) -> Y (slow 36 Hz) corner + 2-state viscoelastic PA (`slow_weight=0.25, lead=+0.008s`):
+            assert_eq!(extruder_set_shaper_params(sk_asym, b'y' as c_char, 3, a_sym.as_ptr(), t_slow.as_ptr()), 0);
+            assert_eq!(extruder_set_shaper_params(sk_ve, b'x' as c_char, 3, a_sym.as_ptr(), t_fast.as_ptr()), 0);
+            assert_eq!(extruder_set_shaper_params(sk_ve, b'y' as c_char, 3, a_sym.as_ptr(), t_slow.as_ptr()), 0);
+            extruder_set_viscoelastic_params(sk_ve, 1, 0.016, 0.100, 0.25, 0.008);
+
+            assert!(itersolve_get_gen_steps_pre_active(sk_ve) >= 0.058 - 1.0e-9);
+            assert!(itersolve_get_gen_steps_post_active(sk_ve) >= 0.042 - 1.0e-9);
+
+            // At the 90-deg X(83Hz) -> Y(36Hz) corner (end of Move 1 / start of Move 2, t = 1.30):
+            // Note: `seg_idx = 1` is TrapQ's initial `0.0..1.0` null_move; moves 1..=4 sit at `seg_idx = 2..=5`.
+            // Compare pure PA advance (`pos(PA=0.030) - pos(PA=0.0)`) across fast->slow vs slow->fast corners:
+            // - Fast X(83Hz) -> Slow Y(36Hz): X sheds PA faster than Y ramps PA -> net PA dips below `steady_pa`!
+            // - Slow X(36Hz) -> Fast Y(83Hz): slow X retains PA while fast Y overlaps -> net PA rises above `steady_pa`!
+            let cur_corner = MoveCursor::from_trapq(&*tq, 3);
+            let steady_pa = pa_nonlinear_advance_mm(10.0, 0.030, 0.75, 2.0);
+            let pos_corner_asym = (*sk_asym).calc_position(cur_corner, 0.003);
+
+            let sk_nom = extruder_stepper_alloc();
+            itersolve_set_trapq(sk_nom, tq, 0.002);
+            extruder_set_pressure_advance_nl(sk_nom, 0.0, 0.0, 0.040, 0.75, 2.0);
+            assert_eq!(extruder_set_shaper_params(sk_nom, b'x' as c_char, 3, a_sym.as_ptr(), t_fast.as_ptr()), 0);
+            assert_eq!(extruder_set_shaper_params(sk_nom, b'y' as c_char, 3, a_sym.as_ptr(), t_slow.as_ptr()), 0);
+            extruder_set_viscoelastic_params(sk_nom, 1, 0.016, 0.0, 0.0, 0.0);
+            let pos_corner_nom = (*sk_nom).calc_position(cur_corner, 0.003);
+            let pa_fast_to_slow = pos_corner_asym - pos_corner_nom;
+            assert!(
+                pa_fast_to_slow < steady_pa - 0.009,
+                "expected X(83Hz)->Y(36Hz) PA decompression below steady_pa: got {pa_fast_to_slow} vs {steady_pa}"
+            );
+
+            // Reverse shaper assignment (`X = 36 Hz slow -> Y = 83 Hz fast`) and verify symmetric opposite PA surge
+            // plus exact kernel complementarity `pa_fast_to_slow + pa_slow_to_fast == 2 * steady_pa`:
+            let sk_rev = extruder_stepper_alloc();
+            let sk_rev_nom = extruder_stepper_alloc();
+            for &(sk, pa) in &[(sk_rev, 0.030), (sk_rev_nom, 0.0)] {
+                itersolve_set_trapq(sk, tq, 0.002);
+                extruder_set_pressure_advance_nl(sk, 0.0, pa, 0.040, 0.75, 2.0);
+                assert_eq!(extruder_set_shaper_params(sk, b'x' as c_char, 3, a_sym.as_ptr(), t_slow.as_ptr()), 0);
+                assert_eq!(extruder_set_shaper_params(sk, b'y' as c_char, 3, a_sym.as_ptr(), t_fast.as_ptr()), 0);
+                extruder_set_viscoelastic_params(sk, 1, 0.016, 0.0, 0.0, 0.0);
+            }
+            let pa_slow_to_fast =
+                (*sk_rev).calc_position(cur_corner, 0.003) - (*sk_rev_nom).calc_position(cur_corner, 0.003);
+            assert!(
+                pa_slow_to_fast > steady_pa + 0.009,
+                "expected X(36Hz)->Y(83Hz) PA overlap above steady_pa: got {pa_slow_to_fast} vs {steady_pa}"
+            );
+            assert!(
+                ((pa_fast_to_slow + pa_slow_to_fast) - 2.0 * steady_pa).abs() < 1.0e-12,
+                "complementarity mismatch: {} + {} != 2 * {}",
+                pa_fast_to_slow,
+                pa_slow_to_fast,
+                steady_pa
+            );
+            extruder_stepper_free(sk_nom);
+            extruder_stepper_free(sk_rev);
+            extruder_stepper_free(sk_rev_nom);
+
+            // During steady 10 -> 10 mm/s Y -> Diagonal transition (`seg_idx = 3`, `mt = 0.265`), 2-state VE has zero cruise drift:
+            let pos_cruise_asym = (*sk_asym).calc_position(cur_corner, 0.265);
+            let pos_cruise_ve = (*sk_ve).calc_position(cur_corner, 0.265);
+            assert!((pos_cruise_ve - pos_cruise_asym).abs() < 1.0e-11);
+
+            // Pre-stop decompression lead (`ve_lead_s = +0.008 s`) starts bleeding PA earlier before t=1.90 stop (`seg_idx = 4`):
+            let cur_diag = MoveCursor::from_trapq(&*tq, 4);
+            let pos_prestop_asym = (*sk_asym).calc_position(cur_diag, 0.265);
+            let pos_prestop_ve = (*sk_ve).calc_position(cur_diag, 0.265);
+            assert!(
+                pos_prestop_ve < pos_prestop_asym - 1.0e-3,
+                "expected 2-state viscoelastic lead to pre-bleed PA before stop: ve={pos_prestop_ve} asym={pos_prestop_asym}"
+            );
+
+            // Exact C^0 continuity across all segment boundaries & 100% filament mass conservation (`E = 9.000000 mm` at rest)!
+            let mut plan_ve = PaMovePlan::uninit();
+            let mut prev_end: Option<f64> = None;
+            for seg_idx in 1..=5 {
+                let cur = MoveCursor::from_trapq(&*tq, seg_idx);
+                plan_ve.prepare::<true>(&*sk_ve, cur, 0.0, cur.m.move_t);
+                let p0 = plan_ve.eval::<true>(&*sk_ve, cur, 0.0);
+                if let Some(pe) = prev_end {
+                    assert!((p0 - pe).abs() < 1.0e-12, "boundary jump {pe} -> {p0}");
+                }
+                prev_end = Some(plan_ve.eval::<true>(&*sk_ve, cur, cur.m.move_t));
+            }
+            let cur_final = MoveCursor::from_trapq(&*tq, 5);
+            let final_asym = (*sk_asym).calc_position(cur_final, 0.30);
+            let final_ve = (*sk_ve).calc_position(cur_final, 0.30);
+            assert!((final_asym - 9.0).abs() < 1.0e-12, "final_asym={final_asym}");
+            assert!((final_ve - 9.0).abs() < 1.0e-12, "final_ve={final_ve}");
+
+            extruder_stepper_free(sk_sync);
+            extruder_stepper_free(sk_asym);
+            extruder_stepper_free(sk_ve);
             trapq_free(tq);
         }
     }
