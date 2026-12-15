@@ -196,12 +196,19 @@ pub fn parse_float_prefix(s: &[u8]) -> Option<(f64, usize)> {
         return None;
     }
 
-    // Check optional scientific notation `e` / `E` ONLY if followed by `[+-]?\d`
-    // (remember `E0.5` in compact `G1X10Y20E0.5` is the E axis, NOT exponent, if `E` is followed by float;
-    // wait: in G-code `10E0.5` would have `.` after `0`, whereas `1e-5` has integer exponent,
-    // and slicers never write compact `X10E0.5` with scientific notation without spaces,
-    // so only treat `e`/`E` as scientific notation when lowercase `e` or followed by `[+-]\d`!).
-    if idx < s.len() && (s[idx] == b'e' || (s[idx] == b'E' && idx + 1 < s.len() && (s[idx + 1] == b'+' || s[idx + 1] == b'-'))) {
+    // Check optional scientific notation `e` (or `E` with an integer exponent NOT followed
+    // by `.`, since compact G-code retractions like `G1X10E-0.5` use uppercase `E` as the
+    // extruder axis!). Even for `G1X10E-5`, uppercase `E` in G-code is the extruder axis
+    // unless preceded by a decimal point (e.g. `1.0E-5`), so require lowercase `e` OR
+    // `saw_dot` + integer exponent (not followed by `.`).
+    let saw_dot = frac_digits > 0 || (idx > start_digits && s[start_digits..idx].contains(&b'.'));
+    if idx < s.len()
+        && (s[idx] == b'e'
+            || (s[idx] == b'E'
+                && saw_dot
+                && idx + 1 < s.len()
+                && (s[idx + 1] == b'+' || s[idx + 1] == b'-')))
+    {
         let mut exp_idx = idx + 1;
         if exp_idx < s.len() && (s[exp_idx] == b'+' || s[exp_idx] == b'-') {
             exp_idx += 1;
@@ -210,7 +217,7 @@ pub fn parse_float_prefix(s: &[u8]) -> Option<(f64, usize)> {
         while exp_idx < s.len() && s[exp_idx].is_ascii_digit() {
             exp_idx += 1;
         }
-        if exp_idx > exp_digits_start {
+        if exp_idx > exp_digits_start && !(exp_idx < s.len() && s[exp_idx] == b'.') {
             idx = exp_idx;
             overflow_or_exp = true;
         }
@@ -374,7 +381,13 @@ fn parse_m486_params(mut rest: &[u8]) -> M486Params {
                         break;
                     }
                 } else {
-                    let raw_bytes = trim_ascii_ws(rest);
+                    let mut raw_bytes = trim_ascii_ws(rest);
+                    if let Some(star) = raw_bytes.iter().rposition(|&b| b == b'*') {
+                        let after = trim_ascii_ws(&raw_bytes[star + 1..]);
+                        if !after.is_empty() && after.iter().all(|b| b.is_ascii_digit()) {
+                            raw_bytes = trim_ascii_ws(&raw_bytes[..star]);
+                        }
+                    }
                     if !raw_bytes.is_empty() {
                         out.a_name = Some(String::from_utf8_lossy(raw_bytes).into_owned());
                     }
@@ -440,8 +453,12 @@ pub fn parse_non_comment_gcode(raw_no_nl: &[u8]) -> ParsedCommand {
                 0 | 1 => ParsedCommand::Move(MoveKind::Linear, parse_move_params(rest)),
                 2 => ParsedCommand::Move(MoveKind::ArcCw, parse_move_params(rest)),
                 3 => ParsedCommand::Move(MoveKind::ArcCcw, parse_move_params(rest)),
-                90 => ParsedCommand::G90,
-                91 => ParsedCommand::G91,
+                90 if rest.is_empty() || matches!(rest[0], b' ' | b'\t' | b'*') => {
+                    ParsedCommand::G90
+                }
+                91 if rest.is_empty() || matches!(rest[0], b' ' | b'\t' | b'*') => {
+                    ParsedCommand::G91
+                }
                 92 => {
                     let mp = parse_move_params(rest);
                     let trimmed_rest = trim_ascii_ws(rest);
@@ -467,9 +484,15 @@ pub fn parse_non_comment_gcode(raw_no_nl: &[u8]) -> ParsedCommand {
                 }
             }
             match code {
-                82 => ParsedCommand::M82,
-                83 => ParsedCommand::M83,
-                486 => ParsedCommand::M486(parse_m486_params(rest)),
+                82 if rest.is_empty() || matches!(rest[0], b' ' | b'\t' | b'*') => {
+                    ParsedCommand::M82
+                }
+                83 if rest.is_empty() || matches!(rest[0], b' ' | b'\t' | b'*') => {
+                    ParsedCommand::M83
+                }
+                486 if rest.is_empty() || matches!(rest[0], b' ' | b'\t' | b'*') => {
+                    ParsedCommand::M486(parse_m486_params(rest))
+                }
                 _ => ParsedCommand::Other,
             }
         }
@@ -495,4 +518,86 @@ pub fn is_m486_command_line(raw_no_nl: &[u8]) -> Option<M486Params> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_compact_retraction_and_scientific_notation_parsing() {
+        // Bug #12 regression: compact `G1X10E-0.5` and `G1X10E-5` must NOT consume `E-` as exponent on X!
+        match parse_non_comment_gcode(b"G1X10E-0.5") {
+            ParsedCommand::Move(MoveKind::Linear, mp) => {
+                assert_eq!(mp.x, Some(10.0));
+                assert_eq!(mp.e, Some(-0.5));
+            }
+            other => panic!("unexpected parse for G1X10E-0.5: {:?}", other),
+        }
+        match parse_non_comment_gcode(b"G1X10E-5") {
+            ParsedCommand::Move(MoveKind::Linear, mp) => {
+                assert_eq!(mp.x, Some(10.0));
+                assert_eq!(mp.e, Some(-5.0));
+            }
+            other => panic!("unexpected parse for G1X10E-5: {:?}", other),
+        }
+        // True scientific notation (`1e-3` and `1.5E-3`) still parses cleanly
+        match parse_non_comment_gcode(b"G1 X1e-3 Y1.5E-3 E2.5e-2") {
+            ParsedCommand::Move(MoveKind::Linear, mp) => {
+                assert!((mp.x.unwrap() - 0.001).abs() < 1e-12);
+                assert!((mp.y.unwrap() - 0.0015).abs() < 1e-12);
+                assert!((mp.e.unwrap() - 0.025).abs() < 1e-12);
+            }
+            other => panic!("unexpected parse for sci notation: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_parameterless_commands_reject_trailing_letters_and_m486_checksum() {
+        // Bug #12 regression: G90FOO / M82BAR must NOT match G90 / M82
+        assert_eq!(parse_non_comment_gcode(b"G90FOO"), ParsedCommand::Other);
+        assert_eq!(parse_non_comment_gcode(b"G91_CUSTOM"), ParsedCommand::Other);
+        assert_eq!(parse_non_comment_gcode(b"M82BAR"), ParsedCommand::Other);
+        assert_eq!(parse_non_comment_gcode(b"M83X"), ParsedCommand::Other);
+        assert_eq!(parse_non_comment_gcode(b"G90"), ParsedCommand::G90);
+        assert_eq!(parse_non_comment_gcode(b"G90 *12"), ParsedCommand::G90);
+        assert_eq!(parse_non_comment_gcode(b"N42 G91*99"), ParsedCommand::G91);
+        assert_eq!(parse_non_comment_gcode(b"M82 *7"), ParsedCommand::M82);
+        assert_eq!(parse_non_comment_gcode(b"M83 ; rel"), ParsedCommand::M83);
+
+        // Bug #12 regression: M486 unquoted A name strips trailing *checksum
+        match parse_non_comment_gcode(b"N10 M486 APart_1 *42") {
+            ParsedCommand::M486(p) => {
+                assert_eq!(p.a_name.as_deref(), Some("Part_1"));
+            }
+            other => panic!("unexpected M486 parse: {:?}", other),
+        }
+        let m = is_m486_command_line(b"M486 A\"Part Two\" S1").unwrap();
+        assert_eq!(m.a_name.as_deref(), Some("Part Two"));
+        assert_eq!(m.s_index, Some(1));
+
+        // G92 with and without axes
+        assert_eq!(
+            parse_non_comment_gcode(b"G92 E0"),
+            ParsedCommand::G92 {
+                has_any: true,
+                x: None,
+                y: None,
+                e: Some(0.0),
+            }
+        );
+        assert_eq!(
+            parse_non_comment_gcode(b"G92 *15"),
+            ParsedCommand::G92 {
+                has_any: false,
+                x: None,
+                y: None,
+                e: None,
+            }
+        );
+        assert_eq!(
+            parse_non_comment_gcode(b"EXCLUDE_OBJECT_DEFINE NAME=box"),
+            ParsedCommand::AlreadyProcessedDefine
+        );
+    }
 }

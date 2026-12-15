@@ -29,11 +29,11 @@ reproducible and clearly documented.
 3. Preserve safety gates such as `CONFIRM=1`, homed-axis checks, temperature
    checks, position validation, and best-effort CFS stop.
 4. Add or update tests for protocol and state-machine changes.
-5. Run:
+5. Run tests and verify coverage does not regress (see `docs/COVERAGE.md`):
 
    ```text
-   python -m unittest discover -s tests -v
-   python -m compileall -q klippy
+   nix flake check '.?submodules=1'
+   nix develop -c python3 tools/coverage.py --check
    ```
 
 6. Explain live hardware testing separately from offline tests.

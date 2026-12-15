@@ -220,20 +220,30 @@ pub fn parse_gcode_line(raw_line: &str) -> Result<Option<GCodeCommand>, GCodeErr
         return Ok(None);
     }
 
-    // Strip optional `N<digits>` serial line prefix and `*<checksum>` suffix.
-    let without_lineno = strip_line_number_and_checksum(leading_ws_trimmed);
+    // Strip optional `N<digits>` serial line prefix (including compact `N10G1 ...`).
+    let (without_lineno, had_lineno) = strip_line_number_prefix(leading_ws_trimmed);
+    if without_lineno.is_empty() {
+        return Ok(None);
+    }
 
     // Upstream `gcode.py` rule: `M117` and `M118` take the raw remainder string BEFORE
     // semicolon comment stripping so unquoted `;` in display/echo messages is preserved!
+    // Only strip trailing `*<digits>` checksum on `M117`/`M118` when a serial `N<digits>`
+    // line prefix was present (so `M118 2*3` does not lose `*3`).
     let pre_first_end = without_lineno
         .find(|c: char| c.is_ascii_whitespace())
         .unwrap_or(without_lineno.len());
     let pre_first_tok = &without_lineno[..pre_first_end];
     if pre_first_tok.eq_ignore_ascii_case("M117") || pre_first_tok.eq_ignore_ascii_case("M118") {
+        let msg_line = if had_lineno {
+            strip_trailing_checksum(without_lineno)
+        } else {
+            without_lineno
+        };
         let cmd_upper = pre_first_tok.to_ascii_uppercase();
-        let raw_tail = without_lineno[pre_first_end..]
+        let raw_tail = msg_line[pre_first_end.min(msg_line.len())..]
             .strip_prefix(' ')
-            .unwrap_or(&without_lineno[pre_first_end..])
+            .unwrap_or(&msg_line[pre_first_end.min(msg_line.len())..])
             .trim_end();
         let mut params = FxHashMap::default();
         if !raw_tail.is_empty() {
@@ -247,7 +257,25 @@ pub fn parse_gcode_line(raw_line: &str) -> Result<Option<GCodeCommand>, GCodeErr
         }));
     }
 
-    let cleaned = strip_gcode_semicolon_comment(without_lineno).trim();
+    let cleaned_comment = strip_gcode_semicolon_comment(without_lineno).trim();
+    if cleaned_comment.is_empty() {
+        return Ok(None);
+    }
+
+    // Determine whether this is a traditional G/M/T command before stripping `*<digits>`
+    // checksums, so extended commands like `SET_GCODE_VARIABLE ... VALUE=2*3` never have
+    // `*3` silently truncated unless framed with a serial `N<digits>` line prefix.
+    let prelim_first_end = cleaned_comment
+        .find(|c: char| c.is_ascii_whitespace())
+        .unwrap_or(cleaned_comment.len());
+    let prelim_first_tok = &cleaned_comment[..prelim_first_end];
+    let is_traditional_line = split_traditional_prefix(prelim_first_tok, cleaned_comment).is_some();
+
+    let cleaned = if had_lineno || is_traditional_line {
+        strip_trailing_checksum(cleaned_comment).trim()
+    } else {
+        cleaned_comment
+    };
     if cleaned.is_empty() {
         return Ok(None);
     }
@@ -294,26 +322,34 @@ pub fn parse_gcode_line(raw_line: &str) -> Result<Option<GCodeCommand>, GCodeErr
     }))
 }
 
-fn strip_line_number_and_checksum(s: &str) -> &str {
-    let mut cur = s;
-    let bytes = cur.as_bytes();
-    if (bytes[0] == b'N' || bytes[0] == b'n') && bytes.len() > 1 && bytes[1].is_ascii_digit() {
+fn strip_line_number_prefix(s: &str) -> (&str, bool) {
+    let bytes = s.as_bytes();
+    if bytes.len() > 1 && (bytes[0] == b'N' || bytes[0] == b'n') && bytes[1].is_ascii_digit() {
         let mut idx = 1usize;
         while idx < bytes.len() && bytes[idx].is_ascii_digit() {
             idx += 1;
         }
-        if idx == bytes.len() || bytes[idx].is_ascii_whitespace() {
-            cur = cur[idx..].trim_start();
+        // Accept `N10 G1 ...`, bare `N10`, or compact traditional `N10G1 ...` / `N10M105` / `N10T0`,
+        // while preserving extended macro names like `N10_MY_MACRO`.
+        let compact_traditional = idx + 1 < bytes.len()
+            && matches!(bytes[idx].to_ascii_uppercase(), b'G' | b'M' | b'T')
+            && bytes[idx + 1].is_ascii_digit();
+        if idx == bytes.len() || bytes[idx].is_ascii_whitespace() || compact_traditional {
+            return (s[idx..].trim_start(), true);
         }
     }
+    (s, false)
+}
+
+fn strip_trailing_checksum(s: &str) -> &str {
     // Strip trailing `*<digits>` checksum outside quotes.
-    if let Some(star_pos) = rfind_unquoted_star(cur) {
-        let after = cur[star_pos + 1..].trim();
+    if let Some(star_pos) = rfind_unquoted_star(s) {
+        let after = s[star_pos + 1..].trim();
         if !after.is_empty() && after.bytes().all(|b| b.is_ascii_digit()) {
-            cur = cur[..star_pos].trim_end();
+            return s[..star_pos].trim_end();
         }
     }
-    cur
+    s
 }
 
 fn rfind_unquoted_star(s: &str) -> Option<usize> {
@@ -447,22 +483,22 @@ fn parse_traditional_args(tail: &str) -> FxHashMap<String, String> {
         if bytes[i].is_ascii_alphabetic() {
             let key = (bytes[i].to_ascii_uppercase() as char).to_string();
             i += 1;
-            while i < len && (bytes[i] == b' ' || bytes[i] == b'\t') {
-                // Only skip spaces if followed by sign/digit/dot (so `G28 X Y` keeps `X=""`, `Y=""`).
-                if i + 1 < len
-                    && (bytes[i + 1].is_ascii_digit()
-                        || matches!(bytes[i + 1], b'+' | b'-' | b'.'))
-                {
-                    i += 1;
-                } else {
-                    break;
-                }
+            // Skip any run of spaces/tabs ONLY when followed by a numeric value token
+            // (so `G1 X  10` parses `X="10"` while `G28 X Y` keeps `X=""`, `Y=""`).
+            let mut peek = i;
+            while peek < len && (bytes[peek] == b' ' || bytes[peek] == b'\t') {
+                peek += 1;
+            }
+            if peek < len
+                && (bytes[peek].is_ascii_digit() || matches!(bytes[peek], b'+' | b'-' | b'.'))
+            {
+                i = peek;
             }
             let val_start = i;
-            if i < len && (bytes[i] == b'+' || bytes[i] == b'-') {
-                i += 1;
-            }
-            while i < len && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+            // Capture the full contiguous non-whitespace, non-alphabetic value token so
+            // malformed numeric tokens like `X10-5` or `X10,5` surface as parse errors
+            // instead of silently truncating to `10`.
+            while i < len && !bytes[i].is_ascii_whitespace() && !bytes[i].is_ascii_alphabetic() {
                 i += 1;
             }
             map.insert(key, tail[val_start..i].to_string());
@@ -3478,41 +3514,52 @@ impl GCodeHost {
         });
         self.register_command("SET_GCODE_OFFSET", "Set a virtual offset to g-code positions", |host, gcmd| {
             let prev_origin = host.gcode_move.homing_origin;
+            let mut new_origin = prev_origin;
             for (idx, axis) in ["X", "Y", "Z"].iter().enumerate() {
                 if gcmd.get_opt_str(axis).is_some() {
-                    host.gcode_move.homing_origin[idx] = gcmd.get_f64(axis)?;
+                    new_origin[idx] = gcmd.get_f64(axis)?;
                 }
                 let adj_key = format!("{}_ADJUST", axis);
                 if gcmd.get_opt_str(&adj_key).is_some() {
-                    host.gcode_move.homing_origin[idx] += gcmd.get_f64(&adj_key)?;
+                    new_origin[idx] += gcmd.get_f64(&adj_key)?;
                 }
             }
             let do_move = gcmd.get_int_or("MOVE", 0)? != 0;
             if do_move {
+                let spd = if gcmd.get_opt_str("MOVE_SPEED").is_some() {
+                    let ms = gcmd.get_f64("MOVE_SPEED")?;
+                    if ms <= 0.0 || !ms.is_finite() {
+                        return Err(GCodeError::new("MOVE_SPEED must be > 0"));
+                    }
+                    ms
+                } else {
+                    (host.gcode_move.speed / 60.0).max(0.1)
+                };
                 let live_e = host.live_toolhead_position()[3];
                 let unmeshed_target = [
-                    host.gcode_move.gcode_position[0] + host.gcode_move.homing_origin[0],
-                    host.gcode_move.gcode_position[1] + host.gcode_move.homing_origin[1],
-                    host.gcode_move.gcode_position[2] + host.gcode_move.homing_origin[2],
+                    host.gcode_move.gcode_position[0] + new_origin[0],
+                    host.gcode_move.gcode_position[1] + new_origin[1],
+                    host.gcode_move.gcode_position[2] + new_origin[2],
                     live_e,
                 ];
-                let spd = gcmd.get_f64_or("MOVE_SPEED", host.gcode_move.speed / 60.0)?;
-                if let Some(ref mut hw) = host.hw {
+                let resulting_pos = if let Some(ref mut hw) = host.hw {
                     if let Some(ref mut th) = hw.toolhead {
-                        th.move_gcode_to(unmeshed_target, spd.max(0.1))
+                        th.move_gcode_to(unmeshed_target, spd)
                             .map_err(|e| GCodeError::new(e.to_string()))?;
-                        host.gcode_move.position = th.position();
+                        th.position()
                     } else {
-                        host.gcode_move.position = unmeshed_target;
+                        unmeshed_target
                     }
                 } else {
-                    host.gcode_move.position = unmeshed_target;
-                }
+                    unmeshed_target
+                };
+                host.gcode_move.homing_origin = new_origin;
+                host.gcode_move.position = resulting_pos;
             } else {
+                host.gcode_move.homing_origin = new_origin;
                 for idx in 0..3 {
                     let unmeshed_cur = host.gcode_move.gcode_position[idx] + prev_origin[idx];
-                    host.gcode_move.gcode_position[idx] =
-                        unmeshed_cur - host.gcode_move.homing_origin[idx];
+                    host.gcode_move.gcode_position[idx] = unmeshed_cur - new_origin[idx];
                 }
             }
             Ok(())
@@ -8347,11 +8394,11 @@ impl GCodeHost {
             if !s.is_empty() {
                 let v = gcmd.get_f64("E")?;
                 let prev_e = new_gp[3];
-                let next_e = if self.gcode_move.absolute_extrude {
-                    v
-                } else {
-                    prev_e + v
-                };
+                // Upstream Klipper (`gcode_move.py`): `E` is absolute ONLY when BOTH
+                // `absolute_coordinates` (`G90`) AND `absolute_extrude` (`M82`) are active.
+                let eff_abs_e =
+                    self.gcode_move.absolute_coordinates && self.gcode_move.absolute_extrude;
+                let next_e = if eff_abs_e { v } else { prev_e + v };
                 delta_e = (next_e - prev_e) * self.gcode_move.extrude_factor;
                 new_gp[3] = next_e;
             }
@@ -8439,20 +8486,18 @@ impl GCodeHost {
             new_gp[2] + self.gcode_move.homing_origin[2],
         ];
 
+        let eff_abs_e =
+            self.gcode_move.absolute_coordinates && self.gcode_move.absolute_extrude;
         let mut e_arg = None;
         let mut delta_e = 0.0;
         if let Some(s) = gcmd.get_opt_str("E") {
             if !s.is_empty() {
                 let v = gcmd.get_f64("E")?;
                 let prev_e = new_gp[3];
-                let next_e = if self.gcode_move.absolute_extrude {
-                    v
-                } else {
-                    prev_e + v
-                };
+                let next_e = if eff_abs_e { v } else { prev_e + v };
                 delta_e = (next_e - prev_e) * self.gcode_move.extrude_factor;
                 new_gp[3] = next_e;
-                e_arg = Some(if self.gcode_move.absolute_extrude {
+                e_arg = Some(if eff_abs_e {
                     live_e + delta_e
                 } else {
                     delta_e
@@ -8461,6 +8506,14 @@ impl GCodeHost {
         }
 
         if let Some(ref mut hw) = self.hw {
+            if let Some(ref th) = hw.toolhead {
+                if let Some(ref curr_obj) = th.exclude_object.current_object {
+                    if th.exclude_object.excluded_objects.contains(curr_obj) {
+                        self.gcode_move.gcode_position = new_gp;
+                        return Ok(());
+                    }
+                }
+            }
             if delta_e.abs() > 1.0e-12 {
                 if let Some(ext_h) = hw.heater_mgr.heaters.get("extruder") {
                     let sim = ext_h.pwm.as_ref().is_some_and(|p| p.mcu.is_fileoutput());
@@ -8497,14 +8550,16 @@ impl GCodeHost {
                         clockwise,
                         p_turns,
                         e_arg,
-                        self.gcode_move.absolute_extrude,
+                        eff_abs_e,
                     )
                     .map_err(|e| GCodeError::new(e.to_string()))?;
                 let speed_mm_s =
                     ((self.gcode_move.speed / 60.0) * self.gcode_move.speed_factor).max(0.1);
                 for wp in waypoints {
-                    th.move_gcode_to(wp, speed_mm_s)
-                        .map_err(|e| GCodeError::new(e.to_string()))?;
+                    if let Err(e) = th.move_gcode_to(wp, speed_mm_s) {
+                        self.gcode_move.position = th.position();
+                        return Err(GCodeError::new(e.to_string()));
+                    }
                 }
                 self.gcode_move.position = th.position();
                 self.gcode_move.gcode_position = new_gp;
@@ -8530,6 +8585,34 @@ impl GCodeHost {
 
     fn exec_firmware_retract(&mut self, retract: bool) -> Result<(), GCodeError> {
         if let Some(ref mut hw) = self.hw {
+            if let Some(ref th) = hw.toolhead {
+                if let Some(ref curr_obj) = th.exclude_object.current_object {
+                    if th.exclude_object.excluded_objects.contains(curr_obj) {
+                        return Ok(());
+                    }
+                }
+            }
+            let will_move_e = hw.toolhead.as_ref().is_some_and(|th| {
+                if retract {
+                    !th.firmware_retraction.is_retracted
+                        && th.firmware_retraction.retract_length > 0.0
+                } else {
+                    th.firmware_retraction.is_retracted
+                        && th.firmware_retraction.unretract_length() > 0.0
+                }
+            });
+            if will_move_e {
+                if let Some(ext_h) = hw.heater_mgr.heaters.get("extruder") {
+                    let sim = ext_h.pwm.as_ref().is_some_and(|p| p.mcu.is_fileoutput());
+                    if !sim && !ext_h.can_extrude() {
+                        return Err(GCodeError::new(format!(
+                            "Extrude below minimum temp ({:.1}C < {:.1}C)",
+                            ext_h.get_temp().0,
+                            ext_h.min_extrude_temp
+                        )));
+                    }
+                }
+            }
             if let Some(ref mut th) = hw.toolhead {
                 th.execute_firmware_retract(retract)
                     .map_err(|e| GCodeError::new(e.to_string()))?;
@@ -9812,9 +9895,10 @@ impl GCodeHost {
                             .set_motors_enable(&[stepper.clone()], pt, enable)
                             .map_err(|e| GCodeError::new(e.to_string()))?;
                         if !enable {
-                            if stepper.contains('x') || stepper.contains('y') {
+                            let s_low = stepper.to_ascii_lowercase();
+                            if s_low.starts_with("stepper_x") || s_low.starts_with("stepper_y") {
                                 th.clear_homing_state("xy");
-                            } else if stepper.contains('z') {
+                            } else if s_low.starts_with("stepper_z") {
                                 if th.homed_axes[2] {
                                     hw.z_last_known_pos = Some(th.position()[2]);
                                     hw.z_trammed_at_motor_off = was_trammed;
@@ -16289,5 +16373,64 @@ gcode:
         assert!(host.run_script("SET_CPU_GOVERNOR MODE=turbo").is_err());
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn gcode_parser_bug6_and_state_commands_unit_regression() {
+        // Bug #6 regressions:
+        // 1. Compact N<digits> + trailing *checksum
+        let c1 = parse_gcode_line("N10G1 X130 Y115*42").unwrap().unwrap();
+        assert_eq!(c1.command, "G1");
+        assert_eq!(c1.get_f64("X").unwrap(), 130.0);
+        assert_eq!(c1.get_f64("Y").unwrap(), 115.0);
+
+        // 2. Multi-space traditional args (`G1 X  10   Y\t 20`) vs flag-only (`G28 X Y`)
+        let c2 = parse_gcode_line("G1 X   10.5   Y\t -2.5").unwrap().unwrap();
+        assert_eq!(c2.get_f64("X").unwrap(), 10.5);
+        assert_eq!(c2.get_f64("Y").unwrap(), -2.5);
+        let c_home = parse_gcode_line("G28 X Y").unwrap().unwrap();
+        assert_eq!(c_home.get_opt_str("X"), Some(""));
+        assert_eq!(c_home.get_opt_str("Y"), Some(""));
+
+        // 3. Malformed numeric tokens (`G1 X10-5`, `G1 X10,5`) must fail `get_f64` instead of truncating to 10
+        let c_bad1 = parse_gcode_line("G1 X10-5").unwrap().unwrap();
+        assert!(c_bad1.get_f64("X").is_err(), "X10-5 must not truncate to 10");
+        let c_bad2 = parse_gcode_line("G1 X10,5").unwrap().unwrap();
+        assert!(c_bad2.get_f64("X").is_err(), "X10,5 must not truncate to 10");
+
+        // 4. `*digits` preserved on M117/M118 and extended commands (unless N<digits> serial prefix)
+        let c_m118 = parse_gcode_line("M118 2*3; keep").unwrap().unwrap();
+        assert_eq!(c_m118.rawparams, "2*3; keep");
+        let c_m118_n = parse_gcode_line("N7 M118 hello; world*99").unwrap().unwrap();
+        assert_eq!(c_m118_n.rawparams, "hello; world");
+        let c_ext = parse_gcode_line("SET_GCODE_VARIABLE MACRO=test VARIABLE=v VALUE=2*3")
+            .unwrap()
+            .unwrap();
+        assert_eq!(c_ext.get_str("VALUE").unwrap(), "2*3");
+        // Extended macro starting with N<digits>_ is NOT stripped as a line number
+        let c_nmacro = parse_gcode_line("N10_CUSTOM A=1").unwrap().unwrap();
+        assert_eq!(c_nmacro.command, "N10_CUSTOM");
+
+        // Bug #1 & #9 regressions in host-only mode (no MCU hardware):
+        let cfg = KlipperConfig::parse_str("[printer]\nkinematics: none\nmax_velocity: 300\nmax_accel: 3000\n", None).unwrap();
+        let mut host = GCodeHost::new(cfg).unwrap();
+        host.run_script("G90\nM82\nG1 X10 Y20 E30 F6000").unwrap();
+        assert!((host.gcode_move.gcode_position[3] - 30.0).abs() < 1e-9);
+        // G91 + M82 must treat E as relative!
+        host.run_script("G91\nG1 E-2.5 F1800\nG90").unwrap();
+        assert!((host.gcode_move.gcode_position[3] - 27.5).abs() < 1e-9);
+
+        // SET_GCODE_OFFSET with MOVE=1 MOVE_SPEED=0 must error WITHOUT mutating homing_origin
+        host.run_script("SET_GCODE_OFFSET Z=0.15").unwrap();
+        assert!(host.run_script("SET_GCODE_OFFSET Z=0.99 MOVE=1 MOVE_SPEED=0").is_err());
+        assert!((host.gcode_move.homing_origin[2] - 0.15).abs() < 1e-9);
+
+        // M220/M221 reject <= 0
+        assert!(host.run_script("M220 S0").is_err());
+        assert!(host.run_script("M221 S-5").is_err());
+        // RESTORE_GCODE_STATE rejects unknown state & MOVE_SPEED <= 0
+        assert!(host.run_script("RESTORE_GCODE_STATE NAME=nonexistent").is_err());
+        host.run_script("SAVE_GCODE_STATE NAME=s1").unwrap();
+        assert!(host.run_script("RESTORE_GCODE_STATE NAME=s1 MOVE=1 MOVE_SPEED=0").is_err());
     }
 }

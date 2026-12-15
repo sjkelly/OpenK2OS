@@ -72,10 +72,14 @@
             ps.jinja2
             ps.pyserial
             ps.numpy
+            ps.coverage
           ]);
 
           rustToolchain = pkgs.rust-bin.stable.latest.default.override {
             targets = [ "armv7-unknown-linux-musleabihf" ];
+          };
+          rustCovToolchain = rustToolchain.override {
+            extensions = [ "llvm-tools" ];
           };
           rustPlatform = pkgs.makeRustPlatform {
             cargo = rustToolchain;
@@ -138,6 +142,7 @@
             cleanTree
             pythonTestEnv
             rustToolchain
+            rustCovToolchain
             rustPlatform
             zigArmMuslCc
             zigArmMuslCxx
@@ -523,6 +528,7 @@
 
       apps = forAllSystems (pkgs:
         let
+          helpers = mkHelpers pkgs;
           packages = self.packages.${pkgs.stdenv.hostPlatform.system};
           nixDir = ./nix;
           mkPyApp = name: relScript: runtimeDeps: extraEnv:
@@ -555,6 +561,32 @@
             export OKL_BOOT_SLOTA="${packages.kernel-k2plus}/boot-slotA.img"
             export OKL_BOOT_SLOTB="${packages.kernel-k2plus}/boot-slotB.img"
           '';
+
+          coverage =
+            let
+              bin = pkgs.writeShellApplication {
+                name = "k2-coverage";
+                runtimeInputs = [
+                  helpers.pythonTestEnv
+                  helpers.rustCovToolchain
+                  pkgs.cargo-llvm-cov
+                  pkgs.cmake
+                  pkgs.gnumake
+                  pkgs.gnupatch
+                  pkgs.cpio
+                  pkgs.bash
+                  pkgs.git
+                  pkgs.stdenv.cc
+                ];
+                text = ''
+                  exec python3 ${./tools/coverage.py} "$@"
+                '';
+              };
+            in
+            {
+              type = "app";
+              program = "${bin}/bin/k2-coverage";
+            };
 
           qemu-test =
             let
@@ -592,7 +624,11 @@
           default = pkgs.mkShell {
             packages = [
               helpers.pythonTestEnv
-              helpers.rustToolchain
+              helpers.rustCovToolchain
+              pkgs.cargo-llvm-cov
+              pkgs.cmake
+              pkgs.gnumake
+              pkgs.cpio
               pkgs.zig
               pkgs.binutils
               pkgs.gnupatch
@@ -607,6 +643,7 @@
             shellHook = ''
               echo "K2-OpenKlipper Nix devShell ready (mainline 6.18.64-k2plus + Pure-Rust Zero-Python K2OS)."
               echo "  Tests:    nix flake check '.?submodules=1'  |  nix run '.?submodules=1#qemu-test'"
+              echo "  Coverage: python3 tools/coverage.py          |  python3 tools/coverage.py --check"
               echo "  USB .img: nix build '.?submodules=1#usb-ota-img'"
               echo "  Deploy:   nix run '.?submodules=1#deploy-os' -- --host 192.168.1.194 --dry-run"
             '';

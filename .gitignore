@@ -11,5 +11,11 @@ _test_.log
 /backups/
 /target/
 /*/target/
+/coverage/
+/.coverage
+/.coverage.*
+*.profraw
+*.profdata
+lcov.info
 .DS_Store
 Thumbs.db

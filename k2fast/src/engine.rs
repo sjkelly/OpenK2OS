@@ -2810,8 +2810,16 @@ pub extern "C" fn k2fast_engine_push_toolhead_move(
     let mut res = K2FastBlockResult::default();
     if let Some(mv) = mv_opt {
         eng.state.th_commanded_pos = mv.end_pos;
-        eng.state.bm_last_pos = mv.end_pos;
-        eng.state.gm_last_pos = mv.end_pos;
+        if eng.cfg.bed_mesh_active != 0 && !mv.is_kinematic {
+            // Preserve un-meshed XYZ in `bm_last_pos` / `gm_last_pos` for E-only toolhead moves
+            // (e.g. G10/G11 firmware retraction) so subsequent bed_mesh-transformed XY moves
+            // do not double-apply the bed mesh Z offset.
+            eng.state.bm_last_pos[3] = mv.end_pos[3];
+            eng.state.gm_last_pos[3] = mv.end_pos[3];
+        } else {
+            eng.state.bm_last_pos = mv.end_pos;
+            eng.state.gm_last_pos = mv.end_pos;
+        }
         if eng.push_ring_move(mv) {
             eng.flush_to_trapq_inner(true, prime_min_print_time, &mut res);
         }

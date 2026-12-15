@@ -2501,6 +2501,11 @@ fn eval_binary_op(
                 message: "Integer floor division by zero".to_string(),
             }),
             (TemplateValue::Int(a), TemplateValue::Int(b)) => {
+                if *a == i64::MIN && *b == -1 {
+                    return Err(TemplateError::Runtime {
+                        message: "Integer floor division overflow".to_string(),
+                    });
+                }
                 Ok(TemplateValue::Int(a.div_euclid_python(*b)))
             }
             _ => match (numeric_f64(&l), numeric_f64(&r)) {
@@ -2572,19 +2577,19 @@ trait PythonIntDivRem {
 
 impl PythonIntDivRem for i64 {
     fn div_euclid_python(self, rhs: i64) -> i64 {
-        let q = self / rhs;
-        let r = self % rhs;
+        let q = self.wrapping_div(rhs);
+        let r = self.wrapping_rem(rhs);
         if r != 0 && ((r < 0) != (rhs < 0)) {
-            q - 1
+            q.wrapping_sub(1)
         } else {
             q
         }
     }
 
     fn rem_euclid_python(self, rhs: i64) -> i64 {
-        let r = self % rhs;
+        let r = self.wrapping_rem(rhs);
         if r != 0 && ((r < 0) != (rhs < 0)) {
-            r + rhs
+            r.wrapping_add(rhs)
         } else {
             r
         }
@@ -2663,7 +2668,7 @@ fn eval_test(
         "even" => Ok(val.to_i64().is_some_and(|i| i % 2 == 0)),
         "divisibleby" => {
             let n = args.first().and_then(|v| v.to_i64()).unwrap_or(0);
-            Ok(n != 0 && val.to_i64().is_some_and(|i| i % n == 0))
+            Ok(n != 0 && val.to_i64().is_some_and(|i| i.wrapping_rem(n) == 0))
         }
         "in" => {
             let Some(seq) = args.first() else {
@@ -2884,7 +2889,10 @@ fn compute_slice_indices(
         };
         while i < end {
             out.push(i as usize);
-            i += step;
+            match i.checked_add(step) {
+                Some(next) => i = next,
+                None => break,
+            }
         }
     } else {
         let mut i = match start {
@@ -2905,7 +2913,10 @@ fn compute_slice_indices(
             if i >= 0 && i < n {
                 out.push(i as usize);
             }
-            i += step;
+            match i.checked_add(step) {
+                Some(next) => i = next,
+                None => break,
+            }
         }
     }
     out
@@ -2988,7 +2999,10 @@ fn eval_builtin_function(
                         message: "range() exceeded 100000 element safety limit".to_string(),
                     });
                 }
-                cur += step;
+                match cur.checked_add(step) {
+                    Some(next) => cur = next,
+                    None => break,
+                }
             }
             Ok(TemplateValue::list(items))
         }
@@ -3165,6 +3179,11 @@ fn eval_method_call(
                         }
                     }
                     Some(ref sep) => {
+                        if sep.is_empty() {
+                            return Err(TemplateError::Runtime {
+                                message: "empty separator".to_string(),
+                            });
+                        }
                         if maxsplit < 0 {
                             s.split(sep.as_str())
                                 .map(|p| TemplateValue::Str(p.to_string()))
@@ -3350,11 +3369,16 @@ fn eval_method_call(
                         message: "pop from empty list".to_string(),
                     });
                 }
-                let idx = pos
-                    .first()
-                    .and_then(|v| v.to_i64())
-                    .and_then(|i| resolve_seq_index(guard.len(), i))
-                    .unwrap_or(guard.len() - 1);
+                let idx = if let Some(arg) = pos.first() {
+                    let raw = arg.to_i64().ok_or_else(|| TemplateError::Runtime {
+                        message: "pop index must be an integer".to_string(),
+                    })?;
+                    resolve_seq_index(guard.len(), raw).ok_or_else(|| TemplateError::Runtime {
+                        message: "pop index out of range".to_string(),
+                    })?
+                } else {
+                    guard.len() - 1
+                };
                 Ok(guard.remove(idx))
             }
             other => Err(TemplateError::Runtime {
@@ -4678,5 +4702,106 @@ mod tests {
             "_HARK_TOOL T=2 with slot C must emit M8802 via str.index(), got: {:?}",
             tool_lines
         );
+    }
+
+    #[test]
+    fn test_template_bug11_edge_cases_filters_methods_and_control_flow() {
+        let eval = |src: &str, vars: serde_json::Value| -> Result<String, TemplateError> {
+            let tpl = CompiledTemplate::compile(src)?;
+            let mut actions = CollectedActions::default();
+            let mut ctx = EvalContext::new(
+                TemplateValue::from_json(&vars),
+                TemplateValue::from_json(&json!({})),
+                "",
+                &mut actions,
+            );
+            tpl.render(&mut ctx)
+        };
+
+        // Bug #11 regressions: no panic on i64::MIN // -1, i64::MIN % -1, divisibleby(-1), huge range/slice steps
+        let min_vars = json!({ "min_i": i64::MIN, "max_i": i64::MAX });
+        assert!(eval("{{ printer.min_i // -1 }}", min_vars.clone()).is_err());
+        assert_eq!(eval("{{ printer.min_i % -1 }}", min_vars.clone()).unwrap(), "0");
+        assert_eq!(
+            eval("{{ printer.min_i is divisibleby(-1) }}", min_vars.clone()).unwrap(),
+            "True"
+        );
+        assert_eq!(
+            eval("{{ range(0, 10, printer.max_i)|length }}", min_vars.clone()).unwrap(),
+            "1"
+        );
+        assert_eq!(
+            eval("{{ [1,2,3][::printer.max_i]|length }}", min_vars.clone()).unwrap(),
+            "1"
+        );
+        assert_eq!(
+            eval("{{ [1,2,3][::-printer.max_i]|length }}", min_vars).unwrap(),
+            "1"
+        );
+
+        // Bug #11 regressions: list.pop(out_of_range) errors, str.split("") errors
+        assert!(eval("{% set xs = [1, 2] %}{{ xs.pop(99) }}", json!({})).is_err());
+        assert!(eval("{% set xs = [1, 2] %}{{ xs.pop(-5) }}", json!({})).is_err());
+        assert_eq!(
+            eval("{% set xs = [10, 20, 30] %}{{ xs.pop(1) }}-{{ xs.pop() }}-{{ xs|length }}", json!({})).unwrap(),
+            "20-30-1"
+        );
+        assert!(eval("{{ 'abc'.split('') }}", json!({})).is_err());
+        assert_eq!(eval("{{ 'a,b,c'.split(',', 1)|join('|') }}", json!({})).unwrap(), "a|b,c");
+        assert_eq!(eval("{{ '  a   b  c '.split(None, 1)|join('|') }}", json!({})).unwrap(), "a|b  c ");
+
+        // Rich Jinja2 filters, tests, methods, slicing, loops, formatting, and namespace
+        let data = json!({
+            "nums": [3, -1, 4, 1, 5, 9],
+            "text": "  Hello World  ",
+            "d": { "a": 1, "b": 2 }
+        });
+        assert_eq!(
+            eval(
+                "{{ (-7.5)|abs }}|{{ 3.14159|round(2) }}|{{ printer.nums|min }}|{{ printer.nums|max }}|{{ printer.nums|sum }}|{{ printer.nums|first }}|{{ printer.nums|last }}",
+                data.clone()
+            ).unwrap(),
+            "7.5|3.14|-1|9|21|3|9"
+        );
+        assert_eq!(
+            eval(
+                "{{ printer.text|trim|lower }}|{{ printer.text|trim|upper }}|{{ 'ababa'|replace('a', 'x', 2) }}|{{ 'hello'.startswith('he') }}|{{ 'hello'.endswith('lo') }}|{{ '1234'.isdigit() }}|{{ 'hello'.find('ll') }}",
+                data.clone()
+            ).unwrap(),
+            "hello world|HELLO WORLD|xbxba|True|True|True|2"
+        );
+        assert_eq!(
+            eval(
+                "{{ '%.2f:%04d:%s' % (3.5, 42, 'ok') }}|{{ '{0}-{k}'.format('hi', k=9) }}|{{ 'yes' if 2 > 1 else 'no' }}",
+                data.clone()
+            ).unwrap(),
+            "3.50:0042:ok|hi-9|yes"
+        );
+        assert_eq!(
+            eval(
+                "{% set ns = namespace(acc='') %}{% for x in [10, 20, 30] %}{% set ns.acc = ns.acc ~ loop.index0 ~ ':' ~ x ~ (',' if not loop.last else '') %}{% endfor %}{{ ns.acc }}",
+                data.clone()
+            ).unwrap(),
+            "0:10,1:20,2:30"
+        );
+        assert_eq!(
+            eval(
+                "{% set d = printer.d.copy() %}{% set _ = d.update(c=3) %}{{ d.get('c', 0) }}|{{ d.keys()|join(',') }}|{{ d.values()|sum }}|{{ 'a' in d }}|{{ 'z' not in d }}",
+                data
+            ).unwrap(),
+            "3|a,b,c|6|True|True"
+        );
+        assert_eq!(
+            eval(
+                "{{ none is none }}|{{ missing is undefined }}|{{ 4 is even }}|{{ 5 is odd }}|{{ 12 is divisibleby(4) }}|{{ 'x' is string }}|{{ 3.5 is float }}|{{ 3 is integer }}|{{ true is boolean }}",
+                json!({})
+            ).unwrap(),
+            "True|True|True|True|True|True|True|True|True"
+        );
+        // Division by zero & unknown filter/test errors
+        assert!(eval("{{ 1 / 0 }}", json!({})).is_err());
+        assert!(eval("{{ 1 // 0 }}", json!({})).is_err());
+        assert!(eval("{{ 1 % 0 }}", json!({})).is_err());
+        assert!(eval("{{ range(0, 5, 0) }}", json!({})).is_err());
     }
 }

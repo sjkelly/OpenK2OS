@@ -1028,6 +1028,32 @@ impl BedMesh {
         if profile.x_count < 2 || profile.y_count < 2 {
             return Err(McuError::ConfigError("bed_mesh requires at least 2x2 points".into()));
         }
+        let expected_pts = profile.x_count.saturating_mul(profile.y_count);
+        if profile.probed_matrix.len() != expected_pts {
+            return Err(McuError::ConfigError(format!(
+                "bed_mesh probed_matrix length {} does not match {}x{} ({})",
+                profile.probed_matrix.len(),
+                profile.x_count,
+                profile.y_count,
+                expected_pts
+            )));
+        }
+        if !profile.mesh_x_min.is_finite()
+            || !profile.mesh_x_max.is_finite()
+            || !profile.mesh_y_min.is_finite()
+            || !profile.mesh_y_max.is_finite()
+            || profile.mesh_x_max <= profile.mesh_x_min
+            || profile.mesh_y_max <= profile.mesh_y_min
+        {
+            return Err(McuError::ConfigError(
+                "bed_mesh requires finite bounds with mesh_max > mesh_min".into(),
+            ));
+        }
+        if !profile.probed_matrix.iter().all(|z| z.is_finite()) {
+            return Err(McuError::ConfigError(
+                "bed_mesh probed_matrix contains non-finite Z values".into(),
+            ));
+        }
         let gx = (profile.x_count - 1) * x_mult + 1;
         let gy = (profile.y_count - 1) * y_mult + 1;
         let x_dist = (profile.mesh_x_max - profile.mesh_x_min) / ((gx - 1) as f64);
@@ -2578,26 +2604,65 @@ impl Toolhead {
         speed: f64,
         accel: f64,
     ) -> Result<(), McuError> {
-        if dist == 0.0 || speed <= 0.0 {
+        if !dist.is_finite() || !speed.is_finite() || !accel.is_finite() {
+            return Err(McuError::ConfigError(
+                "FORCE_MOVE parameters must be finite".into(),
+            ));
+        }
+        if speed <= 0.0 {
+            return Err(McuError::ConfigError(
+                "FORCE_MOVE VELOCITY must be > 0".into(),
+            ));
+        }
+        if accel < 0.0 {
+            return Err(McuError::ConfigError(
+                "FORCE_MOVE ACCEL must be >= 0".into(),
+            ));
+        }
+        if dist == 0.0 {
             return Ok(());
         }
+        enum ForceTarget {
+            Kin(usize),
+            Extruder,
+        }
+        let target = if let Some(idx) = self.steppers.iter().position(|s| s.name == stepper_name) {
+            ForceTarget::Kin(idx)
+        } else if self
+            .extruder_stepper
+            .as_ref()
+            .is_some_and(|es| es.name == stepper_name || stepper_name == "extruder")
+        {
+            ForceTarget::Extruder
+        } else {
+            return Err(McuError::ConfigError(format!(
+                "Unknown stepper '{stepper_name}'"
+            )));
+        };
+
         self.flush_step_generation()?;
         let pt = self.get_last_move_time()?;
         self.stepper_enable
             .set_motors_enable(&[stepper_name.to_string()], pt, true)?;
 
-        let s_idx = self
-            .steppers
-            .iter()
-            .position(|s| s.name == stepper_name)
-            .ok_or_else(|| McuError::ConfigError(format!("Unknown stepper '{stepper_name}'")))?;
-
         let (axis_r, accel_t, cruise_t, cruise_v) = calc_force_move_time(dist, speed, accel);
         let total_t = accel_t + cruise_t + accel_t;
 
-        let prev_sk = self.steppers[s_idx].swap_kinematics(self.force_sk);
-        let prev_tq = self.steppers[s_idx].set_trapq(self.force_trapq);
-        self.steppers[s_idx].set_position(0.0, 0.0, 0.0);
+        let (prev_sk, prev_tq) = match target {
+            ForceTarget::Kin(s_idx) => {
+                let prev_sk = self.steppers[s_idx].swap_kinematics(self.force_sk);
+                let prev_tq = self.steppers[s_idx].set_trapq(self.force_trapq);
+                self.steppers[s_idx].set_position(0.0, 0.0, 0.0);
+                (prev_sk, prev_tq)
+            }
+            ForceTarget::Extruder => {
+                let es = self.extruder_stepper.as_mut().unwrap();
+                let prev_sk = es.swap_kinematics(self.force_sk);
+                let prev_tq = es.set_trapq(self.force_trapq);
+                es.set_position(0.0, 0.0, 0.0);
+                (prev_sk, prev_tq)
+            }
+        };
 
         unsafe {
             trapq_append(
@@ -2618,15 +2683,26 @@ impl Toolhead {
             );
         }
         self.note_mcu_movequeue_activity(pt + total_t);
-        self.dwell(total_t)?;
-        self.flush_step_generation()?;
+        let run_res = self
+            .dwell(total_t)
+            .and_then(|_| self.flush_step_generation());
 
-        self.steppers[s_idx].set_trapq(prev_tq);
-        self.steppers[s_idx].swap_kinematics(prev_sk);
+        // Always restore original kinematics & trapq and wipe force_trapq even on error.
+        match target {
+            ForceTarget::Kin(s_idx) => {
+                self.steppers[s_idx].set_trapq(prev_tq);
+                self.steppers[s_idx].swap_kinematics(prev_sk);
+            }
+            ForceTarget::Extruder => {
+                let es = self.extruder_stepper.as_mut().unwrap();
+                es.set_trapq(prev_tq);
+                es.swap_kinematics(prev_sk);
+            }
+        }
         unsafe {
             trapq_finalize_moves(self.force_trapq, f64::MAX, f64::MAX);
         }
-        Ok(())
+        run_res
     }
 
     /// Non-destructive `force_stop_homing` hook (`0009-webhooks-force-stop-homing.patch`).
@@ -4128,9 +4204,9 @@ impl ScrewsTiltAdjust {
                 } else {
                     "CW"
                 };
-                let abs_adj = adj.abs();
-                let full_turns = abs_adj.trunc() as u32;
-                let minutes = ((abs_adj - (full_turns as f64)) * 60.0).round() as u32;
+                let total_minutes = (adj.abs() * 60.0).round() as u32;
+                let full_turns = total_minutes / 60;
+                let minutes = total_minutes % 60;
                 ScrewAdjustment {
                     name: name.clone(),
                     coord,
@@ -4211,5 +4287,115 @@ mod tests {
         assert_eq!(res[1].adjust, "00:30");
         assert_eq!(res[2].sign, "CCW");
         assert_eq!(res[2].adjust, "01:00");
+    }
+
+    #[test]
+    fn test_bed_mesh_validation_fade_screws_rounding_and_all_shapers() {
+        // 1. Bug #7 regression: BedMesh::load_profile rejects mismatched matrix length, bad bounds, NaN
+        let mut bm = BedMesh::default();
+        let mut bad_len = BedMeshProfile {
+            name: "bad_len".into(),
+            probed_matrix: vec![0.1, 0.2, 0.3], // 3 != 2*2
+            x_count: 2,
+            y_count: 2,
+            x_pps: 2,
+            y_pps: 2,
+            mesh_x_min: 10.0,
+            mesh_x_max: 200.0,
+            mesh_y_min: 10.0,
+            mesh_y_max: 200.0,
+            algo: MeshAlgorithm::Lagrange,
+            tension: 0.2,
+        };
+        assert!(bm.load_profile(bad_len.clone()).is_err());
+
+        bad_len.probed_matrix = vec![0.1, 0.2, 0.3, 0.4];
+        bad_len.mesh_x_max = 10.0; // max == min
+        assert!(bm.load_profile(bad_len.clone()).is_err());
+
+        bad_len.mesh_x_max = 200.0;
+        bad_len.probed_matrix[2] = f64::NAN;
+        assert!(bm.load_profile(bad_len.clone()).is_err());
+
+        // Valid 3x3 Bicubic profile loads cleanly and evaluates fade_start..fade_end
+        let good = BedMeshProfile {
+            name: "good".into(),
+            probed_matrix: vec![
+                0.20, 0.20, 0.20,
+                0.20, 0.40, 0.20,
+                0.20, 0.20, 0.20,
+            ],
+            x_count: 3,
+            y_count: 3,
+            x_pps: 2,
+            y_pps: 2,
+            mesh_x_min: 0.0,
+            mesh_x_max: 200.0,
+            mesh_y_min: 0.0,
+            mesh_y_max: 200.0,
+            algo: MeshAlgorithm::Bicubic,
+            tension: 0.2,
+        };
+        bm.fade_start = 1.0;
+        bm.fade_end = 10.0;
+        bm.load_profile(good).unwrap();
+        assert!((bm.calc_z(100.0, 100.0) - 0.40).abs() < 1e-6);
+        assert!((bm.calc_z(0.0, 0.0) - 0.20).abs() < 1e-6);
+
+        // 2. Bug #10 regression: ScrewsTiltAdjust rounding 0.995 turns -> "01:00" (NOT "00:60"!)
+        assert!(ScrewsTiltAdjust::new(
+            vec![([10.0, 10.0], "s1".into()), ([200.0, 10.0], "s2".into())],
+            ScrewThread::CwM4,
+        )
+        .is_err());
+        let mut sta = ScrewsTiltAdjust::new(
+            vec![
+                ([10.0, 10.0], "base".into()),
+                ([200.0, 10.0], "near_full_turn".into()),
+                ([10.0, 200.0], "back_left".into()),
+            ],
+            ScrewThread::CwM4, // pitch 0.7 mm
+        )
+        .unwrap();
+        // diff = 0.7 * 0.995 = 0.6965 -> 0.995 turns -> 59.7 minutes -> rounds to 60 min -> "01:00"
+        let res = sta.calculate(&[1.0, 1.0 - 0.6965, 1.0], None, None).unwrap();
+        assert_eq!(res[1].adjust, "01:00", "must carry 60 minutes into 01:00");
+
+        // Explicit CW/CCW direction selection + max_deviation error + length mismatch error
+        let res_cw = sta.calculate(&[0.5, 1.2, 0.8], Some("CW"), None).unwrap();
+        assert!(res_cw[1].is_base);
+        let res_ccw = sta.calculate(&[0.5, 1.2, 0.8], Some("CCW"), None).unwrap();
+        assert!(res_ccw[0].is_base);
+        assert!(sta.calculate(&[0.5, 1.2, 0.8], Some("INVALID"), None).is_err());
+        assert!(sta.calculate(&[0.5, 1.2], None, None).is_err());
+        assert!(sta.calculate(&[0.5, 1.2, 0.8], None, Some(0.2)).is_err());
+
+        // 3. Exercise all 6 InputShaper types (Zv, Mzv, Zvd, Ei, TwoHumpEi, ThreeHumpEi)
+        for st in [
+            ShaperType::Zv,
+            ShaperType::Mzv,
+            ShaperType::Zvd,
+            ShaperType::Ei,
+            ShaperType::TwoHumpEi,
+            ShaperType::ThreeHumpEi,
+        ] {
+            let (a, t) = st.compute_pulses(50.0, 0.1);
+            assert!(a.len() >= 2 && a.len() == t.len());
+            assert!(a.iter().all(|&x| x > 0.0));
+            assert!(t.windows(2).all(|w| w[1] > w[0]));
+        }
+        assert!(ShaperType::None.compute_pulses(50.0, 0.1).0.is_empty());
+
+        // 4. GcodeArcs XY/XZ/YZ planning
+        let mut arcs = GcodeArcs::default();
+        arcs.set_plane_gcode(17).unwrap();
+        assert!(arcs.set_plane_gcode(20).is_err());
+        let wps = arcs
+            .plan_arc([10.0, 0.0, 0.2, 0.0], [0.0, 10.0, 0.2], [-10.0, 0.0], false, 1, Some(1.0), false)
+            .unwrap();
+        assert!(wps.len() >= 10);
+        assert!((wps.last().unwrap()[0] - 0.0).abs() < 1e-9);
+        assert!((wps.last().unwrap()[1] - 10.0).abs() < 1e-9);
+        assert!((wps.last().unwrap()[3] - 1.0).abs() < 1e-9);
     }
 }

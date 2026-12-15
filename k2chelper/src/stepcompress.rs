@@ -1114,4 +1114,66 @@ mod tests {
         assert!(sc.history.is_empty());
         assert_eq!(sc.history.capacity(), cap_before);
     }
+
+    #[test]
+    fn test_check_line_errors_and_find_past_position_accel_decel_reverse() {
+        let mut sc = StepCompress::new();
+        sc.fill(9, 200, TAG_QUEUE_STEP, TAG_SET_DIR);
+        sc.set_time(0.0, FREQ);
+        assert_eq!(sc.reset(10_000), 0);
+
+        // Exercise `check_line` error guards directly
+        assert_eq!(
+            sc.check_line(StepMove {
+                interval: 1000,
+                count: 0,
+                add: 0
+            }),
+            ERROR_RET
+        );
+        assert_eq!(
+            sc.check_line(StepMove {
+                interval: 0x8000_0000,
+                count: 1,
+                add: 0
+            }),
+            ERROR_RET
+        );
+
+        // Generate an accelerating (+dir) sequence followed by a decelerating (-dir) sequence
+        // and verify `find_past_position` matches exact step count at every clock along the way!
+        let mut exact_clocks: alloc::vec::Vec<(u64, i64)> = alloc::vec::Vec::new();
+        let mut cur_t = 10_000.0 / FREQ;
+        let mut pos = 0i64;
+        // 40 accelerating forward steps (interval shrinking from 500 us down to 110 us)
+        for i in 0..40 {
+            let dt = 0.000_500 - (i as f64) * 0.000_010;
+            cur_t += dt;
+            assert_eq!(sc.append(1, 0.0, cur_t), 0);
+            pos += 1;
+            exact_clocks.push(((cur_t * FREQ + 0.5) as u64, pos));
+        }
+        // 40 decelerating reverse steps (interval growing from 150 us up to 540 us)
+        for i in 0..40 {
+            let dt = 0.000_150 + (i as f64) * 0.000_010;
+            cur_t += dt;
+            assert_eq!(sc.append(0, 0.0, cur_t), 0);
+            pos -= 1;
+            exact_clocks.push(((cur_t * FREQ + 0.5) as u64, pos));
+        }
+        assert_eq!(sc.flush(u64::MAX), 0);
+
+        // Before first step -> position 0
+        assert_eq!(sc.find_past_position(10_000), 0);
+        // After all steps -> final position 0 (40 - 40)
+        assert_eq!(sc.find_past_position(u64::MAX), 0);
+        // Every interior step clock lands within +-1 step of the uncompressed ideal time (due to max_error)
+        for &(clk, expected_pos) in &exact_clocks {
+            let got = sc.find_past_position(clk);
+            assert!(
+                (got - expected_pos).abs() <= 1,
+                "find_past_position({clk}) = {got}, expected {expected_pos}"
+            );
+        }
+    }
 }

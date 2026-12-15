@@ -1061,4 +1061,47 @@ mod tests {
             c_pt = next_pt;
         }
     }
+
+    #[test]
+    fn test_scurve_zero_jerk_tight_boundary_and_degenerate_cases() {
+        // Degenerate zero-distance / zero-accel / zero-velocity returns 0 segments
+        assert_eq!(build_master_scurve(0.0, 0.0, 100.0, 0.0, 5000.0, 50000.0).1, 0);
+        assert_eq!(build_master_scurve(10.0, 0.0, 100.0, 0.0, 0.0, 50000.0).1, 0);
+        assert_eq!(build_master_scurve(10.0, 0.0, 0.0, 0.0, 5000.0, 50000.0).1, 0);
+
+        // Pure trapezoidal fallback (`jerk == 0.0`) with accel + cruise + decel
+        let (trap, t_cnt) = build_master_scurve(50.0, 10.0, 200.0, 20.0, 5000.0, 0.0);
+        assert_eq!(t_cnt, 3);
+        let d_sum: f64 = trap[..t_cnt].iter().map(|s| s.s1 - s.s0).sum();
+        assert!((d_sum - 50.0).abs() < 1e-9);
+        assert!((trap[t_cnt - 1].s1 - 50.0).abs() < 1e-12);
+        for s in &trap[..t_cnt] {
+            assert_eq!(s.c3, 0.0);
+        }
+
+        // Tight boundary fallback (`d_min > dist`): test all 3 effective-jerk regimes:
+        // 1) t_avail <= t_min_trap (falls back to trapezoidal ramp)
+        let (tb1, n1) = build_master_scurve(0.5, 0.0, 100.0, 100.0, 10_000.0, 20_000.0);
+        assert!(n1 >= 1);
+        assert!((tb1[n1 - 1].s1 - 0.5).abs() < 1e-9);
+
+        // 2) t_min_trap < t_avail < 2*t_min_trap (clamped accel + raised jerk)
+        // v0=0, v1=100, a=5000 -> t_min_trap=0.02s; need t_avail=0.03s -> dist = 0.5*(100)*0.03 = 1.5
+        // With low jerk=10000, d_min > 1.5 -> triggers `eff_jerk = accel / tj`
+        let (tb2, n2) = build_master_scurve(1.5, 0.0, 100.0, 100.0, 5000.0, 10_000.0);
+        assert!(n2 >= 1);
+        assert!((tb2[n2 - 1].s1 - 1.5).abs() < 1e-9);
+
+        // 3) t_avail >= 2*t_min_trap (triangular accel profile with raised jerk)
+        // t_avail = 0.05s -> dist = 2.5, with very low jerk=1000 -> triggers `eff_jerk = dv / tj^2`
+        let (tb3, n3) = build_master_scurve(2.5, 0.0, 100.0, 100.0, 5000.0, 1_000.0);
+        assert!(n3 >= 1);
+        assert!((tb3[n3 - 1].s1 - 2.5).abs() < 1e-9);
+
+        // Ultra-tiny constant-speed degenerate move (`d_cruise <= 1e-13`)
+        let (tiny, nt) = build_master_scurve(1.0e-14, 50.0, 50.0, 50.0, 5000.0, 50_000.0);
+        assert_eq!(nt, 1);
+        assert!((tiny[0].s1 - 1.0e-14).abs() < 1e-24);
+        assert!((tiny[0].c1 - 50.0).abs() < 1e-12);
+    }
 }

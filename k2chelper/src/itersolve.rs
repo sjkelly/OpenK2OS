@@ -1855,4 +1855,160 @@ mod tests {
     fn libm_sin_approx(x: f64) -> f64 {
         x.sin()
     }
+
+    #[test]
+    fn test_all_monomorphized_kinematics_trap_cubic_and_cffi_guards() {
+        unsafe {
+            // CFFI null safety guards
+            let mut dummy_sc = StepCompress::new(0);
+            assert_eq!(itersolve_generate_steps(core::ptr::null_mut(), &mut dummy_sc, 1.0), 0);
+            assert_eq!(itersolve_check_active(core::ptr::null_mut(), 1.0), 0.0);
+            assert_eq!(itersolve_is_active_axis(core::ptr::null_mut(), b'x' as c_char), 0);
+
+            // Build both a pure trapezoidal TrapQ and a cubic S-curve TrapQ with an inactive gap
+            // between two active moves to exercise pre/post active windows and all monomorphized evals.
+            let tq_trap = trapq_alloc();
+            trapq_append(tq_trap, 1.0, 0.05, 0.10, 0.05, 0.0, 0.0, 0.0, 0.6, 0.8, 0.0, 0.0, 50.0, 1000.0);
+            // Move 1 total distance = 1.25 + 5.0 + 1.25 = 7.5 mm -> end pos = (4.5, 6.0, 0.0)
+            // Z-only move in the middle (inactive for X/Y): distance = 0.1 + 0.6 + 0.1 = 0.8 mm
+            trapq_append(tq_trap, 1.25, 0.02, 0.06, 0.02, 4.5, 6.0, 0.0, 0.0, 0.0, 1.0, 0.0, 10.0, 500.0);
+            // Second XY move after gap returning to (0.0, 0.0, 0.8)
+            trapq_append(tq_trap, 1.50, 0.05, 0.10, 0.05, 4.5, 6.0, 0.8, -0.6, -0.8, 0.0, 0.0, 50.0, 1000.0);
+
+            let tq_cubic = trapq_alloc();
+            let segs = [
+                MoveSeg {
+                    print_time: 1.0,
+                    move_t: 0.10,
+                    c1: 0.0,
+                    c2: 100.0,
+                    c3: 500.0,
+                    start_pos: Coord::new(0.0, 0.0, 0.0),
+                    axes_r: Coord::new(0.6, 0.8, 0.0),
+                },
+                MoveSeg {
+                    print_time: 1.15,
+                    move_t: 0.10,
+                    c1: 5.0,
+                    c2: 0.0,
+                    c3: 0.0,
+                    start_pos: Coord::new(0.9, 1.2, 0.0),
+                    axes_r: Coord::new(0.0, 0.0, 1.0),
+                },
+                MoveSeg {
+                    print_time: 1.30,
+                    move_t: 0.10,
+                    c1: 20.0,
+                    c2: -50.0,
+                    c3: -200.0,
+                    start_pos: Coord::new(0.9, 1.2, 0.5),
+                    axes_r: Coord::new(-0.6, -0.8, 0.0),
+                },
+            ];
+            crate::trapq_append_segs(tq_cubic, segs.as_ptr(), segs.len() as core::ffi::c_int);
+
+            let assert_steps_match = |a: &[RecordedStep], b: &[RecordedStep], label: &str| {
+                assert_eq!(a.len(), b.len(), "{label}: step count mismatch ({} vs {})", a.len(), b.len());
+                for (i, (sa, sb)) in a.iter().zip(b.iter()).enumerate() {
+                    assert_eq!(sa.sdir, sb.sdir, "{label}: sdir mismatch at step {i}");
+                    let ta = sa.print_time + sa.step_time;
+                    let tb = sb.print_time + sb.step_time;
+                    assert!(
+                        (ta - tb).abs() <= 2.0e-9,
+                        "{label}: step {i} time mismatch: {ta} vs {tb} (diff={})",
+                        (ta - tb).abs()
+                    );
+                }
+            };
+
+            // Test Cartesian X, Y, Z and CoreXY +, - against GeneralEval on both trap & cubic queues
+            let axes_cart = [b'x', b'y', b'z'];
+            for &ax in &axes_cart {
+                for &(tq, t_end) in &[(tq_trap, 2.0), (tq_cubic, 1.6)] {
+                    let sk = cartesian_stepper_alloc(ax as c_char);
+                    assert_eq!(itersolve_is_active_axis(sk, ax as c_char), 1);
+                    itersolve_set_trapq(sk, tq, 0.01);
+                    itersolve_set_position(sk, 0.0, 0.0, 0.0);
+                    assert!(itersolve_check_active(sk, 1.05) >= 0.0);
+                    let mut sc_fast = StepCompress::new(0);
+                    assert_eq!(itersolve_generate_steps(sk, &mut sc_fast, t_end), 0);
+                    assert!(!sc_fast.steps.is_empty(), "axis {} generated 0 steps", ax as char);
+
+                    // Compare against GeneralEval
+                    itersolve_set_position(sk, 0.0, 0.0, 0.0);
+                    (*sk).last_flush_time = 0.0;
+                    (*sk).last_move_time = 0.0;
+                    let mut sc_gen = StepCompress::new(0);
+                    assert_eq!(generate_steps_with(&mut *sk, &mut sc_gen, &*tq, 0.0, t_end, GeneralEval), 0);
+                    assert_steps_match(&sc_fast.steps, &sc_gen.steps, "Cartesian");
+
+                    // Now wrap in InputShaper on that axis and compare fast ShapedCartesian vs GeneralEval
+                    let is_sk = input_shaper_alloc();
+                    input_shaper_set_sk(is_sk, sk);
+                    let a = [0.25, 0.50, 0.25];
+                    let t = [-0.010, 0.0, 0.010];
+                    input_shaper_set_shaper_params(is_sk, ax as c_char, 3, a.as_ptr(), t.as_ptr());
+                    itersolve_set_trapq(is_sk, tq, 0.01);
+                    itersolve_set_position(is_sk, 0.0, 0.0, 0.0);
+                    let mut sc_is_fast = StepCompress::new(0);
+                    assert_eq!(itersolve_generate_steps(is_sk, &mut sc_is_fast, t_end), 0);
+
+                    itersolve_set_position(is_sk, 0.0, 0.0, 0.0);
+                    (*is_sk).last_flush_time = 0.0;
+                    (*is_sk).last_move_time = 0.0;
+                    let mut sc_is_gen = StepCompress::new(0);
+                    assert_eq!(generate_steps_with(&mut *is_sk, &mut sc_is_gen, &*tq, 0.0, t_end, GeneralEval), 0);
+                    assert_steps_match(&sc_is_fast.steps, &sc_is_gen.steps, "ShapedCartesian");
+
+                    free(is_sk as *mut core::ffi::c_void);
+                    free(sk as *mut core::ffi::c_void);
+                }
+            }
+
+            // Test CoreXY `+` and `-` (both raw and shaped) on both trap and cubic queues
+            for &ty in &[b'+', b'-'] {
+                for &(tq, t_end) in &[(tq_trap, 2.0), (tq_cubic, 1.6)] {
+                    let sk = corexy_stepper_alloc(ty as c_char);
+                    assert_eq!(itersolve_is_active_axis(sk, b'x' as c_char), 1);
+                    assert_eq!(itersolve_is_active_axis(sk, b'y' as c_char), 1);
+                    assert_eq!(itersolve_is_active_axis(sk, b'z' as c_char), 0);
+                    itersolve_set_trapq(sk, tq, 0.0125);
+                    itersolve_set_position(sk, 0.0, 0.0, 0.0);
+                    let mut sc_fast = StepCompress::new(0);
+                    assert_eq!(itersolve_generate_steps(sk, &mut sc_fast, t_end), 0);
+
+                    itersolve_set_position(sk, 0.0, 0.0, 0.0);
+                    (*sk).last_flush_time = 0.0;
+                    (*sk).last_move_time = 0.0;
+                    let mut sc_gen = StepCompress::new(0);
+                    assert_eq!(generate_steps_with(&mut *sk, &mut sc_gen, &*tq, 0.0, t_end, GeneralEval), 0);
+                    assert_steps_match(&sc_fast.steps, &sc_gen.steps, "CoreXY");
+
+                    let is_sk = input_shaper_alloc();
+                    input_shaper_set_sk(is_sk, sk);
+                    let a = [0.5, 0.5];
+                    let t = [-0.008, 0.008];
+                    input_shaper_set_shaper_params(is_sk, b'x' as c_char, 2, a.as_ptr(), t.as_ptr());
+                    input_shaper_set_shaper_params(is_sk, b'y' as c_char, 2, a.as_ptr(), t.as_ptr());
+                    itersolve_set_trapq(is_sk, tq, 0.0125);
+                    itersolve_set_position(is_sk, 0.0, 0.0, 0.0);
+                    let mut sc_is_fast = StepCompress::new(0);
+                    assert_eq!(itersolve_generate_steps(is_sk, &mut sc_is_fast, t_end), 0);
+
+                    itersolve_set_position(is_sk, 0.0, 0.0, 0.0);
+                    (*is_sk).last_flush_time = 0.0;
+                    (*is_sk).last_move_time = 0.0;
+                    let mut sc_is_gen = StepCompress::new(0);
+                    assert_eq!(generate_steps_with(&mut *is_sk, &mut sc_is_gen, &*tq, 0.0, t_end, GeneralEval), 0);
+                    assert_steps_match(&sc_is_fast.steps, &sc_is_gen.steps, "ShapedCoreXY");
+
+                    free(is_sk as *mut core::ffi::c_void);
+                    free(sk as *mut core::ffi::c_void);
+                }
+            }
+
+            trapq_free(tq_trap);
+            trapq_free(tq_cubic);
+        }
+    }
 }

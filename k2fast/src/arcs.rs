@@ -289,4 +289,73 @@ mod tests {
         assert!(n2 > n1);
         assert_eq!(out2[((n2 as usize) - 1) * 4 + 2], 1.0);
     }
+
+    #[test]
+    fn test_xz_yz_planes_absolute_e_undersized_buf_and_error_guards() {
+        let cur = [10.0, 20.0, 5.0, 100.0];
+        let tgt_xz = [20.0, 22.0, 5.0]; // semicircle in XZ, center at (15, 5), helical Y: 20 -> 22
+        let ofs_xz = [5.0, 0.0];
+        let mut out = vec![0.0f64; 256 * 4];
+        let mut has_e = 0i32;
+
+        // Error guards
+        assert_eq!(k2fast_plan_arc(core::ptr::null(), tgt_xz.as_ptr(), ofs_xz.as_ptr(), 0, 0, 1, 0, 0.0, 0, 0.5, 0.0, out.as_mut_ptr(), 256, core::ptr::null_mut()), -1);
+        assert_eq!(k2fast_plan_arc(cur.as_ptr(), tgt_xz.as_ptr(), ofs_xz.as_ptr(), 9, 0, 1, 0, 0.0, 0, 0.5, 0.0, out.as_mut_ptr(), 256, core::ptr::null_mut()), -1);
+        assert_eq!(k2fast_plan_arc(cur.as_ptr(), tgt_xz.as_ptr(), [0.0, 0.0].as_ptr(), 0, 0, 1, 0, 0.0, 0, 0.5, 0.0, out.as_mut_ptr(), 256, core::ptr::null_mut()), -1);
+        assert_eq!(k2fast_plan_arc(cur.as_ptr(), tgt_xz.as_ptr(), ofs_xz.as_ptr(), 0, 0, 1, 0, 0.0, 0, 0.0, 0.0, out.as_mut_ptr(), 256, core::ptr::null_mut()), -1);
+        assert_eq!(k2fast_plan_arc(cur.as_ptr(), tgt_xz.as_ptr(), ofs_xz.as_ptr(), 0, 0, 1, 0, 0.0, 0, 0.5, -0.1, out.as_mut_ptr(), 256, core::ptr::null_mut()), -1);
+
+        // XZ plane with M82 absolute E (100.0 -> 104.0)
+        let n_xz = k2fast_plan_arc(
+            cur.as_ptr(),
+            tgt_xz.as_ptr(),
+            ofs_xz.as_ptr(),
+            K2FAST_ARC_PLANE_XZ,
+            1,
+            1,
+            1,
+            104.0,
+            1,
+            0.5,
+            0.0,
+            out.as_mut_ptr(),
+            256,
+            &mut has_e,
+        );
+        assert!(n_xz > 10);
+        assert_eq!(has_e, 1);
+        let last_xz = &out[((n_xz as usize) - 1) * 4..];
+        assert_eq!(last_xz[0], 20.0);
+        assert_eq!(last_xz[1], 22.0);
+        assert_eq!(last_xz[2], 5.0);
+        assert!((last_xz[3] - 104.0).abs() < 1e-12);
+        // Verify radius = 5.0 on every XZ point
+        for k in 0..(n_xz as usize) {
+            let r = m_hypot(out[k * 4] - 15.0, out[k * 4 + 2] - 5.0);
+            assert!((r - 5.0).abs() < 1e-9, "XZ radius drift at {k}: {r}");
+        }
+
+        // YZ plane CCW with p_turns = 2 and undersized buffer (returns required count without overflow)
+        let tgt_yz = [12.0, 20.0, 15.0]; // semicircle in YZ, center at (Y=20, Z=10), helical X: 10 -> 12
+        let ofs_yz = [0.0, 5.0];
+        let mut tiny = [0.0f64; 2 * 4];
+        let req = k2fast_plan_arc(
+            cur.as_ptr(),
+            tgt_yz.as_ptr(),
+            ofs_yz.as_ptr(),
+            K2FAST_ARC_PLANE_YZ,
+            0,
+            2,
+            0,
+            0.0,
+            0,
+            1.0,
+            0.0,
+            tiny.as_mut_ptr(),
+            2,
+            &mut has_e,
+        );
+        assert!(req > 20);
+        assert_eq!(has_e, 0);
+    }
 }

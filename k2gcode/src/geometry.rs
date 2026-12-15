@@ -471,3 +471,72 @@ pub fn simplify_closed_hull(hull: &[[f64; 2]], epsilon: f64) -> Vec<[f64; 2]> {
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_format_coord_and_geometry_arcs_pruning_and_collinear_fallback() {
+        let mut s = String::new();
+        format_coord_json(-0.0001, &mut s);
+        assert_eq!(s, "0.0");
+        s.clear();
+        format_coord_json(-12.5, &mut s);
+        assert_eq!(s, "-12.5");
+        s.clear();
+        format_coord_json(3.25, &mut s);
+        assert_eq!(s, "3.25");
+        s.clear();
+        format_coord_json(1.125, &mut s);
+        assert_eq!(s, "1.125");
+        s.clear();
+        format_coord_fixed3(-0.0, &mut s);
+        assert_eq!(s, "0.000");
+
+        // Full circle arc in GeometryTracker catches all 4 cardinal extrema
+        let mut g = GeometryTracker::new();
+        g.add_point(f64::NAN, 0.0); // ignored
+        g.add_arc(10.0, 0.0, 10.0, 0.0, false, Some(-10.0), Some(0.0), None);
+        let fin = g.finalize().expect("circle geometry");
+        assert!((fin.min_x - (-10.0)).abs() < 1e-6);
+        assert!((fin.max_x - 10.0).abs() < 1e-6);
+        assert!((fin.min_y - (-10.0)).abs() < 1e-6);
+        assert!((fin.max_y - 10.0).abs() < 1e-6);
+        assert!(fin.polygon.len() >= 4);
+
+        // R-parameter major CCW arc (R < 0) from (10,0) to (0,10) is centered at (10,10)
+        // and sweeps 270 deg CCW through (20, 10) and (10, 20)
+        let mut g_r = GeometryTracker::new();
+        g_r.add_arc(10.0, 0.0, 0.0, 10.0, false, None, None, Some(-10.0));
+        let fin_r = g_r.finalize().expect("major arc");
+        assert!((fin_r.max_x - 20.0).abs() < 1e-6 && (fin_r.max_y - 20.0).abs() < 1e-6);
+        assert!((fin_r.min_x - 0.0).abs() < 1e-6 && (fin_r.min_y - 0.0).abs() < 1e-6);
+
+        // R-parameter minor CW arc (R > 0) from (0,10) to (10,0) is centered at (0,0)
+        let mut g_cw = GeometryTracker::new();
+        g_cw.add_arc(0.0, 10.0, 10.0, 0.0, true, None, None, Some(10.0));
+        let fin_cw = g_cw.finalize().expect("cw minor arc");
+        assert!((fin_cw.min_x - 0.0).abs() < 1e-6 && (fin_cw.max_x - 10.0).abs() < 1e-6);
+        assert!((fin_cw.min_y - 0.0).abs() < 1e-6 && (fin_cw.max_y - 10.0).abs() < 1e-6);
+
+        // > 512 points triggers incremental monotone-chain pruning + merge_from
+        let mut g1 = GeometryTracker::new();
+        let mut g2 = GeometryTracker::new();
+        for k in 0..600 {
+            let ang = (k as f64) * TAU / 600.0;
+            g1.add_point(50.0 + 20.0 * ang.cos(), 50.0 + 20.0 * ang.sin());
+        }
+        g2.add_segment(100.0, 100.0, 120.0, 120.0);
+        g1.merge_from(&g2);
+        let fin_m = g1.finalize().unwrap();
+        assert!((fin_m.min_x - 30.0).abs() < 0.05);
+        assert!((fin_m.max_x - 120.0).abs() < 1e-6);
+
+        // Collinear extrusion falls back to 4-corner bounding box polygon
+        let mut col = GeometryTracker::new();
+        col.add_segment(0.0, 5.0, 20.0, 5.0);
+        let fin_c = col.finalize().unwrap();
+        assert_eq!(fin_c.polygon.len(), 4);
+    }
+}

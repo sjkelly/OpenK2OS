@@ -1303,4 +1303,49 @@ mod tests {
             trapq_free(tq);
         }
     }
+
+    #[test]
+    fn test_history_back_cursor_with_gaps_and_g92_reset_marker_and_null_guards() {
+        unsafe {
+            // Null guards
+            trapq_append(core::ptr::null_mut(), 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0);
+            trapq_append_segs(core::ptr::null_mut(), core::ptr::null(), 0);
+            trapq_finalize_moves(core::ptr::null_mut(), 1.0, 0.0);
+            trapq_set_position(core::ptr::null_mut(), 1.0, 0.0, 0.0, 0.0);
+            assert_eq!(trapq_integrate_axis_x(core::ptr::null_mut(), 0.0, 1.0, core::ptr::null_mut()), 0.0);
+
+            let tq = trapq_alloc();
+            // Pre-G92 move [1.0, 1.5]
+            trapq_append(tq, 1.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 10.0, 10.0, 0.0);
+            // G92 coordinate reset at t = 2.0 to X = 100.0
+            trapq_set_position(tq, 2.0, 100.0, 0.0, 0.0);
+            // Move [2.5, 3.0] after a 0.5s dwell gap
+            trapq_append(tq, 2.5, 0.0, 0.5, 0.0, 100.0, 0.0, 0.0, 1.0, 0.0, 0.0, 20.0, 20.0, 0.0);
+            // Another move [3.5, 4.0] after a 0.5s gap
+            trapq_append(tq, 3.5, 0.0, 0.5, 0.0, 110.0, 0.0, 0.0, 1.0, 0.0, 0.0, 20.0, 20.0, 0.0);
+            // Finalize earlier moves & gap [3.0, 3.5] into history (keep [3.5, 4.0] active)
+            trapq_finalize_moves(tq, 3.5, 0.0);
+
+            let tq_ref = &*tq;
+            let earliest = tq_ref.move_at(1);
+            let mut cursor = HistoryBackCursor::new(Some(tq_ref), earliest);
+
+            // Step 1: gap [3.0, 3.5] at stationary pos 110.0
+            let s1 = cursor.prev_seg(-0.5);
+            assert!((s1.print_time - 3.0).abs() < 1e-12 && (s1.move_t - 0.5).abs() < 1e-12);
+            assert!((s1.start_pos.x - 110.0).abs() < 1e-12);
+            // Step 2: history move [2.5, 3.0] starting at 100.0
+            let s2 = cursor.prev_seg(-1.0);
+            assert!((s2.print_time - 2.5).abs() < 1e-12 && (s2.start_pos.x - 100.0).abs() < 1e-12);
+            // Step 3: gap back to G92 reset marker at t = 2.0 (stops at marker, never crosses into pre-G92 X=0!)
+            let s3 = cursor.prev_seg(-1.5);
+            assert!((s3.print_time - 2.0).abs() < 1e-12 && (s3.start_pos.x - 100.0).abs() < 1e-12);
+            // Step 4: pre-history stationary hold stays clamped at X = 100.0 (not pre-G92 X=0!)
+            let s4 = cursor.prev_seg(-3.0);
+            assert!((s4.start_pos.x - 100.0).abs() < 1e-12);
+            assert!(!s4.is_moving());
+
+            trapq_free(tq);
+        }
+    }
 }

@@ -380,4 +380,201 @@ mod tests {
         assert!(pa_moves[1].max_start_v2 > 0.0);
         assert!(pa_moves[0].end_v > 10.0);
     }
+
+    #[test]
+    fn test_calc_junction_multi_extra_null_guards_and_reversals() {
+        let accel = 4000.0;
+        let jd = 25.0 * (m_sqrt(2.0) - 1.0) / accel;
+        let mk = |ax: [f64; 4], d: f64, spd: f64, kin: u32| -> K2FastMove {
+            K2FastMove {
+                axes_r: ax,
+                move_d: d,
+                accel,
+                junction_deviation: jd,
+                max_start_v2: 0.0,
+                max_cruise_v2: spd * spd,
+                delta_v2: 2.0 * d * accel,
+                next_junction_v2: 999_999_999.9,
+                max_mcr_start_v2: 0.0,
+                mcr_delta_v2: d * accel,
+                is_kinematic_move: kin,
+                need_calc_junction: 1,
+                ..Default::default()
+            }
+        };
+
+        let p = mk([1.0, 0.0, 0.0, 0.05], 10.0, 150.0, 1);
+        let mut c = mk([1.0, 0.0, 0.0, 0.05], 10.0, 150.0, 1);
+
+        // Null pointer guards
+        assert_eq!(
+            k2fast_calc_junction(core::ptr::null(), &mut c, core::ptr::null(), core::ptr::null(), core::ptr::null(), 0),
+            -1
+        );
+        assert_eq!(
+            k2fast_calc_junction(&p, core::ptr::null_mut(), core::ptr::null(), core::ptr::null(), core::ptr::null(), 0),
+            -1
+        );
+        assert_eq!(
+            k2fast_calc_junction(&p, &mut c, core::ptr::null(), core::ptr::null(), core::ptr::null(), 1),
+            -1
+        );
+        let icv2 = [1.0, -1.0];
+        assert_eq!(
+            k2fast_calc_junction(&p, &mut c, core::ptr::null(), core::ptr::null(), icv2.as_ptr(), 2),
+            -1
+        );
+
+        // n_extra == 0 (pure XYZ)
+        assert_eq!(
+            k2fast_calc_junction(&p, &mut c, core::ptr::null(), core::ptr::null(), core::ptr::null(), 0),
+            0
+        );
+        assert!(c.max_start_v2 > 10_000.0);
+        assert_eq!(c.need_calc_junction, 0);
+
+        // n_extra == 1 via axes_r[3] shorthand
+        let icv1 = [1.0];
+        let mut c_ext = mk([1.0, 0.0, 0.0, 0.55], 10.0, 150.0, 1);
+        assert_eq!(
+            k2fast_calc_junction(&p, &mut c_ext, core::ptr::null(), core::ptr::null(), icv1.as_ptr(), 1),
+            0
+        );
+        // diff_r = 0.5 -> ea_v = 1.0 / 0.5 = 2.0 -> max_start_v2 <= 4.0
+        assert!((c_ext.max_start_v2 - 4.0).abs() < 1e-9, "got {}", c_ext.max_start_v2);
+
+        // n_extra == 2 explicit extra arrays (second axis has DummyExtruder icv < 0)
+        let pr2 = [0.05, 0.1];
+        let cr2 = [0.15, 0.9];
+        let mut c_multi = mk([1.0, 0.0, 0.0, 0.15], 10.0, 150.0, 1);
+        assert_eq!(
+            k2fast_calc_junction(&p, &mut c_multi, pr2.as_ptr(), cr2.as_ptr(), icv2.as_ptr(), 2),
+            0
+        );
+        // First axis caps at (1.0/0.1)^2 = 100.0; second axis ignored because icv < 0
+        assert!((c_multi.max_start_v2 - 100.0).abs() < 1e-9);
+
+        // Non-kinematic with mismatched extra-axis activity returns early (max_start_v2 stays 0)
+        let p_nk = mk([0.0, 0.0, 0.0, 1.0], 2.0, 20.0, 0);
+        let mut c_nk = mk([0.0, 0.0, 0.0, 0.0], 2.0, 20.0, 0);
+        let pr_nk = [1.0, 0.0];
+        let cr_nk = [0.0, 1.0];
+        assert_eq!(
+            k2fast_calc_junction(&p_nk, &mut c_nk, pr_nk.as_ptr(), cr_nk.as_ptr(), icv2.as_ptr(), 2),
+            0
+        );
+        assert_eq!(c_nk.max_start_v2, 0.0);
+
+        // Kinematic -> non-kinematic transition leaves max_start_v2 == 0
+        let mut c_trans = mk([0.0, 0.0, 0.0, 1.0], 2.0, 20.0, 0);
+        assert_eq!(
+            k2fast_calc_junction(&p, &mut c_trans, core::ptr::null(), core::ptr::null(), icv1.as_ptr(), 1),
+            0
+        );
+        assert_eq!(c_trans.max_start_v2, 0.0);
+
+        // 180-degree full reversal (`junction_cos_theta == 1.0` -> `sin_theta_d2 == 0.0` -> `r_jd == 0`)
+        let mut c_rev = mk([-1.0, 0.0, 0.0, 0.05], 10.0, 150.0, 1);
+        assert_eq!(
+            k2fast_calc_junction(&p, &mut c_rev, core::ptr::null(), core::ptr::null(), icv1.as_ptr(), 1),
+            0
+        );
+        assert_eq!(c_rev.max_start_v2, 0.0);
+    }
+
+    #[test]
+    fn test_lazy_flush_and_packed_f64_abi_parity() {
+        assert_eq!(k2fast_lookahead_flush(core::ptr::null_mut(), 0, 0, 1.0), 0);
+        assert_eq!(k2fast_lookahead_flush(core::ptr::null_mut(), 3, 0, 1.0), -1);
+        assert_eq!(k2fast_lookahead_flush_f64(core::ptr::null_mut(), 0, 0, 1.0), 0);
+        assert_eq!(k2fast_lookahead_flush_f64(core::ptr::null_mut(), 3, 0, 1.0), -1);
+
+        let accel = 5000.0;
+        let mcr_accel = 2500.0;
+        let jd = 25.0 * (m_sqrt(2.0) - 1.0) / accel;
+        let mk_kin = |dx: f64, dy: f64, spd: f64, need_j: u32| -> K2FastMove {
+            let d = m_sqrt(dx * dx + dy * dy);
+            K2FastMove {
+                axes_r: [dx / d, dy / d, 0.0, 0.0],
+                move_d: d,
+                accel,
+                junction_deviation: jd,
+                max_start_v2: 0.0,
+                max_cruise_v2: spd * spd,
+                delta_v2: 2.0 * d * accel,
+                next_junction_v2: 999_999_999.9,
+                max_mcr_start_v2: 0.0,
+                mcr_delta_v2: 2.0 * d * mcr_accel,
+                is_kinematic_move: 1,
+                need_calc_junction: need_j,
+                ..Default::default()
+            }
+        };
+
+        // Single move under lazy=1 cannot be flushed yet (returns 0).
+        let mut single = [mk_kin(5.0, 0.0, 100.0, 0)];
+        assert_eq!(k2fast_lookahead_flush(single.as_mut_ptr(), 1, 1, 1.0), 0);
+
+        // Multi-peak sequence with sharp corner + descending short deceleration segments
+        // exercises both `lazy=1` partial flush AND `!has_cruise` propagation!
+        let template = vec![
+            mk_kin(20.0, 0.0, 200.0, 0),
+            mk_kin(0.5, 0.0, 200.0, 1),
+            mk_kin(0.5, 0.0, 200.0, 1),
+            mk_kin(0.0, 20.0, 200.0, 1),
+            mk_kin(0.5, 0.0, 200.0, 1),
+            mk_kin(20.0, 0.0, 200.0, 1),
+        ];
+
+        // Lazy flush should flush a strict prefix > 0 and < len, then draining the rest yields exact velocity continuity.
+        let mut q = template.clone();
+        let fc1 = k2fast_lookahead_flush(q.as_mut_ptr(), q.len(), 1, 1.0) as usize;
+        assert!(fc1 > 0 && fc1 < q.len(), "lazy fc1={fc1}");
+        let boundary_v = q[fc1 - 1].end_v;
+        let mut rest = q[fc1..].to_vec();
+        let fc2 = k2fast_lookahead_flush(rest.as_mut_ptr(), rest.len(), 0, 1.0) as usize;
+        assert_eq!(fc2, rest.len());
+        assert!(
+            (rest[0].start_v - boundary_v).abs() < 1e-9,
+            "lazy flush boundary discontinuity: {} -> {}",
+            boundary_v,
+            rest[0].start_v
+        );
+
+        // Verify `k2fast_lookahead_flush_f64` produces bit-identical timings to `k2fast_lookahead_flush`.
+        let mut direct = template.clone();
+        assert_eq!(
+            k2fast_lookahead_flush(direct.as_mut_ptr(), direct.len(), 0, 1.0),
+            direct.len() as i32
+        );
+
+        let mut packed = vec![0.0f64; template.len() * 20];
+        for (i, m) in template.iter().enumerate() {
+            let base = i * 20;
+            packed[base..base + 4].copy_from_slice(&m.axes_r);
+            packed[base + 4] = m.move_d;
+            packed[base + 5] = m.accel;
+            packed[base + 6] = m.junction_deviation;
+            packed[base + 7] = m.max_start_v2;
+            packed[base + 8] = m.max_cruise_v2;
+            packed[base + 9] = m.delta_v2;
+            packed[base + 10] = m.next_junction_v2;
+            packed[base + 11] = m.max_mcr_start_v2;
+            packed[base + 12] = m.mcr_delta_v2;
+            packed[base + 19] = (m.is_kinematic_move | (m.need_calc_junction << 1)) as f64;
+        }
+        assert_eq!(
+            k2fast_lookahead_flush_f64(packed.as_mut_ptr(), template.len(), 0, 1.0),
+            template.len() as i32
+        );
+        for (i, m) in direct.iter().enumerate() {
+            let base = i * 20;
+            assert_eq!(packed[base + 13].to_bits(), m.start_v.to_bits());
+            assert_eq!(packed[base + 14].to_bits(), m.cruise_v.to_bits());
+            assert_eq!(packed[base + 15].to_bits(), m.end_v.to_bits());
+            assert_eq!(packed[base + 16].to_bits(), m.accel_t.to_bits());
+            assert_eq!(packed[base + 17].to_bits(), m.cruise_t.to_bits());
+            assert_eq!(packed[base + 18].to_bits(), m.decel_t.to_bits());
+        }
+    }
 }

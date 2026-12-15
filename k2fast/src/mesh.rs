@@ -683,4 +683,86 @@ mod tests {
         assert!((last[2] - 0.7).abs() < 1e-12);
         assert!((last[3] - 5.0).abs() < 1e-12);
     }
+
+    #[test]
+    fn test_mesh_calc_z_clamping_offsets_and_error_guards() {
+        let grid = [
+            0.10, 0.20, 0.30, // y=10
+            0.40, 0.50, 0.60, // y=60
+        ];
+        // Invalid args return 0.0 safely
+        assert_eq!(k2fast_mesh_calc_z(core::ptr::null(), 3, 2, 10.0, 50.0, 10.0, 50.0, 0.0, 0.0, 35.0, 35.0), 0.0);
+        assert_eq!(k2fast_mesh_calc_z(grid.as_ptr(), 1, 2, 10.0, 50.0, 10.0, 50.0, 0.0, 0.0, 35.0, 35.0), 0.0);
+        assert_eq!(k2fast_mesh_calc_z(grid.as_ptr(), 3, 2, 10.0, 0.0, 10.0, 50.0, 0.0, 0.0, 35.0, 35.0), 0.0);
+
+        // Bilinear center of cell (x=35 -> t=0.5 between 10 and 60, y=35 -> t=0.5 between 10 and 60)
+        // avg(0.10, 0.20, 0.40, 0.50) = 0.30
+        let z_mid = k2fast_mesh_calc_z(grid.as_ptr(), 3, 2, 10.0, 50.0, 10.0, 50.0, 0.0, 0.0, 35.0, 35.0);
+        assert!((z_mid - 0.30).abs() < 1e-12, "z_mid={z_mid}");
+
+        // With offset_x=5, offset_y=-5: query (30, 40) maps to (35, 35)
+        let z_off = k2fast_mesh_calc_z(grid.as_ptr(), 3, 2, 10.0, 50.0, 10.0, 50.0, 5.0, -5.0, 30.0, 40.0);
+        assert!((z_off - 0.30).abs() < 1e-12, "z_off={z_off}");
+
+        // Out-of-bounds clamping to all 4 corners
+        assert!((k2fast_mesh_calc_z(grid.as_ptr(), 3, 2, 10.0, 50.0, 10.0, 50.0, 0.0, 0.0, -50.0, -50.0) - 0.10).abs() < 1e-12);
+        assert!((k2fast_mesh_calc_z(grid.as_ptr(), 3, 2, 10.0, 50.0, 10.0, 50.0, 0.0, 0.0, 999.0, -50.0) - 0.30).abs() < 1e-12);
+        assert!((k2fast_mesh_calc_z(grid.as_ptr(), 3, 2, 10.0, 50.0, 10.0, 50.0, 0.0, 0.0, -50.0, 999.0) - 0.40).abs() < 1e-12);
+        assert!((k2fast_mesh_calc_z(grid.as_ptr(), 3, 2, 10.0, 50.0, 10.0, 50.0, 0.0, 0.0, 999.0, 999.0) - 0.60).abs() < 1e-12);
+
+        // Interpolation error guards (null, <2 pts, undersized output buffer, bicubic <3 pts)
+        let probed = [0.0f64; 9];
+        let mut small = [0.0f64; 4];
+        assert_eq!(k2fast_mesh_interpolate_lagrange(core::ptr::null(), 3, 3, 2, 2, 0.0, 10.0, 0.0, 10.0, small.as_mut_ptr(), 4), -1);
+        assert_eq!(k2fast_mesh_interpolate_lagrange(probed.as_ptr(), 1, 3, 2, 2, 0.0, 10.0, 0.0, 10.0, small.as_mut_ptr(), 4), -1);
+        assert_eq!(k2fast_mesh_interpolate_lagrange(probed.as_ptr(), 3, 3, 2, 2, 0.0, 10.0, 0.0, 10.0, small.as_mut_ptr(), 4), -2);
+        assert_eq!(k2fast_mesh_interpolate_bicubic(core::ptr::null(), 3, 3, 2, 2, 0.0, 10.0, 0.0, 10.0, 0.2, small.as_mut_ptr(), 4), -1);
+        assert_eq!(k2fast_mesh_interpolate_bicubic(probed.as_ptr(), 2, 2, 2, 2, 0.0, 10.0, 0.0, 10.0, 0.2, small.as_mut_ptr(), 4), -1);
+        assert_eq!(k2fast_mesh_interpolate_bicubic(probed.as_ptr(), 3, 3, 2, 2, 0.0, 10.0, 0.0, 10.0, 0.2, small.as_mut_ptr(), 4), -2);
+    }
+
+    #[test]
+    fn test_mesh_split_move_fade_z_only_many_axes_and_guards() {
+        let grid = [
+            0.0, 0.40,
+            0.0, 0.40,
+        ];
+        let prev4 = [0.0, 0.0, 1.0, 0.0];
+        let next4 = [0.0, 0.0, 2.0, 1.0]; // Z+E only, no XY motion
+
+        // Invalid args
+        assert_eq!(k2fast_mesh_split_move(core::ptr::null(), 2, 2, 0.0, 50.0, 0.0, 50.0, 0.0, 0.0, 0.0, 1.0, 5.0, 0.025, prev4.as_ptr(), next4.as_ptr(), 4, core::ptr::null_mut(), 0), -1);
+        assert_eq!(k2fast_mesh_split_move(grid.as_ptr(), 2, 2, 0.0, 50.0, 0.0, 50.0, 0.0, 0.0, 0.0, 1.0, 5.0, 0.025, prev4.as_ptr(), next4.as_ptr(), 3, core::ptr::null_mut(), 0), -1);
+        assert_eq!(k2fast_mesh_split_move(grid.as_ptr(), 2, 2, 0.0, 50.0, 0.0, 50.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.025, prev4.as_ptr(), next4.as_ptr(), 4, core::ptr::null_mut(), 0), -1);
+
+        // Z-only move returns single endpoint with fade_target + z_factor*(z - fade_target)
+        let mut out4 = [0.0f64; 4];
+        let cnt = k2fast_mesh_split_move(
+            grid.as_ptr(), 2, 2, 0.0, 50.0, 0.0, 50.0, 0.0, 0.0,
+            0.10, 0.5, 5.0, 0.025,
+            prev4.as_ptr(), next4.as_ptr(), 4, out4.as_mut_ptr(), 1,
+        );
+        assert_eq!(cnt, 1);
+        // mesh_z(0,0) = 0.0 -> z_off = 0.5*(0.0 - 0.10) + 0.10 = 0.05 -> Z = 2.05
+        assert!((out4[2] - 2.05).abs() < 1e-12, "z={}", out4[2]);
+
+        // >16 axes exercises the heap fallback path in `k2fast_mesh_split_move`
+        let mut prev20 = [0.0f64; 20];
+        let mut next20 = [0.0f64; 20];
+        prev20[2] = 0.2;
+        next20[0] = 50.0;
+        next20[2] = 0.2;
+        next20[19] = 10.0;
+        let mut out20 = vec![0.0f64; 32 * 20];
+        let cnt20 = k2fast_mesh_split_move(
+            grid.as_ptr(), 2, 2, 0.0, 50.0, 0.0, 50.0, 0.0, 0.0,
+            0.0, 1.0, 5.0, 0.05,
+            prev20.as_ptr(), next20.as_ptr(), 20, out20.as_mut_ptr(), 32,
+        );
+        assert!(cnt20 >= 4);
+        let last_base = ((cnt20 as usize) - 1) * 20;
+        assert!((out20[last_base] - 50.0).abs() < 1e-12);
+        assert!((out20[last_base + 2] - 0.6).abs() < 1e-12);
+        assert!((out20[last_base + 19] - 10.0).abs() < 1e-12);
+    }
 }
