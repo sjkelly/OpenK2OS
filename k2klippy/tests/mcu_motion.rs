@@ -4054,3 +4054,138 @@ fn test_wave3i_m204_s500_sync_engine_config_200ms_ramp_and_m204_s30000_7seg_cubi
         .unwrap();
     assert!((toolhead.get_engine_state().th_max_accel - 1200.0).abs() < 1e-6);
 }
+
+#[test]
+fn test_layer1_low_accel_bed_mesh_scurve_with_input_shaper_no_stepcompress_invalid_sequence() {
+    // Regression test for live K2 Plus Layer-1 crash (`Body1_PLA_2m59s.gcode`):
+    // `ACCEL=500`, `SCV=9`, `max_jerk=7_500_000`, `3hump_ei @ 84.8 Hz` (X) + `mzv @ 40.2 Hz` (Y),
+    // and 9x9 bicubic `bed_mesh` splitting `(160, -1) -> (117.537, 185.493)` into 7 sub-moves.
+    // Previously `solve_tau_at_dist` stalled on a sub-ULP `1e-15` tolerance at the 25 mm split,
+    // leaving a 0.178 mm seam discontinuity that caused `stepcompress o=.. i=0 c=4 a=0: Invalid sequence`.
+    let fake_main = RunningFakeMcu::spawn("gd32f303xe", 120_000_000.0);
+    let fake_nozzle = RunningFakeMcu::spawn("gd32f303xb", 120_000_000.0);
+    let mut registry = McuRegistry::new();
+    let main_cs = McuClockSync::Primary(Arc::clone(registry.primary_clocksync()));
+    let noz_cs = McuClockSync::new_secondary(Arc::clone(registry.primary_clocksync()));
+    let mcu_main = Mcu::with_fast_timeouts(
+        "mcu",
+        McuTransport::RawFd {
+            fd: fake_main.host_fd,
+            fd_type: SQT_UART,
+            client_id: 0,
+            own_fd: true,
+        },
+        main_cs,
+        Duration::from_millis(2),
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    let mcu_nozzle = Mcu::with_fast_timeouts(
+        "nozzle_mcu",
+        McuTransport::RawFd {
+            fd: fake_nozzle.host_fd,
+            fd_type: SQT_UART,
+            client_id: 0,
+            own_fd: true,
+        },
+        noz_cs,
+        Duration::from_millis(2),
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    registry.insert_mcu(Arc::clone(&mcu_main));
+    registry.insert_mcu(Arc::clone(&mcu_nozzle));
+    registry.connect_all_identify().unwrap();
+
+    let mut th_cfg = ToolheadConfig::default();
+    th_cfg.max_velocity = 800.0;
+    th_cfg.max_accel = 30_000.0;
+    th_cfg.minimum_cruise_ratio = 0.0;
+    th_cfg.square_corner_velocity = 10.0;
+    th_cfg.max_z_velocity = 30.0;
+    th_cfg.max_z_accel = 1000.0;
+    th_cfg.max_jerk = 7_500_000.0;
+    let mut th = Toolhead::new(Arc::clone(&mcu_main), th_cfg).unwrap();
+    let shared_en = PinParams::parse("!PA9", true, false).unwrap();
+    let sx = make_stepper_cfg("stepper_x", "PB8", "!PB7", 40.0, -10.0, 352.5, 352.5);
+    let sy = make_stepper_cfg("stepper_y", "PB10", "PB9", 40.0, -6.2, 400.0, -6.2);
+    let sz = make_stepper_cfg("stepper_z", "PB6", "PB5", 8.0, -10.0, 360.0, 0.0);
+    let sz1 = make_stepper_cfg("stepper_z1", "PB15", "PA1", 8.0, -10.0, 360.0, 0.0);
+    let se = make_stepper_cfg("extruder", "nozzle_mcu:PB5", "!nozzle_mcu:PB4", 6.9, -1000.0, 1000.0, 0.0);
+    let noz_en = PinParams::parse("!nozzle_mcu:PB2", true, false).unwrap();
+    th.add_kinematic_stepper(&sx, Arc::clone(&mcu_main), Some((Arc::clone(&mcu_main), shared_en.clone())), StepperKinSpec::CoreXY(b'+')).unwrap();
+    th.add_kinematic_stepper(&sy, Arc::clone(&mcu_main), Some((Arc::clone(&mcu_main), shared_en.clone())), StepperKinSpec::CoreXY(b'-')).unwrap();
+    th.add_kinematic_stepper(&sz, Arc::clone(&mcu_main), Some((Arc::clone(&mcu_main), shared_en.clone())), StepperKinSpec::Cartesian(b'z')).unwrap();
+    th.add_kinematic_stepper(&sz1, Arc::clone(&mcu_main), Some((Arc::clone(&mcu_main), shared_en)), StepperKinSpec::Cartesian(b'z')).unwrap();
+    let mut ec = ExtruderKinConfig::default();
+    ec.nozzle_diameter = 0.8;
+    ec.max_extrude_cross_section = 100.0;
+    ec.max_extrude_only_distance = 1000.0;
+    ec.max_flow = 29.6;
+    th.setup_extruder(&se, ec, Arc::clone(&mcu_nozzle), Some((Arc::clone(&mcu_nozzle), noz_en))).unwrap();
+
+    registry.finalize_all(false).unwrap();
+    th.bind_mcu_queues().unwrap();
+    th.set_position([160.0, -1.0, 1.0, 0.0], "xyz").unwrap();
+    th.set_input_shaper(InputShaperConfig {
+        x: AxisShaperParams { shaper_type: ShaperType::ThreeHumpEi, freq: 84.8, damping_ratio: 0.1 },
+        y: AxisShaperParams { shaper_type: ShaperType::Mzv, freq: 40.2, damping_ratio: 0.1 },
+    })
+    .unwrap();
+    th.load_bed_mesh_profile(BedMeshProfile {
+        name: "default".into(),
+        probed_matrix: vec![
+            -0.094338, -0.021838, 0.043162, 0.053162, 0.053162, -0.006838, -0.111838, -0.226838, -0.304338,
+            -0.171838, -0.071838, -0.081838, -0.029338, 0.005662, -0.061838, -0.209338, -0.251838, -0.419338,
+            -0.269338, -0.176838, -0.061838, -0.061838, -0.021838, -0.061838, -0.164338, -0.259338, -0.409338,
+            -0.336838, -0.166838, -0.124338, -0.084338, 0.013162, -0.009338, -0.121838, -0.269338, -0.394338,
+            -0.381838, -0.229338, -0.126838, -0.024338, 0.018162, -0.046838, -0.161838, -0.244338, -0.376838,
+            -0.384338, -0.229338, -0.089338, -0.016838, 0.053162, -0.019338, -0.074338, -0.219338, -0.356838,
+            -0.341838, -0.221838, -0.084338, 0.035662, 0.088162, 0.028162, -0.089338, -0.176838, -0.269338,
+            -0.306838, -0.151838, -0.074338, 0.020662, 0.033162, 0.055662, -0.021838, -0.106838, -0.246838,
+            -0.256838, -0.126838, -0.019338, 0.090662, 0.140662, 0.153162, 0.010662, -0.081838, -0.194338,
+        ],
+        x_count: 9,
+        y_count: 9,
+        mesh_x_min: 5.0,
+        mesh_x_max: 345.0,
+        mesh_y_min: 5.0,
+        mesh_y_max: 345.0,
+        x_pps: 2,
+        y_pps: 2,
+        algo: MeshAlgorithm::Bicubic,
+        tension: 0.2,
+    })
+    .unwrap();
+    th.set_pressure_advance_nl(0.0202, 0.060, 0.894, 1.996).unwrap();
+    th.set_flow_droop(0.0001600).unwrap();
+
+    // Exact Layer-1 move sequence right after prime line + M400 + T0:
+    th.cfg.max_accel = 2000.0;
+    th.sync_engine_config();
+    let mut e = -0.5;
+    th.move_gcode_to([160.0, -1.0, 1.0, e], 40.0).unwrap();
+
+    th.cfg.max_accel = 500.0;
+    th.cfg.square_corner_velocity = 9.0;
+    th.sync_engine_config();
+
+    let moves: &[([f64; 3], f64, f64)] = &[
+        ([160.0, -1.0, 0.8], 0.0, 500.0),
+        ([117.537, 185.493, 0.8], 0.0, 500.0),
+        ([117.537, 185.493, 0.4], 0.0, 500.0),
+        ([117.537, 185.493, 0.4], 0.5, 40.0),
+        ([117.537, 164.507, 0.4], 2.43415, 40.0),
+        ([160.423, 167.326, 0.4], 4.98497, 40.0),
+        ([162.19, 167.774, 0.4], 0.21139, 40.0),
+    ];
+    for &(xyz, de, spd) in moves {
+        e += de;
+        th.move_gcode_to([xyz[0], xyz[1], xyz[2], e], spd)
+            .expect("mesh-split S-curve travel with Input Shaper must not trigger stepcompress error");
+    }
+    th.note_lookahead_step_generation(false)
+        .expect("streaming step generation must succeed");
+    th.flush_step_generation()
+        .expect("final step generation flush must succeed");
+}

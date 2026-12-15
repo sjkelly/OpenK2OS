@@ -2464,6 +2464,10 @@ impl GCodeHost {
                     };
                     return Err(final_err);
                 }
+                if err.0.contains("steppersyncmgr_gen_steps") {
+                    self.trigger_emergency_stop(&err.0);
+                    return Err(err);
+                }
                 self.respond_error(&err.0);
                 return Err(err);
             }
@@ -4211,8 +4215,12 @@ impl GCodeHost {
                         self.sdcard.close_file();
                         let now = monotonic_sec();
                         self.print_stats.note_error(&err.0, now);
-                        self.refresh_telemetry_snapshot(now, true);
-                        self.respond_error(&err.0);
+                        if err.0.contains("steppersyncmgr_gen_steps") {
+                            self.trigger_emergency_stop(&err.0);
+                        } else {
+                            self.refresh_telemetry_snapshot(now, true);
+                            self.respond_error(&err.0);
+                        }
                         return NEVER;
                     }
                     self.notify_suite_sdcard_line(&line_buf);
@@ -4262,8 +4270,12 @@ impl GCodeHost {
             self.sdcard.close_file();
             let now = monotonic_sec();
             self.print_stats.note_error(&msg, now);
-            self.refresh_telemetry_snapshot(now, true);
-            self.respond_error(&msg);
+            if msg.contains("steppersyncmgr_gen_steps") {
+                self.trigger_emergency_stop(&msg);
+            } else {
+                self.refresh_telemetry_snapshot(now, true);
+                self.respond_error(&msg);
+            }
             return NEVER;
         }
         let now = monotonic_sec();
@@ -4440,6 +4452,40 @@ struct HardwareRuntime {
     belt_tension: Option<K2BeltTensionDriver>,
     extrusion_health: ExtrusionHealthMonitor,
     mech_health: MechanicalHealthMonitor,
+}
+
+impl HardwareRuntime {
+    /// Single source of truth for warm-Z readiness shared by `printer.k2_z_align.warm_ready`,
+    /// `printer.z_tilt.warm_ready`, and `SMART_HOME_Z` so `START_PRINT` never skips
+    /// `KZ_ALIGN_BOTTOM` when `SMART_HOME_Z` will reject warm mode (e.g. after manual `G28`).
+    fn is_z_warm_ready(&self, saved_max: f64, macro_forces_probe: bool) -> bool {
+        if !self.z_cold_boot_verified {
+            return false;
+        }
+        let has_zt = self.z_tilt.is_some();
+        let zt_app = self.z_tilt.as_ref().is_some_and(|zt| zt.applied);
+        let zt_saved_ok = self
+            .z_tilt
+            .as_ref()
+            .is_some_and(|zt| zt.has_valid_saved(saved_max));
+        if !self.z_motors_lost_power {
+            let z_homed_now = self
+                .toolhead
+                .as_ref()
+                .map(|th| th.homed_axes[2])
+                .unwrap_or(false);
+            z_homed_now
+                && (!has_zt
+                    || (!macro_forces_probe
+                        && (zt_app || (self.z_at_bottom_switch_plane && zt_saved_ok))))
+        } else {
+            self.z_last_known_pos.is_some()
+                && (!has_zt
+                    || (!macro_forces_probe
+                        && (self.z_trammed_at_motor_off
+                            || (self.z_at_bottom_switch_plane_at_motor_off && zt_saved_ok))))
+        }
+    }
 }
 
 const K2_SUITE_COMMANDS: &[&str] = &[
@@ -7111,6 +7157,7 @@ impl GCodeHost {
             return;
         }
         let mut thermal_fault: Option<String> = None;
+        let mut stepgen_fault: Option<String> = None;
         let mut runout_actions: Vec<(bool, Option<String>)> = Vec::new();
 
         if let Some(ref mut hw) = self.hw {
@@ -7143,9 +7190,15 @@ impl GCodeHost {
                 }
             }
             if let Some(ref mut th) = hw.toolhead {
+                th.maybe_calibrate_clocks();
                 let is_idle_tick = !self.sdcard.is_active;
                 if th.pending_ring_time().0 > 0 || th.need_step_gen_time > th.last_step_gen_time {
-                    let _ = th.note_lookahead_step_generation(is_idle_tick);
+                    if let Err(err) = th.note_lookahead_step_generation(is_idle_tick) {
+                        let msg = err.to_string();
+                        if msg.contains("steppersyncmgr_gen_steps") {
+                            stepgen_fault = Some(msg);
+                        }
+                    }
                 }
                 let part_fan = hw.fans.get("fan").map(|f| f.speed()).unwrap_or(0.0);
                 if let Some(ext_h) = hw.heater_mgr.heaters.get("extruder") {
@@ -7161,7 +7214,7 @@ impl GCodeHost {
             }
         }
 
-        if let Some(reason) = thermal_fault {
+        if let Some(reason) = thermal_fault.or(stepgen_fault) {
             self.trigger_emergency_stop(&reason);
             return;
         }
@@ -8002,9 +8055,7 @@ impl GCodeHost {
                     .and_then(|th| th.stepper_enable.status().get("stepper_z").copied())
                     .unwrap_or(false);
                 let saved_valid = zt.has_valid_saved(2.0);
-                let warm_ready = hw.z_cold_boot_verified
-                    && (!hw.z_motors_lost_power || hw.z_last_known_pos.is_some())
-                    && (zt.applied || saved_valid);
+                let warm_ready = hw.is_z_warm_ready(2.0, false);
                 Some(json!({
                     "applied": zt.applied,
                     "saved": zt.load_saved().is_some(),
@@ -8045,13 +8096,7 @@ impl GCodeHost {
             "prtouch_mainline" | "prtouch_v3" => Some(hw.prtouch.as_ref()?.get_status()),
             "k2_z_align" => {
                 let mut st = hw.z_align.as_ref()?.get_status();
-                let warm_ready = hw.z_cold_boot_verified
-                    && (!hw.z_motors_lost_power || hw.z_last_known_pos.is_some())
-                    && hw
-                        .z_tilt
-                        .as_ref()
-                        .map(|zt| zt.applied || zt.has_valid_saved(2.0))
-                        .unwrap_or(true);
+                let warm_ready = hw.is_z_warm_ready(2.0, false);
                 if let Some(obj) = st.as_object_mut() {
                     obj.insert("session_homed".to_string(), json!(hw.z_cold_boot_verified));
                     obj.insert("z_motors_held".to_string(), json!(!hw.z_motors_lost_power));
@@ -10984,36 +11029,14 @@ impl GCodeHost {
             has_z_align,
             has_prtouch,
         ) = if let Some(ref hw) = self.hw {
-            let z_homed_now = hw
-                .toolhead
-                .as_ref()
-                .map(|th| th.homed_axes[2])
-                .unwrap_or(false);
             let has_zt = hw.z_tilt.is_some();
             let zt_app = hw.z_tilt.as_ref().is_some_and(|zt| zt.applied);
-            let zt_saved_ok = hw
-                .z_tilt
-                .as_ref()
-                .is_some_and(|zt| zt.has_valid_saved(saved_max));
             let at_bottom = if hw.z_motors_lost_power {
                 hw.z_at_bottom_switch_plane_at_motor_off
             } else {
                 hw.z_at_bottom_switch_plane
             };
-            let warm_ok = !force_cold
-                && hw.z_cold_boot_verified
-                && if !hw.z_motors_lost_power {
-                    z_homed_now
-                        && (!has_zt
-                            || (!macro_forces_probe
-                                && (zt_app || (hw.z_at_bottom_switch_plane && zt_saved_ok))))
-                } else {
-                    hw.z_last_known_pos.is_some()
-                        && (!has_zt
-                            || (!macro_forces_probe
-                                && (hw.z_trammed_at_motor_off
-                                    || (hw.z_at_bottom_switch_plane_at_motor_off && zt_saved_ok))))
-                };
+            let warm_ok = !force_cold && hw.is_z_warm_ready(saved_max, macro_forces_probe);
             (
                 warm_ok,
                 hw.z_motors_lost_power,
@@ -14017,6 +14040,15 @@ impl<'a> ZAlignBackend for LiveZAlignBackend<'a> {
         let (_total_dur, print_dur) = self.host.print_stats.durations(monotonic_sec());
         (self.host.print_stats.state, print_dur)
     }
+    fn is_preprint_startup(&self) -> bool {
+        self.host.print_stats.state == "printing"
+            && self.host.print_stats.current_layer.unwrap_or(0) <= 0
+            && self
+                .host
+                .active_macro_stack
+                .iter()
+                .any(|m| m == "START_PRINT" || m == "PRINT_START")
+    }
     fn homed_axes(&self) -> &str {
         &self.host.gcode_move.homed_axes
     }
@@ -15640,6 +15672,147 @@ gcode:
             th.last_step_gen_time,
             th.need_step_gen_time
         );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn warm_ready_matches_smart_home_z_and_preprint_kz_align_allowed_after_chute_purge() {
+        let tmp = std::env::temp_dir().join(format!(
+            "k2_warm_ready_test_{}_{}",
+            std::process::id(),
+            monotonic_sec().to_bits()
+        ));
+        let _ = fs::create_dir_all(&tmp);
+        let cfg_path = tmp.join("printer.cfg");
+        fs::write(
+            &cfg_path,
+            r#"[mcu]
+serial: /dev/null
+
+[printer]
+kinematics: cartesian
+max_velocity: 500
+max_accel: 5000
+square_corner_velocity: 5.0
+
+[stepper_x]
+step_pin: PC1
+dir_pin: PC2
+enable_pin: !PC3
+microsteps: 16
+rotation_distance: 40
+endstop_pin: ^PC4
+position_endstop: 0
+position_max: 350
+
+[stepper_y]
+step_pin: PC5
+dir_pin: PC6
+enable_pin: !PC7
+microsteps: 16
+rotation_distance: 40
+endstop_pin: ^PC8
+position_endstop: 0
+position_max: 350
+
+[stepper_z]
+step_pin: PB0
+dir_pin: PB1
+enable_pin: !PB2
+microsteps: 16
+rotation_distance: 8
+endstop_pin: ^PB4
+position_endstop: 0
+position_max: 350
+
+[stepper_z1]
+step_pin: PB5
+dir_pin: PB6
+enable_pin: !PB2
+microsteps: 16
+rotation_distance: 8
+
+[z_tilt]
+z_positions:
+    -10, 175
+    360, 175
+points:
+    20, 175
+    330, 175
+
+[k2_z_align]
+endstop_pin: PA15, PA8
+allow_motion: true
+"#,
+        )
+        .unwrap();
+        let cfg = KlipperConfig::load(&cfg_path).unwrap();
+
+        let mut host = GCodeHost::new(cfg).unwrap();
+        host.assemble_hardware().unwrap();
+        host.set_ready();
+
+        // 1. Seed a saved z_tilt profile and simulate a completed cold session where
+        //    motors stay powered (`z_motors_lost_power = false`), Z is homed, and z_tilt.applied = true.
+        host.run_script("SET_KINEMATIC_POSITION X=175 Y=175 Z=5").unwrap();
+        {
+            let hw = host.hw.as_mut().unwrap();
+            hw.z_cold_boot_verified = true;
+            hw.z_motors_lost_power = false;
+            hw.z_at_bottom_switch_plane = false;
+            hw.z_last_known_pos = Some(5.0);
+            let zt = hw.z_tilt.as_mut().unwrap();
+            zt.applied = true;
+            zt.save_adjustments(&[0.10, -0.10]).unwrap();
+        }
+        let now = monotonic_sec();
+        assert_eq!(host.query_object_status("k2_z_align", now).unwrap()["warm_ready"], json!(true));
+        assert_eq!(host.query_object_status("z_tilt", now).unwrap()["warm_ready"], json!(true));
+
+        // 2. Simulate idle timeout `M84`: motors lose power while trammed -> still warm_ready!
+        host.run_script("M84").unwrap();
+        let now = monotonic_sec();
+        assert_eq!(host.query_object_status("k2_z_align", now).unwrap()["warm_ready"], json!(true));
+        assert_eq!(host.query_object_status("z_tilt", now).unwrap()["warm_ready"], json!(true));
+
+        // 3. Simulate manual `G28` / `PRTOUCH_HOME_Z` re-enabling Z motors without bottom-switch
+        //    reference or `z_tilt.applied`: `SMART_HOME_Z` cannot use warm mode here, so BOTH
+        //    `k2_z_align.warm_ready` and `z_tilt.warm_ready` MUST report `false` (not `true`)!
+        host.run_script("SET_KINEMATIC_POSITION X=175 Y=175 Z=5").unwrap();
+        {
+            let hw = host.hw.as_mut().unwrap();
+            hw.z_motors_lost_power = false;
+            hw.z_at_bottom_switch_plane = false;
+            hw.z_tilt.as_mut().unwrap().applied = false;
+        }
+        let now = monotonic_sec();
+        assert_eq!(host.query_object_status("k2_z_align", now).unwrap()["warm_ready"], json!(false));
+        assert_eq!(host.query_object_status("z_tilt", now).unwrap()["warm_ready"], json!(false));
+
+        // 4. Verify `LiveZAlignBackend::is_preprint_startup()` allows `KZ_ALIGN_BOTTOM` inside
+        //    `START_PRINT` even after chute-purge extrusion starts `print_duration`, while
+        //    refusing once `START_PRINT` exits or Layer 1 begins.
+        let t0 = monotonic_sec();
+        host.print_stats.note_start("Body1.gcode", t0 - 10.0);
+        host.print_stats.note_extrude(25.0, t0 - 5.0);
+        assert!(host.print_stats.durations(t0).1 > 0.0);
+
+        host.active_macro_stack.push("START_PRINT".to_string());
+        {
+            let backend = LiveZAlignBackend { host: &mut host };
+            assert!(backend.is_preprint_startup());
+        }
+        host.print_stats.current_layer = Some(1);
+        {
+            let backend = LiveZAlignBackend { host: &mut host };
+            assert!(!backend.is_preprint_startup());
+        }
+        host.print_stats.current_layer = None;
+        host.active_macro_stack.clear();
+        {
+            let backend = LiveZAlignBackend { host: &mut host };
+            assert!(!backend.is_preprint_startup());
+        }
         let _ = fs::remove_dir_all(&tmp);
     }
 }

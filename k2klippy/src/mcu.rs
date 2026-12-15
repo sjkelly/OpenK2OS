@@ -1506,6 +1506,10 @@ pub struct Mcu {
     /// `clock_adj` locked across 35.79s wraps independently of `GCodeHost`'s mutex.
     clock_poll_interval_ns: AtomicU64,
     clock_poll_ticks: AtomicU64,
+    /// When `true`, `Toolhead` owns `SecondarySync::calibrate_clock` + `steppersync_set_time`
+    /// atomically at `self.last_step_gen_time` so background clock polling never mutates
+    /// `clock_adj` out from under queued `StepCompress` pulses (`stepcompress: Invalid sequence`).
+    steppersync_clock_owned: AtomicBool,
 }
 
 impl Mcu {
@@ -1582,6 +1586,7 @@ impl Mcu {
                 Duration::from_secs_f64(crate::clocksync::CLOCK_POLL_INTERVAL).as_nanos() as u64,
             ),
             clock_poll_ticks: AtomicU64::new(0),
+            steppersync_clock_owned: AtomicBool::new(false),
         }))
     }
 
@@ -1599,6 +1604,16 @@ impl Mcu {
     #[inline]
     pub fn clock_poll_ticks(&self) -> u64 {
         self.clock_poll_ticks.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn set_steppersync_clock_owned(&self, owned: bool) {
+        self.steppersync_clock_owned.store(owned, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn is_steppersync_clock_owned(&self) -> bool {
+        self.steppersync_clock_owned.load(Ordering::Acquire)
     }
 
     /// Configure the total retry budget for `connect_identify_and_clocksync` to re-open /
@@ -1910,8 +1925,10 @@ impl Mcu {
                     mcu.serial
                         .set_clock_est(upd.est_freq, upd.conv_time, upd.conv_clock);
                 }
-                if let McuClockSync::Secondary(ref sec) = mcu.clocksync {
-                    sec.write().unwrap().calibrate_clock(0.0, get_monotonic());
+                if !mcu.is_steppersync_clock_owned() {
+                    if let McuClockSync::Secondary(ref sec) = mcu.clocksync {
+                        sec.write().unwrap().calibrate_clock(0.0, get_monotonic());
+                    }
                 }
             }
         });
@@ -1990,8 +2007,10 @@ impl Mcu {
                     if mcu.poll_clock().is_err() {
                         break;
                     }
-                    if let McuClockSync::Secondary(ref sec) = mcu.clocksync {
-                        sec.write().unwrap().calibrate_clock(0.0, get_monotonic());
+                    if !mcu.is_steppersync_clock_owned() {
+                        if let McuClockSync::Secondary(ref sec) = mcu.clocksync {
+                            sec.write().unwrap().calibrate_clock(0.0, get_monotonic());
+                        }
                     }
                     mcu.clock_poll_ticks.fetch_add(1, Ordering::Release);
                     let now = Instant::now();
@@ -4058,7 +4077,8 @@ pub enum HeaterControl {
     AutoTune(ControlAutoTune),
 }
 
-/// Thermal-runaway watchdog (`klippy/extras/verify_heater.py`).
+/// Thermal-runaway watchdog (`klippy/extras/verify_heater.py`) plus thermistor
+/// step-discontinuity guard against intermittent wiring / connector series-resistance faults.
 #[derive(Debug, Clone)]
 pub struct VerifyHeater {
     pub heater_name: String,
@@ -4073,9 +4093,32 @@ pub struct VerifyHeater {
     goal_systime: f64,
     err: f64,
     last_check_time: Option<f64>,
+    /// Rolling short-window `(read_time, raw_temp_c, active_pwm)` history (`<= 1.25 s`) for
+    /// detecting physically impossible thermistor step discontinuities.
+    recent_samples: Vec<(f64, f64, f64)>,
+    /// Latched fault reason from `check_sample_jump` so periodic `check_event` ticks also
+    /// surface the exact shutdown message to `GCodeHost`.
+    latched_fault: Option<String>,
 }
 
 impl VerifyHeater {
+    /// Maximum rolling window (seconds) evaluated for thermistor step discontinuities.
+    const JUMP_WINDOW_S: f64 = 1.25;
+    /// Minimum sample delta-t (seconds) to avoid dividing by zero on duplicate timestamps.
+    const JUMP_MIN_DT_S: f64 = 0.05;
+    /// Minimum temperature (C) at which an idle (`target == 0`) heater still checks for jumps.
+    const JUMP_HOT_IDLE_MIN_C: f64 = 80.0;
+    /// Sudden drop thresholds (real hotend max cooling with 100% fans is ~ -2.5 C/s).
+    const JUMP_DROP_MIN_DELTA_C: f64 = -12.0;
+    const JUMP_DROP_MAX_RATE_C_S: f64 = -15.0;
+    /// Unpowered spike thresholds (heater off cannot physically heat rapidly).
+    const JUMP_UNPOWERED_MAX_PWM: f64 = 0.01;
+    const JUMP_UNPOWERED_MIN_DELTA_C: f64 = 12.0;
+    const JUMP_UNPOWERED_MIN_RATE_C_S: f64 = 15.0;
+    /// Powered spike thresholds (100 W K2 hotend cold-start peak is ~ +8.5 C/s).
+    const JUMP_POWERED_MIN_DELTA_C: f64 = 18.0;
+    const JUMP_POWERED_MIN_RATE_C_S: f64 = 25.0;
+
     pub fn new(
         heater_name: &str,
         max_error: f64,
@@ -4096,6 +4139,8 @@ impl VerifyHeater {
             goal_systime: f64::INFINITY,
             err: 0.0,
             last_check_time: None,
+            recent_samples: Vec::with_capacity(8),
+            latched_fault: None,
         }
     }
 
@@ -4107,6 +4152,99 @@ impl VerifyHeater {
         Self::new("heater_bed", 120.0, 60.0, 5.0, 2.0)
     }
 
+    /// Inspect each raw ADC temperature sample for physically impossible step discontinuities
+    /// (e.g. an intermittent nozzle thermistor connector adding/removing hundreds of ohms of
+    /// series resistance, causing sudden `-15 C` drops or `+30..100 C` unpowered spikes).
+    ///
+    /// `active_pwm` is the heater duty cycle (`[0.0, 1.0]`) that was active during the interval
+    /// leading up to `read_time`.
+    pub fn check_sample_jump(
+        &mut self,
+        read_time: f64,
+        temp: f64,
+        target: f64,
+        active_pwm: f64,
+    ) -> Result<(), McuError> {
+        if let Some(ref reason) = self.latched_fault {
+            return Err(McuError::ThermalFault {
+                heater: self.heater_name.clone(),
+                reason: reason.clone(),
+            });
+        }
+        if !read_time.is_finite() || !temp.is_finite() {
+            return Ok(());
+        }
+        let pwm = if active_pwm.is_finite() {
+            active_pwm.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+
+        // Prune stale samples (or reset if clock stepped backwards).
+        if self
+            .recent_samples
+            .last()
+            .is_some_and(|(last_t, _, _)| read_time < *last_t)
+        {
+            self.recent_samples.clear();
+        } else {
+            self.recent_samples
+                .retain(|(prev_t, _, _)| (read_time - *prev_t) <= Self::JUMP_WINDOW_S);
+        }
+
+        for (idx, &(prev_t, prev_temp, _)) in self.recent_samples.iter().enumerate() {
+            if target <= 0.0 && temp.max(prev_temp) < Self::JUMP_HOT_IDLE_MIN_C {
+                continue;
+            }
+            let dt = read_time - prev_t;
+            if !(Self::JUMP_MIN_DT_S..=Self::JUMP_WINDOW_S).contains(&dt) {
+                continue;
+            }
+            let delta = temp - prev_temp;
+            let rate = delta / dt;
+            // Maximum PWM applied over the sub-window `(prev_t, read_time]`.
+            let max_pwm = self.recent_samples[idx + 1..]
+                .iter()
+                .map(|(_, _, p)| *p)
+                .fold(pwm, f64::max);
+
+            let fault_kind = if delta <= Self::JUMP_DROP_MIN_DELTA_C
+                && rate <= Self::JUMP_DROP_MAX_RATE_C_S
+            {
+                Some("sudden temperature drop")
+            } else if max_pwm <= Self::JUMP_UNPOWERED_MAX_PWM
+                && delta >= Self::JUMP_UNPOWERED_MIN_DELTA_C
+                && rate >= Self::JUMP_UNPOWERED_MIN_RATE_C_S
+            {
+                Some("unpowered temperature spike")
+            } else if delta >= Self::JUMP_POWERED_MIN_DELTA_C
+                && rate >= Self::JUMP_POWERED_MIN_RATE_C_S
+            {
+                Some("physically impossible heating spike")
+            } else {
+                None
+            };
+
+            if let Some(kind) = fault_kind {
+                let reason = format!(
+                    "Thermistor discontinuity on heater '{}' ({kind}: {prev_temp:.1}C -> {temp:.1}C, delta={delta:+.1}C in {dt:.2}s = {rate:+.1}C/s, max_pwm={max_pwm:.2}) — inspect thermistor wiring/connector",
+                    self.heater_name
+                );
+                self.latched_fault = Some(reason.clone());
+                return Err(McuError::ThermalFault {
+                    heater: self.heater_name.clone(),
+                    reason,
+                });
+            }
+        }
+
+        if self.recent_samples.len() >= 16 {
+            self.recent_samples.remove(0);
+        }
+        self.recent_samples.push((read_time, temp, pwm));
+        Ok(())
+    }
+
     /// Run periodic 1-second thermal check (`verify_heater.py:check_event`).
     /// Rate-gated to `>= 0.95s` intervals (unless `target` changed) so `max_error` stays in true
     /// `°C · seconds` even when polled from `0.3s` ADC callbacks and `0.1s` supervisor ticks.
@@ -4116,6 +4254,12 @@ impl VerifyHeater {
         temp: f64,
         target: f64,
     ) -> Result<(), McuError> {
+        if let Some(ref reason) = self.latched_fault {
+            return Err(McuError::ThermalFault {
+                heater: self.heater_name.clone(),
+                reason: reason.clone(),
+            });
+        }
         let target_changed = (target - self.last_target).abs() > 1.0e-9;
         if !target_changed {
             if let Some(prev_t) = self.last_check_time {
@@ -4576,9 +4720,15 @@ impl Heater {
             let Some(h) = weak_self.upgrade() else {
                 return;
             };
-            let res = h.handle_adc_sample(read_time, adc_val).and_then(|_| {
+            let prev_pwm = h.last_pwm();
+            let res = h.handle_adc_sample(read_time, adc_val).and_then(|raw_temp| {
                 if !adc_mcu.is_fileoutput() {
-                    h.check_verify_heater(crate::reactor::monotonic_sec())
+                    h.check_verify_heater_sample(
+                        read_time,
+                        raw_temp,
+                        prev_pwm,
+                        crate::reactor::monotonic_sec(),
+                    )
                 } else {
                     Ok(())
                 }
@@ -4778,6 +4928,23 @@ impl Heater {
         }
         self.notify_fan_listeners();
         Ok(temp)
+    }
+
+    pub fn check_verify_heater_sample(
+        &self,
+        read_time: f64,
+        raw_temp: f64,
+        active_pwm: f64,
+        eventtime: f64,
+    ) -> Result<(), McuError> {
+        let mut st = self.state.lock().unwrap();
+        let smoothed_temp = st.smoothed_temp;
+        let target = st.target_temp;
+        if let Some(ref mut vh) = st.verify {
+            vh.check_sample_jump(read_time, raw_temp, target, active_pwm)?;
+            vh.check_event(eventtime, smoothed_temp, target)?;
+        }
+        Ok(())
     }
 
     pub fn check_verify_heater(&self, eventtime: f64) -> Result<(), McuError> {
@@ -5250,5 +5417,131 @@ mod tests {
         h_test.set_temp(0.0).unwrap();
         let _ = h_test.handle_temperature_sample(7.0, 215.0).unwrap();
         assert_eq!(h_test.thermal_model_snapshot().sample_count, snap.sample_count);
+    }
+
+    #[test]
+    fn test_verify_heater_thermistor_discontinuity_guard() {
+        // 1. Warm boot (first sample at 220 C) + normal K2 Plus cold-start (+8.5 C/s at 100% PWM)
+        //    + steady printing + rapid cooling (-2.5 C/s at 0% PWM) must never false-trip.
+        let mut vh_ok = VerifyHeater::for_extruder_default("extruder");
+        assert!(vh_ok.check_sample_jump(1.0, 220.0, 220.0, 0.0).is_ok());
+
+        let mut vh_ramp = VerifyHeater::for_extruder_default("extruder");
+        let mut t = 10.0;
+        let mut temp = 25.0;
+        while temp < 245.0 {
+            assert!(
+                vh_ramp.check_sample_jump(t, temp, 245.0, 1.0).is_ok(),
+                "false positive during +8.5 C/s heat-up at t={t:.2} temp={temp:.1}"
+            );
+            t += 0.3;
+            temp = (temp + 8.5 * 0.3).min(245.0);
+        }
+        // Steady print with +/- 1.5 C flow perturbations
+        for i in 0..20 {
+            let osc = if i % 2 == 0 { 244.2 } else { 245.8 };
+            assert!(vh_ramp.check_sample_jump(t, osc, 245.0, 0.45).is_ok());
+            t += 0.3;
+        }
+        // Hot cooling at -2.5 C/s with heater off
+        temp = 350.0;
+        let mut vh_cool = VerifyHeater::for_extruder_default("extruder");
+        let mut tc = 100.0;
+        while temp > 245.0 {
+            assert!(
+                vh_cool.check_sample_jump(tc, temp, 0.0, 0.0).is_ok(),
+                "false positive during -2.5 C/s cooling at t={tc:.2} temp={temp:.1}"
+            );
+            tc += 0.3;
+            temp -= 2.5 * 0.3;
+        }
+        // Cold idle sensor below 80 C ignores ambient drafts/touch
+        let mut vh_cold = VerifyHeater::for_extruder_default("extruder");
+        assert!(vh_cold.check_sample_jump(1.0, 22.0, 0.0, 0.0).is_ok());
+        assert!(vh_cold.check_sample_jump(1.3, 40.0, 0.0, 0.0).is_ok());
+
+        // 2. Reproduced Body1 Layer-4 fault: intermittent +250 ohm series resistance drops
+        //    reported temperature by -16.5 C in 0.6 s while actively printing at 220 C.
+        let mut vh_drop = VerifyHeater::for_extruder_default("extruder");
+        assert!(vh_drop.check_sample_jump(10.0, 220.0, 220.0, 0.35).is_ok());
+        assert!(vh_drop.check_sample_jump(10.3, 211.0, 220.0, 0.70).is_ok());
+        let drop_err = vh_drop
+            .check_sample_jump(10.6, 203.5, 220.0, 1.0)
+            .expect_err("sudden -16.5 C drop in 0.6 s must trip discontinuity fault");
+        let drop_msg = drop_err.to_string();
+        assert!(
+            drop_msg.contains("Thermistor discontinuity") && drop_msg.contains("sudden temperature drop"),
+            "unexpected drop fault message: {drop_msg}"
+        );
+        // Must remain latched on subsequent periodic verify_heater ticks.
+        assert!(vh_drop.check_event(11.0, 220.0, 220.0).is_err());
+
+        // 3. Reproduced UNLOAD_FILAMENT unpowered spike: contact clears with PWM=0.00 and
+        //    reported temperature jumps +19.7 C in 0.3 s.
+        let mut vh_unpow = VerifyHeater::for_extruder_default("extruder");
+        assert!(vh_unpow.check_sample_jump(408.0, 265.3, 245.0, 0.0).is_ok());
+        let unpow_err = vh_unpow
+            .check_sample_jump(408.3, 285.0, 245.0, 0.0)
+            .expect_err("unpowered +19.7 C jump in 0.3 s must trip discontinuity fault");
+        assert!(
+            unpow_err.to_string().contains("unpowered temperature spike"),
+            "unexpected unpowered spike message: {unpow_err}"
+        );
+        assert!(vh_unpow.check_event(409.0, 245.0, 245.0).is_err());
+
+        // 4. Reproduced UNLOAD_FILAMENT powered spike: contact clears while PWM=1.00 and
+        //    reported temperature leaps +32.4 C in 0.9 s (+36 C/s, >4x physical 100 W rate).
+        let mut vh_pow = VerifyHeater::for_extruder_default("extruder");
+        assert!(vh_pow.check_sample_jump(407.0, 232.9, 245.0, 1.0).is_ok());
+        assert!(vh_pow.check_sample_jump(407.3, 242.0, 245.0, 1.0).is_ok());
+        assert!(vh_pow.check_sample_jump(407.6, 250.5, 245.0, 1.0).is_ok());
+        let pow_err = vh_pow
+            .check_sample_jump(407.9, 265.3, 245.0, 1.0)
+            .expect_err("powered +32.4 C jump in 0.9 s must trip discontinuity fault");
+        assert!(
+            pow_err.to_string().contains("physically impossible heating spike"),
+            "unexpected powered spike message: {pow_err}"
+        );
+
+        // 5. Tightened extruder verify_heater (20 s / +2.0 C) catches stalled 231 -> 232.4 C
+        //    heating in <= 21 s instead of allowing 60-89 s at 100% PWM.
+        let mut vh_stall = VerifyHeater::for_extruder_default("extruder");
+        let mut tripped_at = None;
+        for sec in 0..=25 {
+            let now = 320.0 + sec as f64;
+            let stalled_temp = 231.0 + (sec as f64) * 0.06; // only +1.2 C over 20 s
+            if vh_stall.check_event(now, stalled_temp, 245.0).is_err() {
+                tripped_at = Some(sec);
+                break;
+            }
+        }
+        assert!(
+            matches!(tripped_at, Some(s) if s <= 21),
+            "expected tightened verify_heater stall trip <= 21s, got {tripped_at:?}"
+        );
+
+        // 6. End-to-end Heater::check_verify_heater_sample latches discontinuity into check_verify_heater.
+        let h_guard = Heater::new(
+            "extruder",
+            "T0",
+            -30.0,
+            390.0,
+            170.0,
+            1.0,
+            1.0,
+            0.1,
+            None,
+            Box::new(
+                LinearAdcTemperature::from_adc_points(vec![(0.0, -30.0), (1.0, 390.0)]).unwrap(),
+            ),
+            HeaterControl::Pid(ControlPid::new(1.0, 1.0, 14.296, 1.271, 40.206, 280.0, None)),
+            Some(VerifyHeater::for_extruder_default("extruder")),
+        );
+        h_guard.set_temp(220.0).unwrap();
+        let raw0 = h_guard.handle_temperature_sample(1.0, 220.0).unwrap();
+        assert!(h_guard.check_verify_heater_sample(1.0, raw0, 0.35, 1.0).is_ok());
+        let raw1 = h_guard.handle_temperature_sample(1.3, 203.0).unwrap();
+        assert!(h_guard.check_verify_heater_sample(1.3, raw1, 0.35, 1.3).is_err());
+        assert!(h_guard.check_verify_heater(2.0).is_err());
     }
 }

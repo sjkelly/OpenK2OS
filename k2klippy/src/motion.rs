@@ -1579,6 +1579,7 @@ impl Toolhead {
 
         unsafe {
             for (mcu, ss) in &self.mcu_steppersyncs {
+                mcu.set_steppersync_clock_owned(true);
                 let mc = mcu.stepper_move_count().max(1) as i32;
                 steppersync_setup_movequeue(*ss, mcu.serial.serialqueue_ptr(), mc);
                 let (off, freq) = match &mcu.clocksync {
@@ -2160,6 +2161,37 @@ impl Toolhead {
         Ok(pt)
     }
 
+    /// Refresh `steppersync_set_time` across all MCUs at `CLOCK_POLL_INTERVAL` (~1 Hz)
+    /// using `sync_time = self.last_step_gen_time` (`motion_queuing.py:stats`) — never
+    /// `flush_time` or `0.0`! Because `Toolhead` holds sole ownership of secondary MCU
+    /// `calibrate_clock` once `bind_mcu_queues()` runs, pivoting `SecondarySync` at
+    /// `self.last_step_gen_time` (the exact seam between already-queued 32-bit ticks in
+    /// `StepCompress.queue` and steps about to be generated) guarantees strict clock
+    /// monotonicity across both active streaming and idle periods.
+    pub fn maybe_calibrate_clocks(&mut self) {
+        let now = get_monotonic();
+        let need_clock_cal = self.last_clock_calibrate_mono == 0.0
+            || now >= self.last_clock_calibrate_mono + CLOCK_POLL_INTERVAL;
+        if !need_clock_cal {
+            return;
+        }
+        let sync_time = self.last_step_gen_time;
+        unsafe {
+            for (mcu, ss) in &self.mcu_steppersyncs {
+                let (off, freq) = match &mcu.clocksync {
+                    McuClockSync::Primary(prim) => {
+                        prim.read().unwrap().calibrate_clock(sync_time, now)
+                    }
+                    McuClockSync::Secondary(sec) => {
+                        sec.write().unwrap().calibrate_clock(sync_time, now)
+                    }
+                };
+                steppersync_set_time(*ss, off, freq);
+            }
+        }
+        self.last_clock_calibrate_mono = now;
+    }
+
     /// Generate compressed `queue_step` / `set_next_step_dir` packets across all MCUs
     /// up to `(want_flush_time, want_step_gen_time)` (`motion_queuing.py:_advance_flush_time`).
     pub fn advance_flush_time(
@@ -2171,32 +2203,8 @@ impl Toolhead {
         let sg_time = want_step_gen_time.max(self.last_step_gen_time).max(flush_time);
         let clear_history_time = (flush_time - MOVE_HISTORY_EXPIRE).max(0.0);
 
-        // Refresh `steppersync_set_time` across all MCUs at `CLOCK_POLL_INTERVAL` (~1 Hz)
-        // using `sync_time = self.last_step_gen_time` (`motion_queuing.py:stats`) — never
-        // `flush_time`! Pivoting `SecondarySync` at `self.last_step_gen_time` (the exact seam
-        // between already-queued 32-bit ticks in `StepCompress.queue` and steps about to be
-        // generated over `[last_step_gen_time, sg_time]`) guarantees strict clock monotonicity
-        // regardless of whether `adjusted_freq` increases or decreases.
-        let now = get_monotonic();
-        let sync_time = self.last_step_gen_time;
-        let need_clock_cal = self.last_clock_calibrate_mono == 0.0
-            || now >= self.last_clock_calibrate_mono + CLOCK_POLL_INTERVAL;
+        self.maybe_calibrate_clocks();
         unsafe {
-            if need_clock_cal {
-                for (mcu, ss) in &self.mcu_steppersyncs {
-                    let (off, freq) = match &mcu.clocksync {
-                        McuClockSync::Primary(prim) => {
-                            prim.read().unwrap().calibrate_clock(sync_time, now)
-                        }
-                        McuClockSync::Secondary(sec) => {
-                            sec.write().unwrap().calibrate_clock(sync_time, now)
-                        }
-                    };
-                    steppersync_set_time(*ss, off, freq);
-                }
-                self.last_clock_calibrate_mono = now;
-            }
-
             let failed =
                 steppersyncmgr_gen_steps(self.ssm, flush_time, sg_time, clear_history_time);
             if !failed.is_null() {

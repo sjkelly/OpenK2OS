@@ -573,8 +573,9 @@ class MacroTest(unittest.TestCase):
         p['hark_cfs_slots']['tool_map_set'] = {}
         out = self.start(p, TOOL=0)
         self.assertFalse([l for l in out if 'Filament map' in l])
-        self.assertTrue([l for l in out if l.startswith(
-            '_SPOOL_PRINT_START')])
+        spool_lines = [l for l in out if l.startswith('_SPOOL_PRINT_START')]
+        self.assertTrue(spool_lines)
+        self.assertTrue(all('UNHOMED_Z=1' in l for l in spool_lines), spool_lines)
         self.assertNotIn('CFS_FEED_STOP', out)
         with self.assertRaises(MacroError) as cm:
             self.start(p, TOOL=1)
@@ -582,6 +583,13 @@ class MacroTest(unittest.TestCase):
         p['hark_cfs_slots']['tool_map']['T1'] = 'E'
         self.assertTrue([l for l in self.start(p, TOOL=1)
                          if l.startswith('_SPOOL_PRINT_START')])
+
+    def test_spool_print_start_passes_unhomed_z_to_nozzle_wipe(self):
+        p = self.printer(fitted=False, external=True, detected=True)
+        out_unhomed = self.render('_SPOOL_PRINT_START', p, UNHOMED_Z=1)
+        self.assertIn('NOZZLE_WIPE CONFIRM=1 UNHOMED_Z=1', out_unhomed)
+        out_default = self.render('_SPOOL_PRINT_START', p)
+        self.assertIn('NOZZLE_WIPE CONFIRM=1 UNHOMED_Z=0', out_default)
 
     def test_runout_on_the_external_spool_does_not_refill(self):
         p = self.printer(tmap={t: 'E' for t in ('T0', 'T1', 'T2', 'T3')},

@@ -63,11 +63,13 @@
                            move.accel_t, move.cruise_t, move.decel_t,
 --- a/toolhead.py
 +++ b/toolhead.py
-@@ -10,6 +10,360 @@
+@@ -10,6 +10,419 @@
  #   mm/second), _v2 is velocity squared (mm^2/s^2), _t is time (in
  #   seconds), _r is ratio (scalar between 0.0 and 1.0)
  
 +SCURVE_COALESCE_COS_MIN = 0.9961946980917455
++SCURVE_ARC_COALESCE_COS_MIN = 0.9659258262890683
++SCURVE_ARC_COALESCE_MAX_CHORD_MM = 2.5
 +
 +def _calc_move_jerk(is_drip, move_accel, base_max_accel, base_max_jerk):
 +    if (is_drip or base_max_jerk <= 0. or base_max_accel <= 0.
@@ -278,21 +280,33 @@
 +            hi = v_max
 +            trap_guess = math.sqrt(max(0., 0.5 * (v0 * v0 + v1 * v1) + accel * dist))
 +            guess = min(hi, max(lo, trap_guess))
-+            for _ in range(12):
++            tol_d = 1.e-12 * max(1., dist)
++            tol_v = 1.e-13 * max(1., v_max)
++            for _ in range(32):
 +                f = (_scurve_ramp_dist(v0, guess, accel, eff_jerk)
 +                     + _scurve_ramp_dist(guess, v1, accel, eff_jerk)
 +                     - dist)
-+                if abs(f) <= 1.e-15:
-+                    lo = guess
++                df = (_scurve_ramp_dist_deriv(v0, guess, accel, eff_jerk)
++                      + _scurve_ramp_dist_deriv(v1, guess, accel, eff_jerk))
++                if abs(f) <= tol_d:
++                    if f <= 0.:
++                        lo = guess
++                    else:
++                        back = max(tol_v, f / df) if df > 0. else tol_v
++                        lo = max(lo, guess - back)
 +                    break
 +                if f > 0.:
 +                    hi = guess
 +                else:
 +                    lo = guess
-+                df = (_scurve_ramp_dist_deriv(v0, guess, accel, eff_jerk)
-+                      + _scurve_ramp_dist_deriv(v1, guess, accel, eff_jerk))
++                if hi - lo <= tol_v:
++                    break
 +                if df > 0.:
-+                    cand = guess - f / df
++                    step = f / df
++                    cand = guess - step
++                    if abs(step) <= tol_v:
++                        lo = max(lo, min(hi, cand) - tol_v)
++                        break
 +                    guess = cand if (cand > lo and cand < hi) else 0.5 * (lo + hi)
 +                else:
 +                    guess = 0.5 * (lo + hi)
@@ -342,24 +356,41 @@
 +    dt_full = ms[2]
 +    if target_local >= _eval_ms_dist(ms, dt_full):
 +        return dt_full
++    c1, c2, c3 = ms[3], ms[4], ms[5]
++    if c3 == 0.:
++        if c2 == 0.:
++            if c1 > 0.:
++                return min(dt_full, max(tau_lo, target_local / c1))
++            return tau_lo
++        disc = max(0., c1 * c1 + 4. * c2 * target_local)
++        denom = c1 + math.sqrt(disc)
++        if denom > 0.:
++            tau = (2. * target_local) / denom
++            return min(dt_full, max(tau_lo, tau))
++    tol_s = 1.e-12 * max(1., target_local)
++    tol_t = 1.e-14 * max(1., dt_full)
 +    lo = tau_lo
 +    hi = dt_full
 +    d_lo = _eval_ms_dist(ms, lo)
 +    d_hi = _eval_ms_dist(ms, hi)
 +    tau = (lo + (hi - lo) * ((target_local - d_lo) / (d_hi - d_lo))
 +           if d_hi > d_lo else 0.5 * (lo + hi))
-+    c1, c2, c3 = ms[3], ms[4], ms[5]
-+    for _ in range(12):
++    for _ in range(32):
 +        err = _eval_ms_dist(ms, tau) - target_local
-+        if abs(err) <= 1.e-15:
++        if abs(err) <= tol_s:
 +            return tau
 +        if err > 0.:
 +            hi = tau
 +        else:
 +            lo = tau
++        if hi - lo <= tol_t:
++            return 0.5 * (lo + hi)
 +        v = c1 + (2. * c2 + 3. * c3 * tau) * tau
 +        if v > 1.e-12:
-+            cand = tau - err / v
++            step = err / v
++            cand = tau - step
++            if abs(step) <= tol_t:
++                return min(hi, max(lo, cand))
 +            tau = cand if (cand > lo and cand < hi) else 0.5 * (lo + hi)
 +        else:
 +            tau = 0.5 * (lo + hi)
@@ -391,7 +422,7 @@
 +            break
 +    return segs
 +
-+def _can_coalesce_scurve_moves(prev, curr, pa_extrude_only):
++def _can_coalesce_scurve_base(prev, curr, pa_extrude_only):
 +    if prev.jerk <= 0. or curr.jerk <= 0.:
 +        return False
 +    if prev.is_kinematic_move != curr.is_kinematic_move:
@@ -402,29 +433,57 @@
 +        return False
 +    if abs(prev.max_cruise_v2 - curr.max_cruise_v2) > 1.e-6 * prev.max_cruise_v2:
 +        return False
++    if prev.next_junction_v2 < prev.max_cruise_v2 * (1. - 1.e-9):
++        return False
 +    prev_e = len(prev.axes_d) > 3 and prev.axes_d[3] != 0.
 +    curr_e = len(curr.axes_d) > 3 and curr.axes_d[3] != 0.
 +    prev_r3 = prev.axes_r[3] if len(prev.axes_r) > 3 else 0.
 +    curr_r3 = curr.axes_r[3] if len(curr.axes_r) > 3 else 0.
-+    if prev_e != curr_e or abs(prev_r3 - curr_r3) > 1.e-9:
++    if prev_e != curr_e:
++        return False
++    if prev_e and ((prev_r3 > 0.) != (curr_r3 > 0.) or abs(prev_r3 - curr_r3) > 0.005):
 +        return False
 +    if prev_e:
 +        prev_pa = prev_r3 > 0. and (prev.axes_d[0] != 0. or prev.axes_d[1] != 0. or pa_extrude_only)
 +        curr_pa = curr_r3 > 0. and (curr.axes_d[0] != 0. or curr.axes_d[1] != 0. or pa_extrude_only)
 +        if prev_pa != curr_pa:
 +            return False
-+    if prev.is_kinematic_move:
-+        dot = (prev.axes_r[0] * curr.axes_r[0]
-+               + prev.axes_r[1] * curr.axes_r[1]
-+               + prev.axes_r[2] * curr.axes_r[2])
-+        if dot < SCURVE_COALESCE_COS_MIN:
++    return True
++
++def _try_coalesce_scurve_into_span(sp, prev, curr, pa_extrude_only, is_committed_head):
++    if not _can_coalesce_scurve_base(prev, curr, pa_extrude_only):
++        return False
++    if not prev.is_kinematic_move:
++        return curr.corner_v2 >= sp[6] * (1. - 1.e-9)
++    dot = (prev.axes_r[0] * curr.axes_r[0]
++           + prev.axes_r[1] * curr.axes_r[1]
++           + prev.axes_r[2] * curr.axes_r[2])
++    if dot >= SCURVE_COALESCE_COS_MIN and curr.corner_v2 >= sp[6] * (1. - 1.e-9):
++        return True
++    if (prev.move_d <= SCURVE_ARC_COALESCE_MAX_CHORD_MM
++        and curr.move_d <= SCURVE_ARC_COALESCE_MAX_CHORD_MM
++        and dot >= SCURVE_ARC_COALESCE_COS_MIN
++        and curr.corner_v2 > 0.):
++        if is_committed_head and curr.corner_v2 < sp[7] * (1. - 1.e-9):
 +            return False
-+    return curr.corner_v2 >= prev.max_cruise_v2 * (1. - 1.e-9)
++        if not sp[13]:
++            curvature_compatible = sp[2] <= SCURVE_ARC_COALESCE_MAX_CHORD_MM
++        else:
++            curvature_compatible = (curr.corner_v2 >= 0.75 * sp[6]
++                                    and curr.corner_v2 <= 1.35 * sp[6])
++        if curvature_compatible:
++            new_ceil = min(sp[6], curr.corner_v2)
++            sp[13] = True
++            sp[6] = new_ceil
++            sp[7] = min(sp[7], new_ceil)
++            sp[8] = min(sp[8], sp[7])
++            return True
++    return False
 +
  # Class to track each move request
  class Move:
      def __init__(self, toolhead, start_pos, end_pos, speed):
-@@ -47,15 +401,25 @@
+@@ -47,15 +460,25 @@
          self.max_cruise_v2 = velocity**2
          self.delta_v2 = 2.0 * move_d * self.accel
          self.next_junction_v2 = 999999999.9
@@ -452,7 +511,7 @@
          self.delta_v2 = 2.0 * self.move_d * self.accel
          self.mcr_delta_v2 = min(self.mcr_delta_v2, self.delta_v2)
      def limit_next_junction_speed(self, speed):
-@@ -76,10 +440,9 @@
+@@ -76,10 +499,9 @@
          # Allow extra axes to calculate maximum junction
          ea_v2 = [ea.calc_junction(prev_move, self, e_index+3)
                   for e_index, ea in enumerate(self.toolhead.extra_axes)]
@@ -466,7 +525,7 @@
          if self.is_kinematic_move:
              # Find max velocity using "approximated centripetal velocity"
              axes_r = self.axes_r
-@@ -100,12 +463,23 @@
+@@ -100,12 +522,23 @@
                  quarter_tan_theta_d2 = .25 * sin_theta_d2 / cos_theta_d2
                  move_centripetal_v2 = self.delta_v2 * quarter_tan_theta_d2
                  pmove_centripetal_v2 = prev_move.delta_v2 * quarter_tan_theta_d2
@@ -494,7 +553,7 @@
      def set_junction(self, start_v2, cruise_v2, end_v2):
          # Determine accel, cruise, and decel portions of the move distance
          half_inv_accel = .5 / self.accel
-@@ -141,10 +515,121 @@
+@@ -141,10 +574,125 @@
          if self.queue:
              return self.queue[-1]
          return None
@@ -510,12 +569,16 @@
 +        m0 = queue[0]
 +        spans = [[0, 0, m0.move_d, m0.accel, m0.mcr_accel, m0.jerk,
 +                  m0.max_cruise_v2, m0.max_start_v2, m0.max_mcr_start_v2,
-+                  0., 0., 0., False]]
++                  0., 0., 0., False, False]]
++        active_stream = not th.special_queuing_state
 +        for i in range(1, n):
 +            prev = queue[i - 1]
 +            curr = queue[i]
-+            if _can_coalesce_scurve_moves(prev, curr, pa_extrude_only):
-+                sp = spans[-1]
++            sp = spans[-1]
++            is_committed_head = active_stream and len(spans) == 1
++            if ((i - sp[0]) < 512
++                and _try_coalesce_scurve_into_span(
++                    sp, prev, curr, pa_extrude_only, is_committed_head)):
 +                sp[1] = i
 +                sp[2] += curr.move_d
 +            else:
@@ -526,7 +589,7 @@
 +                mm_v2 = min(ms_v2, fwd_mcr)
 +                spans.append([i, i, curr.move_d, curr.accel, curr.mcr_accel,
 +                              curr.jerk, curr.max_cruise_v2, ms_v2, mm_v2,
-+                              0., 0., 0., False])
++                              0., 0., 0., False, False])
 +        # 2. Backward pass across super-moves
 +        g_len = len(spans)
 +        update_flush_count = lazy
@@ -617,7 +680,7 @@
          flush_count = len(queue)
          # Traverse queue from last to first move and determine maximum
          # junction speed assuming the robot comes to a complete stop
-@@ -251,6 +736,9 @@
+@@ -251,6 +799,9 @@
          self.trapq = self.motion_queuing.allocate_trapq()
          self.trapq_append = self.motion_queuing.lookup_trapq_append()
          self.trapq_append_segs = self.motion_queuing.lookup_trapq_append_segs()
@@ -627,7 +690,7 @@
          # Create kinematics class
          gcode = self.printer.lookup_object('gcode')
          self.Coord = gcode.Coord
-@@ -299,18 +787,53 @@
+@@ -299,18 +850,53 @@
          next_move_time = self.print_time
          with self.reactor.assert_no_pause():
              for move in moves:
@@ -693,7 +756,7 @@
                  for cb in move.timing_callbacks:
                      cb(next_move_time)
          # Generate steps for moves
-@@ -476,7 +999,9 @@
+@@ -476,7 +1062,9 @@
          return [None, None, None] + self.extra_axes
      # Homing "drip move" handling
      def _drip_load_trapq(self, submit_move):

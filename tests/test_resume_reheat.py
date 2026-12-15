@@ -182,6 +182,7 @@ class ResumeReheatTest(unittest.TestCase):
                     'axis_maximum': {'z': 360.0},
                 },
                 'k2_cfs': {'fitted': False},
+                'print_stats': {'state': 'printing'},
             }
 
         # 1. 0.8 mm nozzle hot finish at Z=48.08: retracts 2.60 mm, blasts fan,

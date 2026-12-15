@@ -425,12 +425,25 @@ pub fn build_master_scurve(
             let mut hi = v_max;
             let trap_guess = m_sqrt(m_max(0.0, 0.5 * (v0 * v0 + v1 * v1) + accel * dist));
             let mut guess = m_min(hi, m_max(lo, trap_guess));
-            for _ in 0..12 {
+            let tol_d = 1.0e-12 * m_max(1.0, dist);
+            let tol_v = 1.0e-13 * m_max(1.0, v_max);
+            for _ in 0..32 {
                 let f = scurve_ramp_dist(v0, guess, accel, eff_jerk)
                     + scurve_ramp_dist(guess, v1, accel, eff_jerk)
                     - dist;
-                if m_fabs(f) <= 1.0e-15 {
-                    lo = guess;
+                let df = scurve_ramp_dist_deriv(v0, guess, accel, eff_jerk)
+                    + scurve_ramp_dist_deriv(v1, guess, accel, eff_jerk);
+                if m_fabs(f) <= tol_d {
+                    lo = if f <= 0.0 {
+                        guess
+                    } else {
+                        let back = if df > 0.0 {
+                            m_max(tol_v, f / df)
+                        } else {
+                            tol_v
+                        };
+                        m_max(lo, guess - back)
+                    };
                     break;
                 }
                 if f > 0.0 {
@@ -438,10 +451,16 @@ pub fn build_master_scurve(
                 } else {
                     lo = guess;
                 }
-                let df = scurve_ramp_dist_deriv(v0, guess, accel, eff_jerk)
-                    + scurve_ramp_dist_deriv(v1, guess, accel, eff_jerk);
+                if hi - lo <= tol_v {
+                    break;
+                }
                 if df > 0.0 {
-                    let cand = guess - f / df;
+                    let step = f / df;
+                    let cand = guess - step;
+                    if m_fabs(step) <= tol_v {
+                        lo = m_max(lo, m_min(hi, cand) - tol_v);
+                        break;
+                    }
                     guess = if cand > lo && cand < hi {
                         cand
                     } else {
@@ -529,6 +548,24 @@ fn solve_tau_at_dist(ms: &MasterSeg, tau_lo: f64, s_target: f64) -> f64 {
     if target_local >= ms.eval_dist(ms.dt) {
         return ms.dt;
     }
+    // Exact closed-form root for cruise (`c2 == 0, c3 == 0`) and constant-accel/decel (`c3 == 0`)
+    // segments, avoiding sub-ULP Newton/bisection stalls when `target_local` is tens of mm.
+    if ms.c3 == 0.0 {
+        if ms.c2 == 0.0 {
+            if ms.c1 > 0.0 {
+                return m_min(ms.dt, m_max(tau_lo, target_local / ms.c1));
+            }
+            return tau_lo;
+        }
+        let disc = m_max(0.0, ms.c1 * ms.c1 + 4.0 * ms.c2 * target_local);
+        let denom = ms.c1 + m_sqrt(disc);
+        if denom > 0.0 {
+            let tau = (2.0 * target_local) / denom;
+            return m_min(ms.dt, m_max(tau_lo, tau));
+        }
+    }
+    let tol_s = 1.0e-12 * m_max(1.0, target_local);
+    let tol_t = 1.0e-14 * m_max(1.0, ms.dt);
     let mut lo = tau_lo;
     let mut hi = ms.dt;
     let d_lo = ms.eval_dist(lo);
@@ -538,9 +575,9 @@ fn solve_tau_at_dist(ms: &MasterSeg, tau_lo: f64, s_target: f64) -> f64 {
     } else {
         0.5 * (lo + hi)
     };
-    for _ in 0..12 {
+    for _ in 0..32 {
         let err = ms.eval_dist(tau) - target_local;
-        if m_fabs(err) <= 1.0e-15 {
+        if m_fabs(err) <= tol_s {
             return tau;
         }
         if err > 0.0 {
@@ -548,9 +585,16 @@ fn solve_tau_at_dist(ms: &MasterSeg, tau_lo: f64, s_target: f64) -> f64 {
         } else {
             lo = tau;
         }
+        if hi - lo <= tol_t {
+            return 0.5 * (lo + hi);
+        }
         let v = ms.eval_vel(tau);
         if v > 1.0e-12 {
-            let cand = tau - err / v;
+            let step = err / v;
+            let cand = tau - step;
+            if m_fabs(step) <= tol_t {
+                return m_min(hi, m_max(lo, cand));
+            }
             tau = if cand > lo && cand < hi {
                 cand
             } else {
@@ -891,5 +935,130 @@ mod tests {
         assert!(total_emitted_segs <= 28, "total_emitted_segs={}", total_emitted_segs);
         assert!((total_sliced_d - total_dist).abs() < 1e-10);
         assert!(((pt - 1.0) - master_total_t).abs() < 1e-11);
+    }
+
+    #[test]
+    fn test_slicing_low_accel_long_mesh_splits_and_cubic_splits_zero_discontinuity() {
+        // Exact K2 Plus Layer-1 travel geometry (`Body1_PLA_2m59s.gcode`: ACCEL=500, SCV=9,
+        // jerk=7_500_000, 7 bed_mesh splits over 191.266 mm). Previously `solve_tau_at_dist`
+        // stalled on a sub-ULP `1e-15` tolerance at the 25 mm split, leaving a 0.178 mm jump
+        // that tripped `stepcompress` with `Invalid sequence` under Input Shaper.
+        let splits = [25.0, 15.0, 20.0, 25.0, 35.0, 55.0, 16.266];
+        let total_dist: f64 = splits.iter().sum();
+        let (master, m_cnt) =
+            build_master_scurve(total_dist, 7.075, 500.0, 9.0, 500.0, 7_500_000.0);
+        assert!(m_cnt >= 4 && m_cnt <= 7);
+
+        // Triangular profile (peak ~309.5 mm/s < 500 mm/s) must NOT emit a spurious cruise gap
+        // from an unconverged `build_master_scurve` Newton loop.
+        for seg in &master[..m_cnt] {
+            if seg.c2 == 0.0 && seg.c3 == 0.0 {
+                assert!(
+                    seg.dt < 1e-9,
+                    "unexpected spurious cruise segment dt={} on triangular move",
+                    seg.dt
+                );
+            }
+        }
+
+        let mut cursor = MasterSliceCursor::default();
+        let mut pt = 7.342603;
+        let mut cum_s = 0.0;
+        let mut pos_x = 160.0;
+        let mut pos_y = -1.0;
+        let rx = -0.2220102;
+        let ry = 0.9750443;
+
+        for (idx, &sub_d) in splits.iter().enumerate() {
+            cum_s += sub_d;
+            let expected_end_x = pos_x + rx * sub_d;
+            let expected_end_y = pos_y + ry * sub_d;
+            let (xyz, _, cnt, next_pt) = slice_master_for_submove(
+                &master,
+                m_cnt,
+                &mut cursor,
+                cum_s,
+                idx + 1 == splits.len(),
+                pt,
+                pos_x,
+                pos_y,
+                0.855,
+                0.0,
+                rx,
+                ry,
+                0.0,
+                0.0,
+                0.0,
+                false,
+            );
+            assert!(cnt >= 1);
+            let mut sub_sum = 0.0;
+            for k in 0..cnt {
+                let s = &xyz[k];
+                let dt = s.move_t;
+                sub_sum += (s.c1 + (s.c2 + s.c3 * dt) * dt) * dt;
+            }
+            assert!(
+                (sub_sum - sub_d).abs() < 1e-10,
+                "split {idx}: emitted dist {sub_sum} != expected {sub_d} (err={})",
+                sub_sum - sub_d
+            );
+            let last = &xyz[cnt - 1];
+            let dt = last.move_t;
+            let d_last = (last.c1 + (last.c2 + last.c3 * dt) * dt) * dt;
+            let actual_end_x = last.start_x + last.axes_r_x * d_last;
+            let actual_end_y = last.start_y + last.axes_r_y * d_last;
+            assert!(
+                (actual_end_x - expected_end_x).abs() < 1e-9
+                    && (actual_end_y - expected_end_y).abs() < 1e-9,
+                "split {idx}: seam discontinuity ({actual_end_x},{actual_end_y}) vs ({expected_end_x},{expected_end_y})"
+            );
+            pos_x = expected_end_x;
+            pos_y = expected_end_y;
+            pt = next_pt;
+        }
+
+        // Also stress cubic jerk-ramp slicing (`c3 != 0`) across large `target_local` values
+        // where `1 ULP` of `s_target` exceeds `1e-15`.
+        let (cubic_master, cm_cnt) =
+            build_master_scurve(60.0, 5.0, 300.0, 5.0, 10_000.0, 100_000.0);
+        assert!(cm_cnt >= 4);
+        let mut c_cursor = MasterSliceCursor::default();
+        let mut c_pt = 0.0;
+        let mut c_cum = 0.0;
+        for idx in 0..24 {
+            let sub_d = 2.5;
+            c_cum += sub_d;
+            let (xyz, _, cnt, next_pt) = slice_master_for_submove(
+                &cubic_master,
+                cm_cnt,
+                &mut c_cursor,
+                c_cum,
+                idx == 23,
+                c_pt,
+                idx as f64 * sub_d,
+                0.0,
+                0.0,
+                0.0,
+                1.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                false,
+            );
+            let sub_sum: f64 = xyz[..cnt]
+                .iter()
+                .map(|s| {
+                    let dt = s.move_t;
+                    (s.c1 + (s.c2 + s.c3 * dt) * dt) * dt
+                })
+                .sum();
+            assert!(
+                (sub_sum - sub_d).abs() < 1e-10,
+                "cubic split {idx}: emitted {sub_sum} vs {sub_d}"
+            );
+            c_pt = next_pt;
+        }
     }
 }

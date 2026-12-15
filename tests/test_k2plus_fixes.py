@@ -114,6 +114,24 @@ class K2PlusConfigFixesTest(unittest.TestCase):
             self.assertEqual(ext_max, 390.0, path.name)
             self.assertEqual(bed_max, 135.0, path.name)
 
+    def test_verify_heater_extruder_uses_tight_runaway_window(self):
+        for path in (
+            ROOT / "config" / "mainline_stage2.cfg",
+            ROOT / "config" / "mainline_stage2_k2plus.cfg",
+        ):
+            text = path.read_text(encoding="utf-8")
+            sec = re.search(
+                r"(?ms)^\[verify_heater extruder\]\n(.*?)(?=^\[)", text
+            ).group(1)
+            gain_time = float(
+                re.search(r"^check_gain_time:\s*([0-9.]+)", sec, re.M).group(1)
+            )
+            heating_gain = float(
+                re.search(r"^heating_gain:\s*([0-9.]+)", sec, re.M).group(1)
+            )
+            self.assertEqual(gain_time, 20.0, path.name)
+            self.assertEqual(heating_gain, 2.0, path.name)
+
     def test_k2plus_screws_tilt_adjust_configured(self):
         import jinja2
 

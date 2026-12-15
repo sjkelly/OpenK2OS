@@ -1977,6 +1977,12 @@ pub trait ZAlignBackend {
     fn print_state(&self) -> (&str, f64) {
         ("standby", 0.0)
     }
+    /// True while a pre-print startup macro (`START_PRINT` / `PRINT_START`) is still executing
+    /// before Layer 1 begins, so chute-purge extrusions (`_SPOOL_PRINT_START`, `CFS_PRINT_START`)
+    /// do not block `SMART_HOME_Z`'s legitimate `KZ_ALIGN_BOTTOM` fallback.
+    fn is_preprint_startup(&self) -> bool {
+        false
+    }
     fn homed_axes(&self) -> &str {
         ""
     }
@@ -2107,7 +2113,9 @@ impl K2ZAlignDriver {
         }
 
         let (state, print_duration) = backend.print_state();
-        if state == "paused" || (state == "printing" && print_duration > 0.0) {
+        if state == "paused"
+            || (state == "printing" && print_duration > 0.0 && !backend.is_preprint_startup())
+        {
             return Err(format!(
                 "K2 Z bottom reference refused while print state is {state} (print={print_duration:.3}s)"
             ));
@@ -7675,9 +7683,18 @@ mod tests {
         outcomes: VecDeque<ZAlignQueryOutcome>,
         trigger_heights: Vec<f64>,
         force_stops: usize,
+        pstate: &'static str,
+        print_dur: f64,
+        preprint: bool,
     }
 
     impl ZAlignBackend for MockZAlignBackend {
+        fn print_state(&self) -> (&str, f64) {
+            (self.pstate, self.print_dur)
+        }
+        fn is_preprint_startup(&self) -> bool {
+            self.preprint
+        }
         fn homed_axes(&self) -> &str {
             &self.homed
         }
@@ -7752,6 +7769,9 @@ mod tests {
             ]),
             trigger_heights: vec![352.65, 353.10],
             force_stops: 0,
+            pstate: "standby",
+            print_dur: 0.0,
+            preprint: false,
         };
         let logs = drv.align_bottom(&mut backend, true, None, None).unwrap();
         assert_eq!(drv.last_passes, 2);
@@ -7760,6 +7780,31 @@ mod tests {
         assert!(backend.homed.contains('z'));
         assert!(drv.bottom_mcu.as_ref().unwrap().contains_key("stepper_z1"));
         assert!(logs.iter().any(|l| l.contains("retrying")));
+
+        // Mid-print & paused guards must still refuse KZ_ALIGN_BOTTOM, while pre-print
+        // startup (`START_PRINT` after chute purge extrusion) is permitted.
+        backend.pstate = "printing";
+        backend.print_dur = 169.061;
+        backend.preprint = false;
+        let err_mid = drv.align_bottom(&mut backend, true, None, None).unwrap_err();
+        assert!(err_mid.contains("refused while print state is printing"));
+
+        backend.pstate = "paused";
+        backend.preprint = true;
+        let err_paused = drv.align_bottom(&mut backend, true, None, None).unwrap_err();
+        assert!(err_paused.contains("refused while print state is paused"));
+
+        backend.pstate = "printing";
+        backend.print_dur = 169.061;
+        backend.preprint = true;
+        backend.outcomes.push_back(ZAlignQueryOutcome::Status {
+            flag: 1,
+            delta_error1: 2,
+        });
+        assert!(drv.align_bottom(&mut backend, true, None, None).is_ok());
+        backend.pstate = "standby";
+        backend.print_dur = 0.0;
+        backend.preprint = false;
 
         // KZ_ALIGN_MEASURE finds PA15 @ ~352.65 and PA8 @ ~353.10 and suggests min (352.65)
         backend.z = 340.0;
