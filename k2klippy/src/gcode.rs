@@ -963,9 +963,13 @@ pub struct GCodeHost {
     idle_timeout_template: CompiledTemplate,
     idle_expired: bool,
     in_idle_gcode: bool,
+    in_delayed_gcode: bool,
     idle_timer_id: Option<TimerId>,
     last_activity_time: f64,
     last_wait_hw_tick_mono: f64,
+    cpu_idle_governor_active: bool,
+    cpufreq_supported: Option<bool>,
+    cpufreq_policy_dir: PathBuf,
 
     gcode_move: GCodeMoveState,
     print_stats: PrintStatsState,
@@ -1797,9 +1801,13 @@ impl GCodeHost {
             idle_timeout_template,
             idle_expired: false,
             in_idle_gcode: false,
+            in_delayed_gcode: false,
             idle_timer_id: None,
             last_activity_time: now,
             last_wait_hw_tick_mono: 0.0,
+            cpu_idle_governor_active: false,
+            cpufreq_supported: None,
+            cpufreq_policy_dir: PathBuf::from("/sys/devices/system/cpu/cpufreq/policy0"),
             gcode_move: gm,
             print_stats: PrintStatsState::default(),
             sdcard,
@@ -2445,11 +2453,14 @@ impl GCodeHost {
 
     /// Execute a multi-line G-code script synchronously.
     pub fn run_script(&mut self, script: &str) -> Result<(), GCodeError> {
-        if !self.in_idle_gcode {
+        if !self.in_idle_gcode && !self.in_delayed_gcode {
             let now = monotonic_sec();
             self.last_activity_time = now;
             self.idle_expired = false;
             self.arm_idle_timer(now + self.idle_timeout_sec);
+            if self.cpu_idle_governor_active {
+                self.set_cpu_governor_idle(false);
+            }
         }
         for raw_line in script.split('\n') {
             let Some(gcmd) = parse_gcode_line(raw_line)? else {
@@ -2503,6 +2514,49 @@ impl GCodeHost {
         }
     }
 
+    /// Switch the Linux cpufreq governor on the host SoC (e.g. Allwinner T113-i:
+    /// `schedutil` scales down to 480 MHz @ 0.90 V when idle, while `performance`
+    /// locks 1200 MHz @ 1.10 V during printing and foreground commands for zero
+    /// PLL-reparenting jitter). Gracefully no-ops on hosts without writable sysfs cpufreq.
+    pub fn set_cpu_governor_idle(&mut self, idle: bool) -> bool {
+        if self.cpufreq_supported == Some(false) {
+            return false;
+        }
+        let target = if idle { "schedutil" } else { "performance" };
+        let avail_path = self.cpufreq_policy_dir.join("scaling_available_governors");
+        let gov_path = self.cpufreq_policy_dir.join("scaling_governor");
+        let Ok(avail) = std::fs::read_to_string(&avail_path) else {
+            self.cpufreq_supported = Some(false);
+            return false;
+        };
+        if !avail.split_whitespace().any(|g| g == target) {
+            return false;
+        }
+        match std::fs::write(&gov_path, target) {
+            Ok(()) => {
+                self.cpufreq_supported = Some(true);
+                self.cpu_idle_governor_active = idle;
+                true
+            }
+            Err(_) => {
+                self.cpufreq_supported = Some(false);
+                false
+            }
+        }
+    }
+
+    fn read_cpu_governor_status(&self) -> Option<(String, Option<u64>)> {
+        let gov = std::fs::read_to_string(self.cpufreq_policy_dir.join("scaling_governor"))
+            .ok()?
+            .trim()
+            .to_string();
+        let mhz = std::fs::read_to_string(self.cpufreq_policy_dir.join("scaling_cur_freq"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .map(|khz| khz / 1000);
+        Some((gov, mhz))
+    }
+
     /// Evaluate `[idle_timeout]` expiration at `now`, firing `[idle_timeout] gcode:` once when due
     /// and returning the next monotonic waketime for the reactor timer.
     pub fn check_idle_timeout(&mut self, now: f64) -> f64 {
@@ -2512,6 +2566,9 @@ impl GCodeHost {
         if self.print_stats.state == "printing" || self.sdcard.is_active {
             self.last_activity_time = now;
             self.idle_expired = false;
+            if self.cpu_idle_governor_active {
+                self.set_cpu_governor_idle(false);
+            }
             return now + self.idle_timeout_sec.max(0.1);
         }
         let elapsed = now - self.last_activity_time;
@@ -2520,6 +2577,7 @@ impl GCodeHost {
         }
         if !self.idle_expired {
             self.idle_expired = true;
+            let enter_cpu_idle = self.print_stats.state != "paused";
             let printer_val = self.build_template_printer_snapshot();
             let mut actions = HostActions::new();
             let rendered_res = {
@@ -2552,6 +2610,9 @@ impl GCodeHost {
                 Err(err) => {
                     self.respond_error(&err.to_string());
                 }
+            }
+            if enter_cpu_idle {
+                self.set_cpu_governor_idle(true);
             }
         }
         NEVER
@@ -3036,7 +3097,10 @@ impl GCodeHost {
         }
         match rendered_res {
             Ok(script) => {
+                let prev = self.in_delayed_gcode;
+                self.in_delayed_gcode = true;
                 let _ = self.run_script(&script);
+                self.in_delayed_gcode = prev;
             }
             Err(err) => {
                 self.respond_error(&err.to_string());
@@ -3630,6 +3694,45 @@ impl GCodeHost {
             ));
             Ok(())
         });
+
+        self.register_command(
+            "SET_CPU_GOVERNOR",
+            "Switch host CPU frequency governor (MODE=idle|performance) or report status",
+            |host, gcmd| {
+                if let Some(mode_raw) = gcmd.get_opt_str("MODE").or_else(|| gcmd.get_opt_str("GOVERNOR")) {
+                    let idle = match mode_raw.trim().to_ascii_lowercase().as_str() {
+                        "idle" | "schedutil" | "powersave" => true,
+                        "performance" | "active" => false,
+                        other => {
+                            return Err(GCodeError::new(format!(
+                                "SET_CPU_GOVERNOR: unsupported mode '{}' (use idle or performance)",
+                                other
+                            )));
+                        }
+                    };
+                    let changed = host.set_cpu_governor_idle(idle);
+                    if let Some((gov, mhz)) = host.read_cpu_governor_status() {
+                        let freq_str = mhz
+                            .map(|f| format!(" ({f} MHz)"))
+                            .unwrap_or_default();
+                        host.respond_info(&format!(
+                            "CPU governor: {gov}{freq_str}{}",
+                            if changed { "" } else { " (unchanged)" }
+                        ));
+                    } else {
+                        host.respond_info("CPU governor: unavailable on this host");
+                    }
+                } else if let Some((gov, mhz)) = host.read_cpu_governor_status() {
+                    let freq_str = mhz
+                        .map(|f| format!(" ({f} MHz)"))
+                        .unwrap_or_default();
+                    host.respond_info(&format!("CPU governor: {gov}{freq_str}"));
+                } else {
+                    host.respond_info("CPU governor: unavailable on this host");
+                }
+                Ok(())
+            },
+        );
 
         // `[print_stats]`
         self.register_command(
@@ -15813,6 +15916,156 @@ allow_motion: true
             let backend = LiveZAlignBackend { host: &mut host };
             assert!(!backend.is_preprint_startup());
         }
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn delayed_gcode_does_not_reset_idle_timeout_and_cpu_governor_scales_on_idle() {
+        let cfg = KlipperConfig::parse_str(
+            r#"[printer]
+kinematics: none
+max_velocity: 300
+max_accel: 3000
+
+[idle_timeout]
+timeout: 600
+gcode:
+    {% if printer.print_stats.state == "paused" %}
+        M104 S0
+    {% elif printer.print_stats.state != "printing" %}
+        TURN_OFF_HEATERS
+        M84
+        RESPOND MSG="idle_fired"
+    {% endif %}
+
+[delayed_gcode _COOLDOWN_TICK]
+gcode:
+    RESPOND MSG="tick"
+"#,
+            None,
+        )
+        .unwrap();
+
+        let mut host = GCodeHost::new(cfg).unwrap();
+        host.set_ready();
+
+        // Point cpufreq at a synthetic temp policy directory so we can verify
+        // performance <-> schedutil transitions without touching host sysfs.
+        let tmp = std::env::temp_dir().join(format!(
+            "k2klippy_cpufreq_test_{}_{}",
+            std::process::id(),
+            monotonic_sec() as u64
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        fs::write(
+            tmp.join("scaling_available_governors"),
+            "performance schedutil\n",
+        )
+        .unwrap();
+        fs::write(tmp.join("scaling_governor"), "performance\n").unwrap();
+        fs::write(tmp.join("scaling_cur_freq"), "1200000\n").unwrap();
+        host.cpufreq_policy_dir = tmp.clone();
+        host.cpufreq_supported = None;
+
+        let outputs = Arc::new(Mutex::new(Vec::<String>::new()));
+        let outputs_cb = Arc::clone(&outputs);
+        host.add_output_listener(Arc::new(move |line| {
+            outputs_cb.lock().unwrap().push(line.to_string());
+        }));
+
+        // Foreground activity sets last_activity_time and ensures performance governor.
+        host.run_script("G28\nM104 S200").unwrap();
+        let activity_before = host.last_activity_time;
+        assert_eq!(
+            fs::read_to_string(tmp.join("scaling_governor"))
+                .unwrap()
+                .trim(),
+            "performance"
+        );
+
+        // Background delayed_gcode MUST NOT reset last_activity_time or prevent idle_timeout.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        host.fire_delayed_gcode("_COOLDOWN_TICK");
+        assert_eq!(
+            host.last_activity_time, activity_before,
+            "fire_delayed_gcode must not reset last_activity_time"
+        );
+        assert!(!host.idle_expired);
+
+        // Idle expiry after 600s must fire idle_timeout gcode AND switch CPU to schedutil.
+        let t_idle = activity_before + 605.0;
+        host.check_idle_timeout(t_idle);
+        assert!(host.idle_expired);
+        assert!(host.cpu_idle_governor_active);
+        assert_eq!(
+            fs::read_to_string(tmp.join("scaling_governor"))
+                .unwrap()
+                .trim(),
+            "schedutil"
+        );
+
+        // A delayed_gcode firing after idle_expired MUST NOT wake idle_timeout or CPU governor!
+        host.fire_delayed_gcode("_COOLDOWN_TICK");
+        assert!(host.idle_expired);
+        assert!(host.cpu_idle_governor_active);
+        assert_eq!(
+            fs::read_to_string(tmp.join("scaling_governor"))
+                .unwrap()
+                .trim(),
+            "schedutil"
+        );
+
+        // Any foreground command restores performance governor and clears idle_expired.
+        host.run_script("M114").unwrap();
+        assert!(!host.idle_expired);
+        assert!(!host.cpu_idle_governor_active);
+        assert_eq!(
+            fs::read_to_string(tmp.join("scaling_governor"))
+                .unwrap()
+                .trim(),
+            "performance"
+        );
+
+        // Paused print hitting idle_timeout must NOT drop CPU governor to schedutil.
+        host.print_stats.state = "paused";
+        let t_paused = host.last_activity_time + 605.0;
+        host.check_idle_timeout(t_paused);
+        assert!(!host.cpu_idle_governor_active);
+        assert_eq!(
+            fs::read_to_string(tmp.join("scaling_governor"))
+                .unwrap()
+                .trim(),
+            "performance"
+        );
+        host.print_stats.state = "standby";
+
+        // Explicit SET_CPU_GOVERNOR command switches modes and rejects invalid values.
+        host.run_script("SET_CPU_GOVERNOR MODE=idle").unwrap();
+        assert!(host.cpu_idle_governor_active);
+        assert_eq!(
+            fs::read_to_string(tmp.join("scaling_governor"))
+                .unwrap()
+                .trim(),
+            "schedutil"
+        );
+        host.run_script("SET_CPU_GOVERNOR").unwrap();
+        assert!(outputs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|l| l.contains("CPU governor: schedutil (1200 MHz)")));
+        host.run_script("SET_CPU_GOVERNOR MODE=performance")
+            .unwrap();
+        assert!(!host.cpu_idle_governor_active);
+        assert_eq!(
+            fs::read_to_string(tmp.join("scaling_governor"))
+                .unwrap()
+                .trim(),
+            "performance"
+        );
+        assert!(host.run_script("SET_CPU_GOVERNOR MODE=turbo").is_err());
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

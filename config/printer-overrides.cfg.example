@@ -36,17 +36,27 @@
 #   probe_count: 21, 21
 #   mesh_pps: 1, 1
 #
-# Idle settings. Chamber light off this many seconds after a print ends or
-# is cancelled (0 = stays on):
+# Idle & power-saving settings. Chamber light turns off this many seconds
+# after boot, print end, or cancel (default 300 = 5 min; 0 = stay on until
+# idle_timeout). Set variable_auto_on: 0 to keep it off at START_PRINT too:
 #
 #   [gcode_macro _LIGHT_IDLE]
-#   variable_off_after: 600
+#   variable_off_after: 300
 #
-# Heaters and motors off (the bed is released and the next print homes in
-# full) after this long idle, in seconds (default 1800):
+# Heaters, fans, chamber light, and motors off after this long idle, in
+# seconds (default 600 = 10 min; host CPU also drops to schedutil DVFS):
 #
 #   [idle_timeout]
-#   timeout: 3600
+#   timeout: 600
+#
+# Release motors immediately at the end of every print instead of waiting for
+# idle_timeout (saves holding power right away; next print re-homes X/Y):
+#
+#   [gcode_macro END_PRINT]
+#   variable_motors_off: 1
+#
+# You can also run POWER_SAVE anytime when idle to immediately shut off
+# heaters, fans, chamber light, and motors and enter low-power CPU scaling.
 #
 # Always home in full at print start, even when still homed from the last
 # print:
