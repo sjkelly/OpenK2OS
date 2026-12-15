@@ -1,9 +1,10 @@
 # K2 Plus Open-Source Nozzle-Camera Optical Calibration (`k2vision`)
 
-100% open-source, pure-Rust optical calibration pipeline for the Creality K2 Plus
-(`F008`) toolhead nozzle camera — replacing Creality's closed `master-server` +
-`yolo_attention` + `EMdetection` + `cam_sub_app` stack with a single static
-ARMv7 musl helper binary (`k2vision`) and a Klipper extra (`k2_nozzle_cam.py`).
+100% open-source, pure-Rust optical calibration and inspection pipeline for the
+Creality K2 Plus (`F008`) toolhead nozzle camera — replacing Creality's closed
+`master-server` + `yolo_attention` + `EMdetection` + `cam_sub_app` stack with
+the native **`k2vision`** crate linked **directly in-process inside `k2klippy`**
+(and also exposed as the `k2vision` CLI applet inside `k2bin`).
 
 Zero Creality daemons, zero cloud telemetry, zero OpenCV/NCNN C++ dependencies.
 
@@ -192,12 +193,12 @@ eliminates every blind spot of either sensor alone:
    narrow optical sweep:** Still over the chute (zero extra heat cycles, zero
    bed space), `pa_tester` runs a `5×+` pressure step (`SLOW_FLOW=2.0`,
    `HIGH_FLOW=10..14 mm³/s`) to measure the raw hydraulic time constant `τ_chute`.
-   `k2_nozzle_cam.py` automatically centers and narrows the optical hairpin sweep
+   `k2klippy` automatically centers and narrows the optical hairpin sweep
    around `τ_chute × prior_scale` (`1.34` PLA / `1.13` PETG for `0.4 mm`, `1.00`
    for `>= 0.6 mm`) unless `START=` / `STEP=` are overridden.
 3. **Cross-sensor corroboration & empirical `k_bed` self-calibration:** After
    `k2vision analyze-pa --mode nested` solves the on-bed zero-crossing `PA_optical`,
-   `k2_nozzle_cam.py` computes `empirical_scale = PA_optical / τ_chute` and grades
+   `k2klippy` computes `empirical_scale = PA_optical / τ_chute` and grades
    cross-sensor agreement (`strong`: `0.65–1.65`, `moderate`: `0.45–2.25`, else
    `divergent`). On a `0.8 mm` nozzle this immediately exposed that `PA_bed / τ_chute`
    is **`0.94`** (not the `0.4 mm` default `1.34`), letting future spool swaps run
@@ -211,10 +212,35 @@ eliminates every blind spot of either sensor alone:
    `squish_ratio`, and estimated first-layer Z offset error (`est_z_error_mm`).
 5. **Automatic `nozzle_diameter` scaling (`0.2–1.2 mm`):** All optical macros
    (`NOZZLE_CAM_PA_CAL`, `NOZZLE_CAM_PA_FUSED`, `NOZZLE_CAM_FLOW_CAL`,
-   `NOZZLE_CAM_CALIBRATE_OFFSET`) read `[extruder] nozzle_diameter` (overridable
+   `NOZZLE_CAM_CALIBRATE_OFFSET`, `SMART_PRIME_CAL`, `POST_PRINT_SURFACE_AUDIT`)
+   read `[extruder] nozzle_diameter` (overridable
    via `NOZZLE=`) and scale bead width, layer height, hairpin pair spacing (`2.6 mm`
    at `0.4 mm` → `3.2 mm` at `0.8 mm`), patch raster spacing (`0.40 mm` → `0.78 mm`),
    and volumetric feedrate caps automatically.
+
+### 4.1 2-Stage Pre-Print `SMART_PRIME_CAL` & Post-Camera Anti-Ooze Re-Prime
+- **Zero-wait `PF2` pre-warm:** Powers `gpio162` right before Stage 1's `5.0 s`
+  `M106 S255` snap-off fan blast over the rear chute so USB enumeration and V4L2
+  auto-exposure settle in parallel (`0.0 s` added wait).
+- **2-frame Zone A + Zone B solve (`k2vision::smart_prime`):** Captures one frame
+  over Zone A (decoupling Layer-2 `flow_ratio` from first-layer `Z_ADJUST`) and
+  one frame over Zone B (solving Carreau `(PA k0, pa_exponent)` + high-flow
+  `flow_droop_beta`), fuses them with Stage-1 `800 Hz` HX711 2-state viscoelastic
+  relaxation parameters (`SLOW_SMOOTH_TIME`, `SLOW_WEIGHT`, `VE_LEAD`), and
+  caches learned slot priors in `hark_cfs_slots.json` (`REUSE_HOURS` support).
+- **Post-camera anti-ooze recovery:** Retracts before optical inspection and
+  passes nozzle-scaled recovery extrusion (`smart_prime_post_camera_prime_mm`)
+  straight into `_CREALITY_PRIME_LINE` so Layer 1 starts at full pressure with
+  zero camera-dwell ooze starve.
+
+### 4.2 Automatic Post-Print Top-Surface Audit (`POST_PRINT_SURFACE_AUDIT`)
+- Enabled by default at normal print completion (`END_PRINT`
+  `variable_surface_audit: 1`, skipped on `CANCEL_PRINT`).
+- Positions the coaxial-LED microscope at `Z_cam = Z_top + 12.0 mm` (`48.5 px/mm`,
+  `20.6 µm/px`) directly over the highest printed feature centroid, captures a
+  `1600×1200` audit JPEG (`config/nozzle_cam/post_print_audit.jpg`), isolates the
+  coaxial-LED top-plane mask (`0.76 × p95`), and scores top-skin track fusion,
+  inter-line gap ratio, and ridge roughness alongside `PRINT_MODEL_REPORT`.
 
 ---
 
@@ -226,4 +252,4 @@ eliminates every blind spot of either sensor alone:
 | **Phase 1 (Hardware Bring-Up & Offset)** | Verified `/dev/v4l/by-id/sub-video2`, `gpio162` RAII power-off, `NOZZLE_CAM_FOCUS_SWEEP` peak at `Z = 12–15 mm`, and live 2-dot `NOZZLE_CAM_CALIBRATE_OFFSET` with adaptive octagonal bridge splitting: **4/4** independent live prints across `Y = 130..270 mm` (`6 mm` & `7 mm` spacing) locked `offset_x = -0.25 ± 0.08 mm`, `offset_y = -20.80 ± 0.03 mm`, `cam_rotation = +1.3°`, `px_per_mm ≈ 48.5` (live `ok: true` on printer!) | **Live-verified** |
 | **Phase 2 (Optical Flow Calibration)** | Live `NOZZLE_CAM_FLOW_CAL MODE=patch` verified across `0.88..1.04` (`0.4 mm` params gave symmetric defect bowl `0.224 → 0.149 → 0.235`, `best_flow_ratio = 0.9705`, `confidence = 0.87`; `MODE=lines` serpentine also verified `px_per_mm = 48.0–49.4`). Upgraded `MODE=patch` to nozzle-scaled 3-layer cross-hatched tiles (`0.8 mm` live check across `0.84..1.08` confirmed clean fused surface at `0.900`, `gap = 0.012` minimum, and plowed over-extrusion ridges at `0.960..1.080`; glossy translucent PLA specular clipping at `0.840` properly gated `ok: false` rather than saving a boundary point). | **Live-verified** |
 | **Phase 3 (Optical PA & Load-Cell Fusion)** | Live `NOZZLE_CAM_PA_CAL MODE=nested` + **`NOZZLE_CAM_PA_FUSED`** verified end-to-end on the installed **`0.8 mm` Unicorn nozzle** (translucent gold PLA at `220 °C / 60 °C`, `X=150 Y=85`): Load-cell `FLOW_CAL_RUN` measured melt knee **`20.0 mm³/s`** (`cap = 16.5 mm³/s`) and auto-capped optical speed to **`46.2 mm/s`** (`14.0 mm³/s`); Load-cell `TEST_PRESSURE_ADVANCE` (`2.0 → 14.0 mm³/s`) measured **`loadcell_pa_raw = 0.0492 s`** and auto-centered the 7-point optical sweep (`0.0123 .. 0.0861`); Optical `k2vision analyze-pa --mode nested` (`pair_dy = 3.2 mm`, `w = 0.92 mm`, `Z = 0.36 mm`) returned **7/7 valid**, `SNR = 141–157`, `50.8 ± 0.7 px/mm`, strictly monotonic `bulge` (`+0.268 → +0.143 → +0.120 → -0.013 → -0.051 → -0.063 → -0.167`), **`corr = -0.977`**, **`confidence = 0.83`**, **`best_pa = 0.0461`** (`zero_crossing = 0.0480`, `min_score = 0.0427`), **`empirical_scale = 0.94` (`strong` agreement)**, and optical Z-squish check **`1.13 mm`** vs `0.92 mm` commanded (`squish_ratio = 1.23`). Visually verified on all 7 overlays (fixing the stale `+68%` over-PA `0.0775` from `0.4 mm` `1.34×` scaling; saved `PA = 0.0461` to Slot `E`). `MODE=chevron` continuous 3-layer 90° ribbon also retained as an explicit option. | **Live-verified** |
-| **Phase 4 (Klipper Integration)** | `k2-extras/k2_nozzle_cam.py` + `[k2_nozzle_cam]` in `tools/k2plus/make_k2plus_cfg.py` (`NOZZLE_CAM_POWER_OFF`, `NOZZLE_CAM_SNAPSHOT`, `NOZZLE_CAM_FOCUS_SWEEP`, `NOZZLE_CAM_CALIBRATE_OFFSET`, `NOZZLE_CAM_PA_CAL`, `NOZZLE_CAM_PA_FUSED`, `NOZZLE_CAM_FLOW_CAL`), automatic `nozzle_diameter` scaling, load-cell + camera sensor fusion, non-blocking reactor execution, cold-start `BED_MESH_CLEAR` + `140 °C` double cool-wipe + `Z_TILT_ADJUST` + local 3×3 adaptive Lagrange mesh (`_nozzle_cam_tmp`, auto-restored to `default`), `6 s` post-reheat settle, shutdown/disconnect GPIO power-off guard, automatic shaper/kinematics/offset/heater restore in `finally:`, Mainsail-viewable overlay PNGs in `config/nozzle_cam/`, and `nix/deploy.py` `--checksum` rsync fix. | **Done & Deployed** |
+| **Phase 4 (Native `k2klippy` Integration)** | In-process `k2vision` integration inside `k2klippy` (`NOZZLE_CAM_POWER_OFF`, `NOZZLE_CAM_SNAPSHOT`, `NOZZLE_CAM_FOCUS_SWEEP`, `NOZZLE_CAM_CALIBRATE_OFFSET`, `NOZZLE_CAM_PA_CAL`, `NOZZLE_CAM_PA_FUSED`, `NOZZLE_CAM_FLOW_CAL`, `SMART_PRIME_CAL`, `POST_PRINT_SURFACE_AUDIT`), automatic `nozzle_diameter` scaling, load-cell + camera sensor fusion, RAII `PF2` GPIO power-off guard across errors/shutdown/idle, automatic shaper/kinematics/offset/heater restore, and Mainsail-viewable overlay PNGs/JPEGs in `config/nozzle_cam/`. | **Done & Deployed** |

@@ -20,8 +20,10 @@ measurement and no ooze on the measured bed.
 3. **`G28 X Y`** only (on cold start). No Z contact yet, so a crusted nozzle cannot
    fake a probe trigger.
 4. **CFS load and purge at print temperature over the chute** (with `TOOL`), or
-   external-spool prime: two 90 mm flush blocks with Creality's cleaning (see
-   below). The bed heats and soaks meanwhile, so no separate soak is needed.
+   external-spool prime (`_SPOOL_PRINT_START`, passing `UNHOMED_Z=1` to
+   `NOZZLE_WIPE` so warm starts never trip CFS Z-home guards): two 90 mm flush
+   blocks with Creality's cleaning (see below). The bed heats and soaks
+   meanwhile, so no separate soak is needed.
 5. **`_COOL_WIPE`.** The fan comes on, the nozzle wipes on the silicone while
    cooling to 180 °C, wipes again at 140 °C, and parks.
 6. **Smart Warm-Z Home & Level (`SMART_HOME_Z PROBE_SPEED=1`).** Instead of running
@@ -42,13 +44,28 @@ measurement and no ooze on the measured bed.
    nozzle on the strip from 180 °C with the fans on, and let it cool to
    140 °C pressed on the strip before lifting. Then go straight into the **adaptive mesh** (covering the
    prime tower too, see below) and `BED_MESH_CHECK`.
-8. Reheat over the chute and run the third 90 mm flush block
-   (`_CREALITY_FLUSH`), then Creality's own prime line along the front edge
-   (`_CREALITY_PRIME_LINE`, Y-1, X105-160).
+8. **Reheat over the chute and run `SMART_PRIME_CAL` + front-lip prime line:**
+   Replaces the passive post-mesh `90 mm` `_CREALITY_FLUSH` with a zero-extra-waste
+   9-segment `800 Hz` HX711 load-cell staircase (Stage 1: solving shear-thinning
+   exponent $n$, cold-core/slip `SET_MAX_FLOW`, and 2-state viscoelastic PA
+   relaxation) plus optional pre-warmed nozzle-camera optical Flow+Z & PA+Droop
+   strips on K2 Plus (Stage 2, with `REUSE_HOURS` slot caching), followed by
+   anti-ooze recovery prime directly into `_CREALITY_PRIME_LINE` along the front
+   edge (`Y-1`, `X105-160`).
 9. **First-layer Z offset**, applied after the prime line: the model's
    built-in correction (K2: `hot_z_comp` 0.04 mm lower; K2 Plus: Creality's
-   0.017316 + 5.1e-6 x (print temp - 140)^2, 0.050 mm at 220 C) plus your
-   `variable_z_offset` (Creality's direction: negative = closer).
+   0.017316 + 5.1e-6 x (print temp - 140)^2, 0.050 mm at 220 C), any damped
+   optical `Z_ADJUST` from `SMART_PRIME_CAL`, plus your `variable_z_offset`
+   (Creality's direction: negative = closer).
+10. **End-of-print audit & idle power saving (`END_PRINT` / `POWER_SAVE`):**
+    On normal print completion (`variable_surface_audit: 1`, skipped on
+    `CANCEL_PRINT`), K2 Plus captures an automatic `1600×1200` (`48.5 px/mm`)
+    down-facing microscope `POST_PRINT_SURFACE_AUDIT` over the top feature and
+    flushes `PRINT_MODEL_REPORT` (`print_model_telemetry.jsonl`). Chamber LED
+    auto-turns off after `300 s`, cooldown fans cap at `300 s`, and after
+    `600 s` idle (`[idle_timeout]` or immediate `POWER_SAVE`) all fans, LEDs,
+    nozzle-cam power, background timers, and steppers shut off while the T113-i
+    CPU governor drops from `performance` to `schedutil`.
 
 ### Opt-in variables (default off, test before switching on)
 

@@ -197,7 +197,7 @@ Point the printer connection at **`http://<PRINTER-IP>:7126`** (**Printer Agent:
 - [`config/`](config) & [`orca/`](orca) — K2 and generated K2 Plus Klipper configurations, override templates, and OrcaSlicer profiles
 - [`tools/`](tools) & [`tests/`](tests) — Runtime tree assembler, K2 Plus config generator, PA/flow/motor analysis tools, `ai-detect/` host print-failure watcher, `301` Cargo tests, `593` Python/OS/kernel/OTA reference unit tests, and the `16`-check QEMU ARMv7 Zero-Python integration suite
 - [`docs/`](docs) — Deep-dive documentation:
-  [Install Guide](docs/INSTALL.md) · [Nix & A/B Deploy](docs/NIX-DEPLOY.md) · [Hardware & OS](docs/HARDWARE-AND-OS.md) · [Screen & Cameras](docs/SCREEN-AND-CAMERA.md) · [Nozzle-Cam Vision](docs/NOZZLE-CAM-VISION.md) · [PRTouch Probe](docs/PRTOUCH.md) · [CFS Protocol](docs/CFS-PROTOCOL.md) · [Motor Controller](docs/MOTOR-CONTROLLER.md) · [PA Calibration](docs/PA-CALIBRATION.md) · [Start Sequence](docs/START-SEQUENCE.md) · [K2 Plus First Run](docs/K2-PLUS-BETA.md) · [Project Status](docs/PROJECT-STATUS.md)
+  [Install Guide](docs/INSTALL.md) · [Nix & A/B Deploy](docs/NIX-DEPLOY.md) · [Hardware & OS](docs/HARDWARE-AND-OS.md) · [Screen & Cameras](docs/SCREEN-AND-CAMERA.md) · [Nozzle-Cam Vision](docs/NOZZLE-CAM-VISION.md) · [PRTouch Probe](docs/PRTOUCH.md) · [CFS Protocol](docs/CFS-PROTOCOL.md) · [Motor Controller](docs/MOTOR-CONTROLLER.md) · [PA Calibration](docs/PA-CALIBRATION.md) · [Start Sequence](docs/START-SEQUENCE.md) · [K2 Plus First Run](docs/K2-PLUS-BETA.md) · [Project Status](docs/PROJECT-STATUS.md) · [Next Projects](docs/NEXT-PROJECTS.md)
 
 ---
 

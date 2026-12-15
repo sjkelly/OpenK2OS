@@ -10,10 +10,10 @@ This repository builds, cross-compiles, tests, and deploys K2-OpenKlipper OS (`k
 - `upstream/mainsail` — pinned Hark K2 Mainsail submodule (`v2.18.2-hark.3`), built from source via `buildNpmPackage` and pre-compressed into `.gz`-only SquashFS assets
 - `patches/klipper/` & `k2-extras/` — reference Python parity specifications verified against `upstream/klipper` during `checks.<sys>.unit-tests`
 - `Cargo.toml` / `Cargo.lock` — unified **12-crate pure-Rust workspace** cross-compiled in `k2-bins` (`-C target-cpu=cortex-a7`, `-mcpu=cortex_a7 -mfpu=neon-vfpv4`, fat LTO) into the single **`~9.0 MiB` static ARMv7 musl multi-call binary `k2bin`** via `oxalica/rust-overlay` + `zig cc`:
-  - `k2bin/` — `argv[0]` multi-call dispatcher for all 12 runtime applets (`s6-svscan`, `s6-svc`, `s6-svstat`, `systemctl`, `k2init`, `k2klippy`, `k2raker`, `k2cam`, `k2busd`, `k2gcode`, `k2pa`, `k2vision`, plus `preprocess-cancellation`) sharing one SquashFS inode
+  - `k2bin/` — `argv[0]` multi-call dispatcher for all runtime applets (`k2host`, `s6-svscan`, `s6-svc`, `s6-svstat`, `systemctl`, `k2init`, `k2klippy`, `k2raker`, `k2cam`, `k2busd`, `k2gcode`, `k2pa`, `k2vision`, plus `preprocess-cancellation`) sharing one SquashFS inode; `k2bin/src/unified.rs` implements the unified single-process **`k2host`** runtime combining `k2klippy` (`CPU1`, `SCHED_FIFO 50/80`) with `k2raker` (`CPU0`) and `k2busd` (`CPU0`, `SCHED_FIFO 40`) via wait-free `ArcSwap` zero-IPC telemetry
   - `k2init/` — pure-Rust `PID 1` service supervisor (`s6-svscan`) and binary-compatible `s6-svc`, `s6-svstat`, and `systemctl` applets (`0` `skalibs`/`execline` dependency)
-  - `k2klippy/` — pure-Rust Klipper host on isolated `CPU1` (`SCHED_FIFO 50/80` + `mlockall`), 7-tag/17-filter Jinja2 macro AST compiler, bounded `O(1)` 64 KiB `VirtualSdcard` streaming (`~36.6 MiB` flat RSS), `SMART_HOME_Z` warm fast-homing (`~9.8–15.0 s`), linking `k2chelper`, `k2fast`, `k2prtouch`, `k2pa`, `k2vision`, and `k2busd` natively in-process
-  - `k2chelper/`, `k2fast/`, & `k2prtouch/` — `#![no_std]` kinematics / `trapq` (`MoveRing` auto-compaction) / `stepcompress` / `serialqueue`, `2,048`-move 7-segment S-curve planner & arc/exclude-object fastpath, and NEON-accelerated HX711 load-cell + 1600 Hz `lis2dw` DSP
+  - `k2klippy/` — pure-Rust Klipper host on isolated `CPU1` (`SCHED_FIFO 50/80` + `mlockall`), 7-tag/17-filter Jinja2 macro AST compiler, bounded `O(1)` 64 KiB `VirtualSdcard` streaming, `SMART_HOME_Z` warm fast-homing (`~9.8–15.0 s`), `SMART_PRIME_CAL`, predictive thermal feedforward, and `ExtrusionHealthMonitor`, linking `k2chelper`, `k2fast`, `k2prtouch`, `k2pa`, `k2vision`, and `k2busd` natively in-process
+  - `k2chelper/`, `k2fast/`, & `k2prtouch/` — `#![no_std]` kinematics (`Synced PA` + 2-state viscoelastic PA) / `trapq` (`MoveRing` auto-compaction) / `stepcompress` / `serialqueue`, `4,096`+ auto-growing 7-segment S-curve planner & arc-coalescing/exclude-object fastpath, and NEON-accelerated HX711 load-cell + 1600 Hz `lis2dw` DSP
   - `k2raker/` — pure-Rust Moonraker `v0.9.3` (`API 1.4.0`) + web server on `CPU0` (`~6.1 MiB` RSS): HTTP/WebSocket JSON-RPC on `:7126`, `.gz`-only zero-copy `sendfile(2)` Hark Mainsail on **`:80`, `:4409`, and `:4408`**, `/webcam/*` WHEP proxy to `k2cam`, and `POSIX_FADV_DONTNEED` streaming hygiene (`0` Python, `0` `nginx`, `0` `sqlite`)
   - `k2gcode/` — constant-memory streaming G-code object preprocessor (`EXCLUDE_OBJECT_DEFINE`), slicer metadata parser, and `.thumbs/` extractor linked into `k2raker`
   - `k2cam/` — V4L2 `mmap` H.264 → WebRTC (WHEP) camera daemon (`str0m` + `dimpl`)
@@ -99,14 +99,13 @@ All 12 crates share a root Cargo workspace (`Cargo.toml` + `Cargo.lock`):
 | Applet (`argv[0]` symlink → `/opt/k2-openklipper/k2bin/k2bin`) | Role on K2OS |
 | --- | --- |
 | `/bin/s6-svscan`, `/bin/s6-svc`, `/bin/s6-svstat`, `/usr/bin/systemctl` | `k2init` PID 1 supervisor & service control (`CPU0`, `~72 KiB` `RssAnon`) |
-| `/usr/bin/k2klippy` | Pure-Rust Klipper host + motion planner (`CPU1`, `SCHED_FIFO 50/80` + `mlockall`, `~36.6 MiB` `O(1)` RSS) |
-| `/usr/bin/k2raker` | Pure-Rust Moonraker `API 1.4.0` (`:7126`) + `.gz` `sendfile(2)` Mainsail (`:80`, `:4409`, `:4408`, `~6.1 MiB` RSS) |
-| `/usr/bin/k2busd` | Single-owner `/dev/ttyS5` RS485 motor/CFS daemon (`CPU0`, `SCHED_FIFO 40` + `mlockall`) |
-| `/usr/bin/k2cam` | V4L2 H.264 → WebRTC (WHEP) chamber camera server (`CPU0`, `127.0.0.1:8080`) |
-| `/usr/bin/k2gcode`, `/usr/bin/k2pa`, `/usr/bin/k2vision` | CLI applets (`preprocess-cancellation`, PA/shaper solver, nozzle-camera optical calibration; also linked directly in-process) |
+| `/usr/bin/k2host` (aliased by `klipper` & `moonraker` service symlinks) | Unified single-process runtime hosting `k2klippy` (`CPU1`, `SCHED_FIFO 50/80` + `mlockall`) + `k2raker` (`CPU0`, `:80`/`:4409`/`:4408`/`:7126`) + `k2busd` (`CPU0`, `SCHED_FIFO 40`) with zero-IPC `ArcSwap` telemetry |
+| `/usr/bin/k2klippy`, `/usr/bin/k2raker`, `/usr/bin/k2busd` | Standalone / CLI entrypoints (`k2busd ctl ...` connects to `/var/run/k2busd.sock` served by `k2host`) |
+| `/usr/bin/k2cam` | V4L2 H.264 → WebRTC (WHEP) + `/webcam/snapshot.h264` chamber camera server (`CPU0`, `127.0.0.1:8080`) |
+| `/usr/bin/k2gcode`, `/usr/bin/k2pa`, `/usr/bin/k2vision` | CLI applets (`preprocess-cancellation`, PA/shaper/staircase solver, nozzle-camera optical calibration; also linked directly in-process) |
 
 > [!IMPORTANT]
-> `/dev/ttyS5` must only ever have one owner. On K2OS, `k2init` supervises `k2busd` directly on `CPU0`, and `os/s6/services/klipper/run` verifies `/var/run/k2busd.sock` responds to `ping` before launching `k2klippy` on isolated `CPU1`.
+> `/dev/ttyS5` must only ever have one owner. On K2OS, `k2host` hosts `k2busd` on a dedicated `CPU0` `SCHED_FIFO 40` thread (`K2BusdInProcessTransport` for `k2klippy` + `/var/run/k2busd.sock` listener for `k2busd ctl`), eliminating inter-process socket latency while preserving single-owner RS485 arbitration.
 
 ```bash
 nix develop                        # devShell includes cargo/rustc with the armv7 musl target

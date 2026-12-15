@@ -1,8 +1,27 @@
 # K2-OpenKlipper Documentation
 
-This stack runs upstream Klipper commit `d7cea5bb1aca70849f28d0bb98ab1b96b9f6db65` with K2/K2 Plus open PRTouch, Z-alignment, RS485 motor-bus (`k2busd`), WebRTC chamber camera (`k2cam`), nozzle-camera optical calibration (`k2vision`), fan-feedback, and CFS integrations on a declarative Nix-built ARMv7 SquashFS OS (`k2os`) and mainline Linux `6.18.64-k2plus` LTS kernel.
+K2-OpenKlipper replaces Creality's closed appliance stack on the **K2 (`F021`)**, **K2 Pro (`F012`)**, and **K2 Plus (`F008`)** with a declarative **Zero-Python Pure-Rust SquashFS OS (`k2os`, `~30.1 MiB`)** and **mainline Linux `6.18.64-k2plus` LTS kernel**, driven by a single fat-LTO static ARMv7 NEON musl multi-call binary (`k2bin` / unified `k2host`).
 
-- [NIX-DEPLOY.md](NIX-DEPLOY.md) — Declarative Nix build, QEMU integration testing, and atomic A/B OS deployment (`deploy-os`)
-- [HARDWARE-AND-OS.md](HARDWARE-AND-OS.md) — K2 Plus hardware architecture, mainline 6.18 kernel bring-up, and Nix/BusyBox/s6 OS layout
+## Installation, OS & Deployment
+- [INSTALL.md](INSTALL.md) — End-user installation (2-minute USB stick `.img` or SSH `deploy-os`), OrcaSlicer setup, `CFS_TOOL_MAP`, and instant A/B rollback to stock Creality OS
+- [NIX-DEPLOY.md](NIX-DEPLOY.md) — Declarative Nix build, 12-crate `k2bin` / `k2host` workspace architecture, 16-check ARMv7 QEMU integration suite, and atomic A/B flashing
+- [HARDWARE-AND-OS.md](HARDWARE-AND-OS.md) — K2 Plus T113-i SoC & eMMC partition inventory, GPIO map, mainline Linux `6.18` kernel bring-up, and Zero-Python SquashFS OS layout
+- [K2-PLUS-BETA.md](K2-PLUS-BETA.md) — Step-by-step first-run hardware verification checklist for K2 Plus (`F008`)
 
-The printer's writable configuration lives in `/mnt/UDISK/printer_data_mainline/config` and is editable directly in Mainsail (`:4409` / `:4408`).
+## Motion, Extrusion, Probing & Vision Calibration
+- [PA-CALIBRATION.md](PA-CALIBRATION.md) — Strain-gauge load-cell PA (`PA_CAL_RUN`), Carreau non-linear shear-thinning PA & high-flow droop, XY-shaper-synced & 2-state viscoelastic PA (`Synced PA`), and zero-extra-waste pre-print `SMART_PRIME_CAL`
+- [NOZZLE-CAM-VISION.md](NOZZLE-CAM-VISION.md) — Pure-Rust `1600×1200` (`20.6 µm/px`) coaxial-LED toolhead microscope engine (`k2vision`), 2-stage load-cell + optical fusion (`SMART_PRIME_CAL`), and `END_PRINT` `POST_PRINT_SURFACE_AUDIT`
+- [PRTOUCH.md](PRTOUCH.md) — Strain-gauge load-cell Z probing (`k2prtouch`), fail-closed `PC7` arming, bed-mesh contact-plane checks, and `PRTOUCH_SCRUB`
+- [START-SEQUENCE.md](START-SEQUENCE.md) — Single-heat-cycle `START_PRINT`, `SMART_HOME_Z` (`~9.8–15.0 s` warm fast-home), `SMART_PRIME_CAL`, adaptive mesh, and idle power saving (`POWER_SAVE`)
+- [SCREEN-AND-CAMERA.md](SCREEN-AND-CAMERA.md) — Bundled HelixScreen `v1.1.2` LVGL touchscreen UI (`PWM5` dimming/sleep) and `k2cam` 720p15 V4L2 H.264 WebRTC chamber camera
+
+## Hardware Bus Protocols
+- [MOTOR-CONTROLLER.md](MOTOR-CONTROLLER.md) — RS485 closed-loop FOC servo protocol (`k2busd`), wake addressing, fault/protection registers, RAM-only parameter table (`0x46` `Kp`, LESO/ADRC), and `FAL` safety rules
+- [CFS-PROTOCOL.md](CFS-PROTOCOL.md) — 4-slot Creality Filament System (CFS) RS485 framing, RFID decoding, feed/unload state machine, and runout failover
+
+## Status, Parity & Roadmap
+- [PROJECT-STATUS.md](PROJECT-STATUS.md) — Current live-verified capabilities, benchmarks, known limitations, and release gates
+- [NEXT-PROJECTS.md](NEXT-PROJECTS.md) — Next-generation motion, viscoelastic rheology, spatial input shaping, $G^2$ corner blending, FOC ADRC autotuning, and `20.6 µm/px` optical CMM roadmap
+- [PARITY-MASTER-PLAN.md](PARITY-MASTER-PLAN.md) — Historical feature-parity audit against `CrealityOfficial/K2_Series_Klipper` and `Jacob10383/k2-improvements`
+
+Writable runtime configuration lives in `/mnt/UDISK/printer_data_mainline/config` (`k2-openklipper.cfg` + preserved `printer-overrides.cfg`) and is editable directly in Hark Mainsail (`:80` / `:4409` / `:4408`).

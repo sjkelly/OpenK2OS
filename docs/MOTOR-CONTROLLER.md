@@ -6,11 +6,14 @@ setup, stall homing, protection and tuning go over an RS485 bus
 (`/dev/ttyS5`, 230400 baud, shared with the CFS). The extruder controller is
 reached through the nozzle MCU's `transparent_send` command.
 
-`klippy/extras/k2_motor_bus.py` handles the wake-up handshake at boot and
-exposes `MOTOR_BUS_SEND ADDR=<n> PAYLOAD=<hex> [READ_LEN=<bytes>]
-[TIMEOUT=<s>] [CHECK=1]` for raw frames. Frame parsing and fault decoding are
-in `k2_motor_proto.py`; parts of it (reply checks, fault bit names, stall
-mode echo, fault recovery, temperature and address reads) are adapted from
+On K2OS, `k2busd` (hosted on `CPU0` at `SCHED_FIFO 40` inside unified `k2host`)
+owns `/dev/ttyS5` with hardware TX safety guardrails, and `k2klippy`
+(`k2_cfs_hark.rs`, matching the reference specification in
+`k2-extras/k2_motor_bus.py`) handles the wake-up handshake at boot and exposes
+`MOTOR_BUS_SEND ADDR=<n> PAYLOAD=<hex> [READ_LEN=<bytes>] [TIMEOUT=<s>] [CHECK=1]`
+for raw frames. Frame parsing and fault decoding (`k2busd::proto` /
+`k2_motor_proto.py`, including reply checks, fault bit names, stall mode echo,
+fault recovery, temperature, and address reads) are adapted from
 [Jacob10383's K2 Plus custom firmware](https://github.com/Jacob10383/k2-plus-custom-firmware)
 (GPLv3).
 

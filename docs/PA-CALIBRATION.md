@@ -106,5 +106,64 @@ caps at 16-18.
 
 - Without `CFS_FEED_START` the extruder pulls the filament off the spool
   against the CFS take-up tension and slips within a second at 5 mm/s.
-- `pressure_advance_smooth_time` is printer-wide in Klipper; 0.06 worked
-  better than 0.038 on this machine.
+- In stock Klipper `pressure_advance_smooth_time` was a single symmetric
+  triangle filter independent of XY Input Shaper; on K2OS `k2chelper` enables
+  **XY-shaper-synchronized extrusion (`SHAPER_SYNC=1`)** and **2-state
+  viscoelastic PA** automatically (see below).
+
+---
+
+## Non-Linear Shear-Thinning PA, High-Flow Droop, `Synced PA` & 2-State Viscoelastic PA
+
+In pure-Rust `k2klippy` + `k2fast` + `k2chelper`, the classic linear Klipper
+extruder model has been extended with four physical polymer-melt capabilities:
+
+1. **Carreau Non-Linear Shear-Thinning PA (`EXPONENT`, `REF_VELOCITY`):**
+   Molten polymers thin at high shear rates ($F(Q) \propto Q^n$ with
+   $n \in [0.45, 1.0]$), causing linear PA ($n = 1$) calibrated at low speed to
+   starve high-speed corners. `k2chelper` evaluates exact smooth Carreau advance:
+   $$\Phi(v_e) = k_0 \, v_e \left(1 + \left(\frac{v_e}{v_c}\right)^2\right)^{\frac{n - 1}{2}}$$
+2. **High-Flow Extruder Droop Compensation (`SET_FLOW_DROOP BETA=<s/mm>`):**
+   Compensates continuous hobbed-gear micro-slip at high volumetric flow in
+   `k2fast` (`finalize_esegs_xy_split_and_droop`) while preserving exact $C^0$
+   segment continuity across mid-print `M204` changes.
+3. **XY-Shaper-Synchronized Extrusion (`SHAPER_SYNC=1`, default `true`):**
+   `k2fast` decomposes filament displacement into continuous directional
+   $(E_X(t), E_Y(t))$ (`w_x = r_x^2 / (r_x^2 + r_y^2)` stored in `ext_trapq`
+   `Coord.z` with `0 ULP` mass drift), and `k2chelper` convolves $E_X$ with the
+   active X input shaper (e.g., `3hump_ei @ 84.8 Hz`) and $E_Y$ with the active
+   Y input shaper (e.g., `mzv @ 40.2 Hz`) so plastic exits the nozzle in exact
+   phase with asymmetric XY corner trajectories.
+4. **2-State Maxwell Viscoelastic Relaxation (`SLOW_SMOOTH_TIME`, `SLOW_WEIGHT`, `VE_LEAD`):**
+   Splits the PA advance term into a fast elastic mode $(1 - \alpha_{\text{ve}})\,\Delta e_{\text{PA}}$
+   on the shaper-synced fast kernel (`FAST_SMOOTH_TIME`, auto `0.016 s`) and a
+   slow entanglement/meniscus relaxation mode $\alpha_{\text{ve}}\,\Delta e_{\text{PA}}(t + \delta t_{\text{ve}})$
+   smoothed over `SLOW_SMOOTH_TIME` (`0.065–0.160 s`) with non-negative
+   decompression lead `VE_LEAD` (`0..+18 ms`)—keeping nominal extrusion
+   starts/stops crisp while pre-bleeding corner and line-end melt pressure.
+
+```gcode
+SET_PRESSURE_ADVANCE ADVANCE=0.0202 SMOOTH_TIME=0.060 EXPONENT=0.894 REF_VELOCITY=1.996 SHAPER_SYNC=1 FAST_SMOOTH_TIME=0.016 SLOW_SMOOTH_TIME=0.160 SLOW_WEIGHT=0.321 VE_LEAD=0.0072
+SET_FLOW_DROOP BETA=0.0001601
+```
+
+## Zero-Extra-Waste Pre-Print `SMART_PRIME_CAL`
+
+`SMART_PRIME_CAL` converts `START_PRINT`'s existing post-mesh `90 mm` (`+ 5 mm`
+retract recovery) rear-chute purge into an automatic 2-stage sensor-fused
+calibration before every print:
+
+- **Stage 1 (`k2pa::smart_flush` over the rear chute, `0 mm` extra filament):**
+  Streams `800 Hz` HX711 nozzle load-cell telemetry across a 9-segment
+  step-up/step-down flow staircase (`~14,000+` samples) to identify laminar
+  shear-thinning exponent $n$, cold-core / gear-slip `SET_MAX_FLOW` ceiling,
+  wet-filament steam-pop count, full-nozzle `chute_k0` (with post-`M109`
+  ooze-headspace `pulse_1` outlier rejection), and 2-state Maxwell step-down
+  viscoelastic parameters `(ve_slow_smooth_s, ve_slow_weight, ve_lead_s)`.
+- **Stage 2 (`k2vision::smart_prime` on K2 Plus, optional / cached via `REUSE_HOURS`):**
+  Pre-powers the `PF2` down-facing nozzle microscope during Stage 1's `5.0 s`
+  `M106 S255` snap-off fan blast (`0.0 s` added enumeration wait), prints
+  compact Zone A (Flow + First-Layer Z) & Zone B (Non-Linear PA + Flow-Droop)
+  micro-strips outside the object bbox, captures two `1600×1200` frames, saves
+  EMA-learned priors into `hark_cfs_slots.json`, and runs anti-ooze post-camera
+  re-prime directly into `_CREALITY_PRIME_LINE`.

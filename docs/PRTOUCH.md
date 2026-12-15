@@ -9,11 +9,13 @@ path:
 pressure sensors -> pressure MCU -> PA15 -> main MCU PC7 -> Klipper trsync
 ```
 
-`prtouch_mainline.py` creates the PC7 MCU endstop and calls Klipper's native
-`homing.probing_move()`. `prtouch_open/endstop.py` starts the pressure and step
-capture session, then delegates motion stop timing to that MCU endstop.
+In K2OS, `k2klippy` (`k2_drivers.rs` + `k2prtouch`) creates the `PC7` MCU
+endstop and runs native multi-MCU `trdispatch` probing (`k2-extras/prtouch_mainline.py`
+is retained in the repository as the reference parity specification). It starts
+the pressure and step capture session on `nozzle_mcu`, then delegates motion
+stop timing directly to the hardware `PC7` endstop edge.
 
-The pressure MCU, not a Python polling loop, decides when to assert the edge
+The pressure MCU, not a host polling loop, decides when to assert the edge
 that stops Z.
 
 ## Probe safety and tap selection (10-27)

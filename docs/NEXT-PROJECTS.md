@@ -1,0 +1,132 @@
+# Next-Generation Motion, Rheology, Servo & Optical Metrology Roadmap
+
+Because K2-OpenKlipper runs a unified single-process Zero-Python Pure-Rust control stack (`k2host`: `k2klippy` + `k2chelper` + `k2fast` + `k2prtouch` pinned to isolated `CPU1` at `SCHED_FIFO 50/80` with `0` `CPU1` JSON/UDS overhead and **`2–8%` real-time core utilization**, paired with `k2raker` + `k2busd` on `CPU0` and `~400 MiB` free RAM), we have massive deterministic compute headroom paired with three onboard physical sensors that stock Klipper never combines:
+
+1. **800 Hz nozzle strain-gauge load cell** (`nozzle_mcu` HX711/CS1237, `k2prtouch` + `k2pa`),
+2. **1600 Hz toolhead 3-axis accelerometer** (`[lis2dw_k2]` via `k2prtouch` + `k2pa`),
+3. **20.6 µm/px (`48.5 px/mm`, `1600×1200`) coaxial-LED down-facing nozzle microscope** (`PF2`-gated `32e6:9221` via `k2vision`),
+4. **5× closed-loop FOC servo controllers** on RS485 (`k2busd`, exposing live `id/iq` torque current, encoder position/speed, MCU temperature, and a 49-register RAM control table including ADRC/LESO observers).
+
+This document tracks the **5 flagship control and metrology projects** built on that foundation—starting with **Project 1 (completed & live-verified)** and detailing the **4 next projects** in recommended execution order.
+
+---
+
+## Roadmap Overview & Priority Order
+
+| Priority | Project | Primary Crates | Status |
+| :--- | :--- | :--- | :--- |
+| **1** | [XY-Shaper-Synchronized Extrusion (`Synced PA`) & 2-State Viscoelastic Melt Control](#project-1--xy-shaper-synchronized-extrusion-synced-pa--2-state-viscoelastic-melt-control-completed) | `k2fast`, `k2chelper`, `k2pa`, `k2klippy` | **Completed & Live-Verified (`5c80bd7`)** |
+| **2 (Next — Project 5)** | [`20.6 µm/px` In-Situ Optical CMM Metrology & Closed-Loop Print-to-Print Slot Learning](#project-2-next--206-µmpx-in-situ-optical-cmm-metrology--closed-loop-slot-learning) | `k2vision`, `k2fast`, `k2klippy` | **Planned** |
+| **3 (Project 2)** | [2D Position-Dependent Spatial Input Shaping & Cross-Axis Modal Decoupling](#project-3--2d-position-dependent-spatial-input-shaping--cross-axis-modal-decoupling) | `k2chelper`, `k2pa`, `k2klippy` | **Planned** |
+| **4 (Project 3)** | [Error-Bounded $G^2$ Spline Corner Blending, Curve Reconstruction & CoreXY Diamond Kinematics](#project-4--error-bounded-g2-spline-corner-blending--corexy-diamond-kinematics) | `k2fast`, `k2klippy` | **Planned** |
+| **5 (Project 4)** | [Closed-Loop FOC Servo ADRC/Feedforward Autotuning & Predictive Voxel Cooling](#project-5--closed-loop-foc-servo-adrc-autotuning--predictive-2d-voxel-cooling) | `k2busd`, `k2klippy`, `k2fast` | **Planned** |
+
+---
+
+## Project 1 — XY-Shaper-Synchronized Extrusion (`Synced PA`) & 2-State Viscoelastic Melt Control *(Completed)*
+
+**Landed in:** `5c80bd7` (`k2fast/src/engine.rs`, `k2chelper/src/kinematics.rs`, `k2pa/src/smart_flush.rs`, `k2klippy/src/{motion,k2_drivers,gcode}.rs`)
+
+### Problem Solved
+On large CoreXY gantries, X and Y input shapers can differ by more than `2×` in frequency and pulse count (e.g., `3hump_ei @ 84.8 Hz` on X vs. `mzv @ 40.2 Hz` on Y on our commissioned K2 Plus). Standard Klipper shapes X and Y independently while driving the extruder from *unshaped* sharp-corner `TrapQ` velocity with a single symmetric triangle window—causing directional corner bulges on `slow → fast` turns, corner starvation on `fast → slow` turns, and residual stringing/ooze from slow polymer melt-meniscus relaxation ($\tau_{\text{slow}} \approx 90\text{–}160\text{ ms}$).
+
+### Architecture & Live Results
+- **Glitch-Free Directional `(E_X, E_Y)` Extrusion Split (`k2fast`):** Partitions every extrusion segment into continuous X-weighted filament coordinate $E_X(t)$ (`w_x = r_x^2 / (r_x^2 + r_y^2)`, `0.5` on pure-E moves) stored in `ext_trapq`'s unused `Coord.z` (`start_z`, `axes_r_z`), preserving `88 B` `MoveSeg` layout and `0 ULP` filament mass conservation ($E_X(t) + E_Y(t) \equiv E(t)$) across flow-droop scaling, retractions, and non-zero `G92 E<val>` resets.
+- **Closed-Form `SyncedVe` Polynomial Antiderivative Kernel (`k2chelper`):** Convolves $E_X$ with `sp_x * W_{h_fast}` and $E_Y$ with `sp_y * W_{h_fast}` analytically, while routing only $\alpha_{\text{ve}}\,\Delta e_{\text{PA}}(t + \delta t_{\text{ve}})$ through a wider slow viscoelastic window $h_{\text{slow}}$ so nominal extrusion starts/stops remain crisp.
+- **Zero-Extra-Waste `800 Hz` HX711 Stage-1 Identification (`k2pa`):** Fits a closed-form-$\alpha$ bi-exponential Maxwell step-down relaxation model across `SMART_PRIME_CAL` `return_1..4` and post-flush decay with HX711 single-sample bit-glitch sanitization and post-`M109` ooze-headspace `pulse_1` outlier rejection. Live on `0.8 mm` PLA (`14,715` samples), free-air chute `chute_k0 * pa_scale` predicted `PA = 0.0194 s` (within `0.8 ms` of the optical microscope `0.0202 s` calibration) and identified `tau_decay = 0.0534 s` (`0.1 ms` repeatability), `pa_slow_weight = 0.321`, `pa_slow_smooth_time = 0.160 s`, and `pa_ve_lead = +0.0072 s`.
+
+---
+
+## Project 2 (Next) — `20.6 µm/px` In-Situ Optical CMM Metrology & Closed-Loop Slot Learning
+
+**Target Files:** `k2vision/src/lib.rs`, `k2fast/src/engine.rs`, `k2klippy/src/{k2_drivers,gcode,k2_cfs_hark}.rs`
+
+### Motivation
+Even on a mechanically tight CoreXY printer, functional engineering parts typically suffer `0.10–0.25 mm` dimensional errors from three coupled effects:
+1. **CoreXY frame/belt orthogonality skew** ($\theta_{xy} \neq 90^\circ$),
+2. **Material-specific thermal contraction / shrinkage** (`~0.2%` PLA to `~0.7–1.0%` ABS/ASA/PA),
+3. **Inner-bore capillary & polygon pull-in** (making `M3`/`M5`/bearing holes print `0.08–0.20 mm` undersized).
+
+Normally, calibrating skew, shrinkage, and hole compensation requires digital calipers and manual test prints for every spool. Meanwhile, `POST_PRINT_SURFACE_AUDIT` proved our `PF2`-gated toolhead microscope resolves **`20.6 µm/pixel` (`48.5 px/mm`)** directly over printed geometry on the build plate.
+
+### Technical Plan
+1. **`NOZZLE_CAM_METROLOGY_CAL` (`< 90 s`, 2-Layer Optical Fiducial Cross + Bore Gauge):**
+   - Print a compact `36 × 36 mm`, 2-layer metrology coupon containing 4 corner fiducial crosses (outside the frame of a single image, linked via encoder-backed CoreXY stage coordinates + nozzle-to-camera offset) and 3 concentric circular bores (`3.0 mm`, `6.0 mm`, `10.0 mm`).
+   - Fly the down-facing microscope to the 4 corner fiducials and 3 bores at `Z = Z_top + 12.0 mm`, extract sub-pixel centroids and radial inner-wall ellipses via `k2vision`'s sparkle-immune octagonal morphological segmentation, and solve:
+     - **Frame XY orthogonality skew** `xy_skew_rad` (machine-wide, persisted to `hark_metrology.json`),
+     - **Isotropic / anisotropic filament shrinkage scale** `(scale_x, scale_y)` (persisted per filament slot in `hark_cfs_slots.json`),
+     - **Radial inner-contour / small-arc compensation** `hole_offset_mm` (applied to closed inner loops or reported for OrcaSlicer profile sync).
+   - Apply affine `(scale_x, scale_y, xy_skew_rad)` transparently inside `k2fast`'s coordinate transform (`stage_transform_move`) prior to `bed_mesh` splitting so every sliced G-code file benefits without re-slicing.
+2. **Closed-Loop Print-to-Print Slot Learning from `POST_PRINT_SURFACE_AUDIT`:**
+   - Feed `POST_PRINT_SURFACE_AUDIT`'s post-print top-surface track-fusion / inter-line gap / ridge-roughness metrics back into the active `hark_cfs_slots.json` slot record with conservative confidence-gated EMA bounds (`±1.5%` per print), so every filament reel self-refines across real parts.
+3. **Opt-In `< 2 s` Layer-1 Critical-Island Verification:**
+   - For multi-hour jobs (`START_PRINT CHECK_FIRST_LAYER=1`), use our zero-ooze retract + `PF2` pre-warm + re-prime sequence at the end of Layer 1 to inspect the primary object island for bed-adhesion / severe under-extrusion faults before committing hours of filament.
+
+### Safety & Invariants
+- Never apply affine scale beyond `[0.985, 1.020]` or skew beyond `±0.015 rad` (`±0.86°`); reject low-SNR or unseated coupon fits cleanly without mutating saved profiles.
+- Bypass XY skew/scale during raw homing, `KZ_ALIGN`, `NOZZLE_WIPE`, and rear-chute `CFS_*` coordinates so machine park/chute/cutter positions remain invariant in machine coordinates.
+
+---
+
+## Project 3 — 2D Position-Dependent Spatial Input Shaping & Cross-Axis Modal Decoupling
+
+**Target Files:** `k2chelper/src/kinematics.rs`, `k2pa/src/shaper.rs`, `k2klippy/src/{motion,k2_drivers,gcode}.rs`
+
+### Motivation
+Across the K2 Plus's `350 × 350 mm` CoreXY gantry, free belt span lengths change dramatically between bed center `(175, 175)` and the four corners—shifting natural frequencies by `~6–14 Hz` and introducing **off-center X↔Y cross-axis modal coupling** (where an X impulse twists the Y gantry bar when the toolhead sits near `X = 30` or `X = 320 mm`). Static single-point calibration at `(175, 175)` forces wide, detail-blurring 5-pulse shapers (`3hump_ei`) to tolerate corner frequency drift.
+
+### Technical Plan
+1. **`SPATIAL_SHAPER_CALIBRATE` (`< 25 s` 5-Point Chirp Grid):**
+   - Excite fast `1.5–2.0 s` band-limited `[lis2dw_k2]` sweeps (`25–130 Hz`) at 5 bed coordinates: center `(175, 175)` and 4 quadrant anchors `(55, 55)`, `(295, 55)`, `(55, 295)`, `(295, 295)`.
+   - Fit bilinear / quadratic 2D modal surfaces for:
+     - $f_x(x, y)$, $\zeta_x(x, y)$,
+     - $f_y(x, y)$, $\zeta_y(x, y)$,
+     - Cross-axis coupling gain & phase $\alpha_{xy}(x, y)$ (`X accel → Y ringing`) and $\alpha_{yx}(x, y)$ (`Y accel → X ringing`).
+   - Cache the spatial map in `hark_spatial_shaper.json` (invalidated automatically if `BELT_TENSION` changes belt tension by `> 10 N`).
+2. **Constant-Group-Delay Spatial & Cross-Coupled Shaper Kernel (`k2chelper`):**
+   - **Critical Monotonicity Law:** Naively varying shaper pulse delays $t_k(x, y)$ from move to move changes total filter group delay $\bar{t} = \sum A_k t_k$, which can compress/stretch local time and cause non-monotonic step reversals.
+   - Instead, evaluate per-move (or sub-move) `mzv` / `zv` pulse weights $(A_k, t_k)$ at the segment midpoint **re-centered to a single fixed global centroid delay $T_{\text{ref}}$** across the entire bed, and propagate the same local $(A_k, t_k)$ into `Synced PA` (`Project 1`) so XY motion and extrusion stay phase-locked everywhere on the plate!
+   - Add zero-DC-gain ($\sum C_k = 0$) cross-axis cancellation pulses (`X → Y` and `Y → X`) into `ShapedCoreXY` kinematics to cancel off-center gantry yaw modes without shifting steady toolhead coordinates (`0 ULP` steady position error).
+
+### Expected Payoff
+- Replaces wide `3hump_ei` on X with crisp 3-pulse `mzv` across the full `350 × 350 mm` bed—cutting corner rounding nearly in half while eliminating corner/edge ghosting on full-plate prints.
+
+---
+
+## Project 4 — Error-Bounded $G^2$ Spline Corner Blending & CoreXY Diamond Kinematics
+
+**Target Files:** `k2fast/src/{engine,lookahead,scurve}.rs`, `k2klippy/src/{motion,gcode}.rs`
+
+### Motivation
+1. **$G^0$ Polyline Kinks & Chord Facet Chatter:** Even with 7-segment cubic S-curves along individual segments, slicer G-code polylines still meet at discontinuous $G^0$ angle kinks governed by Klipper's `square_corner_velocity` velocity-jump heuristic, and CAD splines tessellated into `0.2–0.8 mm` chords cause high-frequency curvature chatter on curved hulls.
+2. **Unused CoreXY Orthogonal Thrust (`+41%`):** Standard Cartesian circular acceleration limits ($\sqrt{a_x^2 + a_y^2} \le A_{\max}$) are sized for `45°` diagonal moves where **one** CoreXY motor carries `100%` of the acceleration force while the other motor idles. Along pure `0°` (X) or `90°` (Y) moves, Motors A and B share the load equally—leaving **`+41.4%` ($\sqrt{2}\times$) of motor torque headroom** completely unused (live Benchy #2 telemetry measured peak XY motor `|iq|` at just `~0.14 A` vs `4.0 A` continuous rating!).
+
+### Technical Plan
+1. **Tolerance-Bounded $G^2$ Quintic Bezier / Clothoid Corner Blending & Curve Fitting (`k2fast`):**
+   - Inside `k2fast`'s `4,096`-move lookahead ring, insert analytical $G^2$-continuous (position, tangent, and curvature continuous, $\kappa = 0$ at blend entry/exit) corner splines bounded strictly within a configurable chordal deviation tolerance $\delta_{\max}$ (e.g., `0.015 mm` on outer walls, `0.050 mm` on inner walls/infill, `0.15 mm` on pure travel).
+   - Detect multi-chord tessellated curves (consecutive short collinear-ish chords with consistent turning sign) and reconstruct smooth $C^2$ arc/spline chains, bounding cruise velocity directly from true physical centripetal acceleration $v \le \sqrt{a_{\text{cent}} / \kappa(s)}$ and centripetal jerk.
+2. **CoreXY Motor-Space Diamond Envelope (`|a_x + a_y| \le \sqrt{2} A_{\text{motor}}`, `|a_x - a_y| \le \sqrt{2} A_{\text{motor}}`):**
+   - Add opt-in `kinematics_envelope: corexy_diamond` in `k2fast` limiting directional acceleration and jerk directly in `(Motor A, Motor B)` belt-force coordinates (capped by a separate frame-resonance XY ceiling on outer perimeters while unlocking full $\sqrt{2}\times$ thrust on travels, infill, and sparse inner walls).
+   - Support **asymmetric braking vs. acceleration jerk** (`decel_ratio` / gentler corner-entry jerk) to further suppress corner entry ringing before sharp direction changes.
+
+### Safety & Invariants
+- Strictly preserve exact total filament mass (`dE` redistributed proportionally to arc length along any $G^2$ blend) and never blend across `G92`, retraction/deretraction boundaries, Z-hop corners, or object-exclusion boundaries.
+
+---
+
+## Project 5 — Closed-Loop FOC Servo ADRC Autotuning & Predictive 2D Voxel Cooling
+
+**Target Files:** `k2busd/src/{proto,bus}.rs`, `k2klippy/src/{k2_cfs_hark,k2_drivers,mcu,gcode}.rs`, `k2fast/src/engine.rs`
+
+### Motivation
+1. **Unmatched Stock FOC Servo & ADRC/LESO Loop Gains:** All 5 closed-loop servo controllers (`X`, `Y`, `Z`, `Z1`, `E`) expose RAM-configurable position-loop `Kp` (`0x46`), speed-loop `Kp/Ki/Kc` (`0x56/0x57/0x59`), `id/iq` & `ud/uq` feedforward (`0x42/0x43`), and an onboard **Linear Extended State Observer / Active Disturbance Rejection Controller (`LESO`: `b0k`, `z3k`, `wp`, `ws`, `wd` at `0x74..0x79`)** (see [MOTOR-CONTROLLER.md](MOTOR-CONTROLLER.md)). Stock `1.1.8.0` runs asymmetric `Kp` on X (`100`) vs Y (`300`), introducing phase lag mismatch on `45°` CoreXY diagonals and circles.
+2. **Reactive `M106` Blower Lag (`~1.0 s`) & Blunt Whole-Layer Slowdowns:** Slicers emit `M106` right at the start of an overhang/bridge—ignoring the `~0.9–1.2 s` spin-up time of the part-cooling fan to `15,700 RPM`—and slow down entire layers based on total layer duration rather than whether the underlying plastic at `(x, y)` has actually cooled below $T_g$.
+
+### Technical Plan
+1. **`FOC_SERVO_AUTOTUNE` (RAM-Only Closed-Loop System Identification):**
+   - Execute safe micro-sweeps on X (Motor A `0x81`), Y (Motor B `0x82`), and Extruder E while polling `0x15` / `0x16` `10`-sample control-loop position/speed error snapshots, `GET_IQ` (`0x08`), and `[lis2dw_k2]` toolhead acceleration.
+   - Match Motor A and Motor B closed-loop tracking phase and tune RAM-only `Kp` + `LESO` (`wp`, `ws`, `b0k`) bandwidth below the mechanical belt/frame resonance—minimizing diagonal tracking ellipticity without exciting high-frequency servo hum.
+   - **Hard Hardware Guardrails:** Enforce `k2busd`'s existing hardware blocklist (**never** touch flash opcode `0x07`, **never** enable speed/current `FAL` `0x5e`/`0x6e`, **never** touch factory electrical offset `0x09`/`0x0a`/`0x19`, read-back every RAM write, and pass a mandatory 5-minute idle `zazen` stability soak before persisting overrides to `printer-overrides.cfg`).
+2. **Predictive Lookahead Part-Fan Lead (`fan_lead_time`) & 2D Voxel Thermal Observer:**
+   - Because `k2fast` + `TrapQ` already buffer `~2.5–3.5 s` of upcoming motion lookahead, pre-advance `M106` fan speed increases by the measured tach spin-up time (`~0.95 s`, accompanied by our existing synchronized `fan_feedforward_gain` heater pre-boost so nozzle temperature stays locked within `±0.3 °C`!).
+   - Maintain a lightweight `128 × 128` (`~2.7 mm` cell, `64 KiB` RAM) 2D thermal-decay grid of the previous layer's local deposition timestamp and heat load so small hot spires/chimneys receive targeted local fan boost and feedrate pacing without slowing down cool full-plate regions.

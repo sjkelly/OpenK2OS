@@ -7,7 +7,7 @@ It flashes **strictly into the inactive A/B eMMC slot** (`bootB`/`rootfsB` or `b
 - Your existing Wi-Fi credentials, root password, SSH keys, timezone, and G-code files carry over automatically on first boot.
 - Bootloader (`uboot` / `boot0`) flash is **never touched**.
 
-> **Status: alpha.** Live-verified on Creality K2 Plus (`F008`, `CR0CN240319C13`) and K2 (`F021`).Modifying printer software is at your own risk and may affect Creality's warranty. Never flash or reboot while a print is running.
+> **Status: alpha.** Live-verified on Creality K2 Plus (`F008`, `CR0CN240319C13`) and K2 (`F021`). Modifying printer software is at your own risk and may affect Creality's warranty. Never flash or reboot while a print is running.
 
 ---
 

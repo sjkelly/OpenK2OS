@@ -30,19 +30,20 @@ The config is generated from the K2 one by `tools/k2plus/make_k2plus_cfg.py`
 
 ## Known gaps
 
-- **Bottom switch height** is `position_endstop: 349.5`: the tested K2 Plus
-  measured 349.85 / 350.10 and Creality's config puts the bottom at 350, less
-  a little (too low is safe: the bed stops short and the nozzle tap fails
-  instead of touching). Step 6 checks it on your printer.
-- **Rear cleaning strip scrub is on, and has not been run on a K2 Plus.**
-  The positions and depth come from Creality's code and a K2. Step 7 checks
-  the positions before your first print, and please report what it does.
-- Not ported yet: belt tension tool, Creality's per-motor gain change (stock
-  runs one X/Y motor at a lower position gain while printing; this config
-  leaves the motor firmware default, which is what the K2 uses).
-- Untested on the Plus: a CFS (the tested printer has none), the camera, the
-  flow and retraction test prints (they print centred at X130 Y130, which is
-  still on the bed).
+- **Bottom switch height** defaults to `position_endstop: 349.5` (conservative
+  so a slightly different machine stops short rather than over-travelling;
+  commissioned `CR0CN240319C13` units typically measure `~350.1–351.2`). Step 6
+  measures and saves your unit's exact value.
+- **Rear cleaning strip scrub** (`NOZZLE_CLEAR`) is enabled by default using
+  stock K2 Plus coordinates (`X185–205`, `Y355.5`). Step 7 verifies alignment on
+  your printer before the first print.
+- **CFS on K2 Plus:** Both cameras (`k2cam` WebRTC chamber camera and `k2vision`
+  down-facing nozzle microscope), motorized strain-gauge belt tensioners
+  (`BELT_TENSION`, Step 10), stock motor RAM overrides (`x` `0x46=100` bumped
+  to `300` during stall homing), `SMART_HOME_Z`, and `SMART_PRIME_CAL` are
+  implemented and live-verified on K2 Plus `F008` (`CR0CN240319C13`); physical
+  4-slot CFS box operation on K2 Plus still awaits community verification (CFS
+  is verified on K2 `F021`).
 
 Supported layout: the installer checks `get_sn_mac.sh board` and
 `structure_version` and only installs on boards CR0CN240110C10, CR0CN240319C13
@@ -237,21 +238,26 @@ not run on a real K2 Plus yet: stay by the printer and send the output.
 - **Cancel** works like stock: heaters off, the nozzle lifts and parks, and
   the motors stay on. Only the safety watch (after a motor fault) stops
   without moving and switches the motors off.
-- **Warm start:** after a print that finished or was cancelled normally,
-  the next print skips the trip to the bottom switches and the X/Y homing
-  (the Z tap and Z tilt still run). A restart, motors off or the idle
-  timeout homes in full.
-- **Idle settings**, in printer-overrides.cfg (seconds):
+- **Warm start (`SMART_HOME_Z`):** after a print that finished or was cancelled
+  normally while Z motors stayed energized, the next print skips `KZ_ALIGN_BOTTOM`
+  and X/Y homing and uses `SMART_HOME_Z` (`Z_TILT_APPLY_SAVED` + single centre
+  tap in `~9.8–15.0 s`). A restart, `M84` / `POWER_SAVE`, or idle timeout homes
+  in full.
+- **Idle & power-saving settings**, customizable in `printer-overrides.cfg`
+  (seconds):
 
       [gcode_macro _LIGHT_IDLE]
-      variable_off_after: 600
+      variable_off_after: 300
 
       [idle_timeout]
-      timeout: 3600
+      timeout: 600
 
-  The first switches the chamber light off 10 minutes after a print (0 =
-  stays on). The second is how long the printer sits idle before heaters
-  and motors go off, which lets the bed drop (default 1800 = 30 minutes).
+  By default, the chamber LED turns off 5 minutes (`300 s`) after activity (and
+  turns back on automatically on `START_PRINT`), HelixScreen dims at `120 s`
+  and sleeps the backlight at `300 s`, and after 10 minutes (`600 s`) idle all
+  fans, chamber LED, nozzle-camera power, background loops, heaters, and motors
+  shut down while the T113-i CPU governor switches to `schedutil`. Run
+  `POWER_SAVE` from Mainsail to enter low-power standby immediately when idle.
 - **Network:** Mainsail, Mobileraker and other Klipper apps find the
   printer on the network by name. The printer's IP is on the touchscreen's
   Wi-Fi page.
