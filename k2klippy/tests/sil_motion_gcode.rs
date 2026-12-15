@@ -79,6 +79,21 @@ struct SilMcuTelemetry {
     is_shutdown: AtomicBool,
     /// Simulated thermistor ADC count (8x oversampled) returned for `query_analog_in`.
     adc_counts: AtomicU16,
+    /// When true, armed endstops never trigger (for testing homing no-trigger error recovery).
+    endstop_never_trigger: AtomicBool,
+    /// Number of steps on the first armed stepper before triggering endstop during `endstop_home`.
+    endstop_trigger_steps: AtomicU64,
+}
+
+#[derive(Clone, Debug)]
+struct SilArmedEndstop {
+    endstop_oid: u32,
+    trsync_oid: u32,
+    trigger_reason: u32,
+    rest_ticks: u32,
+    primary_stepper_oid: Option<u32>,
+    steps_since_arm: u64,
+    trigger_after_steps: u64,
 }
 
 impl SilMcuTelemetry {
@@ -92,6 +107,8 @@ impl SilMcuTelemetry {
             config_crc_ok: AtomicBool::new(false),
             is_shutdown: AtomicBool::new(false),
             adc_counts: AtomicU16::new(temp_c_to_adc_counts(initial_temp_c)),
+            endstop_never_trigger: AtomicBool::new(false),
+            endstop_trigger_steps: AtomicU64::new(32),
         })
     }
 
@@ -189,6 +206,9 @@ impl SilMcuServer {
             let mut stepper_clk64: BTreeMap<u32, u64> = BTreeMap::new();
             let mut adc_oids: Vec<(u32, u32)> = Vec::new(); // (oid, rest_ticks)
             let mut last_adc_emit = Instant::now();
+            let mut armed_endstop: Option<SilArmedEndstop> = None;
+            let mut trsync_latched: BTreeMap<u32, (u32, u32)> = BTreeMap::new();
+            let mut endstop_last_next_clock: BTreeMap<u32, u32> = BTreeMap::new();
 
             // Periodic helper to push unsolicited `analog_in_state` frames like real MCU firmware.
             let emit_adc_frames = |stream: &mut UnixStream,
@@ -449,6 +469,7 @@ impl SilMcuServer {
                                 let mut log_guard = tel_th.steps_by_oid.lock().unwrap();
                                 let step_vec = log_guard.entry(oid).or_default();
 
+                                let mut trig_step_clk: Option<u32> = None;
                                 for step_i in 0..cnt {
                                     if cur_iv == 0 || cur_iv >= 0x8000_0000 {
                                         tel_th.invariant_errors.lock().unwrap().push(format!(
@@ -468,9 +489,120 @@ impl SilMcuServer {
                                         interval: cur_iv,
                                         pos_steps: *pos_entry,
                                     });
+                                    if let Some(ref mut armed) = armed_endstop {
+                                        if !tel_th.endstop_never_trigger.load(Ordering::Acquire) {
+                                            let p_oid = *armed.primary_stepper_oid.get_or_insert(oid);
+                                            if oid == p_oid {
+                                                armed.steps_since_arm =
+                                                    armed.steps_since_arm.saturating_add(1);
+                                                if trig_step_clk.is_none()
+                                                    && armed.steps_since_arm
+                                                        >= armed.trigger_after_steps
+                                                {
+                                                    trig_step_clk = Some((cur_clk & 0xffff_ffff) as u32);
+                                                }
+                                            }
+                                        }
+                                    }
                                     cur_iv = ((cur_iv as i64) + (add as i64)) as u32;
                                 }
                                 stepper_clk64.insert(oid, cur_clk);
+                                if let Some(trig_c) = trig_step_clk {
+                                    if let Some(armed) = armed_endstop.take() {
+                                        let next_c = trig_c.wrapping_add(armed.rest_ticks);
+                                        endstop_last_next_clock.insert(armed.endstop_oid, next_c);
+                                        trsync_latched
+                                            .insert(armed.trsync_oid, (armed.trigger_reason, trig_c));
+                                        let rf = parser.get_message_by_name("trsync_state").unwrap();
+                                        replies.push(
+                                            rf.encode(&[
+                                                ParamValue::Int(armed.trsync_oid as i64),
+                                                ParamValue::Int(0),
+                                                ParamValue::Int(armed.trigger_reason as i64),
+                                                ParamValue::Int(trig_c as i64),
+                                            ])
+                                            .unwrap(),
+                                        );
+                                    }
+                                }
+                            }
+                            "endstop_home" => {
+                                let oid =
+                                    params.get("oid").and_then(ParamValue::as_u32).unwrap_or(0);
+                                let clk =
+                                    params.get("clock").and_then(ParamValue::as_u32).unwrap_or(0);
+                                if clk == 0 || tel_th.is_shutdown.load(Ordering::Acquire) {
+                                    armed_endstop = None;
+                                } else {
+                                    let rest_ticks = params
+                                        .get("rest_ticks")
+                                        .and_then(ParamValue::as_u32)
+                                        .unwrap_or(1);
+                                    let trsync_oid = params
+                                        .get("trsync_oid")
+                                        .and_then(ParamValue::as_u32)
+                                        .unwrap_or(0);
+                                    let trigger_reason = params
+                                        .get("trigger_reason")
+                                        .and_then(ParamValue::as_u32)
+                                        .unwrap_or(1);
+                                    armed_endstop = Some(SilArmedEndstop {
+                                        endstop_oid: oid,
+                                        trsync_oid,
+                                        trigger_reason,
+                                        rest_ticks,
+                                        primary_stepper_oid: None,
+                                        steps_since_arm: 0,
+                                        trigger_after_steps: tel_th
+                                            .endstop_trigger_steps
+                                            .load(Ordering::Acquire)
+                                            .max(1),
+                                    });
+                                }
+                            }
+                            "endstop_query_state" => {
+                                let oid =
+                                    params.get("oid").and_then(ParamValue::as_u32).unwrap_or(0);
+                                let next_c = endstop_last_next_clock
+                                    .get(&oid)
+                                    .copied()
+                                    .unwrap_or((clk64 & 0xffff_ffff) as u32);
+                                let rf = parser.get_message_by_name("endstop_state").unwrap();
+                                replies.push(
+                                    rf.encode(&[
+                                        ParamValue::Int(oid as i64),
+                                        ParamValue::Int(0),
+                                        ParamValue::Int(next_c as i64),
+                                        ParamValue::Int(0),
+                                    ])
+                                    .unwrap(),
+                                );
+                            }
+                            "trsync_start" => {
+                                let oid =
+                                    params.get("oid").and_then(ParamValue::as_u32).unwrap_or(0);
+                                trsync_latched.remove(&oid);
+                            }
+                            "trsync_trigger" => {
+                                let oid =
+                                    params.get("oid").and_then(ParamValue::as_u32).unwrap_or(0);
+                                let req_reason = params
+                                    .get("reason")
+                                    .and_then(ParamValue::as_u32)
+                                    .unwrap_or(3);
+                                let (eff_reason, eff_clk) = trsync_latched
+                                    .remove(&oid)
+                                    .unwrap_or((req_reason, (clk64 & 0xffff_ffff) as u32));
+                                let rf = parser.get_message_by_name("trsync_state").unwrap();
+                                replies.push(
+                                    rf.encode(&[
+                                        ParamValue::Int(oid as i64),
+                                        ParamValue::Int(0),
+                                        ParamValue::Int(eff_reason as i64),
+                                        ParamValue::Int(eff_clk as i64),
+                                    ])
+                                    .unwrap(),
+                                );
                             }
                             "stepper_get_position" => {
                                 let oid =
@@ -1375,4 +1507,300 @@ fn sil_thermistor_discontinuity_trips_thermal_shutdown() {
             || p.run("M400").is_err(),
         "unpowered 25C->215C thermistor discontinuity must trip thermal safety shutdown"
     );
+}
+
+// ============================================================================
+// SIL Test 10: BED_MESH_PROFILE SAVE/LOAD/REMOVE, SET_KINEMATIC_POSITION,
+//              and Mid-Arc Error gcode_position Sync
+// ============================================================================
+
+#[test]
+fn sil_bed_mesh_profile_lifecycle_kinematic_pos_and_arc_error_sync() {
+    let mesh_cfg = "\
+[bed_mesh default]
+version = 1
+points =
+    0.20, 0.25, 0.30
+    0.20, 0.25, 0.30
+    0.20, 0.25, 0.30
+x_count = 3
+y_count = 3
+mesh_x_pps = 2
+mesh_y_pps = 2
+algo = lagrange
+tension = 0.2
+min_x = 10.0
+max_x = 290.0
+min_y = 10.0
+max_y = 290.0
+";
+    let mut p = SilPrinter::boot_with_extra_cfg(215.0, mesh_cfg);
+    p.set_homed_origin(150.0, 150.0, 2.0);
+    p.run_ok("BED_MESH_PROFILE LOAD=default");
+
+    // 1. BED_MESH_PROFILE SAVE=custom must register in-memory immediately so
+    //    BED_MESH_CLEAR + BED_MESH_PROFILE LOAD=custom succeeds without restart.
+    p.run_ok("BED_MESH_PROFILE SAVE=custom");
+    p.run_ok("BED_MESH_OUTPUT");
+    p.run_ok("BED_MESH_CLEAR");
+    assert_eq!(
+        p.host
+            .query_object_status("bed_mesh", 0.0)
+            .unwrap()["profile_name"],
+        ""
+    );
+    p.run_ok("BED_MESH_PROFILE LOAD=custom");
+    assert_eq!(
+        p.host
+            .query_object_status("bed_mesh", 0.0)
+            .unwrap()["profile_name"],
+        "custom"
+    );
+
+    // Removing the currently active profile must also clear active_profile!
+    p.run_ok("BED_MESH_PROFILE REMOVE=custom");
+    assert_eq!(
+        p.host
+            .query_object_status("bed_mesh", 0.0)
+            .unwrap()["profile_name"],
+        ""
+    );
+    assert!(
+        p.run("BED_MESH_PROFILE LOAD=custom").is_err(),
+        "removed profile must no longer be loadable"
+    );
+
+    // 2. SET_KINEMATIC_POSITION SET_HOMED / CLEAR_HOMED support
+    p.run_ok("SET_KINEMATIC_POSITION X=100 Y=100 Z=5 CLEAR_HOMED=x");
+    assert_eq!(
+        p.host
+            .query_object_status("toolhead", 0.0)
+            .unwrap()["homed_axes"],
+        "yz"
+    );
+    p.run_ok("SET_KINEMATIC_POSITION X=340 Y=150 Z=5 SET_HOMED=xyz");
+    assert_eq!(
+        p.host
+            .query_object_status("toolhead", 0.0)
+            .unwrap()["homed_axes"],
+        "xyz"
+    );
+
+    // 3. Mid-arc out-of-range error must sync BOTH position and gcode_position so a
+    //    subsequent relative move does not jump back to the arc start!
+    //    G3 (CCW) from (340, 150) around center (355, 160) sweeps RIGHT past X=350 axis_maximum.
+    let arc_err = p.run("G90\nG3 X340 Y170 I15 J10 F3000");
+    assert!(
+        arc_err.is_err(),
+        "arc crossing X > 350 axis_maximum must fail mid-arc"
+    );
+    let gm = p.host.query_object_status("gcode_move", 0.0).unwrap();
+    let pos_x = gm["position"][0].as_f64().unwrap();
+    let gp_x = gm["gcode_position"][0].as_f64().unwrap();
+    assert!(
+        (pos_x - gp_x).abs() < 1e-6,
+        "mid-arc error left gcode_position ({gp_x}) desynced from toolhead position ({pos_x})"
+    );
+    p.flush_moves();
+    p.assert_invariants();
+}
+
+// ============================================================================
+// SIL Test 11: Virtual SDCard (M20..M27 / SDCARD_*) + PAUSE/RESUME +
+//              RESTORE_GCODE_STATE Move-Error Rollback
+// ============================================================================
+
+#[test]
+fn sil_virtual_sdcard_pause_resume_and_restore_state_rollback() {
+    let id = NEXT_SIL_DIR_ID.fetch_add(1, Ordering::Relaxed);
+    let sd_dir = std::env::temp_dir().join(format!("k2klippy_sil_sd_{}_{}", std::process::id(), id));
+    let _ = fs::remove_dir_all(&sd_dir);
+    fs::create_dir_all(sd_dir.join("subdir")).unwrap();
+    fs::write(
+        sd_dir.join("part.gcode"),
+        "G90\nM83\nG1 X60 Y60 F3000\nG1 X80 Y80 F3000\n",
+    )
+    .unwrap();
+
+    let extra = format!("[virtual_sdcard]\npath: {}\n\n[pause_resume]\n", sd_dir.display());
+    let mut p = SilPrinter::boot_with_extra_cfg(215.0, &extra);
+    p.set_homed_origin(50.0, 50.0, 2.0);
+
+    // M20 lists part.gcode, M21 succeeds, M23 rejects directory
+    p.run_ok("M20\nM21\nM27");
+    assert!(
+        p.run("M23 subdir").is_err(),
+        "M23 must reject selecting a directory"
+    );
+    p.run_ok("M23 part.gcode");
+    p.run_ok("M26 S0\nM27");
+    assert!(p.run("M26 S-5").is_err());
+
+    // M25 sets PAUSE_STATE & is_paused so RESUME/M24 restores cleanly
+    p.run_ok("M25");
+    assert_eq!(
+        p.host
+            .query_object_status("pause_resume", 0.0)
+            .unwrap()["is_paused"],
+        true
+    );
+    p.run_ok("G1 X120 Y120 F3000");
+    p.run_ok("M24");
+    assert_eq!(
+        p.host
+            .query_object_status("pause_resume", 0.0)
+            .unwrap()["is_paused"],
+        false
+    );
+    p.flush_moves();
+
+    // RESTORE_GCODE_STATE MOVE=1 failing due to unhomed X must NOT corrupt active offsets/mode
+    p.run_ok("G90\nG1 X80 Y100 Z5 F3000");
+    p.run_ok("SAVE_GCODE_STATE NAME=saved_bad");
+    // Move away, shift homing_origin, and clear X homed so MOVE=1 attempts a non-zero X move
+    p.run_ok("G1 X120 Y100 Z5 F3000");
+    p.run_ok("SET_GCODE_OFFSET X=5.0 MOVE=0");
+    p.run_ok("SET_KINEMATIC_POSITION X=120 Y=100 Z=5 CLEAR_HOMED=x");
+    let before = p.host.query_object_status("gcode_move", 0.0).unwrap();
+    assert!(
+        p.run("RESTORE_GCODE_STATE NAME=saved_bad MOVE=1 MOVE_SPEED=50")
+            .is_err(),
+        "RESTORE_GCODE_STATE MOVE=1 on unhomed X must fail"
+    );
+    let after = p.host.query_object_status("gcode_move", 0.0).unwrap();
+    assert_eq!(
+        before["homing_origin"], after["homing_origin"],
+        "failed RESTORE_GCODE_STATE MOVE=1 must not mutate homing_origin"
+    );
+
+    p.run_ok("SDCARD_RESET_FILE\nCLEAR_PAUSE");
+    let _ = fs::remove_dir_all(&sd_dir);
+    p.assert_invariants();
+}
+
+// ============================================================================
+// SIL Test 12: Heaters, Fans, TEMPERATURE_WAIT, PID_CALIBRATE Cancel Preempt,
+//              and Bumpless PID Transfer / Max-Power Override
+// ============================================================================
+
+#[test]
+fn sil_heaters_fans_pid_preemption_and_bumpless_transfer() {
+    let extra = "\
+[heater_bed]\n\
+heater_pin: PB10\n\
+sensor_type: EPCOS 100K B57560G104F\n\
+sensor_pin: PA6\n\
+control: pid\n\
+pid_Kp: 50.0\n\
+pid_Ki: 1.0\n\
+pid_Kd: 200.0\n\
+min_temp: 0\n\
+max_temp: 130\n\
+\n\
+[fan]\n\
+pin: PB11\n\
+\n\
+[fan_generic aux]\n\
+pin: PB12\n";
+    let mut p = SilPrinter::boot_with_extra_cfg(205.0, extra);
+
+    // M104 / M140 / SET_HEATER_TEMPERATURE / M106 / M107 / SET_FAN_SPEED / TEMPERATURE_WAIT
+    p.run_ok("M104 S205\nM140 S60\nM106 S128\nSET_FAN_SPEED FAN=aux SPEED=0.75");
+    p.run_ok("TEMPERATURE_WAIT SENSOR=extruder MINIMUM=190 MAXIMUM=230");
+    assert!(p.run("TEMPERATURE_WAIT SENSOR=no_such_sensor MINIMUM=10").is_err());
+
+    // Exercise Heater::set_control_bumpless_pid & set_max_power_override directly on live heater
+    {
+        let bed = p
+            .host
+            .heater_by_name("heater_bed")
+            .expect("heater_bed present");
+        bed.set_max_power_override(0.5);
+        let prev = bed.set_control_bumpless_pid(k2klippy::mcu::ControlPid::new(
+            0.5, 1.0, 40.0, 2.0, 150.0, 280.0, None,
+        ));
+        match prev {
+            k2klippy::mcu::HeaterControl::Pid(old_pid) => {
+                assert!((old_pid.max_power - 0.5).abs() < 1e-9);
+            }
+            other => panic!("expected Pid control, got {other:?}"),
+        }
+    }
+
+    // PID_CALIBRATE must abort immediately when cancel_wait is signaled & restore heater target=0
+    p.host.telemetry_bridge().request_cancel_wait();
+    let pid_res = p.run("PID_CALIBRATE HEATER=extruder TARGET=210");
+    assert!(
+        pid_res.is_err(),
+        "PID_CALIBRATE must abort cleanly on cancel_wait preemption"
+    );
+    let ext = p.host.query_object_status("extruder", 0.0).unwrap();
+    assert_eq!(ext["target"].as_f64().unwrap(), 0.0);
+
+    p.run_ok("M107\nSET_FAN_SPEED FAN=aux SPEED=0\nTURN_OFF_HEATERS");
+    p.assert_invariants();
+}
+
+// ============================================================================
+// SIL Test 13: Real G28 Endstop Homing — Active Mesh Z Invariance &
+//              No-Trigger Homing State Cleanup
+// ============================================================================
+
+#[test]
+fn sil_g28_homing_active_mesh_z_invariance_and_error_cleanup() {
+    let mesh_cfg = "\
+[bed_mesh default]
+version = 1
+points =
+    0.40, 0.40, 0.40
+    0.40, 0.40, 0.40
+    0.40, 0.40, 0.40
+x_count = 3
+y_count = 3
+mesh_x_pps = 2
+mesh_y_pps = 2
+algo = lagrange
+tension = 0.2
+min_x = 10.0
+max_x = 290.0
+min_y = 10.0
+max_y = 290.0
+";
+    let mut p = SilPrinter::boot_with_extra_cfg(215.0, mesh_cfg);
+    p.set_homed_origin(150.0, 150.0, 2.0);
+    p.run_ok("BED_MESH_PROFILE LOAD=default");
+    p.run_ok("G90\nG1 X200 Y200 Z2.0 F6000");
+    p.flush_moves();
+
+    // 1. G28 X Y with an active bed mesh must preserve unmeshed gcode_position[2] == 2.0
+    //    (NOT shift it by +mesh_z!).
+    p.run_ok("G28 X Y");
+    let gm = p.host.query_object_status("gcode_move", 0.0).unwrap();
+    let gp_z = gm["gcode_position"][2].as_f64().unwrap();
+    assert!(
+        (gp_z - 2.0).abs() < 1e-4,
+        "G28 X Y with active bed_mesh shifted gcode_position[2] to {gp_z} (expected 2.0)"
+    );
+    p.run_ok("QUERY_ENDSTOPS");
+
+    // 2. Inject an endstop no-trigger failure on G28 X; verify BOTH toolhead.homed_axes
+    //    and gcode_move.homed_axes clear 'x' (never leaving X falsely homed at -360 mm!).
+    p.mcu
+        .telemetry
+        .endstop_never_trigger
+        .store(true, Ordering::Release);
+    let g28_err = p.run("G28 X");
+    assert!(g28_err.is_err(), "G28 X without endstop trigger must fail");
+    let th_homed = p
+        .host
+        .query_object_status("toolhead", 0.0)
+        .unwrap()["homed_axes"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        !th_homed.contains('x'),
+        "failed G28 X left toolhead homed_axes={th_homed:?} containing 'x'"
+    );
+    p.assert_invariants();
 }

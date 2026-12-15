@@ -583,6 +583,7 @@ class K2CFS:
         # Knife-sensor changes recorded during a cut, to tell whether the
         # blade went all the way through (None = not recording)
         self.cutter_events = None
+        self.last_resp = b''
         # Stock box.cfg calibration window (pre_cut_cal_pos_x and
         # check_cut_pos_x_min/max)
         self.cutter_cal_start_x = config.getfloat(
@@ -984,7 +985,7 @@ class K2CFS:
         except Exception:
             logging.exception("k2_cfs: environment poll failed")
             m = {'error': 'exception'}
-        if 'temperature' in m or 'box_state' in m:
+        if 'temperature' in m or 'box_state' in m or 'slot_events' in m:
             self.env_poll_failures = 0
             self.status['online'] = True
             for key in ('temperature', 'humidity', 'active_mask',
@@ -1100,6 +1101,8 @@ class K2CFS:
             return
         self.status['slots_loaded'] = loaded
         if loaded[ord(slot) - ord('A')]:
+            if self.status.get('running_out'):
+                self._clear_runout_warning()
             return
         pick = self._matching_slot(slot, loaded)
         macro = self.printer.lookup_object('gcode_macro _RUNOUT_REFILL', None)
@@ -1168,10 +1171,11 @@ class K2CFS:
     # --- decoders: (payload_bytes_after_len, ) -> dict ---
     @staticmethod
     def _payload(resp):
-        # resp = f7 addr len <payload...> crc ; validate shape loosely
-        if len(resp) >= 5 and resp[0] == 0xf7:
+        # resp = f7 addr len <payload...> crc ; validate shape strictly
+        if resp and len(resp) >= 5 and resp[0] == 0xf7:
             ln = resp[2]
-            return bytes(resp[3:3 + ln - 1])
+            if ln >= 2 and len(resp) >= 3 + ln:
+                return bytes(resp[3:3 + ln - 1])
         return None
 
     def _dec_box_state(self, p):
@@ -1412,6 +1416,7 @@ class K2CFS:
         opcode = payload[1]
         busy = 0
         while True:
+            self.last_resp = b''
             start = self.last_actuation_time = reactor.monotonic()
             frame, resp = self.bus.xfer(
                 self.addr, payload, timeout=timeout)
@@ -2002,14 +2007,16 @@ class K2CFS:
                     " the cutter area and home X")
             while x >= stop - 1e-6:
                 gcmd.respond_info("Cutter calibration: ram to X%.2f" % x)
-                self.gcode.run_script_from_command(
+                ram_cmd = (
                     "SET_VELOCITY_LIMIT ACCEL=%.3f\n"
                     "G1 X%.3f Y%.3f F%.3f\nM400\n"
-                    "G1 X%.3f F%.3f\nM400\n"
-                    "SET_VELOCITY_LIMIT ACCEL=%.3f"
+                    "G1 X%.3f F%.3f\nM400"
                     % (self.cutter_ram_accel, x, self.cutter_y,
-                       self.cutter_ram_speed * 60., self.cutter_x, travel,
-                       prior_accel))
+                       self.cutter_ram_speed * 60., self.cutter_x, travel)
+                )
+                if prior_accel is not None:
+                    ram_cmd += "\nSET_VELOCITY_LIMIT ACCEL=%.3f" % prior_accel
+                self.gcode.run_script_from_command(ram_cmd)
                 now_hit = hit()
                 if now_hit:
                     hits.append(x)
@@ -2030,9 +2037,11 @@ class K2CFS:
                     bus.set_sys_param('x', 0x46, prior_x_kp, 'float')
                 except Exception:
                     logging.exception("k2_cfs: failed restoring motor X Kp")
-            self.gcode.run_script_from_command(
-                "SET_VELOCITY_LIMIT ACCEL=%.3f\n"
-                "RESTORE_GCODE_STATE NAME=K2_CUT_STALL" % prior_accel)
+            restore_cmds = []
+            if prior_accel is not None:
+                restore_cmds.append("SET_VELOCITY_LIMIT ACCEL=%.3f" % prior_accel)
+            restore_cmds.append("RESTORE_GCODE_STATE NAME=K2_CUT_STALL")
+            self.gcode.run_script_from_command("\n".join(restore_cmds))
         if len(hits) < 2 or hits[-1] != round(hits[-2] - step, 4):
             self.status['cutter_cal_x'] = None
             raise gcmd.error(
@@ -2568,8 +2577,9 @@ class K2CFS:
                     logging.exception("k2_cfs: wipe after a failed unload")
             raise gcmd.error("CFS cut/unload failed: %s" % exc)
         finally:
+            self.cutter_events = None
             try:
-                if accel_changed:
+                if accel_changed and prior_accel is not None:
                     self.gcode.run_script_from_command(
                         "SET_VELOCITY_LIMIT ACCEL=%.3f" % prior_accel)
                 if saved:
@@ -3097,11 +3107,16 @@ class K2CFS:
     def cmd_CFS_SLOT_STATS(self, gcmd):
         reset = gcmd.get('RESET', None)
         if reset is not None:
-            slots = 'ABCD' if reset.upper() == 'ALL' else reset.upper()
+            raw_reset = reset.strip().upper()
+            slots = 'ABCD' if raw_reset == 'ALL' else raw_reset
+            if not slots or any(ch not in self.slot_stats for ch in slots):
+                raise gcmd.error(
+                    "CFS_SLOT_STATS: RESET must be ALL or a combination of A, B, C, D (got %r)"
+                    % (reset,)
+                )
             for slot in slots:
-                if slot in self.slot_stats:
-                    self.slot_stats[slot] = dict(
-                        {k: 0 for k in self.STAT_KEYS}, recent=[])
+                self.slot_stats[slot] = dict(
+                    {k: 0 for k in self.STAT_KEYS}, recent=[])
             self.status['slot_stats'] = self._stats_summary()
             self._save_stats()
             gcmd.respond_info("CFS slot counts reset: %s" % slots)

@@ -540,8 +540,8 @@ class PRTouchEndstopWrapper:
             self.hold_ratio)
         # Arm step capture first so no pressure edge can precede its timestamp
         # history. Both MCUs use the stock 0.78125ms acquisition period.
-        step_ack = self.step.start_capture()
         try:
+            step_ack = self.step.start_capture()
             self._check_ack('start_prtouch_step', step_ack)
             pres_acks = self.sampler.start_streaming(
                 cfg_regs=self.cfg.cfg_regs,
@@ -555,34 +555,45 @@ class PRTouchEndstopWrapper:
             )
             for ack in pres_acks or ():
                 self._check_ack('start_prtouch_pres', ack)
+            self._probe_active = True
+            # The MCU deliberately suppresses triggering for the first
+            # pres_dead_samples. Establish that baseline while stationary, before
+            # Klipper arms PC7 and begins the probing move.
+            warmup = (self.cfg.pres_dead_samples + 8) * 0.00078125
+            reactor = self.obj.printer.get_reactor()
+            reactor.pause(reactor.monotonic() + warmup)
+            logging.info(
+                "K2-PRTouch hardware session armed: filters=%d,%d,%d "
+                "holds=%d,%d,%d dead=%d warmup=%.4f",
+                self.cfg.pres_ned_tftr, self.cfg.pres_ned_hftr,
+                self.cfg.pres_ned_lftr, min_hold, max_hold, add_hold,
+                self.cfg.pres_dead_samples, warmup,
+            )
+            # A line that already reads "contact" would stop the move at once and
+            # report the start height as the bed. Refuse instead.
+            if self.cfg.pres_arm_checks and self._swap_triggered():
+                self.probe_finish(None)
+                raise self.obj.printer.command_error(
+                    "K2-PRTouch: contact line PA15->PC7 is already triggered "
+                    "after arming, before any movement; refusing to probe. Lift "
+                    "the nozzle clear of the bed, clean it, and retry.")
         except Exception:
-            try:
-                self.sampler.stop_streaming(sta_swap=1)
-            finally:
-                self.step.stop_capture()
+            if self._probe_active:
+                try:
+                    self.probe_finish(None)
+                except Exception:
+                    logging.exception("K2-PRTouch: cleanup after probe_prepare failure")
+            else:
+                try:
+                    self.sampler.stop_streaming(sta_swap=1)
+                except Exception:
+                    pass
+                try:
+                    self.step.stop_capture()
+                except Exception:
+                    pass
+                self.fan_cap.release()
             raise
-        self._probe_active = True
-        # The MCU deliberately suppresses triggering for the first
-        # pres_dead_samples. Establish that baseline while stationary, before
-        # Klipper arms PC7 and begins the probing move.
-        warmup = (self.cfg.pres_dead_samples + 8) * 0.00078125
-        reactor = self.obj.printer.get_reactor()
-        reactor.pause(reactor.monotonic() + warmup)
-        logging.info(
-            "K2-PRTouch hardware session armed: filters=%d,%d,%d "
-            "holds=%d,%d,%d dead=%d warmup=%.4f",
-            self.cfg.pres_ned_tftr, self.cfg.pres_ned_hftr,
-            self.cfg.pres_ned_lftr, min_hold, max_hold, add_hold,
-            self.cfg.pres_dead_samples, warmup,
-        )
-        # A line that already reads "contact" would stop the move at once and
-        # report the start height as the bed. Refuse instead.
-        if self.cfg.pres_arm_checks and self._swap_triggered():
-            self.probe_finish(None)
-            raise self.obj.printer.command_error(
-                "K2-PRTouch: contact line PA15->PC7 is already triggered "
-                "after arming, before any movement; refusing to probe. Lift "
-                "the nozzle clear of the bed, clean it, and retry.")
 
     def probe_finish(self, hmove):
         if not self._probe_active:
@@ -591,9 +602,11 @@ class PRTouchEndstopWrapper:
             # sta_swap=1 returns PA15/PC7 to the untriggered high state.
             self.sampler.stop_streaming(sta_swap=1)
         finally:
-            self.step.stop_capture()
-            self._probe_active = False
-            self.fan_cap.release()
+            try:
+                self.step.stop_capture()
+            finally:
+                self._probe_active = False
+                self.fan_cap.release()
         self.last_cleanup_ok = True
         # The next probe refuses to start on a stuck line anyway, so a line
         # that does not release is reported rather than failing a probe that
@@ -743,7 +756,7 @@ class PRTouchEndstopWrapper:
         """
         if self.sampler is None:
             raise gcmd.error("K2-PRTouch: sampler not initialised — MCU identify hasn't fired yet")
-        if not self.sampler.proto._configured:
+        if self.sampler.proto is None or not self.sampler.proto._configured:
             raise gcmd.error("K2-PRTouch: runtime wrappers not built yet (MCU config phase incomplete)")
 
         duration_ms = gcmd.get_int('DURATION_MS', 200, minval=10, maxval=5000)
@@ -801,13 +814,16 @@ class PRTouchEndstopWrapper:
         from . import zip as _zip
         try:
             data_count, data_vals = _zip.unzip_data(datas, signed=True)
-            tick_count, tick_vals = _zip.unzip_data(ticks, signed=True)
-            gcmd.respond_info(
-                "  decoded datas: n=%d min=%d max=%d mean=%.0f p2p=%d"
-                % (data_count, min(data_vals), max(data_vals),
-                   sum(data_vals) / len(data_vals) if data_vals else 0,
-                   max(data_vals) - min(data_vals) if data_vals else 0)
-            )
+            tick_count, tick_vals = _zip.unzip_data(ticks, signed=False)
+            if data_vals:
+                gcmd.respond_info(
+                    "  decoded datas: n=%d min=%d max=%d mean=%.0f p2p=%d"
+                    % (data_count, min(data_vals), max(data_vals),
+                       sum(data_vals) / len(data_vals),
+                       max(data_vals) - min(data_vals))
+                )
+            else:
+                gcmd.respond_info("  decoded datas: n=%d (empty)" % data_count)
             gcmd.respond_info("  datas vals: %s" % data_vals)
             if tick_vals and len(tick_vals) >= 2:
                 tick_deltas = [tick_vals[i] - tick_vals[i - 1]
@@ -840,7 +856,7 @@ class PRTouchEndstopWrapper:
             DURATION_S=<float>  — seconds to sample (default 5.0)
             CHANNEL=<int>       — channel index (default 0)
         """
-        if self.sampler is None or not self.sampler.proto._configured:
+        if self.sampler is None or self.sampler.proto is None or not self.sampler.proto._configured:
             raise gcmd.error("K2-PRTouch: sampler not ready")
 
         duration_s = gcmd.get_float('DURATION_S', 5.0, minval=0.5, maxval=60.0)
@@ -908,7 +924,7 @@ class PRTouchEndstopWrapper:
             N=<int>           cycles to run (default 60 = ~8 sec)
             DEBUG=1           respond_info every iteration (verbose)
         """
-        if self.sampler is None or not self.sampler.proto._configured:
+        if self.sampler is None or self.sampler.proto is None or not self.sampler.proto._configured:
             raise gcmd.error("K2-PRTouch: sampler not ready")
 
         n = gcmd.get_int('N', 60, minval=1, maxval=500)
@@ -963,6 +979,7 @@ class PRTouchEndstopWrapper:
                 f = self.sampler.filter
                 _, tmp_unfit = f.cal_offset_by_vals(1, window, f.lft_k1_oft, self.cfg.pi_count)
                 _, tmp_fit = f.cal_filter_by_vals(1, window, f.hft_hz, f.lft_k1, self.cfg.pi_count)
+                wmax = 0
                 if tmp_fit[0]:
                     wmax = max(abs(v) for v in tmp_fit[0])
                     if wmax > max_filtered:
@@ -997,16 +1014,6 @@ class PRTouchEndstopWrapper:
             from collections import Counter
             for reason, n_ in Counter(trigger_reasons).most_common():
                 gcmd.respond_info("  reason '%s': %d times" % (reason, n_))
-
-        gcmd.respond_info(
-            "K2-PRTouch TRIGGER_TEST done: triggers=%d max_filtered_abs=%d"
-            % (trigger_count, int(max_filtered))
-        )
-        if trigger_reasons:
-            from collections import Counter
-            c = Counter(trigger_reasons)
-            for reason, n in c.most_common():
-                gcmd.respond_info("  reason '%s': %d times" % (reason, n))
         gcmd.respond_info(
             "  (max_hold threshold=%d. Trigger requires filtered amplitude >= max_hold "
             "for 3 consecutive samples.)" % self.cfg.max_hold
@@ -1023,7 +1030,7 @@ class PRTouchEndstopWrapper:
             stop_streaming
             scan for max p2p
         """
-        if self.sampler is None or not self.sampler.proto._configured:
+        if self.sampler is None or self.sampler.proto is None or not self.sampler.proto._configured:
             raise gcmd.error("K2-PRTouch: sampler not ready")
         iters = gcmd.get_int('N', 30, minval=1, maxval=200)
         from . import zip as _zip
@@ -1081,7 +1088,7 @@ class PRTouchEndstopWrapper:
           3. On trigger: reports the contact Z position
           4. After trigger or full descent: retracts to start Z
         """
-        if self.sampler is None or not self.sampler.proto._configured:
+        if self.sampler is None or self.sampler.proto is None or not self.sampler.proto._configured:
             raise gcmd.error("K2-PRTouch: sampler not ready")
 
         speed = gcmd.get_float('SPEED', 2.0, minval=0.1, maxval=10.0)
@@ -1104,7 +1111,7 @@ class PRTouchEndstopWrapper:
                     "(only if you KNOW the current Z position is correct)"
                 )
             # Treat the current toolhead position as homed Z
-            toolhead.set_position(start_pos, homing_axes=[2])
+            toolhead.set_position(start_pos, homing_axes="z")
             gcmd.respond_info(
                 "K2-PRTouch PROBE: FORCE=1 — claiming Z=%.3f as homed" % start_z
             )
@@ -1224,7 +1231,7 @@ class PRTouchEndstopWrapper:
         Args:
             IS_SRC=<0|1>  — 0=MCU-filtered (ftr_data), 1=raw (buf_data). Default 0.
         """
-        if self.sampler is None or not self.sampler.proto._configured:
+        if self.sampler is None or self.sampler.proto is None or not self.sampler.proto._configured:
             raise gcmd.error("K2-PRTouch: sampler not ready")
         is_src = gcmd.get_int('IS_SRC', 0, minval=0, maxval=1)
 
@@ -1295,7 +1302,7 @@ class PRTouchEndstopWrapper:
         Pass CFG_REGS=different values to probe whether a config-register
         bit gates the push behaviour.
         """
-        if self.sampler is None or not self.sampler.proto._configured:
+        if self.sampler is None or self.sampler.proto is None or not self.sampler.proto._configured:
             raise gcmd.error("K2-PRTouch: sampler not ready")
         duration_ms = gcmd.get_int('DURATION_MS', 1000, minval=100, maxval=5000)
         cfg_regs = gcmd.get_int('CFG_REGS', 60, minval=0, maxval=255)
@@ -1373,7 +1380,7 @@ class PRTouchEndstopWrapper:
             FORCE=<0|1>        force-claim current Z as homed
             DRY=<0|1>          if 1, skip the actual move (sample only)
         """
-        if self.sampler is None or not self.sampler.proto._configured:
+        if self.sampler is None or self.sampler.proto is None or not self.sampler.proto._configured:
             raise gcmd.error("K2-PRTouch: sampler not ready")
 
         speed = gcmd.get_float('SPEED', 1.0, minval=0.05, maxval=5.0)
@@ -1396,11 +1403,16 @@ class PRTouchEndstopWrapper:
                     "K2-PRTouch: Z not homed. Use FORCE=1 to override "
                     "(only if you know the current Z position is correct)"
                 )
-            toolhead.set_position(start_pos, homing_axes=[2])
+            toolhead.set_position(start_pos, homing_axes="z")
             gcmd.respond_info(
                 "K2-PRTouch DURING_MOTION: FORCE=1 — claiming Z=%.3f as homed" % start_z
             )
 
+        if start_z <= 0.2:
+            raise gcmd.error(
+                "K2-PRTouch DURING_MOTION: start_z=%.3f is already at or below 0.2mm safety floor"
+                % start_z
+            )
         target_z = max(0.2, start_z - max_dist)
         actual_dist = start_z - target_z
 
@@ -1514,17 +1526,11 @@ class PRTouchEndstopWrapper:
                     [start_pos[0], start_pos[1], target_z], speed,
                 )
                 expected_dur = actual_dist / speed
-                deadline = reactor.monotonic() + expected_dur + 1.0
+                deadline = reactor.monotonic() + expected_dur
                 while reactor.monotonic() < deadline:
                     if state['triggered']:
                         break
-                    # Poll the toolhead's last queued position vs current.
-                    # When wait_moves would return (queue empty), we're done.
                     reactor.pause(reactor.monotonic() + 0.01)
-                    cur_z = toolhead.get_position()[2]
-                    if abs(cur_z - target_z) < 0.001:
-                        # Reached target without trigger
-                        break
             else:
                 # Dry: just sample for max_dist/speed seconds, no motion.
                 sample_dur = actual_dist / speed
@@ -1855,13 +1861,12 @@ class PRTouchEndstopWrapper:
                     logging.exception("run_host_probe cleanup stop_streaming")
                 state['streaming'] = False
 
-        if state['trigger_z'] is not None:
+        if state['trigger_z'] is not None or state['error'] is not None:
             # drip_move leaves toolhead.commanded_pos at its destination even
-            # when completion aborts early. The steppers' itersolve positions,
-            # however, stop at the last steps actually generated. Rebase to
-            # that halted position so a fixed-coordinate retract returns to
-            # the same physical height on every tap. Keep trigger_z separately
-            # as the earlier first-contact measurement.
+            # when completion aborts early (either on contact or sampler error).
+            # The steppers' itersolve positions, however, stop at the last steps
+            # actually generated. Rebase to that halted position so a retract
+            # moves up from the actual halted Z rather than from target_z.
             kin = toolhead.get_kinematics()
             stepper_positions = {
                 stepper.get_name(): stepper.get_commanded_position()
@@ -1871,9 +1876,14 @@ class PRTouchEndstopWrapper:
             halted_pos = toolhead.get_position()
             halted_pos[2] = halted_z
             toolhead.set_position(halted_pos)
-            logging.info(
-                "run_host_probe: halt z=%.4f trigger_to_halt=%.4f",
-                halted_z, state['trigger_z'] - halted_z)
+            if state['trigger_z'] is not None:
+                logging.info(
+                    "run_host_probe: halt z=%.4f trigger_to_halt=%.4f",
+                    halted_z, state['trigger_z'] - halted_z)
+            else:
+                logging.warning(
+                    "run_host_probe: aborted on sampler error at halt z=%.4f",
+                    halted_z)
 
         if state['error'] is not None or state['trigger_z'] is None:
             # A command error aborts the surrounding gcode macro immediately,

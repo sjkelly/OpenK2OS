@@ -1,34 +1,34 @@
 {
   "schema_version": 1,
-  "git_commit": "c0f81a7c5080",
-  "measured_at": "2026-12-15T19:05:03Z",
+  "git_commit": "532bb2ea22d1",
+  "measured_at": "2026-12-15T19:47:08Z",
   "rust": {
     "scope": "workspace",
     "tests": {
       "suites": 29,
-      "passed": 363,
+      "passed": 368,
       "failed": 0,
       "ignored": 2
     },
     "totals": {
       "files": 102,
       "lines": {
-        "covered": 79602,
-        "count": 106916,
-        "uncovered": 27314,
-        "percent": 74.45
+        "covered": 80541,
+        "count": 107262,
+        "uncovered": 26721,
+        "percent": 75.09
       },
       "regions": {
-        "covered": 96631,
-        "count": 130087,
-        "uncovered": 33456,
-        "percent": 74.28
+        "covered": 97639,
+        "count": 130479,
+        "uncovered": 32840,
+        "percent": 74.83
       },
       "functions": {
-        "covered": 5243,
-        "count": 7664,
-        "uncovered": 2421,
-        "percent": 68.41
+        "covered": 5313,
+        "count": 7678,
+        "uncovered": 2365,
+        "percent": 69.2
       }
     },
     "crates": {
@@ -119,16 +119,16 @@
       "k2fast": {
         "files": 8,
         "lines": {
-          "covered": 5219,
+          "covered": 5220,
           "count": 6065,
-          "uncovered": 846,
-          "percent": 86.05
+          "uncovered": 845,
+          "percent": 86.07
         },
         "regions": {
-          "covered": 7334,
+          "covered": 7336,
           "count": 8354,
-          "uncovered": 1020,
-          "percent": 87.79
+          "uncovered": 1018,
+          "percent": 87.81
         },
         "functions": {
           "covered": 194,
@@ -182,22 +182,22 @@
       "k2klippy": {
         "files": 14,
         "lines": {
-          "covered": 37140,
-          "count": 51900,
-          "uncovered": 14760,
-          "percent": 71.56
+          "covered": 38091,
+          "count": 52246,
+          "uncovered": 14155,
+          "percent": 72.91
         },
         "regions": {
-          "covered": 41852,
-          "count": 59542,
-          "uncovered": 17690,
-          "percent": 70.29
+          "covered": 42874,
+          "count": 59934,
+          "uncovered": 17060,
+          "percent": 71.54
         },
         "functions": {
-          "covered": 2579,
-          "count": 4146,
-          "uncovered": 1567,
-          "percent": 62.2
+          "covered": 2650,
+          "count": 4160,
+          "uncovered": 1510,
+          "percent": 63.7
         }
       },
       "k2pa": {
@@ -245,22 +245,22 @@
       "k2raker": {
         "files": 16,
         "lines": {
-          "covered": 12654,
+          "covered": 12641,
           "count": 17747,
-          "uncovered": 5093,
-          "percent": 71.3
+          "uncovered": 5106,
+          "percent": 71.23
         },
         "regions": {
-          "covered": 14738,
+          "covered": 14722,
           "count": 20859,
-          "uncovered": 6121,
-          "percent": 70.66
+          "uncovered": 6137,
+          "percent": 70.58
         },
         "functions": {
-          "covered": 906,
+          "covered": 905,
           "count": 1325,
-          "uncovered": 419,
-          "percent": 68.38
+          "uncovered": 420,
+          "percent": 68.3
         }
       },
       "k2vision": {
@@ -919,16 +919,16 @@
       "k2fast/src/arcs.rs": {
         "crate": "k2fast",
         "lines": {
-          "covered": 260,
+          "covered": 261,
           "count": 274,
-          "uncovered": 14,
-          "percent": 94.89
+          "uncovered": 13,
+          "percent": 95.26
         },
         "regions": {
-          "covered": 421,
+          "covered": 423,
           "count": 437,
-          "uncovered": 16,
-          "percent": 96.34
+          "uncovered": 14,
+          "percent": 96.8
         },
         "functions": {
           "covered": 4,
@@ -1282,10 +1282,10 @@
           "percent": 66.72
         },
         "regions": {
-          "covered": 814,
+          "covered": 811,
           "count": 1279,
-          "uncovered": 465,
-          "percent": 63.64
+          "uncovered": 468,
+          "percent": 63.41
         },
         "functions": {
           "covered": 57,
@@ -1318,64 +1318,64 @@
       "k2klippy/src/config.rs": {
         "crate": "k2klippy",
         "lines": {
-          "covered": 887,
+          "covered": 899,
           "count": 1174,
-          "uncovered": 287,
-          "percent": 75.55
+          "uncovered": 275,
+          "percent": 76.58
         },
         "regions": {
-          "covered": 1063,
+          "covered": 1076,
           "count": 1407,
-          "uncovered": 344,
-          "percent": 75.55
+          "uncovered": 331,
+          "percent": 76.47
         },
         "functions": {
-          "covered": 80,
+          "covered": 83,
           "count": 112,
-          "uncovered": 32,
-          "percent": 71.43
+          "uncovered": 29,
+          "percent": 74.11
         }
       },
       "k2klippy/src/gcode.rs": {
         "crate": "k2klippy",
         "lines": {
-          "covered": 8749,
-          "count": 13811,
-          "uncovered": 5062,
-          "percent": 63.35
+          "covered": 9106,
+          "count": 14025,
+          "uncovered": 4919,
+          "percent": 64.93
         },
         "regions": {
-          "covered": 9767,
-          "count": 15760,
-          "uncovered": 5993,
-          "percent": 61.97
+          "covered": 10140,
+          "count": 15977,
+          "uncovered": 5837,
+          "percent": 63.47
         },
         "functions": {
-          "covered": 543,
-          "count": 1286,
-          "uncovered": 743,
-          "percent": 42.22
+          "covered": 583,
+          "count": 1293,
+          "uncovered": 710,
+          "percent": 45.09
         }
       },
       "k2klippy/src/k2_cfs_hark.rs": {
         "crate": "k2klippy",
         "lines": {
-          "covered": 10609,
-          "count": 15205,
-          "uncovered": 4596,
-          "percent": 69.77
+          "covered": 11156,
+          "count": 15311,
+          "uncovered": 4155,
+          "percent": 72.86
         },
         "regions": {
-          "covered": 12204,
-          "count": 18034,
-          "uncovered": 5830,
-          "percent": 67.67
+          "covered": 12800,
+          "count": 18171,
+          "uncovered": 5371,
+          "percent": 70.44
         },
         "functions": {
-          "covered": 679,
-          "count": 1091,
-          "uncovered": 412,
-          "percent": 62.24
+          "covered": 703,
+          "count": 1096,
+          "uncovered": 393,
+          "percent": 64.14
         }
       },
       "k2klippy/src/k2_drivers.rs": {
@@ -1444,43 +1444,43 @@
       "k2klippy/src/mcu.rs": {
         "crate": "k2klippy",
         "lines": {
-          "covered": 3165,
-          "count": 3877,
-          "uncovered": 712,
-          "percent": 81.64
+          "covered": 3194,
+          "count": 3903,
+          "uncovered": 709,
+          "percent": 81.83
         },
         "regions": {
-          "covered": 3376,
-          "count": 4243,
-          "uncovered": 867,
-          "percent": 79.57
+          "covered": 3413,
+          "count": 4281,
+          "uncovered": 868,
+          "percent": 79.72
         },
         "functions": {
-          "covered": 245,
-          "count": 292,
-          "uncovered": 47,
-          "percent": 83.9
+          "covered": 248,
+          "count": 294,
+          "uncovered": 46,
+          "percent": 84.35
         }
       },
       "k2klippy/src/motion.rs": {
         "crate": "k2klippy",
         "lines": {
-          "covered": 2734,
+          "covered": 2740,
           "count": 3163,
-          "uncovered": 429,
-          "percent": 86.44
+          "uncovered": 423,
+          "percent": 86.63
         },
         "regions": {
-          "covered": 2965,
+          "covered": 2971,
           "count": 3472,
-          "uncovered": 507,
-          "percent": 85.4
+          "uncovered": 501,
+          "percent": 85.57
         },
         "functions": {
-          "covered": 189,
+          "covered": 190,
           "count": 210,
-          "uncovered": 21,
-          "percent": 90.0
+          "uncovered": 20,
+          "percent": 90.48
         }
       },
       "k2klippy/src/msgproto.rs": {
@@ -1948,22 +1948,22 @@
       "k2raker/src/files.rs": {
         "crate": "k2raker",
         "lines": {
-          "covered": 1274,
+          "covered": 1268,
           "count": 2058,
-          "uncovered": 784,
-          "percent": 61.9
+          "uncovered": 790,
+          "percent": 61.61
         },
         "regions": {
-          "covered": 1393,
+          "covered": 1386,
           "count": 2366,
-          "uncovered": 973,
-          "percent": 58.88
+          "uncovered": 980,
+          "percent": 58.58
         },
         "functions": {
-          "covered": 105,
+          "covered": 104,
           "count": 155,
-          "uncovered": 50,
-          "percent": 67.74
+          "uncovered": 51,
+          "percent": 67.1
         }
       },
       "k2raker/src/history.rs": {
@@ -2011,16 +2011,16 @@
       "k2raker/src/klippy.rs": {
         "crate": "k2raker",
         "lines": {
-          "covered": 1604,
+          "covered": 1600,
           "count": 2154,
-          "uncovered": 550,
-          "percent": 74.47
+          "uncovered": 554,
+          "percent": 74.28
         },
         "regions": {
-          "covered": 1779,
+          "covered": 1775,
           "count": 2402,
-          "uncovered": 623,
-          "percent": 74.06
+          "uncovered": 627,
+          "percent": 73.9
         },
         "functions": {
           "covered": 89,
@@ -2053,16 +2053,16 @@
       "k2raker/src/machine.rs": {
         "crate": "k2raker",
         "lines": {
-          "covered": 1092,
+          "covered": 1089,
           "count": 1624,
-          "uncovered": 532,
-          "percent": 67.24
+          "uncovered": 535,
+          "percent": 67.06
         },
         "regions": {
-          "covered": 1227,
+          "covered": 1222,
           "count": 1867,
-          "uncovered": 640,
-          "percent": 65.72
+          "uncovered": 645,
+          "percent": 65.45
         },
         "functions": {
           "covered": 80,
@@ -2432,7 +2432,7 @@
   },
   "python": {
     "tests": {
-      "ran": 603,
+      "ran": 627,
       "skipped": 5,
       "failed": 0,
       "errors": 0
@@ -2440,32 +2440,32 @@
     "totals": {
       "files": 68,
       "lines": {
-        "covered": 7977,
-        "count": 16995,
-        "uncovered": 9018,
-        "percent": 46.94
+        "covered": 9492,
+        "count": 17059,
+        "uncovered": 7567,
+        "percent": 55.64
       },
       "branches": {
-        "covered": 2172,
-        "count": 5718,
-        "uncovered": 3546,
-        "percent": 37.99
+        "covered": 2558,
+        "count": 5748,
+        "uncovered": 3190,
+        "percent": 44.5
       }
     },
     "groups": {
       "k2-extras": {
         "files": 43,
         "lines": {
-          "covered": 7786,
-          "count": 14682,
-          "uncovered": 6896,
-          "percent": 53.03
+          "covered": 9301,
+          "count": 14746,
+          "uncovered": 5445,
+          "percent": 63.07
         },
         "branches": {
-          "covered": 2120,
-          "count": 4880,
-          "uncovered": 2760,
-          "percent": 43.44
+          "covered": 2506,
+          "count": 4910,
+          "uncovered": 2404,
+          "percent": 51.04
         }
       },
       "nix": {
@@ -2773,31 +2773,31 @@
       "k2-extras/k2_cfs.py": {
         "group": "k2-extras",
         "lines": {
-          "covered": 1002,
-          "count": 2050,
-          "uncovered": 1048,
-          "percent": 48.88
+          "covered": 1146,
+          "count": 2065,
+          "uncovered": 919,
+          "percent": 55.5
         },
         "branches": {
-          "covered": 275,
-          "count": 714,
-          "uncovered": 439,
-          "percent": 38.52
+          "covered": 336,
+          "count": 722,
+          "uncovered": 386,
+          "percent": 46.54
         }
       },
       "k2-extras/k2_fastpath.py": {
         "group": "k2-extras",
         "lines": {
-          "covered": 652,
-          "count": 1725,
-          "uncovered": 1073,
-          "percent": 37.8
+          "covered": 1167,
+          "count": 1751,
+          "uncovered": 584,
+          "percent": 66.65
         },
         "branches": {
-          "covered": 148,
-          "count": 558,
-          "uncovered": 410,
-          "percent": 26.52
+          "covered": 263,
+          "count": 570,
+          "uncovered": 307,
+          "percent": 46.14
         }
       },
       "k2-extras/k2_mesh_guard.py": {
@@ -2983,31 +2983,31 @@
       "k2-extras/prtouch_open/cfg.py": {
         "group": "k2-extras",
         "lines": {
-          "covered": 2,
-          "count": 101,
-          "uncovered": 99,
-          "percent": 1.98
+          "covered": 106,
+          "count": 106,
+          "uncovered": 0,
+          "percent": 100.0
         },
         "branches": {
-          "covered": 0,
-          "count": 6,
-          "uncovered": 6,
-          "percent": 0.0
+          "covered": 8,
+          "count": 8,
+          "uncovered": 0,
+          "percent": 100.0
         }
       },
       "k2-extras/prtouch_open/endstop.py": {
         "group": "k2-extras",
         "lines": {
-          "covered": 60,
-          "count": 930,
-          "uncovered": 870,
-          "percent": 6.45
+          "covered": 622,
+          "count": 940,
+          "uncovered": 318,
+          "percent": 66.17
         },
         "branches": {
-          "covered": 0,
-          "count": 262,
-          "uncovered": 262,
-          "percent": 0.0
+          "covered": 143,
+          "count": 264,
+          "uncovered": 121,
+          "percent": 54.17
         }
       },
       "k2-extras/prtouch_open/fan_cap.py": {
@@ -3043,31 +3043,31 @@
       "k2-extras/prtouch_open/mcu_protocol.py": {
         "group": "k2-extras",
         "lines": {
-          "covered": 47,
+          "covered": 60,
           "count": 91,
-          "uncovered": 44,
-          "percent": 51.65
+          "uncovered": 31,
+          "percent": 65.93
         },
         "branches": {
-          "covered": 0,
+          "covered": 1,
           "count": 4,
-          "uncovered": 4,
-          "percent": 0.0
+          "uncovered": 3,
+          "percent": 25.0
         }
       },
       "k2-extras/prtouch_open/motion.py": {
         "group": "k2-extras",
         "lines": {
-          "covered": 8,
+          "covered": 102,
           "count": 116,
-          "uncovered": 108,
-          "percent": 6.9
+          "uncovered": 14,
+          "percent": 87.93
         },
         "branches": {
-          "covered": 0,
+          "covered": 29,
           "count": 34,
-          "uncovered": 34,
-          "percent": 0.0
+          "uncovered": 5,
+          "percent": 85.29
         }
       },
       "k2-extras/prtouch_open/pres.py": {
@@ -3103,16 +3103,16 @@
       "k2-extras/prtouch_open/step.py": {
         "group": "k2-extras",
         "lines": {
-          "covered": 22,
-          "count": 99,
-          "uncovered": 77,
-          "percent": 22.22
+          "covered": 105,
+          "count": 107,
+          "uncovered": 2,
+          "percent": 98.13
         },
         "branches": {
-          "covered": 0,
-          "count": 26,
-          "uncovered": 26,
-          "percent": 0.0
+          "covered": 29,
+          "count": 32,
+          "uncovered": 3,
+          "percent": 90.62
         }
       },
       "k2-extras/prtouch_open/tap_select.py": {

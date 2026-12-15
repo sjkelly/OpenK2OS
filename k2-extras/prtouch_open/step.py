@@ -166,7 +166,7 @@ class StepCapture:
         (matches the pressure sampler rate so the two streams can be
         aligned tick-for-tick).
         """
-        if self.oid is None:
+        if self.oid is None or self.proto is None:
             raise RuntimeError("StepCapture: configure() must be called before start_capture()")
         if acq_tick is None:
             acq_tick = int(self.mcu.seconds_to_clock(0.00078125))
@@ -196,7 +196,7 @@ class StepCapture:
 
     def continue_capture(self):
         """Resume capture after a pause / buffer-flush."""
-        if self.oid is None:
+        if self.oid is None or self.proto is None:
             raise RuntimeError("StepCapture: configure() must be called before continue_capture()")
         self.proto.continue_capture(self.oid)
 
@@ -234,6 +234,8 @@ class StepCapture:
         `datas=` blobs. No decompression needed (step is the only one of
         the three subsystems that doesn't zip-encode).
         """
+        if self.oid is None or self.proto is None:
+            raise RuntimeError("StepCapture: configure() must be called before read_buffer()")
         if length is None:
             length = self.cfg.pi_count
         raw = self.proto.read_buffer(self.oid, idx=idx, length=length)
@@ -254,9 +256,17 @@ class StepCapture:
         Callers can apply the same `len(all_params) == 2` motion-complete
         heuristic; see `_motion_complete` for the explicit flag.
         """
-        current_tick = self.mcu.estimated_print_time(
-            self.mcu.get_printer().get_reactor().monotonic()
-        ) if hasattr(self.mcu, "estimated_print_time") else 0
+        if hasattr(self.mcu, "estimated_print_time"):
+            est_pt = self.mcu.estimated_print_time(
+                self.mcu.get_printer().get_reactor().monotonic()
+            )
+            current_tick = (
+                int(self.mcu.print_time_to_clock(est_pt))
+                if hasattr(self.mcu, "print_time_to_clock")
+                else int(self.mcu.seconds_to_clock(est_pt))
+            )
+        else:
+            current_tick = 0
         return list(self._snapshots), current_tick
 
     def check_and_run(self, *args, **kwargs):
@@ -345,6 +355,9 @@ class StepCapture:
         n_ticks = len(ticks_blob) // 4
         n_datas = len(datas_blob) // 4
         n = min(n_ticks, n_datas)
+        hdr_len = raw.get("len")
+        if hdr_len is not None:
+            n = min(n, max(0, int(hdr_len)))
         if n == 0:
             return []
 

@@ -1974,6 +1974,12 @@ impl GCodeHost {
         Arc::clone(&self.telemetry_bridge)
     }
 
+    pub fn heater_by_name(&self, name: &str) -> Option<Arc<Heater>> {
+        self.hw
+            .as_ref()
+            .and_then(|hw| hw.heater_mgr.heaters.get(name).cloned())
+    }
+
     /// Attach an in-process `k2busd` `BusController` before calling `assemble_hardware`
     /// so `K2MotorBus` / `K2Cfs` / `HarkSafety` execute directly in-memory with zero UDS I/O.
     pub fn set_inprocess_bus(&mut self, bus: Option<Arc<BusController<LazySerial>>>) {
@@ -3863,6 +3869,9 @@ impl GCodeHost {
                         "SDCARD_PRINT_FILE cannot be run from an active SD file",
                     ));
                 }
+                if host.sdcard.is_active {
+                    return Err(GCodeError::new("SD busy"));
+                }
                 let filename = gcmd.get_str("FILENAME")?;
                 host.sdcard_select_file(filename)?;
                 host.sdcard_start_print();
@@ -3897,6 +3906,9 @@ impl GCodeHost {
             Ok(())
         });
         self.register_command("M23", "Select SD file", |host, gcmd| {
+            if host.sdcard.is_active {
+                return Err(GCodeError::new("SD busy"));
+            }
             let fname = gcmd.rawparams.trim();
             if fname.is_empty() {
                 return Err(GCodeError::new("M23 requires a filename"));
@@ -3909,11 +3921,15 @@ impl GCodeHost {
             Ok(())
         });
         self.register_command("M24", "Start/resume SD print", |host, _| {
-            host.sdcard_start_print();
+            if host.is_paused {
+                host.builtin_resume(None)?;
+            } else {
+                host.sdcard_start_print();
+            }
             Ok(())
         });
         self.register_command("M25", "Pause SD print", |host, _| {
-            host.sdcard_pause_print();
+            host.builtin_pause();
             Ok(())
         });
         self.register_command("M26", "Set SD position", |host, gcmd| {
@@ -4098,15 +4114,6 @@ impl GCodeHost {
             return Err(GCodeError::new(format!("Unknown g-code state: {}", name)));
         };
         let cur_pos = self.live_toolhead_position();
-        self.gcode_move.absolute_coordinates = saved.absolute_coordinates;
-        self.gcode_move.absolute_extrude = saved.absolute_extrude;
-        self.gcode_move.homing_origin = saved.homing_origin;
-        self.gcode_move.speed = saved.speed;
-        self.gcode_move.speed_factor = saved.speed_factor;
-        self.gcode_move.extrude_factor = saved.extrude_factor;
-        // Preserve live MCU extruder position while restoring saved relative E coordinate.
-        self.gcode_move.position = cur_pos;
-        self.gcode_move.gcode_position[3] = saved.gcode_position[3];
 
         if do_move {
             let spd_mm_s = move_speed_mm_s
@@ -4118,21 +4125,37 @@ impl GCodeHost {
                 saved.gcode_position[2] + saved.homing_origin[2],
                 cur_pos[3],
             ];
-            if let Some(ref mut hw) = self.hw {
+            let final_pos = if let Some(ref mut hw) = self.hw {
                 if let Some(ref mut th) = hw.toolhead {
                     th.move_gcode_to(unmeshed_target, spd_mm_s.max(0.1))
                         .map_err(|e| GCodeError::new(e.to_string()))?;
-                    self.gcode_move.position = th.position();
+                    th.position()
                 } else {
-                    self.gcode_move.position = unmeshed_target;
+                    unmeshed_target
                 }
             } else {
-                self.gcode_move.position = unmeshed_target;
-            }
+                unmeshed_target
+            };
+            self.gcode_move.absolute_coordinates = saved.absolute_coordinates;
+            self.gcode_move.absolute_extrude = saved.absolute_extrude;
+            self.gcode_move.homing_origin = saved.homing_origin;
+            self.gcode_move.speed = saved.speed;
+            self.gcode_move.speed_factor = saved.speed_factor;
+            self.gcode_move.extrude_factor = saved.extrude_factor;
+            self.gcode_move.position = final_pos;
             self.gcode_move.gcode_position[0] = saved.gcode_position[0];
             self.gcode_move.gcode_position[1] = saved.gcode_position[1];
             self.gcode_move.gcode_position[2] = saved.gcode_position[2];
+            self.gcode_move.gcode_position[3] = saved.gcode_position[3];
         } else {
+            self.gcode_move.absolute_coordinates = saved.absolute_coordinates;
+            self.gcode_move.absolute_extrude = saved.absolute_extrude;
+            self.gcode_move.homing_origin = saved.homing_origin;
+            self.gcode_move.speed = saved.speed;
+            self.gcode_move.speed_factor = saved.speed_factor;
+            self.gcode_move.extrude_factor = saved.extrude_factor;
+            self.gcode_move.position = cur_pos;
+            self.gcode_move.gcode_position[3] = saved.gcode_position[3];
             let unmeshed_cur = self
                 .hw
                 .as_ref()
@@ -4245,6 +4268,12 @@ impl GCodeHost {
                 e
             ))
         })?;
+        if meta.is_dir() {
+            return Err(GCodeError::new(format!(
+                "Unable to open virtual_sdcard file '{}': path is a directory",
+                full_path.display()
+            )));
+        }
         // SAFETY: Best-effort sequential streaming hint so Linux page cache does not retain stale readahead.
         unsafe {
             let _ = libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_SEQUENTIAL);
@@ -4836,13 +4865,24 @@ impl<'a> HostAdapter for LiveHostAdapterMut<'a> {
             .unwrap_or_else(|_| monotonic_sec())
     }
     fn pause(&mut self, seconds: f64) {
-        if seconds > 0.0 {
-            let capped = if self.0.is_all_mcus_simulated() {
-                seconds.min(0.005)
-            } else {
-                seconds
-            };
-            std::thread::sleep(Duration::from_secs_f64(capped));
+        if seconds <= 0.0 {
+            return;
+        }
+        if self.0.is_all_mcus_simulated() {
+            std::thread::sleep(Duration::from_secs_f64(seconds.min(0.005)));
+            return;
+        }
+        let deadline = monotonic_sec() + seconds;
+        loop {
+            match self.0.poll_blocking_wait_preemption() {
+                Ok(true) | Err(_) => return,
+                Ok(false) => {}
+            }
+            let remaining = deadline - monotonic_sec();
+            if remaining <= 0.0 {
+                return;
+            }
+            std::thread::sleep(Duration::from_secs_f64(remaining.min(0.05)));
         }
     }
     fn respond_info(&mut self, msg: &str) {
@@ -4873,14 +4913,7 @@ impl<'a> HostAdapter for LiveHostAdapterMut<'a> {
         let clamped_mp = max_power.clamp(0.0, 1.0);
         if let Some(ref mut hw) = self.0.hw {
             if let Some(h) = hw.heater_mgr.heaters.get("heater_generic chamber_heater") {
-                let delta = self
-                    .0
-                    .config
-                    .get_f64_or("heater_generic chamber_heater", "max_delta", 2.0)
-                    .unwrap_or(2.0);
-                h.set_control(HeaterControl::Watermark(ControlBangBang::new(
-                    clamped_mp, delta,
-                )));
+                h.set_max_power_override(clamped_mp);
                 let _ = h.set_temp(target);
                 if h.pwm.as_ref().is_some_and(|p| p.mcu.is_fileoutput()) {
                     let _ = h.handle_temperature_sample(monotonic_sec(), target.max(25.0));
@@ -4913,7 +4946,7 @@ impl<'a> HostAdapter for LiveHostAdapterMut<'a> {
                     high_gains: None,
                 });
                 let mp = max_power.unwrap_or(spec.max_power).clamp(0.0, 1.0);
-                h.set_control(HeaterControl::Pid(ControlPid::new(
+                h.set_control_bumpless_pid(ControlPid::new(
                     mp,
                     spec.smooth_time,
                     kp,
@@ -4921,9 +4954,44 @@ impl<'a> HostAdapter for LiveHostAdapterMut<'a> {
                     kd,
                     spec.high_temp_value,
                     spec.high_gains,
-                )));
+                ));
             }
         }
+    }
+    fn set_bed_test_target(
+        &mut self,
+        target: f64,
+        max_power: f64,
+        wait: bool,
+    ) -> Result<(), String> {
+        if let Some(ref hw) = self.0.hw {
+            if let Some(h) = hw.heater_mgr.heaters.get("heater_bed") {
+                h.set_max_power_override(max_power);
+            }
+        }
+        let cmd = if wait {
+            format!("M190 S{target:.1}")
+        } else {
+            format!("M140 S{target:.1}")
+        };
+        self.0.run_script(&cmd).map_err(|e| e.0)
+    }
+    fn restore_gcode_move_state(&mut self, state: &crate::k2_cfs_hark::PlrGcodeState) -> Result<(), String> {
+        let coord = if state.absolute_coord { "G90" } else { "G91" };
+        let ext = if state.absolute_extrude { "M82" } else { "M83" };
+        let speed_pct = crate::k2_cfs_hark::plr_speed_factor_to_percent(state.speed_factor);
+        let extrude_pct = (state.extrude_factor * 100.0).round().clamp(1.0, 500.0) as i64;
+        let feed_mm_min = (state.speed * 60.0).max(1.0);
+        // `build_toolhead_snapshot` records `homing_origin` in `base_position` (matching Klipper's total offset).
+        self.0
+            .run_script(&format!(
+                "{coord}\n{ext}\nSET_GCODE_OFFSET X={:.4} Y={:.4} Z={:.4} MOVE=0\nM220 S{speed_pct}\nM221 S{extrude_pct}\nG92 E{:.5}\nG1 F{feed_mm_min:.1}",
+                state.base_position[0],
+                state.base_position[1],
+                state.base_position[2],
+                state.last_position[3] - state.base_position[3],
+            ))
+            .map_err(|e| e.0)
     }
     fn run_pid_autotune(&mut self, heater: &str, target: f64) -> Result<(f64, f64, f64), String> {
         self.0.calibrate_heater_pid(heater, target).map_err(|e| e.0)
@@ -8557,7 +8625,17 @@ impl GCodeHost {
                     ((self.gcode_move.speed / 60.0) * self.gcode_move.speed_factor).max(0.1);
                 for wp in waypoints {
                     if let Err(e) = th.move_gcode_to(wp, speed_mm_s) {
-                        self.gcode_move.position = th.position();
+                        let actual_pos = th.position();
+                        let unmeshed = if th.bed_mesh.active_profile.is_some() {
+                            th.get_engine_state().bm_last_pos
+                        } else {
+                            actual_pos
+                        };
+                        self.gcode_move.position = actual_pos;
+                        for i in 0..3 {
+                            self.gcode_move.gcode_position[i] =
+                                unmeshed[i] - self.gcode_move.homing_origin[i];
+                        }
                         return Err(GCodeError::new(e.to_string()));
                     }
                 }
@@ -8754,10 +8832,46 @@ impl GCodeHost {
                 th.clear_homing_state("xyz");
             }
         }
+        if let Some(ref mut suite) = self.suite {
+            suite.safety.motors_off(monotonic_sec());
+        }
         Ok(())
     }
 
+    fn clear_axis_homing_and_sync(&mut self, axes: &str) {
+        if let Some(ref mut hw) = self.hw {
+            if let Some(ref mut th) = hw.toolhead {
+                th.clear_homing_state(axes);
+                let pos = th.position();
+                let homed = th.homed_axes;
+                self.gcode_move.position = pos;
+                let mut h_str = String::new();
+                if homed[0] {
+                    h_str.push('x');
+                }
+                if homed[1] {
+                    h_str.push('y');
+                }
+                if homed[2] {
+                    h_str.push('z');
+                }
+                self.gcode_move.homed_axes = h_str;
+            }
+        }
+    }
+
     fn exec_g28(&mut self, gcmd: &GCodeCommand) -> Result<(), GCodeError> {
+        if let Some(ref mut suite) = self.suite {
+            suite.safety.homing_begin(monotonic_sec());
+        }
+        let res = self.exec_g28_inner(gcmd);
+        if let Some(ref mut suite) = self.suite {
+            suite.safety.homing_end(monotonic_sec());
+        }
+        res
+    }
+
+    fn exec_g28_inner(&mut self, gcmd: &GCodeCommand) -> Result<(), GCodeError> {
         let req_x = gcmd.has_flag("X");
         let req_y = gcmd.has_flag("Y");
         let req_z = gcmd.has_flag("Z");
@@ -8824,6 +8938,19 @@ impl GCodeHost {
                 .get_str("stepper_z", "endstop_pin")
                 .map(|s| s.trim() == "probe:z_virtual_endstop")
                 .unwrap_or(false);
+            let pre_home_unmeshed_z = if !(home_all || req_z) {
+                self.hw
+                    .as_ref()
+                    .and_then(|hw| hw.toolhead.as_ref())
+                    .and_then(|th| {
+                        th.bed_mesh
+                            .active_profile
+                            .as_ref()
+                            .map(|_| th.get_engine_state().bm_last_pos[2])
+                    })
+            } else {
+                None
+            };
 
             for (flag, ch, sec_name, ax_idx) in [
                 (home_all || req_x, 'x', "stepper_x", 0usize),
@@ -8887,10 +9014,8 @@ impl GCodeHost {
                     if let Err(e) = prep {
                         if let Some(ref mut hw) = self.hw {
                             hw.prtouch = prt_guard;
-                            if let Some(ref mut th) = hw.toolhead {
-                                th.clear_homing_state(&axis_s);
-                            }
                         }
+                        self.clear_axis_homing_and_sync(&axis_s);
                         return Err(GCodeError::new(e));
                     }
                 }
@@ -8919,24 +9044,32 @@ impl GCodeHost {
                     }
                 }
 
-                let hres = hres_res.map_err(|e| GCodeError::new(e.to_string()))?;
+                let hres = match hres_res {
+                    Ok(h) => h,
+                    Err(e) => {
+                        self.clear_axis_homing_and_sync(&axis_s);
+                        return Err(GCodeError::new(e.to_string()));
+                    }
+                };
+                if hres.forced_stop {
+                    self.clear_axis_homing_and_sync("xyz");
+                    return Err(GCodeError::new("Homing stopped by force_stop_homing"));
+                }
+                if !hres.triggered {
+                    self.clear_axis_homing_and_sync(&axis_s);
+                    return Err(GCodeError::new(format!(
+                        "No trigger on {} after full movement",
+                        ch
+                    )));
+                }
                 {
                     let th = self.hw.as_mut().unwrap().toolhead.as_mut().unwrap();
-                    if hres.forced_stop {
-                        th.clear_homing_state("xyz");
-                        return Err(GCodeError::new("Homing stopped by force_stop_homing"));
-                    }
-                    if !hres.triggered {
-                        th.clear_homing_state(&axis_s);
-                        return Err(GCodeError::new(format!(
-                            "No trigger on {} after full movement",
-                            ch
-                        )));
-                    }
                     let mut settled = th.position();
                     settled[ax_idx] = scfg.position_endstop;
-                    th.set_position(settled, &axis_s)
-                        .map_err(|e| GCodeError::new(e.to_string()))?;
+                    if let Err(e) = th.set_position(settled, &axis_s) {
+                        self.clear_axis_homing_and_sync(&axis_s);
+                        return Err(GCodeError::new(e.to_string()));
+                    }
                 }
 
                 // Pass 2 retract + physical settle (`self.wait_moves()?`) + fine re-tap
@@ -8949,18 +9082,25 @@ impl GCodeHost {
                         let th = self.hw.as_mut().unwrap().toolhead.as_mut().unwrap();
                         let mut rp = th.position();
                         rp[ax_idx] -= dir_sign * scfg.homing_retract_dist;
-                        th.move_to(rp, scfg.homing_retract_speed.max(1.0))
-                            .map_err(|e| GCodeError::new(e.to_string()))?;
+                        if let Err(e) = th.move_to(rp, scfg.homing_retract_speed.max(1.0)) {
+                            self.clear_axis_homing_and_sync(&axis_s);
+                            return Err(GCodeError::new(e.to_string()));
+                        }
                         rp
                     };
-                    self.wait_moves()?;
+                    if let Err(e) = self.wait_moves() {
+                        self.clear_axis_homing_and_sync(&axis_s);
+                        return Err(e);
+                    }
 
                     let (second_start, second_tgt) = {
                         let th = self.hw.as_mut().unwrap().toolhead.as_mut().unwrap();
                         let mut s_start = ret_p;
                         s_start[ax_idx] = ret_p[ax_idx] - dir_sign * scfg.homing_retract_dist;
-                        th.set_position(s_start, "")
-                            .map_err(|e| GCodeError::new(e.to_string()))?;
+                        if let Err(e) = th.set_position(s_start, "") {
+                            self.clear_axis_homing_and_sync(&axis_s);
+                            return Err(GCodeError::new(e.to_string()));
+                        }
                         let mut s_tgt = s_start;
                         s_tgt[ax_idx] = scfg.position_endstop;
                         (s_start, s_tgt)
@@ -8979,10 +9119,8 @@ impl GCodeHost {
                         if let Err(e) = prep {
                             if let Some(ref mut hw) = self.hw {
                                 hw.prtouch = prt_guard2;
-                                if let Some(ref mut th) = hw.toolhead {
-                                    th.clear_homing_state(&axis_s);
-                                }
                             }
+                            self.clear_axis_homing_and_sync(&axis_s);
                             return Err(GCodeError::new(e));
                         }
                     }
@@ -9011,48 +9149,71 @@ impl GCodeHost {
                         }
                     }
 
-                    let hres2 = hres2_res.map_err(|e| GCodeError::new(e.to_string()))?;
-                    let th = self.hw.as_mut().unwrap().toolhead.as_mut().unwrap();
+                    let hres2 = match hres2_res {
+                        Ok(h) => h,
+                        Err(e) => {
+                            self.clear_axis_homing_and_sync(&axis_s);
+                            return Err(GCodeError::new(e.to_string()));
+                        }
+                    };
                     if hres2.forced_stop {
-                        th.clear_homing_state("xyz");
+                        self.clear_axis_homing_and_sync("xyz");
                         return Err(GCodeError::new("Homing stopped by force_stop_homing"));
                     }
                     if !hres2.triggered {
-                        th.clear_homing_state(&axis_s);
+                        self.clear_axis_homing_and_sync(&axis_s);
                         return Err(GCodeError::new(format!(
                             "No trigger on {} after full movement",
                             ch
                         )));
                     }
                     if (hres2.trigger_pos[ax_idx] - second_start[ax_idx]).abs() < 1e-6 {
-                        th.clear_homing_state(&axis_s);
+                        self.clear_axis_homing_and_sync(&axis_s);
                         return Err(GCodeError::new(format!(
                             "Endstop {} still triggered after retract",
                             ch
                         )));
                     }
+                    let th = self.hw.as_mut().unwrap().toolhead.as_mut().unwrap();
                     let mut final_p = th.position();
                     final_p[ax_idx] = scfg.position_endstop;
-                    th.set_position(final_p, &axis_s)
-                        .map_err(|e| GCodeError::new(e.to_string()))?;
+                    if let Err(e) = th.set_position(final_p, &axis_s) {
+                        self.clear_axis_homing_and_sync(&axis_s);
+                        return Err(GCodeError::new(e.to_string()));
+                    }
                 }
             }
 
-            let (pos, homed_flags, has_zt, zt_applied) = {
+            if let Some(uz) = pre_home_unmeshed_z {
+                if let Some(ref mut hw) = self.hw {
+                    if let Some(ref mut th) = hw.toolhead {
+                        let mut st = th.get_engine_state();
+                        st.bm_last_pos[2] = uz;
+                        st.gm_last_pos[2] = uz;
+                        th.set_engine_state(&st);
+                    }
+                }
+            }
+
+            let (pos, unmeshed_z, homed_flags, has_zt, zt_applied) = {
                 let hw = self.hw.as_ref().unwrap();
                 let th = hw.toolhead.as_ref().unwrap();
+                let p = th.position();
+                let uz = pre_home_unmeshed_z.unwrap_or(p[2]);
                 (
-                    th.position(),
+                    p,
+                    uz,
                     th.homed_axes,
                     hw.z_tilt.is_some(),
                     hw.z_tilt.as_ref().is_some_and(|zt| zt.applied),
                 )
             };
             self.gcode_move.position = pos;
-            for i in 0..3 {
-                self.gcode_move.gcode_position[i] =
-                    self.gcode_move.position[i] - self.gcode_move.homing_origin[i];
-            }
+            self.gcode_move.gcode_position[0] =
+                self.gcode_move.position[0] - self.gcode_move.homing_origin[0];
+            self.gcode_move.gcode_position[1] =
+                self.gcode_move.position[1] - self.gcode_move.homing_origin[1];
+            self.gcode_move.gcode_position[2] = unmeshed_z - self.gcode_move.homing_origin[2];
             let mut h_str = String::new();
             if homed_flags[0] {
                 h_str.push('x');
@@ -9238,14 +9399,31 @@ impl GCodeHost {
                 handled_hw = true;
             }
         }
+        if is_chamber {
+            if let Some(mut suite) = self.suite.take() {
+                {
+                    let mut adapter = LiveHostAdapterMut(self);
+                    suite.on_external_chamber_target(&mut adapter, target);
+                }
+                self.suite = Some(suite);
+            }
+        }
         if let Some(heater) = wait_heater {
             self.refresh_telemetry_snapshot(monotonic_sec(), true);
             let deadline = monotonic_sec() + 600.0;
+            let mut preempted = false;
             while heater.is_busy() && monotonic_sec() < deadline {
                 if self.poll_blocking_wait_preemption()? {
+                    preempted = true;
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(50));
+            }
+            if !preempted && heater.is_busy() {
+                return Err(GCodeError::new(format!(
+                    "Timed out waiting for heater '{}' to reach {:.1}C",
+                    heater_name, target
+                )));
             }
         }
         if !handled_hw {
@@ -9268,15 +9446,14 @@ impl GCodeHost {
             });
             entry.target = target;
             entry.temperature = target.max(25.0);
-        }
-
-        if is_chamber {
-            if let Some(mut suite) = self.suite.take() {
-                {
-                    let mut adapter = LiveHostAdapterMut(self);
-                    suite.on_external_chamber_target(&mut adapter, target);
+            if is_chamber {
+                if let Some(mut suite) = self.suite.take() {
+                    {
+                        let mut adapter = LiveHostAdapterMut(self);
+                        suite.on_external_chamber_target(&mut adapter, target);
+                    }
+                    self.suite = Some(suite);
                 }
-                self.suite = Some(suite);
             }
         }
         Ok(())
@@ -9361,6 +9538,15 @@ impl GCodeHost {
                 return Some(hs.temperature());
             }
         }
+        if let Some(temp) = self
+            .cached_suite_statuses
+            .get(name)
+            .or_else(|| self.cached_suite_statuses.get(&format!("temperature_sensor {}", name)))
+            .and_then(|v| v.get("temperature"))
+            .and_then(JsonValue::as_f64)
+        {
+            return Some(temp);
+        }
         self.heaters.get(name).map(|h| h.temperature)
     }
 
@@ -9390,20 +9576,43 @@ impl GCodeHost {
 
         let autotune = ControlAutoTune::new(heater.max_power, target);
         let prev_ctrl = heater.set_control(HeaterControl::AutoTune(autotune));
-        heater
-            .set_temp(target)
-            .map_err(|e| GCodeError::new(e.to_string()))?;
+        if let Err(e) = heater.set_temp(target) {
+            let _ = heater.set_control(prev_ctrl);
+            return Err(GCodeError::new(e.to_string()));
+        }
 
+        self.refresh_telemetry_snapshot(monotonic_sec(), true);
         let deadline = monotonic_sec() + 900.0;
         while heater.is_busy() && monotonic_sec() < deadline {
+            match self.poll_blocking_wait_preemption() {
+                Ok(true) => {
+                    let _ = heater.set_temp(0.0);
+                    let _ = heater.set_control(prev_ctrl);
+                    return Err(GCodeError::new("PID_CALIBRATE cancelled"));
+                }
+                Err(e) => {
+                    let _ = heater.set_temp(0.0);
+                    let _ = heater.set_control(prev_ctrl);
+                    return Err(e);
+                }
+                Ok(false) => {}
+            }
             if self.state == PrinterState::Shutdown {
+                let _ = heater.set_temp(0.0);
                 let _ = heater.set_control(prev_ctrl);
                 return Err(GCodeError::new("PID_CALIBRATE aborted due to shutdown"));
             }
             std::thread::sleep(Duration::from_millis(50));
         }
+        let timed_out = heater.is_busy();
         let _ = heater.set_temp(0.0);
         let finished_ctrl = heater.set_control(prev_ctrl);
+        if timed_out {
+            return Err(GCodeError::new(format!(
+                "PID_CALIBRATE timed out on '{}'",
+                heater_name
+            )));
+        }
         match finished_ctrl {
             HeaterControl::AutoTune(at) => at
                 .calc_final_pid()
@@ -9820,10 +10029,15 @@ impl GCodeHost {
                 if gcmd.get_opt_str("Z").is_some() {
                     pos[2] = gcmd.get_f64("Z")?;
                 }
-                let clear = gcmd.get_str_or("CLEAR", "").to_ascii_lowercase();
+                let set_homed = gcmd.get_str_or("SET_HOMED", "xyz").to_ascii_lowercase();
+                let clear = gcmd
+                    .get_opt_str("CLEAR_HOMED")
+                    .or_else(|| gcmd.get_opt_str("CLEAR"))
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
                 if let Some(ref mut hw) = host.hw {
                     if let Some(ref mut th) = hw.toolhead {
-                        th.set_position(pos, "xyz")
+                        th.set_position(pos, &set_homed)
                             .map_err(|e| GCodeError::new(e.to_string()))?;
                         if !clear.is_empty() {
                             th.clear_homing_state(&clear);
@@ -9841,7 +10055,15 @@ impl GCodeHost {
                         host.gcode_move.homed_axes = h_str;
                     }
                 } else {
-                    host.gcode_move.homed_axes = "xyz".to_string();
+                    let mut h_str = String::new();
+                    for ax in ['x', 'y', 'z'] {
+                        if (host.gcode_move.homed_axes.contains(ax) || set_homed.contains(ax))
+                            && !clear.contains(ax)
+                        {
+                            h_str.push(ax);
+                        }
+                    }
+                    host.gcode_move.homed_axes = h_str;
                 }
                 host.gcode_move.position = pos;
                 for i in 0..3 {
@@ -10095,6 +10317,10 @@ impl GCodeHost {
                 if let Some(ref mut hw) = host.hw {
                     if let Some(ref mut th) = hw.toolhead {
                         th.bed_mesh.profiles.remove(rem_name);
+                        if th.bed_mesh.active_profile.as_deref() == Some(rem_name) {
+                            th.bed_mesh.clear();
+                            th.sync_engine_config();
+                        }
                     }
                 }
                 host.config
@@ -10778,7 +11004,8 @@ impl GCodeHost {
         // level bed rather than only the final converged residual!
         let mut run_total = vec![0.0f64; z_count];
 
-        for attempt in 0..retries {
+        let mut last_span = f64::INFINITY;
+        for _attempt in 0..retries {
             let mut probed = Vec::with_capacity(pts.len());
             for &[px, py] in &pts {
                 self.move_xy_at_safe_z(px, py, h_z, spd)?;
@@ -10792,8 +11019,9 @@ impl GCodeHost {
                 .map(|p| p[2])
                 .fold(f64::NEG_INFINITY, f64::max)
                 - probed.iter().map(|p| p[2]).fold(f64::INFINITY, f64::min);
+            last_span = span;
 
-            let done = tol <= 0.0 || span <= tol || attempt + 1 == retries;
+            let converged = tol <= 0.0 || span <= tol;
             let adj = {
                 let Some(ref mut hw) = self.hw else {
                     break;
@@ -10811,7 +11039,7 @@ impl GCodeHost {
                     *tot += a;
                 }
                 hw.z_at_bottom_switch_plane = false;
-                if done {
+                if converged {
                     zt.save_adjustments(&run_total)
                         .map_err(|e| GCodeError::new(e.to_string()))?;
                     if th.homed_axes[2] {
@@ -10819,15 +11047,22 @@ impl GCodeHost {
                         hw.z_motors_lost_power = false;
                         hw.z_last_known_pos = Some(th.position()[2]);
                     }
+                } else {
+                    zt.applied = false;
                 }
                 self.gcode_move.position = th.position();
+                let unmeshed_z = if th.bed_mesh.active_profile.is_some() {
+                    th.get_engine_state().bm_last_pos[2]
+                } else {
+                    self.gcode_move.position[2]
+                };
                 self.gcode_move.gcode_position[2] =
-                    self.gcode_move.position[2] - self.gcode_move.homing_origin[2];
+                    unmeshed_z - self.gcode_move.homing_origin[2];
                 adj
             };
             self.wait_moves()?;
 
-            if done {
+            if converged {
                 self.respond_info(&format!(
                     "z_tilt: adjustments {:?} (total {:?}, span {:.4} mm)",
                     adj, run_total, span
@@ -10835,7 +11070,10 @@ impl GCodeHost {
                 return Ok(());
             }
         }
-        Ok(())
+        Err(GCodeError::new(format!(
+            "z_tilt: Too many retries (span {:.4} mm > tolerance {:.4} mm)",
+            last_span, tol
+        )))
     }
 
     fn exec_screws_tilt_calculate(&mut self, gcmd: &GCodeCommand) -> Result<(), GCodeError> {
@@ -11092,6 +11330,13 @@ impl GCodeHost {
             cfg_algo
         };
 
+        if let Some(ref mut hw) = self.hw {
+            if let Some(ref mut th) = hw.toolhead {
+                th.bed_mesh.clear();
+                th.sync_engine_config();
+            }
+        }
+
         let mut flat = Vec::with_capacity(x_cnt * y_cnt);
         for yi in 0..y_cnt {
             let py = min_y + (max_y - min_y) * (yi as f64) / ((y_cnt - 1) as f64);
@@ -11135,18 +11380,20 @@ impl GCodeHost {
     }
 
     fn save_active_bed_mesh_profile(&mut self, save_name: &str) -> Result<(), GCodeError> {
-        let Some(ref hw) = self.hw else {
+        let Some(ref mut hw) = self.hw else {
             return Ok(());
         };
-        let Some(ref th) = hw.toolhead else {
+        let Some(ref mut th) = hw.toolhead else {
             return Ok(());
         };
         let Some(ref active_name) = th.bed_mesh.active_profile else {
             return Err(GCodeError::new("bed_mesh: No active mesh to save"));
         };
-        let Some(prof) = th.bed_mesh.profiles.get(active_name).cloned() else {
+        let Some(mut prof) = th.bed_mesh.profiles.get(active_name).cloned() else {
             return Err(GCodeError::new("bed_mesh: Active mesh profile missing"));
         };
+        prof.name = save_name.to_string();
+        th.bed_mesh.profiles.insert(save_name.to_string(), prof.clone());
         let sec = format!("bed_mesh {}", save_name);
         let rows = matrix_rows(&prof.probed_matrix, prof.x_count, prof.y_count);
         let mut pts_str = String::new();
@@ -12184,7 +12431,14 @@ impl GCodeHost {
             "BELT_TENSION_CALIBRATE" | "BELT_MDL_CAL" => {
                 let confirm = parse_confirm_flag(&bparams).map_err(GCodeError::new)?;
                 let ax = BeltAxis::parse(gcmd.get_str("AXIS")?).map_err(GCodeError::new)?;
-                let step = gcmd.get_int("STEP")?.max(0) as u8;
+                let step_raw = gcmd.get_int("STEP")?;
+                if !(0..=255).contains(&step_raw) {
+                    return Err(GCodeError::new(format!(
+                        "BELT_TENSION_CALIBRATE STEP={} out of range [0, 255]",
+                        step_raw
+                    )));
+                }
+                let step = step_raw as u8;
                 let t_ov = gcmd
                     .get_opt_str("TENSION")
                     .map(|_| gcmd.get_f64("TENSION"))

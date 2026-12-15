@@ -1118,6 +1118,7 @@ class K2FastPath:
         self.fast_excluded_moves = 0
 
         self._restore_callbacks = []
+        self.toolhead = None
         self._engine = None
         self._direct_trapq_active = False
         self._chelper_ffi = None
@@ -1235,6 +1236,11 @@ class K2FastPath:
         if was_enabled and not self.enabled and self._engine is not None:
             # Flush any pending native moves before disabling so zero moves are stranded
             if self.lib.k2fast_engine_queue_len(self._engine) > 0:
+                self.toolhead._process_lookahead(lazy=False)
+        elif not was_enabled and self.enabled and self.toolhead is not None:
+            # Flush any queued Python lookahead moves before native queuing resumes
+            la = getattr(self.toolhead, "lookahead", None)
+            if la is not None and getattr(la, "queue", None):
                 self.toolhead._process_lookahead(lazy=False)
         if self.enabled and self.native_loaded:
             _ACTIVE_FASTPATH = self
@@ -1416,15 +1422,19 @@ class K2FastPath:
                 has_nl = "EXPONENT" in params or "REF_VELOCITY" in params
                 if not has_nl and abs(self.pa_exponent - 1.0) <= 1e-6:
                     return _orig(gcmd)
-                exp = gcmd.get_float(
-                    "EXPONENT", self.pa_exponent, minval=0.25, maxval=1.0
+                exp = float(
+                    gcmd.get_float(
+                        "EXPONENT", self.pa_exponent, minval=0.25, maxval=1.0
+                    )
                 )
-                vc = gcmd.get_float(
-                    "REF_VELOCITY", self.pa_ref_velocity, above=0.0
+                vc = float(
+                    gcmd.get_float(
+                        "REF_VELOCITY", self.pa_ref_velocity, above=0.0
+                    )
                 )
-                self.pa_exponent = float(exp)
-                self.pa_ref_velocity = float(vc)
                 res = _orig(gcmd)
+                self.pa_exponent = exp
+                self.pa_ref_velocity = vc
                 try:
                     import chelper
                     ffi_main, ffi_lib = chelper.get_ffi()
@@ -1440,8 +1450,11 @@ class K2FastPath:
                             pass
                         self._nl_pa_cdef_done = True
                     fn = getattr(ffi_lib, "extruder_set_pressure_advance_nl", None)
-                    ext = self.printer.lookup_object("extruder", None)
+                    ext_name = gcmd.get("EXTRUDER", "extruder")
+                    ext = self.printer.lookup_object(ext_name, None)
                     est = getattr(ext, "extruder_stepper", None) if ext else None
+                    if est is None and ext is not None and hasattr(ext, "sk_extruder"):
+                        est = ext
                     sk = getattr(est, "sk_extruder", None) if est else None
                     if fn is not None and sk is not None and self.toolhead is not None:
                         pt = self.toolhead.get_last_move_time()
@@ -2187,6 +2200,8 @@ class K2FastPath:
                 if self._engine is not None and lib.k2fast_engine_queue_len(self._engine) > 0:
                     fast_th_process_lookahead(lazy=False)
                 return orig_th_move(newpos, speed)
+            if la.queue:
+                orig_th_process_la(lazy=False)
 
             self._sync_engine_config(bm_transform_active=False, arc_ok=False, modal_mask=0)
             self._push_state_to_engine()
@@ -2423,13 +2438,13 @@ class K2FastPath:
                             pieces = [raw_chunk]
                             found_nl = False
                             eof_hit = False
+                            read_err = False
                             while not found_nl:
                                 try:
                                     more = os.pread(fd, _SD_BLOCK_BYTES, scan_pos)
                                 except Exception:
                                     logging.exception("virtual_sdcard pread")
-                                    more = b""
-                                    eof_hit = True
+                                    read_err = True
                                     break
                                 if not more:
                                     eof_hit = True
@@ -2438,6 +2453,8 @@ class K2FastPath:
                                 scan_pos += len(more)
                                 if b"\n" in more:
                                     found_nl = True
+                            if read_err:
+                                break
                             if eof_hit and not found_nl:
                                 # Matches upstream virtual_sdcard: unterminated final partial_input at EOF
                                 v_sd.current_file.close()
@@ -2480,50 +2497,65 @@ class K2FastPath:
                             1 if root_logger.isEnabledFor(logging.DEBUG) else 0
                         )
                         v_sd.cmd_from_sd = True
-                        with gcode_mutex:
-                            self._sync_engine_config(
-                                bm_transform_active=bm_active,
-                                eo_transform_active=eo_active,
-                                arc_ok=arc_ok,
-                                modal_mask=modal_mask,
-                                silent_accel_cap=silent_cap,
-                            )
-                            self._push_state_to_engine(eo_transform_active=eo_active)
-                            prime_min_pt, prime_ctx = self._calc_prime_context()
-                            buf_ptr = ffi.from_buffer(raw_chunk) + chunk_off
-                            rem_len = len(raw_chunk) - chunk_off
-                            lib.k2fast_engine_process_block(
-                                self._engine,
-                                buf_ptr,
-                                rem_len,
-                                1,
-                                debug_comments,
-                                prime_min_pt,
-                                pause_pt,
-                                st_out,
-                                res_out,
-                            )
-                            consumed = int(res_out.consumed_bytes)
-                            stop_reason = int(res_out.stop_reason)
-                            had_moves = bool(
-                                (res_out.g1_moves or res_out.arc_segments)
-                                and not st_out.eo_in_excluded_region
-                            )
-                            self._apply_engine_output(
-                                st_out, res_out, sync_gcode=True, prime_ctx=prime_ctx
-                            )
-                            if consumed > 0:
-                                chunk_off += consumed
-                                new_fpos = chunk_base_pos + chunk_off
-                                v_sd.file_position = new_fpos
-                                v_sd.next_file_position = new_fpos
-                                self.fast_sd_bytes += consumed
-                                self.fast_sd_blocks += 1
-                                if had_moves:
-                                    plr_owner = getattr(v_sd.gcode, "_owner", None)
-                                    if plr_owner is not None:
-                                        plr_owner.after_line("G1")
-                        v_sd.cmd_from_sd = False
+                        block_failed = False
+                        try:
+                            with gcode_mutex:
+                                self._sync_engine_config(
+                                    bm_transform_active=bm_active,
+                                    eo_transform_active=eo_active,
+                                    arc_ok=arc_ok,
+                                    modal_mask=modal_mask,
+                                    silent_accel_cap=silent_cap,
+                                )
+                                self._push_state_to_engine(eo_transform_active=eo_active)
+                                prime_min_pt, prime_ctx = self._calc_prime_context()
+                                buf_ptr = ffi.from_buffer(raw_chunk) + chunk_off
+                                rem_len = len(raw_chunk) - chunk_off
+                                lib.k2fast_engine_process_block(
+                                    self._engine,
+                                    buf_ptr,
+                                    rem_len,
+                                    1,
+                                    debug_comments,
+                                    prime_min_pt,
+                                    pause_pt,
+                                    st_out,
+                                    res_out,
+                                )
+                                consumed = int(res_out.consumed_bytes)
+                                stop_reason = int(res_out.stop_reason)
+                                had_moves = bool(
+                                    (res_out.g1_moves or res_out.arc_segments)
+                                    and not st_out.eo_in_excluded_region
+                                )
+                                self._apply_engine_output(
+                                    st_out, res_out, sync_gcode=True, prime_ctx=prime_ctx
+                                )
+                                if consumed > 0:
+                                    chunk_off += consumed
+                                    new_fpos = chunk_base_pos + chunk_off
+                                    v_sd.file_position = new_fpos
+                                    v_sd.next_file_position = new_fpos
+                                    self.fast_sd_bytes += consumed
+                                    self.fast_sd_blocks += 1
+                                    if had_moves:
+                                        plr_owner = getattr(v_sd.gcode, "_owner", None)
+                                        if plr_owner is not None:
+                                            plr_owner.after_line("G1")
+                        except v_sd.gcode.error as exc:
+                            error_message = str(exc)
+                            block_failed = True
+                            try:
+                                v_sd.gcode.run_script(v_sd.on_error_gcode.render())
+                            except Exception:
+                                logging.exception("virtual_sdcard on_error")
+                        except Exception:
+                            logging.exception("virtual_sdcard fast block dispatch")
+                            block_failed = True
+                        finally:
+                            v_sd.cmd_from_sd = False
+                        if block_failed:
+                            break
 
                         if stop_reason == K2FAST_STOP_BUFFER_FULL:
                             th._check_pause()

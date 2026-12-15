@@ -198,7 +198,7 @@ class ProbeMotion:
 
                 reactor.pause(reactor.monotonic() + 0.005)
             # Motion ran out without a trigger
-            return self.val.out_index, target_z, True
+            return self.val.out_index, target_z, False
         finally:
             self._stop_streams()
 
@@ -285,9 +285,9 @@ class ProbeMotion:
             return start_z, False
         # Tick at the trigger sample (approximate — relative position in the window)
         tick_at_out = t0 + int((t1 - t0) * out_index / max(len(vals) - 1, 1))
-        # Linear interp in step count
+        # Linear interp in microstep count (`buf_zpos` is already in microsteps)
         steps_at_out = z0_steps + (z1_steps - z0_steps) * (tick_at_out - t0) / (t1 - t0)
-        z_at_out_mm = start_z + (steps_at_out - z0_steps) * self.step.get_step_dist() * self.step.step_base
+        z_at_out_mm = start_z + (steps_at_out - z0_steps) * self.step.get_step_dist()
         return z_at_out_mm, True
 
     def _stop_streams(self):

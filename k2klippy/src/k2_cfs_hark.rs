@@ -9583,7 +9583,8 @@ impl K2Cfs {
         }
         if let Err(e) = res {
             if cut_completed {
-                let _ = host.run_gcode("NOZZLE_WIPE CONFIRM=1 PARK=0");
+                let wipe_cmd = GcodeParams::parse_line("NOZZLE_WIPE CONFIRM=1 PARK=0");
+                let _ = self.cmd_nozzle_wipe(host, &wipe_cmd);
             }
             return Err(format!("CFS cut/unload failed: {e}"));
         }
@@ -10201,7 +10202,12 @@ impl K2Cfs {
     fn gcode_z_for_raw(&self, host: &dyn HostAdapter, raw_z: f64) -> f64 {
         let th = host.toolhead_state();
         let origin_z = th.position[2] - th.gcode_position[2];
-        raw_z - origin_z + 0.001
+        let clamped_raw = if th.axis_maximum[2].is_finite() && th.axis_maximum[2] > 0.0 {
+            (raw_z + 0.001).min(th.axis_maximum[2])
+        } else {
+            raw_z + 0.001
+        };
+        clamped_raw - origin_z
     }
 
     fn move_to_cut_start(&self, host: &mut dyn HostAdapter) -> Result<(), String> {
@@ -10564,10 +10570,10 @@ impl K2Cfs {
             .filter(|&t| t > 0.0)
             .unwrap_or(print_temp);
         let purge_temp = print_temp.max(slot_temp);
-        let lift_z = self.gcode_z_for_raw(
-            host,
-            (start[2] + self.cfg.toolchange_lift).max(self.cfg.purge_min_z),
-        );
+        let target_raw_z = (start[2] + self.cfg.toolchange_lift)
+            .max(self.cfg.purge_min_z)
+            .min(th.axis_maximum[2]);
+        let lift_z = self.gcode_z_for_raw(host, target_raw_z);
 
         let ctx = PendingToolchange {
             slot: slot.clone(),
@@ -10854,7 +10860,8 @@ impl K2Cfs {
                 load_cmd
             };
             self.cmd_cfs_purge_with_slots(host, bus, transport, slots_store, &purge_cmd)?;
-            host.run_gcode("NOZZLE_WIPE CONFIRM=1")?;
+            let wipe_cmd = GcodeParams::parse_line("NOZZLE_WIPE CONFIRM=1");
+            self.cmd_nozzle_wipe(host, &wipe_cmd)?;
             if self.cfg.purge_retract_length > 0.0 {
                 host.run_gcode(&format!(
                     "M83\nG1 E{:.3} F{:.3}\nM400",
@@ -12180,7 +12187,10 @@ impl HarkPlr {
 
             host.run_gcode("G28 X Y")?;
             host.restore_bed_mesh(journal.mesh.as_ref())?;
-            let clear_z = (saved[2].max(journal.max_z) + self.cfg.recovery_lift).max(purge_min_z);
+            let axis_max_z = host.toolhead_state().axis_maximum[2];
+            let clear_z = (saved[2].max(journal.max_z) + self.cfg.recovery_lift)
+                .max(purge_min_z)
+                .min(axis_max_z);
             host.run_gcode("CFS_PURGE_POSITION CONFIRM=1")?;
             host.run_gcode(&format!(
                 "G90\nG1 Z{clear_z:.3} F{:.1}",
@@ -13713,6 +13723,15 @@ impl HarkBedPower {
         let t0 = host.monotonic();
         let mut samples = Vec::new();
         loop {
+            if host.print_state().is_shutdown {
+                let restore_pwr = self
+                    .applied
+                    .as_deref()
+                    .map(|v| self.power_for(v))
+                    .unwrap_or(self.power_220);
+                let _ = host.set_bed_test_target(0.0, restore_pwr, false);
+                return Err("Bed power calibration aborted due to shutdown".to_string());
+            }
             let now = host.monotonic();
             let temp = host.toolhead_state().bed_temp;
             if temp >= target - self.end_offset {
@@ -13726,13 +13745,27 @@ impl HarkBedPower {
             }
             host.pause(0.1);
         }
-        let _ = host.set_bed_test_target(0.0, self.test_power, false);
+        let restore_pwr = self
+            .applied
+            .as_deref()
+            .map(|v| self.power_for(v))
+            .unwrap_or(self.power_220);
+        let _ = host.set_bed_test_target(0.0, restore_pwr, false);
+        let trimmed = if samples.len() > 1 {
+            &samples[1..]
+        } else {
+            &samples[..]
+        };
+        let measured_slope = bed_power_slope_of(trimmed).unwrap_or(0.0);
         let voltage = self.calibrate_from_samples(host, &samples, save_res)?;
-        let slope = self
-            .state
-            .get("slope")
-            .and_then(Value::as_f64)
-            .unwrap_or(0.0);
+        let slope = if save_res {
+            self.state
+                .get("slope")
+                .and_then(Value::as_f64)
+                .unwrap_or(measured_slope)
+        } else {
+            round3(measured_slope)
+        };
         host.respond_info(&format!(
             "Bed heated at {slope:.2} C/s at {:.0}% power: {voltage} V mains; bed max power {:.0}%",
             self.test_power * 100.0,
@@ -14614,8 +14647,8 @@ impl HarkFlowCal {
         } else {
             self.flows.clone()
         };
-        if flows.is_empty() || flows.iter().any(|&f| !(f > 0.0)) {
-            return Err("FLOWS must all be above 0".to_string());
+        if flows.is_empty() || flows.iter().any(|&f| !f.is_finite() || !(f > 0.0)) {
+            return Err("FLOWS must all be finite numbers above 0".to_string());
         }
         let step_time = gcmd.get_f64("STEP_TIME", Some(self.step_time))?.unwrap();
         if !(0.8..=10.0).contains(&step_time) {
@@ -15299,7 +15332,9 @@ impl HarkCalib {
                 let v = part
                     .trim()
                     .parse::<f64>()
-                    .map_err(|_| "VALUES must be numbers separated by commas".to_string())?;
+                    .ok()
+                    .filter(|v| v.is_finite())
+                    .ok_or_else(|| "VALUES must be finite numbers separated by commas".to_string())?;
                 values.push(v);
             }
         }
@@ -18728,5 +18763,97 @@ mod tests {
                 5.0
             )
             .is_err());
+    }
+
+    #[test]
+    fn test_cfs_hark_audit_fixes_toolchange_clamp_finite_checks_and_bed_power_save0() {
+        let dir = TempTestDir::new("cfs_hark_audit_fixes");
+
+        // 1. HarkFlowCal::cmd_flow_cal_run rejects NaN / Infinity
+        let mut fc = HarkFlowCal::default();
+        let mut host = MockHost::new();
+        assert!(fc
+            .cmd_flow_cal_run(&mut host, &GcodeParams::parse_line("FLOW_CAL_RUN FLOWS=inf,10"), None)
+            .is_err());
+        assert!(fc
+            .cmd_flow_cal_run(&mut host, &GcodeParams::parse_line("FLOW_CAL_RUN FLOWS=NaN,10"), None)
+            .is_err());
+
+        // 2. HarkCalib::cmd_calib_pick rejects NaN / Infinity
+        let mut cal = HarkCalib::new();
+        assert!(cal
+            .cmd_calib_pick(
+                &mut host,
+                &GcodeParams::parse_line("CALIB_PICK KIND=flow SLOT=A VALUES=0.95,NaN,1.05")
+            )
+            .is_err());
+        assert!(cal
+            .cmd_calib_pick(
+                &mut host,
+                &GcodeParams::parse_line("CALIB_PICK KIND=retraction SLOT=A VALUES=0.4,inf")
+            )
+            .is_err());
+
+        // 3. HarkBedPower::cmd_bed_power_calibrate aborts cleanly on shutdown & SAVE=0 doesn't persist
+        let mut bp = HarkBedPower::open(dir.path.join("bed_power.json"), "auto");
+        host.th.bed_temp = 25.0;
+        host.ps.is_shutdown = true;
+        let sd_err = bp.cmd_bed_power_calibrate(
+            &mut host,
+            &GcodeParams::parse_line("BED_POWER_CALIBRATE SAVE=0"),
+        );
+        assert!(sd_err.is_err(), "BED_POWER_CALIBRATE must abort on shutdown");
+        host.ps.is_shutdown = false;
+
+        let samples = vec![(0.0, 26.0), (1.0, 27.0), (2.0, 28.5), (3.0, 30.0)];
+        let v = bp.calibrate_from_samples(&mut host, &samples, false).unwrap();
+        assert_eq!(v, "220");
+        assert!(bp.state.get("slope").is_none());
+
+        // 4. HarkSafety homing_begin / homing_end / motors_off bus_quiet window
+        let mut safety = HarkSafety::new(HarkSafetyConfig::default());
+        let bus = K2MotorBus::new(K2MotorBusConfig::default());
+        assert!(!safety.bus_quiet(100.0, &bus));
+        safety.homing_begin(100.0);
+        assert!(safety.bus_quiet(100.5, &bus));
+        safety.homing_end(101.0);
+        assert!(safety.bus_quiet(101.5, &bus));
+        assert!(!safety.bus_quiet(120.0, &bus));
+        safety.motors_off(130.0);
+        assert!(safety.bus_quiet(130.5, &bus));
+
+        // 5. K2Cfs::cmd_cfs_toolchange near axis_maximum[2] clamps lift_z to axis_maximum[2]
+        let mut cfs = K2Cfs::new(K2CfsConfig {
+            allow_actuation: true,
+            toolchange_lift: 5.0,
+            purge_min_z: 10.0,
+            ..K2CfsConfig::default()
+        });
+        cfs.fitted = true;
+        cfs.status.insert("feed_slot".into(), json!("A"));
+        cfs.status.insert("feed_enabled".into(), json!(true));
+        host.ps.state = "printing".into();
+        host.nozzle_filament = Some(true);
+        host.th.position = [100.0, 100.0, 348.0, 0.0];
+        host.th.gcode_position = [100.0, 100.0, 348.0, 0.0];
+        host.th.axis_maximum = [350.0, 350.0, 350.0];
+        host.th.homed_axes = "xyz".into();
+        host.th.extruder_target = 220.0;
+        host.gcodes.clear();
+        let mut bus2 = K2MotorBus::new(K2MotorBusConfig::default());
+        let mut tr = MockTransport::new();
+        tr.cfs_active_mask = 0x01; // Slot A loaded
+        let _ = cfs.cmd_cfs_toolchange(
+            &mut host,
+            &mut bus2,
+            &mut tr,
+            None,
+            &GcodeParams::parse_line("CFS_TOOLCHANGE SLOT=B"),
+        );
+        assert!(
+            host.gcodes.iter().any(|g| g.contains("G1 Z350.000")),
+            "toolchange near Z max must clamp lift to Z350.000, got: {:?}",
+            host.gcodes
+        );
     }
 }

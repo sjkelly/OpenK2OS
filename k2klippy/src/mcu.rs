@@ -4774,6 +4774,45 @@ impl Heater {
         std::mem::replace(&mut st.control, new_control)
     }
 
+    /// Replace active controller with `new_pid`, transferring PID integral state
+    /// bumplessly (`old_ki * old_integ / new_ki`) when replacing another PID controller.
+    pub fn set_control_bumpless_pid(&self, mut new_pid: ControlPid) -> HeaterControl {
+        let mut st = self.state.lock().unwrap();
+        if let HeaterControl::Pid(ref old) = st.control {
+            if new_pid.ki > 0.0 && old.ki > 0.0 {
+                new_pid.prev_temp_integ =
+                    ((old.prev_temp_integ * old.ki) / new_pid.ki).clamp(0.0, new_pid.temp_integ_max);
+            }
+            new_pid.prev_temp = old.prev_temp;
+            new_pid.prev_temp_time = old.prev_temp_time;
+            new_pid.prev_temp_deriv = old.prev_temp_deriv;
+        }
+        std::mem::replace(&mut st.control, HeaterControl::Pid(new_pid))
+    }
+
+    /// Update the active controller's `max_power` clamp in place without resetting
+    /// watermark hysteresis or PID integral state.
+    pub fn set_max_power_override(&self, max_power: f64) {
+        let clamped = max_power.clamp(0.0, 1.0);
+        let mut st = self.state.lock().unwrap();
+        match &mut st.control {
+            HeaterControl::Pid(pid) => {
+                pid.max_power = clamped;
+                pid.temp_integ_max = if pid.ki > 0.0 { clamped / pid.ki } else { 0.0 };
+                if let Some((_, hki, _)) = pid.high_gains {
+                    pid.temp_integ_max_high = if hki > 0.0 { clamped / hki } else { 0.0 };
+                }
+                pid.prev_temp_integ = pid.prev_temp_integ.clamp(0.0, pid.temp_integ_max);
+            }
+            HeaterControl::Watermark(bb) => {
+                bb.max_power = clamped;
+            }
+            HeaterControl::AutoTune(at) => {
+                at.heater_max_power = clamped;
+            }
+        }
+    }
+
     pub fn handle_adc_sample(&self, read_time: f64, adc_val: f64) -> Result<f64, McuError> {
         let temp = self.converter.calc_temp(adc_val);
         self.handle_temperature_sample(read_time, temp)

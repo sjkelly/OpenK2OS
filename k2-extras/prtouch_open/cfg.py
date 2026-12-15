@@ -81,10 +81,19 @@ class PrtouchConfig:
         # individual keys when present.
         _tri = config.get('pres_tri_hold', default=None)
         if _tri is not None:
-            _tri_vals = [int(v.strip()) for v in _tri.split(',')]
-            if len(_tri_vals) < 3:
+            try:
+                _tri_vals = [int(v.strip()) for v in _tri.split(',')]
+            except ValueError:
+                raise config.error(
+                    f"pres_tri_hold must contain integers 'min, max, add'; got: {_tri!r}"
+                )
+            if len(_tri_vals) != 3:
                 raise config.error(
                     f"pres_tri_hold must be 'min, max, add'; got: {_tri!r}"
+                )
+            if _tri_vals[0] < 100 or _tri_vals[1] < _tri_vals[0] or _tri_vals[2] < 0:
+                raise config.error(
+                    f"pres_tri_hold values out of range (min>=100, max>=min, add>=0); got: {_tri!r}"
                 )
             self.min_hold = _tri_vals[0]
             self.max_hold = _tri_vals[1]
@@ -260,7 +269,7 @@ class PrtouchConfig:
 
         # Motor-shake parameters (defeat backlash before precision probing)
         self.shake_cnt = config.getint('shake_cnt', default=4, minval=1, maxval=512)
-        self.shake_range = config.getint('shake_range', default=0.5, minval=0.1, maxval=2)
+        self.shake_range = config.getfloat('shake_range', default=0.5, minval=0.1, maxval=2)
         self.shake_max_velocity = config.getfloat(
             'shake_max_velocity', default=100, minval=1, maxval=5000
         )
