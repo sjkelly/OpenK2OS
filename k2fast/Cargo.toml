@@ -13,3 +13,4 @@ crate-type = ["cdylib", "staticlib", "rlib"]
 std = []
 
 [dependencies]
+k2foc-core = { path = "../k2foc-core" }

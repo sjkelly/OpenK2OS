@@ -1,0 +1,12 @@
+[package]
+name = "k2foc-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-dependency no_std 2-phase FOC servo controller, 144 MHz step-edge PLL, LESO observer, 24V FWC voltage-ellipse solver, DMA-safe trace protocol, and 28.571 kHz SIL plant twin for Creality K2 CH32V303CBT6 & k2klippy"
+
+[lib]
+name = "k2foc_core"
+crate-type = ["rlib"]
+
+[dependencies]

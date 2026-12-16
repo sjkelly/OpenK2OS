@@ -11,6 +11,7 @@ flate2 = "1.1"
 k2busd = { path = "../k2busd" }
 k2chelper = { path = "../k2chelper", features = ["std"] }
 k2fast = { path = "../k2fast", features = ["std"] }
+k2foc-core = { path = "../k2foc-core" }
 k2pa = { path = "../k2pa" }
 k2prtouch = { path = "../k2prtouch", features = ["std"] }
 k2vision = { path = "../k2vision" }

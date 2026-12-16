@@ -437,6 +437,7 @@ struct EngineMove {
     cb_slot: u32,
     is_kinematic: bool,
     flow_capped: bool,
+    foc_tapered: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -775,6 +776,14 @@ pub struct K2FastEngine {
     z_taper_min_accel_scale: f64,
     z_taper_min_jerk_scale: f64,
     z_taper_min_scv_scale: f64,
+    /// Optional CoreXY Diamond + `24 V` FOC 2-phase voltage-ellipse kinematics envelope
+    /// (`SET_FOC_KINEMATICS_ENVELOPE`).
+    foc_envelope_enabled: bool,
+    foc_vbus_v: f64,
+    foc_eff_mass_kg: f64,
+    foc_orth_boost_max: f64,
+    foc_headroom_ratio: f64,
+    foc_tapered_moves: u64,
     /// Telemetry counters for dynamic volumetric flow ceiling (`SET_MAX_FLOW`).
     flow_capped_moves: u64,
     peak_requested_flow_mm3_s: f64,
@@ -864,6 +873,12 @@ impl K2FastEngine {
             z_taper_min_accel_scale: 1.0,
             z_taper_min_jerk_scale: 1.0,
             z_taper_min_scv_scale: 1.0,
+            foc_envelope_enabled: false,
+            foc_vbus_v: 24.5,
+            foc_eff_mass_kg: 0.65,
+            foc_orth_boost_max: 1.0,
+            foc_headroom_ratio: 0.76,
+            foc_tapered_moves: 0,
             flow_capped_moves: 0,
             peak_requested_flow_mm3_s: 0.0,
             mesh_grid: Vec::new(),
@@ -1001,6 +1016,33 @@ impl K2FastEngine {
             axes_d[2] * inv_move_d,
             axes_d[3] * inv_move_d,
         ];
+        let mut foc_tapered = false;
+        if is_kinematic && self.foc_envelope_enabled && (axes_d[0] != 0.0 || axes_d[1] != 0.0) {
+            let (v_cap, a_cap) = k2foc_core::foc::corexy_voltage_ellipse_limits(
+                &k2foc_core::board::BoardSpec::NEMA17_AXIS_023,
+                axes_r[0] as f32,
+                axes_r[1] as f32,
+                velocity as f32,
+                max_acc as f32,
+                self.foc_vbus_v as f32,
+                self.foc_eff_mass_kg as f32,
+                self.foc_orth_boost_max as f32,
+                self.foc_headroom_ratio as f32,
+            );
+            let v_cap64 = v_cap as f64;
+            let a_cap64 = a_cap as f64;
+            if v_cap64 + 1.0e-3 < velocity || a_cap64 + 1.0 < accel {
+                foc_tapered = true;
+            }
+            if v_cap64 < velocity {
+                velocity = m_max(v_cap64, 5.0);
+            }
+            let accel_scale = a_cap64 / m_max(max_acc, 1.0);
+            accel = m_min(accel * m_max(accel_scale, 1.0), a_cap64);
+            max_acc = m_max(max_acc, accel);
+            mcr_acc *= accel_scale;
+            max_jerk *= accel_scale;
+        }
         let min_move_t = move_d / velocity;
 
         let mcr_accel = m_min(accel, mcr_acc);
@@ -1036,6 +1078,7 @@ impl K2FastEngine {
             cb_slot: 0,
             is_kinematic,
             flow_capped: false,
+            foc_tapered,
         };
 
         // 1. CoreXY / Cartesian kinematic check (`kin.check_move`)
@@ -1109,6 +1152,9 @@ impl K2FastEngine {
         }
         if mv.flow_capped {
             self.flow_capped_moves += 1;
+        }
+        if mv.foc_tapered {
+            self.foc_tapered_moves += 1;
         }
         if self.ring_len == self.ring.len() {
             self.grow_ring();
@@ -2614,6 +2660,53 @@ pub extern "C" fn k2fast_engine_set_z_taper(
     eng.z_taper_min_scv_scale = sscv;
     eng.z_taper_enabled = enabled != 0 && (sa < 0.999_999 || sj < 0.999_999 || sscv < 0.999_999);
     0
+}
+
+/// Configure CoreXY Diamond + `24 V` 2-phase FOC voltage-ellipse kinematics envelope.
+#[no_mangle]
+pub extern "C" fn k2fast_engine_set_foc_envelope(
+    engine: *mut K2FastEngine,
+    enabled: i32,
+    vbus_v: f64,
+    eff_mass_kg: f64,
+    orth_boost_max: f64,
+    headroom_ratio: f64,
+) -> i32 {
+    if engine.is_null() {
+        return -1;
+    }
+    let eng = unsafe { &mut *engine };
+    eng.foc_vbus_v = if vbus_v.is_finite() {
+        m_min(m_max(vbus_v, 18.0), 30.0)
+    } else {
+        24.5
+    };
+    eng.foc_eff_mass_kg = if eff_mass_kg.is_finite() {
+        m_min(m_max(eff_mass_kg, 0.15), 5.0)
+    } else {
+        0.65
+    };
+    eng.foc_orth_boost_max = if orth_boost_max.is_finite() {
+        m_min(m_max(orth_boost_max, 1.0), 1.414_213_5)
+    } else {
+        1.0
+    };
+    eng.foc_headroom_ratio = if headroom_ratio.is_finite() {
+        m_min(m_max(headroom_ratio, 0.50), 0.78)
+    } else {
+        0.76
+    };
+    eng.foc_envelope_enabled = enabled != 0;
+    0
+}
+
+/// Read `(enabled, foc_tapered_moves, foc_vbus_v)` from `K2FastEngine`.
+pub fn k2fast_engine_foc_envelope_stats(engine: *const K2FastEngine) -> (bool, u64, f64) {
+    if engine.is_null() {
+        return (false, 0, 24.5);
+    }
+    let eng = unsafe { &*engine };
+    (eng.foc_envelope_enabled, eng.foc_tapered_moves, eng.foc_vbus_v)
 }
 
 /// Read `(flow_capped_moves, peak_requested_flow_mm3_s)` accumulated by `SET_MAX_FLOW`.
@@ -4841,5 +4934,96 @@ G1 X120 Y40 Z0.2 E2.0 F18000\n";
         });
 
         k2fast_engine_destroy(eng);
+    }
+
+    #[test]
+    fn test_corexy_foc_voltage_ellipse_and_diamond_orth_boost_envelope() {
+        let run_stroke = |enable_foc: bool, gx: f64, gy: f64, req_f_mm_min: f64| -> (f64, u64) {
+            RECORDED_SEGS.with(|r| r.borrow_mut().clear());
+            let eng = k2fast_engine_create();
+            let mut cfg = base_test_config();
+            cfg.trapq_append_segs_fn = mock_trapq_append_segs as *const () as usize as u64;
+            cfg.xyz_trapq = 0x1111;
+            cfg.bed_mesh_active = 0;
+            cfg.has_z_mesh = 0;
+            cfg.max_velocity = 1200.0;
+            cfg.max_accel = 20_000.0;
+            cfg.max_jerk = 4_000_000.0;
+            assert_eq!(k2fast_engine_configure(eng, &cfg), 0);
+            assert_eq!(
+                k2fast_engine_set_foc_envelope(
+                    eng,
+                    if enable_foc { 1 } else { 0 },
+                    24.5,
+                    0.85,
+                    1.4142,
+                    0.76,
+                ),
+                0
+            );
+
+            let mut st = K2FastSyncState::default();
+            st.gm_speed = req_f_mm_min / 60.0;
+            st.gm_speed_factor = 1.0 / 60.0;
+            st.gm_extrude_factor = 1.0;
+            st.gm_absolute_coord = 1;
+            st.junction_flush = 10.0;
+            st.th_max_velocity = 1200.0;
+            st.th_max_accel = 20_000.0;
+            st.th_square_corner_velocity = 10.0;
+            st.th_max_jerk = 4_000_000.0;
+            recalc_junction_deviation(&mut st);
+            st.special_queuing_state_active = 1;
+            assert_eq!(k2fast_engine_set_state(eng, &st), 0);
+
+            let line = alloc::format!("G1 X{gx:.3} Y{gy:.3} F{req_f_mm_min:.0}\n");
+            let mut br = K2FastBlockResult::default();
+            assert_eq!(
+                k2fast_engine_process_block(
+                    eng,
+                    line.as_ptr(),
+                    line.len(),
+                    0,
+                    0,
+                    0.100,
+                    -1.0,
+                    &mut st,
+                    &mut br,
+                ),
+                0
+            );
+            let mut fr = K2FastBlockResult::default();
+            assert!(k2fast_engine_flush_to_trapq(eng, 0, 0.100, &mut st, &mut fr) > 0);
+            let (_, tapered, _) = k2fast_engine_foc_envelope_stats(eng);
+            let total_t: f64 = RECORDED_SEGS.with(|r| {
+                r.borrow()
+                    .iter()
+                    .filter(|(tq, _)| *tq == 0x1111)
+                    .map(|(_, s)| s.move_t)
+                    .sum()
+            });
+            k2fast_engine_destroy(eng);
+            (total_t, tapered)
+        };
+
+        // 1. `40 mm` (`400 mm/s`) orthogonal pure-X stroke vs `40 mm` `45°` diagonal stroke:
+        //    With CoreXY diamond boost (`1.4142x`), pure X shares torque across Motors A & B and finishes faster!
+        let (t_orth_off, _) = run_stroke(false, 40.0, 0.0, 24_000.0);
+        let (t_orth_on, tap_orth) = run_stroke(true, 40.0, 0.0, 24_000.0);
+        let (t_diag_on, _) = run_stroke(true, 28.284, 28.284, 24_000.0);
+        assert_eq!(tap_orth, 0);
+        assert!(
+            t_orth_on + 0.004 < t_orth_off && t_orth_on + 0.004 < t_diag_on,
+            "expected CoreXY orthogonal diamond thrust speedup: orth_on={t_orth_on:.4}s vs off={t_orth_off:.4}s diag={t_diag_on:.4}s"
+        );
+
+        // 2. High-speed `950 mm/s` `45°` diagonal travel (`1,343 mm/s` single-belt!) triggers `24 V` voltage-ellipse taper
+        let (t_hi_off, _) = run_stroke(false, 120.0, 120.0, 57_000.0);
+        let (t_hi_on, tap_hi) = run_stroke(true, 120.0, 120.0, 57_000.0);
+        assert!(tap_hi >= 1, "expected voltage-ellipse taper counter > 0");
+        assert!(
+            t_hi_on > t_hi_off + 0.005,
+            "expected voltage-ellipse envelope to pace 950mm/s diagonal safely: on={t_hi_on:.4}s off={t_hi_off:.4}s"
+        );
     }
 }

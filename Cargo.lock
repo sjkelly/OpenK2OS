@@ -728,6 +728,13 @@ version = "0.1.0"
 [[package]]
 name = "k2fast"
 version = "0.1.0"
+dependencies = [
+ "k2foc-core",
+]
+
+[[package]]
+name = "k2foc-core"
+version = "0.1.0"
 
 [[package]]
 name = "k2gcode"
@@ -755,6 +762,7 @@ dependencies = [
  "k2busd",
  "k2chelper",
  "k2fast",
+ "k2foc-core",
  "k2pa",
  "k2prtouch",
  "k2vision",

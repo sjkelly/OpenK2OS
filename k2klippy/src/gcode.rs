@@ -69,9 +69,9 @@ use crate::mcu::{
 };
 use crate::motion::{
     AxisShaperParams, BedMeshProfile, ExcludeObjectDefinition, ExtruderKinConfig,
-    HomingAbortController, HomingEndstop, InputShaperConfig, KinematicsKind, MeshAlgorithm,
-    ScrewThread, ScrewsTiltAdjust, ShaperType, StepperConfig, StepperKinSpec, Toolhead,
-    ToolheadConfig, ZKinematicsTaperConfig, ZTilt,
+    FocKinematicsEnvelopeConfig, HomingAbortController, HomingEndstop, InputShaperConfig,
+    KinematicsKind, MeshAlgorithm, ScrewThread, ScrewsTiltAdjust, ShaperType, StepperConfig,
+    StepperKinSpec, Toolhead, ToolheadConfig, ZKinematicsTaperConfig, ZTilt,
 };
 use crate::msgproto::ParamValue;
 use crate::reactor::{monotonic_sec, Reactor, ReactorWaker, TimerId, NEVER, NOW};
@@ -3991,6 +3991,10 @@ impl GCodeHost {
             let _ = gcmd.get_int_or("ENABLE", 1)?;
             Ok(())
         });
+        self.register_command("SET_FOC_KINEMATICS_ENVELOPE", "Configure CoreXY Diamond + 24V FOC voltage-ellipse kinematics envelope", |_, gcmd| {
+            let _ = gcmd.get_int_or("ENABLE", 1)?;
+            Ok(())
+        });
         self.register_command("MECHANICAL_HEALTH_CHECK", "Run CoreXY belt, FOC friction & resonance drift check", |_, _| {
             Ok(())
         });
@@ -6068,6 +6072,33 @@ impl GCodeHost {
                     .clamp(0.10, 1.0),
             };
 
+            let foc_envelope = FocKinematicsEnvelopeConfig {
+                enabled: self
+                    .config
+                    .get_bool_or("printer", "foc_envelope_enable", false)
+                    .map_err(|e| e.to_string())?,
+                vbus_v: self
+                    .config
+                    .get_f64_or("printer", "foc_envelope_vbus", 24.5)
+                    .map_err(|e| e.to_string())?
+                    .clamp(18.0, 30.0),
+                eff_mass_kg: self
+                    .config
+                    .get_f64_or("printer", "foc_envelope_mass_kg", 0.65)
+                    .map_err(|e| e.to_string())?
+                    .clamp(0.15, 5.0),
+                orth_boost_max: self
+                    .config
+                    .get_f64_or("printer", "foc_envelope_orth_boost", 1.0)
+                    .map_err(|e| e.to_string())?
+                    .clamp(1.0, 1.414_213_5),
+                headroom_ratio: self
+                    .config
+                    .get_f64_or("printer", "foc_envelope_headroom", 0.76)
+                    .map_err(|e| e.to_string())?
+                    .clamp(0.50, 0.78),
+            };
+
             let th_cfg = ToolheadConfig {
                 kinematics: kin_kind,
                 max_velocity: self.gcode_move.max_velocity,
@@ -6090,6 +6121,7 @@ impl GCodeHost {
                 limits_min: [min_x, min_y, min_z],
                 limits_max: [max_x, max_y, max_z],
                 z_taper,
+                foc_envelope,
             };
 
             let mut th = Toolhead::new(Arc::clone(&primary_mcu), th_cfg).map_err(|e| e.to_string())?;
@@ -10592,6 +10624,64 @@ impl GCodeHost {
                     zt.min_accel_scale,
                     zt.min_jerk_scale,
                     zt.min_scv_scale
+                ));
+                Ok(())
+            },
+        );
+
+        self.register_command(
+            "SET_FOC_KINEMATICS_ENVELOPE",
+            "Configure CoreXY Diamond + 24V FOC 2-phase voltage-ellipse kinematics envelope",
+            |host, gcmd| {
+                let live_vbus = host.suite.as_ref().and_then(|s| {
+                    s.motor_bus
+                        .last_telemetry
+                        .get("x")
+                        .and_then(|t| t.vbus_v)
+                        .or_else(|| s.motor_bus.last_telemetry.get("y").and_then(|t| t.vbus_v))
+                });
+                let Some(ref mut hw) = host.hw else {
+                    return Ok(());
+                };
+                let Some(ref mut th) = hw.toolhead else {
+                    return Ok(());
+                };
+                let mut fe = th.cfg.foc_envelope;
+                let mut changed = false;
+                if let Some(vb) = live_vbus {
+                    if gcmd.get_opt_str("VBUS").is_none() && (18.0..=30.0).contains(&vb) {
+                        fe.vbus_v = vb;
+                        changed = true;
+                    }
+                }
+                if gcmd.get_opt_str("ENABLE").is_some() {
+                    fe.enabled = gcmd.get_int("ENABLE")? != 0;
+                    changed = true;
+                }
+                if gcmd.get_opt_str("VBUS").is_some() {
+                    fe.vbus_v = gcmd.get_f64("VBUS")?.clamp(18.0, 30.0);
+                    changed = true;
+                }
+                if gcmd.get_opt_str("MASS_KG").is_some() {
+                    fe.eff_mass_kg = gcmd.get_f64("MASS_KG")?.clamp(0.15, 5.0);
+                    changed = true;
+                }
+                if gcmd.get_opt_str("ORTH_BOOST").is_some() {
+                    fe.orth_boost_max = gcmd.get_f64("ORTH_BOOST")?.clamp(1.0, 1.414_213_5);
+                    changed = true;
+                }
+                if gcmd.get_opt_str("HEADROOM").is_some() {
+                    fe.headroom_ratio = gcmd.get_f64("HEADROOM")?.clamp(0.50, 0.78);
+                    changed = true;
+                }
+                if changed {
+                    th.cfg.foc_envelope = fe;
+                    th.sync_engine_config();
+                }
+                let (_, tapered_moves, _) = th.foc_envelope_stats();
+                host.respond_info(&format!(
+                    "FOC kinematics envelope: enabled={} vbus={:.2}V mass={:.2}kg orth_boost={:.3}x headroom={:.2} tapered_moves={tapered_moves}",
+                    fe.enabled, fe.vbus_v, fe.eff_mass_kg, fe.orth_boost_max, fe.headroom_ratio
                 ));
                 Ok(())
             },

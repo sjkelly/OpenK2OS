@@ -35,7 +35,8 @@
       #   k2prtouch -> CPU1 CFFI PRTouch strain-gauge & LIS2DW accelerator (.so)
       k2RustBinCrates = [ "k2busd" "k2cam" "k2gcode" "k2init" "k2klippy" "k2pa" "k2raker" "k2vision" ];
       k2RustLibCrates = [ "k2chelper" "k2fast" "k2prtouch" ];
-      k2RustCrates = [ "k2bin" ] ++ k2RustBinCrates ++ k2RustLibCrates;
+      k2RustPureLibCrates = [ "k2foc-core" ];
+      k2RustCrates = [ "k2bin" ] ++ k2RustBinCrates ++ k2RustLibCrates ++ k2RustPureLibCrates;
       workspaceVersion = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).workspace.package.version;
 
       mkHelpers = pkgs:

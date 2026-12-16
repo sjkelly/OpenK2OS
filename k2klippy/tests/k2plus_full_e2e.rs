@@ -4286,7 +4286,11 @@ fn k2plus_foc_servo_autotune_synced_pa_time_offset_and_fault_rollback() {
     }
 
     // 2. Run `MOTOR_TELEMETRY` across all 5 motors (`x, y, z, z1` on `k2busd` + `e` on `nozzle_mcu`)
-    let (tel_resp, _) = client.call("gcode/script", json!({"script": "MOTOR_TELEMETRY"}));
+    //    and enable `SET_FOC_KINEMATICS_ENVELOPE` (verifying it auto-adopts live `~24.58 V` `Vbus`!)
+    let (tel_resp, _) = client.call(
+        "gcode/script",
+        json!({"script": "MOTOR_TELEMETRY\nSET_FOC_KINEMATICS_ENVELOPE ENABLE=1 ORTH_BOOST=1.414"}),
+    );
     assert_eq!(tel_resp["result"], json!({}), "MOTOR_TELEMETRY failed: {tel_resp}");
     let (q_bus, _) = client.call(
         "objects/query",

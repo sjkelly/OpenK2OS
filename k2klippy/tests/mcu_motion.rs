@@ -32,10 +32,10 @@ use k2klippy::mcu::{
     TemperatureConverter, VerifyHeater, PID_PARAM_BASE,
 };
 use k2klippy::motion::{
-    AxisShaperParams, BedMeshProfile, ExcludeObjectDefinition, ExtruderKinConfig, HomingEndstop,
-    InputShaperConfig, MeshAlgorithm, ShaperType, StepperConfig, StepperKinSpec, Toolhead,
-    ToolheadConfig, ZTilt, ENDSTOP_SAMPLE_COUNT, ENDSTOP_SAMPLE_TIME, TRSYNC_REASON_ENDSTOP_HIT,
-    TRSYNC_REASON_HOST_REQUEST,
+    AxisShaperParams, BedMeshProfile, ExcludeObjectDefinition, ExtruderKinConfig,
+    FocKinematicsEnvelopeConfig, HomingEndstop, InputShaperConfig, MeshAlgorithm, ShaperType,
+    StepperConfig, StepperKinSpec, Toolhead, ToolheadConfig, ZTilt, ENDSTOP_SAMPLE_COUNT,
+    ENDSTOP_SAMPLE_TIME, TRSYNC_REASON_ENDSTOP_HIT, TRSYNC_REASON_HOST_REQUEST,
 };
 use k2klippy::msgproto::{
     check_msgblock, compute_config_crc, encode_msgblock, MessageParser, ParamValue,
@@ -4289,5 +4289,322 @@ fn test_shaper_synced_and_2state_viscoelastic_extruder_pa_g92_nonzero_and_step_c
         end_steps - start_steps,
         expected_net_steps,
         "expected exact 0-step filament mass conservation across asymmetric Synced PA + 2-state VE + G92 E50.0"
+    );
+}
+
+#[test]
+fn test_e2e_k2fast_k2chelper_queue_step_into_28k57_3axis_k2foc_core_sil_twins() {
+    use k2foc_core::{BoardSpec, SilServoAxis, INNER_LOOP_DT_S, MCU_SYSCLK_HZ};
+
+    // Helper: reconstruct exact `(step_time_s_rel, step_delta: i64)` hardware `STEP`/`DIR` edges
+    // from `GD32F303` (`120 MHz`) `reset_step_clock` / `set_next_step_dir` / `queue_step` commands.
+    fn decode_step_edges_from_mcu_cmds(
+        cmds: &[String],
+        target_oid: u32,
+        invert_dir: bool,
+        mcu_hz: f64,
+    ) -> (Option<u64>, Vec<(u64, i64)>) {
+        let mut cur_clk64: u64 = 0;
+        let mut last_clk32: u32 = 0;
+        let mut has_clk = false;
+        let mut dir_step: i64 = if invert_dir { 1 } else { -1 };
+        let mut first_clk: Option<u64> = None;
+        let mut edges: Vec<(u64, i64)> = Vec::new();
+        let _ = mcu_hz;
+
+        let unwrap32 = |prev64: u64, prev32: u32, next32: u32| -> (u64, u32) {
+            let diff = next32.wrapping_sub(prev32) as i32;
+            let next64 = (prev64 as i64 + diff as i64).max(0) as u64;
+            (next64, next32)
+        };
+
+        for line in cmds {
+            if line.starts_with("reset_step_clock ") {
+                let mut oid = u32::MAX;
+                let mut clk = 0u32;
+                for tok in line.split_whitespace().skip(1) {
+                    if let Some(v) = tok.strip_prefix("oid=") {
+                        oid = v.parse().unwrap_or(u32::MAX);
+                    } else if let Some(v) = tok.strip_prefix("clock=") {
+                        clk = v.parse().unwrap_or(0);
+                    }
+                }
+                if oid == target_oid {
+                    if !has_clk {
+                        cur_clk64 = clk as u64;
+                        last_clk32 = clk;
+                        has_clk = true;
+                    } else {
+                        let (c64, c32) = unwrap32(cur_clk64, last_clk32, clk);
+                        cur_clk64 = c64;
+                        last_clk32 = c32;
+                    }
+                }
+            } else if line.starts_with("set_next_step_dir ") {
+                let mut oid = u32::MAX;
+                let mut d = 0u32;
+                for tok in line.split_whitespace().skip(1) {
+                    if let Some(v) = tok.strip_prefix("oid=") {
+                        oid = v.parse().unwrap_or(u32::MAX);
+                    } else if let Some(v) = tok.strip_prefix("dir=") {
+                        d = v.parse().unwrap_or(0);
+                    }
+                }
+                if oid == target_oid {
+                    let raw = if d != 0 { 1 } else { -1 };
+                    dir_step = if invert_dir { -raw } else { raw };
+                }
+            } else if line.starts_with("queue_step ") {
+                let mut oid = u32::MAX;
+                let mut iv = 0u32;
+                let mut cnt = 0u32;
+                let mut add = 0i32;
+                for tok in line.split_whitespace().skip(1) {
+                    if let Some(v) = tok.strip_prefix("oid=") {
+                        oid = v.parse().unwrap_or(u32::MAX);
+                    } else if let Some(v) = tok.strip_prefix("interval=") {
+                        iv = v.parse().unwrap_or(0);
+                    } else if let Some(v) = tok.strip_prefix("count=") {
+                        cnt = v.parse().unwrap_or(0);
+                    } else if let Some(v) = tok.strip_prefix("add=") {
+                        add = v.parse().unwrap_or(0);
+                    }
+                }
+                if oid == target_oid && cnt > 0 {
+                    let mut cur_iv = iv;
+                    for _ in 0..cnt {
+                        let next32 = last_clk32.wrapping_add(cur_iv);
+                        if !has_clk {
+                            cur_clk64 = next32 as u64;
+                            last_clk32 = next32;
+                            has_clk = true;
+                        } else {
+                            let (c64, c32) = unwrap32(cur_clk64, last_clk32, next32);
+                            cur_clk64 = c64;
+                            last_clk32 = c32;
+                        }
+                        if first_clk.is_none() {
+                            first_clk = Some(cur_clk64);
+                        }
+                        edges.push((cur_clk64, dir_step));
+                        cur_iv = ((cur_iv as i64) + (add as i64)) as u32;
+                    }
+                }
+            }
+        }
+        (first_clk, edges)
+    }
+
+    let fake_main = RunningFakeMcu::spawn("gd32f303xe", 120_000_000.0);
+    let fake_nozzle = RunningFakeMcu::spawn("gd32f303xb", 120_000_000.0);
+    let mut registry = McuRegistry::new();
+    let main_cs = McuClockSync::Primary(Arc::clone(registry.primary_clocksync()));
+    let noz_cs = McuClockSync::new_secondary(Arc::clone(registry.primary_clocksync()));
+    let mcu_main = Mcu::with_fast_timeouts(
+        "mcu",
+        McuTransport::RawFd {
+            fd: fake_main.host_fd,
+            fd_type: SQT_UART,
+            client_id: 0,
+            own_fd: true,
+        },
+        main_cs,
+        Duration::from_millis(2),
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    let mcu_nozzle = Mcu::with_fast_timeouts(
+        "nozzle_mcu",
+        McuTransport::RawFd {
+            fd: fake_nozzle.host_fd,
+            fd_type: SQT_UART,
+            client_id: 0,
+            own_fd: true,
+        },
+        noz_cs,
+        Duration::from_millis(2),
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    registry.insert_mcu(Arc::clone(&mcu_main));
+    registry.insert_mcu(Arc::clone(&mcu_nozzle));
+    registry.connect_all_identify().unwrap();
+
+    let mut th_cfg = ToolheadConfig::default();
+    th_cfg.max_velocity = 950.0;
+    th_cfg.max_accel = 16_000.0;
+    th_cfg.square_corner_velocity = 9.0;
+    th_cfg.max_jerk = 5_000_000.0;
+    th_cfg.foc_envelope = FocKinematicsEnvelopeConfig {
+        enabled: true,
+        vbus_v: 24.55,
+        eff_mass_kg: 0.85,
+        orth_boost_max: 1.4142,
+        headroom_ratio: 0.76,
+    };
+    let mut th = Toolhead::new(Arc::clone(&mcu_main), th_cfg).unwrap();
+    let shared_en = PinParams::parse("!PA9", true, false).unwrap();
+    let sx = make_stepper_cfg("stepper_x", "PB8", "!PB7", 40.0, -10.0, 352.5, 352.5);
+    let sy = make_stepper_cfg("stepper_y", "PB10", "PB9", 40.0, -6.2, 400.0, -6.2);
+    let sz = make_stepper_cfg("stepper_z", "PB6", "PB5", 8.0, -10.0, 360.0, 0.0);
+    // Note: configure extruder at `3,200` steps/rev (`6.9 mm / rev`) matching `k2foc-core` `16x` `TIM3` hardware input!
+    let mut se = make_stepper_cfg("extruder", "nozzle_mcu:PB5", "!nozzle_mcu:PB4", 6.9, -1000.0, 1000.0, 0.0);
+    se.microsteps = 16;
+    se.full_steps_per_rotation = 200;
+    let noz_en = PinParams::parse("!nozzle_mcu:PB2", true, false).unwrap();
+    th.add_kinematic_stepper(
+        &sx,
+        Arc::clone(&mcu_main),
+        Some((Arc::clone(&mcu_main), shared_en.clone())),
+        StepperKinSpec::CoreXY(b'+'),
+    )
+    .unwrap();
+    th.add_kinematic_stepper(
+        &sy,
+        Arc::clone(&mcu_main),
+        Some((Arc::clone(&mcu_main), shared_en.clone())),
+        StepperKinSpec::CoreXY(b'-'),
+    )
+    .unwrap();
+    th.add_kinematic_stepper(
+        &sz,
+        Arc::clone(&mcu_main),
+        Some((Arc::clone(&mcu_main), shared_en)),
+        StepperKinSpec::Cartesian(b'z'),
+    )
+    .unwrap();
+    let mut ec = ExtruderKinConfig::default();
+    ec.nozzle_diameter = 0.4;
+    ec.time_offset = 0.0017; // Phase 1 Synced PA servo group-delay advance!
+    th.setup_extruder(
+        &se,
+        ec,
+        Arc::clone(&mcu_nozzle),
+        Some((Arc::clone(&mcu_nozzle), noz_en)),
+    )
+    .unwrap();
+
+    registry.finalize_all(false).unwrap();
+    th.bind_mcu_queues().unwrap();
+    th.set_position([100.0, 100.0, 0.4, 0.0], "xyz").unwrap();
+    th.set_input_shaper(InputShaperConfig {
+        x: AxisShaperParams {
+            shaper_type: ShaperType::Mzv,
+            freq: 84.8,
+            damping_ratio: 0.1,
+        },
+        y: AxisShaperParams {
+            shaper_type: ShaperType::Mzv,
+            freq: 40.2,
+            damping_ratio: 0.1,
+        },
+    })
+    .unwrap();
+    th.set_pressure_advance_nl(0.026, 0.036, 0.78, 2.0).unwrap();
+    th.set_pressure_advance_viscoelastic(true, 0.016, 0.110, 0.24, 0.006)
+        .unwrap();
+    th.set_extruder_time_offset(0.0017).unwrap();
+
+    let oid_x = th.steppers[0].oid;
+    let oid_y = th.steppers[1].oid;
+    let oid_e = th.extruder_stepper.as_ref().unwrap().oid;
+
+    // Stream shaped CoreXY L-corner extrusion (`+25 mm X`, `+20 mm Y`, `+2.5 mm E` @ `220 mm/s`)
+    // followed by a `920 mm/s` high-speed `45°` diagonal travel to exercise `k2fast` voltage-ellipse tapering!
+    th.move_gcode_to([125.0, 100.0, 0.4, 1.4], 220.0).unwrap();
+    th.move_gcode_to([125.0, 120.0, 0.4, 2.5], 220.0).unwrap();
+    th.move_gcode_to([185.0, 180.0, 0.4, 2.5], 920.0).unwrap();
+    th.flush_step_generation().unwrap();
+    thread::sleep(Duration::from_millis(40));
+
+    let (foc_en, tapered_moves, foc_vbus) = th.foc_envelope_stats();
+    assert!(foc_en && (foc_vbus - 24.55).abs() < 0.01);
+    assert!(
+        tapered_moves >= 1,
+        "expected 920mm/s 45-deg diagonal travel to trigger 24V voltage-ellipse taper"
+    );
+
+    let main_cmds = fake_main.state.received_cmds.lock().unwrap().clone();
+    let noz_cmds = fake_nozzle.state.received_cmds.lock().unwrap().clone();
+    let (t0_x, edges_x) = decode_step_edges_from_mcu_cmds(&main_cmds, oid_x, true, 120_000_000.0);
+    let (t0_y, edges_y) = decode_step_edges_from_mcu_cmds(&main_cmds, oid_y, false, 120_000_000.0);
+    let (t0_e, edges_e) = decode_step_edges_from_mcu_cmds(&noz_cmds, oid_e, true, 120_000_000.0);
+    assert!(!edges_x.is_empty() && !edges_y.is_empty() && !edges_e.is_empty());
+
+    // Replay the exact compressed `GD32F303` (`120 MHz`) `STEP`/`DIR` pulse streams into
+    // 3 independent `28.571 kHz` (`144 MHz` `CH32V303`) `k2foc-core` `SilServoAxis` digital twins!
+    fn replay_into_foc_twin(
+        spec: BoardSpec,
+        elec_offset: f32,
+        phase_inv: bool,
+        load_j: f32,
+        t0_120m: u64,
+        edges_120m: &[(u64, i64)],
+    ) -> (SilServoAxis, f32) {
+        let mut servo = SilServoAxis::new(spec, elec_offset, phase_inv, load_j);
+        for _ in 0..150 {
+            servo.tick_28k57_at_speed(true, 0.0);
+        }
+        let last_120m = edges_120m.last().unwrap().0;
+        let span_s = ((last_120m.saturating_sub(t0_120m)) as f64) / 120_000_000.0 + 0.060;
+        let total_ticks = ((span_s / (INNER_LOOP_DT_S as f64)).ceil() as usize).min(60_000);
+        let base_cyc_144m = servo.mcu_cycles_32;
+        let cyc_per_tick = (MCU_SYSCLK_HZ as f32 * INNER_LOOP_DT_S) as u32; // 5040 @ 144 MHz
+
+        let mut cursor = 0usize;
+        let mut sq_err_sum = 0.0_f64;
+        for k in 0..total_ticks {
+            let t_end_s = ((k + 1) as f64) * (INNER_LOOP_DT_S as f64);
+            let clk120_end = t0_120m + ((t_end_s * 120_000_000.0) as u64);
+            while cursor < edges_120m.len() && edges_120m[cursor].0 <= clk120_end {
+                let (e_clk120, delta) = edges_120m[cursor];
+                servo.step_total += delta;
+                // Exact `120 MHz` -> `144 MHz` (`6/5`) hardware edge timestamp!
+                let dt_144m = (((e_clk120.saturating_sub(t0_120m)) * 6) / 5) as u32;
+                servo.latest_edge_cycles = Some(base_cyc_144m.wrapping_add(dt_144m));
+                cursor += 1;
+            }
+            servo.tick_28k57_explicit_steps(true);
+            servo.mcu_cycles_32 = servo.mcu_cycles_32.wrapping_add(cyc_per_tick);
+            let err_um = servo.tracking_error_um() as f64;
+            sq_err_sum += err_um * err_um;
+        }
+        let rms_um = (sq_err_sum / (total_ticks as f64)).sqrt() as f32;
+        (servo, rms_um)
+    }
+
+    let t0_xy = t0_x.unwrap().min(t0_y.unwrap());
+    let (servo_x, rms_x_um) =
+        replay_into_foc_twin(BoardSpec::NEMA17_AXIS_023, 0.48, false, 1.2e-5, t0_xy, &edges_x);
+    let (servo_y, rms_y_um) =
+        replay_into_foc_twin(BoardSpec::NEMA17_AXIS_023, 1.05, false, 1.2e-5, t0_xy, &edges_y);
+    let (servo_e, rms_e_um) = replay_into_foc_twin(
+        BoardSpec::EXTRUDER_PANCAKE_022,
+        0.62,
+        true,
+        0.6e-5,
+        t0_e.unwrap(),
+        &edges_e,
+    );
+
+    assert_eq!(servo_x.ctrl.error_bits, 0);
+    assert_eq!(servo_y.ctrl.error_bits, 0);
+    assert_eq!(servo_e.ctrl.error_bits, 0);
+    // `servo_y` tracks the `220 mm/s` shaped printing L-corner (`< 40 µm` RMS), `servo_e` tracks
+    // `SyncedVe` + `time_offset = +1.7 ms` extrusion (`< 15 µm` RMS), and `servo_x` carries the
+    // full `920 mm/s` (`~1,200+ mm/s` single-belt!) `45°` diagonal travel right along the `24.55 V`
+    // FWC voltage-ellipse boundary (`< 85 µm` RMS = `< 0.085 mm`, `>22x` inside `1,910 µm` trip)!
+    assert!(
+        rms_x_um < 85.0 && rms_y_um < 40.0 && rms_e_um < 15.0,
+        "expected tight 28.57kHz closed-loop tracking on real stepcompress streams: rms_x={rms_x_um:.2}um rms_y={rms_y_um:.2}um rms_e={rms_e_um:.2}um"
+    );
+    assert!(
+        servo_x.tracking_error_um().abs() < 4.0
+            && servo_y.tracking_error_um().abs() < 4.0
+            && servo_e.tracking_error_um().abs() < 3.0,
+        "final settled rotor errors must be <4um: x={:.2}um y={:.2}um e={:.2}um",
+        servo_x.tracking_error_um(),
+        servo_y.tracking_error_um(),
+        servo_e.tracking_error_um()
     );
 }

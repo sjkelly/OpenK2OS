@@ -38,12 +38,14 @@ use k2chelper::{
 use k2fast::arcs::{k2fast_plan_arc, K2FAST_ARC_PLANE_XY, K2FAST_ARC_PLANE_XZ, K2FAST_ARC_PLANE_YZ};
 use k2fast::engine::{
     k2fast_engine_configure, k2fast_engine_create, k2fast_engine_destroy,
-    k2fast_engine_flow_cap_stats, k2fast_engine_flush_to_trapq, k2fast_engine_get_flow_droop,
+    k2fast_engine_flow_cap_stats, k2fast_engine_flush_to_trapq,
+    k2fast_engine_foc_envelope_stats, k2fast_engine_get_flow_droop,
     k2fast_engine_get_state, k2fast_engine_pending_ring_flow_mm, k2fast_engine_pending_ring_time,
     k2fast_engine_process_block, k2fast_engine_push_gcode_move, k2fast_engine_push_toolhead_move,
     k2fast_engine_reset_flow_cap_stats, k2fast_engine_reset_queue, k2fast_engine_set_flow_droop,
-    k2fast_engine_set_flush_time, k2fast_engine_set_mesh, k2fast_engine_set_objects,
-    k2fast_engine_set_state, k2fast_engine_set_z_taper, K2FastBlockResult, K2FastEngine,
+    k2fast_engine_set_flush_time, k2fast_engine_set_foc_envelope, k2fast_engine_set_mesh,
+    k2fast_engine_set_objects, k2fast_engine_set_state, k2fast_engine_set_z_taper,
+    K2FastBlockResult, K2FastEngine,
     K2FastEngineConfig, K2FastSyncState, K2TrapqSeg, TrapqAppendFn, TrapqAppendSegsFn,
     K2FAST_LOOKAHEAD_FLUSH_TIME, K2FAST_MODAL_ALL,
 };
@@ -1369,6 +1371,27 @@ impl Default for ZKinematicsTaperConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct FocKinematicsEnvelopeConfig {
+    pub enabled: bool,
+    pub vbus_v: f64,
+    pub eff_mass_kg: f64,
+    pub orth_boost_max: f64,
+    pub headroom_ratio: f64,
+}
+
+impl Default for FocKinematicsEnvelopeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            vbus_v: 24.5,
+            eff_mass_kg: 0.65,
+            orth_boost_max: 1.0,
+            headroom_ratio: 0.76,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ToolheadConfig {
     pub kinematics: KinematicsKind,
@@ -1383,6 +1406,7 @@ pub struct ToolheadConfig {
     pub limits_min: [f64; 3],
     pub limits_max: [f64; 3],
     pub z_taper: ZKinematicsTaperConfig,
+    pub foc_envelope: FocKinematicsEnvelopeConfig,
 }
 
 impl Default for ToolheadConfig {
@@ -1400,6 +1424,7 @@ impl Default for ToolheadConfig {
             limits_min: [-10.0, -6.2, -10.0],
             limits_max: [352.5, 400.0, 360.0],
             z_taper: ZKinematicsTaperConfig::default(),
+            foc_envelope: FocKinematicsEnvelopeConfig::default(),
         }
     }
 }
@@ -1877,6 +1902,15 @@ impl Toolhead {
             zt.min_jerk_scale,
             zt.min_scv_scale,
         );
+        let fe = self.cfg.foc_envelope;
+        k2fast_engine_set_foc_envelope(
+            self.engine,
+            (fe.enabled && self.cfg.kinematics == KinematicsKind::CoreXY) as i32,
+            fe.vbus_v,
+            fe.eff_mass_kg,
+            fe.orth_boost_max,
+            fe.headroom_ratio,
+        );
         if !self.engine.is_null() {
             let mut st = self.get_engine_state();
             st.th_max_velocity = self.cfg.max_velocity;
@@ -2155,6 +2189,10 @@ impl Toolhead {
 
     pub fn flow_droop(&self) -> f64 {
         k2fast_engine_get_flow_droop(self.engine)
+    }
+
+    pub fn foc_envelope_stats(&self) -> (bool, u64, f64) {
+        k2fast_engine_foc_envelope_stats(self.engine)
     }
 
     pub fn load_bed_mesh_profile(&mut self, profile: BedMeshProfile) -> Result<(), McuError> {

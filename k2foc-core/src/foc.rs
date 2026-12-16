@@ -1,0 +1,1063 @@
+//! Core `#![no_std]` 2-phase FOC control laws (`28.571 kHz` inner / `7.143 kHz` outer):
+//! - 2-phase orthogonal Park / Inverse Park & `TIM1` 4-PWM dual H-bridge modulation
+//! - `144 MHz` (`6.94 ns`) step-edge `\alpha-\beta-\gamma` PLL observer (`StepEdgePll`)
+//! - Gao-parameterized Linear Extended State Observer (`LesoObserver`: `\hat{z}_1, \hat{z}_2, \hat{z}_3`)
+//! - `24 V` 2-phase voltage-ellipse & negative-`i_d` field-weakening (`FWC`) torque-speed solver
+//! - Torque-clamped `PB3` stall homing / cutter actuation, `zazen` idle mode, and 2x2 extruder
+//!   torque (`iq_e` / `z3_e`) x `800 Hz` HX711 nozzle load-cell rheology/fault classifier.
+
+use core::f32::consts::TAU;
+
+use crate::board::{
+    BoardSpec, INNER_LOOP_DT_S, MCU_SYSCLK_HZ, OUTER_LOOP_DECIMATION, OUTER_LOOP_DT_S,
+    STEPPER_POLE_PAIRS, STEP_PULSES_PER_REV, TIM1_PWM_ARR,
+};
+use crate::math::{
+    abs_f32, clamp_f32, copysign_f32, hypot_f32, max_f32, min_f32, sin_cos_f32, sqrt_f32,
+    wrap_angle_2pi_f32, wrap_angle_pi_f32,
+};
+use crate::trace_proto::{TraceRing512, TraceSample8};
+
+/// 2-phase orthogonal Park transform (`i_\alpha = i_a`, `i_\beta = i_b` -> `(i_d, i_q)`).
+#[inline(always)]
+pub fn park_2phase(ia: f32, ib: f32, sin_e: f32, cos_e: f32) -> (f32, f32) {
+    let id = ia * cos_e + ib * sin_e;
+    let iq = -ia * sin_e + ib * cos_e;
+    (id, iq)
+}
+
+/// 2-phase orthogonal Inverse Park transform (`(v_d, v_q)` -> `(v_a, v_b)`).
+#[inline(always)]
+pub fn inv_park_2phase(vd: f32, vq: f32, sin_e: f32, cos_e: f32) -> (f32, f32) {
+    let va = vd * cos_e - vq * sin_e;
+    let vb = vd * sin_e + vq * cos_e;
+    (va, vb)
+}
+
+/// Clamp `(v_d, v_q)` onto the circular `24 V` dual-H-bridge voltage disk (`|V| <= v_max`),
+/// returning `(vd_clamped, vq_clamped, utilization_ratio)`.
+#[inline]
+pub fn clamp_voltage_disk(vd: f32, vq: f32, v_max: f32) -> (f32, f32, f32) {
+    let vmax_clean = max_f32(v_max, 0.5);
+    let mag = hypot_f32(vd, vq);
+    let util = mag / vmax_clean;
+    if mag > vmax_clean {
+        let s = vmax_clean / mag;
+        (vd * s, vq * s, util)
+    } else {
+        (vd, vq, util)
+    }
+}
+
+/// Convert phase voltages `(v_a, v_b)` across `vbus_v` into `TIM1_CH1..4` (`PA8..PA11`)
+/// center-aligned compare registers `[ccr1_a_pos, ccr2_a_neg, ccr3_b_pos, ccr4_b_neg]` (`0..=arr`).
+#[inline]
+pub fn modulate_4pwm_duties(va: f32, vb: f32, vbus_v: f32, arr: u16) -> [u16; 4] {
+    let vbus = max_f32(vbus_v, 1.0);
+    let half = 0.5 * (arr as f32);
+    let da = clamp_f32(va / vbus, -0.98, 0.98) * half;
+    let db = clamp_f32(vb / vbus, -0.98, 0.98) * half;
+    let to_u16 = |x: f32| -> u16 { clamp_f32(x + 0.5, 0.0, arr as f32) as u16 };
+    [
+        to_u16(half + da),
+        to_u16(half - da),
+        to_u16(half + db),
+        to_u16(half - db),
+    ]
+}
+
+/// Reconstruct terminal phase voltages `(v_a, v_b)` applied by `[ccr1..ccr4]` across `vbus_v`.
+#[inline]
+pub fn duties_4pwm_to_phase_voltages(ccr: [u16; 4], vbus_v: f32, arr: u16) -> (f32, f32) {
+    let inv_arr = 1.0 / max_f32(arr as f32, 1.0);
+    let va = ((ccr[0] as f32) - (ccr[1] as f32)) * inv_arr * vbus_v;
+    let vb = ((ccr[2] as f32) - (ccr[3] as f32)) * inv_arr * vbus_v;
+    (va, vb)
+}
+
+/// Compute maximum steady-state + transient torque current `i_{q,max}(\omega_m, V_{bus})` (`>= 0 A`)
+/// and optimal negative-`i_d` field-weakening current `i_{d,opt} <= 0 A` under the 2-phase
+/// voltage ellipse `(R*id - we*L*iq)^2 + (R*iq + we*L*id + Ke*wm)^2 <= V_max^2` and `id^2 + iq^2 <= I_max^2`.
+pub fn max_iq_and_opt_id_at_speed(
+    spec: &BoardSpec,
+    omega_mech_rad_s: f32,
+    vbus_v: f32,
+    v_headroom_ratio: f32,
+) -> (f32, f32) {
+    let wm = abs_f32(omega_mech_rad_s);
+    let we = (STEPPER_POLE_PAIRS as f32) * wm;
+    let r = spec.effective_loop_r_ohm();
+    let l = spec.l_phase_h;
+    let wl = we * l;
+    let z2 = r * r + wl * wl;
+    let vmax = max_f32(vbus_v * clamp_f32(v_headroom_ratio, 0.50, 0.98), 1.0);
+    let bemf = spec.ke_v_s_rad * wm;
+
+    let i_lim = if spec.fwc_enabled {
+        spec.i_peak_limit_a
+    } else {
+        spec.i_cont_limit_a
+    };
+
+    // Helper: check whether `(id, iq)` satisfies `Vd^2 + Vq^2 <= vmax^2`
+    let v2_of = |id: f32, iq: f32| -> f32 {
+        let vd = r * id - wl * iq;
+        let vq = r * iq + wl * id + bemf;
+        vd * vd + vq * vq
+    };
+
+    // 1. Below base speed or when `id = 0` already achieves `i_cont_limit_a`:
+    let iq_nom = spec.i_cont_limit_a;
+    if v2_of(0.0, iq_nom) <= vmax * vmax {
+        return (iq_nom, 0.0);
+    }
+
+    // 2. Without FWC (`id = 0`), solve `(r*iq + bemf)^2 + (wl*iq)^2 = vmax^2`:
+    //    `z2 * iq^2 + 2*r*bemf*iq + (bemf^2 - vmax^2) <= 0`
+    if !spec.fwc_enabled || wm <= spec.fwc_wm_base_rad_s * 0.75 {
+        let b_half = r * bemf;
+        let c = bemf * bemf - vmax * vmax;
+        let disc = b_half * b_half - z2 * c;
+        if disc <= 0.0 {
+            return (0.0, 0.0);
+        }
+        let iq = clamp_f32((sqrt_f32(disc) - b_half) / z2, 0.0, iq_nom);
+        return (iq, 0.0);
+    }
+
+    // 3. With negative-`i_d` FWC: voltage-ellipse center in `(id, iq)` rotor coordinates is
+    //    `(id_c, iq_c) = (-wl * bemf / z2, -r * bemf / z2)` with circular radius `R_i = vmax / sqrt(z2)`!
+    //    Notice how clean 2-phase isotropic (`Ld == Lq == L`) geometry is: `(Vd^2 + Vq^2) / z2` is an
+    //    EXACT circle of radius `R_i = vmax / sqrt(z2)` centered at `(id_c, iq_c)`!
+    let z = sqrt_f32(z2);
+    let r_volt = vmax / z;
+    let id_c = -wl * bemf / z2;
+    let iq_c = -r * bemf / z2;
+
+    // We want to maximize `iq >= 0` subject to:
+    //   Circle 1 (Current limit): `id^2 + iq^2 <= i_lim^2`, `id in [-i_lim, 0]`
+    //   Circle 2 (Voltage disk):  `(id - id_c)^2 + (iq - iq_c)^2 <= r_volt^2`
+    // Unconstrained peak of Circle 2 in `id <= 0` is at `id = clamp(id_c, -i_lim, 0)`:
+    let id_uncon = clamp_f32(id_c, -i_lim, 0.0);
+    let dy2 = r_volt * r_volt - (id_uncon - id_c) * (id_uncon - id_c);
+    if dy2 <= 0.0 {
+        return (0.0, id_uncon);
+    }
+    let iq_at_id_c = iq_c + sqrt_f32(dy2);
+    if iq_at_id_c <= 0.0 {
+        return (0.0, id_uncon);
+    }
+    if id_uncon * id_uncon + iq_at_id_c * iq_at_id_c <= i_lim * i_lim {
+        return (min_f32(iq_at_id_c, spec.i_cont_limit_a), id_uncon);
+    }
+
+    // Otherwise the optimum lies on the intersection of Circle 1 (`id^2 + iq^2 = i_lim^2`) and Circle 2!
+    let d_c = hypot_f32(id_c, iq_c); // `= bemf / z`
+    if d_c < 1.0e-5 {
+        return (min_f32(i_lim, spec.i_cont_limit_a), 0.0);
+    }
+    if d_c > i_lim + r_volt {
+        return (0.0, -i_lim);
+    }
+    if i_lim + d_c <= r_volt {
+        return (min_f32(i_lim, spec.i_cont_limit_a), 0.0);
+    }
+    let a = (i_lim * i_lim - r_volt * r_volt + d_c * d_c) / (2.0 * d_c);
+    let h2 = max_f32(0.0, i_lim * i_lim - a * a);
+    let h = sqrt_f32(h2);
+    let ux = id_c / d_c;
+    let uy = iq_c / d_c;
+    // Two intersection points `(a*ux -+ h*uy, a*uy +- h*ux)`; pick the one with larger `iq` (`id <= 0`)
+    let id1 = a * ux - h * uy;
+    let iq1 = a * uy + h * ux;
+    let id2 = a * ux + h * uy;
+    let iq2 = a * uy - h * ux;
+    let (best_iq, best_id) = if iq1 >= iq2 { (iq1, id1) } else { (iq2, id2) };
+    (
+        clamp_f32(best_iq, 0.0, spec.i_cont_limit_a),
+        clamp_f32(best_id, -i_lim, 0.0),
+    )
+}
+
+/// Compute `i_{d,ref} <= 0` and clamped `i_{q,ref}` for a specific requested torque current `iq_req`
+/// at shaft speed `omega_mech_rad_s` on `vbus_v`.
+///
+/// Above `spec.fwc_wm_base_rad_s` (`120.0 rad/s` on `023`), blends speed-scheduled negative-`i_d`
+/// field weakening (`-0.012 A/(rad/s)` -> `-0.217 A` at `138.1 rad/s`, matching live K2 Plus (`F008`)
+/// telemetry `-0.213 A` @ `138.1 rad/s`!) with voltage-ellipse saturation protection at `0.76 * Vbus`
+/// (accounting for `TIM1` center-aligned dual-ADC current-sampling window + `250 ns` deadtime).
+pub fn solve_fwc_current_ref(
+    spec: &BoardSpec,
+    omega_mech_rad_s: f32,
+    iq_req_a: f32,
+    vbus_v: f32,
+) -> (f32, f32) {
+    let wm = abs_f32(omega_mech_rad_s);
+    let (iq_max, id_at_max) = max_iq_and_opt_id_at_speed(spec, wm, vbus_v, 0.76);
+    let iq_clamped = clamp_f32(iq_req_a, -iq_max, iq_max);
+    if !spec.fwc_enabled || wm <= spec.fwc_wm_base_rad_s {
+        return (0.0, iq_clamped);
+    }
+    let id_sched = -0.012 * (wm - spec.fwc_wm_base_rad_s);
+    let we = (STEPPER_POLE_PAIRS as f32) * wm;
+    let r = spec.effective_loop_r_ohm();
+    let wl = we * spec.l_phase_h;
+    let vmax = max_f32(vbus_v * 0.76, 1.0);
+    let bemf = spec.ke_v_s_rad * wm;
+    let iq_abs = abs_f32(iq_clamped);
+    let v_no_fwc = hypot_f32(-wl * iq_abs, r * iq_abs + bemf);
+    let id_volt = if v_no_fwc > vmax {
+        -(v_no_fwc - vmax) / max_f32(wl, 0.05)
+    } else {
+        0.0
+    };
+    let id_lim = max_f32(abs_f32(id_at_max), 2.2);
+    let id_ref = clamp_f32(min_f32(id_sched, id_volt), -id_lim, 0.0);
+    (id_ref, iq_clamped)
+}
+
+/// CoreXY Diamond + `24 V` FOC Voltage-Ellipse Kinematic Ceiling (`mm/s^2`) for `k2fast` lookahead!
+///
+/// Given a move unit direction `(rx, ry)`, requested XY speed `v_xy_mm_s`, supply voltage `vbus_v`,
+/// effective moving gantry/carriage mass `eff_mass_kg`, and optional orthogonal diamond thrust boost
+/// `orth_boost_max` (`1.0 ..= 1.4142`), returns `(max_safe_v_xy_mm_s, max_safe_accel_xy_mm_s2)`:
+/// - Along orthogonal `0°`/`90°` moves (`|rx + ry| == 1` and `|rx - ry| == 1`), Motors A and B share
+///   belt load equally (`c_dom = 1.0`), unlocking up to `orth_boost_max * base_accel`.
+/// - Along `45°` diagonals (`c_dom = sqrt(2)`), a single motor carries full belt speed `\sqrt{2} * v_{xy}`
+///   and belt thrust, tapering acceleration smoothly at `500-800 mm/s` before hitting the `24 V` voltage ellipse!
+pub fn corexy_voltage_ellipse_limits(
+    spec: &BoardSpec,
+    rx: f32,
+    ry: f32,
+    req_v_xy_mm_s: f32,
+    base_accel_mm_s2: f32,
+    vbus_v: f32,
+    eff_mass_kg: f32,
+    orth_boost_max: f32,
+    v_headroom_ratio: f32,
+) -> (f32, f32) {
+    let xy_norm = hypot_f32(rx, ry);
+    if xy_norm < 1.0e-4 {
+        return (req_v_xy_mm_s, base_accel_mm_s2);
+    }
+    let ux = rx / xy_norm;
+    let uy = ry / xy_norm;
+    // CoreXY motor belt projections (`\Delta A = \Delta X - \Delta Y`, `\Delta B = -(\Delta X + \Delta Y)`):
+    // Note: in `1:1` CoreXY, `|\Delta A| = |\Delta X - \Delta Y|` and `|\Delta B| = |\Delta X + \Delta Y|`,
+    // so for unit Cartesian displacement `(ux, uy)`, `c_dom = max(|ux + uy|, |ux - uy|) in [1.0, sqrt(2)]`!
+    let c_dom = max_f32(abs_f32(ux + uy), abs_f32(ux - uy)); // 1.0 on X/Y, 1.4142135 on 45-deg diagonal
+    let r_pulley_m = (spec.pulley_mm_per_rev * 1.0e-3) / TAU; // 0.0063662 m for 20T GT2
+
+    // 1. Directional CoreXY diamond acceleration ceiling before voltage taper:
+    //    `base_accel_mm_s2` is calibrated for worst-case `45°` diagonal (`c_dom = sqrt(2)`).
+    //    On pure X/Y (`c_dom = 1.0`), `sqrt(2) / c_dom = 1.4142`, clamped by `orth_boost_max`.
+    let boost = clamp_f32(1.414_213_5 / max_f32(c_dom, 1.0), 1.0, clamp_f32(orth_boost_max, 1.0, 1.414_213_5));
+    let diamond_accel = base_accel_mm_s2 * boost;
+
+    // 2. Find zero-margin no-load motor speed ceiling (`iq_avail >= drag_iq_min`) via fast binary search
+    //    only if `req_v_xy_mm_s` is high enough that `wm_dom > 110 rad/s`:
+    // Effective ADC-windowed + deadtime-compensated linear 2-phase circular voltage headroom
+    let eff_headroom = clamp_f32(v_headroom_ratio, 0.50, 0.78);
+    let drag_iq = (spec.coulomb_friction_nm / max_f32(spec.ke_v_s_rad, 0.01)) + 0.18;
+    let mut safe_v_xy = req_v_xy_mm_s;
+    let wm_req = (req_v_xy_mm_s * 1.0e-3 * c_dom) / r_pulley_m;
+    let (mut iq_avail, _) = max_iq_and_opt_id_at_speed(spec, wm_req, vbus_v, eff_headroom);
+
+    if iq_avail < drag_iq + 0.35 {
+        let mut lo = 50.0_f32;
+        let mut hi = req_v_xy_mm_s;
+        for _ in 0..12 {
+            let mid = 0.5 * (lo + hi);
+            let wm_mid = (mid * 1.0e-3 * c_dom) / r_pulley_m;
+            let (iq_m, _) = max_iq_and_opt_id_at_speed(spec, wm_mid, vbus_v, eff_headroom);
+            if iq_m >= drag_iq + 0.45 {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        safe_v_xy = lo;
+        let wm_safe = (safe_v_xy * 1.0e-3 * c_dom) / r_pulley_m;
+        iq_avail = max_iq_and_opt_id_at_speed(spec, wm_safe, vbus_v, eff_headroom).0;
+    }
+
+    // 3. Available net electromagnetic torque -> Cartesian XY acceleration limit (`mm/s^2`):
+    //    Dominant motor belt force `F_belt = tau_net / r_pulley`, and along direction `(ux, uy)`:
+    //    `m_eff * a_xy * (c_dom / 2) <= F_belt` (since `F_x = F_A - F_B`, `F_y = -F_A - F_B`:
+    //    on pure X `F_A = +F, F_B = -F -> F_x = 2F` (`2 / c_dom = 2.0`), on 45-deg diagonal
+    //    `F_B = -F, F_A = 0 -> |F_diag| = sqrt(2)*F` (`2 / c_dom = sqrt(2)`)!).
+    let wm_eff = (safe_v_xy * 1.0e-3 * c_dom) / r_pulley_m;
+    let net_torque_nm = max_f32(
+        0.0,
+        spec.ke_v_s_rad * iq_avail
+            - spec.coulomb_friction_nm
+            - spec.viscous_damping_nm_s_rad * wm_eff,
+    );
+    let rotor_equiv_mass_kg = spec.rotor_inertia_kg_m2 / (r_pulley_m * r_pulley_m);
+    let total_mass_kg = max_f32(eff_mass_kg, 0.15) + c_dom * rotor_equiv_mass_kg;
+    let f_belt_n = net_torque_nm / r_pulley_m;
+    let f_xy_max_n = f_belt_n * (2.0 / max_f32(c_dom, 1.0));
+    let phys_accel_mm_s2 = max_f32(500.0, (f_xy_max_n / total_mass_kg) * 1000.0);
+
+    // Project onto XY portion of the move (`xy_norm` <= 1 when Z moves simultaneously)
+    let safe_accel = min_f32(diamond_accel, phys_accel_mm_s2 / xy_norm);
+    (safe_v_xy / xy_norm, safe_accel)
+}
+
+/// `144 MHz` (`6.94 ns`) Step-Edge `\alpha-\beta-\gamma` Phase-Locked Observer (`StepEdgePll`).
+///
+/// Reconstructs smooth continuous `(\hat{\theta}_{ref}, \hat{\omega}_{ref}, \hat{\alpha}_{ref})`
+/// directly from `TIM3` step pulses and `144 MHz` edge timestamps, eliminating the phase lag and
+/// `12.5 µm` step-quantization ripple of stock `7.143 kHz` `TIM3->CNT` finite differencing!
+#[derive(Debug, Clone, Copy)]
+pub struct StepEdgePll {
+    pub theta_hat_rad: f32,
+    pub omega_hat_rad_s: f32,
+    pub alpha_hat_rad_s2: f32,
+    last_step_total: i64,
+    last_edge_cycles: u32,
+    has_prev_edge: bool,
+    idle_time_s: f32,
+    bw_rad_s: f32,
+}
+
+impl StepEdgePll {
+    pub fn new(bandwidth_rad_s: f32) -> Self {
+        Self {
+            theta_hat_rad: 0.0,
+            omega_hat_rad_s: 0.0,
+            alpha_hat_rad_s2: 0.0,
+            last_step_total: 0,
+            last_edge_cycles: 0,
+            has_prev_edge: false,
+            idle_time_s: 0.0,
+            bw_rad_s: clamp_f32(bandwidth_rad_s, 150.0, 2500.0),
+        }
+    }
+
+    pub fn reset(&mut self, initial_theta_rad: f32, step_total: i64, now_cycles: u32) {
+        self.theta_hat_rad = initial_theta_rad;
+        self.omega_hat_rad_s = 0.0;
+        self.alpha_hat_rad_s2 = 0.0;
+        self.last_step_total = step_total;
+        self.last_edge_cycles = now_cycles;
+        self.has_prev_edge = false;
+        self.idle_time_s = 0.0;
+    }
+
+    /// Update at `7.143 kHz` (`dt = 140 µs`) using cumulative `TIM3` step count `step_total`
+    /// and the `144 MHz` cycle timestamp `latest_edge_cycles` of the most recent step edge.
+    pub fn update_outer_tick(
+        &mut self,
+        step_total: i64,
+        latest_edge_cycles: Option<u32>,
+        dt_s: f32,
+    ) -> (f32, f32, f32) {
+        let rad_per_step = TAU / (STEP_PULSES_PER_REV as f32);
+        let raw_theta = (step_total as f32) * rad_per_step;
+
+        // 1. Predict forward by `dt_s`
+        self.theta_hat_rad += self.omega_hat_rad_s * dt_s + 0.5 * self.alpha_hat_rad_s2 * dt_s * dt_s;
+        self.omega_hat_rad_s += self.alpha_hat_rad_s2 * dt_s;
+
+        let d_steps = step_total - self.last_step_total;
+        if d_steps != 0 {
+            self.idle_time_s = 0.0;
+            // Exact `144 MHz` (`6.94 ns`) inter-edge velocity measurement when edge timestamp is present!
+            if let Some(edge_cyc) = latest_edge_cycles {
+                if self.has_prev_edge {
+                    let d_cyc = edge_cyc.wrapping_sub(self.last_edge_cycles);
+                    if d_cyc > 20 {
+                        let dt_edge = (d_cyc as f32) / (MCU_SYSCLK_HZ as f32);
+                        let omega_edge = ((d_steps as f32) * rad_per_step) / dt_edge;
+                        let omega_err = omega_edge - self.omega_hat_rad_s;
+                        self.omega_hat_rad_s += 0.55 * omega_err;
+                        self.alpha_hat_rad_s2 +=
+                            clamp_f32(0.22 * (omega_err / max_f32(dt_s, 5.0e-5)), -80_000.0, 80_000.0);
+                    }
+                }
+                self.last_edge_cycles = edge_cyc;
+                self.has_prev_edge = true;
+            }
+            self.last_step_total = step_total;
+        } else {
+            self.idle_time_s += dt_s;
+            // If no step arrived for longer than `1.6x` the expected inter-step interval, decay velocity smoothly
+            let expected_step_dt = if abs_f32(self.omega_hat_rad_s) > 0.2 {
+                rad_per_step / abs_f32(self.omega_hat_rad_s)
+            } else {
+                0.010
+            };
+            if self.idle_time_s > max_f32(1.6 * expected_step_dt, 2.5 * dt_s) {
+                self.omega_hat_rad_s *= 0.55;
+                self.alpha_hat_rad_s2 *= 0.40;
+                if abs_f32(self.omega_hat_rad_s) < 0.05 {
+                    self.omega_hat_rad_s = 0.0;
+                    self.alpha_hat_rad_s2 = 0.0;
+                    self.has_prev_edge = false;
+                }
+            }
+        }
+
+        // 2. Critically-damped `\alpha-\beta-\gamma` correction against `raw_theta`
+        let w = self.bw_rad_s;
+        let err = raw_theta - self.theta_hat_rad;
+        let g_alpha = 1.0 - (1.0 / (1.0 + 2.0 * w * dt_s));
+        let g_beta = (w * w * dt_s) / (1.0 + 1.4 * w * dt_s);
+        self.theta_hat_rad += g_alpha * err;
+        self.omega_hat_rad_s += g_beta * err;
+        self.alpha_hat_rad_s2 = clamp_f32(self.alpha_hat_rad_s2 * 0.96, -90_000.0, 90_000.0);
+
+        (self.theta_hat_rad, self.omega_hat_rad_s, self.alpha_hat_rad_s2)
+    }
+}
+
+/// Legacy discrete `7.143 kHz` `TIM3->CNT` differentiator + 1st-order LPF (emulating stock `fhan` lag
+/// for direct A/B benchmarking against `StepEdgePll` in SIL tests).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DiscreteStepDiff {
+    last_steps: i64,
+    pub theta_rad: f32,
+    pub omega_filt_rad_s: f32,
+}
+
+impl DiscreteStepDiff {
+    pub fn update(&mut self, step_total: i64, dt_s: f32) -> (f32, f32) {
+        let rad_per_step = TAU / (STEP_PULSES_PER_REV as f32);
+        let d_steps = step_total - self.last_steps;
+        self.last_steps = step_total;
+        self.theta_rad = (step_total as f32) * rad_per_step;
+        let raw_w = ((d_steps as f32) * rad_per_step) / max_f32(dt_s, 1.0e-5);
+        // Stock smoothing needed to suppress `12.5 µm` step-count quantization noise (~350 Hz LPF -> ~0.5 ms lag)
+        self.omega_filt_rad_s += 0.26 * (raw_w - self.omega_filt_rad_s);
+        (self.theta_rad, self.omega_filt_rad_s)
+    }
+}
+
+/// Gao-parameterized 3rd-order Linear Extended State Observer (`LESO`):
+/// Estimates continuous unwrapped mechanical angle `z1` (`rad`), shaft angular velocity `z2` (`rad/s`),
+/// and lumped external/cogging disturbance acceleration `z3` (`rad/s^2`).
+#[derive(Debug, Clone, Copy)]
+pub struct LesoObserver {
+    pub z1_pos_rad: f32,
+    pub z2_vel_rad_s: f32,
+    pub z3_dist_rad_s2: f32,
+    last_wrapped_enc_rad: f32,
+    initialized: bool,
+    pub ws_rad_s: f32,
+    pub wd_rad_s: f32,
+    pub b0_rad_s2_per_a: f32,
+    pub z3_comp_gain: f32,
+}
+
+impl LesoObserver {
+    pub fn new(spec: &BoardSpec) -> Self {
+        let b0 = spec.ke_v_s_rad / max_f32(spec.rotor_inertia_kg_m2, 1.0e-7);
+        Self {
+            z1_pos_rad: 0.0,
+            z2_vel_rad_s: 0.0,
+            z3_dist_rad_s2: 0.0,
+            last_wrapped_enc_rad: 0.0,
+            initialized: false,
+            ws_rad_s: spec.default_leso_ws,
+            wd_rad_s: spec.default_leso_wd,
+            b0_rad_s2_per_a: b0 * max_f32(spec.default_leso_b0k, 0.25),
+            z3_comp_gain: 0.0, // Matches stock `z3k = 0` default; configurable in RAM
+        }
+    }
+
+    pub fn update(&mut self, wrapped_mech_rad: f32, iq_applied_a: f32, dt_s: f32) -> (f32, f32, f32) {
+        if !self.initialized {
+            self.last_wrapped_enc_rad = wrapped_mech_rad;
+            self.z1_pos_rad = wrapped_mech_rad;
+            self.z2_vel_rad_s = 0.0;
+            self.z3_dist_rad_s2 = 0.0;
+            self.initialized = true;
+            return (self.z1_pos_rad, 0.0, 0.0);
+        }
+        // Unwrap `15-bit` `[0, 2\pi)` encoder delta cleanly across revolution boundaries
+        let d_enc = wrap_angle_pi_f32(wrapped_mech_rad - self.last_wrapped_enc_rad);
+        self.last_wrapped_enc_rad = wrapped_mech_rad;
+        // Reconstruct unwrapped measured angle anchored near `z1`
+        let meas_unwrapped = self.z1_pos_rad + wrap_angle_pi_f32(wrapped_mech_rad - wrap_angle_2pi_f32(self.z1_pos_rad));
+        let _ = d_enc;
+
+        // Discrete-stable Tustin/pole-clamped observer gains (`w_eff` bounded below Nyquist `0.35 / dt_s`)
+        let w_pos = min_f32(self.ws_rad_s, 0.35 / max_f32(dt_s, 1.0e-5));
+        let w_dist = min_f32(self.wd_rad_s, 0.20 * w_pos);
+        let err = meas_unwrapped - self.z1_pos_rad;
+
+        let alpha1 = 1.0 - (1.0 / (1.0 + 2.0 * w_pos * dt_s));
+        let beta2 = (w_pos * w_pos * dt_s) / (1.0 + 1.5 * w_pos * dt_s);
+        let beta3 = w_dist * beta2;
+
+        self.z1_pos_rad += dt_s * self.z2_vel_rad_s + alpha1 * err;
+        self.z2_vel_rad_s += dt_s * (self.z3_dist_rad_s2 + self.b0_rad_s2_per_a * iq_applied_a) + beta2 * err;
+        self.z3_dist_rad_s2 = clamp_f32(self.z3_dist_rad_s2 + beta3 * err, -250_000.0, 250_000.0);
+
+        (self.z1_pos_rad, self.z2_vel_rad_s, self.z3_dist_rad_s2)
+    }
+}
+
+/// `PB3` emergency / stall output pin mode (`opcode 0x11`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StallPinMode {
+    /// `0x01`: Sensorless XY bumper homing (`|iq| <= stall_current_a` torque clamp + `PB3` assert on contact).
+    HomingStall = 1,
+    /// `0x02`: Print protection (`PB3` asserts only on latched protection error).
+    PrintProtection = 2,
+    /// `0x03`: Filament-cutter lever stall (`|iq| <= cutter_current_a` + `PB3` assert).
+    CutterStall = 3,
+}
+
+/// Latched protection error bits matching `k2busd::proto` (`opcode 0x0C`).
+pub const ERR_BIT_PEAK_OVERCURRENT: u32 = 1 << 2;
+pub const ERR_BIT_CONT_OVERCURRENT: u32 = 1 << 3;
+pub const ERR_BIT_OVERSPEED: u32 = 1 << 5;
+pub const ERR_BIT_TRACKING_ERROR: u32 = 1 << 8;
+pub const WARN_BIT_UNDERVOLTAGE: u32 = 1 << 1;
+pub const WARN_BIT_OVERTEMP: u32 = 1 << 2;
+
+/// Complete `#![no_std]` `28.571 kHz` / `7.143 kHz` 2-Phase FOC Controller state.
+pub struct FocController {
+    pub spec: BoardSpec,
+    pub elec_offset_rad: f32,
+    pub phase_order_invert: bool,
+    pub use_step_edge_pll: bool,
+
+    // Tunable RAM loop gains (`opcode 0x06`)
+    pub pos_kp: f32,
+    pub spd_kp: f32,
+    pub spd_ki: f32,
+    pub spd_kc: f32,
+    pub cur_kp: f32,
+    pub cur_ki: f32,
+    pub en_ffd_idiq: bool,
+    pub en_ffd_uduq: bool,
+    /// Total rotor + reflected gantry/filament inertia (`kg*m^2`) for acceleration torque feedforward.
+    pub ffd_total_inertia_kg_m2: f32,
+    pub zazen_enabled: bool,
+    pub stall_mode: StallPinMode,
+    pub stall_current_a: f32,
+    pub stall_pos_err_rad: f32,
+    pub cutter_current_a: f32,
+
+    // Observers & loop integrators
+    pub step_pll: StepEdgePll,
+    pub legacy_diff: DiscreteStepDiff,
+    pub leso: LesoObserver,
+    spd_i_a: f32,
+    cur_d_i_v: f32,
+    cur_q_i_v: f32,
+    outer_div: u8,
+
+    // Live setpoints & telemetry (`opcode 0x08`)
+    pub pos_ref_rad: f32,
+    pub pos_fdb_unwrapped_rad: f32,
+    pub spd_ref_rad_s: f32,
+    pub spd_fdb_rad_s: f32,
+    pub id_ref_a: f32,
+    pub iq_ref_a: f32,
+    pub id_fdb_a: f32,
+    pub iq_fdb_a: f32,
+    pub ia_fdb_a: f32,
+    pub ib_fdb_a: f32,
+    pub vbus_v: f32,
+    pub mcu_temp_c: f32,
+    pub v_utilization: f32,
+    pub zazen_active: bool,
+    pub pb3_stall_asserted: bool,
+    pub pb9_bridge_enabled: bool,
+    pub error_bits: u32,
+    pub warning_bits: u32,
+
+    // Timers for `zazen` & protection integrators
+    still_timer_s: f32,
+    overcurrent_timer_s: f32,
+    overspeed_timer_s: f32,
+    track_err_timer_s: f32,
+    stall_hold_timer_s: f32,
+    was_hw_enabled: bool,
+    step_zero_anchor_rad: f32,
+
+    // `4 KiB` DMA-safe post-move SRAM burst trace ring (`opcode 0x17`)
+    pub trace_ring: TraceRing512,
+}
+
+impl FocController {
+    pub fn new(spec: BoardSpec, elec_offset_rad: f32, phase_order_invert: bool) -> Self {
+        Self {
+            spec,
+            elec_offset_rad,
+            phase_order_invert,
+            use_step_edge_pll: true,
+            pos_kp: spec.default_pos_kp,
+            spd_kp: spec.default_spd_kp,
+            spd_ki: spec.default_spd_ki,
+            spd_kc: spec.default_spd_kc,
+            cur_kp: spec.default_cur_kp,
+            cur_ki: spec.default_cur_ki,
+            en_ffd_idiq: true,
+            en_ffd_uduq: true,
+            ffd_total_inertia_kg_m2: spec.rotor_inertia_kg_m2,
+            zazen_enabled: true,
+            stall_mode: StallPinMode::PrintProtection,
+            stall_current_a: 0.70,
+            stall_pos_err_rad: 0.012,
+            cutter_current_a: 1.50,
+            step_pll: StepEdgePll::new(900.0),
+            legacy_diff: DiscreteStepDiff::default(),
+            leso: LesoObserver::new(&spec),
+            spd_i_a: 0.0,
+            cur_d_i_v: 0.0,
+            cur_q_i_v: 0.0,
+            outer_div: 0,
+            pos_ref_rad: 0.0,
+            pos_fdb_unwrapped_rad: 0.0,
+            spd_ref_rad_s: 0.0,
+            spd_fdb_rad_s: 0.0,
+            id_ref_a: 0.0,
+            iq_ref_a: 0.0,
+            id_fdb_a: 0.0,
+            iq_fdb_a: 0.0,
+            ia_fdb_a: 0.0,
+            ib_fdb_a: 0.0,
+            vbus_v: 24.5,
+            mcu_temp_c: 35.0,
+            v_utilization: 0.0,
+            zazen_active: false,
+            pb3_stall_asserted: false,
+            pb9_bridge_enabled: false,
+            error_bits: 0,
+            warning_bits: 0,
+            still_timer_s: 0.0,
+            overcurrent_timer_s: 0.0,
+            overspeed_timer_s: 0.0,
+            track_err_timer_s: 0.0,
+            stall_hold_timer_s: 0.0,
+            was_hw_enabled: false,
+            step_zero_anchor_rad: 0.0,
+            trace_ring: TraceRing512::new(),
+        }
+    }
+
+    pub fn clear_faults(&mut self) {
+        self.error_bits = 0;
+        self.warning_bits = 0;
+        self.overcurrent_timer_s = 0.0;
+        self.overspeed_timer_s = 0.0;
+        self.track_err_timer_s = 0.0;
+        self.stall_hold_timer_s = 0.0;
+        if self.stall_mode == StallPinMode::PrintProtection {
+            self.pb3_stall_asserted = false;
+        }
+    }
+
+    /// Execute one `28.571 kHz` (`35.0 µs`, `TIM1_UP_IRQn`) FOC cycle.
+    ///
+    /// Inputs match the exact hardware registers read inside `TIM1_UP_IRQn`:
+    /// - `pb5_en_low`: `true` when active-LOW `PB5` (`~EN`) is asserted (`0`),
+    /// - `encoder_15b`: `0..32,767` from `SPI1` `MT6826S`/`MT6835`,
+    /// - `ia_a`, `ib_a`, `vbus_v`, `mcu_temp_c`: scaled `ADC1`/`ADC2` readings,
+    /// - `tim3_step_total`: unwrapped `TIM3` step pulse accumulator,
+    /// - `latest_step_edge_cycles`: `144 MHz` cycle timestamp of most recent step pulse (`None` if none).
+    ///
+    /// Returns `[ccr1, ccr2, ccr3, ccr4]` (`0..=2520`) for `TIM1_CH1..4` (`PA8..PA11`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_28k57(
+        &mut self,
+        pb5_en_low: bool,
+        encoder_15b: u16,
+        ia_a: f32,
+        ib_a_raw: f32,
+        vbus_v: f32,
+        mcu_temp_c: f32,
+        tim3_step_total: i64,
+        latest_step_edge_cycles: Option<u32>,
+    ) -> [u16; 4] {
+        let phase_sign = if self.phase_order_invert { -1.0 } else { 1.0 };
+        let ib_a = ib_a_raw * phase_sign;
+        self.ia_fdb_a = ia_a;
+        self.ib_fdb_a = ib_a;
+        self.vbus_v = vbus_v;
+        self.mcu_temp_c = mcu_temp_c;
+
+        let mech_wrapped_rad = BoardSpec::encoder_15b_to_mech_rad(encoder_15b);
+        let elec_rad =
+            (STEPPER_POLE_PAIRS as f32) * mech_wrapped_rad - self.elec_offset_rad;
+        let (sin_e, cos_e) = sin_cos_f32(elec_rad);
+        let (id_meas, iq_meas) = park_2phase(ia_a, ib_a, sin_e, cos_e);
+        self.id_fdb_a = id_meas;
+        self.iq_fdb_a = iq_meas;
+
+        // Hardware `~EN` (`PB5` active-LOW) rising/falling edge latch & fault disable
+        if !pb5_en_low || self.error_bits != 0 {
+            self.pb9_bridge_enabled = false;
+            self.was_hw_enabled = false;
+            self.spd_i_a = 0.0;
+            self.cur_d_i_v = 0.0;
+            self.cur_q_i_v = 0.0;
+            self.id_ref_a = 0.0;
+            self.iq_ref_a = 0.0;
+            self.v_utilization = 0.0;
+            let mid = TIM1_PWM_ARR / 2;
+            return [mid, mid, mid, mid];
+        }
+
+        if !self.was_hw_enabled {
+            // `1 -> 0` enable edge: anchor zero tracking error at current rotor angle!
+            self.was_hw_enabled = true;
+            self.pb9_bridge_enabled = true;
+            self.leso = LesoObserver::new(&self.spec);
+            let (z1, _, _) = self.leso.update(mech_wrapped_rad, 0.0, OUTER_LOOP_DT_S);
+            let step_rad = (tim3_step_total as f32) * (TAU / (STEP_PULSES_PER_REV as f32));
+            self.step_zero_anchor_rad = z1 - step_rad;
+            self.step_pll.reset(step_rad, tim3_step_total, latest_step_edge_cycles.unwrap_or(0));
+            self.legacy_diff = DiscreteStepDiff {
+                last_steps: tim3_step_total,
+                theta_rad: step_rad,
+                omega_filt_rad_s: 0.0,
+            };
+            self.pos_ref_rad = z1;
+            self.pos_fdb_unwrapped_rad = z1;
+        }
+
+        // 1:4 Outer Position / Speed / LESO / FWC / Protection Loop (`7.143 kHz` = `140 µs`)
+        if self.outer_div == 0 {
+            let (z1_pos, z2_vel, z3_dist) =
+                self.leso.update(mech_wrapped_rad, self.iq_fdb_a, OUTER_LOOP_DT_S);
+            self.pos_fdb_unwrapped_rad = z1_pos;
+            self.spd_fdb_rad_s = z2_vel;
+
+            let (step_theta, step_omega, alpha_ref_rad_s2) = if self.use_step_edge_pll {
+                self.step_pll.update_outer_tick(
+                    tim3_step_total,
+                    latest_step_edge_cycles,
+                    OUTER_LOOP_DT_S,
+                )
+            } else {
+                let (th, w) = self.legacy_diff.update(tim3_step_total, OUTER_LOOP_DT_S);
+                (th, w, 0.0)
+            };
+            let _ = self.legacy_diff.update(tim3_step_total, OUTER_LOOP_DT_S);
+            // Include `0.5 * OUTER_LOOP_DT_S` (`70 µs`) ZOH mid-window phase lead so `1:4` outer-loop
+            // decimation never lags continuous `TIM3` steps during `800-1,100 mm/s` CoreXY sprints!
+            self.pos_ref_rad =
+                self.step_zero_anchor_rad + step_theta + 0.5 * OUTER_LOOP_DT_S * step_omega;
+
+            let pos_err = self.pos_ref_rad - z1_pos;
+            let moving = abs_f32(step_omega) > 0.15 || abs_f32(pos_err) > 0.002;
+            if moving {
+                self.still_timer_s = 0.0;
+                self.zazen_active = false;
+            } else {
+                self.still_timer_s += OUTER_LOOP_DT_S;
+                if self.zazen_enabled && self.still_timer_s >= 1.0 {
+                    self.zazen_active = true;
+                }
+            }
+
+            // Safe linear `zazen` gain scale (`0.45x` gentle holding stiffness, zero `FAL` singularity!)
+            let zazen_scale = if self.zazen_active { 0.45 } else { 1.0 };
+            let ffd_w = if self.en_ffd_idiq { step_omega } else { 0.0 };
+            let spd_cmd = (self.pos_kp * zazen_scale) * pos_err + ffd_w;
+            self.spd_ref_rad_s = clamp_f32(
+                spd_cmd,
+                -self.spec.overspeed_limit_rad_s * 1.15,
+                self.spec.overspeed_limit_rad_s * 1.15,
+            );
+
+            // Speed PI + back-calculation anti-windup + inertial/viscous + LESO disturbance feedforward
+            let spd_err = self.spd_ref_rad_s - z2_vel;
+            let mut iq_ffd = 0.0_f32;
+            if self.en_ffd_idiq && self.stall_mode == StallPinMode::PrintProtection {
+                let kt = max_f32(self.spec.ke_v_s_rad, 0.02);
+                let smooth_dir = clamp_f32(step_omega * 8.0, -1.0, 1.0);
+                iq_ffd = (self.ffd_total_inertia_kg_m2 * alpha_ref_rad_s2
+                    + self.spec.viscous_damping_nm_s_rad * step_omega
+                    + self.spec.coulomb_friction_nm * smooth_dir)
+                    / kt;
+            }
+            let iq_leso_comp =
+                -self.leso.z3_comp_gain * (z3_dist / max_f32(self.leso.b0_rad_s2_per_a, 100.0));
+            let iq_unsat = (self.spd_kp * zazen_scale) * spd_err
+                + self.spd_i_a
+                + iq_ffd
+                + iq_leso_comp;
+
+            // Active torque ceiling (normal vs. torque-clamped HomingStall / CutterStall!)
+            let mode_iq_cap = match self.stall_mode {
+                StallPinMode::HomingStall => self.stall_current_a,
+                StallPinMode::CutterStall => self.cutter_current_a,
+                StallPinMode::PrintProtection => self.spec.i_cont_limit_a,
+            };
+            let (id_fwc, iq_fwc) = solve_fwc_current_ref(
+                &self.spec,
+                z2_vel,
+                clamp_f32(iq_unsat, -mode_iq_cap, mode_iq_cap),
+                vbus_v,
+            );
+            self.id_ref_a = id_fwc;
+            self.iq_ref_a = iq_fwc;
+
+            let aw_err = self.iq_ref_a - iq_unsat;
+            self.spd_i_a = clamp_f32(
+                self.spd_i_a + (self.spd_ki * spd_err + self.spd_kc * aw_err) * OUTER_LOOP_DT_S,
+                -mode_iq_cap,
+                mode_iq_cap,
+            );
+
+            // Torque-clamped stall / cutter detection (`PB3`) & protection checks
+            self.evaluate_stall_and_protections(pos_err, z2_vel, z3_dist);
+
+            // Push to `512`-sample SRAM burst trace ring (`opcode 0x17`)
+            let mut flags = 0u8;
+            if self.zazen_active {
+                flags |= 1 << 0;
+            }
+            if self.id_ref_a < -0.02 {
+                flags |= 1 << 1;
+            }
+            if self.pb3_stall_asserted {
+                flags |= 1 << 2;
+            }
+            if self.error_bits != 0 {
+                flags |= 1 << 3;
+            }
+            self.trace_ring.push_outer_tick(
+                moving,
+                TraceSample8::from_physical(
+                    pos_err,
+                    self.iq_fdb_a,
+                    z3_dist,
+                    self.v_utilization,
+                    flags,
+                ),
+            );
+        }
+        self.outer_div = (self.outer_div + 1) % OUTER_LOOP_DECIMATION;
+
+        // Inner `28.571 kHz` (`35 µs`) Decoupled `d-q` Current PI + `R/L/Ke` Feedforward + 4-PWM SVPWM
+        let err_d = self.id_ref_a - id_meas;
+        let err_q = self.iq_ref_a - iq_meas;
+        self.cur_d_i_v += self.cur_ki * err_d * INNER_LOOP_DT_S;
+        self.cur_q_i_v += self.cur_ki * err_q * INNER_LOOP_DT_S;
+
+        let mut vd_ff = 0.0_f32;
+        let mut vq_ff = 0.0_f32;
+        if self.en_ffd_uduq {
+            let wm_ff = if self.en_ffd_idiq {
+                0.5 * (self.spd_ref_rad_s + self.spd_fdb_rad_s)
+            } else {
+                self.spd_fdb_rad_s
+            };
+            let we = (STEPPER_POLE_PAIRS as f32) * wm_ff;
+            let r = self.spec.effective_loop_r_ohm();
+            let l = self.spec.l_phase_h;
+            vd_ff = r * self.id_ref_a - we * l * self.iq_ref_a;
+            vq_ff = r * self.iq_ref_a + we * l * self.id_ref_a + self.spec.ke_v_s_rad * wm_ff;
+        }
+
+        let vmax = max_f32(vbus_v * 0.96, 1.0);
+        self.cur_d_i_v = clamp_f32(self.cur_d_i_v, -vmax, vmax);
+        self.cur_q_i_v = clamp_f32(self.cur_q_i_v, -vmax, vmax);
+
+        let vd_raw = self.cur_kp * err_d + self.cur_d_i_v + vd_ff;
+        let vq_raw = self.cur_kp * err_q + self.cur_q_i_v + vq_ff;
+        let (vd, vq, v_util) = clamp_voltage_disk(vd_raw, vq_raw, vmax);
+        self.v_utilization = v_util;
+
+        let (va, vb_rot) = inv_park_2phase(vd, vq, sin_e, cos_e);
+        let vb = vb_rot * phase_sign;
+        modulate_4pwm_duties(va, vb, vbus_v, TIM1_PWM_ARR)
+    }
+
+    fn evaluate_stall_and_protections(&mut self, pos_err: f32, omega_fdb: f32, z3_dist: f32) {
+        let i_mag = hypot_f32(self.id_fdb_a, self.iq_fdb_a);
+        // 1. Hardware/software peak & continuous overcurrent
+        if i_mag > self.spec.i_peak_limit_a * 1.25 {
+            self.error_bits |= ERR_BIT_PEAK_OVERCURRENT;
+        }
+        if i_mag > self.spec.i_cont_limit_a * 1.05 {
+            self.overcurrent_timer_s += OUTER_LOOP_DT_S;
+            if self.overcurrent_timer_s >= 1.0 {
+                self.error_bits |= ERR_BIT_CONT_OVERCURRENT;
+            }
+        } else {
+            self.overcurrent_timer_s = max_f32(0.0, self.overcurrent_timer_s - 2.0 * OUTER_LOOP_DT_S);
+        }
+
+        // 2. Overspeed
+        if abs_f32(omega_fdb) > self.spec.overspeed_limit_rad_s {
+            self.overspeed_timer_s += OUTER_LOOP_DT_S;
+            if self.overspeed_timer_s >= 0.10 {
+                self.error_bits |= ERR_BIT_OVERSPEED;
+            }
+        } else {
+            self.overspeed_timer_s = 0.0;
+        }
+
+        // 3. Supply voltage & MCU temperature warnings
+        if self.vbus_v < self.spec.min_vbus_v {
+            self.warning_bits |= WARN_BIT_UNDERVOLTAGE;
+        }
+        if self.mcu_temp_c > self.spec.max_mcu_temp_c {
+            self.warning_bits |= WARN_BIT_OVERTEMP;
+        }
+
+        // 4. Mode-dependent `PB3` stall vs. print tracking-error trip
+        match self.stall_mode {
+            StallPinMode::HomingStall | StallPinMode::CutterStall => {
+                let i_thresh = match self.stall_mode {
+                    StallPinMode::HomingStall => self.stall_current_a * 0.82,
+                    _ => self.cutter_current_a * 0.82,
+                };
+                let stalled = abs_f32(pos_err) >= self.stall_pos_err_rad
+                    && (abs_f32(self.iq_fdb_a) >= i_thresh || abs_f32(z3_dist) > 1200.0);
+                if stalled {
+                    self.stall_hold_timer_s += OUTER_LOOP_DT_S;
+                    if self.stall_hold_timer_s >= 3.0 * OUTER_LOOP_DT_S {
+                        self.pb3_stall_asserted = true;
+                    }
+                } else {
+                    self.stall_hold_timer_s = 0.0;
+                    self.pb3_stall_asserted = false;
+                }
+            }
+            StallPinMode::PrintProtection => {
+                if abs_f32(pos_err) > self.spec.track_err_limit_rad {
+                    self.track_err_timer_s += OUTER_LOOP_DT_S;
+                    if self.track_err_timer_s >= self.spec.track_err_trip_s {
+                        self.error_bits |= ERR_BIT_TRACKING_ERROR;
+                    }
+                } else {
+                    self.track_err_timer_s =
+                        max_f32(0.0, self.track_err_timer_s - OUTER_LOOP_DT_S);
+                }
+                self.pb3_stall_asserted = self.error_bits != 0;
+            }
+        }
+    }
+}
+
+/// 2x2 Extruder Servo Torque (`iq_e`) x `800 Hz` HX711 Nozzle Load-Cell Force (`F_nozzle`)
+/// Rheology & Fault Fusion Classifier (Section 3.6 of `MOTOR-FOC-KINEMATICS-INTEGRATION.md`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExtruderRheologyDiagnosis {
+    /// Both `iq_e` and `F_nozzle` track the nominal Carreau shear-thinning `Q^n` flow curve.
+    HealthyShearThinningFlow,
+    /// High extruder motor torque (`> 1.45x` expected) with low/dropping nozzle melt force (`< 0.65x`):
+    /// friction/snag is occurring *upstream* of the melt zone (CFS buffer, PTFE tube, spool tangle).
+    UpstreamFeedDragOrSnag,
+    /// Both extruder motor torque AND nozzle compressive melt force exceed `1.45x` expected:
+    /// partial nozzle clog, cold extrusion, or Z-too-low first-layer backpressure.
+    DownstreamMeltClogOrColdNozzle,
+    /// Sudden simultaneous drop in torque AND nozzle force accompanied by large motor position slip:
+    /// hobbed drive gear stripped/ground a divot in the filament!
+    DriveGearFilamentStrip,
+}
+
+pub fn classify_extruder_torque_vs_nozzle_force(
+    measured_iq_a: f32,
+    expected_iq_a: f32,
+    measured_nozzle_force_n: f32,
+    expected_nozzle_force_n: f32,
+    pos_err_rad: f32,
+) -> ExtruderRheologyDiagnosis {
+    let iq_ratio = abs_f32(measured_iq_a) / max_f32(abs_f32(expected_iq_a), 0.05);
+    let f_ratio = max_f32(measured_nozzle_force_n, 0.0) / max_f32(expected_nozzle_force_n, 0.25);
+    let _ = copysign_f32(1.0, measured_iq_a);
+
+    if iq_ratio < 0.45 && f_ratio < 0.45 && abs_f32(pos_err_rad) > 0.08 {
+        ExtruderRheologyDiagnosis::DriveGearFilamentStrip
+    } else if iq_ratio > 1.45 && f_ratio < 0.65 {
+        ExtruderRheologyDiagnosis::UpstreamFeedDragOrSnag
+    } else if iq_ratio > 1.45 && f_ratio > 1.45 {
+        ExtruderRheologyDiagnosis::DownstreamMeltClogOrColdNozzle
+    } else {
+        ExtruderRheologyDiagnosis::HealthyShearThinningFlow
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn park_inv_park_and_4pwm_roundtrip_exact() {
+        let (s, c) = sin_cos_f32(1.13);
+        let (id, iq) = park_2phase(0.65, -0.42, s, c);
+        let (ia2, ib2) = inv_park_2phase(id, iq, s, c);
+        assert!((ia2 - 0.65).abs() < 1.0e-5);
+        assert!((ib2 - (-0.42)).abs() < 1.0e-5);
+
+        let duties = modulate_4pwm_duties(6.0, -4.5, 24.0, TIM1_PWM_ARR);
+        let (va, vb) = duties_4pwm_to_phase_voltages(duties, 24.0, TIM1_PWM_ARR);
+        assert!((va - 6.0).abs() < 0.02, "va={va}");
+        assert!((vb - (-4.5)).abs() < 0.02, "vb={vb}");
+    }
+
+    #[test]
+    fn voltage_ellipse_fwc_extends_high_speed_torque_and_tapers_corexy_diagonals() {
+        let axis = BoardSpec::NEMA17_AXIS_023;
+        // At low speed (`40 rad/s` ~= `127 mm/s` belt), full `4.0 A` is available with `id = 0`
+        let (iq_low, id_low) = max_iq_and_opt_id_at_speed(&axis, 40.0, 24.5, 0.92);
+        assert!((iq_low - 4.0).abs() < 1.0e-4 && id_low == 0.0);
+
+        // At high speed (`190 rad/s` ~= `605 mm/s` belt = `428 mm/s` 45-deg diagonal),
+        // negative-`id` FWC injects `id < -0.5 A` and yields substantially more `iq` than FWC-off!
+        let (iq_fwc, id_fwc) = max_iq_and_opt_id_at_speed(&axis, 190.0, 24.5, 0.92);
+        let mut no_fwc = axis;
+        no_fwc.fwc_enabled = false;
+        let (iq_nofwc, _) = max_iq_and_opt_id_at_speed(&no_fwc, 190.0, 24.5, 0.92);
+        assert!(id_fwc < -0.5, "id_fwc={id_fwc}");
+        assert!(
+            iq_fwc > iq_nofwc + 0.5,
+            "FWC must boost high-speed torque current: fwc={iq_fwc} vs no_fwc={iq_nofwc}"
+        );
+
+        // CoreXY Diamond + Voltage-Ellipse limits:
+        // Pure orthogonal X move `(1, 0)` at `250 mm/s` unlocks `+41%` diamond boost (`~28,280 mm/s^2` from `20,000`),
+        // whereas a `45°` diagonal `(0.707, 0.707)` at `700 mm/s` (`990 mm/s` single-belt = `311 rad/s`!)
+        // smoothly tapers velocity and acceleration to prevent `24 V` saturation!
+        let (v_orth, a_orth) = corexy_voltage_ellipse_limits(
+            &axis, 1.0, 0.0, 250.0, 20_000.0, 24.5, 0.65, 1.4142, 0.92,
+        );
+        assert!((v_orth - 250.0).abs() < 0.1);
+        assert!(a_orth > 26_000.0, "a_orth={a_orth}");
+
+        let (v_diag_hi, a_diag_hi) = corexy_voltage_ellipse_limits(
+            &axis, 0.7071, 0.7071, 950.0, 25_000.0, 24.5, 0.85, 1.4142, 0.76,
+        );
+        assert!(
+            v_diag_hi < 950.0 || a_diag_hi < 25_000.0,
+            "expected high-speed diagonal voltage-ellipse taper: v={v_diag_hi} a={a_diag_hi}"
+        );
+        // Verify live `138.1 rad/s` FWC prediction matches K2 Plus (`-0.213 A` measured on `F008` hardware)
+        let (id_138, _) = solve_fwc_current_ref(&axis, 138.1, 0.25, 24.5);
+        assert!(
+            (id_138 - (-0.217)).abs() < 0.03,
+            "id_138={id_138} should match live -0.213A"
+        );
+    }
+
+    #[test]
+    fn extruder_2x2_torque_vs_load_cell_rheology_classifier_separates_all_4_regimes() {
+        assert_eq!(
+            classify_extruder_torque_vs_nozzle_force(0.85, 0.80, 14.0, 13.5, 0.01),
+            ExtruderRheologyDiagnosis::HealthyShearThinningFlow
+        );
+        assert_eq!(
+            classify_extruder_torque_vs_nozzle_force(1.45, 0.80, 6.0, 13.5, 0.02),
+            ExtruderRheologyDiagnosis::UpstreamFeedDragOrSnag
+        );
+        assert_eq!(
+            classify_extruder_torque_vs_nozzle_force(1.50, 0.80, 24.0, 13.5, 0.03),
+            ExtruderRheologyDiagnosis::DownstreamMeltClogOrColdNozzle
+        );
+        assert_eq!(
+            classify_extruder_torque_vs_nozzle_force(0.20, 0.80, 3.0, 13.5, 0.25),
+            ExtruderRheologyDiagnosis::DriveGearFilamentStrip
+        );
+    }
+}

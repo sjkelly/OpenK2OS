@@ -6,6 +6,7 @@ members = [
   "k2cam",
   "k2chelper",
   "k2fast",
+  "k2foc-core",
   "k2gcode",
   "k2init",
   "k2klippy",
