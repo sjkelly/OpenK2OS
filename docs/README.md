@@ -16,7 +16,8 @@ K2-OpenKlipper replaces Creality's closed appliance stack on the **K2 (`F021`)**
 - [SCREEN-AND-CAMERA.md](SCREEN-AND-CAMERA.md) — Bundled HelixScreen `v1.1.2` LVGL touchscreen UI (`PWM5` dimming/sleep) and `k2cam` 720p15 V4L2 H.264 WebRTC chamber camera
 
 ## Hardware Bus Protocols
-- [MOTOR-CONTROLLER.md](MOTOR-CONTROLLER.md) — RS485 closed-loop FOC servo protocol (`k2busd`), wake addressing, fault/protection registers, RAM-only parameter table (`0x46` `Kp`, LESO/ADRC), and `FAL` safety rules
+- [MOTOR-CONTROLLER.md](MOTOR-CONTROLLER.md) — RS485 closed-loop FOC servo protocol (`k2busd`), 19 opcodes & 19 `0x08` telemetry channels (`Vbus`, `ia`/`ib`, `id`/`iq`, encoder), wake addressing, RAM-only parameter table (`0x46` `Kp`, LESO/ADRC), and `FAL` safety rules
+- [MOTOR-FOC-HARDWARE.md](MOTOR-FOC-HARDWARE.md) — Bare-metal WCH `CH32V303CBT6` (`RV32IMACF` @ `144 MHz`) FOC backpack pinout, `20 mΩ` vs. `50 mΩ` board shunt split, `MT6826S`/`MT6835` 15-bit SPI encoder, flash/bootloader map, and open-source FOC porting spec
 - [CFS-PROTOCOL.md](CFS-PROTOCOL.md) — 4-slot Creality Filament System (CFS) RS485 framing, RFID decoding, feed/unload state machine, and runout failover
 
 ## Status, Parity & Roadmap

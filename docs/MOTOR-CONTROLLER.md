@@ -4,7 +4,10 @@ The K2's X and Y motors (and the extruder) are closed-loop servo drives with
 their own controller board. Klipper still sends them step and direction, but
 setup, stall homing, protection and tuning go over an RS485 bus
 (`/dev/ttyS5`, 230400 baud, shared with the CFS). The extruder controller is
-reached through the nozzle MCU's `transparent_send` command.
+reached through the nozzle MCU's `transparent_send` command. For the bare-metal
+WCH `CH32V303` RISC-V MCU architecture, GPIO pinout, `MT6826S`/`MT6835` SPI
+encoder interface, `20 mΩ` vs. `50 mΩ` board shunt split, and open-source FOC
+porting guide, see **[MOTOR-FOC-HARDWARE.md](MOTOR-FOC-HARDWARE.md)**.
 
 On K2OS, `k2busd` (hosted on `CPU0` at `SCHED_FIFO 40` inside unified `k2host`)
 owns `/dev/ttyS5` with hardware TX safety guardrails, and `k2klippy`
@@ -19,42 +22,96 @@ fault recovery, temperature, and address reads) are adapted from
 
 ## Addresses
 
-| Motor | Address |
-| --- | --- |
-| X (CoreXY motor A) | 0x81 (129) |
-| Y (CoreXY motor B) | 0x82 (130) |
-| E | 0x81 on its own bus, via nozzle MCU |
+| Motor | Address | K2 Plus (`F008`) Bus & Kinematics |
+| --- | --- | --- |
+| X (CoreXY motor on `[stepper_y]` `PB9`/`PB10`) | 0x81 (129) | `/dev/ttyS5`; shaft $\Delta\theta \propto +\Delta X - \Delta Y$ (stationary on $+\Delta X = +\Delta Y$ diagonal) |
+| Y (CoreXY motor on `[stepper_x]` `PB7`/`PB8`) | 0x82 (130) | `/dev/ttyS5`; shaft $\Delta\theta \propto -(\Delta X + \Delta Y)$ (carries $+\Delta X = +\Delta Y$ diagonal) |
+| Z (left leadscrew, K2 Plus only) | 0x83 (131) | `/dev/ttyS5` (`STEP=1, DIR=0` at wake) |
+| Z1 (right leadscrew, K2 Plus only) | 0x84 (132) | `/dev/ttyS5` (`STEP=1, DIR=1` at wake) |
+| E (extruder pancake servo) | 0x81 (or 0x85) | Isolated RS485 bus via `nozzle_mcu` `transparent_send` |
 
-Each controller picks its address at the wake broadcast from the levels of
-its own step and dir lines: **addr = 0x81 + DIR + 2 x STEP** (Jacob10383's
-notes). That is why the wake holds PB7 (a dir line) high and the other lines
-low: one controller lands on 0x81, the other on 0x82. The extruder
-controller reads nozzle MCU PB4 (dir) and PB5 (step), so with PB4 left high
-by a print it takes 0x82 and ignores our 0x81 requests; the wake holds PB4
-low. `MOTOR_E_ADDR` asks it which address it took (0x80 = none).
+Each controller picks its address at the wake broadcast (`0x0e 0x01`) by
+briefly switching its `PB3` (`STALL`) pin to input and reading `PB4` (`STEP`)
+and `PB8` (`DIR`): **addr = 0x81 + DIR + 2 x STEP** (Jacob10383's notes). That
+is why the K2 wake holds mainboard `PB7` (`[stepper_x]` `DIR`) high and `[stepper_y]`
+`PB9`/`PB10` low: the `[stepper_y]` controller lands on `0x81` and the
+`[stepper_x]` controller lands on `0x82` (on K2 Plus, Z holds `STEP=1, DIR=0` →
+`0x83` and Z1 holds `STEP=1, DIR=1` → `0x84`). The extruder controller reads
+nozzle MCU `PB4` (`DIR`) and `PB5` (`STEP`), so with `PB4` left high by a print
+it takes `0x82` and ignores `0x81` requests; the wake holds `PB4` low.
+`MOTOR_E_ADDR` asks it which address it took (`0x80` = none).
 
-**X/Y labels are unconfirmed.** By this rule the controller on PB7/PB8 (the
-pins of Klipper's `[stepper_x]`) gets 0x82, and Jacob10383's firmware calls
-0x82 "Motor X" and 0x81 "Motor Y". Our code and messages call 0x81 X and
-0x82 Y. On CoreXY both motors move for either axis, so only the names in
-messages are affected; nothing has been changed.
+**Live-confirmed X/Y mapping (`F008`):** A pure `+10.0 mm` `+X` move rotates
+`0x81` by `+\pi/2 rad` (`+800` microsteps, `+8,192` encoder counts) and `0x82`
+by `-\pi/2 rad` (`-800` microsteps, `-8,192` encoder counts), while a pure
+`+10.0 mm` `+Y` move rotates both `0x81` and `0x82` by `-\pi/2 rad`. Jacob10383's
+firmware calls `0x82` "Motor X" (matching Klipper's `[stepper_x]` pins) and
+`0x81` "Motor Y"; our code and messages keep `0x81` = `X` and `0x82` = `Y` for
+config compatibility.
 
 ## Opcodes (second payload byte)
 
-| Opcode | Use |
-| --- | --- |
-| 01 | reboot |
-| 03 / 04 | encoder / electrical-offset calibration (factory procedures) |
-| 05 | control |
-| 06 | system parameters: read, write, end (below) |
-| 07 | **flash parameters: do not use** |
-| 08 | get: 5 position, 6 speed, 7 id, 8 iq feedback, 0x11 controller MCU temperature (float32 C) |
-| 0c | protection: 0b read status, 05 clear errors and warnings (no reply) |
-| 0e | address: 01 wake broadcast (no reply), 02 read address |
-| 0f | version |
-| 11 | stall mode: 01 homing (stall as endstop), 02 print protection; the reply echoes the mode, 04 reads it |
-| 13 | error detail record (77 bytes) |
-| 15 / 16 | position / speed telemetry snapshot (164 bytes) |
+All 19 commands registered in the `mot*_C30` command table (`bcast=1` accepts
+`0xFE`/`0xFF` broadcast frames; all others require unicast):
+
+| Opcode | CLI Name | Bcast | Use & Subcommands |
+| --- | --- | --- | --- |
+| `00` | `help` | 0 | Command help / index query |
+| `01` | `reboot` | 1 | Software reset (`00 01`) |
+| `02` | `encoder_calibrate` | 0 | MCU-side bidirectional encoder sweep calibration |
+| `03` | `encoder_calibrate_official` | 0 | Triggers MagnTek `MT6826S`/`MT6835` hardware self-calibration & burns sensor EEPROM (`0xC0`, ~6 s) |
+| `04` | `elec_offset_calibrate` | 0 | Factory electrical zero (`0x09`) & phase-order (`0x0a`) alignment |
+| `05` | `control` | 0 | Closed-loop stage control: `01` disable (coast), `02` enable, `03` toggle, `04` read 3-byte state `[~EN_PB5, ctrl_en, bridge_PB9]` |
+| `06` | `sys_param` | 0 | RAM parameters: `01 <id> <val>` write, `02 <id>` read, `03` apply (below) |
+| `07` | `flash_param` | 0 | **Flash parameters (`0x0802_2C00` page): do not use** |
+| `08` | `get` | 0 | Read 4-byte live telemetry channel `0x00..0x12` (full table below) |
+| `0b` | `boot` | 1 | Enter `12 KiB` RS485 bootloader at `0x0000_0000` (sets RAM magic `0xFFFF8567` and resets) |
+| `0c` | `protection` | 0 | `0b` read error+warning `u32` pair, `05` clear errors/warnings (no reply), `06`/`07`/`09` read individual latched words |
+| `0e` | `rs485_addr` | 1 | `01` wake & latch `0x81 + DIR + 2*STEP` (no reply), `02` read latched address |
+| `0f` | `version` | 0 | Read 12-byte version record: `fw[4]` (`1.9.7.81`), `cmd_sys[2]` (`1.3`), `prot[2]` (`1.3`), `flash_param[2]` (`2.75`), `logger[2]` (`1.0`) |
+| `11` | `emergency_pin_mode` | 0 | `PB3` stall/fault pin mode: `01` stall homing endstop, `02` print protection, `03` filament-cutter stall (`0xe2`), `04` read `[mode, PB3_level]` |
+| `12` | `dev_uuid` | 0 | `02` read 8-byte controller UUID (`01` factory write) |
+| `13` | `err_detail_data` | 0 | Read latched fault snapshot (74-byte payload / 80-byte frame: fault mask, 8-byte UUID, encoder, `pos`/`spd`/`id`/`iq`, `Vbus`, die temp, `steps`) |
+| `14` | `cut_detail_data` | 0 | Read latched filament-cutter / homing stall snapshot (74-byte payload / 80-byte frame) |
+| `15` / `16` | `pos_data` / `spd_data` | 0 | `10`-sample control-loop ring buffer snapshot (`10 × 4 × float32` = 160-byte payload / 166-byte frame) |
+
+### Complete `opcode 0x08` (`get`) Telemetry Channels (`00 08 <sub_id>`)
+
+Every `00 08 <sub_id>` request returns a 10-byte frame (`f7 <addr> 07 <status> 08 <4-byte LE value> <crc>`):
+
+| `sub_id` | Type | Unit | Signal | Notes (Live-Verified on `F008`) |
+| --- | --- | --- | --- | --- |
+| `0x00` | `uint32` | — | Reserved (`0`) | Always `0` |
+| `0x01` | `float32` | `rad` | `pos_ref` | Position-loop target angle (wraps `[0, 2\pi)` in `singleturn_control_mode`) |
+| `0x02` | `float32` | `rad/s` | `spd_ref` | Speed-loop target angular velocity |
+| `0x03` | `float32` | `A` | `id_ref` | $d$-axis current target (`0 A` below `120 rad/s`; negative during field weakening, e.g. `-0.183 A` @ `138 rad/s`) |
+| `0x04` | `float32` | `A` | `iq_ref` | $q$-axis torque-current target |
+| `0x05` | `float32` | `rad` | `pos_fdb` | Mechanical shaft angle feedback (`[0, 2\pi)` per revolution) |
+| `0x06` | `float32` | `rad/s` | `spd_fdb` | Mechanical shaft angular velocity feedback |
+| `0x07` | `float32` | `A` | `id_fdb` | $d$-axis current feedback |
+| `0x08` | `float32` | `A` | `iq_fdb` | $q$-axis torque-current feedback |
+| `0x09` | `float32` | `A` | `ia_fdb` | Raw Phase A winding current (`ADC1_IN3` on `PA3`) |
+| `0x0a` | `float32` | `A` | `ib_fdb` | Raw Phase B winding current (`ADC2_IN2` on `PA2`, sign-adjusted by `phase_order_invert`) |
+| `0x0b` | `int32` | `steps` | `step_pulse_cnt` | Hardware `TIM3` `STEP` accumulator (`0..3199` at `16×` microstepping, wrapping every `3,200` steps / `1` rev) |
+| `0x0c` | `uint32` | — | `ctrl_state` | Internal calibration / control state machine index (`0` in normal closed-loop operation) |
+| `0x0d` | `uint32` | `0` / `1` | `en_pin_PB5` | Live `PB5` hardware `~ENABLE` input level (**active-LOW**: `0` = motor enabled, `1` = `M84` disabled) |
+| `0x0e` | `uint32` | `0` / `1` | `zazen_active` | Idle gain-reduction state flag |
+| `0x0f` | `int32` | `counts` | `encoder_raw_15b` | Raw single-turn 15-bit `MT6826S`/`MT6835` SPI angle (`0..32,767`) |
+| `0x10` | `int32` | `counts` | `encoder_pos` | Offset-adjusted encoder count (`0..32,767` in single-turn mode; `8,192` counts per `10.000 mm` XY travel) |
+| `0x11` | `float32` | `°C` | `mcu_temp` | `CH32V303` on-die temperature (`ADC1_IN16` calibrated against `0x1FFFF720`) |
+| `0x12` | `float32` | `V` | `vbus` | Live `24 V` DC motor supply voltage at the backpack PCB (`ADC2_IN1` on `PA1`, `11.234×` divider; `~24.68 V` idle) |
+
+### Gated `#n>` ASCII Debug Shell (`param 0xCC`)
+
+When RS485 RX frames do **not** begin with `0xF7`, the firmware checks parameter
+`0xCC` (`204`, `cmd_int_param_char_cmd_support`, default **`0`**). If set to `1`
+in RAM, the controller parses space-delimited ASCII commands (`help`, `version`,
+`get adc`, `get pos_fdb`, `get spd_fdb`, `get encoder_fdb`, `sys_param ...`,
+`protection ...`) and replies with human-readable text (`#n>`). **Leave `0xCC = 0`
+on the printer's multi-drop RS485 bus**: plain ASCII commands carry no target
+address, so enabling `0xCC` on multiple motors causes bus collisions (and CFS or
+tensioner traffic not starting with `0xF7` could be misinterpreted). Use `0xCC = 1`
+only on a single isolated motor on a bench RS485 adapter.
 
 ## Replies and protection status
 
@@ -198,8 +255,10 @@ test moves together with the head accelerometer, and
 | 200 mm/s, 5000 mm/s² | 6-7 / 8 µm | 550-750 mm/s² |
 | 300 mm/s, 20000 mm/s² | 8-10 / 11 µm | 1150-1400 mm/s² |
 
-The micrometre figures assume a 20-tooth GT2 pulley, which has not been
-confirmed on the K2.
+The micrometre figures use the live-verified **20-tooth GT2 (`40.000 mm/rev`)**
+XY pulley pitch (`800` `16×` microsteps and `8,192` `15-bit` encoder counts per
+`10.000 mm` move; `singleturn_control_mode = 1` wraps angles, steps, and encoder
+counts modulo `1` full revolution = `40.000 mm`).
 
 The controllers track to about a hundredth of a millimetre, because the
 feedforward cancels the usual lag. Wall quality on the K2 is limited by frame
