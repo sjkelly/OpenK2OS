@@ -7306,6 +7306,425 @@ impl MechanicalHealthMonitor {
 }
 
 // ============================================================================
+// Project 5 (Phase 1): Closed-Loop FOC Servo ADRC/Kp Autotuning & PA Delay Sync
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ServoVibrationMetrics {
+    pub sample_count: usize,
+    pub sample_rate_hz: f64,
+    pub primary_rms_mm_s2: f64,
+    pub cross_rms_mm_s2: f64,
+    /// Parasitic orthogonal acceleration ratio (`rms(a_perp) / rms(a_par)`): measures
+    /// CoreXY Motor-A / Motor-B closed-loop dynamic gain & phase mismatch directly at the nozzle.
+    pub cross_axis_leakage: f64,
+    /// Structural frame/belt vibration above 35 Hz (`mm/s^2` RMS).
+    pub vib_gt35_rms_mm_s2: f64,
+    /// High-frequency servo hum / ADRC observer buzz above 120 Hz (`mm/s^2` RMS).
+    pub servo_hum_gt120_rms_mm_s2: f64,
+}
+
+fn rc_highpass_zero_phase(signal: &[f64], dt: f64, cutoff_hz: f64) -> Vec<f64> {
+    if signal.len() < 4 || dt <= 0.0 || cutoff_hz <= 0.0 {
+        return vec![0.0; signal.len()];
+    }
+    let rc = 1.0 / (2.0 * std::f64::consts::PI * cutoff_hz);
+    let alpha = (rc / (rc + dt)).clamp(0.0, 0.9999);
+    let mut fwd = vec![0.0; signal.len()];
+    for i in 1..signal.len() {
+        fwd[i] = alpha * (fwd[i - 1] + signal[i] - signal[i - 1]);
+    }
+    let mut bwd = vec![0.0; signal.len()];
+    for i in (0..signal.len() - 1).rev() {
+        bwd[i] = alpha * (bwd[i + 1] + fwd[i] - fwd[i + 1]);
+    }
+    bwd
+}
+
+fn rms_slice(xs: &[f64]) -> f64 {
+    if xs.is_empty() {
+        return 0.0;
+    }
+    let sum_sq: f64 = xs.iter().map(|v| v * v).sum();
+    (sum_sq / (xs.len() as f64)).sqrt()
+}
+
+/// Extract CoreXY cross-axis dynamic phase-mismatch leakage, >35 Hz structural vibration,
+/// and >120 Hz high-frequency servo hum from `[lis2dw_k2]` `[t, ax, ay, az]` samples.
+pub fn analyze_lis2dw_servo_sweep(
+    samples: &[[f64; 4]],
+    primary_axis: char,
+) -> Option<ServoVibrationMetrics> {
+    if samples.len() < 16 {
+        return None;
+    }
+    let dt_span = samples.last().unwrap()[0] - samples.first().unwrap()[0];
+    let dt = (dt_span / ((samples.len() - 1) as f64)).max(1.0e-4);
+    let fs = 1.0 / dt;
+    let (p_idx, c_idx) = match primary_axis.to_ascii_lowercase() {
+        'x' => (1usize, 2usize),
+        'y' => (2usize, 1usize),
+        _ => return None,
+    };
+    let mean_p: f64 = samples.iter().map(|s| s[p_idx]).sum::<f64>() / (samples.len() as f64);
+    let mean_c: f64 = samples.iter().map(|s| s[c_idx]).sum::<f64>() / (samples.len() as f64);
+    let par: Vec<f64> = samples.iter().map(|s| s[p_idx] - mean_p).collect();
+    let perp: Vec<f64> = samples.iter().map(|s| s[c_idx] - mean_c).collect();
+
+    let primary_rms = rms_slice(&par);
+    let cross_rms = rms_slice(&perp);
+    let leakage = cross_rms / primary_rms.max(250.0);
+    let hp35 = rc_highpass_zero_phase(&par, dt, 35.0);
+    let hp120 = rc_highpass_zero_phase(&par, dt, 120.0);
+
+    Some(ServoVibrationMetrics {
+        sample_count: samples.len(),
+        sample_rate_hz: round_n(fs, 1),
+        primary_rms_mm_s2: round_n(primary_rms, 1),
+        cross_rms_mm_s2: round_n(cross_rms, 1),
+        cross_axis_leakage: round_n(leakage, 4),
+        vib_gt35_rms_mm_s2: round_n(rms_slice(&hp35), 1),
+        servo_hum_gt120_rms_mm_s2: round_n(rms_slice(&hp120), 1),
+    })
+}
+
+/// Safe maximum `LESO` observer bandwidth (`wp`/`ws`, `rad/s`) bounded conservatively
+/// against active mechanical gantry resonance so observer poles never amplify belt hum.
+pub fn max_safe_leso_bandwidth_rad_s(shaper_freq_x_hz: f64, shaper_freq_y_hz: f64) -> f64 {
+    let fx = if shaper_freq_x_hz > 1.0 {
+        shaper_freq_x_hz
+    } else {
+        40.0
+    };
+    let fy = if shaper_freq_y_hz > 1.0 {
+        shaper_freq_y_hz
+    } else {
+        40.0
+    };
+    let min_f = fx.min(fy).clamp(25.0, 120.0);
+    // Factory `mot2_002_081` runs `wp = ws = 4000 rad/s` across all stock K2/K2 Plus printers
+    // (including uncalibrated `shaper_freq_y = 23.6 Hz`). Only allow raising observer bandwidth
+    // above `4000 rad/s` when measured gantry resonance supports it (`115 * f_min`, up to `5000`).
+    (min_f * 115.0).clamp(4000.0, 5000.0)
+}
+
+/// Estimate effective transient closed-loop servo group delay `\tau_{servo}` (seconds)
+/// for cornering & `Synced PA` alignment (`\Delta\tau = \tau_E - \tau_{XY}`).
+///
+/// Accounts for position-loop `Kp` (`0x46`), velocity/voltage feedforward (`0x42`/`0x43`),
+/// `LESO` speed observer bandwidth `ws` (`0x78`), and optional live bracketed lag measurement.
+pub fn estimate_servo_group_delay_s(
+    pos_kp: f64,
+    leso_ws: f64,
+    ffd_idiq_enabled: bool,
+    measured_cruise_lag_ms: Option<f64>,
+) -> f64 {
+    let kp_clean = pos_kp.clamp(25.0, 600.0);
+    let ws_clean = leso_ws.clamp(500.0, 8000.0);
+    // With `en_ffd_idiq = 1`, steady-velocity lag is nearly cancelled by the `fhan` TD
+    // differentiator, while corner/PA acceleration steps experience `~0.50 / Kp + 2 / ws`
+    // transient lag; without velocity feedforward, full `1.0 / Kp + 2 / ws` lag applies.
+    let ffd_factor = if ffd_idiq_enabled { 0.50 } else { 1.00 };
+    let model_tau_s = (ffd_factor / kp_clean) + (2.0 / ws_clean);
+    match measured_cruise_lag_ms {
+        Some(lag_ms) if lag_ms.is_finite() => {
+            let meas_s = (lag_ms * 1.0e-3).clamp(-0.015, 0.025);
+            // Blend steady cruise lag residual onto transient cornering delay
+            (model_tau_s + 0.35 * meas_s).clamp(0.0005, 0.030)
+        }
+        _ => model_tau_s.clamp(0.0005, 0.030),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FocCandidateEvaluation {
+    pub pos_kp_x: f64,
+    pub pos_kp_y: f64,
+    pub leso_wp: f64,
+    pub leso_ws: f64,
+    pub track_err_x_um: f64,
+    pub track_err_y_um: f64,
+    pub lag_mismatch_ms: f64,
+    pub peak_iq_a: f64,
+    pub min_vbus_v: f64,
+    pub cross_axis_leakage: Option<f64>,
+    pub vib_gt35_rms_mm_s2: Option<f64>,
+    pub servo_hum_gt120_rms_mm_s2: Option<f64>,
+    pub rejected_reason: Option<String>,
+    pub cost_score: f64,
+}
+
+/// Evaluate and score one CoreXY `(Kp, LESO wp/ws)` candidate against baseline servo hum,
+/// A/B tracking error, A/B lag symmetry, cross-axis accelerometer leakage, and bus voltage margin.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_corexy_foc_candidate(
+    pos_kp_x: f64,
+    pos_kp_y: f64,
+    leso_wp: f64,
+    leso_ws: f64,
+    track_err_x_um: f64,
+    track_err_y_um: f64,
+    lag_x_ms: f64,
+    lag_y_ms: f64,
+    peak_iq_a: f64,
+    min_vbus_v: f64,
+    vib: Option<ServoVibrationMetrics>,
+    baseline_hum_mm_s2: Option<f64>,
+    max_safe_ws: f64,
+    faulted: bool,
+) -> FocCandidateEvaluation {
+    let lag_mismatch_ms = (lag_x_ms - lag_y_ms).abs();
+    let mut rejected: Option<String> = None;
+    if faulted {
+        rejected = Some("motor protection fault latched during sweep".to_string());
+    } else if min_vbus_v > 0.0 && min_vbus_v < 20.5 {
+        rejected = Some(format!("DC bus sagged to {min_vbus_v:.2} V (< 20.5 V)"));
+    } else if peak_iq_a > 2.6 {
+        rejected = Some(format!("excessive sweep torque current {peak_iq_a:.2} A (> 2.6 A)"));
+    } else if leso_wp > max_safe_ws + 1.0 || leso_ws > max_safe_ws + 1.0 {
+        rejected = Some(format!(
+            "LESO bandwidth ({leso_wp:.0}/{leso_ws:.0}) exceeds resonance cap {max_safe_ws:.0} rad/s"
+        ));
+    } else if let Some(v) = vib {
+        let hum_cap = baseline_hum_mm_s2
+            .map(|b| (b * 1.65).max(b + 220.0))
+            .unwrap_or(1800.0);
+        if v.servo_hum_gt120_rms_mm_s2 > hum_cap {
+            rejected = Some(format!(
+                "high-frequency servo hum {:.0} mm/s^2 exceeds cap {:.0} mm/s^2",
+                v.servo_hum_gt120_rms_mm_s2, hum_cap
+            ));
+        }
+    }
+
+    // Effective tracking error combines empirical bracketed tracking error with the analytical
+    // dynamic corner transient error (`~ (1/Kp) * accel_scale`) so symmetric higher-stiffness
+    // candidates cleanly outscore asymmetric `Kp=100 vs 300` even on short cruise strokes.
+    let dyn_transient_x_um = 1800.0 / pos_kp_x.max(25.0);
+    let dyn_transient_y_um = 1800.0 / pos_kp_y.max(25.0);
+    let asym_kp_penalty = ((pos_kp_x - pos_kp_y).abs() / pos_kp_y.max(100.0)) * 18.0;
+    let observer_lag_cost = 2000.0 / leso_ws.max(1000.0);
+    let err_cost = 0.5 * (track_err_x_um + track_err_y_um)
+        + 0.6 * (track_err_x_um - track_err_y_um).abs()
+        + 0.5 * (dyn_transient_x_um + dyn_transient_y_um)
+        + (dyn_transient_x_um - dyn_transient_y_um).abs()
+        + observer_lag_cost;
+    let lag_cost = lag_mismatch_ms * 14.0;
+    let vib_cost = match vib {
+        Some(v) => {
+            v.cross_axis_leakage * 22.0
+                + (v.vib_gt35_rms_mm_s2 * 0.0025)
+                + (v.servo_hum_gt120_rms_mm_s2 * 0.0060)
+        }
+        None => 0.0,
+    };
+    let cost_score = if rejected.is_some() {
+        1.0e9
+    } else {
+        round_n(err_cost + lag_cost + asym_kp_penalty + vib_cost, 3)
+    };
+
+    FocCandidateEvaluation {
+        pos_kp_x: round_n(pos_kp_x, 1),
+        pos_kp_y: round_n(pos_kp_y, 1),
+        leso_wp: round_n(leso_wp, 1),
+        leso_ws: round_n(leso_ws, 1),
+        track_err_x_um: round_n(track_err_x_um, 2),
+        track_err_y_um: round_n(track_err_y_um, 2),
+        lag_mismatch_ms: round_n(lag_mismatch_ms, 3),
+        peak_iq_a: round_n(peak_iq_a, 3),
+        min_vbus_v: round_n(min_vbus_v, 2),
+        cross_axis_leakage: vib.map(|v| v.cross_axis_leakage),
+        vib_gt35_rms_mm_s2: vib.map(|v| v.vib_gt35_rms_mm_s2),
+        servo_hum_gt120_rms_mm_s2: vib.map(|v| v.servo_hum_gt120_rms_mm_s2),
+        rejected_reason: rejected,
+        cost_score,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ZazenSoakSummary {
+    pub duration_s: f64,
+    pub polls: usize,
+    pub passed: bool,
+    pub zazen_observed: BTreeMap<String, bool>,
+    pub max_idle_err_um: f64,
+    pub max_idle_iq_a: f64,
+    pub min_vbus_v: f64,
+    pub max_temp_c: f64,
+    pub failure_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FocServoAutotuneReport {
+    pub timestamp_unix: f64,
+    pub ok: bool,
+    pub axes: Vec<String>,
+    pub baseline_x_kp: f64,
+    pub baseline_y_kp: f64,
+    pub baseline_e_kp: Option<f64>,
+    pub tuned_x_kp: f64,
+    pub tuned_y_kp: f64,
+    pub tuned_e_kp: Option<f64>,
+    pub tuned_leso_wp: f64,
+    pub tuned_leso_ws: f64,
+    pub tuned_leso_b0k: f64,
+    pub tau_servo_xy_ms: f64,
+    pub tau_servo_e_ms: Option<f64>,
+    pub synced_pa_time_offset_s: Option<f64>,
+    pub applied_ram: bool,
+    pub persisted_config: bool,
+    pub soak: Option<ZazenSoakSummary>,
+    pub candidates: Vec<FocCandidateEvaluation>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct FocServoAutotuneMonitor {
+    pub store_path: Option<PathBuf>,
+    pub last_report: Option<FocServoAutotuneReport>,
+}
+
+impl FocServoAutotuneMonitor {
+    pub fn new(store_path: Option<PathBuf>) -> Self {
+        let mut mon = Self {
+            store_path,
+            last_report: None,
+        };
+        mon.load_persisted();
+        mon
+    }
+
+    pub fn load_persisted(&mut self) {
+        let Some(ref p) = self.store_path else {
+            return;
+        };
+        if let Ok(bytes) = fs::read(p) {
+            if let Ok(rep) = serde_json::from_slice::<FocServoAutotuneReport>(&bytes) {
+                self.last_report = Some(rep);
+            }
+        }
+    }
+
+    pub fn record_and_save(&mut self, rep: FocServoAutotuneReport) -> Result<(), String> {
+        self.last_report = Some(rep);
+        let (Some(ref p), Some(ref r)) = (&self.store_path, &self.last_report) else {
+            return Ok(());
+        };
+        if let Some(parent) = p.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let body = serde_json::to_vec_pretty(r).map_err(|e| e.to_string())?;
+        let tmp = p.with_extension("json.tmp");
+        fs::write(&tmp, body).map_err(|e| e.to_string())?;
+        fs::rename(&tmp, p).map_err(|e| e.to_string())
+    }
+
+    pub fn get_status(&self) -> JsonValue {
+        match self.last_report {
+            Some(ref r) => serde_json::to_value(r).unwrap_or_else(|_| json!({})),
+            None => json!({"ok": null, "calibrated": false}),
+        }
+    }
+
+    pub fn format_status(&self) -> String {
+        let Some(ref r) = self.last_report else {
+            return "FOC servo autotune: no run recorded yet (run FOC_SERVO_AUTOTUNE)".into();
+        };
+        let soak_s = match r.soak {
+            Some(ref s) => format!(
+                "soak={}({:.0}s, max_err={:.1}um, max_iq={:.3}A)",
+                if s.passed { "PASS" } else { "FAIL" },
+                s.duration_s,
+                s.max_idle_err_um,
+                s.max_idle_iq_a
+            ),
+            None => "soak=skipped".to_string(),
+        };
+        let pa_s = match r.synced_pa_time_offset_s {
+            Some(dt) => format!(" | SyncedPA time_offset={dt:+.4}s (tau_XY={:.2}ms, tau_E={:.2}ms)", r.tau_servo_xy_ms, r.tau_servo_e_ms.unwrap_or(0.0)),
+            None => format!(" | tau_XY={:.2}ms", r.tau_servo_xy_ms),
+        };
+        format!(
+            "FOC servo autotune (ok={}, ram={}, saved={}): Kp X={:.0}->{:.0} Y={:.0}->{:.0} E={:?}->{:?} | LESO wp/ws={:.0}/{:.0} b0k={:.2} | {soak_s}{pa_s}{}",
+            r.ok,
+            r.applied_ram,
+            r.persisted_config,
+            r.baseline_x_kp,
+            r.tuned_x_kp,
+            r.baseline_y_kp,
+            r.tuned_y_kp,
+            r.baseline_e_kp,
+            r.tuned_e_kp,
+            r.tuned_leso_wp,
+            r.tuned_leso_ws,
+            r.tuned_leso_b0k,
+            if r.warnings.is_empty() {
+                String::new()
+            } else {
+                format!(" | warnings: {}", r.warnings.join("; "))
+            }
+        )
+    }
+}
+
+/// Update or insert `(section, key, value)` entries inside a `printer-overrides.cfg` text
+/// while preserving all user comments, blank lines, and unrelated sections verbatim.
+pub fn upsert_ini_overrides_text(existing: &str, updates: &[(&str, &str, &str)]) -> String {
+    let mut lines: Vec<String> = existing.lines().map(String::from).collect();
+    for &(want_sec, want_key, want_val) in updates {
+        let mut cur_sec = String::new();
+        let mut sec_last_content_line: Option<usize> = None;
+        let mut replaced = false;
+
+        for (idx, line) in lines.iter_mut().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() >= 3 {
+                let sec_name = trimmed[1..trimmed.len() - 1].trim();
+                cur_sec = sec_name.to_string();
+                if cur_sec.eq_ignore_ascii_case(want_sec) {
+                    sec_last_content_line = Some(idx);
+                }
+                continue;
+            }
+            if cur_sec.eq_ignore_ascii_case(want_sec) {
+                if !trimmed.is_empty() {
+                    sec_last_content_line = Some(idx);
+                }
+                if !trimmed.starts_with('#') && !trimmed.starts_with(';') {
+                    if let Some((k, _)) = trimmed.split_once(':').or_else(|| trimmed.split_once('='))
+                    {
+                        if k.trim().eq_ignore_ascii_case(want_key) {
+                            *line = format!("{want_key}: {want_val}");
+                            replaced = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if !replaced {
+            let entry = format!("{want_key}: {want_val}");
+            if let Some(insert_after) = sec_last_content_line {
+                lines.insert(insert_after + 1, entry);
+            } else {
+                if !lines.is_empty() && !lines.last().unwrap().trim().is_empty() {
+                    lines.push(String::new());
+                }
+                lines.push(format!("[{want_sec}]"));
+                lines.push(entry);
+            }
+        }
+    }
+    let mut out = lines.join("\n");
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
+// ============================================================================
 // Unified G-Code Command Registry Surface for Wave 2 Host Wiring
 // ============================================================================
 
@@ -7350,6 +7769,8 @@ pub const K2_DRIVER_GCODE_COMMANDS: &[&str] = &[
     "PRINT_MODEL_REPORT",
     "MECHANICAL_HEALTH_CHECK",
     "MECHANICAL_HEALTH_STATUS",
+    "FOC_SERVO_AUTOTUNE",
+    "FOC_SERVO_STATUS",
     "BELT_TENSION_STATUS",
     "BELT_TENSION",
     "BELT_TENSION_MOVE",
@@ -9091,5 +9512,188 @@ mod tests {
         assert!(res_gap.ok);
         assert_eq!(res_gap.verdict, "under_extruded_gaps");
         assert!(res_gap.dark_gap_fraction >= 0.12);
+    }
+
+    #[test]
+    fn foc_servo_autotune_vibration_dsp_candidate_scoring_pa_delay_and_ini_upserts() {
+        // 1. `analyze_lis2dw_servo_sweep`: separates primary X motion (8 Hz), cross-axis Y leakage,
+        //    and high-frequency >120 Hz servo hum (260 Hz) at 1600 Hz sampling.
+        let fs = 1600.0_f64;
+        let n = 640usize;
+        let mut clean_samples = Vec::with_capacity(n);
+        let mut hum_samples = Vec::with_capacity(n);
+        for i in 0..n {
+            let t = (i as f64) / fs;
+            let ax_base = 4000.0 * (2.0 * PI * 8.0 * t).sin() + 300.0 * (2.0 * PI * 52.0 * t).sin();
+            let ay_asym = 620.0 * (2.0 * PI * 8.0 * t).sin();
+            let ay_sym = 90.0 * (2.0 * PI * 8.0 * t).sin();
+            let hum_260 = 1400.0 * (2.0 * PI * 260.0 * t).sin();
+            clean_samples.push([t, ax_base, ay_sym, 9800.0]);
+            hum_samples.push([t, ax_base + hum_260, ay_asym, 9800.0]);
+        }
+        let vib_clean = analyze_lis2dw_servo_sweep(&clean_samples, 'x').expect("clean vib");
+        let vib_hum = analyze_lis2dw_servo_sweep(&hum_samples, 'x').expect("hum vib");
+        assert!((vib_clean.sample_rate_hz - 1600.0).abs() < 2.0);
+        assert!(
+            vib_clean.cross_axis_leakage < 0.05 && vib_hum.cross_axis_leakage > 0.14,
+            "clean={vib_clean:?} hum={vib_hum:?}"
+        );
+        assert!(
+            vib_hum.servo_hum_gt120_rms_mm_s2 > vib_clean.servo_hum_gt120_rms_mm_s2 + 500.0,
+            "clean={vib_clean:?} hum={vib_hum:?}"
+        );
+
+        // 2. `max_safe_leso_bandwidth_rad_s` & `evaluate_corexy_foc_candidate`:
+        //    Symmetric `Kp=300/300` beats stock asymmetric `Kp=100/300`, while servo hum,
+        //    DC bus sag (<20.5 V), excessive observer bandwidth, and faults are rejected.
+        let max_ws = max_safe_leso_bandwidth_rad_s(84.8, 40.2);
+        assert!((4500.0..=4700.0).contains(&max_ws), "max_ws={max_ws}");
+        assert_eq!(max_safe_leso_bandwidth_rad_s(0.0, 0.0), 4600.0);
+        assert_eq!(max_safe_leso_bandwidth_rad_s(50.8, 23.6), 4000.0);
+
+        let ev_stock_asym = evaluate_corexy_foc_candidate(
+            100.0,
+            300.0,
+            4000.0,
+            4000.0,
+            7.76,
+            2.70,
+            0.031,
+            0.010,
+            0.42,
+            24.5,
+            Some(vib_clean),
+            Some(vib_clean.servo_hum_gt120_rms_mm_s2),
+            max_ws,
+            false,
+        );
+        let ev_sym_300 = evaluate_corexy_foc_candidate(
+            300.0,
+            300.0,
+            4000.0,
+            4000.0,
+            2.36,
+            2.70,
+            0.010,
+            0.010,
+            0.48,
+            24.5,
+            Some(vib_clean),
+            Some(vib_clean.servo_hum_gt120_rms_mm_s2),
+            max_ws,
+            false,
+        );
+        assert!(ev_stock_asym.rejected_reason.is_none());
+        assert!(ev_sym_300.rejected_reason.is_none());
+        assert!(
+            ev_sym_300.cost_score + 15.0 < ev_stock_asym.cost_score,
+            "symmetric Kp=300 must decisively outscore stock asymmetric Kp=100/300: sym={} asym={}",
+            ev_sym_300.cost_score,
+            ev_stock_asym.cost_score
+        );
+
+        let ev_hum_rej = evaluate_corexy_foc_candidate(
+            360.0,
+            360.0,
+            4400.0,
+            4400.0,
+            2.10,
+            2.15,
+            0.009,
+            0.009,
+            0.55,
+            24.5,
+            Some(vib_hum),
+            Some(vib_clean.servo_hum_gt120_rms_mm_s2),
+            max_ws,
+            false,
+        );
+        assert!(
+            ev_hum_rej
+                .rejected_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("servo hum"),
+            "expected hum rejection: {ev_hum_rej:?}"
+        );
+
+        let ev_vbus_rej = evaluate_corexy_foc_candidate(
+            300.0, 300.0, 4000.0, 4000.0, 2.5, 2.5, 0.01, 0.01, 0.5, 19.8, None, None, max_ws,
+            false,
+        );
+        assert!(ev_vbus_rej.rejected_reason.is_some());
+
+        let ev_fault_rej = evaluate_corexy_foc_candidate(
+            300.0, 300.0, 4000.0, 4000.0, 2.5, 2.5, 0.01, 0.01, 0.5, 24.5, None, None, max_ws,
+            true,
+        );
+        assert!(ev_fault_rej.rejected_reason.is_some());
+
+        // 3. `estimate_servo_group_delay_s`: Extruder (`Kp=150`) lags XY (`Kp=300`) by `~+1.67 ms`
+        let tau_xy = estimate_servo_group_delay_s(300.0, 4000.0, true, None);
+        let tau_e = estimate_servo_group_delay_s(150.0, 4000.0, true, None);
+        let delta_tau = tau_e - tau_xy;
+        assert!(
+            (delta_tau - 0.001_667).abs() < 0.0002,
+            "tau_xy={tau_xy} tau_e={tau_e} delta={delta_tau}"
+        );
+
+        // 4. `upsert_ini_overrides_text` & `FocServoAutotuneMonitor` JSON persistence
+        let orig_cfg = "# User header comment\n[k2_motor_bus]\n# keep this note\nx_controller_pos_loop_pid_param_kp: 100.0\n\n[printer]\nmax_velocity: 800\n";
+        let updated = upsert_ini_overrides_text(
+            orig_cfg,
+            &[
+                ("k2_motor_bus", "x_controller_pos_loop_pid_param_kp", "300.0"),
+                ("k2_motor_bus", "y_controller_pos_loop_pid_param_kp", "300.0"),
+                ("extruder", "time_offset", "0.0017"),
+            ],
+        );
+        assert!(updated.contains("# User header comment"));
+        assert!(updated.contains("# keep this note"));
+        assert!(updated.contains("x_controller_pos_loop_pid_param_kp: 300.0"));
+        assert!(updated.contains("y_controller_pos_loop_pid_param_kp: 300.0"));
+        assert!(updated.contains("[extruder]\ntime_offset: 0.0017"));
+        assert!(!updated.contains("100.0"));
+
+        let tmp_json = std::env::temp_dir().join("k2_test_hark_foc_autotune.json");
+        let _ = fs::remove_file(&tmp_json);
+        let mut mon = FocServoAutotuneMonitor::new(Some(tmp_json.clone()));
+        let rep = FocServoAutotuneReport {
+            timestamp_unix: 1_700_000_123.0,
+            ok: true,
+            axes: vec!["x".into(), "y".into(), "e".into()],
+            baseline_x_kp: 100.0,
+            baseline_y_kp: 300.0,
+            baseline_e_kp: Some(150.0),
+            tuned_x_kp: 300.0,
+            tuned_y_kp: 300.0,
+            tuned_e_kp: Some(150.0),
+            tuned_leso_wp: 4000.0,
+            tuned_leso_ws: 4000.0,
+            tuned_leso_b0k: 1.0,
+            tau_servo_xy_ms: round_n(tau_xy * 1000.0, 3),
+            tau_servo_e_ms: Some(round_n(tau_e * 1000.0, 3)),
+            synced_pa_time_offset_s: Some(round_n(delta_tau, 4)),
+            applied_ram: true,
+            persisted_config: true,
+            soak: Some(ZazenSoakSummary {
+                duration_s: 300.0,
+                polls: 300,
+                passed: true,
+                zazen_observed: BTreeMap::from([("x".into(), true), ("y".into(), true)]),
+                max_idle_err_um: 1.8,
+                max_idle_iq_a: 0.04,
+                min_vbus_v: 24.48,
+                max_temp_c: 44.2,
+                failure_reason: None,
+            }),
+            candidates: vec![ev_stock_asym, ev_sym_300],
+            warnings: Vec::new(),
+        };
+        mon.record_and_save(rep.clone()).unwrap();
+        let mon_reloaded = FocServoAutotuneMonitor::new(Some(tmp_json.clone()));
+        assert_eq!(mon_reloaded.last_report, Some(rep));
+        assert!(mon_reloaded.format_status().contains("Kp X=100->300"));
+        let _ = fs::remove_file(&tmp_json);
     }
 }

@@ -22,9 +22,12 @@ use k2busd::client::{
 };
 use k2busd::monitor::{MonitorConfigPatch, MonitorMotorSpec, MonitorSnapshot};
 use k2busd::proto::{
-    self as bus_proto, ParamType, ParsedFrame, ProtectionDetail, RejectReason,
-    BLOCKED_WRITE_PARAM_IDS, FUNC_GET, FUNC_SYS_PARAM,
-    GET_MCU_TEMP, SYS_PARAM_APPLY, SYS_PARAM_READ, SYS_PARAM_UNREADABLE, SYS_PARAM_WRITE,
+    self as bus_proto, GetValueType, ParamType, ParsedFrame, ProtectionDetail, RejectReason,
+    VoltageEllipseMargin, BLOCKED_WRITE_PARAM_IDS, FUNC_GET, FUNC_SYS_PARAM, GET_CTRL_STATE,
+    GET_ENCODER_POS, GET_ENCODER_RAW_15B, GET_EN_PIN_PB5, GET_IA_FDB, GET_IB_FDB, GET_ID_FDB,
+    GET_ID_REF, GET_IQ_FDB, GET_IQ_REF, GET_MCU_TEMP, GET_POS_FDB, GET_POS_REF, GET_RESERVED,
+    GET_SPD_FDB, GET_SPD_REF, GET_STEP_PULSE_CNT, GET_VBUS, GET_ZAZEN_ACTIVE, SYS_PARAM_APPLY,
+    SYS_PARAM_READ, SYS_PARAM_UNREADABLE, SYS_PARAM_WRITE,
 };
 use k2busd::serial::LazySerial;
 use rustc_hash::FxHashMap;
@@ -923,20 +926,29 @@ impl MotorBusTransport for K2BusdInProcessTransport {
 }
 
 pub const GET_LABELS: &[(u8, &str)] = &[
-    (GET_POSITION, "position"),
-    (GET_SPEED, "speed"),
-    (GET_ID, "id"),
-    (GET_IQ, "iq"),
+    (GET_RESERVED, "reserved"),
+    (GET_POS_REF, "pos_ref"),
+    (GET_SPD_REF, "spd_ref"),
+    (GET_ID_REF, "id_ref"),
+    (GET_IQ_REF, "iq_ref"),
+    (GET_POS_FDB, "position"),
+    (GET_SPD_FDB, "speed"),
+    (GET_ID_FDB, "id"),
+    (GET_IQ_FDB, "iq"),
+    (GET_IA_FDB, "ia"),
+    (GET_IB_FDB, "ib"),
+    (GET_STEP_PULSE_CNT, "step_cnt"),
+    (GET_CTRL_STATE, "ctrl_state"),
+    (GET_EN_PIN_PB5, "en_pin"),
+    (GET_ZAZEN_ACTIVE, "zazen"),
+    (GET_ENCODER_RAW_15B, "enc_raw"),
+    (GET_ENCODER_POS, "enc_pos"),
     (GET_MCU_TEMP, "mcu_temp"),
+    (GET_VBUS, "vbus"),
 ];
 
 pub fn lookup_get_label(index: u8) -> &'static str {
-    for &(idx, label) in GET_LABELS {
-        if idx == index {
-            return label;
-        }
-    }
-    "value"
+    bus_proto::lookup_get_label(index)
 }
 
 // ============================================================================
@@ -954,10 +966,10 @@ pub const CALIBRATION_PROGRESS_ENCODER: u8 = 0xC0;
 pub const CALIBRATION_NEAR_ZERO: f64 = 0.15;
 pub const MCU_TEMP_MAX: f64 = 115.0;
 
-pub const GET_POSITION: u8 = 0x05;
-pub const GET_SPEED: u8 = 0x06;
-pub const GET_ID: u8 = 0x07;
-pub const GET_IQ: u8 = 0x08;
+pub const GET_POSITION: u8 = GET_POS_FDB;
+pub const GET_SPEED: u8 = GET_SPD_FDB;
+pub const GET_ID: u8 = GET_ID_FDB;
+pub const GET_IQ: u8 = GET_IQ_FDB;
 
 pub const WAKE_PAYLOAD: [u8; 3] = [0x00, 0x0E, 0x01];
 pub const HANDSHAKE_PAYLOAD: [u8; 3] = [0x00, 0x0E, 0x02];
@@ -1725,6 +1737,67 @@ impl Drop for WakePinRestoreGuard<'_> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct MotorWindingParams {
+    pub r_ohm: f64,
+    pub l_henry: f64,
+    pub ke_v_s_rad: f64,
+}
+
+impl MotorWindingParams {
+    pub fn default_for_axis(axis: &str) -> Self {
+        if axis.eq_ignore_ascii_case("e") {
+            Self {
+                r_ohm: 2.0,
+                l_henry: 0.0012,
+                ke_v_s_rad: 0.0463,
+            }
+        } else {
+            Self {
+                r_ohm: 0.78,
+                l_henry: 0.0014,
+                ke_v_s_rad: 0.098_676_056,
+            }
+        }
+    }
+}
+
+/// Structured live `opcode 0x08` (`10`-byte DMA-safe) telemetry snapshot for one FOC motor.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MotorTelemetrySample {
+    pub motor: String,
+    pub vbus_v: Option<f64>,
+    pub pos_ref_rad: Option<f64>,
+    pub pos_fdb_rad: Option<f64>,
+    pub pos_err_mrad: Option<f64>,
+    pub pos_err_um: Option<f64>,
+    pub spd_ref_rad_s: Option<f64>,
+    pub spd_fdb_rad_s: Option<f64>,
+    pub id_ref_a: Option<f64>,
+    pub id_fdb_a: Option<f64>,
+    pub iq_ref_a: Option<f64>,
+    pub iq_fdb_a: Option<f64>,
+    pub ia_fdb_a: Option<f64>,
+    pub ib_fdb_a: Option<f64>,
+    pub step_pulse_cnt: Option<i64>,
+    pub encoder_pos: Option<i64>,
+    pub zazen_active: Option<bool>,
+    pub driver_enabled: Option<bool>,
+    pub mcu_temp_c: Option<f64>,
+    pub voltage_margin: Option<VoltageEllipseMargin>,
+}
+
+/// Symmetric 3-point timestamped `0x08` cruise tracking sample (`pos_ref(t1), pos_fdb(t2), pos_ref(t3)`),
+/// eliminating inter-frame motion bias without using 167-byte `0x15` DMA-overflow frames.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct BracketedTrackingSample {
+    pub omega_rad_s: f64,
+    pub err_rad: f64,
+    pub err_um: f64,
+    pub lag_ms: f64,
+    pub dt_bracket_ms: f64,
+}
+
 /// Closed-loop FOC motor bus controller (`[k2_motor_bus]`).
 pub struct K2MotorBus {
     pub cfg: K2MotorBusConfig,
@@ -1740,6 +1813,8 @@ pub struct K2MotorBus {
     pub last_faults: BTreeMap<String, FaultRecord>,
     pub temps: BTreeMap<String, f64>,
     pub temp_sensors: BTreeMap<String, MotorMcuTempSensor>,
+    pub last_telemetry: BTreeMap<String, MotorTelemetrySample>,
+    winding_cache: FxHashMap<String, MotorWindingParams>,
     temp_hot: FxHashMap<String, bool>,
     verified_sys_params: FxHashMap<(String, u8), f64>,
     temp_x_kp: Option<f64>,
@@ -1779,6 +1854,8 @@ impl K2MotorBus {
             last_faults: BTreeMap::new(),
             temps: BTreeMap::new(),
             temp_sensors,
+            last_telemetry: BTreeMap::new(),
+            winding_cache: FxHashMap::default(),
             temp_hot: FxHashMap::default(),
             verified_sys_params: FxHashMap::default(),
             temp_x_kp: None,
@@ -2711,6 +2788,209 @@ impl K2MotorBus {
         Ok((before, after, persistent))
     }
 
+    /// Update or insert a live runtime parameter override in `self.cfg.param_overrides`
+    /// (e.g. after `FOC_SERVO_AUTOTUNE`), keeping `MOTOR_PARAM_STATUS` and `MOTOR_STALL_MODE DATA=2`
+    /// `G6` restoration synchronized with the newly tuned RAM gain.
+    pub fn upsert_runtime_param_override(&mut self, axis: &str, pid: u8, value: f64) {
+        let lower = axis.trim().to_ascii_lowercase();
+        let (name, vtype) = lookup_sys_param_by_id(pid)
+            .map(|(n, ty)| (n.to_string(), ty))
+            .unwrap_or_else(|| (format!("0x{pid:02x}"), bus_proto::default_param_type(pid)));
+        let list = self.cfg.param_overrides.entry(lower.clone()).or_default();
+        if let Some(existing) = list.iter_mut().find(|s| s.pid == pid) {
+            existing.target = value;
+            existing.vtype = vtype;
+        } else {
+            list.push(ParamOverrideSpec {
+                pid,
+                name,
+                vtype,
+                target: value,
+            });
+        }
+        self.note_verified_sys_param(&lower, pid, value);
+    }
+
+    pub fn read_winding_params(
+        &mut self,
+        transport: &mut dyn MotorBusTransport,
+        name: &str,
+    ) -> MotorWindingParams {
+        let lower = name.trim().to_ascii_lowercase();
+        if let Some(&cached) = self.winding_cache.get(&lower) {
+            return cached;
+        }
+        let fallback = MotorWindingParams::default_for_axis(&lower);
+        let r = self
+            .read_sys_param(transport, &lower, 0x29, Some(ParamType::Float), 0.15)
+            .ok()
+            .flatten()
+            .filter(|&v| v > 0.05 && v < 25.0);
+        let l = self
+            .read_sys_param(transport, &lower, 0x2A, Some(ParamType::Float), 0.15)
+            .ok()
+            .flatten()
+            .filter(|&v| v > 1.0e-5 && v < 0.1);
+        let ke = self
+            .read_sys_param(transport, &lower, 0x2B, Some(ParamType::Float), 0.15)
+            .ok()
+            .flatten()
+            .filter(|&v| v > 1.0e-3 && v < 2.0);
+        let wp = MotorWindingParams {
+            r_ohm: r.unwrap_or(fallback.r_ohm),
+            l_henry: l.unwrap_or(fallback.l_henry),
+            ke_v_s_rad: ke.unwrap_or(fallback.ke_v_s_rad),
+        };
+        if r.is_some() && l.is_some() && ke.is_some() {
+            self.winding_cache.insert(lower, wp);
+        }
+        wp
+    }
+
+    /// Read a symmetric 3-point timestamped `0x08` tracking bracket (`pos_ref(t1) -> pos_fdb(t2) -> pos_ref(t3)`)
+    /// using strictly 10-byte `FUNC_GET` frames (`0%` `DMA1_Channel3` overflow risk on `/dev/ttyS5`
+    /// and full support for Extruder `E` over `nozzle_mcu`).
+    pub fn read_bracketed_tracking_sample(
+        &mut self,
+        host: &dyn HostAdapter,
+        transport: &mut dyn MotorBusTransport,
+        name: &str,
+        mm_per_rev: f64,
+    ) -> Result<Option<BracketedTrackingSample>, String> {
+        let t0 = host.monotonic();
+        let Some(ref1) = self.read_value(transport, name, GET_POS_REF)? else {
+            return Ok(None);
+        };
+        let t1 = 0.5 * (t0 + host.monotonic());
+
+        let tf0 = host.monotonic();
+        let Some(fdb) = self.read_value(transport, name, GET_POS_FDB)? else {
+            return Ok(None);
+        };
+        let t2 = 0.5 * (tf0 + host.monotonic());
+
+        let tr0 = host.monotonic();
+        let Some(ref2) = self.read_value(transport, name, GET_POS_REF)? else {
+            return Ok(None);
+        };
+        let t3 = 0.5 * (tr0 + host.monotonic());
+
+        let dt = (t3 - t1).max(1.0e-4);
+        let frac = ((t2 - t1) / dt).clamp(0.0, 1.0);
+        let dref = bus_proto::wrap_angle_pi(ref2 - ref1);
+        let omega = dref / dt;
+        let interp_ref = ref1 + frac * dref;
+        let err_rad = bus_proto::wrap_angle_pi(interp_ref - fdb);
+        let um_per_rad = if mm_per_rev > 0.0 {
+            (mm_per_rev * 1000.0) / (2.0 * PI)
+        } else {
+            0.0
+        };
+        let lag_ms = if omega.abs() > 1.0 {
+            (err_rad / omega) * 1000.0
+        } else {
+            0.0
+        };
+        Ok(Some(BracketedTrackingSample {
+            omega_rad_s: omega,
+            err_rad,
+            err_um: err_rad * um_per_rad,
+            lag_ms,
+            dt_bracket_ms: dt * 1000.0,
+        }))
+    }
+
+    pub fn read_motor_telemetry(
+        &mut self,
+        host: &mut dyn HostAdapter,
+        transport: &mut dyn MotorBusTransport,
+        name: &str,
+        mm_per_rev: f64,
+    ) -> Result<MotorTelemetrySample, String> {
+        let lower = name.trim().to_ascii_lowercase();
+        let vbus_v = self.read_value(transport, &lower, GET_VBUS)?;
+        let pos_ref_rad = self.read_value(transport, &lower, GET_POS_REF)?;
+        let pos_fdb_rad = self.read_value(transport, &lower, GET_POS_FDB)?;
+        let spd_ref_rad_s = self.read_value(transport, &lower, GET_SPD_REF)?;
+        let spd_fdb_rad_s = self.read_value(transport, &lower, GET_SPD_FDB)?;
+        let id_ref_a = self.read_value(transport, &lower, GET_ID_REF)?;
+        let id_fdb_a = self.read_value(transport, &lower, GET_ID_FDB)?;
+        let iq_ref_a = self.read_value(transport, &lower, GET_IQ_REF)?;
+        let iq_fdb_a = self.read_value(transport, &lower, GET_IQ_FDB)?;
+        let ia_fdb_a = self.read_value(transport, &lower, GET_IA_FDB)?;
+        let ib_fdb_a = self.read_value(transport, &lower, GET_IB_FDB)?;
+        let step_pulse_cnt = self
+            .read_value(transport, &lower, GET_STEP_PULSE_CNT)?
+            .map(|v| v.round() as i64);
+        let encoder_pos = self
+            .read_value(transport, &lower, GET_ENCODER_POS)?
+            .map(|v| v.round() as i64);
+        let zazen_active = self
+            .read_value(transport, &lower, GET_ZAZEN_ACTIVE)?
+            .map(|v| v.round() as i64 != 0);
+        let driver_enabled = self
+            .read_value(transport, &lower, GET_EN_PIN_PB5)?
+            .map(|v| v.round() as i64 == 0);
+        let mcu_temp_c = self.read_value(transport, &lower, GET_MCU_TEMP)?;
+        if let Some(t) = mcu_temp_c {
+            self.record_temp(host, &lower, round1(t));
+        }
+
+        let (pos_err_mrad, pos_err_um) = match (pos_ref_rad, pos_fdb_rad) {
+            (Some(r), Some(f)) => {
+                let err = bus_proto::wrap_angle_pi(r - f);
+                let um = if mm_per_rev > 0.0 {
+                    Some(round2(err * (mm_per_rev * 1000.0) / (2.0 * PI)))
+                } else {
+                    None
+                };
+                (Some(round3(err * 1000.0)), um)
+            }
+            _ => (None, None),
+        };
+
+        let voltage_margin = match (vbus_v, spd_fdb_rad_s, id_fdb_a, iq_fdb_a) {
+            (Some(vb), Some(spd), Some(id), Some(iq)) if vb > 5.0 => {
+                let wp = self.read_winding_params(transport, &lower);
+                Some(bus_proto::compute_voltage_ellipse_margin(
+                    wp.r_ohm,
+                    wp.l_henry,
+                    wp.ke_v_s_rad,
+                    spd,
+                    id,
+                    iq,
+                    vb,
+                ))
+            }
+            _ => None,
+        };
+
+        let sample = MotorTelemetrySample {
+            motor: lower.clone(),
+            vbus_v: vbus_v.map(round3),
+            pos_ref_rad: pos_ref_rad.map(|v| (v * 10000.0).round() / 10000.0),
+            pos_fdb_rad: pos_fdb_rad.map(|v| (v * 10000.0).round() / 10000.0),
+            pos_err_mrad,
+            pos_err_um,
+            spd_ref_rad_s: spd_ref_rad_s.map(round3),
+            spd_fdb_rad_s: spd_fdb_rad_s.map(round3),
+            id_ref_a: id_ref_a.map(|v| (v * 10000.0).round() / 10000.0),
+            id_fdb_a: id_fdb_a.map(|v| (v * 10000.0).round() / 10000.0),
+            iq_ref_a: iq_ref_a.map(|v| (v * 10000.0).round() / 10000.0),
+            iq_fdb_a: iq_fdb_a.map(|v| (v * 10000.0).round() / 10000.0),
+            ia_fdb_a: ia_fdb_a.map(|v| (v * 10000.0).round() / 10000.0),
+            ib_fdb_a: ib_fdb_a.map(|v| (v * 10000.0).round() / 10000.0),
+            step_pulse_cnt,
+            encoder_pos,
+            zazen_active,
+            driver_enabled,
+            mcu_temp_c: mcu_temp_c.map(round1),
+            voltage_margin,
+        };
+        self.last_telemetry.insert(lower, sample.clone());
+        Ok(sample)
+    }
+
     pub fn read_value(
         &mut self,
         transport: &mut dyn MotorBusTransport,
@@ -2722,12 +3002,7 @@ impl K2MotorBus {
         let Some(frame) = frame_opt else {
             return Ok(None);
         };
-        if frame.payload.len() != 4 {
-            return Ok(None);
-        }
-        Ok(Some(
-            f32::from_le_bytes(frame.payload[..4].try_into().unwrap()) as f64,
-        ))
+        Ok(bus_proto::decode_get_f64(index, &frame.payload).ok())
     }
 
     pub fn read_temps(
@@ -3632,7 +3907,10 @@ impl K2MotorBus {
         for idx in indices {
             let val = self.read_value(transport, &name, idx)?;
             let label = lookup_get_label(idx);
+            let is_int_ch = bus_proto::lookup_get_channel(idx)
+                .is_some_and(|s| matches!(s.vtype, GetValueType::Int32 | GetValueType::Uint32));
             let val_s = match val {
+                Some(v) if is_int_ch => format!("{}", v.round() as i64),
                 Some(v) => format!("{v:.4}"),
                 None => "?".to_string(),
             };
@@ -3643,6 +3921,66 @@ impl K2MotorBus {
             name.to_ascii_uppercase(),
             parts.join(" ")
         ));
+        Ok(())
+    }
+
+    pub fn cmd_motor_telemetry(
+        &mut self,
+        host: &mut dyn HostAdapter,
+        transport: &mut dyn MotorBusTransport,
+        gcmd: &GcodeParams,
+    ) -> Result<(), String> {
+        let names = self.motor_names(transport.has_e_bridge());
+        let raw_motor = gcmd.get_str("MOTOR").unwrap_or("all").trim().to_ascii_lowercase();
+        let targets: Vec<String> = if raw_motor == "all" {
+            names.clone()
+        } else if names.contains(&raw_motor) {
+            vec![raw_motor]
+        } else {
+            Self::parse_axis_spec(&raw_motor, &names)
+                .map_err(|_| format!("MOTOR must be all or one of {}", names.join(", ")))?
+        };
+
+        let mut lines = Vec::new();
+        for axis in targets {
+            let mm_per_rev = match axis.as_str() {
+                "x" | "y" => 40.0,
+                "z" | "z1" => 8.0,
+                _ => 22.6,
+            };
+            let s = self.read_motor_telemetry(host, transport, &axis, mm_per_rev)?;
+            let vbus_s = s.vbus_v.map_or("?".into(), |v| format!("{v:.2}V"));
+            let temp_s = s.mcu_temp_c.map_or("?".into(), |v| format!("{v:.1}C"));
+            let iq_s = s.iq_fdb_a.map_or("?".into(), |v| format!("{v:+.3}A"));
+            let id_s = s.id_fdb_a.map_or("?".into(), |v| format!("{v:+.3}A"));
+            let spd_s = s.spd_fdb_rad_s.map_or("?".into(), |v| format!("{v:+.2}rad/s"));
+            let err_s = s.pos_err_um.map_or("?".into(), |v| format!("{v:+.1}um"));
+            let enc_s = s.encoder_pos.map_or("?".into(), |v| format!("{v}"));
+            let zaz_s = match s.zazen_active {
+                Some(true) => "on",
+                Some(false) => "off",
+                None => "?",
+            };
+            let en_s = match s.driver_enabled {
+                Some(true) => "en",
+                Some(false) => "off",
+                None => "?",
+            };
+            let vm_s = match s.voltage_margin {
+                Some(vm) => format!(
+                    " Vreq={:.2}V({:.0}%, head={:.2}V)",
+                    vm.v_req_v,
+                    vm.utilization * 100.0,
+                    vm.headroom_v
+                ),
+                None => String::new(),
+            };
+            lines.push(format!(
+                "{}: state={en_s} zazen={zaz_s} Vbus={vbus_s} iq={iq_s} id={id_s} spd={spd_s} err={err_s} enc={enc_s} temp={temp_s}{vm_s}",
+                axis.to_ascii_uppercase()
+            ));
+        }
+        host.respond_info(&format!("FOC Servo Telemetry:\n{}", lines.join("\n")));
         Ok(())
     }
 
@@ -3795,6 +4133,7 @@ impl K2MotorBus {
             "stall_armed": self.stall_armed,
             "x_kp_unrestored": self.temp_x_kp.is_some(),
             "bus_errors": self.bus_errors,
+            "telemetry": self.last_telemetry,
         })
     }
 
@@ -15853,6 +16192,7 @@ impl K2CfsHarkSuite {
             "MOTOR_TEMPS" => self.motor_bus.cmd_motor_temps(host, transport)?,
             "MOTOR_E_ADDR" => self.motor_bus.cmd_motor_e_addr(host, transport)?,
             "MOTOR_VALUES" => self.motor_bus.cmd_motor_values(host, transport, &gcmd)?,
+            "MOTOR_TELEMETRY" => self.motor_bus.cmd_motor_telemetry(host, transport, &gcmd)?,
             "MOTOR_BUS_SEND" => self.motor_bus.cmd_motor_bus_send(host, transport, &gcmd)?,
             // Section 2A: Slot & Tool-Map Store + PID profiles
             "CFS_SLOTS" => self.cfs_slots.cmd_cfs_slots(host, self.cfs.fitted),
@@ -16457,13 +16797,35 @@ mod tests {
                     bus_proto::build_frame(addr, &[0x00, FUNC_STALL_MODE, mode]).unwrap()
                 }
                 FUNC_GET => {
-                    if payload.get(2) == Some(&GET_MCU_TEMP) {
-                        let mut p = vec![0x00, FUNC_GET];
-                        p.extend_from_slice(&m.mcu_temp.to_le_bytes());
-                        bus_proto::build_frame(addr, &p).unwrap()
-                    } else {
-                        Vec::new()
+                    let ch = payload.get(2).copied().unwrap_or(0xFF);
+                    let mut p = vec![0x00, FUNC_GET];
+                    match ch {
+                        bus_proto::GET_RESERVED => p.extend_from_slice(&0u32.to_le_bytes()),
+                        bus_proto::GET_POS_REF => p.extend_from_slice(&1.5000_f32.to_le_bytes()),
+                        bus_proto::GET_SPD_REF => p.extend_from_slice(&39.27_f32.to_le_bytes()),
+                        bus_proto::GET_ID_REF => p.extend_from_slice(&0.0_f32.to_le_bytes()),
+                        bus_proto::GET_IQ_REF => p.extend_from_slice(&0.42_f32.to_le_bytes()),
+                        bus_proto::GET_POS_FDB => p.extend_from_slice(&1.4996_f32.to_le_bytes()),
+                        bus_proto::GET_SPD_FDB => p.extend_from_slice(&39.20_f32.to_le_bytes()),
+                        bus_proto::GET_ID_FDB => p.extend_from_slice(&(-0.03_f32).to_le_bytes()),
+                        bus_proto::GET_IQ_FDB => p.extend_from_slice(&0.41_f32.to_le_bytes()),
+                        bus_proto::GET_IA_FDB => p.extend_from_slice(&0.28_f32.to_le_bytes()),
+                        bus_proto::GET_IB_FDB => p.extend_from_slice(&(-0.30_f32).to_le_bytes()),
+                        bus_proto::GET_STEP_PULSE_CNT => {
+                            p.extend_from_slice(&(-640_i32).to_le_bytes())
+                        }
+                        bus_proto::GET_CTRL_STATE => p.extend_from_slice(&3_u32.to_le_bytes()),
+                        bus_proto::GET_EN_PIN_PB5 => p.extend_from_slice(&0_u32.to_le_bytes()),
+                        bus_proto::GET_ZAZEN_ACTIVE => p.extend_from_slice(&1_u32.to_le_bytes()),
+                        bus_proto::GET_ENCODER_RAW_15B => {
+                            p.extend_from_slice(&7831_u32.to_le_bytes())
+                        }
+                        bus_proto::GET_ENCODER_POS => p.extend_from_slice(&7831_i32.to_le_bytes()),
+                        GET_MCU_TEMP => p.extend_from_slice(&m.mcu_temp.to_le_bytes()),
+                        bus_proto::GET_VBUS => p.extend_from_slice(&24.62_f32.to_le_bytes()),
+                        _ => return Vec::new(),
                     }
+                    bus_proto::build_frame(addr, &p).unwrap()
                 }
                 FUNC_SYS_PARAM => match payload.get(2).copied() {
                     Some(SYS_PARAM_READ) => {
@@ -18855,5 +19217,79 @@ mod tests {
             "toolchange near Z max must clamp lift to Z350.000, got: {:?}",
             host.gcodes
         );
+    }
+
+    #[test]
+    fn test_motor_telemetry_integer_get_channels_bracketed_tracking_and_runtime_override() {
+        let mut host = MockHost::new();
+        let mut tr = MockTransport::new();
+        let mut bus = K2MotorBus::new(K2MotorBusConfig::default());
+        assert!(bus.wake_motors(&mut host, &mut tr).unwrap());
+
+        // Set realistic winding R, L, Ke on motor X (`0x81`)
+        if let Some(mx) = tr.motors.get_mut(&0x81) {
+            mx.params.insert(0x29, 0.78);
+            mx.params.insert(0x2A, 0.0014);
+            mx.params.insert(0x2B, 0.098676);
+        }
+
+        // 1. Integer vs float `0x08` channels in `MOTOR_VALUES`:
+        //    `step_pulse_cnt` (`0x0b` i32 = -640), `zazen_active` (`0x0e` u32 = 1),
+        //    `encoder_raw_15b` (`0x0f` u32 = 7831), `mcu_temp` (`0x11` f32 = 42.5000), `vbus` (`0x12` f32 = 24.6200)
+        host.infos.clear();
+        bus.cmd_motor_values(
+            &mut host,
+            &mut tr,
+            &GcodeParams::parse_line("MOTOR_VALUES MOTOR=x INDEX=11,14,15,17,18"),
+        )
+        .unwrap();
+        let line = host.infos.last().expect("MOTOR_VALUES output");
+        assert!(line.contains("step_cnt(0b)=-640"), "line={line}");
+        assert!(line.contains("zazen(0e)=1"), "line={line}");
+        assert!(line.contains("enc_raw(0f)=7831"), "line={line}");
+        assert!(line.contains("mcu_temp(11)=42.5000"), "line={line}");
+        assert!(line.contains("vbus(12)=24.6200"), "line={line}");
+
+        // 2. `read_bracketed_tracking_sample`: 10-byte DMA-safe 3-point tracking bracket
+        //    (`1.5000 - 1.4996 = +0.0004 rad` -> `0.0004 * 40 / (2*pi) * 1000 = +2.546 µm`)
+        let brk = bus
+            .read_bracketed_tracking_sample(&host, &mut tr, "x", 40.0)
+            .unwrap()
+            .expect("bracketed sample");
+        assert!((brk.err_um - 2.5465).abs() < 0.05, "brk={brk:?}");
+        assert!((brk.err_rad - 0.0004).abs() < 1.0e-5, "brk={brk:?}");
+
+        // 3. `cmd_motor_telemetry` (`MOTOR_TELEMETRY`): populates `bus.get_status()["telemetry"]`
+        //    with voltage-ellipse utilization (`< 30%` at `39.2 rad/s` on `24.62 V` bus) and `zazen` state
+        host.infos.clear();
+        bus.cmd_motor_telemetry(
+            &mut host,
+            &mut tr,
+            &GcodeParams::parse_line("MOTOR_TELEMETRY MOTOR=x"),
+        )
+        .unwrap();
+        let tel_line = host.infos.last().expect("MOTOR_TELEMETRY output");
+        assert!(tel_line.contains("Vbus=24.62V"), "tel_line={tel_line}");
+        assert!(tel_line.contains("Vreq="), "tel_line={tel_line}");
+        assert!(tel_line.contains("zazen=on"), "tel_line={tel_line}");
+        let st = bus.get_status();
+        let x_util = st["telemetry"]["x"]["voltage_margin"]["utilization"]
+            .as_f64()
+            .expect("voltage_margin.utilization");
+        assert!((0.05..=0.35).contains(&x_util), "x_util={x_util}");
+        assert_eq!(st["telemetry"]["x"]["zazen_active"], json!(true));
+
+        // 4. `upsert_runtime_param_override`: updates configured override so `restore_x_kp_if_needed`
+        //    preserves the autotuned `Kp=300` instead of reverting to stock `100`!
+        bus.upsert_runtime_param_override("x", 0x46, 300.0);
+        let ov = bus
+            .cfg
+            .param_overrides
+            .get("x")
+            .and_then(|v| v.iter().find(|s| s.pid == 0x46))
+            .expect("x 0x46 override");
+        assert_eq!(ov.target, 300.0);
+        assert_eq!(ov.name, "controller_pos_loop_pid_param_kp");
+        assert!(!bus.restore_x_kp_if_needed(&mut tr).unwrap());
     }
 }

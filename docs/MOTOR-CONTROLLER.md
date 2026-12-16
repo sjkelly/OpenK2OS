@@ -239,21 +239,72 @@ notch filters (0x92-0x9d), the torque-ripple compensator (0x9e-0xa7), the
 second-order output filters (0x83-0x8c) and the position loop ki/kd. No K2
 model enables them in Creality's configs either.
 
-## Telemetry
+## Telemetry, Multi-Drop DMA Safety & Closed-Loop Autotuning
 
-`PAYLOAD=0015 READ_LEN=400` returns 10 consecutive control-loop records of
-4 `float32` each: target position, feedback position, an internal value and
-the error, in radians. `0016` returns the speed equivalents. It is a snapshot
-of about 1-2 ms, not a stream. `tools/motor/run_motor_tests.py` polls it during
-test moves together with the head accelerometer, and
-`analyze_motor_tests.py` summarises a run.
+### `0x15` / `0x16` Control-Loop Ring Snapshots & Stock `100`-Byte RX DMA Hazard
 
-## Measured baseline (stock gains, F021)
+`PAYLOAD=0015 READ_LEN=400` and `PAYLOAD=0016 READ_LEN=400` return 10 consecutive
+control-loop records (`7,142.857 Hz` = `140.0 µs`/sample, `1.26 ms` window) of
+4 little-endian `float32` values (`167`-byte total wire frame: `f7 <addr> a4 <status> <15|16> 0a <160B> <crc>`):
 
-| Test | Tracking error RMS / max | Vibration above 35 Hz |
-| --- | --- | --- |
-| 200 mm/s, 5000 mm/s² | 6-7 / 8 µm | 550-750 mm/s² |
-| 300 mm/s, 20000 mm/s² | 8-10 / 11 µm | 1150-1400 mm/s² |
+- **`0x15` (`pos_data`, radians, wrapping `[0, 2\pi)` in `singleturn_control_mode`):**
+  `[raw_step_rad, td_pos_ref_rad, pos_fdb_rad, internal_err_rad]` (`col0` = raw
+  `TIM3` step angle, `col1` = `fhan` tracking-differentiator smoothed reference,
+  `col2` = `MT6826S` shaft feedback, `col3` = internal loop residual; wrap
+  differences into `[-\pi, +\pi)` before computing tracking error).
+- **`0x16` (`spd_data`):** `[spd_ref_rad_s, spd_fdb_rad_s, td_spd_rad_s, iq_cmd_a]`.
+
+**Multi-drop RS485 `DMA1_Channel3` RX overflow warning (`mot*_C30-mot2_002_081`):**
+Disassembly of `mot2_002_081` (`0x4b42`, `0xbe64`, `0xd5c2`) shows `USART3_RX` uses
+a **non-circular `100`-byte DMA buffer** (`CNTR = 100`) and polls `USART_FLAG_IDLE`
+in the background `main()` loop rather than an ISR. Whenever one motor transmits a
+`167`-byte `0x15`/`0x16` reply on shared `/dev/ttyS5`, every listening peer motor
+overflows its `100`-byte RX DMA buffer (`CNTR -> 0`, `USART_FLAG_ORE = 1`). Sending
+another TX frame before peer main loops observe bus-idle and reset `DMA1_Channel3`
+causes dropped commands and can wedge peer `USART3` receivers until a `24 V` power
+cycle. `k2busd` therefore enforces two hardware guardrails:
+
+1. Rejects any motor/broadcast TX frame exceeding `100` wire bytes (`payload > 96 B`)
+   as well as `0xCC` (`char_cmd_support`) writes on the shared bus.
+2. Holds the bus idle for `6 ms` after any `>= 100`-byte motor reply before
+   transmitting the next request.
+
+`tools/motor/run_motor_tests.py` and `analyze_motor_tests.py` remain available for
+bench diagnostic `0x15`/`0x16` captures, while production runtime telemetry and
+autotuning use strictly `10`-byte `opcode 0x08` (`get`) frames (`0%` DMA overflow
+risk on `/dev/ttyS5` and compatible with `nozzle_mcu`'s `64`-byte `transparent_send`
+extruder bridge).
+
+### `MOTOR_TELEMETRY`, `FOC_SERVO_AUTOTUNE` & `Synced PA` Delay Alignment
+
+- **`MOTOR_TELEMETRY [MOTOR=all|x|y|z|z1|e]`:** Reads typed `opcode 0x08` channels
+  (`vbus`, `pos_ref`/`pos_fdb`, `spd_ref`/`spd_fdb`, `id`/`iq`, `step_cnt`,
+  `enc_raw`, `zazen`, `en_pin`, `mcu_temp`) together with winding `R`/`L`/`Ke`
+  (`0x29..0x2b`), computes live `24 V` 2-phase $d$-$q$ voltage-ellipse demand and
+  utilization (`k2busd::proto::compute_voltage_ellipse_margin`), and exposes them
+  under `k2_motor_bus.telemetry`.
+- **`FOC_SERVO_AUTOTUNE` & `FOC_SERVO_STATUS`:** Performs RAM-only closed-loop
+  CoreXY (`0x81` / `0x82`) gain & phase matching using symmetric 3-point timestamped
+  `10`-byte `0x08` tracking brackets (`pos_ref(t1) -> pos_fdb(t2) -> pos_ref(t3)`)
+  paired with `1600 Hz` `[lis2dw_k2]` nozzle accelerometer sweeps (scoring cross-axis
+  CoreXY leakage and rejecting `>120 Hz` servo hum spikes, `Vbus < 20.5 V` sag,
+  `LESO` observer bandwidths above the gantry resonance ceiling, or any latched
+  protection fault with automatic RAII RAM rollback). After selecting symmetric
+  CoreXY gains, it runs a mandatory idle `zazen` (`0x0e = 1`) stability soak
+  (`SOAK_S=300` default) and aligns `[extruder]` `Synced PA` `time_offset`
+  (`SET_PRESSURE_ADVANCE TIME_OFFSET=...`) to the closed-loop servo group-delay
+  differential $\Delta\tau_{\text{servo}} = \tau_{\text{servo},E} - \tau_{\text{servo},XY}$
+  (`~+1.7 ms` for `E Kp=150` vs. `XY Kp=300`) before optional `SAVE=1` /
+  `WRITE_OVERRIDES=1` persistence.
+
+## Measured baseline (stock vs. symmetric CoreXY `Kp`, K2 & K2 Plus)
+
+| Test | Configuration | Tracking error RMS / max | Notes |
+| --- | --- | --- | --- |
+| 200 mm/s, 5000 mm/s² (`F021`) | Stock `Kp=300` | 6–7 / 8 µm | `550–750 mm/s²` `>35 Hz` |
+| 300 mm/s, 20000 mm/s² (`F021`) | Stock `Kp=300` | 8–10 / 11 µm | `1150–1400 mm/s²` `>35 Hz` |
+| 250 mm/s, 10000 mm/s² (`F008` K2 Plus) | Stock asymmetric (`X Kp=100`, `Y Kp=300`) | **X: 7.76 / 19.49 µm** vs. **Y: 2.70 / 6.17 µm** | `2.9×` CoreXY A/B dynamic stiffness mismatch |
+| 250 mm/s, 10000 mm/s² (`F008` K2 Plus) | Matched symmetric (`X Kp=300`, `Y Kp=300`) | **X: 2.36 µm RMS** vs. **Y: 2.70 µm RMS** | **`3.3×` X error reduction** (`0.34 µm` A/B parity) |
 
 The micrometre figures use the live-verified **20-tooth GT2 (`40.000 mm/rev`)**
 XY pulley pitch (`800` `16×` microsteps and `8,192` `15-bit` encoder counts per

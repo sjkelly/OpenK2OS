@@ -337,6 +337,9 @@ pub struct ExtruderData {
     pub slow_weight: f64,
     /// Asymmetric viscoelastic decompression/pre-charge lead `\delta t_{ve}` (s).
     pub ve_lead_s: f64,
+    /// Closed-loop servo group-delay differential `\tau_{servo,E} - \tau_{servo,XY}` (s),
+    /// shifting the entire extruder command (`fast_val` + `slow_pa`) by `+time_offset_s`.
+    pub time_offset_s: f64,
     pub inline_pa: [PaParams; INLINE_PA_CAP],
     pub heap_pa: *mut PaParams,
     pub pa_len: usize,
@@ -348,7 +351,8 @@ impl ExtruderData {
     pub fn is_synced_or_viscoelastic_active(&self) -> bool {
         self.half_smooth_time > 0.0
             && ((self.shaper_sync && (self.sp_x.num_pulses > 0 || self.sp_y.num_pulses > 0))
-                || (self.slow_weight > 0.0 && self.slow_half_smooth_time > 0.0))
+                || (self.slow_weight > 0.0 && self.slow_half_smooth_time > 0.0)
+                || self.time_offset_s.abs() > 1.0e-9)
     }
 
     #[inline(always)]
@@ -419,7 +423,10 @@ impl ExtruderData {
                 post = s_post;
             }
         }
-        (pre, post)
+        (
+            (pre + self.time_offset_s).max(0.0),
+            (post - self.time_offset_s).max(0.0),
+        )
     }
 
     #[inline(always)]
@@ -1651,6 +1658,7 @@ pub fn extruder_calc_position_synced_ve(
     cursor: MoveCursor<'_>,
     move_time: f64,
 ) -> f64 {
+    let move_time = move_time + es.time_offset_s;
     let slow_w = if es.slow_half_smooth_time > 0.0 {
         es.slow_weight
     } else {
@@ -3036,6 +3044,7 @@ pub unsafe extern "C" fn extruder_stepper_alloc() -> *mut StepperKinematics {
             inv_slow_half_smooth_time2: 0.0,
             slow_weight: 0.0,
             ve_lead_s: 0.0,
+            time_offset_s: 0.0,
             inline_pa,
             heap_pa: ptr::null_mut(),
             pa_len: 1,
@@ -3123,6 +3132,26 @@ pub unsafe extern "C" fn extruder_set_viscoelastic_params(
         es.slow_weight = sw;
         es.ve_lead_s = if sw > 0.0 {
             ve_lead_s.clamp(-0.45 * slow_hst, 0.45 * slow_hst)
+        } else {
+            0.0
+        };
+    }
+    extruder_note_generation_time(&mut *sk);
+}
+
+/// Set closed-loop servo group-delay differential (`time_offset_s in [-0.025, 0.025]` s)
+/// between the extruder actuator and XY gantry servos.
+#[no_mangle]
+pub unsafe extern "C" fn extruder_set_time_offset(
+    sk: *mut StepperKinematics,
+    time_offset_s: f64,
+) {
+    if sk.is_null() {
+        return;
+    }
+    if let KinKind::Extruder(ref mut es) = (*sk).kind {
+        es.time_offset_s = if time_offset_s.is_finite() {
+            time_offset_s.clamp(-0.025, 0.025)
         } else {
             0.0
         };
@@ -3798,6 +3827,114 @@ mod tests {
             extruder_stepper_free(sk_sync);
             extruder_stepper_free(sk_asym);
             extruder_stepper_free(sk_ve);
+            trapq_free(tq);
+        }
+    }
+
+    #[test]
+    fn test_extruder_time_offset_advances_and_delays_synced_pa_trajectory() {
+        unsafe {
+            let tq = trapq_alloc();
+            // Move 1 (t=0.30..1.50): accel 0.40s @ 25 mm/s^2 -> v=10 mm/s (d=2.0),
+            // cruise 0.40s @ 10 mm/s (d=4.0), decel 0.40s @ 25 mm/s^2 (d=2.0), w_x=0.5 (total E=8.0, E_X=4.0)
+            trapq_append(tq, 0.30, 0.40, 0.40, 0.40, 0.0, 0.0, 0.0, 1.0, 1.0, 0.5, 0.0, 10.0, 25.0);
+            // Move 2 (t=1.50..1.90): stationary post-print rest (`E = 8.0`, `E_X = 4.0`)
+            trapq_append(tq, 1.50, 0.0, 0.40, 0.0, 8.0, 0.0, 4.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+            trapq_check_sentinels(tq);
+
+            let a_sym = [0.25, 0.50, 0.25];
+            let t_x = [0.0, 0.006, 0.012];
+            let t_y = [0.0, 0.014, 0.028];
+
+            let make_sk = |dt_s: f64| -> *mut StepperKinematics {
+                let sk = extruder_stepper_alloc();
+                itersolve_set_trapq(sk, tq, 0.002);
+                extruder_set_pressure_advance(sk, 0.0, 0.032, 0.020);
+                assert_eq!(
+                    extruder_set_shaper_params(sk, b'x' as c_char, 3, a_sym.as_ptr(), t_x.as_ptr()),
+                    0
+                );
+                assert_eq!(
+                    extruder_set_shaper_params(sk, b'y' as c_char, 3, a_sym.as_ptr(), t_y.as_ptr()),
+                    0
+                );
+                extruder_set_viscoelastic_params(sk, 1, 0.016, 0.120, 0.25, 0.005);
+                extruder_set_time_offset(sk, dt_s);
+                sk
+            };
+
+            let sk_zero = make_sk(0.0);
+            let dt = 0.0020; // +2.0 ms servo delay advance (tau_E > tau_XY)
+            let sk_lead = make_sk(dt);
+            let sk_lag = make_sk(-dt);
+
+            // Generation windows must expand symmetrically to cover `time_offset_s.abs()`
+            let pre0 = itersolve_get_gen_steps_pre_active(sk_zero);
+            let post0 = itersolve_get_gen_steps_post_active(sk_zero);
+            assert!(
+                itersolve_get_gen_steps_pre_active(sk_lead) >= pre0 + dt - 1.0e-12,
+                "pre_active did not expand for +time_offset"
+            );
+            assert!(
+                itersolve_get_gen_steps_post_active(sk_lag) >= post0 + dt - 1.0e-12,
+                "post_active did not expand for -time_offset"
+            );
+
+            // Clamping & NaN sanitization
+            let sk_clamp = make_sk(0.500);
+            assert!(
+                (itersolve_get_gen_steps_pre_active(sk_clamp) - (pre0 + 0.025)).abs() < 1.0e-12
+            );
+            extruder_set_time_offset(sk_clamp, f64::NAN);
+            assert!((itersolve_get_gen_steps_pre_active(sk_clamp) - pre0).abs() < 1.0e-12);
+            extruder_stepper_free(sk_clamp);
+
+            // Note: `trapq_append` at `print_time = 0.30 > 0` prepends a stationary null move `[0.00, 0.30]`
+            // at `seg_idx = 1`, followed by accel (`seg_idx = 2`), cruise (`seg_idx = 3`), decel (`seg_idx = 4`),
+            // and post-print rest (`seg_idx = 5`).
+            // Exact time-shift identity across accel, cruise, and decel segments:
+            // `pos(t; +dt) == pos_zero(t + dt)` and `pos(t; -dt) == pos_zero(t - dt)`.
+            for &(seg_idx, mt) in &[(2usize, 0.15), (2, 0.32), (3, 0.20), (4, 0.18)] {
+                let cur = MoveCursor::from_trapq(&*tq, seg_idx);
+                let p_lead = (*sk_lead).calc_position(cur, mt);
+                let p_zero_plus = (*sk_zero).calc_position(cur, mt + dt);
+                let p_lag = (*sk_lag).calc_position(cur, mt);
+                let p_zero_minus = (*sk_zero).calc_position(cur, mt - dt);
+                let p_zero = (*sk_zero).calc_position(cur, mt);
+
+                assert!(
+                    (p_lead - p_zero_plus).abs() < 1.0e-12,
+                    "seg {seg_idx} mt={mt}: lead={p_lead} vs zero(t+dt)={p_zero_plus}"
+                );
+                assert!(
+                    (p_lag - p_zero_minus).abs() < 1.0e-12,
+                    "seg {seg_idx} mt={mt}: lag={p_lag} vs zero(t-dt)={p_zero_minus}"
+                );
+                assert!(
+                    p_lead > p_zero + 1.0e-3,
+                    "positive time_offset must advance E trajectory during extrusion"
+                );
+            }
+
+            // Exact C^0 boundary continuity and 100% filament mass conservation (`E = 8.000000 mm` at rest)
+            let mut plan = PaMovePlan::uninit();
+            let mut prev_end: Option<f64> = None;
+            for seg_idx in 1..=5 {
+                let cur = MoveCursor::from_trapq(&*tq, seg_idx);
+                plan.prepare::<true>(&*sk_lead, cur, 0.0, cur.m.move_t);
+                let p0 = plan.eval::<true>(&*sk_lead, cur, 0.0);
+                if let Some(pe) = prev_end {
+                    assert!((p0 - pe).abs() < 1.0e-12, "boundary jump {pe} -> {p0}");
+                }
+                prev_end = Some(plan.eval::<true>(&*sk_lead, cur, cur.m.move_t));
+            }
+            let cur_rest = MoveCursor::from_trapq(&*tq, 5);
+            assert!(((*sk_lead).calc_position(cur_rest, 0.35) - 8.0).abs() < 1.0e-12);
+            assert!(((*sk_lag).calc_position(cur_rest, 0.35) - 8.0).abs() < 1.0e-12);
+
+            extruder_stepper_free(sk_zero);
+            extruder_stepper_free(sk_lead);
+            extruder_stepper_free(sk_lag);
             trapq_free(tq);
         }
     }

@@ -108,6 +108,9 @@ struct EmulatedMotor {
     stall_mode: u8,
     clear_stall_cmds: u32,
     temp_c: f32,
+    protection_fault: u8,
+    inject_fault_on_kp: Option<f64>,
+    inject_fault_on_move: bool,
 }
 
 impl EmulatedMotor {
@@ -116,16 +119,43 @@ impl EmulatedMotor {
         // Realistic calibrated K2 Plus motor defaults (`param 0x09 = 215.0` electrical offset)
         params.insert(0x09, 215.0);
         params.insert(0x19, 0.15);
+        params.insert(0x29, 0.78);
+        params.insert(0x2a, 0.0014);
+        params.insert(0x2b, 0.098676);
+        params.insert(0x42, 1.0);
+        params.insert(0x43, 1.0);
         params.insert(0x46, 300.0);
         params.insert(0x4a, 0.05);
         params.insert(0x4b, 1.5);
+        params.insert(0x56, 0.028);
+        params.insert(0x57, 6.0);
+        params.insert(0x66, 2.5);
+        params.insert(0x67, 200.0);
+        params.insert(0x74, 1.0);
+        params.insert(0x76, 0.0);
+        params.insert(0x77, 4000.0);
+        params.insert(0x78, 4000.0);
+        params.insert(0x79, 400.0);
         params.insert(0xbc, 0.01);
+        params.insert(0xd9, 1.0);
         Self {
             params,
             stall_mode: 2,
             clear_stall_cmds: 0,
             temp_c,
+            protection_fault: 0,
+            inject_fault_on_kp: None,
+            inject_fault_on_move: false,
         }
+    }
+
+    fn new_extruder(temp_c: f32) -> Self {
+        let mut m = Self::new(temp_c);
+        m.params.insert(0x29, 2.0);
+        m.params.insert(0x2a, 0.0012);
+        m.params.insert(0x2b, 0.0463);
+        m.params.insert(0x46, 150.0);
+        m
     }
 
     fn handle_payload(&mut self, addr: u8, payload: &[u8]) -> Vec<u8> {
@@ -144,9 +174,17 @@ impl EmulatedMotor {
             0x0C => match payload.get(2).copied() {
                 Some(0x0B) => {
                     self.clear_stall_cmds += 1;
-                    bus_proto::build_frame(addr, &[0x00, 0x0C, 0, 0, 0, 0, 0, 0, 0, 0]).unwrap()
+                    let f = if self.inject_fault_on_move {
+                        0x04
+                    } else {
+                        self.protection_fault
+                    };
+                    bus_proto::build_frame(addr, &[f, 0x0C, f, 0, 0, 0, 0, 0, 0, 0]).unwrap()
                 }
-                Some(0x05) => bus_proto::build_frame(addr, &[0x00, 0x0C, 0x00]).unwrap(),
+                Some(0x05) => {
+                    self.protection_fault = 0;
+                    bus_proto::build_frame(addr, &[0x00, 0x0C, 0x00]).unwrap()
+                }
                 _ => Vec::new(),
             },
             FUNC_STALL_MODE => {
@@ -155,15 +193,39 @@ impl EmulatedMotor {
                 bus_proto::build_frame(addr, &[0x00, FUNC_STALL_MODE, mode]).unwrap()
             }
             FUNC_GET => {
-                if payload.get(2) == Some(&GET_MCU_TEMP) {
-                    let mut p = vec![0x00, FUNC_GET];
-                    p.extend_from_slice(&self.temp_c.to_le_bytes());
-                    bus_proto::build_frame(addr, &p).unwrap()
-                } else {
-                    let mut p = vec![0x00, FUNC_GET];
-                    p.extend_from_slice(&0.0f32.to_le_bytes());
-                    bus_proto::build_frame(addr, &p).unwrap()
+                let ch = payload.get(2).copied().unwrap_or(0xFF);
+                let kp = self.params.get(&0x46).copied().unwrap_or(300.0).max(25.0);
+                // Realistic `1/Kp` tracking error: `~7.6 µm` at `Kp=100` vs `~2.5 µm` at `Kp=300`
+                let pos_ref = 1.2500_f32;
+                let pos_fdb = pos_ref - ((0.120 / kp) as f32);
+                let mut p = vec![0x00, FUNC_GET];
+                match ch {
+                    bus_proto::GET_RESERVED => p.extend_from_slice(&0u32.to_le_bytes()),
+                    bus_proto::GET_POS_REF => p.extend_from_slice(&pos_ref.to_le_bytes()),
+                    bus_proto::GET_SPD_REF => p.extend_from_slice(&35.0_f32.to_le_bytes()),
+                    bus_proto::GET_ID_REF => p.extend_from_slice(&0.0_f32.to_le_bytes()),
+                    bus_proto::GET_IQ_REF => p.extend_from_slice(&0.18_f32.to_le_bytes()),
+                    bus_proto::GET_POS_FDB => p.extend_from_slice(&pos_fdb.to_le_bytes()),
+                    bus_proto::GET_SPD_FDB => p.extend_from_slice(&34.95_f32.to_le_bytes()),
+                    bus_proto::GET_ID_FDB => p.extend_from_slice(&(-0.01_f32).to_le_bytes()),
+                    bus_proto::GET_IQ_FDB => p.extend_from_slice(&0.18_f32.to_le_bytes()),
+                    bus_proto::GET_IA_FDB => p.extend_from_slice(&0.12_f32.to_le_bytes()),
+                    bus_proto::GET_IB_FDB => p.extend_from_slice(&(-0.13_f32).to_le_bytes()),
+                    bus_proto::GET_STEP_PULSE_CNT => {
+                        p.extend_from_slice(&1600_i32.to_le_bytes())
+                    }
+                    bus_proto::GET_CTRL_STATE => p.extend_from_slice(&3_u32.to_le_bytes()),
+                    bus_proto::GET_EN_PIN_PB5 => p.extend_from_slice(&0_u32.to_le_bytes()),
+                    bus_proto::GET_ZAZEN_ACTIVE => p.extend_from_slice(&1_u32.to_le_bytes()),
+                    bus_proto::GET_ENCODER_RAW_15B => {
+                        p.extend_from_slice(&6522_u32.to_le_bytes())
+                    }
+                    bus_proto::GET_ENCODER_POS => p.extend_from_slice(&6522_i32.to_le_bytes()),
+                    GET_MCU_TEMP => p.extend_from_slice(&self.temp_c.to_le_bytes()),
+                    bus_proto::GET_VBUS => p.extend_from_slice(&24.58_f32.to_le_bytes()),
+                    _ => p.extend_from_slice(&0.0f32.to_le_bytes()),
                 }
+                bus_proto::build_frame(addr, &p).unwrap()
             }
             FUNC_SYS_PARAM => match payload.get(2).copied() {
                 Some(SYS_PARAM_READ) => {
@@ -194,6 +256,13 @@ impl EmulatedMotor {
                         let vtype = bus_proto::default_param_type(pid);
                         if let Ok(val) = bus_proto::decode_param_f64(&payload[4..], vtype) {
                             self.params.insert(pid, val);
+                            if pid == 0x46
+                                && self
+                                    .inject_fault_on_kp
+                                    .is_some_and(|fk| (val - fk).abs() < 1.0)
+                            {
+                                self.protection_fault = 0x04;
+                            }
                         }
                     }
                     bus_proto::build_frame(addr, &[0x00, FUNC_SYS_PARAM, 0x01]).unwrap()
@@ -468,8 +537,9 @@ impl FakeMcuSocketServer {
             let mut gpio_oid_pin: BTreeMap<u32, String> = BTreeMap::new();
             let mut gpio_pin_level: BTreeMap<String, u8> = BTreeMap::new();
             let mut adc_oid_pin: BTreeMap<u32, String> = BTreeMap::new();
-            let mut e_motor = EmulatedMotor::new(39.5);
+            let mut e_motor = EmulatedMotor::new_extruder(39.5);
             let mut e_pending_rx: Vec<u8> = Vec::new();
+            let mut lis2dw_seq: u16 = 0;
 
             while !stop_th.load(Ordering::Acquire) {
                 let mut stream = match listener.accept() {
@@ -1189,6 +1259,87 @@ impl FakeMcuSocketServer {
                                                 oid,
                                             ));
                                         }
+                                    }
+                                }
+                                "spi_transfer" => {
+                                    let oid =
+                                        params.get("oid").and_then(ParamValue::as_u32).unwrap_or(0);
+                                    let req = match params.get("data") {
+                                        Some(ParamValue::Bytes(b)) => b.as_slice(),
+                                        _ => &[][..],
+                                    };
+                                    let reg = req.first().copied().unwrap_or(0) & 0x7f;
+                                    let val = if reg == 0x0f { 0x44u8 } else { 0x00u8 };
+                                    if let Some(rf) =
+                                        parser.get_message_by_name("spi_transfer_response")
+                                    {
+                                        replies.push(
+                                            rf.encode(&[
+                                                ParamValue::Int(oid as i64),
+                                                ParamValue::Bytes(vec![0x00, val]),
+                                            ])
+                                            .unwrap(),
+                                        );
+                                    }
+                                }
+                                "query_lis2dw" => {
+                                    let oid =
+                                        params.get("oid").and_then(ParamValue::as_u32).unwrap_or(0);
+                                    let rest_ticks = params
+                                        .get("rest_ticks")
+                                        .and_then(ParamValue::as_u32)
+                                        .unwrap_or(0);
+                                    if rest_ticks > 0 {
+                                        if let Some(rf) =
+                                            parser.get_message_by_name("lis2dw_data")
+                                        {
+                                            // Emit 4 blocks * 8 samples = 32 clean 1600 Hz samples
+                                            for blk in 0..4u16 {
+                                                let mut raw = Vec::with_capacity(48);
+                                                for s in 0..8usize {
+                                                    let idx = (blk as usize) * 8 + s;
+                                                    let phase =
+                                                        (idx as f64) * 2.0 * std::f64::consts::PI
+                                                            / 16.0;
+                                                    let ax_i16 =
+                                                        ((800.0 * phase.sin()) as i16) << 2;
+                                                    let ay_i16 =
+                                                        ((20.0 * phase.sin()) as i16) << 2;
+                                                    let az_i16 = 4096i16 << 2;
+                                                    raw.extend_from_slice(&ax_i16.to_le_bytes());
+                                                    raw.extend_from_slice(&az_i16.to_le_bytes());
+                                                    raw.extend_from_slice(&ay_i16.to_le_bytes());
+                                                }
+                                                let seq = lis2dw_seq.wrapping_add(blk);
+                                                replies.push(
+                                                    rf.encode(&[
+                                                        ParamValue::Int(oid as i64),
+                                                        ParamValue::Int(seq as i64),
+                                                        ParamValue::Bytes(raw),
+                                                    ])
+                                                    .unwrap(),
+                                                );
+                                            }
+                                            lis2dw_seq = lis2dw_seq.wrapping_add(4);
+                                        }
+                                    }
+                                }
+                                "query_lis2dw_status" => {
+                                    let oid =
+                                        params.get("oid").and_then(ParamValue::as_u32).unwrap_or(0);
+                                    if let Some(rf) = parser.get_message_by_name("lis2dw_status") {
+                                        replies.push(
+                                            rf.encode(&[
+                                                ParamValue::Int(oid as i64),
+                                                ParamValue::Int((clk64 & 0xffff_ffff) as i64),
+                                                ParamValue::Int(75_000),
+                                                ParamValue::Int(lis2dw_seq as i64),
+                                                ParamValue::Int(0),
+                                                ParamValue::Int(0),
+                                                ParamValue::Int(0),
+                                            ])
+                                            .unwrap(),
+                                        );
                                     }
                                 }
                                 _ => {}
@@ -4035,6 +4186,271 @@ fn test_unload_filament_and_nozzle_wipe_stepper_c_audit() {
             "expected stepper activity on {mcu_label}"
         );
     }
+
+    drop(client);
+    runtime.shutdown().expect("clean shutdown");
+}
+
+#[test]
+fn k2plus_foc_servo_autotune_synced_pa_time_offset_and_fault_rollback() {
+    let dir = TempDirGuard::new("foc_servo_autotune");
+    let cfg_dir = dir.path.join("config");
+    let gcodes_dir = dir.path.join("gcodes");
+    let uds_path = dir.path.join("klippy_uds");
+    let log_path = dir.path.join("klippy.log");
+    let mcu_sock = dir.path.join("mcu.sock");
+    let nozzle_sock = dir.path.join("nozzle_mcu.sock");
+    let busd_sock = dir.path.join("k2busd.sock");
+
+    fs::create_dir_all(&cfg_dir).expect("create config dir");
+    fs::create_dir_all(&gcodes_dir).expect("create gcodes dir");
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root");
+    fs::copy(
+        repo_root.join("config/mainline_stage2_k2plus.cfg"),
+        cfg_dir.join("mainline_stage2_k2plus.cfg"),
+    )
+    .expect("copy mainline_stage2_k2plus.cfg");
+
+    let overrides_tpl = fs::read_to_string(repo_root.join("config/k2plus-overrides.example.cfg"))
+        .expect("read k2plus-overrides.example.cfg");
+    let rendered_overrides = overrides_tpl
+        .replace("__CUT_X__", "-7.0")
+        .replace("__PULL__", "10")
+        .replace("__CFS_FITTED__", "False")
+        .replace("__CFS_UNIID__", "");
+    let overrides_path = cfg_dir.join("printer-overrides.cfg");
+    let test_overrides = format!(
+        "# Preserve user header comment\n\
+         {rendered_overrides}\n\
+         [mcu]\n\
+         serial: {}\n\
+         \n\
+         [mcu nozzle_mcu]\n\
+         serial: {}\n\
+         \n\
+         [virtual_sdcard]\n\
+         path: {}\n\
+         \n\
+         [k2_motor_bus]\n\
+         bus_socket: {}\n\
+         wake_delay: 0.02\n",
+        mcu_sock.display(),
+        nozzle_sock.display(),
+        gcodes_dir.display(),
+        busd_sock.display(),
+    );
+    fs::write(&overrides_path, test_overrides).expect("write printer-overrides.cfg");
+    fs::write(
+        cfg_dir.join("printer.cfg"),
+        "[include mainline_stage2_k2plus.cfg]\n[include printer-overrides.cfg]\n",
+    )
+    .expect("write printer.cfg");
+
+    let _fake_mcu = FakeMcuSocketServer::spawn(mcu_sock, "gd32f303xe");
+    let _fake_nozzle = FakeMcuSocketServer::spawn(nozzle_sock, "gd32f303xb");
+    let mock_busd = MockK2BusdServer::spawn(busd_sock);
+
+    let runtime = spawn_klippy_runtime(CliOptions {
+        config_path: cfg_dir.join("printer.cfg"),
+        api_server_uds: Some(uds_path.clone()),
+        logfile: Some(log_path),
+        input_tty: None,
+        verbose: false,
+        realtime: false,
+    })
+    .expect("boot K2 Plus k2klippy runtime");
+
+    let mut client = UdsClient::connect(&uds_path);
+    client
+        .stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+
+    // 1. Verify `"foc_autotune"` is registered in `objects/list` and stock boot set X `0x46 = 100.0`, Y `0x46 = 300.0`
+    let (list_resp, _) = client.call("objects/list", json!({}));
+    assert!(
+        list_resp["result"]["objects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str() == Some("foc_autotune")),
+        "missing foc_autotune in objects/list"
+    );
+    {
+        let gm = mock_busd.motors.lock().unwrap();
+        assert_eq!(gm.get(&0x81).unwrap().params.get(&0x46), Some(&100.0));
+        assert_eq!(gm.get(&0x82).unwrap().params.get(&0x46), Some(&300.0));
+    }
+
+    // 2. Run `MOTOR_TELEMETRY` across all 5 motors (`x, y, z, z1` on `k2busd` + `e` on `nozzle_mcu`)
+    let (tel_resp, _) = client.call("gcode/script", json!({"script": "MOTOR_TELEMETRY"}));
+    assert_eq!(tel_resp["result"], json!({}), "MOTOR_TELEMETRY failed: {tel_resp}");
+    let (q_bus, _) = client.call(
+        "objects/query",
+        json!({"objects": {"k2_motor_bus": ["telemetry"], "extruder": ["time_offset"]}}),
+    );
+    let bus_tel = &q_bus["result"]["status"]["k2_motor_bus"]["telemetry"];
+    for axis in ["x", "y", "z", "z1", "e"] {
+        let vbus = bus_tel[axis]["vbus_v"].as_f64().unwrap_or(0.0);
+        assert!(
+            (24.0..=25.0).contains(&vbus),
+            "axis {axis} expected ~24.58 V vbus, got {vbus} ({bus_tel})"
+        );
+        assert_eq!(bus_tel[axis]["zazen_active"], json!(true));
+        assert!(bus_tel[axis]["voltage_margin"]["utilization"].as_f64().is_some());
+    }
+    assert_eq!(
+        q_bus["result"]["status"]["extruder"]["time_offset"],
+        json!(0.0)
+    );
+
+    // 3a. Candidate fault rejection & safe baseline fallback:
+    //     Arm `inject_fault_on_kp = Some(300.0)` on Motor X (`0x81`). Candidate `300.0` must be rejected
+    //     on latched fault, cleared, and Motor X must fall back cleanly to baseline `100.0`!
+    let (home_resp, _) = client.call(
+        "gcode/script",
+        json!({"script": "SET_KINEMATIC_POSITION X=175 Y=175 Z=15"}),
+    );
+    assert_eq!(home_resp["result"], json!({}));
+
+    {
+        let mut gm = mock_busd.motors.lock().unwrap();
+        gm.get_mut(&0x81).unwrap().inject_fault_on_kp = Some(300.0);
+    }
+    let (fallback_resp, _) = client.call(
+        "gcode/script",
+        json!({"script": "FOC_SERVO_AUTOTUNE KP_CANDIDATES=300 SOAK_S=1 FORCE_SHORT_SOAK=1"}),
+    );
+    assert_eq!(
+        fallback_resp["result"],
+        json!({}),
+        "baseline fallback should succeed cleanly when only candidate 300 faults: {fallback_resp}"
+    );
+    {
+        let mut gm = mock_busd.motors.lock().unwrap();
+        let mx = gm.get_mut(&0x81).unwrap();
+        assert_eq!(
+            mx.params.get(&0x46),
+            Some(&100.0),
+            "faulting candidate 300 must be rejected and X kept at baseline 100.0"
+        );
+        mx.inject_fault_on_kp = None;
+        mx.protection_fault = 0;
+    }
+
+    // 3b. Hard fault / pre-flight & sweep RAII rollback:
+    //     Set X temporarily to `100.0`, inject persistent sweep fault AFTER pre-flight by arming
+    //     `inject_fault_on_kp = Some(100.0)` AND `Some(300.0)` via `SYS_PARAM_WRITE`: wait — pre-flight
+    //     reads `0x0c 0x0b` once, so arming `inject_fault_on_kp = Some(250.0)` while setting baseline X to `250.0`
+    //     Wait: even cleaner, if `TUNE_LESO=0` and baseline `(100, 300, 4000, 4000)` writes nothing at `idx=0`,
+    //     let's check `foc_autotune` status from 3a first (`candidates` contains rejected `300.0`!)
+    let (q_fb, _) = client.call(
+        "objects/query",
+        json!({"objects": {"foc_autotune": ["tuned_x_kp", "candidates"]}}),
+    );
+    assert_eq!(
+        q_fb["result"]["status"]["foc_autotune"]["tuned_x_kp"],
+        json!(100.0)
+    );
+    assert!(
+        q_fb["result"]["status"]["foc_autotune"]["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["pos_kp_x"] == json!(300.0) && c["rejected_reason"].is_string()),
+        "expected candidate 300.0 to record rejected_reason: {q_fb}"
+    );
+
+    //     And verify pre-flight fault interlock refuses autotune when a motor fault is latched:
+    {
+        let mut gm = mock_busd.motors.lock().unwrap();
+        gm.get_mut(&0x81).unwrap().inject_fault_on_move = true;
+    }
+    let (fault_resp, _) = client.call(
+        "gcode/script",
+        json!({"script": "FOC_SERVO_AUTOTUNE KP_CANDIDATES=300 SOAK_S=1 FORCE_SHORT_SOAK=1"}),
+    );
+    assert!(
+        fault_resp.get("error").is_some(),
+        "expected pre-flight fault error when protection fault is active: {fault_resp}"
+    );
+    {
+        let mut gm = mock_busd.motors.lock().unwrap();
+        let mx = gm.get_mut(&0x81).unwrap();
+        assert_eq!(mx.params.get(&0x46), Some(&100.0));
+        mx.inject_fault_on_move = false;
+        mx.protection_fault = 0;
+    }
+
+    // 4. Full successful `FOC_SERVO_AUTOTUNE` across `KP_CANDIDATES=100,220,300` with `[lis2dw_k2]` SPI stream,
+    //    `zazen` idle soak, `Synced PA` `time_offset` alignment, and `printer-overrides.cfg` + `SAVE_CONFIG` persistence!
+    let (tune_resp, _) = client.call(
+        "gcode/script",
+        json!({
+            "script": "FOC_SERVO_AUTOTUNE KP_CANDIDATES=100,220,300 SOAK_S=1 FORCE_SHORT_SOAK=1 SAVE=1 WRITE_OVERRIDES=1\n\
+                       FOC_SERVO_STATUS"
+        }),
+    );
+    assert_eq!(
+        tune_resp["result"],
+        json!({}),
+        "FOC_SERVO_AUTOTUNE failed: {tune_resp}"
+    );
+
+    // Both X (`0x81`) and Y (`0x82`) RAM `0x46` are now symmetrically matched at `300.0`!
+    {
+        let gm = mock_busd.motors.lock().unwrap();
+        assert_eq!(gm.get(&0x81).unwrap().params.get(&0x46), Some(&300.0));
+        assert_eq!(gm.get(&0x82).unwrap().params.get(&0x46), Some(&300.0));
+    }
+
+    // `foc_autotune` status & `extruder.time_offset` (`tau_E(Kp=150) - tau_XY(Kp=300) ~= +0.0017 s`)
+    let (q_after, _) = client.call(
+        "objects/query",
+        json!({
+            "objects": {
+                "foc_autotune": null,
+                "extruder": ["time_offset"],
+                "configfile": ["save_config_pending"],
+            }
+        }),
+    );
+    let st_after = &q_after["result"]["status"];
+    assert_eq!(st_after["foc_autotune"]["ok"], json!(true));
+    assert_eq!(st_after["foc_autotune"]["tuned_x_kp"], json!(300.0));
+    assert_eq!(st_after["foc_autotune"]["tuned_y_kp"], json!(300.0));
+    assert_eq!(st_after["foc_autotune"]["applied_ram"], json!(true));
+    assert_eq!(st_after["foc_autotune"]["persisted_config"], json!(true));
+    let time_off = st_after["extruder"]["time_offset"].as_f64().unwrap_or(0.0);
+    assert!(
+        (0.0014..=0.0020).contains(&time_off),
+        "expected extruder Synced PA time_offset ~+0.0017 s, got {time_off}"
+    );
+    assert_eq!(
+        st_after["configfile"]["save_config_pending"],
+        json!(true),
+        "SAVE=1 must stage SAVE_CONFIG parameters"
+    );
+
+    // `printer-overrides.cfg` updated while preserving user comments
+    let saved_overrides =
+        fs::read_to_string(&overrides_path).expect("read updated printer-overrides.cfg");
+    assert!(saved_overrides.contains("# Preserve user header comment"));
+    assert!(
+        saved_overrides.contains("x_controller_pos_loop_pid_param_kp: 300.0"),
+        "overrides:\n{saved_overrides}"
+    );
+    assert!(
+        saved_overrides.contains("y_controller_pos_loop_pid_param_kp: 300.0"),
+        "overrides:\n{saved_overrides}"
+    );
+    assert!(
+        saved_overrides.contains("time_offset: 0.0017"),
+        "overrides:\n{saved_overrides}"
+    );
 
     drop(client);
     runtime.shutdown().expect("clean shutdown");

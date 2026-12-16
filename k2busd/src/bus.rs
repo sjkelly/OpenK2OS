@@ -140,6 +140,13 @@ pub struct XferOutcome {
     pub suppressed: bool,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct LastBusIo {
+    addr: u8,
+    rx_len: usize,
+    ts: Instant,
+}
+
 /// Thread-safe shared RS485 bus controller.
 ///
 /// `stats`, `quiet`, and `serial_open` use independent fast locks/atomics so
@@ -149,7 +156,7 @@ pub struct BusController<T: BusTransport = LazySerial> {
     serial_path: String,
     baud: u32,
     transport: Mutex<T>,
-    last_bus_io: Mutex<Option<(u8, Instant)>>,
+    last_bus_io: Mutex<Option<LastBusIo>>,
     stats: Mutex<BusStatsInner>,
     quiet: Mutex<QuietState>,
     quiet_epoch: Instant,
@@ -403,25 +410,36 @@ impl<T: BusTransport> BusController<T> {
         }
         self.serial_open.store(tr.is_open(), Ordering::Release);
 
-        // K2 Plus belt tensioner modules (0x21/0x22) require >=5 ms of RS485
-        // bus idle after hearing another device's bytes before resetting their
-        // UART RX frame parser. Hold the transport mutex across this settle gap
-        // so background monitor polls cannot transmit into the idle window.
-        if proto::is_tensioner_addr(params.addr) {
-            let wait = {
-                let last = self.last_bus_io.lock().unwrap();
-                match *last {
-                    Some((prev_addr, ts)) if prev_addr != params.addr => {
-                        let min_gap = Duration::from_millis(proto::TENSIONER_TURNAROUND_MS);
-                        min_gap.checked_sub(ts.elapsed())
+        // Enforce RS485 bus-idle turnaround windows while holding the transport mutex:
+        // 1. After any `>= 100`-byte motor reply (`0x15`/`0x16` 166-byte snapshots),
+        //    every listening motor's 100-byte non-circular `DMA1_Channel3` has hit
+        //    `CNTR == 0` / `USART_FLAG_ORE` and needs >=6 ms of bus idle so its main
+        //    loop (`0xbe64`) observes `USART_FLAG_IDLE` and reloads `DMA1_Channel3`.
+        // 2. K2 Plus belt tensioners (`0x21`/`0x22`) require >=8 ms of bus idle after
+        //    hearing another address before resetting their UART RX frame parser.
+        let turnaround_wait = {
+            let last = self.last_bus_io.lock().unwrap();
+            match *last {
+                Some(prev) => {
+                    let mut req_ms = 0u64;
+                    if prev.rx_len >= proto::MOTOR_RX_DMA_BUF_BYTES {
+                        req_ms = req_ms.max(proto::MOTOR_LARGE_REPLY_SETTLE_MS);
                     }
-                    _ => None,
+                    if proto::is_tensioner_addr(params.addr) && prev.addr != params.addr {
+                        req_ms = req_ms.max(proto::TENSIONER_TURNAROUND_MS);
+                    }
+                    if req_ms > 0 {
+                        Duration::from_millis(req_ms).checked_sub(prev.ts.elapsed())
+                    } else {
+                        None
+                    }
                 }
-            };
-            if let Some(d) = wait {
-                if !d.is_zero() {
-                    std::thread::sleep(d);
-                }
+                None => None,
+            }
+        };
+        if let Some(d) = turnaround_wait {
+            if !d.is_zero() {
+                std::thread::sleep(d);
             }
         }
 
@@ -501,7 +519,11 @@ impl<T: BusTransport> BusController<T> {
             }
 
             resp = got;
-            *self.last_bus_io.lock().unwrap() = Some((params.addr, Instant::now()));
+            *self.last_bus_io.lock().unwrap() = Some(LastBusIo {
+                addr: params.addr,
+                rx_len: resp.len(),
+                ts: Instant::now(),
+            });
             if !resp.is_empty() || !retry {
                 break;
             }
@@ -882,5 +904,52 @@ mod tests {
             .unwrap();
         assert!(!out_move.retried);
         assert!(out_move.resp.is_empty());
+    }
+
+    #[test]
+    fn large_167b_motor_snapshot_enforces_dma_idle_settle_before_next_tx() {
+        let mut snap_payload = vec![0x00, proto::FUNC_POS_DATA, 10];
+        snap_payload.extend_from_slice(&[0u8; 160]);
+        let snap_81 = proto::build_frame(0x81, &snap_payload).unwrap();
+        assert_eq!(snap_81.len(), 167);
+        let vbus_82 = proto::build_frame(0x82, &[0x00, proto::FUNC_GET, 0, 0, 0xc4, 0x41]).unwrap();
+
+        let tr = MockTransport::new(vec![vec![snap_81.clone()], vec![vbus_82.clone()]]);
+        let bus = BusController::with_transport("/dev/mock", 230400, tr, None);
+
+        let out1 = bus
+            .xfer(XferParams {
+                addr: 0x81,
+                payload: vec![0x00, proto::FUNC_POS_DATA],
+                read_len: 400,
+                timeout_ms: 50,
+                mode: CheckMode::Strict,
+                retry: None,
+                force: false,
+                background: false,
+            })
+            .unwrap();
+        assert_eq!(out1.resp.len(), 167);
+
+        let t0 = Instant::now();
+        let out2 = bus
+            .xfer(XferParams {
+                addr: 0x82,
+                payload: vec![0x00, proto::FUNC_GET, proto::GET_VBUS],
+                read_len: 64,
+                timeout_ms: 50,
+                mode: CheckMode::Strict,
+                retry: None,
+                force: false,
+                background: false,
+            })
+            .unwrap();
+        assert!(
+            t0.elapsed() >= Duration::from_millis(proto::MOTOR_LARGE_REPLY_SETTLE_MS - 1),
+            "expected >= {}ms DMA settle gap after 166B reply, got {:?}",
+            proto::MOTOR_LARGE_REPLY_SETTLE_MS,
+            t0.elapsed()
+        );
+        assert_eq!(out2.resp, vbus_82);
     }
 }

@@ -19,24 +19,81 @@ pub const TENSIONER_ADDR_Y: u8 = 0x22;
 /// shared RS485 bus. Enforce an 8 ms idle gap when switching from any other
 /// bus address to a tensioner.
 pub const TENSIONER_TURNAROUND_MS: u64 = 8;
+/// Stock `mot*_C30-mot2_002_081` configures `USART3_RX` (`DMA1_Channel3`) with
+/// a non-circular 100-byte buffer polled in the main loop on `USART_FLAG_IDLE`.
+/// Host TX frames to motor/broadcast addresses must never exceed 100 wire bytes
+/// (`payload.len() <= 96`), and any `>= 100`-byte motor reply (`0x15`/`0x16`
+/// 167-byte snapshots) requires a post-reply bus-idle settle window so peer
+/// motors clear `USART_FLAG_ORE` and reload `DMA1_Channel3` before the next TX.
+pub const MOTOR_RX_DMA_BUF_BYTES: usize = 100;
+pub const MOTOR_MAX_TX_PAYLOAD_BYTES: usize = MOTOR_RX_DMA_BUF_BYTES - 4;
+pub const MOTOR_LARGE_REPLY_SETTLE_MS: u64 = 6;
+pub const MOTOR_OUTER_LOOP_HZ: f64 = 7_142.857_142_857;
+pub const MOTOR_POLE_PAIRS: f64 = 50.0;
+
+pub const FUNC_CONTROL: u8 = 0x05;
 pub const FUNC_SYS_PARAM: u8 = 0x06;
 pub const FUNC_FLASH_PARAM: u8 = 0x07;
 pub const FUNC_GET: u8 = 0x08;
 pub const FUNC_PROTECTION: u8 = 0x0C;
+pub const FUNC_RS485_ADDR: u8 = 0x0E;
+pub const FUNC_VERSION: u8 = 0x0F;
+pub const FUNC_STALL_MODE: u8 = 0x11;
+pub const FUNC_DEV_UUID: u8 = 0x12;
+pub const FUNC_ERR_DETAIL: u8 = 0x13;
+pub const FUNC_CUT_DETAIL: u8 = 0x14;
+pub const FUNC_POS_DATA: u8 = 0x15;
+pub const FUNC_SPD_DATA: u8 = 0x16;
 
 pub const SYS_PARAM_WRITE: u8 = 0x01;
 pub const SYS_PARAM_READ: u8 = 0x02;
 pub const SYS_PARAM_APPLY: u8 = 0x03;
 pub const SYS_PARAM_UNREADABLE: u8 = 0xAF;
+
+/// Complete `opcode 0x08` (`FUNC_GET`) telemetry sub-IDs (`0x00..=0x12`).
+pub const GET_RESERVED: u8 = 0x00;
+pub const GET_POS_REF: u8 = 0x01;
+pub const GET_SPD_REF: u8 = 0x02;
+pub const GET_ID_REF: u8 = 0x03;
+pub const GET_IQ_REF: u8 = 0x04;
+pub const GET_POS_FDB: u8 = 0x05;
+pub const GET_SPD_FDB: u8 = 0x06;
+pub const GET_ID_FDB: u8 = 0x07;
+pub const GET_IQ_FDB: u8 = 0x08;
+pub const GET_IA_FDB: u8 = 0x09;
+pub const GET_IB_FDB: u8 = 0x0A;
+pub const GET_STEP_PULSE_CNT: u8 = 0x0B;
+pub const GET_CTRL_STATE: u8 = 0x0C;
+pub const GET_EN_PIN_PB5: u8 = 0x0D;
+pub const GET_ZAZEN_ACTIVE: u8 = 0x0E;
+pub const GET_ENCODER_RAW_15B: u8 = 0x0F;
+pub const GET_ENCODER_POS: u8 = 0x10;
 pub const GET_MCU_TEMP: u8 = 0x11;
+pub const GET_VBUS: u8 = 0x12;
 
 /// Motor parameters blocked from RAM writes at the bus daemon boundary:
 ///   0x09, 0x0A, 0x19 - factory encoder/phase calibration values
 ///   0x5E, 0x6E       - speed/current FAL enable (idle bus lockup bug)
-pub const BLOCKED_WRITE_PARAM_IDS: [u8; 5] = [0x09, 0x0A, 0x19, 0x5E, 0x6E];
+///   0xCC             - unaddressed `#n>` ASCII debug shell (multi-drop collision hazard)
+pub const BLOCKED_WRITE_PARAM_IDS: [u8; 6] = [0x09, 0x0A, 0x19, 0x5E, 0x6E, 0xCC];
 
-/// Read-only motor requests that can safely be retried once in strict mode.
-const READ_REQUESTS: [(u8, u8); 3] = [(0x0C, 0x0B), (0x06, 0x02), (0x11, 0x04)];
+/// Read-only 3+-byte `(func, subcmd)` motor requests eligible for automatic retry.
+const READ_REQUESTS: [(u8, u8); 5] = [
+    (FUNC_CONTROL, 0x04),
+    (FUNC_SYS_PARAM, SYS_PARAM_READ),
+    (FUNC_PROTECTION, 0x0B),
+    (FUNC_STALL_MODE, 0x04),
+    (FUNC_DEV_UUID, 0x02),
+];
+
+/// Read-only 2-byte `[0x00, func]` motor requests eligible for automatic retry.
+const READ_REQUEST_FUNCS_2B: [u8; 5] = [
+    FUNC_VERSION,
+    FUNC_ERR_DETAIL,
+    FUNC_CUT_DETAIL,
+    FUNC_POS_DATA,
+    FUNC_SPD_DATA,
+];
 
 const ERROR_CODE_LABELS: [&str; 14] = [
     "encoder mutation",
@@ -147,8 +204,11 @@ pub fn is_read_request(addr: u8, payload: &[u8]) -> bool {
     if is_tensioner_addr(addr) && payload.len() >= 2 && payload[0] == 0x00 {
         return matches!(payload[1], 0x00 | 0x02 | 0x06);
     }
-    if !is_motor_addr(addr) || payload.len() < 3 {
+    if !is_motor_addr(addr) || payload.len() < 2 {
         return false;
+    }
+    if payload.len() == 2 {
+        return payload[0] == 0x00 && READ_REQUEST_FUNCS_2B.contains(&payload[1]);
     }
     payload[1] == FUNC_GET || READ_REQUESTS.contains(&(payload[1], payload[2]))
 }
@@ -261,11 +321,23 @@ pub fn find_raw_frame(buf: &[u8], read_len: usize) -> (Option<Vec<u8>>, Vec<u8>)
 /// Enforce daemon-level motor transmit guardrails before any byte hits `/dev/ttyS5`.
 ///
 /// Always blocks:
+/// - Frames exceeding the motor MCU's 100-byte `DMA1_Channel3` RX buffer (`payload > 96` B).
 /// - Opcode `0x07` (motor flash write/save) on motor or broadcast addresses.
 /// - Opcode `0x06` sub-command `0x01` (RAM write) targeting factory calibration
-///   IDs (`0x09`, `0x0A`, `0x19`) or FAL enables (`0x5E`, `0x6E`).
+///   IDs (`0x09`, `0x0A`, `0x19`), FAL enables (`0x5E`, `0x6E`), or multi-drop
+///   ASCII shell (`0xCC`).
 pub fn validate_motor_tx_safety(addr: u8, payload: &[u8]) -> Result<(), String> {
-    if !(is_motor_addr(addr) || is_broadcast(addr)) || payload.len() < 2 {
+    if !(is_motor_addr(addr) || is_broadcast(addr)) {
+        return Ok(());
+    }
+    if payload.len() > MOTOR_MAX_TX_PAYLOAD_BYTES {
+        return Err(format!(
+            "blocked for safety: motor TX payload ({} bytes) exceeds 100-byte RX DMA limit (max {})",
+            payload.len(),
+            MOTOR_MAX_TX_PAYLOAD_BYTES
+        ));
+    }
+    if payload.len() < 2 {
         return Ok(());
     }
     let func = payload[1];
@@ -281,7 +353,7 @@ pub fn validate_motor_tx_safety(addr: u8, payload: &[u8]) -> Result<(), String> 
         && BLOCKED_WRITE_PARAM_IDS.contains(&payload[3])
     {
         return Err(format!(
-            "blocked for safety: writing motor param 0x{:02x} (calibration or FAL) is forbidden",
+            "blocked for safety: writing motor param 0x{:02x} (calibration, FAL, or ASCII shell) is forbidden",
             payload[3]
         ));
     }
@@ -418,7 +490,9 @@ pub fn parse_param_type(s: &str) -> Result<ParamType, String> {
 pub fn default_param_type(pid: u8) -> ParamType {
     match pid {
         0x0A => ParamType::Int16,
-        0x0C | 0x42 | 0x43 | 0x5E | 0x6E | 0x7A | 0x80 | 0xAD | 0xC8 | 0xD9 => ParamType::Uint16,
+        0x0C | 0x42 | 0x43 | 0x5E | 0x6E | 0x7A | 0x80 | 0xAD | 0xC8 | 0xCC | 0xD9 => {
+            ParamType::Uint16
+        }
         _ => ParamType::Float,
     }
 }
@@ -537,6 +611,388 @@ pub fn decode_hex(s: &str) -> Result<Vec<u8>, String> {
         out.push((pair[0] << 4) | pair[1]);
     }
     Ok(out)
+}
+
+/// Wire encoding of a 4-byte `opcode 0x08` (`FUNC_GET`) telemetry channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GetValueType {
+    Float32,
+    Int32,
+    Uint32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct GetChannelSpec {
+    pub id: u8,
+    /// Short backwards-compatible label emitted by `MOTOR_VALUES`.
+    pub label: &'static str,
+    /// Canonical firmware signal name (`docs/MOTOR-CONTROLLER.md`).
+    pub signal: &'static str,
+    pub unit: &'static str,
+    pub vtype: GetValueType,
+}
+
+/// Complete 19-channel `opcode 0x08` (`FUNC_GET`) telemetry table (`0x00..=0x12`).
+pub const GET_CHANNEL_TABLE: [GetChannelSpec; 19] = [
+    GetChannelSpec {
+        id: GET_RESERVED,
+        label: "reserved",
+        signal: "reserved",
+        unit: "",
+        vtype: GetValueType::Uint32,
+    },
+    GetChannelSpec {
+        id: GET_POS_REF,
+        label: "pos_ref",
+        signal: "pos_ref",
+        unit: "rad",
+        vtype: GetValueType::Float32,
+    },
+    GetChannelSpec {
+        id: GET_SPD_REF,
+        label: "spd_ref",
+        signal: "spd_ref",
+        unit: "rad/s",
+        vtype: GetValueType::Float32,
+    },
+    GetChannelSpec {
+        id: GET_ID_REF,
+        label: "id_ref",
+        signal: "id_ref",
+        unit: "A",
+        vtype: GetValueType::Float32,
+    },
+    GetChannelSpec {
+        id: GET_IQ_REF,
+        label: "iq_ref",
+        signal: "iq_ref",
+        unit: "A",
+        vtype: GetValueType::Float32,
+    },
+    GetChannelSpec {
+        id: GET_POS_FDB,
+        label: "position",
+        signal: "pos_fdb",
+        unit: "rad",
+        vtype: GetValueType::Float32,
+    },
+    GetChannelSpec {
+        id: GET_SPD_FDB,
+        label: "speed",
+        signal: "spd_fdb",
+        unit: "rad/s",
+        vtype: GetValueType::Float32,
+    },
+    GetChannelSpec {
+        id: GET_ID_FDB,
+        label: "id",
+        signal: "id_fdb",
+        unit: "A",
+        vtype: GetValueType::Float32,
+    },
+    GetChannelSpec {
+        id: GET_IQ_FDB,
+        label: "iq",
+        signal: "iq_fdb",
+        unit: "A",
+        vtype: GetValueType::Float32,
+    },
+    GetChannelSpec {
+        id: GET_IA_FDB,
+        label: "ia",
+        signal: "ia_fdb",
+        unit: "A",
+        vtype: GetValueType::Float32,
+    },
+    GetChannelSpec {
+        id: GET_IB_FDB,
+        label: "ib",
+        signal: "ib_fdb",
+        unit: "A",
+        vtype: GetValueType::Float32,
+    },
+    GetChannelSpec {
+        id: GET_STEP_PULSE_CNT,
+        label: "step_cnt",
+        signal: "step_pulse_cnt",
+        unit: "steps",
+        vtype: GetValueType::Int32,
+    },
+    GetChannelSpec {
+        id: GET_CTRL_STATE,
+        label: "ctrl_state",
+        signal: "ctrl_state",
+        unit: "",
+        vtype: GetValueType::Uint32,
+    },
+    GetChannelSpec {
+        id: GET_EN_PIN_PB5,
+        label: "en_pin",
+        signal: "en_pin_PB5",
+        unit: "",
+        vtype: GetValueType::Uint32,
+    },
+    GetChannelSpec {
+        id: GET_ZAZEN_ACTIVE,
+        label: "zazen",
+        signal: "zazen_active",
+        unit: "",
+        vtype: GetValueType::Uint32,
+    },
+    GetChannelSpec {
+        id: GET_ENCODER_RAW_15B,
+        label: "enc_raw",
+        signal: "encoder_raw_15b",
+        unit: "counts",
+        vtype: GetValueType::Int32,
+    },
+    GetChannelSpec {
+        id: GET_ENCODER_POS,
+        label: "enc_pos",
+        signal: "encoder_pos",
+        unit: "counts",
+        vtype: GetValueType::Int32,
+    },
+    GetChannelSpec {
+        id: GET_MCU_TEMP,
+        label: "mcu_temp",
+        signal: "mcu_temp",
+        unit: "C",
+        vtype: GetValueType::Float32,
+    },
+    GetChannelSpec {
+        id: GET_VBUS,
+        label: "vbus",
+        signal: "vbus",
+        unit: "V",
+        vtype: GetValueType::Float32,
+    },
+];
+
+#[inline]
+pub fn lookup_get_channel(id: u8) -> Option<GetChannelSpec> {
+    GET_CHANNEL_TABLE.get(id as usize).copied()
+}
+
+#[inline]
+pub fn lookup_get_label(id: u8) -> &'static str {
+    lookup_get_channel(id).map_or("value", |spec| spec.label)
+}
+
+/// Decode a 4-byte `opcode 0x08` (`FUNC_GET`) payload according to the channel's true wire type
+/// (`float32`, `int32`, or `uint32`), fixing integer channel decoding (`0x00`, `0x0b..0x10`).
+pub fn decode_get_f64(id: u8, payload: &[u8]) -> Result<f64, String> {
+    if payload.len() != 4 {
+        return Err(format!(
+            "expected 4-byte FUNC_GET payload for channel 0x{id:02x}, got {}",
+            payload.len()
+        ));
+    }
+    let raw: [u8; 4] = payload[..4].try_into().unwrap();
+    let vtype = lookup_get_channel(id).map_or(GetValueType::Float32, |s| s.vtype);
+    let val = match vtype {
+        GetValueType::Float32 => {
+            let f = f32::from_le_bytes(raw) as f64;
+            if !f.is_finite() {
+                return Err(format!(
+                    "non-finite float32 on FUNC_GET channel 0x{id:02x} ({})",
+                    encode_hex(payload)
+                ));
+            }
+            f
+        }
+        GetValueType::Int32 => i32::from_le_bytes(raw) as f64,
+        GetValueType::Uint32 => u32::from_le_bytes(raw) as f64,
+    };
+    Ok(val)
+}
+
+/// Wrap any angular difference in radians into `[-\pi, +\pi)`, handling
+/// `singleturn_control_mode = 1` modulo-`2\pi` (`40.000 mm` XY) crossings cleanly.
+#[inline]
+pub fn wrap_angle_pi(rad: f64) -> f64 {
+    const TWO_PI: f64 = 2.0 * std::f64::consts::PI;
+    (rad + std::f64::consts::PI).rem_euclid(TWO_PI) - std::f64::consts::PI
+}
+
+/// One 4-float record inside an `opcode 0x15` (`pos_data`) or `0x16` (`spd_data`) snapshot.
+///
+/// Live-verified column layout at `7,142.857 Hz` (`140.0 us` sample period):
+/// - `0x15` (`pos_data`, `rad`): `[raw_step_angle, td_pos_ref, pos_fdb, internal_err]`
+/// - `0x16` (`spd_data`): `[spd_ref_rad_s, spd_fdb_rad_s, td_spd_rad_s, iq_cmd_a]`
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct LoopSample {
+    pub col0: f64,
+    pub col1: f64,
+    pub col2: f64,
+    pub col3: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LoopSnapshot {
+    pub func: u8,
+    pub samples: Vec<LoopSample>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PosSnapshotMetrics {
+    pub sample_count: usize,
+    pub omega_rad_s: f64,
+    /// RMS tracking error between TD smoothed target (`col1`) and encoder feedback (`col2`) in `um`.
+    pub td_err_rms_um: f64,
+    pub td_err_max_um: f64,
+    /// RMS total tracking error between raw `TIM3` step command (`col0`) and encoder (`col2`) in `um`.
+    pub step_err_rms_um: f64,
+    pub step_err_max_um: f64,
+    /// Effective tracking lag `(td_pos_ref - pos_fdb) / omega` in milliseconds.
+    pub td_lag_ms: f64,
+    /// Effective total lag `(raw_step - pos_fdb) / omega` in milliseconds.
+    pub step_lag_ms: f64,
+    pub wrap_crossed: bool,
+}
+
+pub fn decode_loop_snapshot(frame: &ParsedFrame) -> Result<LoopSnapshot, String> {
+    if frame.func != FUNC_POS_DATA && frame.func != FUNC_SPD_DATA {
+        return Err(format!(
+            "expected loop snapshot func 0x15 or 0x16, got 0x{:02x}",
+            frame.func
+        ));
+    }
+    let Some(&count_u8) = frame.payload.first() else {
+        return Err("empty loop snapshot payload".to_string());
+    };
+    let count = count_u8 as usize;
+    let expected_len = 1 + count * 16;
+    if count == 0 || frame.payload.len() != expected_len {
+        return Err(format!(
+            "invalid loop snapshot count={count} payload_len={} (expected {expected_len})",
+            frame.payload.len()
+        ));
+    }
+    let mut samples = Vec::with_capacity(count);
+    for i in 0..count {
+        let base = 1 + i * 16;
+        let c0 = f32::from_le_bytes(frame.payload[base..base + 4].try_into().unwrap()) as f64;
+        let c1 = f32::from_le_bytes(frame.payload[base + 4..base + 8].try_into().unwrap()) as f64;
+        let c2 = f32::from_le_bytes(frame.payload[base + 8..base + 12].try_into().unwrap()) as f64;
+        let c3 = f32::from_le_bytes(frame.payload[base + 12..base + 16].try_into().unwrap()) as f64;
+        if !(c0.is_finite() && c1.is_finite() && c2.is_finite() && c3.is_finite()) {
+            return Err(format!("non-finite float in loop snapshot sample {i}"));
+        }
+        samples.push(LoopSample {
+            col0: c0,
+            col1: c1,
+            col2: c2,
+            col3: c3,
+        });
+    }
+    Ok(LoopSnapshot {
+        func: frame.func,
+        samples,
+    })
+}
+
+impl LoopSnapshot {
+    /// Compute wrap-safe micrometre tracking error and phase lag from an `opcode 0x15` snapshot.
+    pub fn pos_tracking_metrics(&self, mm_per_rev: f64) -> Option<PosSnapshotMetrics> {
+        if self.func != FUNC_POS_DATA || self.samples.len() < 2 || mm_per_rev <= 0.0 {
+            return None;
+        }
+        let n = self.samples.len();
+        let dt_total = ((n - 1) as f64) / MOTOR_OUTER_LOOP_HZ;
+        let mut dtheta_total = 0.0;
+        let mut wrap_crossed = false;
+        for w in self.samples.windows(2) {
+            if (w[1].col0 - w[0].col0).abs() > std::f64::consts::PI
+                || (w[1].col1 - w[0].col1).abs() > std::f64::consts::PI
+                || (w[1].col2 - w[0].col2).abs() > std::f64::consts::PI
+            {
+                wrap_crossed = true;
+            }
+            dtheta_total += wrap_angle_pi(w[1].col0 - w[0].col0);
+        }
+        let omega = dtheta_total / dt_total;
+        let um_per_rad = (mm_per_rev * 1000.0) / (2.0 * std::f64::consts::PI);
+
+        let mut sum_sq_td = 0.0;
+        let mut max_td = 0.0_f64;
+        let mut sum_sq_step = 0.0;
+        let mut max_step = 0.0_f64;
+        let mut sum_td_rad = 0.0;
+        let mut sum_step_rad = 0.0;
+
+        for s in &self.samples {
+            let e_td_rad = wrap_angle_pi(s.col1 - s.col2);
+            let e_step_rad = wrap_angle_pi(s.col0 - s.col2);
+            let e_td_um = e_td_rad * um_per_rad;
+            let e_step_um = e_step_rad * um_per_rad;
+            sum_sq_td += e_td_um * e_td_um;
+            max_td = max_td.max(e_td_um.abs());
+            sum_sq_step += e_step_um * e_step_um;
+            max_step = max_step.max(e_step_um.abs());
+            sum_td_rad += e_td_rad;
+            sum_step_rad += e_step_rad;
+        }
+
+        let inv_n = 1.0 / (n as f64);
+        let (td_lag_ms, step_lag_ms) = if omega.abs() > 1.0e-3 {
+            (
+                ((sum_td_rad * inv_n) / omega) * 1000.0,
+                ((sum_step_rad * inv_n) / omega) * 1000.0,
+            )
+        } else {
+            (0.0, 0.0)
+        };
+
+        Some(PosSnapshotMetrics {
+            sample_count: n,
+            omega_rad_s: omega,
+            td_err_rms_um: (sum_sq_td * inv_n).sqrt(),
+            td_err_max_um: max_td,
+            step_err_rms_um: (sum_sq_step * inv_n).sqrt(),
+            step_err_max_um: max_step,
+            td_lag_ms,
+            step_lag_ms,
+            wrap_crossed,
+        })
+    }
+}
+
+/// 2-phase hybrid stepper (`p = 50` pole pairs) steady-state d-q voltage demand against `Vbus`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct VoltageEllipseMargin {
+    pub ud_v: f64,
+    pub uq_v: f64,
+    pub v_req_v: f64,
+    pub vbus_v: f64,
+    /// Fraction of `Vbus` consumed (`v_req_v / vbus_v`); `>= 1.0` indicates voltage saturation.
+    pub utilization: f64,
+    pub headroom_v: f64,
+}
+
+pub fn compute_voltage_ellipse_margin(
+    r_ohm: f64,
+    l_henry: f64,
+    ke_v_s_rad: f64,
+    spd_rad_s: f64,
+    id_a: f64,
+    iq_a: f64,
+    vbus_v: f64,
+) -> VoltageEllipseMargin {
+    let omega_e = MOTOR_POLE_PAIRS * spd_rad_s;
+    let ud_v = r_ohm * id_a - omega_e * l_henry * iq_a;
+    let uq_v = r_ohm * iq_a + omega_e * l_henry * id_a + ke_v_s_rad * spd_rad_s;
+    let v_req_v = ud_v.hypot(uq_v);
+    let clean_vbus = vbus_v.max(1.0);
+    VoltageEllipseMargin {
+        ud_v,
+        uq_v,
+        v_req_v,
+        vbus_v,
+        utilization: v_req_v / clean_vbus,
+        headroom_v: vbus_v - v_req_v,
+    }
 }
 
 #[cfg(test)]
@@ -713,8 +1169,102 @@ mod tests {
                 .is_ok()
         );
         assert!(validate_motor_tx_safety(0x81, &[0x00, 0x06, 0x03]).is_ok());
+
+        // Oversize motor/broadcast TX (> 96-byte payload / > 100-byte DMA1_Channel3 RX buffer) blocked
+        assert!(validate_motor_tx_safety(0x81, &[0u8; 96]).is_ok());
+        assert!(validate_motor_tx_safety(0x81, &[0u8; 97]).is_err());
+        assert!(validate_motor_tx_safety(0xFF, &[0u8; 97]).is_err());
+
         // CFS traffic unaffected
         assert!(validate_motor_tx_safety(0x01, &[0xFF, 0x07, 0x01]).is_ok());
+        assert!(validate_motor_tx_safety(0x01, &[0u8; 128]).is_ok());
+    }
+
+    #[test]
+    fn get_channels_loop_snapshots_and_voltage_ellipse_decode_cleanly() {
+        // 1. All 19 `FUNC_GET` channels preserve legacy labels and decode true int32/uint32/f32 types
+        assert_eq!(lookup_get_label(GET_POS_FDB), "position");
+        assert_eq!(lookup_get_label(GET_SPD_FDB), "speed");
+        assert_eq!(lookup_get_label(GET_ID_FDB), "id");
+        assert_eq!(lookup_get_label(GET_IQ_FDB), "iq");
+        assert_eq!(lookup_get_label(GET_MCU_TEMP), "mcu_temp");
+        assert_eq!(lookup_get_label(GET_VBUS), "vbus");
+        assert_eq!(lookup_get_label(GET_ZAZEN_ACTIVE), "zazen");
+        assert_eq!(lookup_get_label(GET_ENCODER_POS), "enc_pos");
+
+        assert_eq!(
+            decode_get_f64(GET_STEP_PULSE_CNT, &(-800_i32).to_le_bytes()).unwrap(),
+            -800.0
+        );
+        assert_eq!(
+            decode_get_f64(GET_ENCODER_POS, &26_131_i32.to_le_bytes()).unwrap(),
+            26_131.0
+        );
+        assert_eq!(
+            decode_get_f64(GET_ZAZEN_ACTIVE, &1_u32.to_le_bytes()).unwrap(),
+            1.0
+        );
+        let vbus = decode_get_f64(GET_VBUS, &[0x05, 0x99, 0xc5, 0x41]).unwrap();
+        assert!((vbus - 24.70).abs() < 0.01);
+
+        // 2. 2-byte read opcodes (`0x0f`, `0x13..=0x16`) are recognized as retryable reads
+        for f in [
+            FUNC_VERSION,
+            FUNC_ERR_DETAIL,
+            FUNC_CUT_DETAIL,
+            FUNC_POS_DATA,
+            FUNC_SPD_DATA,
+        ] {
+            assert!(is_read_request(0x81, &[0x00, f]), "expected 0x{f:02x} read");
+        }
+        assert!(!is_read_request(0x81, &[0x00, 0x01])); // reboot is NOT a read!
+        assert!(!is_read_request(0x81, &[0x00, 0x0B])); // bootloader is NOT a read!
+
+        // 3. `0x15` loop snapshot across a `2\pi -> 0` wrap boundary (`singleturn_control_mode = 1`)
+        let two_pi = 2.0 * std::f64::consts::PI;
+        let omega_true = 31.415_926_5; // 200 mm/s on 40 mm/rev 20T GT2
+        let dt = 1.0 / MOTOR_OUTER_LOOP_HZ;
+        let td_err_rad = 0.0010; // ~6.366 um on 40 mm/rev
+        let step_lead_rad = 0.0013;
+        let mut payload = vec![0x00, FUNC_POS_DATA, 10];
+        for i in 0..10 {
+            let theta_td = (two_pi - 0.020 + (i as f64) * omega_true * dt).rem_euclid(two_pi);
+            let theta_step = (theta_td + step_lead_rad).rem_euclid(two_pi);
+            let theta_fdb = (theta_td - td_err_rad).rem_euclid(two_pi);
+            for v in [theta_step, theta_td, theta_fdb, -td_err_rad] {
+                payload.extend_from_slice(&(v as f32).to_le_bytes());
+            }
+        }
+        let raw_frame = build_frame(0x81, &payload).unwrap();
+        assert_eq!(raw_frame.len(), 167);
+        let parsed = parse_frame(&raw_frame).unwrap();
+        let snap = decode_loop_snapshot(&parsed).unwrap();
+        assert_eq!(snap.samples.len(), 10);
+        let m = snap.pos_tracking_metrics(40.0).unwrap();
+        assert!(m.wrap_crossed, "expected 2*pi wrap crossing to be detected");
+        assert!((m.omega_rad_s - omega_true).abs() < 0.05);
+        assert!(
+            (m.td_err_rms_um - 6.366).abs() < 0.05,
+            "got td_err_rms_um={}",
+            m.td_err_rms_um
+        );
+        assert!(
+            (m.td_lag_ms - (td_err_rad / omega_true * 1000.0)).abs() < 0.005,
+            "got td_lag_ms={}",
+            m.td_lag_ms
+        );
+
+        // 4. 2-phase voltage ellipse margin (`023` XY motor @ `138.1 rad/s` with vs without FWC)
+        let no_fwc =
+            compute_voltage_ellipse_margin(0.78, 0.0014, 0.098_676, 138.1, 0.0, 1.5, 24.5);
+        let with_fwc =
+            compute_voltage_ellipse_margin(0.78, 0.0014, 0.098_676, 138.1, -0.35, 1.5, 24.5);
+        assert!(
+            with_fwc.v_req_v < no_fwc.v_req_v,
+            "negative id FWC must reduce voltage vector demand: {} vs {}",
+            with_fwc.v_req_v,
+            no_fwc.v_req_v
+        );
     }
 
     #[test]

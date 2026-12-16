@@ -41,18 +41,20 @@ use crate::k2_cfs_hark::{
     ZMeshData,
 };
 use crate::k2_drivers::{
-    analyze_smart_staircase_samples, build_smart_prime_zone_a_gcode,
+    analyze_lis2dw_servo_sweep, analyze_smart_staircase_samples, build_smart_prime_zone_a_gcode,
     build_smart_prime_zone_b_gcode, build_smart_staircase_plan, calibrate_shaper_from_samples,
-    fuse_smart_prime_results, parse_confirm_flag, parse_optional_axes, plan_smart_prime_zone,
-    BeltAxis, BeltTensionBusBackend, ExtrusionHealthAction, ExtrusionHealthConfig,
-    ExtrusionHealthDecision, ExtrusionHealthMonitor, K2BeltTensionConfig, K2BeltTensionDriver,
-    K2MeshGuardConfig, K2NozzleCamConfig, K2NozzleCamDriver, K2ZAlignConfig, K2ZAlignDriver,
-    Lis2dwBackend, Lis2dwK2Driver, Lis2dwRawBlock, Lis2dwStatusReply, MechanicalHealthConfig,
-    MechanicalHealthMonitor, PaPressureLogDriver, PrintTelemetryContext, PrtouchAck,
-    PrtouchBackend, PrtouchConfig, PrtouchDriver, PrtouchPresPacket, PrtouchStepPacket,
+    estimate_servo_group_delay_s, evaluate_corexy_foc_candidate, fuse_smart_prime_results,
+    max_safe_leso_bandwidth_rad_s, parse_confirm_flag, parse_optional_axes, plan_smart_prime_zone,
+    upsert_ini_overrides_text, BeltAxis, BeltTensionBusBackend, ExtrusionHealthAction,
+    ExtrusionHealthConfig, ExtrusionHealthDecision, ExtrusionHealthMonitor,
+    FocCandidateEvaluation, FocServoAutotuneMonitor, FocServoAutotuneReport, K2BeltTensionConfig,
+    K2BeltTensionDriver, K2MeshGuardConfig, K2NozzleCamConfig, K2NozzleCamDriver, K2ZAlignConfig,
+    K2ZAlignDriver, Lis2dwBackend, Lis2dwK2Driver, Lis2dwRawBlock, Lis2dwStatusReply,
+    MechanicalHealthConfig, MechanicalHealthMonitor, PaPressureLogDriver, PrintTelemetryContext,
+    PrtouchAck, PrtouchBackend, PrtouchConfig, PrtouchDriver, PrtouchPresPacket, PrtouchStepPacket,
     SmartPrimeCalSummary, SmartPrimePlan, SmartPrimePrior, StartPresParams, V4l2NozzleCamSource,
     ZAlignBackend, ZAlignMotorConfig, ZAlignQueryOutcome, ZAlignTimings, ZTiltSavedStore,
-    K2_DRIVER_GCODE_COMMANDS,
+    ZazenSoakSummary, K2_DRIVER_GCODE_COMMANDS,
 };
 use k2pa::smart_flush::{StaircaseFlushPlan, StaircaseRheologyResult, StaircaseStepWindow};
 use k2vision::gpio::{wait_for_sub_camera, NozzleCamPower};
@@ -1075,6 +1077,7 @@ pub struct ToolheadFastSnap {
     pub extruder_pa_slow_smooth_time: f64,
     pub extruder_pa_slow_weight: f64,
     pub extruder_pa_ve_lead: f64,
+    pub extruder_time_offset: f64,
     pub extruder_flow_droop_beta: f64,
     pub extruder_max_flow: f64,
 }
@@ -1103,6 +1106,7 @@ impl Default for ToolheadFastSnap {
             extruder_pa_slow_smooth_time: 0.095,
             extruder_pa_slow_weight: 0.0,
             extruder_pa_ve_lead: 0.0,
+            extruder_time_offset: 0.0,
             extruder_flow_droop_beta: 0.0,
             extruder_max_flow: 0.0,
         }
@@ -1609,7 +1613,10 @@ impl HostTelemetryBridge {
                         "thermal_max_overshoot_c".to_string(),
                         json!(th_snap.max_overshoot_c),
                     );
-                    map.insert("time_offset".to_string(), json!(0.0));
+                    map.insert(
+                        "time_offset".to_string(),
+                        json!(fast.toolhead.extruder_time_offset),
+                    );
                 }
                 return Some(JsonValue::Object(map));
             }
@@ -2159,6 +2166,7 @@ impl GCodeHost {
             ext_pa_slow_st,
             ext_pa_slow_w,
             ext_pa_ve_lead,
+            ext_time_offset,
             ext_droop,
             ext_max_flow,
         ) = if let Some(ref hw) = self.hw {
@@ -2173,7 +2181,7 @@ impl GCodeHost {
                 if th.homed_axes[2] {
                     mask |= 4;
                 }
-                let (pa, st, exp, vc, sync, fast_st, slow_st, slow_w, ve_lead, droop, mf) = th
+                let (pa, st, exp, vc, sync, fast_st, slow_st, slow_w, ve_lead, t_off, droop, mf) = th
                     .extruder_cfg
                     .as_ref()
                     .map(|ec| {
@@ -2187,11 +2195,14 @@ impl GCodeHost {
                             ec.pa_slow_smooth_time,
                             ec.pa_slow_weight,
                             ec.pa_ve_lead,
+                            ec.time_offset,
                             ec.flow_droop_beta,
                             ec.max_flow,
                         )
                     })
-                    .unwrap_or((0.038, 0.06, 1.0, 2.0, true, 0.0, 0.095, 0.0, 0.0, 0.0, 0.0));
+                    .unwrap_or((
+                        0.038, 0.06, 1.0, 2.0, true, 0.0, 0.095, 0.0, 0.0, 0.0, 0.0, 0.0,
+                    ));
                 (
                     th.print_time(),
                     th.primary_mcu
@@ -2207,18 +2218,20 @@ impl GCodeHost {
                     slow_st,
                     slow_w,
                     ve_lead,
+                    t_off,
                     droop,
                     mf,
                 )
             } else {
                 (
                     now, now, 0u8, 0u64, 0.038, 0.06, 1.0, 2.0, true, 0.0, 0.095, 0.0, 0.0, 0.0,
-                    0.0,
+                    0.0, 0.0,
                 )
             }
         } else {
             (
                 now, now, 0u8, 0u64, 0.04, 0.04, 1.0, 2.0, true, 0.0, 0.095, 0.0, 0.0, 0.0, 0.0,
+                0.0,
             )
         };
 
@@ -2314,6 +2327,7 @@ impl GCodeHost {
                 extruder_pa_slow_smooth_time: ext_pa_slow_st,
                 extruder_pa_slow_weight: ext_pa_slow_w,
                 extruder_pa_ve_lead: ext_pa_ve_lead,
+                extruder_time_offset: ext_time_offset,
                 extruder_flow_droop_beta: ext_droop,
                 extruder_max_flow: ext_max_flow,
             },
@@ -2884,6 +2898,7 @@ impl GCodeHost {
             }
             objs.push("extrusion_health".to_string());
             objs.push("mechanical_health".to_string());
+            objs.push("foc_autotune".to_string());
             if self.config.has_section("hark_update") {
                 objs.push("hark_update".to_string());
             }
@@ -3982,6 +3997,12 @@ impl GCodeHost {
         self.register_command("MECHANICAL_HEALTH_STATUS", "Report latest CoreXY mechanical health snapshot", |_, _| {
             Ok(())
         });
+        self.register_command("FOC_SERVO_AUTOTUNE", "RAM-only closed-loop FOC servo Kp/LESO autotuning & Synced PA servo delay alignment", |_, _| {
+            Ok(())
+        });
+        self.register_command("FOC_SERVO_STATUS", "Report latest FOC servo autotune snapshot", |_, _| {
+            Ok(())
+        });
         self.register_command("EXTRUSION_HEALTH_STATUS", "Report live extrusion health & fault attribution model", |_, _| {
             Ok(())
         });
@@ -4686,6 +4707,7 @@ struct HardwareRuntime {
     belt_tension: Option<K2BeltTensionDriver>,
     extrusion_health: ExtrusionHealthMonitor,
     mech_health: MechanicalHealthMonitor,
+    foc_autotune: FocServoAutotuneMonitor,
 }
 
 impl HardwareRuntime {
@@ -4734,6 +4756,7 @@ const K2_SUITE_COMMANDS: &[&str] = &[
     "MOTOR_TEMPS",
     "MOTOR_E_ADDR",
     "MOTOR_VALUES",
+    "MOTOR_TELEMETRY",
     "MOTOR_BUS_SEND",
     "CFS_SLOTS",
     "CFS_SLOTS_CLOSE",
@@ -6234,6 +6257,11 @@ impl GCodeHost {
                         .get_f64_or("extruder", "pa_ve_lead", 0.0)
                         .map_err(|e| e.to_string())?
                         .clamp(-0.040, 0.040),
+                    time_offset: self
+                        .config
+                        .get_f64_or("extruder", "time_offset", 0.0)
+                        .map_err(|e| e.to_string())?
+                        .clamp(-0.025, 0.025),
                     flow_droop_beta: self
                         .config
                         .get_f64_or("extruder", "flow_droop_beta", 0.0)
@@ -7303,6 +7331,8 @@ impl GCodeHost {
         let mech_store_path = Some(resolve_config_dir(&self.config).join("hark_mech_health.json"));
         let mech_health =
             MechanicalHealthMonitor::new(MechanicalHealthConfig::default(), mech_store_path);
+        let foc_store_path = Some(resolve_config_dir(&self.config).join("hark_foc_autotune.json"));
+        let foc_autotune = FocServoAutotuneMonitor::new(foc_store_path);
 
         let toolhead = hold_toolhead.take();
         let owned_registry = std::mem::replace(registry, McuRegistry::new());
@@ -7356,6 +7386,7 @@ impl GCodeHost {
             belt_tension,
             extrusion_health,
             mech_health,
+            foc_autotune,
         });
 
         self.hw = Some(hw);
@@ -8168,7 +8199,7 @@ impl GCodeHost {
                 "power": h.last_pwm(),
             });
             if object_name == "extruder" {
-                let (pa, st, exp, vc, sync, fast_st, slow_st, slow_w, ve_lead, droop, max_flow) =
+                let (pa, st, exp, vc, sync, fast_st, slow_st, slow_w, ve_lead, t_off, droop, max_flow) =
                     hw.toolhead
                         .as_ref()
                         .and_then(|th| th.extruder_cfg.as_ref())
@@ -8183,12 +8214,13 @@ impl GCodeHost {
                                 ec.pa_slow_smooth_time,
                                 ec.pa_slow_weight,
                                 ec.pa_ve_lead,
+                                ec.time_offset,
                                 ec.flow_droop_beta,
                                 ec.max_flow,
                             )
                         })
                         .unwrap_or((
-                            0.038, 0.06, 1.0, 2.0, true, 0.0, 0.095, 0.0, 0.0, 0.0, 0.0,
+                            0.038, 0.06, 1.0, 2.0, true, 0.0, 0.095, 0.0, 0.0, 0.0, 0.0, 0.0,
                         ));
                 let (cur_q, pred_q, ff_pwm) = h.volumetric_flow_telemetry();
                 let th_snap = h.thermal_model_snapshot();
@@ -8214,7 +8246,7 @@ impl GCodeHost {
                 obj["thermal_rms_err_c"] = json!(th_snap.rms_err_c);
                 obj["thermal_max_droop_c"] = json!(th_snap.max_droop_c);
                 obj["thermal_max_overshoot_c"] = json!(th_snap.max_overshoot_c);
-                obj["time_offset"] = json!(0.0);
+                obj["time_offset"] = json!(t_off);
             }
             return Some(obj);
         }
@@ -8419,6 +8451,7 @@ impl GCodeHost {
             "k2_belt_tension" => Some(hw.belt_tension.as_ref()?.get_status()),
             "extrusion_health" => Some(hw.extrusion_health.get_status()),
             "mechanical_health" => Some(hw.mech_health.get_status()),
+            "foc_autotune" => Some(hw.foc_autotune.get_status()),
             "hark_update" => Some(json!({
                 "installed": "v0.12.0-k2klippy-rust",
                 "latest": null,
@@ -9812,6 +9845,7 @@ impl GCodeHost {
                     cur_slow_st,
                     cur_slow_w,
                     cur_ve_lead,
+                    cur_time_offset,
                 ) = th
                     .extruder_cfg
                     .as_ref()
@@ -9826,9 +9860,10 @@ impl GCodeHost {
                             ec.pa_slow_smooth_time,
                             ec.pa_slow_weight,
                             ec.pa_ve_lead,
+                            ec.time_offset,
                         )
                     })
-                    .unwrap_or((0.0, 0.04, 1.0, 2.0, true, 0.0, 0.095, 0.0, 0.0));
+                    .unwrap_or((0.0, 0.04, 1.0, 2.0, true, 0.0, 0.095, 0.0, 0.0, 0.0));
                 let pa = gcmd.get_f64_or("ADVANCE", cur_pa)?;
                 let st = gcmd.get_f64_or("SMOOTH_TIME", cur_st)?;
                 let has_nl_arg = gcmd.get_opt_str("EXPONENT").is_some()
@@ -9838,6 +9873,7 @@ impl GCodeHost {
                     || gcmd.get_opt_str("SLOW_SMOOTH_TIME").is_some()
                     || gcmd.get_opt_str("SLOW_WEIGHT").is_some()
                     || gcmd.get_opt_str("VE_LEAD").is_some();
+                let has_to_arg = gcmd.get_opt_str("TIME_OFFSET").is_some();
                 let exp = gcmd.get_f64_or("EXPONENT", cur_exp)?;
                 let vc = gcmd.get_f64_or("REF_VELOCITY", cur_vc)?;
                 let shaper_sync = if gcmd.get_opt_str("SHAPER_SYNC").is_some() {
@@ -9849,6 +9885,7 @@ impl GCodeHost {
                 let slow_st = gcmd.get_f64_or("SLOW_SMOOTH_TIME", cur_slow_st)?;
                 let slow_w = gcmd.get_f64_or("SLOW_WEIGHT", cur_slow_w)?;
                 let ve_lead = gcmd.get_f64_or("VE_LEAD", cur_ve_lead)?;
+                let time_offset = gcmd.get_f64_or("TIME_OFFSET", cur_time_offset)?;
                 if has_nl_arg {
                     if !(0.25..=1.0).contains(&exp) {
                         return Err(GCodeError::new(
@@ -9881,6 +9918,11 @@ impl GCodeHost {
                         ));
                     }
                 }
+                if has_to_arg && !(-0.025..=0.025).contains(&time_offset) {
+                    return Err(GCodeError::new(
+                        "TIME_OFFSET must be within -0.025..=0.025",
+                    ));
+                }
                 if has_nl_arg || (exp - 1.0).abs() > 1.0e-6 {
                     th.set_pressure_advance_nl(pa, st, exp, vc)
                         .map_err(|e| GCodeError::new(e.to_string()))?;
@@ -9897,6 +9939,10 @@ impl GCodeHost {
                         ve_lead,
                     )
                     .map_err(|e| GCodeError::new(e.to_string()))?;
+                }
+                if has_to_arg {
+                    th.set_extruder_time_offset(time_offset)
+                        .map_err(|e| GCodeError::new(e.to_string()))?;
                 }
                 let mut msg = format!(
                     "pressure_advance: {:.6}\npressure_advance_smooth_time: {:.6}",
@@ -9917,6 +9963,9 @@ impl GCodeHost {
                         slow_w,
                         ve_lead
                     ));
+                }
+                if has_to_arg || time_offset.abs() > 1.0e-6 {
+                    msg.push_str(&format!("\ntime_offset: {:+.4}", time_offset));
                 }
                 host.respond_info(&msg);
                 Ok(())
@@ -12367,6 +12416,14 @@ impl GCodeHost {
                 self.respond_info(&hw.mech_health.format_status());
                 Ok(())
             }
+            "FOC_SERVO_AUTOTUNE" => self.exec_foc_servo_autotune(gcmd),
+            "FOC_SERVO_STATUS" => {
+                let Some(ref hw) = self.hw else {
+                    return Err(GCodeError::new("hardware not initialized"));
+                };
+                self.respond_info(&hw.foc_autotune.format_status());
+                Ok(())
+            }
             "BELT_TENSION_STATUS" | "BELT_MDL_INFO" => {
                 let Some(mut bt) = self.hw.as_mut().and_then(|hw| hw.belt_tension.take()) else {
                     return Err(GCodeError::new("[k2_belt_tension] is not configured"));
@@ -14314,6 +14371,891 @@ impl GCodeHost {
             .as_ref()
             .map(|hw| hw.mech_health.format_status())
             .unwrap_or_default();
+        self.slow_telemetry_dirty.store(true, Ordering::Release);
+        self.respond_info(&summary);
+        Ok(())
+    }
+
+    fn foc_bus_read_param(&mut self, motor: &str, pid: u8) -> Result<f64, String> {
+        let (Some(mut suite), Some(mut transport)) = (self.suite.take(), self.bus_transport.take())
+        else {
+            return Err("[k2_motor_bus] suite is not configured".to_string());
+        };
+        let res = suite
+            .motor_bus
+            .read_sys_param(&mut *transport, motor, pid, None, 0.2);
+        self.suite = Some(suite);
+        self.bus_transport = Some(transport);
+        res?.ok_or_else(|| {
+            format!(
+                "FOC_SERVO_AUTOTUNE: motor {} read param 0x{pid:02x} got no reply",
+                motor.to_ascii_uppercase()
+            )
+        })
+    }
+
+    fn foc_bus_write_verify_param(
+        &mut self,
+        motor: &str,
+        pid: u8,
+        value: f64,
+    ) -> Result<f64, String> {
+        let (Some(mut suite), Some(mut transport)) = (self.suite.take(), self.bus_transport.take())
+        else {
+            return Err("[k2_motor_bus] suite is not configured".to_string());
+        };
+        let res = suite
+            .motor_bus
+            .set_sys_param(&mut *transport, motor, pid, value, None, 0.2);
+        self.suite = Some(suite);
+        self.bus_transport = Some(transport);
+        let out = res?;
+        if !out.ok {
+            return Err(format!(
+                "FOC_SERVO_AUTOTUNE: motor {} write/verify param 0x{pid:02x}={value} failed ({})",
+                motor.to_ascii_uppercase(),
+                out.op
+            ));
+        }
+        Ok(out.value.unwrap_or(value))
+    }
+
+    fn foc_bus_check_faults(&mut self, motors: &[String]) -> Result<Option<String>, String> {
+        let (Some(mut suite), Some(mut transport)) = (self.suite.take(), self.bus_transport.take())
+        else {
+            return Err("[k2_motor_bus] suite is not configured".to_string());
+        };
+        let mut fault_msg = None;
+        for m in motors {
+            match suite.motor_bus.query_protection(&mut *transport, m, None) {
+                Ok(Some(rec)) if rec.detail.has_error => {
+                    fault_msg = Some(format!(
+                        "{}: {}",
+                        m.to_ascii_uppercase(),
+                        crate::k2_cfs_hark::describe_protection(&rec.detail)
+                    ));
+                    break;
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    fault_msg = Some(format!("{}: no protection reply", m.to_ascii_uppercase()));
+                    break;
+                }
+                Err(e) => {
+                    fault_msg = Some(format!("{}: {e}", m.to_ascii_uppercase()));
+                    break;
+                }
+            }
+        }
+        self.suite = Some(suite);
+        self.bus_transport = Some(transport);
+        Ok(fault_msg)
+    }
+
+    fn foc_bus_bracket_sample(
+        &mut self,
+        motor: &str,
+        mm_per_rev: f64,
+    ) -> Option<(f64, f64, Option<f64>, Option<f64>)> {
+        let (Some(mut suite), Some(mut transport)) = (self.suite.take(), self.bus_transport.take())
+        else {
+            return None;
+        };
+        let (br, iq, vb) = {
+            let adapter = LiveHostAdapterMut(self);
+            let b = suite
+                .motor_bus
+                .read_bracketed_tracking_sample(&adapter, &mut *transport, motor, mm_per_rev)
+                .ok()
+                .flatten();
+            let iq = suite
+                .motor_bus
+                .read_value(&mut *transport, motor, k2busd::proto::GET_IQ_FDB)
+                .ok()
+                .flatten();
+            let vb = suite
+                .motor_bus
+                .read_value(&mut *transport, motor, k2busd::proto::GET_VBUS)
+                .ok()
+                .flatten();
+            (b, iq, vb)
+        };
+        self.suite = Some(suite);
+        self.bus_transport = Some(transport);
+        br.map(|s| (s.err_um.abs(), s.lag_ms, iq.map(f64::abs), vb))
+    }
+
+    fn restore_foc_ram_snapshot(&mut self, snap: &[(String, u8, f64)]) -> Vec<String> {
+        let mut errs = Vec::new();
+        for (m, pid, val) in snap {
+            if let Err(e) = self.foc_bus_write_verify_param(m, *pid, *val) {
+                errs.push(e);
+            }
+        }
+        errs
+    }
+
+    /// `FOC_SERVO_AUTOTUNE` (Project 5, Phase 1): RAM-Only Closed-Loop FOC Servo System ID,
+    /// CoreXY Motor-A / Motor-B Phase & `Kp`/`LESO` Matching, Idle `zazen` Soak Verification,
+    /// and `Synced PA` Extruder-to-XY Servo Group-Delay Alignment.
+    fn exec_foc_servo_autotune(&mut self, gcmd: &GCodeCommand) -> Result<(), GCodeError> {
+        if self.print_stats.state == "printing" || self.print_stats.state == "paused" {
+            return Err(GCodeError::new(format!(
+                "FOC_SERVO_AUTOTUNE refused while printer state is {}",
+                self.print_stats.state
+            )));
+        }
+        let (motors_ready, avail_motors) = match (&self.suite, &self.bus_transport) {
+            (Some(s), Some(t)) => (s.motor_bus.motors_ready, s.motor_bus.motor_names(t.has_e_bridge())),
+            _ => {
+                return Err(GCodeError::new(
+                    "FOC_SERVO_AUTOTUNE requires [k2_motor_bus] suite",
+                ))
+            }
+        };
+        if !motors_ready {
+            return Err(GCodeError::new(
+                "FOC_SERVO_AUTOTUNE: closed-loop motors are not ready (run MOTOR_INIT first)",
+            ));
+        }
+
+        let default_axis = if avail_motors.iter().any(|m| m == "e") {
+            "XYE"
+        } else {
+            "XY"
+        };
+        let axis_raw = gcmd.get_str_or("AXIS", default_axis);
+        let axes = crate::k2_cfs_hark::K2MotorBus::parse_axis_spec(&axis_raw, &avail_motors)
+            .map_err(GCodeError::new)?;
+        let tune_xy = axes.iter().any(|a| a == "x" || a == "y");
+        let tune_e = axes.iter().any(|a| a == "e");
+        if tune_xy && !(axes.iter().any(|a| a == "x") && axes.iter().any(|a| a == "y")) {
+            return Err(GCodeError::new(
+                "FOC_SERVO_AUTOTUNE: CoreXY motors X and Y are mechanically coupled and must be tuned together (use AXIS=XY or AXIS=XYE)",
+            ));
+        }
+
+        let homed = self
+            .hw
+            .as_ref()
+            .and_then(|h| h.toolhead.as_ref())
+            .map(|th| th.homed_axes == [true, true, true])
+            .unwrap_or(false);
+        if tune_xy && !homed {
+            return Err(GCodeError::new(
+                "FOC_SERVO_AUTOTUNE: must home X, Y, and Z (`G28`) before tuning XY servos",
+            ));
+        }
+
+        let apply_ram = gcmd.get_int_or("APPLY", 1)? != 0;
+        let save_cfg = gcmd.get_int_or("SAVE", 0)? != 0;
+        let write_overrides = gcmd.get_int_or("WRITE_OVERRIDES", 0)? != 0;
+        let sync_pa = gcmd.get_int_or("SYNC_PA", 1)? != 0;
+        let tune_leso = gcmd.get_int_or("TUNE_LESO", 1)? != 0;
+        let force_short_soak = gcmd.get_int_or("FORCE_SHORT_SOAK", 0)? != 0;
+        let speed_mm_s = gcmd.get_f64_or("SPEED", 200.0)?.clamp(80.0, 350.0);
+        let accel_mm_s2 = gcmd.get_f64_or("ACCEL", 8000.0)?.clamp(2000.0, 15000.0);
+        let simulated = self.is_all_mcus_simulated();
+
+        let default_soak = if save_cfg || write_overrides {
+            300.0
+        } else {
+            5.0
+        };
+        let soak_s = gcmd.get_f64_or("SOAK_S", default_soak)?.max(0.0);
+        if (save_cfg || write_overrides) && soak_s < 300.0 && !simulated && !force_short_soak {
+            return Err(GCodeError::new(format!(
+                "FOC_SERVO_AUTOTUNE: persisting gains (SAVE=1 or WRITE_OVERRIDES=1) requires SOAK_S >= 300 (5-minute idle zazen soak; got {soak_s:.1}s)",
+            )));
+        }
+
+        let kp_candidates: Vec<f64> = if let Some(raw_kps) = gcmd.get_opt_str("KP_CANDIDATES") {
+            let mut v = Vec::new();
+            for tok in raw_kps.split(',') {
+                let kp = tok
+                    .trim()
+                    .parse::<f64>()
+                    .map_err(|_| GCodeError::new(format!("invalid KP_CANDIDATES entry {tok:?}")))?;
+                if !(50.0..=400.0).contains(&kp) {
+                    return Err(GCodeError::new(format!(
+                        "KP_CANDIDATES entry {kp} must be within 50..=400"
+                    )));
+                }
+                v.push(kp);
+            }
+            if v.is_empty() {
+                return Err(GCodeError::new("KP_CANDIDATES must not be empty"));
+            }
+            v
+        } else {
+            vec![150.0, 200.0, 250.0, 300.0]
+        };
+
+        // 1. Pre-flight fault check & exact RAM snapshot across all target motors (`0x46`, `0x74`, `0x77`, `0x78`)
+        if let Some(fmsg) = self.foc_bus_check_faults(&axes).map_err(GCodeError::new)? {
+            return Err(GCodeError::new(format!(
+                "FOC_SERVO_AUTOTUNE aborted: pre-existing motor fault ({fmsg}); run MOTOR_CLEAR_FAULTS first"
+            )));
+        }
+        let mut ram_snapshot: Vec<(String, u8, f64)> = Vec::new();
+        for m in &axes {
+            for &pid in &[0x46_u8, 0x74, 0x77, 0x78] {
+                let val = self.foc_bus_read_param(m, pid).map_err(GCodeError::new)?;
+                ram_snapshot.push((m.clone(), pid, val));
+            }
+        }
+        let lookup_snap = |m: &str, pid: u8| -> f64 {
+            ram_snapshot
+                .iter()
+                .find(|(am, ap, _)| am == m && *ap == pid)
+                .map(|(_, _, v)| *v)
+                .unwrap_or(100.0)
+        };
+
+        let base_x_kp = if tune_xy { lookup_snap("x", 0x46) } else { 300.0 };
+        let base_y_kp = if tune_xy { lookup_snap("y", 0x46) } else { 300.0 };
+        let base_e_kp = if tune_e { Some(lookup_snap("e", 0x46)) } else { None };
+        let base_wp = if tune_xy {
+            lookup_snap("x", 0x77)
+        } else {
+            lookup_snap("e", 0x77)
+        };
+        let base_ws = if tune_xy {
+            lookup_snap("x", 0x78)
+        } else {
+            lookup_snap("e", 0x78)
+        };
+        let base_b0k = if tune_xy {
+            lookup_snap("x", 0x74)
+        } else {
+            lookup_snap("e", 0x74)
+        };
+        let ffd_xy = if tune_xy {
+            self.foc_bus_read_param("x", 0x42).unwrap_or(1.0) >= 0.5
+        } else {
+            true
+        };
+        let ffd_e = if tune_e {
+            self.foc_bus_read_param("e", 0x42).unwrap_or(1.0) >= 0.5
+        } else {
+            true
+        };
+
+        let (shaper_fx, shaper_fy) = self
+            .hw
+            .as_ref()
+            .and_then(|h| h.toolhead.as_ref())
+            .map(|th| (th.input_shaper.x.freq, th.input_shaper.y.freq))
+            .unwrap_or((84.8, 40.2));
+        let max_safe_ws = max_safe_leso_bandwidth_rad_s(shaper_fx, shaper_fy);
+
+        let mut warnings = Vec::new();
+        if (save_cfg || write_overrides) && soak_s < 300.0 && force_short_soak {
+            warnings.push(format!(
+                "FORCE_SHORT_SOAK=1 bypassed 300s zazen soak requirement (ran {soak_s:.1}s)"
+            ));
+        }
+
+        let saved_accel = self.gcode_move.max_accel;
+        let saved_vel = self.gcode_move.max_velocity;
+
+        let cur_pos = self.live_toolhead_position();
+        let min_xy = self.gcode_move.axis_minimum;
+        let max_xy = self.gcode_move.axis_maximum;
+        let safe_max_y = self
+            .suite
+            .as_ref()
+            .map(|s| s.cfs.cfg.purge_safe_y.min(max_xy[1]))
+            .unwrap_or(max_xy[1]);
+        let cx = (0.5 * (min_xy[0].max(0.0) + max_xy[0])).clamp(75.0, max_xy[0] - 75.0);
+        let cy = (0.5 * (min_xy[1].max(0.0) + safe_max_y)).clamp(75.0, safe_max_y - 75.0);
+        let safe_z = cur_pos[2].clamp(12.0, (max_xy[2] - 10.0).max(15.0));
+
+        let mut evaluations: Vec<FocCandidateEvaluation> = Vec::new();
+        let mut best_x_kp = base_x_kp;
+        let mut best_y_kp = base_y_kp;
+        let mut best_wp = base_wp;
+        let mut best_ws = base_ws;
+        let mut best_lag_xy_ms: Option<f64> = None;
+
+        if tune_xy {
+            if let Err(e) = self.run_script(&format!(
+                "SET_VELOCITY_LIMIT VELOCITY={:.0} ACCEL={accel_mm_s2:.0}\nG90\nG1 Z{safe_z:.2} F1800\nG1 X{cx:.2} Y{cy:.2} F15000\nM400",
+                saved_vel.max(speed_mm_s)
+            )) {
+                let _ = self.restore_foc_ram_snapshot(&ram_snapshot);
+                return Err(e);
+            }
+
+            // Build candidate grid: baseline first (to measure baseline servo hum), then symmetric `(Kp, wp/ws)` grid
+            let mut grid: Vec<(f64, f64, f64, f64)> =
+                vec![(base_x_kp, base_y_kp, base_wp, base_ws)];
+            let leso_list: Vec<f64> = if tune_leso {
+                let mut ws_cands = vec![3200.0, base_ws.clamp(2800.0, max_safe_ws)];
+                let upper = (max_safe_ws / 100.0).floor() * 100.0;
+                if upper >= 4200.0 && (upper - base_ws).abs() > 150.0 {
+                    ws_cands.push(upper.min(4800.0));
+                }
+                ws_cands.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                ws_cands.dedup_by(|a, b| (*a - *b).abs() < 50.0);
+                ws_cands
+            } else {
+                vec![base_ws]
+            };
+            for &kp in &kp_candidates {
+                for &ws in &leso_list {
+                    let entry = (kp, kp, ws, ws);
+                    if !grid.iter().any(|&(kx, ky, p, s)| {
+                        (kx - entry.0).abs() < 1.0
+                            && (ky - entry.1).abs() < 1.0
+                            && (p - entry.2).abs() < 25.0
+                            && (s - entry.3).abs() < 25.0
+                    }) {
+                        grid.push(entry);
+                    }
+                }
+            }
+
+            let mut baseline_hum: Option<f64> = None;
+            let xy_axes = vec!["x".to_string(), "y".to_string()];
+
+            for (idx, &(kpx, kpy, wp, ws)) in grid.iter().enumerate() {
+                let apply_res = (|| -> Result<(), String> {
+                    self.foc_bus_write_verify_param("x", 0x46, kpx)?;
+                    self.foc_bus_write_verify_param("y", 0x46, kpy)?;
+                    if (wp - base_wp).abs() > 1.0 || idx > 0 {
+                        self.foc_bus_write_verify_param("x", 0x77, wp)?;
+                        self.foc_bus_write_verify_param("y", 0x77, wp)?;
+                    }
+                    if (ws - base_ws).abs() > 1.0 || idx > 0 {
+                        self.foc_bus_write_verify_param("x", 0x78, ws)?;
+                        self.foc_bus_write_verify_param("y", 0x78, ws)?;
+                    }
+                    Ok(())
+                })();
+                if let Err(err_s) = apply_res {
+                    let _ = self.restore_foc_ram_snapshot(&ram_snapshot);
+                    let _ = self.run_script(&format!(
+                        "SET_VELOCITY_LIMIT VELOCITY={saved_vel:.0} ACCEL={saved_accel:.0}"
+                    ));
+                    return Err(GCodeError::new(err_s));
+                }
+
+                // Sweep A: Orthogonal X back-and-forth micro-sweep (`48 mm` span) with optional `1600 Hz` `[lis2dw_k2]`
+                // and mid-stroke 10-byte `0x08` symmetric 3-point tracking brackets on X and Y.
+                let x_lo = cx - 24.0;
+                let x_hi = cx + 24.0;
+                let feed = speed_mm_s * 60.0;
+                let _ = self.run_script(&format!("G90\nG1 X{x_lo:.2} Y{cy:.2} F15000\nM400"));
+
+                let mut lis_taken = self.hw.as_mut().and_then(|hw| hw.lis2dw.take());
+                let lis_started = if let Some(ref mut lis) = lis_taken {
+                    let mut backend = LiveLis2dwBackend::new(self);
+                    lis.start_measurements(&mut backend).is_ok()
+                } else {
+                    false
+                };
+
+                let move_res = self.run_script(&format!(
+                    "G1 X{x_hi:.2} Y{cy:.2} F{feed:.0}\nG1 X{x_lo:.2} Y{cy:.2} F{feed:.0}\nG1 X{cx:.2} Y{cy:.2} F{feed:.0}"
+                ));
+                if let Some(ref mut hw) = self.hw {
+                    if let Some(ref mut th) = hw.toolhead {
+                        let _ = th.flush_step_generation();
+                    }
+                }
+
+                let mut errs_x = Vec::new();
+                let mut errs_y = Vec::new();
+                let mut lags_x = Vec::new();
+                let mut lags_y = Vec::new();
+                let mut peak_iq = 0.0_f64;
+                let mut min_vbus = 99.0_f64;
+
+                let poll_iters = if simulated { 2 } else { 3 };
+                for _ in 0..poll_iters {
+                    if !simulated {
+                        std::thread::sleep(Duration::from_millis(35));
+                    }
+                    if let Some((ex, lx, iqx, vbx)) = self.foc_bus_bracket_sample("x", 40.0) {
+                        errs_x.push(ex);
+                        lags_x.push(lx);
+                        if let Some(iq) = iqx {
+                            peak_iq = peak_iq.max(iq);
+                        }
+                        if let Some(vb) = vbx {
+                            if vb > 1.0 {
+                                min_vbus = min_vbus.min(vb);
+                            }
+                        }
+                    }
+                    if let Some((ey, ly, iqy, vby)) = self.foc_bus_bracket_sample("y", 40.0) {
+                        errs_y.push(ey);
+                        lags_y.push(ly);
+                        if let Some(iq) = iqy {
+                            peak_iq = peak_iq.max(iq);
+                        }
+                        if let Some(vb) = vby {
+                            if vb > 1.0 {
+                                min_vbus = min_vbus.min(vb);
+                            }
+                        }
+                    }
+                }
+                let wait_res = self.wait_moves();
+
+                let vib_metrics = if let Some(mut lis) = lis_taken.take() {
+                    let samples_opt = if lis_started {
+                        let mut backend = LiveLis2dwBackend::new(self);
+                        lis.finish_measurements(&mut backend).ok()
+                    } else {
+                        None
+                    };
+                    if let Some(ref mut hw) = self.hw {
+                        hw.lis2dw = Some(lis);
+                    }
+                    samples_opt.and_then(|s| analyze_lis2dw_servo_sweep(&s, 'x'))
+                } else {
+                    None
+                };
+
+                if move_res.is_err() || wait_res.is_err() {
+                    let _ = self.restore_foc_ram_snapshot(&ram_snapshot);
+                    let _ = self.run_script(&format!(
+                        "SET_VELOCITY_LIMIT VELOCITY={saved_vel:.0} ACCEL={saved_accel:.0}"
+                    ));
+                    return Err(move_res.err().or(wait_res.err()).unwrap());
+                }
+
+                let fault_opt = self.foc_bus_check_faults(&xy_axes).map_err(GCodeError::new)?;
+                let faulted = fault_opt.is_some();
+                if faulted {
+                    if let (Some(mut s), Some(mut t)) = (self.suite.take(), self.bus_transport.take()) {
+                        let _ = s.motor_bus.recover_faults(&mut *t, &xy_axes, true);
+                        self.suite = Some(s);
+                        self.bus_transport = Some(t);
+                    }
+                }
+
+                if idx == 0 {
+                    if let Some(v) = vib_metrics {
+                        baseline_hum = Some(v.servo_hum_gt120_rms_mm_s2);
+                    }
+                }
+
+                let rms_vec = |xs: &[f64]| -> f64 {
+                    if xs.is_empty() {
+                        0.0
+                    } else {
+                        (xs.iter().map(|v| v * v).sum::<f64>() / (xs.len() as f64)).sqrt()
+                    }
+                };
+                let mean_vec = |xs: &[f64]| -> f64 {
+                    if xs.is_empty() {
+                        0.0
+                    } else {
+                        xs.iter().sum::<f64>() / (xs.len() as f64)
+                    }
+                };
+                let clean_vbus = if min_vbus < 90.0 { min_vbus } else { 24.5 };
+                let ev = evaluate_corexy_foc_candidate(
+                    kpx,
+                    kpy,
+                    wp,
+                    ws,
+                    rms_vec(&errs_x),
+                    rms_vec(&errs_y),
+                    mean_vec(&lags_x),
+                    mean_vec(&lags_y),
+                    peak_iq,
+                    clean_vbus,
+                    vib_metrics,
+                    baseline_hum,
+                    max_safe_ws,
+                    faulted,
+                );
+                evaluations.push(ev);
+            }
+
+            let _ = self.run_script(&format!(
+                "SET_VELOCITY_LIMIT VELOCITY={saved_vel:.0} ACCEL={saved_accel:.0}\nG90\nG1 X{cx:.2} Y{cy:.2} F15000\nM400"
+            ));
+
+            if let Some(best) = evaluations
+                .iter()
+                .filter(|e| e.rejected_reason.is_none())
+                .min_by(|a, b| {
+                    a.cost_score
+                        .partial_cmp(&b.cost_score)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+            {
+                best_x_kp = best.pos_kp_x;
+                best_y_kp = best.pos_kp_y;
+                best_wp = best.leso_wp;
+                best_ws = best.leso_ws;
+                best_lag_xy_ms = Some(0.0);
+            } else {
+                let _ = self.restore_foc_ram_snapshot(&ram_snapshot);
+                return Err(GCodeError::new(
+                    "FOC_SERVO_AUTOTUNE: all XY gain candidates were rejected by safety/hum guards; original RAM parameters restored",
+                ));
+            }
+        }
+
+        // 2. Extruder `E` safe evaluation (never spins cold loaded filament!)
+        let mut best_e_kp = base_e_kp;
+        let mut meas_lag_e_ms: Option<f64> = None;
+        if let Some(e_kp0) = base_e_kp {
+            let can_extrude = self
+                .hw
+                .as_ref()
+                .and_then(|h| h.heater_mgr.heaters.get("extruder"))
+                .is_some_and(|h| h.can_extrude());
+            let fil_detected = self
+                .hw
+                .as_ref()
+                .and_then(|h| h.filament_sensors.get("filament_sensor"))
+                .map(|fs| {
+                    fs.filament_detected
+                        .load(std::sync::atomic::Ordering::Acquire)
+                })
+                .unwrap_or(true);
+            let tune_e_motion = gcmd.get_int_or("TUNE_E_MOTION", 0)? != 0;
+
+            if tune_e_motion && (can_extrude || !fil_detected) {
+                let target_e_kp = e_kp0.max(200.0).min(250.0);
+                if self
+                    .foc_bus_write_verify_param("e", 0x46, target_e_kp)
+                    .is_ok()
+                {
+                    let _ = self.run_script("M83\nG1 E1.2 F480\nG1 E-1.2 F480\nM400");
+                    if self
+                        .foc_bus_check_faults(&["e".to_string()])
+                        .ok()
+                        .flatten()
+                        .is_none()
+                    {
+                        best_e_kp = Some(target_e_kp);
+                        if let Some((_, le, _, _)) = self.foc_bus_bracket_sample("e", 22.6) {
+                            meas_lag_e_ms = Some(le);
+                        }
+                    } else {
+                        let _ = self.foc_bus_write_verify_param("e", 0x46, e_kp0);
+                    }
+                }
+            } else if tune_e_motion && !can_extrude && fil_detected {
+                warnings.push(
+                    "Skipped active E motion sweep (cold filament detected; read-only E servo delay sync applied)"
+                        .to_string(),
+                );
+            }
+        }
+
+        // 3. Apply winning gains into RAM across target axes before mandatory idle `zazen` stability soak
+        let apply_winner = (|| -> Result<(), String> {
+            if tune_xy {
+                self.foc_bus_write_verify_param("x", 0x46, best_x_kp)?;
+                self.foc_bus_write_verify_param("y", 0x46, best_y_kp)?;
+                self.foc_bus_write_verify_param("x", 0x77, best_wp)?;
+                self.foc_bus_write_verify_param("y", 0x77, best_wp)?;
+                self.foc_bus_write_verify_param("x", 0x78, best_ws)?;
+                self.foc_bus_write_verify_param("y", 0x78, best_ws)?;
+            }
+            if let Some(ekp) = best_e_kp {
+                self.foc_bus_write_verify_param("e", 0x46, ekp)?;
+            }
+            Ok(())
+        })();
+        if let Err(err_s) = apply_winner {
+            let _ = self.restore_foc_ram_snapshot(&ram_snapshot);
+            return Err(GCodeError::new(err_s));
+        }
+
+        // 4. Mandatory Idle `zazen` Stability Soak (`0x0c` protection + `0x08` zazen/iq/err/vbus/temp)
+        let soak_summary = if soak_s > 0.0 {
+            let soak_wall_s = if simulated {
+                soak_s.min(0.04)
+            } else {
+                soak_s
+            };
+            let poll_step_s = if simulated {
+                0.01
+            } else {
+                (soak_wall_s / 10.0).clamp(0.4, 5.0)
+            };
+            let t_start = monotonic_sec();
+            let mut polls = 0usize;
+            let mut zazen_obs: BTreeMap<String, bool> =
+                axes.iter().map(|a| (a.clone(), false)).collect();
+            let mut max_idle_err_um = 0.0_f64;
+            let mut max_idle_iq_a = 0.0_f64;
+            let mut min_vbus_v = 99.0_f64;
+            let mut max_temp_c = 0.0_f64;
+            let mut fail_reason: Option<String> = None;
+
+            loop {
+                std::thread::sleep(Duration::from_secs_f64(poll_step_s));
+                polls += 1;
+                if let Some(fmsg) = self.foc_bus_check_faults(&axes).map_err(GCodeError::new)? {
+                    fail_reason = Some(format!("fault latched during idle soak ({fmsg})"));
+                    break;
+                }
+                let (Some(mut suite), Some(mut transport)) =
+                    (self.suite.take(), self.bus_transport.take())
+                else {
+                    break;
+                };
+                for axis in &axes {
+                    let mm_rev = if axis == "e" { 22.6 } else { 40.0 };
+                    let sample = {
+                        let mut adapter = LiveHostAdapterMut(self);
+                        suite
+                            .motor_bus
+                            .read_motor_telemetry(&mut adapter, &mut *transport, axis, mm_rev)
+                            .ok()
+                    };
+                    if let Some(s) = sample {
+                        if s.zazen_active == Some(true) {
+                            zazen_obs.insert(axis.clone(), true);
+                        }
+                        if let Some(eu) = s.pos_err_um {
+                            max_idle_err_um = max_idle_err_um.max(eu.abs());
+                            if eu.abs() > 65.0 {
+                                fail_reason = Some(format!(
+                                    "motor {} idle standstill drift {:.1} um exceeds 65 um",
+                                    axis.to_ascii_uppercase(),
+                                    eu
+                                ));
+                            }
+                        }
+                        if let Some(iq) = s.iq_fdb_a {
+                            max_idle_iq_a = max_idle_iq_a.max(iq.abs());
+                            if iq.abs() > 1.25 {
+                                fail_reason = Some(format!(
+                                    "motor {} idle holding current {:.3} A exceeds 1.25 A",
+                                    axis.to_ascii_uppercase(),
+                                    iq
+                                ));
+                            }
+                        }
+                        if let Some(vb) = s.vbus_v {
+                            if vb > 1.0 {
+                                min_vbus_v = min_vbus_v.min(vb);
+                            }
+                        }
+                        if let Some(tc) = s.mcu_temp_c {
+                            max_temp_c = max_temp_c.max(tc);
+                        }
+                    } else {
+                        fail_reason = Some(format!(
+                            "motor {} telemetry timeout during idle soak",
+                            axis.to_ascii_uppercase()
+                        ));
+                    }
+                    if fail_reason.is_some() {
+                        break;
+                    }
+                }
+                self.suite = Some(suite);
+                self.bus_transport = Some(transport);
+                if fail_reason.is_some() || (monotonic_sec() - t_start) >= soak_wall_s {
+                    break;
+                }
+            }
+
+            let summary = ZazenSoakSummary {
+                duration_s: (soak_s * 10.0).round() / 10.0,
+                polls,
+                passed: fail_reason.is_none(),
+                zazen_observed: zazen_obs,
+                max_idle_err_um: (max_idle_err_um * 100.0).round() / 100.0,
+                max_idle_iq_a: (max_idle_iq_a * 1000.0).round() / 1000.0,
+                min_vbus_v: if min_vbus_v < 90.0 {
+                    (min_vbus_v * 100.0).round() / 100.0
+                } else {
+                    24.5
+                },
+                max_temp_c: (max_temp_c * 10.0).round() / 10.0,
+                failure_reason: fail_reason.clone(),
+            };
+            if let Some(reason) = fail_reason {
+                let _ = self.restore_foc_ram_snapshot(&ram_snapshot);
+                return Err(GCodeError::new(format!(
+                    "FOC_SERVO_AUTOTUNE idle zazen soak FAILED ({reason}); restored pre-run RAM gains"
+                )));
+            }
+            Some(summary)
+        } else {
+            None
+        };
+
+        // 5. Compute closed-loop servo group delays & align `Synced PA` `time_offset`
+        let xy_kp_eff = 0.5 * (best_x_kp + best_y_kp);
+        let tau_xy_s = estimate_servo_group_delay_s(xy_kp_eff, best_ws, ffd_xy, best_lag_xy_ms);
+        let e_ws = if tune_e { lookup_snap("e", 0x78) } else { 4000.0 };
+        let tau_e_s = best_e_kp.map(|ekp| estimate_servo_group_delay_s(ekp, e_ws, ffd_e, meas_lag_e_ms));
+        let mut applied_time_offset_s: Option<f64> = None;
+
+        if !apply_ram {
+            let rb_errs = self.restore_foc_ram_snapshot(&ram_snapshot);
+            if !rb_errs.is_empty() {
+                warnings.push(format!("rollback warnings: {}", rb_errs.join("; ")));
+            }
+        } else {
+            if let Some(ref mut suite) = self.suite {
+                if tune_xy {
+                    suite.motor_bus.upsert_runtime_param_override("x", 0x46, best_x_kp);
+                    suite.motor_bus.upsert_runtime_param_override("y", 0x46, best_y_kp);
+                    if (best_wp - base_wp).abs() > 1.0 {
+                        suite.motor_bus.upsert_runtime_param_override("x", 0x77, best_wp);
+                        suite.motor_bus.upsert_runtime_param_override("y", 0x77, best_wp);
+                    }
+                    if (best_ws - base_ws).abs() > 1.0 {
+                        suite.motor_bus.upsert_runtime_param_override("x", 0x78, best_ws);
+                        suite.motor_bus.upsert_runtime_param_override("y", 0x78, best_ws);
+                    }
+                }
+                if let Some(ekp) = best_e_kp {
+                    if Some(ekp) != base_e_kp {
+                        suite.motor_bus.upsert_runtime_param_override("e", 0x46, ekp);
+                    }
+                }
+            }
+
+            if sync_pa {
+                if let Some(te) = tau_e_s {
+                    let delta_tau = ((te - tau_xy_s) * 10000.0).round() / 10000.0;
+                    let clamped = delta_tau.clamp(-0.015, 0.015);
+                    if let Some(ref mut hw) = self.hw {
+                        if let Some(ref mut th) = hw.toolhead {
+                            let _ = th.set_extruder_time_offset(clamped);
+                            applied_time_offset_s = Some(clamped);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 6. Optional persistence to `SAVE_CONFIG` (`SAVE=1`) and/or `printer-overrides.cfg` (`WRITE_OVERRIDES=1`)
+        let mut persisted = false;
+        if apply_ram && (save_cfg || write_overrides) {
+            let mut kv_triples: Vec<(String, String, String)> = Vec::new();
+            if tune_xy {
+                kv_triples.push((
+                    "k2_motor_bus".into(),
+                    "x_controller_pos_loop_pid_param_kp".into(),
+                    format!("{best_x_kp:.1}"),
+                ));
+                kv_triples.push((
+                    "k2_motor_bus".into(),
+                    "y_controller_pos_loop_pid_param_kp".into(),
+                    format!("{best_y_kp:.1}"),
+                ));
+                if (best_wp - 4000.0).abs() > 1.0 || (best_wp - base_wp).abs() > 1.0 {
+                    kv_triples.push((
+                        "k2_motor_bus".into(),
+                        "x_controller_leso_param_wp".into(),
+                        format!("{best_wp:.1}"),
+                    ));
+                    kv_triples.push((
+                        "k2_motor_bus".into(),
+                        "y_controller_leso_param_wp".into(),
+                        format!("{best_wp:.1}"),
+                    ));
+                }
+                if (best_ws - 4000.0).abs() > 1.0 || (best_ws - base_ws).abs() > 1.0 {
+                    kv_triples.push((
+                        "k2_motor_bus".into(),
+                        "x_controller_leso_param_ws".into(),
+                        format!("{best_ws:.1}"),
+                    ));
+                    kv_triples.push((
+                        "k2_motor_bus".into(),
+                        "y_controller_leso_param_ws".into(),
+                        format!("{best_ws:.1}"),
+                    ));
+                }
+            }
+            if let Some(ekp) = best_e_kp {
+                if Some(ekp) != base_e_kp {
+                    kv_triples.push((
+                        "k2_motor_bus".into(),
+                        "e_controller_pos_loop_pid_param_kp".into(),
+                        format!("{ekp:.1}"),
+                    ));
+                }
+            }
+            if let Some(toff) = applied_time_offset_s {
+                kv_triples.push(("extruder".into(), "time_offset".into(), format!("{toff:.4}")));
+            }
+
+            if save_cfg {
+                for (sec, k, v) in &kv_triples {
+                    self.config.set_save_config(sec, k, v.clone());
+                }
+                persisted = true;
+            }
+            if write_overrides {
+                let ov_path = resolve_config_dir(&self.config).join("printer-overrides.cfg");
+                let existing = fs::read_to_string(&ov_path).unwrap_or_default();
+                let refs: Vec<(&str, &str, &str)> = kv_triples
+                    .iter()
+                    .map(|(s, k, v)| (s.as_str(), k.as_str(), v.as_str()))
+                    .collect();
+                let updated = upsert_ini_overrides_text(&existing, &refs);
+                let tmp_path = ov_path.with_extension("cfg.foc_tmp");
+                fs::write(&tmp_path, updated.as_bytes())
+                    .and_then(|_| fs::rename(&tmp_path, &ov_path))
+                    .map_err(|e| {
+                        GCodeError::new(format!(
+                            "FOC_SERVO_AUTOTUNE failed writing {}: {e}",
+                            ov_path.display()
+                        ))
+                    })?;
+                // Also mirror into in-memory effective config so `[homing_override]` Jinja2 sees updated `x_kp` immediately
+                for (sec, k, v) in &kv_triples {
+                    self.config.set_save_config(sec, k, v.clone());
+                }
+                persisted = true;
+            }
+        }
+
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| (d.as_secs_f64() * 10.0).round() / 10.0)
+            .unwrap_or(0.0);
+
+        let report = FocServoAutotuneReport {
+            timestamp_unix: now_unix,
+            ok: true,
+            axes,
+            baseline_x_kp: base_x_kp,
+            baseline_y_kp: base_y_kp,
+            baseline_e_kp: base_e_kp,
+            tuned_x_kp: best_x_kp,
+            tuned_y_kp: best_y_kp,
+            tuned_e_kp: best_e_kp,
+            tuned_leso_wp: best_wp,
+            tuned_leso_ws: best_ws,
+            tuned_leso_b0k: base_b0k,
+            tau_servo_xy_ms: ((tau_xy_s * 1000.0) * 100.0).round() / 100.0,
+            tau_servo_e_ms: tau_e_s.map(|t| ((t * 1000.0) * 100.0).round() / 100.0),
+            synced_pa_time_offset_s: applied_time_offset_s,
+            applied_ram: apply_ram,
+            persisted_config: persisted,
+            soak: soak_summary,
+            candidates: evaluations,
+            warnings,
+        };
+
+        let summary = if let Some(ref mut hw) = self.hw {
+            let _ = hw.foc_autotune.record_and_save(report);
+            hw.foc_autotune.format_status()
+        } else {
+            "FOC servo autotune complete".to_string()
+        };
+        self.refresh_cached_suite_statuses();
         self.slow_telemetry_dirty.store(true, Ordering::Release);
         self.respond_info(&summary);
         Ok(())

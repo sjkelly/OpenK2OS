@@ -18,8 +18,8 @@ use std::time::{Duration, Instant};
 use k2chelper::{
     cartesian_stepper_alloc, corexy_stepper_alloc, corexz_stepper_alloc, delta_stepper_alloc,
     extruder_set_pressure_advance, extruder_set_pressure_advance_nl, extruder_set_shaper_params,
-    extruder_set_viscoelastic_params, extruder_stepper_alloc, extruder_stepper_free,
-    get_monotonic,
+    extruder_set_time_offset, extruder_set_viscoelastic_params, extruder_stepper_alloc,
+    extruder_stepper_free, get_monotonic,
     input_shaper_alloc, input_shaper_set_shaper_params, input_shaper_set_sk,
     itersolve_calc_position_from_coord, itersolve_get_commanded_pos,
     itersolve_get_gen_steps_post_active, itersolve_get_gen_steps_pre_active,
@@ -743,6 +743,14 @@ impl McuStepper {
         }
     }
 
+    pub fn set_extruder_time_offset(&mut self, time_offset: f64) {
+        if matches!(self.kin_spec, StepperKinSpec::Extruder) && !self.base_sk.is_null() {
+            unsafe {
+                extruder_set_time_offset(self.base_sk, time_offset);
+            }
+        }
+    }
+
     pub fn gen_steps_window(&self) -> (f64, f64) {
         unsafe {
             (
@@ -1414,6 +1422,7 @@ pub struct ExtruderKinConfig {
     pub pa_slow_smooth_time: f64,
     pub pa_slow_weight: f64,
     pub pa_ve_lead: f64,
+    pub time_offset: f64,
     pub flow_droop_beta: f64,
     pub max_flow: f64,
 }
@@ -1437,6 +1446,7 @@ impl Default for ExtruderKinConfig {
             pa_slow_smooth_time: 0.095,
             pa_slow_weight: 0.0,
             pa_ve_lead: 0.0,
+            time_offset: 0.0,
             flow_droop_beta: 0.0,
             max_flow: 0.0,
         }
@@ -1661,6 +1671,7 @@ impl Toolhead {
             ext_cfg.pa_slow_weight,
             ext_cfg.pa_ve_lead,
         );
+        st.set_extruder_time_offset(ext_cfg.time_offset);
         self.stepper_enable
             .register_stepper(&stepper_cfg.name, enable_pin);
         self.extruder_stepper = Some(st);
@@ -2052,6 +2063,29 @@ impl Toolhead {
                 clean_w,
                 clean_lead,
             );
+        }
+        self.recalc_kin_flush_delay();
+        let min_pt = self.prime_min_print_time();
+        let mut st = self.get_engine_state();
+        if st.special_queuing_state_active != 0 && min_pt > st.print_time {
+            st.print_time = min_pt;
+            self.set_engine_state(&st);
+        }
+        Ok(())
+    }
+
+    pub fn set_extruder_time_offset(&mut self, time_offset: f64) -> Result<(), McuError> {
+        self.flush_step_generation()?;
+        let clean_to = if time_offset.is_finite() {
+            time_offset.clamp(-0.025, 0.025)
+        } else {
+            0.0
+        };
+        if let Some(ref mut ec) = self.extruder_cfg {
+            ec.time_offset = clean_to;
+        }
+        if let Some(ref mut es) = self.extruder_stepper {
+            es.set_extruder_time_offset(clean_to);
         }
         self.recalc_kin_flush_delay();
         let min_pt = self.prime_min_print_time();
