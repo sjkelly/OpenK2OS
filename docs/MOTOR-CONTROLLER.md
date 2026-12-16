@@ -7,7 +7,7 @@ setup, stall homing, protection and tuning go over an RS485 bus
 reached through the nozzle MCU's `transparent_send` command. For the bare-metal
 WCH `CH32V303` RISC-V MCU architecture, GPIO pinout, `MT6826S`/`MT6835` SPI
 encoder interface, `20 mΩ` vs. `50 mΩ` board shunt split, and open-source FOC
-porting guide, see **[MOTOR-FOC-HARDWARE.md](MOTOR-FOC-HARDWARE.md)**.
+porting guide, see **[MOTOR-FOC-HARDWARE.md](MOTOR-FOC-HARDWARE.md)**; for the `#![no_std]` Rust FOC & `k2klippy` kinematics co-design roadmap, see **[MOTOR-FOC-KINEMATICS-INTEGRATION.md](MOTOR-FOC-KINEMATICS-INTEGRATION.md)**.
 
 On K2OS, `k2busd` (hosted on `CPU0` at `SCHED_FIFO 40` inside unified `k2host`)
 owns `/dev/ttyS5` with hardware TX safety guardrails, and `k2klippy`
