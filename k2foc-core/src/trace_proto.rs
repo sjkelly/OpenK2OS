@@ -341,5 +341,16 @@ mod tests {
             cursor += n as u16;
         }
         assert_eq!(recovered, TRACE_RING_CAPACITY);
+
+        // Edge cases: Default trait, empty check, immediate trigger (`trigger_on_motion = false`), and invalid frames
+        let mut r2 = TraceRing512::default();
+        assert!(r2.is_empty());
+        assert!(!r2.is_armed() && !r2.is_triggered());
+        r2.arm(1, false);
+        assert!(r2.is_armed() && r2.is_triggered());
+        assert!(decode_trace_chunk_frame(&[0xF7, 0x81, 0x02]).is_none());
+        let mut non_trace = [0u8; 64];
+        let n_nt = encode_frame_no_alloc(0x81, &[0x00, 0x0F, b'a', b'b'], &mut non_trace).unwrap();
+        assert!(decode_trace_chunk_frame(&non_trace[..n_nt]).is_none());
     }
 }

@@ -205,3 +205,62 @@ pub fn load_factory_calibration<IO: ChipIo>(io: &IO, spec: &BoardSpec) -> Loaded
         dev_uuid,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pac::SimCh32v303Io;
+    use k2foc_core::BoardVariant;
+
+    #[test]
+    fn packed_header_uid_fallback_and_corrupt_cal_page_edges() {
+        let hdr = PackedBootImageHeader::new(*b"k2foc_03_023");
+        let tag = hdr.version_tag;
+        assert_eq!(&tag, b"k2foc_03_023");
+
+        // 1. Blank flash (no `0x5A5A`, no `0x024B`): falls back to 96-bit silicon `U_ID` & safe variant defaults
+        let mut io = SimCh32v303Io::new();
+        io.flash_identity_2b00 = [0xFF; 256];
+        io.flash_cal_2c00 = [0xFF; 1024];
+        let spec_022 = BoardSpec::for_variant(BoardVariant::ExtruderPancake022);
+        let cal_blank = load_factory_calibration(&io, &spec_022);
+        assert!(!cal_blank.valid_flash_page);
+        assert!(!cal_blank.stored_shunt_mismatch);
+        assert!(cal_blank.phase_order_invert);
+        assert_ne!(cal_blank.dev_uuid, [0xFF; 8]);
+        assert_ne!(cal_blank.dev_uuid, [0x00; 8]);
+
+        // 2. Identity block with `0x5A5A` magic but corrupt byte-sum also falls back cleanly to `U_ID`
+        io.flash_identity_2b00[0..2].copy_from_slice(&ID_MAGIC_5A5A.to_le_bytes());
+        io.flash_identity_2b00[12..20].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        io.flash_identity_2b00[0x8E..0x90].copy_from_slice(&0xDEADu16.to_le_bytes());
+        assert_eq!(read_factory_or_uid_uuid(&io), cal_blank.dev_uuid);
+
+        // 3. Calibration page with `0x024B` key, negative `motion_dir = -1.0`, NaN `err_deg` & out-of-range gain/shunt
+        let spec_023 = BoardSpec::for_variant(BoardVariant::Nema17Axis023);
+        io.flash_identity_2b00.fill(0);
+        io.flash_identity_2b00[0..2].copy_from_slice(&ID_MAGIC_5A5A.to_le_bytes());
+        io.flash_identity_2b00[0x0C..0x14].copy_from_slice(&[9, 8, 7, 6, 5, 4, 3, 2]);
+        let bsum: u16 = io.flash_identity_2b00[..0x8E]
+            .iter()
+            .fold(0u16, |a, &b| a.wrapping_add(b as u16));
+        io.flash_identity_2b00[0x8E..0x90].copy_from_slice(&bsum.to_le_bytes());
+
+        io.flash_cal_2c00.fill(0);
+        io.flash_cal_2c00[0..2].copy_from_slice(&FACTORY_CAL_FLASH_KEY.to_le_bytes());
+        io.flash_cal_2c00[0x18..0x1C].copy_from_slice(&210.0f32.to_le_bytes());
+        io.flash_cal_2c00[0x1C..0x1E].copy_from_slice(&1u16.to_le_bytes());
+        io.flash_cal_2c00[0x2E..0x32].copy_from_slice(&(-1.0f32).to_le_bytes());
+        io.flash_cal_2c00[0x36..0x3A].copy_from_slice(&f32::NAN.to_le_bytes());
+        io.flash_cal_2c00[0x3E..0x42].copy_from_slice(&0.0f32.to_le_bytes());
+        io.flash_cal_2c00[0x42..0x46].copy_from_slice(&9.9f32.to_le_bytes());
+        let cal_nan = load_factory_calibration(&io, &spec_023);
+        assert!(!cal_nan.valid_flash_page);
+        assert_eq!(cal_nan.motion_dir, -1.0);
+        assert_eq!(cal_nan.elec_offset_deg, 0.0);
+        assert_eq!(cal_nan.elec_offset_err_deg, 99.0);
+        assert_eq!(cal_nan.stored_amp_gain_v_v, spec_023.amp_gain_v_v);
+        assert_eq!(cal_nan.stored_r_shunt_ohm, spec_023.r_shunt_ohm);
+        assert_eq!(cal_nan.dev_uuid, [9, 8, 7, 6, 5, 4, 3, 2]);
+    }
+}

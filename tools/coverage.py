@@ -48,7 +48,11 @@ RUST_LIB_CRATES = (
     "k2fast",
     "k2prtouch",
 )
-RUST_ALL_CRATES = ("k2bin",) + RUST_BIN_CRATES + RUST_LIB_CRATES
+RUST_PURE_LIB_CRATES = (
+    "k2foc-core",
+    "k2foc-fw",
+)
+RUST_ALL_CRATES = ("k2bin",) + RUST_BIN_CRATES + RUST_LIB_CRATES + RUST_PURE_LIB_CRATES
 
 PYTHON_EXCLUDED_REL = {
     "tools/coverage.py",

@@ -720,3 +720,64 @@ impl Ch32FocHal {
         io.write_u32(IWDG_BASE + IWDG_CTLR_OFF, IWDG_KEY_ENABLE);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pac::SimCh32v303Io;
+    use k2foc_core::BoardVariant;
+
+    #[test]
+    fn hal_dir_irq_tim3_wrap_open_phase_and_adc_temp_edges() {
+        let mut io = SimCh32v303Io::new();
+        let spec = BoardSpec::for_variant(BoardVariant::Nema17Axis023);
+        let mut hal = Ch32FocHal::default();
+        hal.init_hardware(&mut io, -1.0);
+
+        // 1. `EXTI8` `PB8` `DIR` high vs low flips `TIM3` `DIR` bit with `motion_dir_sign = -1.0`
+        io.set_step_dir_pins(false, false);
+        hal.on_exti8_dir_irq(&mut io);
+        assert_ne!(io.tim3_ctlr1 & TIM_CTLR1_DIR_DOWN, 0);
+        io.set_step_dir_pins(false, true);
+        hal.on_exti8_dir_irq(&mut io);
+        assert_eq!(io.tim3_ctlr1 & TIM_CTLR1_DIR_DOWN, 0);
+
+        // 2. `TIM3` 16-bit counter wraparound forward (`65530 -> 4` = `+10`) and backward (`4 -> 65532` = `-8`)
+        io.tim3_cnt = 65530;
+        hal.last_tim3_cnt_u16 = 65530;
+        io.tim3_cnt = 4;
+        io.stk_cycles = 12_345;
+        let (tot1, stk1) = hal.sample_tim3_steps_and_stk(&io);
+        assert_eq!(tot1, 10);
+        assert_eq!(stk1, Some(12_345));
+        io.tim3_cnt = 65532;
+        let (tot2, _) = hal.sample_tim3_steps_and_stk(&io);
+        assert_eq!(tot2, 2);
+
+        // 3. Startup open-phase check (`0 A` phase current when `ud_probe` applied -> `ERR_BIT_PHASE_OPEN`)
+        //    plus `encoder_timeout` -> `ERR_BIT_ENCODER_READ`
+        io.set_pb5_enable_active_low(true);
+        let mut last_res = None;
+        for _ in 0..SHUNT_PROBE_TOTAL_TICKS {
+            last_res = hal.step_startup_shunt_probe(&mut io, &spec, 0.0, true, 0.0, 0.0);
+        }
+        assert_eq!(last_res, Some(Err(ERR_BIT_PHASE_OPEN)));
+        // Calling again while faulted keeps returning the latched fault
+        assert_eq!(
+            hal.step_startup_shunt_probe(&mut io, &spec, 0.0, false, 0.0, 0.0),
+            Some(Err(ERR_BIT_PHASE_OPEN))
+        );
+
+        let mut hal_enc_fail = Ch32FocHal::new();
+        io.encoder_timeout = true;
+        assert_eq!(
+            hal_enc_fail.step_startup_shunt_probe(&mut io, &spec, 0.0, false, 0.0, 0.0),
+            Some(Err(ERR_BIT_ENCODER_READ))
+        );
+
+        // 4. Empty TX frame is a no-op and `convert_die_temp_c` handles unprogrammed `0xFFFF` `TS_CAL`
+        hal.transmit_rs485_frame(&mut io, &[]);
+        let t_fallback = Ch32FocHal::convert_die_temp_c(1750, 0xFFFF_FFFF);
+        assert!((-40.0..=150.0).contains(&t_fallback));
+    }
+}

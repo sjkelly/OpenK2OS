@@ -1,20 +1,25 @@
+import contextlib
 import importlib.util
+import io
+import json
 import struct
+import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 
-def _load_k2foc_image():
+def _load_module(name: str, rel_path: str):
     repo_root = Path(__file__).resolve().parent.parent
-    mod_path = repo_root / "tools" / "motor" / "k2foc_image.py"
-    spec = importlib.util.spec_from_file_location("k2foc_image", mod_path)
+    mod_path = repo_root / rel_path
+    spec = importlib.util.spec_from_file_location(name, mod_path)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
 
 
-class TestK2FocImage(unittest.TestCase):
+class TestK2FocImageAndVerifier(unittest.TestCase):
     def _make_synthetic_raw_bin(self, total_size: int = 0x400) -> bytes:
         buf = bytearray(total_size)
         # +0x000: `j +0x220` (`jal x0, 0x220` -> `0x2200006f`)
@@ -28,34 +33,169 @@ class TestK2FocImage(unittest.TestCase):
         buf[0x200:0x20C] = b"k2foc_03_023"
         return bytes(buf)
 
-    def test_stamp_inspect_and_dry_run_dfu_plan(self):
-        k2foc_image = _load_k2foc_image()
+    def test_stamp_inspect_cli_and_dry_run_dfu_plan(self):
+        k2foc_image = _load_module("k2foc_image", "tools/motor/k2foc_image.py")
         raw = self._make_synthetic_raw_bin(1024)
-        stamped = k2foc_image.stamp_image(raw)
-        info = k2foc_image.inspect_image(stamped)
-        self.assertEqual(info["size_bytes"], 1024)
-        self.assertTrue(info["strict_12nop_ebreak_entry"])
-        self.assertEqual(info["header"]["version_tag_ascii"], "k2foc_03_023")
-        self.assertTrue(info["header"]["len_matches_file"])
-        self.assertTrue(info["header"]["crc16_matches_modbus"])
-        self.assertTrue(info["header"]["reserved_tail_all_zero"])
-        self.assertGreater(info["guard_bytes_before_identity_0x08022b00"], 90_000)
 
-        plan = k2foc_image.generate_bench_dfu_plan(stamped, addr=0x81, chunk_size=48)
-        self.assertEqual(plan["mode"], "dry_run_bench_only")
-        self.assertEqual(plan["total_data_frames"], 22)
-        self.assertTrue(plan["frames"]["1_enter_bootloader_0x0b"].startswith("f781"))
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            raw_p = td_p / "raw.bin"
+            out_p = td_p / "stamped.bin"
+            raw_p.write_bytes(raw)
 
-    def test_rejects_oversized_or_bad_vector_image(self):
-        k2foc_image = _load_k2foc_image()
-        oversized = self._make_synthetic_raw_bin(k2foc_image.MAX_APP_BYTES + 4)
+            # Unstamped image fails `--require-stamped` and refuses DFU plan
+            buf_out = io.StringIO()
+            with contextlib.redirect_stdout(buf_out):
+                rc_unstamped = k2foc_image.main(["inspect", str(raw_p), "--require-stamped"])
+            self.assertEqual(rc_unstamped, 1)
+            with self.assertRaises(ValueError):
+                k2foc_image.generate_bench_dfu_plan(raw, addr=0x81)
+
+            # CLI `stamp` -> `inspect` (human & `--json`) -> `bench-dfu-plan` (human & `--json`)
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(
+                    k2foc_image.main(["stamp", str(raw_p), str(out_p), "--tag", "k2foc_03_023"]),
+                    0,
+                )
+                self.assertEqual(
+                    k2foc_image.main(["inspect", str(out_p), "--require-stamped"]),
+                    0,
+                )
+                self.assertEqual(
+                    k2foc_image.main(["bench-dfu-plan", str(out_p), "--addr", "0x81"]),
+                    0,
+                )
+
+            insp_json = io.StringIO()
+            with contextlib.redirect_stdout(insp_json):
+                self.assertEqual(k2foc_image.main(["inspect", str(out_p), "--json"]), 0)
+            info = json.loads(insp_json.getvalue())
+            self.assertEqual(info["size_bytes"], 1024)
+            self.assertTrue(info["strict_12nop_ebreak_entry"])
+            self.assertEqual(info["header"]["version_tag_ascii"], "k2foc_03_023")
+            self.assertTrue(info["header"]["len_matches_file"])
+            self.assertTrue(info["header"]["crc16_matches_modbus"])
+
+            plan_json = io.StringIO()
+            with contextlib.redirect_stdout(plan_json):
+                self.assertEqual(
+                    k2foc_image.main(
+                        ["bench-dfu-plan", str(out_p), "--addr", "0x82", "--chunk-size", "48", "--json"]
+                    ),
+                    0,
+                )
+            plan = json.loads(plan_json.getvalue())
+            self.assertEqual(plan["mode"], "dry_run_bench_only")
+            self.assertEqual(plan["target_rs485_addr"], "0x82")
+            self.assertEqual(plan["total_data_frames"], 22)
+
+    def test_rejects_oversized_bad_tag_bad_addr_or_bad_vector_image(self):
+        k2foc_image = _load_module("k2foc_image", "tools/motor/k2foc_image.py")
         with self.assertRaises(ValueError):
-            k2foc_image.stamp_image(oversized)
+            k2foc_image.stamp_image(b"\x00" * 16)
+        with self.assertRaises(ValueError):
+            k2foc_image.stamp_image(self._make_synthetic_raw_bin(k2foc_image.MAX_APP_BYTES + 4))
+        with self.assertRaises(ValueError):
+            k2foc_image.stamp_image(self._make_synthetic_raw_bin(1024), tag="this_tag_is_way_too_long")
+
+        bad_jal = bytearray(self._make_synthetic_raw_bin(1024))
+        struct.pack_into("<I", bad_jal, 0x000, 0x0000_0013)
+        with self.assertRaises(ValueError):
+            k2foc_image.stamp_image(bytes(bad_jal))
 
         bad_vec = bytearray(self._make_synthetic_raw_bin(1024))
-        struct.pack_into("<I", bad_vec, 0x038 + 41 * 4, 0x2000_2100)  # SRAM address invalid
+        struct.pack_into("<I", bad_vec, 0x038 + 41 * 4, 0x2000_2100)
         with self.assertRaises(ValueError):
             k2foc_image.stamp_image(bytes(bad_vec))
+
+        stamped = k2foc_image.stamp_image(self._make_synthetic_raw_bin(1024))
+        with self.assertRaises(ValueError):
+            k2foc_image.generate_bench_dfu_plan(stamped, addr=0x01)
+        with self.assertRaises(ValueError):
+            k2foc_image.generate_bench_dfu_plan(stamped, addr=0x81, chunk_size=128)
+        with self.assertRaises(ValueError):
+            k2foc_image.build_rs485_frame(0x1FF, b"\x00\x0f")
+        with self.assertRaises(ValueError):
+            k2foc_image.build_rs485_frame(0x81, b"\x00")
+
+    def test_verify_ch32v303_fw_pass_and_failure_detection(self):
+        k2foc_image = _load_module("k2foc_image", "tools/motor/k2foc_image.py")
+        verifier = _load_module("verify_ch32v303_fw", "nix/verify-ch32v303-fw.py")
+        stamped = k2foc_image.stamp_image(self._make_synthetic_raw_bin(1024), tag="k2foc_03_023")
+
+        fake_hdr = """ELF Header:
+  Class:                             ELF32
+  Data:                              2's complement, little endian
+  Type:                              EXEC (Executable file)
+  Machine:                           RISC-V
+  Entry point address:               0x3000
+  Flags:                             0x3, RVC, single-float ABI
+"""
+        fake_secs = """Section Headers:
+  [Nr] Name              Type            Addr     Off    Size   ES Flg Lk Inf Al
+  [ 1] .init             PROGBITS        00003000 001000 000220 00  AX  0   0  4
+  [ 2] .text             PROGBITS        00003220 001220 0001e0 00  AX  0   0  4
+  [ 3] .data             PROGBITS        20002000 002000 0013f8 00  WA  0   0  8
+  [ 4] .bss              NOBITS          200033f8 0033f8 000000 00  WA  0   0  4
+"""
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            elf_p = td_p / "fw.elf"
+            bin_p = td_p / "fw.bin"
+            elf_p.write_bytes(b"\x7fELF")
+            bin_p.write_bytes(stamped)
+
+            def fake_run(cmd):
+                if "-h" in cmd:
+                    return fake_hdr
+                return fake_secs
+
+            with mock.patch.object(verifier, "run", side_effect=fake_run):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(verifier.verify_pair(elf_p, bin_p, "k2foc_03_023"), 0)
+                with contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(verifier.verify_pair(elf_p, bin_p, "wrong_tag"), 1)
+
+            # Corrupt SRAM address into `0x20001EC0` bootloader magic zone -> must fail!
+            bad_secs = fake_secs.replace("20002000", "20001e00")
+            with mock.patch.object(
+                verifier, "run", side_effect=lambda cmd: fake_hdr if "-h" in cmd else bad_secs
+            ):
+                with contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(verifier.verify_pair(elf_p, bin_p, "k2foc_03_023"), 1)
+
+            # Missing files -> fail cleanly
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(verifier.verify_pair(td_p / "missing.elf", bin_p, "k2foc_03_023"), 1)
+                self.assertEqual(verifier.verify_pair(elf_p, td_p / "missing.bin", "k2foc_03_023"), 1)
+
+            # Corrupt ELF header, `.init`, oversized `.bss`, and corrupt `.bin` fields + CLI `main()`
+            bad_hdr = "ELF Header:\n  Class: ELF64\n  Data: big endian\n  Type: DYN\n  Machine: ARM\n  Entry point address: 0x0\n  Flags: 0x0\n"
+            bad_all_secs = """Section Headers:
+  [Nr] Name              Type            Addr     Off    Size   ES Flg Lk Inf Al
+  [ 1] .init             PROGBITS        00003000 001000 000100 00  AX  0   0  4
+  [ 2] .bss              NOBITS          20002000 003000 005000 00  WA  0   0  4
+"""
+            corrupt_bin = bytearray(stamped)
+            corrupt_bin[0] = 0x00
+            corrupt_bin[4] = 0xFF
+            corrupt_bin[0x34] = 0xFF
+            struct.pack_into("<I", corrupt_bin, 0x038 + 41 * 4, 0)
+            struct.pack_into("<HI", corrupt_bin, 0x20C, 0xDEAD, 999)
+            corrupt_bin[0x215] = 0xAA
+            bad_bin_p = td_p / "bad.bin"
+            bad_bin_p.write_bytes(bytes(corrupt_bin))
+            with mock.patch.object(
+                verifier, "run", side_effect=lambda cmd: bad_hdr if "-h" in cmd else bad_all_secs
+            ):
+                with contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(verifier.verify_pair(elf_p, bad_bin_p, "k2foc_03_023"), 1)
+
+            with mock.patch.object(verifier, "run", side_effect=fake_run), mock.patch(
+                "sys.argv", ["verify-ch32v303-fw.py", str(elf_p), str(bin_p), "k2foc_03_023"]
+            ):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(verifier.main(), 0)
 
 
 if __name__ == "__main__":

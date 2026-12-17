@@ -833,3 +833,274 @@ impl Rs485Server {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cal_flash::load_factory_calibration;
+    use crate::pac::SimCh32v303Io;
+    use k2foc_core::{decode_frame_no_alloc, BoardVariant};
+
+    fn send_and_parse(
+        srv: &mut Rs485Server,
+        io: &mut SimCh32v303Io,
+        hal: &mut Ch32FocHal,
+        foc: &mut FocController,
+        cal: &LoadedCalibration,
+        dst: u8,
+        payload: &[u8],
+    ) -> Option<(u8, u8, u8, [u8; 96], usize)> {
+        let mut req = [0u8; 100];
+        let n = encode_frame_no_alloc(dst, payload, &mut req)?;
+        let _ = io.take_tx_bytes();
+        srv.handle_valid_frame(io, hal, foc, cal, &req[..n]);
+        let (reply_buf, rlen) = io.take_tx_bytes();
+        if rlen == 0 {
+            return None;
+        }
+        let (addr, st, fn_id, data) = decode_frame_no_alloc(&reply_buf[..rlen])?;
+        let mut buf = [0u8; 96];
+        buf[..data.len()].copy_from_slice(data);
+        Some((addr, st, fn_id, buf, data.len()))
+    }
+
+    #[test]
+    fn protocol_full_param_matrix_all_19_get_channels_parser_resync_and_safety_guards() {
+        let mut io = SimCh32v303Io::new();
+        let spec = BoardSpec::for_variant(BoardVariant::Nema17Axis023);
+        let cal = load_factory_calibration(&io, &spec);
+        let mut hal = Ch32FocHal::new();
+        hal.init_hardware(&mut io, 1.0);
+        let mut foc = FocController::new(spec, cal.elec_offset_rad, cal.phase_order_invert);
+        let mut srv = Rs485Server::new(0x81, *b"k2foc_03_023", &foc);
+        let _ = StagedRamParams::from_controller(&foc);
+
+        // 1. StreamFrameParser resyncs across false `0xF7` noise, bad length (`0x01`, `0xFF`), and bad CRC
+        let mut parser = StreamFrameParser::default();
+        let mut good = [0u8; 64];
+        let gn = encode_frame_no_alloc(0x81, &[0x00, FUNC_VERSION], &mut good).unwrap();
+        for &b in &[0x00, 0xF7, 0x81, 0x01, 0x00, 0xF7, 0x81, 0x04, 0x00, 0x0F, 0xFF] {
+            assert!(parser.push_byte(b).is_none());
+        }
+        let mut got = None;
+        for &b in &good[..gn] {
+            if let Some(f) = parser.push_byte(b) {
+                got = Some(f);
+            }
+        }
+        assert!(got.is_some());
+
+        // 2. Read every single supported `0x06` parameter ID + unknown ID `0xFE -> 0xAF`
+        let all_read_ids = [
+            0x00u8, 0x04, 0x05, 0x07, 0x09, 0x0A, 0x0C, 0x0D, 0x0E, 0x15, 0x19, 0x1A, 0x1C, 0x1E,
+            0x29, 0x2A, 0x2B, 0x42, 0x43, 0x46, 0x56, 0x57, 0x59, 0x5E, 0x66, 0x67, 0x69, 0x6E,
+            0x74, 0x76, 0x77, 0x78, 0x79, 0x7A, 0x7B, 0x7F, 0x80, 0xAD, 0xB3, 0xB4, 0xB5, 0xB6,
+            0xB7, 0xBB, 0xBC, 0xBD, 0xBE, 0xC8, 0xCC, 0xD9, 0xDA, 0xE3,
+        ];
+        for &pid in &all_read_ids {
+            let (_, _, f, _, dlen) = send_and_parse(
+                &mut srv,
+                &mut io,
+                &mut hal,
+                &mut foc,
+                &cal,
+                0x81,
+                &[0x00, FUNC_SYS_PARAM, SYS_PARAM_READ, pid],
+            )
+            .unwrap();
+            assert_eq!(f, FUNC_SYS_PARAM);
+            assert!(dlen == 2 || dlen == 4, "pid=0x{pid:02x} dlen={dlen}");
+        }
+        let (_, _, _, unrd, ulen) = send_and_parse(
+            &mut srv,
+            &mut io,
+            &mut hal,
+            &mut foc,
+            &cal,
+            0x81,
+            &[0x00, FUNC_SYS_PARAM, SYS_PARAM_READ, 0xFE],
+        )
+        .unwrap();
+        assert_eq!(&unrd[..ulen], &[SYS_PARAM_UNREADABLE]);
+
+        // 3. Stage & apply every writable `0x06` float/u16 parameter, plus verify blocked/NaN/short/unknown writes fail
+        let float_writes: &[(u8, f32)] = &[
+            (0x0D, 0.85),
+            (0x0E, 0.02),
+            (0x46, 260.0),
+            (0x56, 0.032),
+            (0x57, 6.5),
+            (0x59, 0.5),
+            (0x66, 2.4),
+            (0x67, 210.0),
+            (0x69, 0.5),
+            (0x74, 1.1),
+            (0x76, 0.05),
+            (0x77, 3800.0),
+            (0x78, 3800.0),
+            (0x79, 380.0),
+            (0x7B, 5.2),
+            (0x7F, 125.0),
+            (0xB3, 6.0),
+            (0xB4, 3.8),
+            (0xB5, 1.0),
+            (0xB6, 310.0),
+            (0xB7, 0.1),
+            (0xBB, 0.35),
+            (0xBC, 0.1),
+            (0xBD, 19.5),
+            (0xBE, 112.0),
+            (0xDA, 1.2),
+            (0xE3, 0.5),
+        ];
+        for &(pid, val) in float_writes {
+            let vb = val.to_le_bytes();
+            let (_, _, _, d, l) = send_and_parse(
+                &mut srv,
+                &mut io,
+                &mut hal,
+                &mut foc,
+                &cal,
+                0x81,
+                &[0x00, FUNC_SYS_PARAM, SYS_PARAM_WRITE, pid, vb[0], vb[1], vb[2], vb[3]],
+            )
+            .unwrap();
+            assert_eq!(&d[..l], &[0x00], "pid=0x{pid:02x}");
+        }
+        for &(pid, val) in &[(0x0Cu8, 1u16), (0x0C, 3), (0x0C, 2), (0x42, 1), (0x43, 1), (0x7A, 1), (0xD9, 1)] {
+            let vb = val.to_le_bytes();
+            let (_, _, _, d, l) = send_and_parse(
+                &mut srv,
+                &mut io,
+                &mut hal,
+                &mut foc,
+                &cal,
+                0x81,
+                &[0x00, FUNC_SYS_PARAM, SYS_PARAM_WRITE, pid, vb[0], vb[1]],
+            )
+            .unwrap();
+            assert_eq!(&d[..l], &[0x00]);
+        }
+        for &blocked in &[0x09u8, 0x0A, 0x19, 0x5E, 0x6E, 0xCC, 0xFE] {
+            let (_, _, _, d, l) = send_and_parse(
+                &mut srv,
+                &mut io,
+                &mut hal,
+                &mut foc,
+                &cal,
+                0x81,
+                &[0x00, FUNC_SYS_PARAM, SYS_PARAM_WRITE, blocked, 0, 0, 0, 0],
+            )
+            .unwrap();
+            assert_eq!(&d[..l], &[SYS_PARAM_UNREADABLE]);
+        }
+        // NaN float & truncated u16 rejected
+        let nan_b = f32::NAN.to_le_bytes();
+        let (_, _, _, d_nan, _) = send_and_parse(
+            &mut srv,
+            &mut io,
+            &mut hal,
+            &mut foc,
+            &cal,
+            0x81,
+            &[0x00, FUNC_SYS_PARAM, SYS_PARAM_WRITE, 0x46, nan_b[0], nan_b[1], nan_b[2], nan_b[3]],
+        )
+        .unwrap();
+        assert_eq!(d_nan[0], SYS_PARAM_UNREADABLE);
+        assert!(!srv.stage_param_write(0x0C, &[0x01]));
+        assert!(!srv.stage_param_write(0x46, &[0x01, 0x02]));
+
+        // Apply staged params (`0x06 0x03`) and verify `FUNC_FLASH_PARAM` (`0x07`) is rejected read-only
+        let _ = send_and_parse(
+            &mut srv,
+            &mut io,
+            &mut hal,
+            &mut foc,
+            &cal,
+            0x81,
+            &[0x00, FUNC_SYS_PARAM, SYS_PARAM_APPLY],
+        )
+        .unwrap();
+        assert!((foc.pos_kp - 260.0).abs() < 1.0e-4);
+        let (_, st_fl, _, d_fl, _) = send_and_parse(
+            &mut srv,
+            &mut io,
+            &mut hal,
+            &mut foc,
+            &cal,
+            0x81,
+            &[0x00, FUNC_FLASH_PARAM, 0x01],
+        )
+        .unwrap();
+        assert_ne!(st_fl & FRAME_STATUS_WARNING, 0);
+        assert_eq!(d_fl[0], SYS_PARAM_UNREADABLE);
+
+        // 4. Read all 19 `0x08` channels (`0x00..=0x12`) + out-of-range `0x13`
+        let (_, _, f_get, _, get_len) = send_and_parse(
+            &mut srv,
+            &mut io,
+            &mut hal,
+            &mut foc,
+            &cal,
+            0x81,
+            &[
+                0x00, FUNC_GET, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18,
+            ],
+        )
+        .unwrap();
+        assert_eq!(f_get, FUNC_GET);
+        assert_eq!(get_len, 19 * 4);
+        let _ = send_and_parse(&mut srv, &mut io, &mut hal, &mut foc, &cal, 0x81, &[0x00, FUNC_GET, 0x13]).unwrap();
+
+        // 5. `FUNC_CONTROL` (`0x05`), `FUNC_STALL_MODE` (`0x11` modes 1/2/3/4), `FUNC_ERR_DETAIL` (`0x13`),
+        //    `FUNC_CUT_DETAIL` (`0x14`), permanent `ERR_BIT_SHUNT_MISMATCH` retention across `0x0C 0x05`,
+        //    spinning-motor `0x0B` bootloader refusal, and silent `0xFE` broadcast handling!
+        let _ = send_and_parse(&mut srv, &mut io, &mut hal, &mut foc, &cal, 0x81, &[0x00, FUNC_CONTROL, 0x02]).unwrap();
+        assert!(!srv.sw_control_enabled);
+        let _ = send_and_parse(&mut srv, &mut io, &mut hal, &mut foc, &cal, 0x81, &[0x00, FUNC_CONTROL, 0x01]).unwrap();
+        assert!(srv.sw_control_enabled);
+
+        for mode in [0x01u8, 0x03, 0x02, 0x04] {
+            let _ = send_and_parse(&mut srv, &mut io, &mut hal, &mut foc, &cal, 0x81, &[0x00, FUNC_STALL_MODE, mode]).unwrap();
+        }
+        let _ = send_and_parse(&mut srv, &mut io, &mut hal, &mut foc, &cal, 0x81, &[0x00, FUNC_ERR_DETAIL]).unwrap();
+        let _ = send_and_parse(&mut srv, &mut io, &mut hal, &mut foc, &cal, 0x81, &[0x00, FUNC_CUT_DETAIL]).unwrap();
+
+        foc.error_bits = ERR_BIT_SHUNT_MISMATCH | k2foc_core::ERR_BIT_TRACKING_ERROR;
+        foc.warning_bits = k2foc_core::WARN_BIT_UNDERVOLTAGE;
+        let (_, st_err, _, _, _) = send_and_parse(
+            &mut srv,
+            &mut io,
+            &mut hal,
+            &mut foc,
+            &cal,
+            0x81,
+            &[0x00, FUNC_PROTECTION, 0x05],
+        )
+        .unwrap();
+        assert_ne!(st_err & FRAME_STATUS_ERROR, 0);
+        assert_eq!(foc.error_bits, ERR_BIT_SHUNT_MISMATCH);
+        foc.error_bits = 0;
+
+        // Spinning motor (`pb9_bridge_enabled = true`, `spd = 25 rad/s`) refuses `0x0B` bootloader jump!
+        foc.pb9_bridge_enabled = true;
+        foc.spd_fdb_rad_s = 25.0;
+        let (_, st_bl, _, d_bl, _) = send_and_parse(
+            &mut srv,
+            &mut io,
+            &mut hal,
+            &mut foc,
+            &cal,
+            0x81,
+            &[0x00, FUNC_ENTER_BOOTLOADER, 0x01],
+        )
+        .unwrap();
+        assert_ne!(st_bl & FRAME_STATUS_WARNING, 0);
+        assert_eq!(d_bl[0], 0x01);
+        assert_eq!(io.bootloader_magic_sram, crate::pac::BOOTLOADER_MAGIC_NORMAL_APP);
+
+        // Broadcast `0xFE` applies stall mode without transmitting a bus-colliding reply
+        assert!(send_and_parse(&mut srv, &mut io, &mut hal, &mut foc, &cal, 0xFE, &[0x00, FUNC_STALL_MODE, 0x01]).is_none());
+        assert_eq!(foc.stall_mode, StallPinMode::HomingStall);
+    }
+}

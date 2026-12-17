@@ -237,16 +237,20 @@ pub trait ChipIo {
 }
 
 /// Real `CH32V303CBT6` volatile MMIO implementation (`0` abstraction overhead under LTO).
+/// Restricted to bare-metal `riscv32` so host processes can never dereference raw `0x4000_0000` MMIO addresses.
+#[cfg(target_arch = "riscv32")]
 pub struct RealCh32v303Io {
     rx_dma_ring: [u8; 256],
 }
 
+#[cfg(target_arch = "riscv32")]
 impl Default for RealCh32v303Io {
     fn default() -> Self {
         Self::new()
     }
 }
 
+#[cfg(target_arch = "riscv32")]
 impl RealCh32v303Io {
     pub const fn new() -> Self {
         Self {
@@ -255,6 +259,7 @@ impl RealCh32v303Io {
     }
 }
 
+#[cfg(target_arch = "riscv32")]
 impl ChipIo for RealCh32v303Io {
     #[inline(always)]
     fn read_u32(&self, addr: u32) -> u32 {
@@ -882,5 +887,123 @@ impl ChipIo for SimCh32v303Io {
 
     fn usart3_wait_tc(&self) -> bool {
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sim_ch32v303_io_mmio_registers_spi_timeout_and_fallbacks_roundtrip() {
+        let mut io = SimCh32v303Io::default();
+
+        // Exercise 32-bit peripheral register reads across RCC, AFIO, EXTI, GPIO, TIM, ADC, SPI, USART, DMA, IWDG, PFIC, STK, UID
+        let probe_addrs = [
+            RCC_BASE + RCC_CTLR_OFF,
+            RCC_BASE + RCC_CFGR0_OFF,
+            RCC_BASE + RCC_AHBPCENR_OFF,
+            RCC_BASE + RCC_APB2PCENR_OFF,
+            RCC_BASE + RCC_APB1PCENR_OFF,
+            FLASH_R_BASE + FLASH_ACTLR_OFF,
+            AFIO_BASE + AFIO_PCFR1_OFF,
+            AFIO_BASE + AFIO_EXTICR3_OFF,
+            EXTI_BASE + EXTI_INTENR_OFF,
+            EXTI_BASE + EXTI_RTENR_OFF,
+            EXTI_BASE + EXTI_FTENR_OFF,
+            EXTI_BASE + EXTI_INTFR_OFF,
+            GPIOA_BASE + GPIO_CFGLR_OFF,
+            GPIOA_BASE + GPIO_CFGHR_OFF,
+            GPIOA_BASE + GPIO_INDR_OFF,
+            GPIOA_BASE + GPIO_OUTDR_OFF,
+            GPIOB_BASE + GPIO_CFGLR_OFF,
+            GPIOB_BASE + GPIO_CFGHR_OFF,
+            GPIOB_BASE + GPIO_INDR_OFF,
+            GPIOB_BASE + GPIO_OUTDR_OFF,
+            GPIOC_BASE + GPIO_CFGHR_OFF,
+            GPIOC_BASE + GPIO_OUTDR_OFF,
+            TIM1_BASE + TIM_CTLR1_OFF,
+            TIM1_BASE + TIM_CTLR2_OFF,
+            TIM1_BASE + TIM_DMAINTENR_OFF,
+            TIM1_BASE + TIM_INTFR_OFF,
+            TIM1_BASE + TIM_CHCTLR1_OFF,
+            TIM1_BASE + TIM_CHCTLR2_OFF,
+            TIM1_BASE + TIM_CCER_OFF,
+            TIM1_BASE + TIM_PSC_OFF,
+            TIM1_BASE + TIM_ATRLR_OFF,
+            TIM1_BASE + TIM_CH1CVR_OFF,
+            TIM1_BASE + TIM_CH2CVR_OFF,
+            TIM1_BASE + TIM_CH3CVR_OFF,
+            TIM1_BASE + TIM_CH4CVR_OFF,
+            TIM1_BASE + TIM_BDTR_OFF,
+            TIM3_BASE + TIM_CTLR1_OFF,
+            TIM3_BASE + TIM_SMCFGR_OFF,
+            TIM3_BASE + TIM_CHCTLR1_OFF,
+            TIM3_BASE + TIM_CCER_OFF,
+            TIM3_BASE + TIM_CNT_OFF,
+            TIM3_BASE + TIM_PSC_OFF,
+            TIM3_BASE + TIM_ATRLR_OFF,
+            ADC1_BASE + ADC_STATR_OFF,
+            ADC1_BASE + ADC_CTLR1_OFF,
+            ADC1_BASE + ADC_CTLR2_OFF,
+            ADC1_BASE + ADC_IDATAR1_OFF,
+            ADC1_BASE + ADC_RDATAR_OFF,
+            ADC2_BASE + ADC_STATR_OFF,
+            ADC2_BASE + ADC_CTLR1_OFF,
+            ADC2_BASE + ADC_CTLR2_OFF,
+            ADC2_BASE + ADC_IDATAR1_OFF,
+            ADC2_BASE + ADC_RDATAR_OFF,
+            SPI1_BASE + SPI_CTLR1_OFF,
+            USART3_BASE + USART_STATR_OFF,
+            USART3_BASE + USART_BRR_OFF,
+            USART3_BASE + USART_CTLR1_OFF,
+            USART3_BASE + USART_CTLR3_OFF,
+            DMA1_CH3_BASE + DMA_CFGR_OFF,
+            DMA1_CH3_BASE + DMA_CNTR_OFF,
+            IWDG_BASE + IWDG_CTLR_OFF,
+            IWDG_BASE + IWDG_PSCR_OFF,
+            IWDG_BASE + IWDG_RLDR_OFF,
+            PFIC_BASE + PFIC_IENR2_OFF,
+            STK_BASE + STK_CTLR_OFF,
+            STK_BASE + STK_CNTL_OFF,
+            STK_BASE + STK_CNTH_OFF,
+            TS_CAL_ADDR,
+            UID_BASE_ADDR,
+            UID_BASE_ADDR + 4,
+            UID_BASE_ADDR + 8,
+            0xDEAD_BEE0,
+        ];
+        for &a in &probe_addrs {
+            let v = io.read_u32(a);
+            io.write_u32(a, v);
+        }
+
+        // GPIO BSHR upper-16 reset bits +GPIOC BSHR/BCR
+        io.write_u32(GPIOA_BASE + GPIO_BSHR_OFF, 1 << 0);
+        assert!(io.pa0_rs485_de_high());
+        io.write_u32(GPIOA_BASE + GPIO_BSHR_OFF, 1 << 16);
+        assert!(!io.pa0_rs485_de_high());
+        io.write_u32(GPIOB_BASE + GPIO_BSHR_OFF, (1 << 9) | (1 << 3));
+        assert!(io.pb9_bridge_gate_high() && io.pb3_stall_pin_high());
+        io.write_u32(GPIOB_BASE + GPIO_BSHR_OFF, (1 << 25) | (1 << 19));
+        assert!(!io.pb9_bridge_gate_high() && !io.pb3_stall_pin_high());
+        io.write_u32(GPIOC_BASE + GPIO_BSHR_OFF, 1 << 13);
+        io.write_u32(GPIOC_BASE + GPIO_BCR_OFF, 1 << 13);
+
+        // u16 / u8 helpers, PFIC priority readback, SPI1 non-angle command + timeout, and TX without PA0 DE
+        assert_eq!(io.read_u16(0xDEAD_BEE0), 0);
+        io.write_u16(0xDEAD_BEE0, 0x1234);
+        assert_eq!(io.read_u8(0xDEAD_BEE0), 0);
+        io.write_u8(0xDEAD_BEE0, 0x55);
+        io.write_u8(PFIC_BASE + PFIC_IPRIOR_OFF + 41, 0x20);
+        assert_eq!(io.read_u8(PFIC_BASE + PFIC_IPRIOR_OFF + 41), 0x20);
+
+        assert_eq!(io.spi1_transfer4([0x00, 0x00, 0x00, 0x00]), Some([0, 0, 0, 0]));
+        io.encoder_timeout = true;
+        assert_eq!(io.spi1_transfer4([0x30, 0x03, 0x00, 0x00]), None);
+
+        // Transmitting while PA0 DE is low flags `pa0_de_was_high_for_all_tx = false`
+        let _ = io.usart3_tx_byte(0xAA);
+        assert!(!io.pa0_de_was_high_for_all_tx);
     }
 }

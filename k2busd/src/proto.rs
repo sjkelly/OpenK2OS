@@ -1493,5 +1493,18 @@ mod tests {
         assert_eq!(rep.fwc_samples, 1);
         assert!((rep.peak_iq_a - 0.450).abs() < 1.0e-6);
         assert!((rep.rms_err_mrad - 0.25).abs() < 1.0e-6);
+        assert!(rep.rms_err_um.is_some());
+
+        // `decode_trace_status` + `summarize_trace_samples` empty/non-linear (`mm_per_rev = 0`) + invalid error cases
+        let st_wire = build_frame(0x81, &[0x00, FUNC_TRACE_RING, 0x00, 0x02, 0x07]).unwrap();
+        let st_parsed = parse_frame(&st_wire).unwrap();
+        let st_dec = decode_trace_status(&st_parsed).unwrap();
+        assert_eq!(st_dec.captured, 512);
+        assert!(st_dec.armed && st_dec.triggered && st_dec.complete);
+        assert!(decode_trace_status(&parsed).is_err());
+        assert!(decode_trace_chunk(&parsed).is_err());
+        let empty_rep = summarize_trace_samples("e", 1, 0.0, Vec::new());
+        assert_eq!(empty_rep.captured, 0);
+        assert!(empty_rep.rms_err_um.is_none());
     }
 }

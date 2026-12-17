@@ -1167,5 +1167,70 @@ mod tests {
             classify_extruder_torque_vs_nozzle_force(0.20, 0.80, 3.0, 13.5, 0.25),
             ExtruderRheologyDiagnosis::DriveGearFilamentStrip
         );
+        // Low flow (`<= 0.03 A` expected) returns HealthyShearThinningFlow safely
+        assert_eq!(
+            classify_extruder_torque_vs_nozzle_force(0.01, 0.01, 0.1, 0.1, 0.0),
+            ExtruderRheologyDiagnosis::HealthyShearThinningFlow
+        );
+    }
+
+    #[test]
+    fn foc_const_ctor_protections_cutter_stall_and_disabled_ffd_branches_work() {
+        let mut foc = FocController::new_const(BoardSpec::NEMA17_AXIS_023, 0.0, false);
+        foc.en_ffd_idiq = false;
+        foc.en_ffd_uduq = false;
+        foc.use_step_edge_pll = false;
+
+        // 1. Undervoltage (`18 V < 20 V`), overtemp (`120 C > 115 C`), and continuous overcurrent (`4.8 A` > `4.2 A` for `>= 1.0 s` = `28,572` inner ticks)
+        for _ in 0..29_000 {
+            let _ = foc.step_28k57(true, 0, 4.8, 0.0, 18.0, 120.0, 0, None);
+        }
+        assert_ne!(foc.warning_bits & WARN_BIT_UNDERVOLTAGE, 0);
+        assert_ne!(foc.warning_bits & WARN_BIT_OVERTEMP, 0);
+        assert_ne!(foc.error_bits & ERR_BIT_CONT_OVERCURRENT, 0);
+        foc.clear_faults();
+        assert_eq!(foc.error_bits, 0);
+        assert_eq!(foc.warning_bits, 0);
+
+        // 2. Peak overcurrent latches immediately & drives neutral `50%` PWM duties on next tick
+        for _ in 0..4 {
+            let _ = foc.step_28k57(true, 0, 8.0, 0.0, 24.5, 35.0, 0, None);
+        }
+        assert_ne!(foc.error_bits & ERR_BIT_PEAK_OVERCURRENT, 0);
+        let neutral = foc.step_28k57(true, 0, 0.0, 0.0, 24.5, 35.0, 0, None);
+        assert_eq!(neutral, [TIM1_PWM_ARR / 2; 4]);
+        assert!(!foc.pb9_bridge_enabled);
+        foc.clear_faults();
+
+        // 3. Tracking-error trip (`pos_err = 1.18 rad > 0.30 rad` for `>= 0.10 s` = `2,858` inner ticks in `PrintProtection`)
+        let _ = foc.step_28k57(false, 0, 0.0, 0.0, 24.5, 35.0, 0, None);
+        let _ = foc.step_28k57(true, 0, 0.0, 0.0, 24.5, 35.0, 0, None);
+        for _ in 0..3_200 {
+            let _ = foc.step_28k57(true, 0, 0.0, 0.0, 24.5, 35.0, 600, None);
+        }
+        assert_ne!(foc.error_bits & ERR_BIT_TRACKING_ERROR, 0);
+        foc.clear_faults();
+
+        // 4. Overspeed trip (`|omega| > 314.16 rad/s` for `>= 0.10 s`)
+        foc.spec.track_err_limit_rad = 999.0;
+        let _ = foc.step_28k57(false, 0, 0.0, 0.0, 24.5, 35.0, 0, None);
+        let _ = foc.step_28k57(true, 0, 0.0, 0.0, 24.5, 35.0, 0, None);
+        let mut enc = 0u16;
+        for _ in 0..3_200 {
+            enc = (enc + 75) & 0x7FFF; // ~410 rad/s @ 28.571 kHz
+            let _ = foc.step_28k57(true, enc, 0.0, 0.0, 24.5, 35.0, 0, None);
+        }
+        assert_ne!(foc.error_bits & ERR_BIT_OVERSPEED, 0);
+        foc.clear_faults();
+        foc.spec.track_err_limit_rad = 0.30;
+
+        // 5. `CutterStall` mode asserts `PB3` after 3 outer ticks above `cutter_current_a * 0.82` (`ib = iq = 1.45 A` @ `elec_rad = 0`)
+        foc.stall_mode = StallPinMode::CutterStall;
+        let _ = foc.step_28k57(false, 0, 0.0, 0.0, 24.5, 35.0, 0, None);
+        let _ = foc.step_28k57(true, 0, 0.0, 0.0, 24.5, 35.0, 0, None);
+        for _ in 0..32 {
+            let _ = foc.step_28k57(true, 0, 0.0, 1.45, 24.5, 35.0, 100, None);
+        }
+        assert!(foc.pb3_stall_asserted);
     }
 }
