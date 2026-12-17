@@ -10,30 +10,40 @@ End-to-end hardware commissioning, acceptance-gate, and rollback specification f
 
 ## 1. Commissioning Philosophy & Progressive Risk Ladder
 
-Commissioning is structured into **six gated stages (`Stage 0` → `Stage 5`)** ordered strictly by increasing physical actuation scope. Stages `0–2` commission all host-side closed-loop telemetry, CoreXY gain/phase symmetry, `24 V` voltage-ellipse trajectory shaping, `Synced PA` servo delay alignment, and `2×2` melt-zone rheology **while leaving stock `mot2_002_081` motor MCU flash completely untouched**. Stages `3–5` then bring up pure-Rust `k2foc-fw` on the `CH32V303CBT6` motor backpacks—starting on a detached current-limited bench motor (`Stage 3`), advancing to the crash-free unloaded extruder (`Stage 4`), and finishing with Z and coupled CoreXY (`Stage 5`).
+Commissioning is structured into **six gated stages (`Stage 0` → `Stage 5`)** ordered strictly by increasing physical actuation scope. Stages `0–2` commission all host-side closed-loop telemetry, CoreXY gain/phase symmetry, `24 V` voltage-ellipse trajectory shaping, `Synced PA` servo delay alignment, and `2×2` melt-zone rheology **while leaving stock `mot2_002_081` motor MCU flash completely untouched** (`Stage 0` and `Stage 1` are already completed and live-verified on K2 Plus hardware; `Stage 2` heated extrusion rheology can run either before `Stage 4` or immediately after `Stage 4` unloaded extruder bring-up).
+
+Stages `3–5` bring up pure-Rust `k2foc-fw` on the `CH32V303CBT6` motor backpacks via either:
+- **Path A (`Stage 3A` Detached Bench Harness):** Spare detached `C30` motor on a `0.50 A` current-limited `24 V` bench PSU + `WCH-LinkE` SWD probe, **or**
+- **Path B (`Stage 3B` No-Bench / No-SWD In-Printer Gate):** Full MMIO + `194–333 ns` deadtime-coupled `28.571 kHz` SIL digital-twin sign-off (`>= 98%` combined `k2foc-core` + `k2foc-fw` coverage + `RV32IMAFC` ELF verification) paired with **five hardware/firmware protection layers** (`PE12` `GPIO 140` `< 1 ms` `24 V` rail kill & cold-boot DFU, `45.0 s` bilateral unicast comms-deadman auto-DFU, Phase 1 passive `PB5 = HIGH` `0x0B 0x00` DFU rollback proof *before* energizing coils, Phase 2 `9.0 ms` signed $u_d / i_d$ shunt probe + `<= 4.5 V` low-power probation clamp, and `35–105 µs` runtime `24 V` short/UVLO/runaway cutoffs), advancing from the crash-free unloaded extruder (`Stage 4`) to Dual-Z and atomic CoreXY (`Stage 5`).
 
 ```mermaid
 flowchart TD
-  S0["Stage 0: Read-Only Pre-Flight & Factory Calibration Backup (In-Printer, Zero Motion)"]
-  S1["Stage 1: Host FOC Autotune, 5-Min zazen Thermal Soak & 24V CoreXY Diamond Envelope (Stock Motor Flash)"]
-  S2["Stage 2: Heated Melt-Zone 2x2 Rheology (iq_E x 800Hz HX711) & Synced PA Delay Verification"]
-  S3["Stage 3: Detached Bench C30 Motor + 0.5A 24V PSU Bring-Up of k2foc-fw + 0x0B/0xF0 Rollback Proof"]
-  S4["Stage 4: Unloaded In-Printer Extruder E (022, 20 mOhm) Reversible RS485 Trial via nozzle_mcu"]
-  S5["Stage 5: In-Printer Z/Z1 + Atomic CoreXY Pair X/Y (023, 50 mOhm), Sensorless Stall & Print Sign-Off"]
+  S0["Stage 0: Read-Only Pre-Flight & Factory Calibration Archive (COMPLETED on K2 Plus)"]
+  S1["Stage 1: Host FOC Autotune, 5-Min zazen Soak & 24V CoreXY Envelope (COMPLETED on K2 Plus)"]
+  S2["Stage 2: Heated Melt-Zone 2x2 Rheology (iq_E x 800Hz HX711) & Synced PA Verification (Optional Pre/Post Stage 4)"]
+  S3A["Stage 3A (Bench): Detached C30 Motor + 0.5A 24V PSU + WCH-LinkE Bring-Up"]
+  S3B["Stage 3B (No-Bench Gate): >=98% MMIO+Physics SIL Suite + RV32IMAFC ELF Audit + PE12 24V Kill Armed"]
+  S4P1["Stage 4 Phase 1: Unloaded Extruder E (022, 20 mOhm) Passive Flash (PB5=HIGH) & 0x0B 0x00 DFU Rollback Proof"]
+  S4P2["Stage 4 Phase 2: Extruder E Probation Enable (<=4.5V / <=0.85A), 1mm Micro-Move & 58B 0x17 Trace"]
+  S5Z["Stage 5.1: Dual-Z (023, 50 mOhm) Passive Proof -> <=4.5V/1.35A Probation -> PRTOUCH_HOME_Z"]
+  S5XY["Stage 5.2-5.3: Atomic CoreXY Pair X+Y (023) Passive Proof -> Probation -> 0.70A Stall Homing, 800mm/s FWC & Print Sign-Off"]
 
   S0 -->|"All 5 motors ok, cal JSON archived"| S1
-  S1 -->|"300s zazen soak PASS, 0 faults"| S2
-  S2 -->|"Carreau fit & PA corners verified"| S3
-  S3 -->|"PB5 <=35us cutoff, 0x17 trace & 0x0B rollback PASS"| S4
-  S4 -->|"58B nozzle_mcu chunks & extrusion PASS"| S5
+  S1 -->|"300s zazen soak & 800mm/s FWC PASS"| S2
+  S1 -->|"Filament unloaded, Stage 2 deferred"| S3B
+  S2 --> S3A & S3B
+  S3A & S3B -->|"0 P0/P1 hazards, stamped .bin verified"| S4P1
+  S4P1 -->|"0 coil current, 0x0F/0x12/0x0C ok & 0x0B round-trip PASS"| S4P2
+  S4P2 -->|"Signed 1.00V probe, probation grad & 86x58B 0x17 trace PASS"| S5Z
+  S5Z -->|"Mid-Z +/-5mm jog & Z_TILT_ADJUST <2.5um PASS"| S5XY
 ```
 
 ### Four Non-Negotiable Safety Invariants
 
 > [!CAUTION]
-> 1. **Never cross-flash `023` (`50 mΩ`) and `022` (`20 mΩ`) binaries:** `k2foc-023-axis.bin` (`X`, `Y`, `Z`, `Z1` NEMA17, `1.00 V/A`) and `k2foc-022-extruder.bin` (`E` pancake extruder, `0.40 V/A`) differ by **`2.5×`** in current-sense scaling. `k2foc-fw` enforces two independent hardware gates (`0x0802_2C00` `+0x042` `R_shunt` check *before* enabling `PB9`, plus a `256`-tick low-voltage $u_d / i_d$ winding-resistance probe) and latches permanent `ERR_BIT_SHUNT_MISMATCH` (`bit 12`) on mismatch—never bypass these gates.
-> 2. **Structurally preserve bootloader & factory flash pages:** Never erase or overwrite `0x0800_0000..0x0800_2FFF` (`12 KiB` factory RS485 bootloader), `0x0802_2B00..0x0802_2BFF` (`0x5A5A` factory `dev_uuid`), or `0x0802_2C00..0x0802_2FFF` (`0x024B` factory calibration). `k2foc-fw` is `36.02 KiB` (`0x0800_3000..0x0800_C010`, leaving a **`90.98 KiB` guard band** below `0x0802_2C00`) and contains zero Flash unlock/erase/write instructions.
-> 3. **Archive factory calibration & stock `.bin` before any MCU DFU:** Before Stage 3/4/5 flashing, archive each motor's live RS485 calibration readback (`0x09`, `0x0a`, `0x15`, `0x19`, `0x1c`, `0x1e`, `0x29..0x2b`, and `0x12` `dev_uuid`) alongside stock `mot0_023_C30-mot2_002_081.bin` / `mot0_022_C30-mot2_002_081.bin` so `0x0B` → `0xF0` RS485 rollback is always immediate.
+> 1. **Never cross-flash `023` (`50 mΩ`) and `022` (`20 mΩ`) binaries:** `k2foc-023-axis.bin` (`X`, `Y`, `Z`, `Z1` NEMA17, `1.00 V/A`) and `k2foc-022-extruder.bin` (`E` pancake extruder, `0.40 V/A`) differ by **`2.5×`** in current-sense scaling. `k2foc_image.py` blocks cross-variant tag stamping (`--expected-variant 022|023`), and `k2foc-fw` enforces two independent hardware gates (`0x0802_2C00` `+0x042` `R_shunt` check *before* enabling `PB9`, plus a `256`-tick deadtime-compensated signed $u_d / i_d$ winding-resistance probe) that latch permanent `ERR_BIT_SHUNT_MISMATCH` (`bit 12`) on mismatch—never bypass these gates.
+> 2. **Structurally preserve bootloader & factory flash pages:** Never erase or overwrite `0x0800_0000..0x0800_2FFF` (`12 KiB` factory bootloader), `0x0802_2B00..0x0802_2BFF` (`0x5A5A` factory `dev_uuid`), or `0x0802_2C00..0x0802_2FFF` (`0x024B` factory calibration). `k2foc-fw` is `36.98 KiB` (`0x0800_3000..0x0800_C3F0`, leaving a **`90.02 KiB` guard band** below `0x0802_2C00`) and contains zero Flash unlock/erase/write (`0x4002_2xxx`) instructions.
+> 3. **Archive factory calibration & stock `.bin` — and prove passive `0x0B 0x00` DFU escape before energizing coils:** Before Stage 3/4/5 flashing, archive each motor's live RS485 calibration readback (`0x09` `15-bit` `MT6826S` counts `0..655.36`, `0x0a`, `0x15`, `0x19`, `0x1c`, `0x1e`, `0x29..0x2b`, and `0x12` `dev_uuid`) alongside stock `mot0_023_C30-mot2_002_081.bin` / `mot0_022_C30-mot2_002_081.bin`. On every in-printer MCU flash, verify `0x0B 0x00` re-enters the `12 KiB` factory bootloader while `PB5 = HIGH` (zero coil current) *before* ever pulling `PB5 = LOW`.
 > 4. **Mandatory `M84` + `M400` disabled-state verification:** At the end of every commissioning session, execute `M84` followed by `M400` and `MOTOR_TELEMETRY`, confirming `driver_enabled = false` (`en_pin(0d) = 1`) across all five motors (`x, y, z, z1, e`) so no motor remains energized in standby.
 
 ---
@@ -56,7 +66,7 @@ Run Stage 0 immediately after deploying K2-OpenKlipper OS (`nix run '.?submodule
    MOTOR_TELEMETRY
    ```
 3. **Archive per-motor factory calibration & hardware constants over RS485 (read-only):**
-   Record `elec_offset` (`0x09`, degrees), `phase_order_invert` (`0x0a`), `motion_dir` (`0x15`), `elec_offset_err_deg` (`0x19`), `amp_gain` (`0x1c`), `R_shunt` (`0x1e`), and `motor_R`/`L`/`Ke` (`0x29`/`0x2a`/`0x2b`) for `x, y, z, z1, e`:
+   Record `elec_offset` (`0x09`, `15-bit` `MT6826S` encoder counts `0..655.36`), `phase_order_invert` (`0x0a`), `motion_dir` (`0x15`), `elec_offset_err_deg` (`0x19`), `amp_gain` (`0x1c`), `R_shunt` (`0x1e`), and `motor_R`/`L`/`Ke` (`0x29`/`0x2a`/`0x2b`) for `x, y, z, z1, e`:
    ```gcode
    MOTOR_SYS_PARAM MOTOR=x DATA=2 ID=0x09
    MOTOR_SYS_PARAM MOTOR=x DATA=2 ID=0x0a
@@ -149,12 +159,37 @@ With filament loaded and the hotend at printing temperature:
 
 ---
 
-## 5. Stage 3 — Detached Bench Bring-Up of Pure-Rust `k2foc-fw` (`CH32V303CBT6`)
+## 5. Stage 3 — Pre-Flash Validation Gate (`Stage 3A` Detached Bench OR `Stage 3B` No-Bench SIL + ELF Gate)
 
 > [!IMPORTANT]
-> **Mandatory Gate Before Any In-Printer Motor Flash:** Always validate `k2foc-fw` on a **spare detached `C30` motor** (mechanically uncoupled from belts/gears) powered by a **current-limited `24.0 V` bench supply (`<= 0.50 A` initial limit)** before flashing any motor installed inside the printer.
+> **Choosing `Stage 3A` vs. `Stage 3B`:** When a spare detached `C30` motor, `0.50 A` current-limited `24 V` bench PSU, and `WCH-LinkE` probe are available, run **`Stage 3A`** below first. When deploying directly onto an assembled printer without a bench harness (`24 V / 14.6 A` internal PSU, no `WCH-LinkE` attached), **every** verification check in **`Stage 3B`** must pass `100%` before starting `Stage 4 Phase 1`.
 
-### Bench Harness Requirements
+### Stage 3B — Mandatory No-Bench / No-SWD Pre-Deployment Verification Gate
+Run the full closed-loop MMIO + `194–333 ns` H-bridge deadtime SIL digital-twin suite, `cargo llvm-cov` coverage gate, and `RV32IMAFC` ELF/binary verifier locally before copying any motor `.bin` to the printer:
+
+```bash
+# 1. Build cross-compiled RV32IMAFC ELFs + CRC-16/BUYPASS-stamped .bin images and run verify-ch32v303-fw.py:
+nix build '.?submodules=1#k2foc-fw'
+python3 tools/motor/k2foc_image.py inspect result/share/k2foc/k2foc-022-extruder.bin --expected-variant 022 --require-stamped
+python3 tools/motor/k2foc_image.py inspect result/share/k2foc/k2foc-023-axis.bin --expected-variant 023 --require-stamped
+
+# 2. Run MMIO-coupled SimFocHardwareRig Stage 0/4/5 rehearsals, fault-injection suite & 3-axis stepcompress E2E SIL:
+nix develop -c bash -c '
+  cargo test -p k2foc-core -p k2foc-fw &&
+  cargo test -p k2klippy --test mcu_motion test_e2e_k2fast_k2chelper_queue_step_into_28k57_3axis_k2foc_core_sil_twins &&
+  python3 -m unittest tests/test_k2foc_image.py &&
+  cargo llvm-cov -p k2foc-core -p k2foc-fw
+'
+```
+
+| Stage 3B Gate | Required Pass Criterion |
+| :--- | :--- |
+| **`verify-ch32v303-fw.py` & `k2foc_image.py`** | Both `k2foc-022-extruder.bin` (`k2foc_03_022`) and `k2foc-023-axis.bin` (`k2foc_03_023`) pass `CRC-16/BUYPASS`, `12×NOP + EBREAK` entry, Mode-3 vector bounds (including `#3` & `#14` → `_k2foc_fault_trap`), `.data/.bss` strictly within `0x2000_2000..0x2000_5000` (`0x2000_1EC0` isolated), `>= 89 KiB` guard band below `0x0802_2B00`/`0x0802_2C00`, and `0` `0x4002_2xxx` Flash write instructions |
+| **MMIO + Physics SIL Rehearsals (`SimFocHardwareRig`)** | All `21` `k2foc-core` + `k2foc-fw` tests and 3-axis `k2klippy` `stepcompress` E2E test pass with `194–333 ns` H-bridge deadtime, `15-bit` `MT6826S` counts (`0x09` `> 360` & `< 0`), inverted `(offset - raw)` shunt polarity, `motion_dir = ±1`, CFS `0xFF` bus coexistence, `023` `±1.65 A` ADC-clip anti-windup, and `45.0 s` comms-deadman auto-DFU |
+| **Simulation Coverage Floor** | Combined `k2foc-core` + `k2foc-fw` line & region coverage **`>= 98.0%`** (`k2foc-fw >= 99.0%` lines, `k2foc-core >= 96.5%` lines / `100%` functions) and `k2foc_image.py` **`>= 98%`** |
+| **Host `PE12` (`GPIO 140`) & Stock `.bin` Readiness** | Stock `mot0_022_C30-mot2_002_081.bin` and `mot0_023_C30-mot2_002_081.bin` verified present for instant rollback; Stage 0 calibration JSON archived for all 5 motors |
+
+### Stage 3A — Detached Bench Harness Requirements (When Available)
 - Spare `023` NEMA17 (`50 mΩ` shunts) and/or `022` pancake extruder (`20 mΩ` shunts) motor + `C30` backpack PCB.
 - `24.0 V` adjustable bench PSU set to **`0.50 A` CC limit** (`12 W` ceiling prevents thermal damage even under worst-case fault).
 - **WCH-LinkE** connected to 2-wire SDI (`3V3` logic ref, `GND`, `PA13/SWDIO`, `PA14/SWCLK`) + isolated **USB-RS485** transceiver (`230,400` 8N1) on `A`/`B` (`PB10`/`PB11`).
@@ -192,7 +227,7 @@ Confirm `matches_file=True`, `crc16_matches_buypass=True`, `12xNOP+EBREAK=True`,
 
 ### Step 3.4 — Closed-Loop `STEP`/`DIR`, `opcode 0x17` `512`-Sample Trace & Reversible `0x0B` Rollback Proof
 1. Raise bench PSU current limit to `2.0 A`, arm `opcode 0x17` (`00 17 02 01 01`), drive a `100 -> 600 rad/s²` `STEP`/`DIR` profile up to `180 rad/s` (verifying negative-$i_d$ `FWC` transition above `120 rad/s`), and read back all `512` samples via `00 17 03` `58`-byte chunks.
-2. Verify `opcode 0x0B` (`00 0b 01`) refuses bootloader entry while spinning (`|spd| > 0.5 rad/s` → warning `0x01`), then accepts `0x0B` at standstill (`0x2000_1EC0 = 0x8567` + `IWDG` reset), re-enters the `12 KiB` factory bootloader, restores stock `mot0_023_C30-mot2_002_081.bin` cleanly over `0xF0`, and flashes back to `k2foc-023-axis.bin`.
+2. Verify `opcode 0x0B` (`00 0b 00`) refuses bootloader entry while spinning (`|spd| > 0.5 rad/s` → warning `0x01`), then accepts `0x0B` (`00 0b 00`) at standstill (`0x2000_1EC0 = 0x8567` + `IWDG` reset), re-enters the `12 KiB` factory bootloader, restores stock `mot0_023_C30-mot2_002_081.bin` cleanly over `0xF0`, and flashes back to `k2foc-023-axis.bin`.
 
 ---
 
@@ -202,14 +237,23 @@ Once Stage 3 passes on the bench, the **extruder motor `E` (`022`, `20 mΩ`)** i
 - With filament unloaded, `E` cannot collide with any frame endstop or bed surface.
 - `E` exercises the most constrained communication path in the printer: `k2klippy` → `/dev/ttyS3` → `nozzle_mcu` (`GD32F303`) `64`-byte `transparent_send` → `CH32V303` `USART3`.
 
-### Procedure & Gates
-1. Unload filament completely (`UNLOAD_FILAMENT` / `CFS_UNLOAD`), cool hotend `< 45 °C`, and confirm `M84` (`driver_enabled = false`).
-2. Flash **`k2foc-022-extruder.bin`** (`tag = k2foc_03_022`) **exclusively** to extruder motor `E`:
-   - Send runtime `opcode 0x0B` (`00 0b 00`) to `E` (`0x81` over `nozzle_mcu` `transparent_send`) to set `0x2000_1EC0 = 0x8567` + `IWDG` reset into `E`'s `12 KiB` `115,200` UART bootloader.
-   - Stop `k2klippy`, reset `nozzle_mcu` (`/dev/ttyS3`) into its `2.5–3.5 s` `115,200` `mcu_util` bootloader window (`0x75` handshake), enter `noz0` bootloader transparent mode (`0x04FB`), stream `k2foc-022-extruder.bin` in `1,024 B` sectors + `~sum` (`0x00FF` version, `0x03FC` sector size, `0x01FE` update request, `4 B` len + `~sum`, sectors → `[0x75, 0x8A]` / `[0x20, 0xDF]`, `0x02FD` start app), exit transparent mode (`0x05FA`), start `noz0` (`0x02FD`), and restart `k2klippy`.
-3. Run `MOTOR_INIT`, `MOTOR_FAULTS`, and `MOTOR_TELEMETRY MOTOR=e`:
-   - Confirm `E` wakes at its expected address (`0x81`/`0x85`), `error_code = 0` (`20 mΩ` shunt probe passed), `Vbus ≈ 24.5 V`, and `0x06` read of `0x1e` reports `0.02 Ω`.
-4. **Cold Unloaded Step & `512`-Sample `opcode 0x17` Trace Test (via `nozzle_mcu`):**
+### No-Bench / No-SWD In-Printer De-Risked Bring-Up Architecture (Direct `24 V / 14.6 A` PSU)
+When commissioning `k2foc-fw` directly inside an assembled K2 Plus without a current-limited bench PSU or `WCH-LinkE` SWD probe attached, five layered hardware/firmware safeguards bound worst-case fault energy and guarantee SWD-free recovery:
+1. **Allwinner `T113-S4` `PE12` (`GPIO 140`, active-LOW) Hardware `24 V` Power-Rail Kill & Cold-Boot DFU Recovery:** Writing `1` to `/sys/class/gpio/gpio140/value` cuts `24 V` MCU rail power (`mcu0`, `noz0`, and extruder `022`) in `< 1 ms` from Linux SSH; cycling `1 → sleep 2 → 0` performs a true cold power-on reset into `noz0`'s `/dev/ttyS3` `115,200` `mcu_util` (`0x75` → `0x04FB` `enter_transparent`) bootloader window.
+2. **`45.0 s` Bilateral Unicast Comms-Deadman Auto-DFU (`BOOT_COMMS_DEADMAN_TICKS`):** On boot, `k2foc-fw` holds `PB9 = LOW` and keeps `0x2000_1EC0 = 0x8567` armed until it both receives a valid unicast RS485 request (`unicast_rx_ok >= 1`) and transmits a reply (`tx_frames_ok >= 1`). If comms fail for `45.0 s`, it automatically resets into the `12 KiB` factory DFU bootloader (so always start `k2klippy` or send a unicast `0x0F` / `0x0E 0x02` probe within `45 s` of `start_app`; if the `45 s` deadman expires while idle, simply power-cycle `PE12` `GPIO 140` or re-send `start_app`).
+3. **Phase 1 Passive Round-Trip DFU Escape Proof (`PB5 = HIGH`, Zero Coil Current):** Before `PB5` (`~EN`) is ever pulled `LOW`, verify `0x0F` version, `0x12` `dev_uuid`, `0x0C` (`ERR_BIT_CAL_INVALID == 0`, `ERR_BIT_ADC_FAULT == 0`, `ERR_BIT_SHUNT_MISMATCH == 0`), `0x08` passive telemetry (`Vbus`, `temp`, `enc_raw`), and execute a live **`0x0B 0x00` → factory bootloader → re-flash / stock rollback round-trip** while the H-bridge has never once been energized.
+4. **Phase 2 Signed $u_d / i_d$ Shunt Probe + First-Enable Low-Power Probation (`<= 4.5 V`, `<= 0.85 A` on `022` / `<= 1.35 A` on `023`):** On the first `PB5` `HIGH → LOW` enable edge (gated on `Vbus` within `16..30 V`), `k2foc-fw` runs a `9.0 ms` deadtime-safe (`1.00 V` on `022` / `0.75 V` on `023`) signed $u_d / i_d$ probe (`measured_id_a >= +0.015 A` and `R_measured` within `[0.45×, 2.35×]`), then clamps bridge output to **`<= 4.5 V` and `<= 0.85 A` (`022`) / `<= 1.35 A` (`023`)** until closed-loop motion proves **`>= +0.015 A·rad` of positive mechanical work** (`~1°` forward rotation). Negative mechanical work (`<= -0.012 A·rad` from inverted commutation or swapped phases) or `45 ms` stall saturation trips `ERR_BIT_PHASE_RUNAWAY` (`bit 13`) in `< 15–45 ms` and drops `PB9 = LOW`.
+5. **`105 µs` Cycle-by-Cycle Short-Circuit Cutoff, `16..30 V` UVLO/OVLO & `35 ms` Locked-Rotor Coil Guard:** Any `3`-tick (`105 µs`) uncommanded ADC-rail short trips `ERR_BIT_HW_OVERCURRENT`; `023` (`50 mΩ`, `±1.65 A` ADC clip) freezes outward PI integration during high-current sprints while tracking the `~2.9 ms` `RL` inductive decay envelope; and sustaining `> 10.5 V` at `< 3 rad/s` for `35 ms` disarms `PB9` even on `022` (`track_err_limit = 999 rad`).
+
+### Procedure & Gates (Two-Phase Passive → Probation-Clamped Protocol)
+1. Unload filament completely (`UNLOAD_FILAMENT` / `CFS_UNLOAD`), cool hotend `< 45 °C`, confirm `M84` (`driver_enabled = false`), and export/prepare `GPIO 140` (`PE12`) on the host SSH session as an instant `< 1 ms` emergency `24 V` kill command.
+2. **Phase 1 — Passive Flash & Zero-Energy Round-Trip DFU Proof (`PB5 = HIGH` Throughout):**
+   - Flash **`k2foc-022-extruder.bin`** (`tag = k2foc_03_022`, verified via `k2foc_image.py inspect --expected-variant 022 --require-stamped`) **exclusively** to extruder motor `E`:
+     - Send runtime `opcode 0x0B` (`00 0b 00`) to `E` (`0x81` over `nozzle_mcu` `transparent_send`) — or cold-cycle `PE12` (`1 → sleep 2 → 0`) — to enter `noz0` (`/dev/ttyS3`, `115,200`) `mcu_util` (`0x75` → `0x04FB` `enter_transparent`) and stream `k2foc-022-extruder.bin` in `1,024 B` sectors + `~sum` (`0x00FF` version, `0x03FC` sector size, `0x01FE` update request, `4 B` len + `~sum`, sectors → `[0x75, 0x8A]` / `[0x20, 0xDF]`, `0x02FD` start app, `0x05FA` exit transparent, `0x02FD` start `noz0`).
+   - With `E` still disabled (`PB5 = HIGH`, `PB9 = LOW`), query `0x0F` (`k2foc_03_022`), `0x12` (`dev_uuid` matches Stage 0 archive), `0x0C` (`error_code == 0`), `0x06` (`0x1e == 0.02 Ω`), and `0x08` (`Vbus ≈ 24.5 V`, `mcu_temp < 55 °C`).
+   - Send `0x0B 0x00` to `E` and confirm clean re-entry into the `12 KiB` factory bootloader and re-start — proving 100% SWD-free rollback *before* energizing a single motor winding.
+3. **Phase 2 — Probation-Clamped First Enable & `512`-Sample `opcode 0x17` Trace Test (via `nozzle_mcu`):**
+   - Run `MOTOR_INIT`, `MOTOR_FAULTS`, and `MOTOR_TELEMETRY MOTOR=e` to arm `E`, then enable and command a tiny `1 mm` unloaded micro-move (`G91` → `G1 E1 F300` → `M400`) to verify the `9.0 ms` signed `1.00 V` shunt probe and `<= 4.5 V / <= 0.85 A` probation graduation (`error_code == 0`), followed by the `512`-sample `0x17` trace test:
    *(Temporarily enable cold-extrude testing only while filament is verified unloaded, or heat hotend to `200 °C` with filament still unloaded)*:
    ```gcode
    FOC_TRACE_ARM MOTOR=e DECIM=2 TRIGGER=1
@@ -228,19 +272,21 @@ Once Stage 3 passes on the bench, the **extruder motor `E` (`022`, `20 mΩ`)** i
 ## 7. Stage 5 — In-Printer Axis Commissioning (`Z`/`Z1` → Atomic CoreXY `X`+`Y`) & Sign-Off
 
 ### Step 5.1 — Dual-Z (`Z` `0x83`, `Z1` `0x84` — `k2foc-023-axis.bin`)
-1. Position bed at mid-height (`Z = 150 mm`) with `150 mm` clearance both above and below, `M84`, and flash `k2foc-023-axis.bin` (`tag = k2foc_03_023`) to `0x83` (`Z`) and `0x84` (`Z1`).
-2. Run `MOTOR_INIT`, verify `MOTOR_FAULTS` = `ok` and `MOTOR_TELEMETRY MOTOR=zz1`, then jog `±5 mm` slowly (`F300`) while keeping a hand on mains power / emergency stop (`M112`).
-3. Execute `G28 Z` (`PRTOUCH_HOME_Z`) and `Z_TILT_ADJUST`, verifying probe tap repeatability `< 2.5 µm` std-dev and `0` tracking faults.
+1. Position bed at mid-height (`Z = 150 mm`) with `150 mm` clearance both above and below, `M84`, verify `k2foc_image.py inspect result/share/k2foc/k2foc-023-axis.bin --expected-variant 023 --require-stamped`, and keep the SSH `PE12` (`GPIO 140`) `< 1 ms` `24 V` kill command ready.
+2. **Phase 1 Passive Proof (`PB5 = HIGH`):** Flash `k2foc-023-axis.bin` (`tag = k2foc_03_023`) to `0x83` (`Z`) and `0x84` (`Z1`) over `/dev/ttyS5` (`0x0B 0x00` → `0xFD` `0xA1`/`0xA0` → `0xF0` IAP, ensuring host unicast wake/query runs within `45 s` of `0xF0 0x02`). With `PB5 = HIGH` (coils unenergized), wake via `0x0E 0x01`, verify `0x0F` (`k2foc_03_023`), `0x12` (`dev_uuid` matches Stage 0), `0x0C` (`error_code == 0`), and `0x06` (`0x1e == 0.05 Ω`), and prove `0x0B 0x00` bootloader re-entry on `0x83` before energizing.
+3. **Phase 2 Probation-Clamped Enable (`<= 4.5 V / <= 1.35 A`):** Run `MOTOR_INIT`, verify `MOTOR_FAULTS` = `ok` and `MOTOR_TELEMETRY MOTOR=zz1`, then jog `+2 mm` / `-2 mm` slowly (`F300`) while keeping a hand on emergency stop (`M112` / `PE12`) to confirm clean `0.75 V` shunt probe and `<= 1.35 A` probation graduation (`error_code == 0`).
+4. Execute `G28 Z` (`PRTOUCH_HOME_Z`) and `Z_TILT_ADJUST`, verifying probe tap repeatability `< 2.5 µm` std-dev and `0` tracking faults.
 
 ### Step 5.2 — Atomic CoreXY Pair (`X` `0x81` + `Y` `0x82` — `k2foc-023-axis.bin`)
 > [!WARNING]
 > **CoreXY Atomic Pair Rule:** Because CoreXY belt kinematics couple `0x81` ($\Delta X - \Delta Y$) and `0x82` ($-(\Delta X + \Delta Y)$), **always flash and roll back `X` (`0x81`) and `Y` (`0x82`) together as a matched firmware pair** so both motors run identical `144 MHz` step-edge PLL + `70 µs` ZOH phase-lead transfer functions.
 
 1. Center the toolhead manually at `(X ≈ 175, Y ≈ 175)` with `M84` off so at least `150 mm` of unobstructed travel exists in every direction.
-2. Flash `k2foc-023-axis.bin` to both `0x81` and `0x82`, run `MOTOR_INIT`, and verify `MOTOR_FAULTS` = `ok` (`50 mΩ` startup winding probe passed on both motors) and `MOTOR_PARAM_STATUS` = `OK`.
-3. **Supervised Torque-Clamped Sensorless Stall Homing Check (`PB3`):**
+2. **Phase 1 Passive Proof (`PB5 = HIGH`):** Flash `k2foc-023-axis.bin` to both `0x81` and `0x82`, wake within `45 s`, and verify `0x0F` (`k2foc_03_023`), `0x12` (`dev_uuid`), `0x0C` (`error_code == 0`), `0x06` (`0x1e == 0.05 Ω`), and `0x08` (`enc_raw` `0x0F` increments smoothly when moving the centered toolhead gently by hand with `PB5 = HIGH`).
+3. **Phase 2 Probation-Clamped Micro-Jog (`<= 4.5 V / <= 1.35 A`):** Run `MOTOR_INIT`, verify `MOTOR_FAULTS` = `ok` and `MOTOR_PARAM_STATUS` = `OK`, then execute a supervised `±3 mm` slow micro-jog (`F600`) at `(175, 175)` to confirm the `9.0 ms` `0.75 V` signed shunt probe and positive-work probation graduation on both `0x81` and `0x82` before any homing or high-speed motion.
+4. **Supervised Torque-Clamped Sensorless Stall Homing Check (`PB3`):**
    - Test `G28 X` and `G28 Y` under direct visual supervision (`M112` ready). Verify gentle torque-clamped (`|iq| <= 0.70 A`) bumper contact asserts `PB3` within `< 0.5 ms` without belt skip, then switches cleanly back to `MOTOR_STALL_MODE DATA=2` (`PrintProtection`).
-4. **Synchronized Dual-Motor `opcode 0x17` Bode / Step Trace & `800 mm/s` FWC Validation:**
+5. **Synchronized Dual-Motor `opcode 0x17` Bode / Step Trace & `800 mm/s` FWC Validation:**
    ```gcode
    FOC_TRACE_ARM MOTOR=xy DECIM=1 TRIGGER=1
    G1 X120 Y175 F12000
@@ -271,4 +317,5 @@ Run a complete 60+ minute multi-feature print (combining `SMART_HOME_Z`, `SMART_
 | :--- | :--- | :--- | :--- |
 | **RAM Servo Gains / Envelope** | Undesired acoustic hum or Experimental `Kp`/`LESO` trial | `SET_FOC_KINEMATICS_ENVELOPE ENABLE=0` + `MOTOR_INIT` (or `24 V` power-cycle; RAM writes never touch `0x0802_2C00` Flash) | `< 3 s` |
 | **Host K2OS Image (`Slot A` ↔ `Slot B`)** | Any host daemon regression after `deploy-os` | One-shot trial reverts automatically on reboot; after `--persist-only`, point `fw_setenv boot_normal "$(fw_printenv -n boot_safe)" && reboot` | `~25 s` |
-| **Motor MCU Firmware (`k2foc-fw` → Stock `mot2_002_081`)** | Any motor-MCU anomaly during Stage 3–5 | Stop motion (`M84` + `M400`), enter factory `12 KiB` bootloader via `opcode 0x0B` (`0x2000_1EC0 = 0x8567` + `IWDG`; also armed automatically on boot/fault by `k2foc-fw`'s `2.0 s` `IWDG` guard), stream backed-up stock `mot0_023_C30-mot2_002_081.bin` (`X/Y/Z/Z1` via `0xFD` `0xA1`/`0xA0` + `0xF0`) or `mot0_022_C30-mot2_002_081.bin` (`E` via `noz0` `0x04FB` `115,200` transparent bootloader), and `MOTOR_INIT` (`0x0802_2B00` & `0x0802_2C00` factory calibration remain untouched) | `~15 s / motor` |
+| **Instant Emergency `24 V` Power Kill (`PE12` / `GPIO 140`)** | Any unexpected motor noise, stall, or comms hang during Stage 4–5 | Write `1` to `/sys/class/gpio/gpio140/value` (`PE12`, active-LOW) over SSH (or flip mains switch) to cut `24 V` MCU rail power in `< 1 ms`; cycling `1 → sleep 2 → 0` cold-boots `noz0` + `022` directly into the `115,200` `mcu_util` (`0x04FB`) DFU window | `< 1 ms` |
+| **Motor MCU Firmware (`k2foc-fw` → Stock `mot2_002_081`)** | Any motor-MCU anomaly during Stage 3–5 | Stop motion (`M84` + `M400`), enter factory `12 KiB` bootloader via `opcode 0x0B` (`00 0b 00` → `0x2000_1EC0 = 0x8567` + `IWDG`; also triggered automatically by `k2foc-fw`'s `2.0 s` `IWDG` fault trap and `45.0 s` unicast comms-deadman), stream backed-up stock `mot0_023_C30-mot2_002_081.bin` (`X/Y/Z/Z1` via `0xFD` `0xA1`/`0xA0` + `0xF0`) or `mot0_022_C30-mot2_002_081.bin` (`E` via `noz0` `0x04FB` `115,200` transparent bootloader), and `MOTOR_INIT` (`0x0802_2B00` & `0x0802_2C00` factory calibration remain untouched) | `~15 s / motor` |

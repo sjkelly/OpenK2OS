@@ -206,6 +206,20 @@ def stamp_image(raw_image: bytes, tag: str | None = None) -> bytes:
         encoded = tag.encode("ascii")
         if not (1 <= len(encoded) <= 12) or not all(0x20 <= b <= 0x7E for b in encoded):
             raise ValueError(f"--tag must be 1..12 printable ASCII chars, got {tag!r}")
+        # Prevent accidental 022 (`20 mOhm`) <-> 023 (`50 mOhm`) cross-stamping!
+        embedded = bytes(buf[HEADER_OFFSET : HEADER_OFFSET + 12]).rstrip(b"\x00").decode(
+            "ascii", errors="ignore"
+        )
+        if ("022" in embedded and "023" in tag) or ("023" in embedded and "022" in tag):
+            raise ValueError(
+                f"refusing cross-variant stamp: binary embeds {embedded!r} at +0x200, incompatible with --tag={tag!r}"
+            )
+        if (b"k2foc_03_022" in raw_image and "023" in tag) or (
+            b"k2foc_03_023" in raw_image and "022" in tag
+        ):
+            raise ValueError(
+                f"refusing cross-variant stamp: .rodata variant marker mismatches --tag={tag!r}"
+            )
         buf[HEADER_OFFSET : HEADER_OFFSET + 12] = encoded.ljust(12, b"\x00")
     else:
         existing = bytes(buf[HEADER_OFFSET : HEADER_OFFSET + 12]).rstrip(b"\x00")
@@ -275,13 +289,21 @@ def generate_bench_dfu_plan(
         data_chunks.append((seq, off, len(piece), frame.hex()))
 
     start_app_frame = build_rs485_frame(dfu_addr, bytes([0x00, FUNC_BOOT_IAP, IAP_SUB_START_APP]))
+    tag_str = info["header"]["version_tag_ascii"]
+    is_022 = "022" in tag_str
+    transport_mode = (
+        "mcu_util_115200_via_nozzle_mcu_0x04fb_transparent"
+        if is_022
+        else "mcu_util_485_230400_rs485_0xfd"
+    )
 
     return {
         "mode": "dry_run_bench_only",
+        "transport": transport_mode,
         "target_rs485_addr": f"0x{addr:02x}",
         "bootloader_default_addr": f"0x{ADDR_BOOT_MOTOR_DEFAULT:02x}",
         "assigned_dfu_addr": f"0x{dfu_addr:02x}",
-        "version_tag": info["header"]["version_tag_ascii"],
+        "version_tag": tag_str,
         "image_bytes": len(image),
         "image_crc16_buypass": info["header"]["stored_crc16"],
         "chunk_payload_bytes": chunk_size,
@@ -340,6 +362,12 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Exit non-zero if embedded length or CRC-16/BUYPASS does not match",
     )
+    p_insp.add_argument(
+        "--expected-variant",
+        choices=("022", "023"),
+        default=None,
+        help="Require header version tag to match 022 (20 mOhm extruder) or 023 (50 mOhm axis)",
+    )
 
     p_dfu = sub.add_parser(
         "bench-dfu-plan",
@@ -349,6 +377,12 @@ def main(argv: list[str] | None = None) -> int:
     p_dfu.add_argument("--addr", type=_parse_int, default=0x81, help="Motor RS485 address (default 0x81)")
     p_dfu.add_argument("--chunk-size", type=int, default=48, help="Bytes per 0xF0 data frame (16..64)")
     p_dfu.add_argument("--json", action="store_true", help="Emit JSON plan")
+    p_dfu.add_argument(
+        "--expected-variant",
+        choices=("022", "023"),
+        default=None,
+        help="Require header version tag to match 022 (20 mOhm extruder) or 023 (50 mOhm axis)",
+    )
 
     args = parser.parse_args(argv)
 
@@ -389,6 +423,8 @@ def main(argv: list[str] | None = None) -> int:
             )
             print(f"Entry JAL:   {info['entry_jal_target']} (12xNOP+EBREAK={info['strict_12nop_ebreak_entry']})")
             print(f"TIM1_UP ISR: {info['vectors']['tim1_up_vec41']} | EXTI9_5 ISR: {info['vectors']['exti9_5_vec39']}")
+        if args.expected_variant is not None and args.expected_variant not in info["header"]["version_tag_ascii"]:
+            return 1
         if args.require_stamped and not (
             info["header"]["len_matches_file"]
             and info["header"]["crc16_matches_buypass"]
@@ -400,6 +436,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "bench-dfu-plan":
         data = args.image_bin.read_bytes()
         plan = generate_bench_dfu_plan(data, addr=args.addr, chunk_size=args.chunk_size)
+        if args.expected_variant is not None and args.expected_variant not in plan["version_tag"]:
+            return 1
         if args.json:
             print(json.dumps(plan, indent=2))
         else:

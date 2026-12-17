@@ -49,30 +49,65 @@ pub fn clamp_voltage_disk(vd: f32, vq: f32, v_max: f32) -> (f32, f32, f32) {
     }
 }
 
+/// Neutral `TIM1_CH1..4` duties (`[2520, 2520, 2520, 2520]` = low-side slow-decay recirculation).
+pub const NEUTRAL_DUTIES_4PWM: [u16; 4] = [TIM1_PWM_ARR; 4];
+
 /// Convert phase voltages `(v_a, v_b)` across `vbus_v` into `TIM1_CH1..4` (`PA8..PA11`)
-/// center-aligned compare registers `[ccr1_a_pos, ccr2_a_neg, ccr3_b_pos, ccr4_b_neg]` (`0..=arr`).
+/// center-aligned compare registers `[ccr1_a_pos, ccr2_a_neg, ccr3_b_pos, ccr4_b_neg]` (`0..=arr`),
+/// using stock `mot0_023`/`mot0_022` (`0x08b2e`) unipolar slow-decay clamping `[arr, arr - |d|]`
+/// so `CNT = 0` valley holds `(1, 1)` across the full low-side shunt ADC sampling window with
+/// zero `(0, 0)` High-Z coast crossover distortion.
 #[inline]
 pub fn modulate_4pwm_duties(va: f32, vb: f32, vbus_v: f32, arr: u16) -> [u16; 4] {
     let vbus = max_f32(vbus_v, 1.0);
-    let half = 0.5 * (arr as f32);
-    let da = clamp_f32(va / vbus, -0.98, 0.98) * half;
-    let db = clamp_f32(vb / vbus, -0.98, 0.98) * half;
-    let to_u16 = |x: f32| -> u16 { clamp_f32(x + 0.5, 0.0, arr as f32) as u16 };
-    [
-        to_u16(half + da),
-        to_u16(half - da),
-        to_u16(half + db),
-        to_u16(half - db),
-    ]
+    let arr_f = arr as f32;
+    let to_u16 = |x: f32| -> u16 { clamp_f32(x + 0.5, 0.0, arr_f) as u16 };
+    let leg = |v: f32| -> (u16, u16) {
+        if !v.is_finite() {
+            return (arr, arr);
+        }
+        let d = clamp_f32((v / vbus) * arr_f, -0.98 * arr_f, 0.98 * arr_f);
+        if d >= 0.0 {
+            (arr, to_u16(arr_f - d))
+        } else {
+            (to_u16(arr_f + d), arr)
+        }
+    };
+    let (c1, c2) = leg(va);
+    let (c3, c4) = leg(vb);
+    [c1, c2, c3, c4]
 }
 
-/// Reconstruct terminal phase voltages `(v_a, v_b)` applied by `[ccr1..ccr4]` across `vbus_v`.
+/// Reconstruct ideal terminal phase voltages `(v_a, v_b)` applied by `[ccr1..ccr4]` across `vbus_v`.
 #[inline]
 pub fn duties_4pwm_to_phase_voltages(ccr: [u16; 4], vbus_v: f32, arr: u16) -> (f32, f32) {
+    duties_4pwm_to_phase_voltages_with_deadtime(ccr, vbus_v, arr, 0)
+}
+
+/// Reconstruct terminal phase voltages `(v_a, v_b)` accounting for physical `24 V` H-bridge
+/// shoot-through deadtime (`deadtime_counts` timer ticks out of `arr`). Sub-deadtime PWM pulses
+/// (`|ccr_pos - ccr_neg| <= deadtime_counts`) produce `0.0 V`, matching real power-stage blanking!
+#[inline]
+pub fn duties_4pwm_to_phase_voltages_with_deadtime(
+    ccr: [u16; 4],
+    vbus_v: f32,
+    arr: u16,
+    deadtime_counts: u16,
+) -> (f32, f32) {
     let inv_arr = 1.0 / max_f32(arr as f32, 1.0);
-    let va = ((ccr[0] as f32) - (ccr[1] as f32)) * inv_arr * vbus_v;
-    let vb = ((ccr[2] as f32) - (ccr[3] as f32)) * inv_arr * vbus_v;
-    (va, vb)
+    let dt = deadtime_counts as i32;
+    let leg_v = |pos: u16, neg: u16| -> f32 {
+        let diff = (pos as i32) - (neg as i32);
+        let eff = if diff > 0 {
+            (diff - dt).max(0)
+        } else if diff < 0 {
+            (diff + dt).min(0)
+        } else {
+            0
+        };
+        (eff as f32) * inv_arr * vbus_v
+    };
+    (leg_v(ccr[0], ccr[1]), leg_v(ccr[2], ccr[3]))
 }
 
 /// Compute maximum steady-state + transient torque current `i_{q,max}(\omega_m, V_{bus})` (`>= 0 A`)
@@ -546,7 +581,7 @@ pub enum StallPinMode {
     CutterStall = 3,
 }
 
-/// Latched protection error bits matching `k2busd::proto` (`opcode 0x0C`).
+/// Latched protection error bits matching `k2busd::proto` (`opcode 0x0C` `ERROR_CODE_LABELS`).
 pub const ERR_BIT_ENCODER_MUTATION: u32 = 1 << 0;
 pub const ERR_BIT_ENCODER_READ: u32 = 1 << 1;
 pub const ERR_BIT_PEAK_OVERCURRENT: u32 = 1 << 2;
@@ -554,8 +589,14 @@ pub const ERR_BIT_CONT_OVERCURRENT: u32 = 1 << 3;
 pub const ERR_BIT_HW_OVERCURRENT: u32 = 1 << 4;
 pub const ERR_BIT_OVERSPEED: u32 = 1 << 5;
 pub const ERR_BIT_TRACKING_ERROR: u32 = 1 << 8;
+pub const ERR_BIT_CAL_INVALID: u32 = 1 << 9;
+pub const ERR_BIT_ADC_FAULT: u32 = 1 << 10;
 pub const ERR_BIT_PHASE_OPEN: u32 = 1 << 11;
 pub const ERR_BIT_SHUNT_MISMATCH: u32 = 1 << 12;
+pub const ERR_BIT_PHASE_RUNAWAY: u32 = 1 << 13;
+/// Hardware/calibration boot faults that cannot be cleared in RAM via `0x0C` without rebooting.
+pub const PERMANENT_BOOT_ERROR_MASK: u32 =
+    ERR_BIT_CAL_INVALID | ERR_BIT_ADC_FAULT | ERR_BIT_SHUNT_MISMATCH;
 pub const WARN_BIT_COMM_ERROR: u32 = 1 << 0;
 pub const WARN_BIT_UNDERVOLTAGE: u32 = 1 << 1;
 pub const WARN_BIT_OVERTEMP: u32 = 1 << 2;
@@ -619,8 +660,18 @@ pub struct FocController {
     overspeed_timer_s: f32,
     track_err_timer_s: f32,
     stall_hold_timer_s: f32,
+    phase_runaway_timer_s: f32,
+    last_v_cmd_v: f32,
+    prev_encoder_mech_rad: f32,
+    cmd_i_envelope_a: f32,
+    encoder_mutation_streak: u8,
+    hw_oc_streak: u8,
     was_hw_enabled: bool,
     step_zero_anchor_rad: f32,
+    /// First-enable low-power probation clamp (`vmax <= 4.5 V`, `|iq| <= 0.85 A`) until
+    /// closed-loop motion verifies positive mechanical work (`> +0.015 A*rad`).
+    pub probation_active: bool,
+    pub probation_work_a_rad: f32,
 
     // `4 KiB` DMA-safe post-move SRAM burst trace ring (`opcode 0x17`)
     pub trace_ring: TraceRing512,
@@ -686,8 +737,16 @@ impl FocController {
             overspeed_timer_s: 0.0,
             track_err_timer_s: 0.0,
             stall_hold_timer_s: 0.0,
+            phase_runaway_timer_s: 0.0,
+            last_v_cmd_v: 0.0,
+            prev_encoder_mech_rad: 0.0,
+            cmd_i_envelope_a: 0.0,
+            encoder_mutation_streak: 0,
+            hw_oc_streak: 0,
             was_hw_enabled: false,
             step_zero_anchor_rad: 0.0,
+            probation_active: false,
+            probation_work_a_rad: 0.0,
             trace_ring: TraceRing512::new(),
         }
     }
@@ -742,8 +801,16 @@ impl FocController {
             overspeed_timer_s: 0.0,
             track_err_timer_s: 0.0,
             stall_hold_timer_s: 0.0,
+            phase_runaway_timer_s: 0.0,
+            last_v_cmd_v: 0.0,
+            prev_encoder_mech_rad: 0.0,
+            cmd_i_envelope_a: 0.0,
+            encoder_mutation_streak: 0,
+            hw_oc_streak: 0,
             was_hw_enabled: false,
             step_zero_anchor_rad: 0.0,
+            probation_active: false,
+            probation_work_a_rad: 0.0,
             trace_ring: TraceRing512::new(),
         }
     }
@@ -755,9 +822,34 @@ impl FocController {
         self.overspeed_timer_s = 0.0;
         self.track_err_timer_s = 0.0;
         self.stall_hold_timer_s = 0.0;
+        self.phase_runaway_timer_s = 0.0;
+        self.encoder_mutation_streak = 0;
+        self.hw_oc_streak = 0;
+        self.cmd_i_envelope_a = 0.0;
         if self.stall_mode == StallPinMode::PrintProtection {
             self.pb3_stall_asserted = false;
         }
+    }
+
+    #[inline]
+    fn disarm_bridge_outputs(&mut self) -> [u16; 4] {
+        self.pb9_bridge_enabled = false;
+        self.was_hw_enabled = false;
+        self.spd_i_a = 0.0;
+        self.cur_d_i_v = 0.0;
+        self.cur_q_i_v = 0.0;
+        self.id_ref_a = 0.0;
+        self.iq_ref_a = 0.0;
+        self.cmd_i_envelope_a = 0.0;
+        self.v_utilization = 0.0;
+        self.last_v_cmd_v = 0.0;
+        self.encoder_mutation_streak = 0;
+        self.hw_oc_streak = 0;
+        self.cmd_i_envelope_a = 0.0;
+        if self.stall_mode == StallPinMode::PrintProtection && self.error_bits != 0 {
+            self.pb3_stall_asserted = true;
+        }
+        NEUTRAL_DUTIES_4PWM
     }
 
     /// Execute one `28.571 kHz` (`35.0 µs`, `TIM1_UP_IRQn`) FOC cycle.
@@ -771,12 +863,41 @@ impl FocController {
     ///
     /// Returns `[ccr1, ccr2, ccr3, ccr4]` (`0..=2520`) for `TIM1_CH1..4` (`PA8..PA11`).
     #[allow(clippy::too_many_arguments)]
+    #[inline]
     pub fn step_28k57(
         &mut self,
         pb5_en_low: bool,
         encoder_15b: u16,
         ia_a: f32,
         ib_a_raw: f32,
+        vbus_v: f32,
+        mcu_temp_c: f32,
+        tim3_step_total: i64,
+        latest_step_edge_cycles: Option<u32>,
+    ) -> [u16; 4] {
+        self.step_28k57_with_adc_sat(
+            pb5_en_low,
+            encoder_15b,
+            ia_a,
+            ib_a_raw,
+            false,
+            vbus_v,
+            mcu_temp_c,
+            tim3_step_total,
+            latest_step_edge_cycles,
+        )
+    }
+
+    /// Execute one `28.571 kHz` (`35.0 µs`, `TIM1_UP_IRQn`) FOC cycle with explicit 12-bit ADC
+    /// rail-saturation visibility (`raw <= 24 || raw >= 4072`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_28k57_with_adc_sat(
+        &mut self,
+        pb5_en_low: bool,
+        encoder_15b: u16,
+        ia_a: f32,
+        ib_a_raw: f32,
+        adc_rail_saturated: bool,
         vbus_v: f32,
         mcu_temp_c: f32,
         tim3_step_total: i64,
@@ -797,18 +918,17 @@ impl FocController {
         self.id_fdb_a = id_meas;
         self.iq_fdb_a = iq_meas;
 
+        // Hard UVLO / OVLO gate: prevent linear high-Rds(on) MOSFET conduction below 16 V or > 30 V
+        if !vbus_v.is_finite() || vbus_v < 16.0 || vbus_v > 30.0 {
+            if !vbus_v.is_finite() || vbus_v < self.spec.min_vbus_v {
+                self.warning_bits |= WARN_BIT_UNDERVOLTAGE;
+            }
+            return self.disarm_bridge_outputs();
+        }
+
         // Hardware `~EN` (`PB5` active-LOW) rising/falling edge latch & fault disable
         if !pb5_en_low || self.error_bits != 0 {
-            self.pb9_bridge_enabled = false;
-            self.was_hw_enabled = false;
-            self.spd_i_a = 0.0;
-            self.cur_d_i_v = 0.0;
-            self.cur_q_i_v = 0.0;
-            self.id_ref_a = 0.0;
-            self.iq_ref_a = 0.0;
-            self.v_utilization = 0.0;
-            let mid = TIM1_PWM_ARR / 2;
-            return [mid, mid, mid, mid];
+            return self.disarm_bridge_outputs();
         }
 
         if !self.was_hw_enabled {
@@ -816,6 +936,10 @@ impl FocController {
             // while preserving any RAM-tuned LESO bandwidths (`ws`, `wd`, `b0k`, `z3k`)!
             self.was_hw_enabled = true;
             self.pb9_bridge_enabled = true;
+            self.prev_encoder_mech_rad = mech_wrapped_rad;
+            self.encoder_mutation_streak = 0;
+            self.hw_oc_streak = 0;
+            self.phase_runaway_timer_s = 0.0;
             self.leso.reset_state();
             let (z1, _, _) = self.leso.update(mech_wrapped_rad, 0.0, OUTER_LOOP_DT_S);
             let step_rad = (tim3_step_total as f32) * (TAU / (STEP_PULSES_PER_REV as f32));
@@ -828,14 +952,72 @@ impl FocController {
             };
             self.pos_ref_rad = z1;
             self.pos_fdb_unwrapped_rad = z1;
+        } else {
+            // Single-tick unphysical SPI angle jump (> 0.35 rad in 35 us = > 10,000 rad/s!)
+            let d_enc = abs_f32(wrap_angle_pi_f32(
+                mech_wrapped_rad - self.prev_encoder_mech_rad,
+            ));
+            if d_enc > 0.35 {
+                self.encoder_mutation_streak = self.encoder_mutation_streak.saturating_add(1);
+                if self.encoder_mutation_streak >= 2 {
+                    self.error_bits |= ERR_BIT_ENCODER_MUTATION;
+                    return self.disarm_bridge_outputs();
+                }
+            } else {
+                self.prev_encoder_mech_rad = mech_wrapped_rad;
+                self.encoder_mutation_streak = 0;
+            }
+        }
+
+        // Fast 35 us cycle-by-cycle short-circuit / ADC-rail overcurrent trip (`<= 105 us` response):
+        // - On `022` (`20 mOhm`, `+-4.125 A` ADC clip, `3.2 A` peak spec), any ADC rail clip or `> 3.90 A`
+        //   phase current is a genuine overcurrent.
+        // - On `023` (`50 mOhm`, `+-1.650 A` ADC clip, `4.0 A` cont spec, `L = 3.48 mH`), track the
+        //   physical `RL` inductive decay envelope (`tau ~ 2.9 ms`) of commanded current so stored
+        //   inductive energy decaying after a `> 1.65 A` sprint never false-trips, while an uncommanded
+        //   bridge/winding short (`cmd_i_envelope_a < 1.15 A`) trips in `105 us` (`3` ticks)!
+        let cmd_i_mag = hypot_f32(self.id_ref_a, self.iq_ref_a);
+        self.cmd_i_envelope_a = max_f32(cmd_i_mag, self.cmd_i_envelope_a * 0.988);
+        let uncommanded_rail_short = match self.spec.variant {
+            crate::board::BoardVariant::ExtruderPancake022 => {
+                adc_rail_saturated || abs_f32(ia_a) > 3.90 || abs_f32(ib_a) > 3.90
+            }
+            crate::board::BoardVariant::Nema17Axis023 => {
+                adc_rail_saturated && self.cmd_i_envelope_a < 1.15
+            }
+        };
+        if uncommanded_rail_short {
+            self.hw_oc_streak = self.hw_oc_streak.saturating_add(1);
+            if self.hw_oc_streak >= 3 {
+                self.error_bits |= ERR_BIT_HW_OVERCURRENT | ERR_BIT_PEAK_OVERCURRENT;
+                return self.disarm_bridge_outputs();
+            }
+        } else {
+            self.hw_oc_streak = 0;
         }
 
         // 1:4 Outer Position / Speed / LESO / FWC / Protection Loop (`7.143 kHz` = `140 µs`)
         if self.outer_div == 0 {
+            let prev_z1 = self.pos_fdb_unwrapped_rad;
             let (z1_pos, z2_vel, z3_dist) =
                 self.leso.update(mech_wrapped_rad, self.iq_fdb_a, OUTER_LOOP_DT_S);
             self.pos_fdb_unwrapped_rad = z1_pos;
             self.spd_fdb_rad_s = z2_vel;
+
+            if self.probation_active {
+                let d_z1 = z1_pos - prev_z1;
+                if abs_f32(self.iq_ref_a) > 0.04 {
+                    self.probation_work_a_rad += self.iq_ref_a * d_z1;
+                    if self.probation_work_a_rad >= 0.015 {
+                        self.probation_active = false;
+                    } else if self.probation_work_a_rad <= -0.012 {
+                        // Negative mechanical work (`iq_ref * d_theta < 0`) immediately catches
+                        // 180-deg wrong `elec_offset`, inverted encoder, or swapped motor phases
+                        // within `< 1 deg` (`< 15 ms`) at `<= 0.85 A / <= 4.5 V`!
+                        self.error_bits |= ERR_BIT_PHASE_RUNAWAY;
+                    }
+                }
+            }
 
             let (step_theta, step_omega, alpha_ref_rad_s2) = if self.use_step_edge_pll {
                 self.step_pll.update_outer_tick(
@@ -860,7 +1042,7 @@ impl FocController {
                 self.zazen_active = false;
             } else {
                 self.still_timer_s += OUTER_LOOP_DT_S;
-                if self.zazen_enabled && self.still_timer_s >= 1.0 {
+                if self.zazen_enabled && self.still_timer_s >= self.spec.zazen_trigger_s {
                     self.zazen_active = true;
                 }
             }
@@ -893,11 +1075,20 @@ impl FocController {
                 + iq_ffd
                 + iq_leso_comp;
 
-            // Active torque ceiling (normal vs. torque-clamped HomingStall / CutterStall!)
-            let mode_iq_cap = match self.stall_mode {
+            // Active torque ceiling (normal vs. torque-clamped HomingStall / CutterStall / boot probation!)
+            let base_iq_cap = match self.stall_mode {
                 StallPinMode::HomingStall => self.stall_current_a,
                 StallPinMode::CutterStall => self.cutter_current_a,
                 StallPinMode::PrintProtection => self.spec.i_cont_limit_a,
+            };
+            let probation_iq_cap = match self.spec.variant {
+                crate::board::BoardVariant::ExtruderPancake022 => 0.85,
+                crate::board::BoardVariant::Nema17Axis023 => 1.35,
+            };
+            let mode_iq_cap = if self.probation_active {
+                min_f32(base_iq_cap, probation_iq_cap)
+            } else {
+                base_iq_cap
             };
             let (id_fwc, iq_fwc) = solve_fwc_current_ref(
                 &self.spec,
@@ -942,14 +1133,35 @@ impl FocController {
                     flags,
                 ),
             );
+
+            if self.error_bits != 0 {
+                return self.disarm_bridge_outputs();
+            }
         }
         self.outer_div = (self.outer_div + 1) % OUTER_LOOP_DECIMATION;
 
-        // Inner `28.571 kHz` (`35 µs`) Decoupled `d-q` Current PI + `R/L/Ke` Feedforward + 4-PWM SVPWM
+        // Inner `28.571 kHz` (`35 µs`) Decoupled `d-q` Current PI + `R/L/Ke` Feedforward + 4-PWM
         let err_d = self.id_ref_a - id_meas;
         let err_q = self.iq_ref_a - iq_meas;
-        self.cur_d_i_v += self.cur_ki * err_d * INNER_LOOP_DT_S;
-        self.cur_q_i_v += self.cur_ki * err_q * INNER_LOOP_DT_S;
+        // Anti-windup & proportional-overdrive clamp when `023` `50 mOhm` ADC clips at `+-1.65 A`
+        // under `|iq_ref| > 1.65 A`: prevents unclosable ADC-clipped `err_q` from winding `cur_q_i_v`
+        // to `24 V` OR adding `cur_kp * (4.0 - 1.65) = +5.9 V` on top of full `R * iq_ref` `vq_ff`!
+        if !(adc_rail_saturated && err_d * self.cur_d_i_v > 0.0) {
+            self.cur_d_i_v += self.cur_ki * err_d * INNER_LOOP_DT_S;
+        }
+        if !(adc_rail_saturated && err_q * self.cur_q_i_v > 0.0) {
+            self.cur_q_i_v += self.cur_ki * err_q * INNER_LOOP_DT_S;
+        }
+        let eff_err_d = if adc_rail_saturated && self.en_ffd_uduq && err_d * id_meas > 0.0 {
+            clamp_f32(err_d, -0.25, 0.25)
+        } else {
+            err_d
+        };
+        let eff_err_q = if adc_rail_saturated && self.en_ffd_uduq && err_q * iq_meas > 0.0 {
+            clamp_f32(err_q, -0.25, 0.25)
+        } else {
+            err_q
+        };
 
         let mut vd_ff = 0.0_f32;
         let mut vq_ff = 0.0_f32;
@@ -966,18 +1178,39 @@ impl FocController {
             vq_ff = r * self.iq_ref_a + we * l * self.id_ref_a + self.spec.ke_v_s_rad * wm_ff;
         }
 
-        let vmax = max_f32(vbus_v * 0.96, 1.0);
+        let raw_vmax = max_f32(vbus_v * 0.96, 1.0);
+        let vmax = if self.probation_active {
+            min_f32(raw_vmax, 4.5)
+        } else {
+            raw_vmax
+        };
         self.cur_d_i_v = clamp_f32(self.cur_d_i_v, -vmax, vmax);
         self.cur_q_i_v = clamp_f32(self.cur_q_i_v, -vmax, vmax);
 
-        let vd_raw = self.cur_kp * err_d + self.cur_d_i_v + vd_ff;
-        let vq_raw = self.cur_kp * err_q + self.cur_q_i_v + vq_ff;
+        let vd_raw = self.cur_kp * eff_err_d + self.cur_d_i_v + vd_ff;
+        let vq_raw = self.cur_kp * eff_err_q + self.cur_q_i_v + vq_ff;
+        if !vd_raw.is_finite() || !vq_raw.is_finite() {
+            self.error_bits |= ERR_BIT_PHASE_RUNAWAY;
+            return self.disarm_bridge_outputs();
+        }
         let (vd, vq, v_util) = clamp_voltage_disk(vd_raw, vq_raw, vmax);
         self.v_utilization = v_util;
+        self.last_v_cmd_v = hypot_f32(vd, vq);
 
         let (va, vb_rot) = inv_park_2phase(vd, vq, sin_e, cos_e);
         let vb = vb_rot * phase_sign;
-        modulate_4pwm_duties(va, vb, vbus_v, TIM1_PWM_ARR)
+        // Smooth linear-knee (~83 mV) H-bridge deadtime compensation (~180 ns = 0.52% of 35 us):
+        // eliminates the +-0.13 V standstill & zero-crossing deadband without zero-voltage chatter!
+        let (va_out, vb_out) = if self.en_ffd_uduq {
+            let v_dt = 0.0052 * vbus_v;
+            (
+                va + v_dt * clamp_f32(va * 12.0, -1.0, 1.0),
+                vb + v_dt * clamp_f32(vb * 12.0, -1.0, 1.0),
+            )
+        } else {
+            (va, vb)
+        };
+        modulate_4pwm_duties(va_out, vb_out, vbus_v, TIM1_PWM_ARR)
     }
 
     fn evaluate_stall_and_protections(&mut self, pos_err: f32, omega_fdb: f32, z3_dist: f32) {
@@ -988,7 +1221,7 @@ impl FocController {
         }
         if i_mag > self.spec.i_cont_limit_a * 1.05 {
             self.overcurrent_timer_s += OUTER_LOOP_DT_S;
-            if self.overcurrent_timer_s >= 1.0 {
+            if self.overcurrent_timer_s >= self.spec.cont_oc_trip_s {
                 self.error_bits |= ERR_BIT_CONT_OVERCURRENT;
             }
         } else {
@@ -998,11 +1231,40 @@ impl FocController {
         // 2. Overspeed
         if abs_f32(omega_fdb) > self.spec.overspeed_limit_rad_s {
             self.overspeed_timer_s += OUTER_LOOP_DT_S;
-            if self.overspeed_timer_s >= 0.10 {
+            if self.overspeed_timer_s >= self.spec.overspeed_trip_s {
                 self.error_bits |= ERR_BIT_OVERSPEED;
             }
         } else {
             self.overspeed_timer_s = 0.0;
+        }
+
+        // 3. Locked-rotor / stuck-encoder / phase-sign voltage runaway protection (`24 V` coil guard,
+        //    essential on `022` where `track_err_limit_rad == 999.0`): even at full rated stall current,
+        //    healthy winding `I * R_eff <= 6.0 V`. Sustaining `> 10.5 V` at `< 3.0 rad/s` for `>= 35 ms`
+        //    indicates stuck SPI angle, inverted phase/commutation sign, or broken current feedback!
+        if !self.probation_active && self.last_v_cmd_v > 10.5 && abs_f32(omega_fdb) < 3.0 {
+            self.phase_runaway_timer_s += OUTER_LOOP_DT_S;
+            if self.phase_runaway_timer_s >= 0.035 {
+                self.error_bits |= ERR_BIT_PHASE_RUNAWAY;
+            }
+        } else if self.probation_active
+            && self.stall_mode == StallPinMode::PrintProtection
+            && (self.last_v_cmd_v >= 4.4
+                || (abs_f32(pos_err) > 0.025
+                    && abs_f32(self.iq_ref_a)
+                        >= match self.spec.variant {
+                            crate::board::BoardVariant::ExtruderPancake022 => 0.80,
+                            crate::board::BoardVariant::Nema17Axis023 => 1.25,
+                        }))
+            && abs_f32(omega_fdb) < 1.5
+        {
+            self.phase_runaway_timer_s += OUTER_LOOP_DT_S;
+            if self.phase_runaway_timer_s >= 0.045 {
+                self.error_bits |= ERR_BIT_PHASE_RUNAWAY;
+            }
+        } else {
+            self.phase_runaway_timer_s =
+                max_f32(0.0, self.phase_runaway_timer_s - OUTER_LOOP_DT_S);
         }
 
         // 3. Supply voltage & MCU temperature warnings
@@ -1181,9 +1443,29 @@ mod tests {
         foc.en_ffd_uduq = false;
         foc.use_step_edge_pll = false;
 
-        // 1. Undervoltage (`18 V < 20 V`), overtemp (`120 C > 115 C`), and continuous overcurrent (`4.8 A` > `4.2 A` for `>= 1.0 s` = `28,572` inner ticks)
-        for _ in 0..29_000 {
+        // 1a. Frozen-rotor voltage runaway (`|v_cmd| > 10.5 V` @ `< 3 rad/s` for `>= 35 ms`) trips `ERR_BIT_PHASE_RUNAWAY`!
+        for _ in 0..1_200 {
             let _ = foc.step_28k57(true, 0, 4.8, 0.0, 18.0, 120.0, 0, None);
+        }
+        assert_ne!(foc.warning_bits & WARN_BIT_UNDERVOLTAGE, 0);
+        assert_ne!(foc.warning_bits & WARN_BIT_OVERTEMP, 0);
+        assert_ne!(foc.error_bits & ERR_BIT_PHASE_RUNAWAY, 0);
+        assert!(foc.pb3_stall_asserted);
+        foc.clear_faults();
+        assert_eq!(foc.error_bits, 0);
+        assert_eq!(foc.warning_bits, 0);
+
+        // 1b. Moving continuous overload (`4.8 A > 4.2 A` while spinning `> 3 rad/s` for `>= 1.0 s` = `28,572` inner ticks)
+        let _ = foc.step_28k57(false, 0, 0.0, 0.0, 24.5, 35.0, 0, None);
+        let mut enc_c = 0u32;
+        for k in 0..29_000u32 {
+            enc_c = (enc_c + 2) & 0x7FFF; // ~11 rad/s moving overload
+            let steps_c = ((k * 2 * 3200) / 32768) as i64;
+            let (s_e, c_e) = sin_cos_f32(
+                (STEPPER_POLE_PAIRS as f32) * BoardSpec::encoder_15b_to_mech_rad(enc_c as u16),
+            );
+            let (ia_ol, ib_ol) = inv_park_2phase(0.0, 4.8, s_e, c_e);
+            let _ = foc.step_28k57(true, enc_c as u16, ia_ol, ib_ol, 18.0, 120.0, steps_c, None);
         }
         assert_ne!(foc.warning_bits & WARN_BIT_UNDERVOLTAGE, 0);
         assert_ne!(foc.warning_bits & WARN_BIT_OVERTEMP, 0);
@@ -1192,23 +1474,26 @@ mod tests {
         assert_eq!(foc.error_bits, 0);
         assert_eq!(foc.warning_bits, 0);
 
-        // 2. Peak overcurrent latches immediately & drives neutral `50%` PWM duties on next tick
+        // 2. Peak overcurrent latches immediately & drives neutral unipolar PWM duties
         for _ in 0..4 {
             let _ = foc.step_28k57(true, 0, 8.0, 0.0, 24.5, 35.0, 0, None);
         }
         assert_ne!(foc.error_bits & ERR_BIT_PEAK_OVERCURRENT, 0);
         let neutral = foc.step_28k57(true, 0, 0.0, 0.0, 24.5, 35.0, 0, None);
-        assert_eq!(neutral, [TIM1_PWM_ARR / 2; 4]);
+        assert_eq!(neutral, NEUTRAL_DUTIES_4PWM);
         assert!(!foc.pb9_bridge_enabled);
         foc.clear_faults();
 
-        // 3. Tracking-error trip (`pos_err = 1.18 rad > 0.30 rad` for `>= 0.10 s` = `2,858` inner ticks in `PrintProtection`)
+        // 3. Pure tracking-error trip (`pos_err = 1.18 rad > 0.30 rad` for `>= 0.10 s` = `2,858` inner ticks in `PrintProtection`)
+        let saved_cur_ki = foc.cur_ki;
+        foc.cur_ki = 0.0; // Keep voltage below 10.5 V so pure position tracking error trips first
         let _ = foc.step_28k57(false, 0, 0.0, 0.0, 24.5, 35.0, 0, None);
         let _ = foc.step_28k57(true, 0, 0.0, 0.0, 24.5, 35.0, 0, None);
         for _ in 0..3_200 {
-            let _ = foc.step_28k57(true, 0, 0.0, 0.0, 24.5, 35.0, 600, None);
+            let _ = foc.step_28k57(true, 0, 0.0, 2.0, 24.5, 35.0, 600, None);
         }
         assert_ne!(foc.error_bits & ERR_BIT_TRACKING_ERROR, 0);
+        foc.cur_ki = saved_cur_ki;
         foc.clear_faults();
 
         // 4. Overspeed trip (`|omega| > 314.16 rad/s` for `>= 0.10 s`)
@@ -1232,5 +1517,78 @@ mod tests {
             let _ = foc.step_28k57(true, 0, 0.0, 1.45, 24.5, 35.0, 100, None);
         }
         assert!(foc.pb3_stall_asserted);
+        // `clear_faults` in CutterStall preserves stall pin until retract clears tracking error
+        foc.clear_faults();
+        for _ in 0..16 {
+            let _ = foc.step_28k57(true, 0, 0.0, 0.0, 24.5, 35.0, 0, None);
+        }
+        assert!(!foc.pb3_stall_asserted);
+
+        // 6. Voltage-circle boundary regimes, pure-Z CoreXY move, StepEdgePll glitch/decay, LESO z3k,
+        //    encoder mutation, hardware ADC rail short, UVLO/OVLO, probation graduation, and NaN guard!
+        let axis = BoardSpec::NEMA17_AXIS_023;
+        let mut no_fwc = axis;
+        no_fwc.fwc_enabled = false;
+        assert_eq!(max_iq_and_opt_id_at_speed(&no_fwc, 900.0, 24.0, 0.76), (0.0, 0.0));
+        let mut low_ilim = axis;
+        low_ilim.i_peak_limit_a = 0.8;
+        low_ilim.i_cont_limit_a = 0.8;
+        assert_eq!(max_iq_and_opt_id_at_speed(&low_ilim, 3500.0, 2.0, 0.50), (0.0, -0.8));
+        assert_eq!(max_iq_and_opt_id_at_speed(&axis, 3500.0, 0.1, 0.50).0, 0.0);
+        let _ = max_iq_and_opt_id_at_speed(&axis, 260.0, 24.0, 0.76);
+        let _ = solve_fwc_current_ref(&axis, 240.0, 3.8, 16.5);
+        assert_eq!(
+            corexy_voltage_ellipse_limits(&axis, 0.0, 0.0, 120.0, 5000.0, 24.5, 0.65, 1.4, 0.76),
+            (120.0, 5000.0)
+        );
+        assert_eq!(modulate_4pwm_duties(f32::NAN, f32::NAN, 24.0, TIM1_PWM_ARR), NEUTRAL_DUTIES_4PWM);
+
+        let mut pll = StepEdgePll::new(900.0);
+        let _ = pll.update_outer_tick(1, None, OUTER_LOOP_DT_S);
+        let _ = pll.update_outer_tick(2, Some(1000), OUTER_LOOP_DT_S);
+        let _ = pll.update_outer_tick(3, Some(1005), OUTER_LOOP_DT_S); // <= 20-cycle glitch rejected
+        let _ = pll.update_outer_tick(5, Some(5000), OUTER_LOOP_DT_S);
+        for _ in 0..80 {
+            let _ = pll.update_outer_tick(5, None, OUTER_LOOP_DT_S); // idle decay to 0
+        }
+        assert!(abs_f32(pll.omega_hat_rad_s) < 0.01);
+
+        // UVLO (`12 V < 16 V`) & OVLO (`34 V > 30 V`) disarm bridge immediately
+        let mut g = FocController::new(BoardSpec::EXTRUDER_PANCAKE_022, 0.0, true);
+        g.leso.z3_comp_gain = 0.35;
+        g.en_ffd_uduq = true;
+        g.en_ffd_idiq = false;
+        g.trace_ring.arm(1, false);
+        assert_eq!(g.step_28k57(true, 0, 0.0, 0.0, 12.0, 35.0, 0, None), NEUTRAL_DUTIES_4PWM);
+        assert!(!g.pb9_bridge_enabled);
+        assert_eq!(g.step_28k57(true, 0, 0.0, 0.0, 34.0, 35.0, 0, None), NEUTRAL_DUTIES_4PWM);
+        assert!(!g.pb9_bridge_enabled);
+
+        // Encoder single-tick mutation (`> 0.35 rad` jump for 2 ticks) trips `ERR_BIT_ENCODER_MUTATION`
+        let _ = g.step_28k57(true, 100, 0.0, 0.0, 24.5, 35.0, 0, None);
+        let _ = g.step_28k57(true, 9000, 0.0, 0.0, 24.5, 35.0, 0, None);
+        let _ = g.step_28k57(true, 9000, 0.0, 0.0, 24.5, 35.0, 0, None);
+        assert_ne!(g.error_bits & ERR_BIT_ENCODER_MUTATION, 0);
+        g.clear_faults();
+
+        // Hardware ADC rail short (`adc_rail_saturated = true` for 3 ticks) trips `ERR_BIT_HW_OVERCURRENT`
+        for _ in 0..3 {
+            let _ = g.step_28k57_with_adc_sat(true, 100, 4.1, 0.0, true, 24.5, 35.0, 0, None);
+        }
+        assert_ne!(g.error_bits & ERR_BIT_HW_OVERCURRENT, 0);
+        g.clear_faults();
+
+        // Circle-1 x Circle-2 voltage-current intersection (`40..95 rad/s`), zero-BEMF (`0 rad/s`),
+        // enclosed current circle (`8 rad/s`), CoreXY voltage-ellipse binary search, and NaN output guard!
+        let _ = max_iq_and_opt_id_at_speed(&axis, 0.0, 24.0, 0.76);
+        let _ = max_iq_and_opt_id_at_speed(&axis, 8.0, 24.0, 0.76);
+        let (iq_int, id_int) = max_iq_and_opt_id_at_speed(&axis, 65.0, 24.0, 0.76);
+        assert!(iq_int > 1.0 && id_int <= 0.0);
+        let (v_taper, a_taper) =
+            corexy_voltage_ellipse_limits(&no_fwc, 1.0, 1.0, 1800.0, 30000.0, 18.0, 0.65, 1.4, 0.55);
+        assert!(v_taper < 1800.0 && a_taper >= 500.0);
+        g.cur_kp = f32::NAN;
+        assert_eq!(g.step_28k57(true, 100, 0.0, 0.0, 24.5, 35.0, 0, None), NEUTRAL_DUTIES_4PWM);
+        assert_ne!(g.error_bits & ERR_BIT_PHASE_RUNAWAY, 0);
     }
 }

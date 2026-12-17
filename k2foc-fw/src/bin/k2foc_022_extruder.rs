@@ -38,11 +38,15 @@ mod fw_target {
 
     #[no_mangle]
     pub unsafe extern "C" fn _k2foc_rust_main() -> ! {
-        let node = &mut *G_NODE.0.get();
-        node.boot_init();
+        let node_ptr = G_NODE.0.get();
+        {
+            // Drop `&mut` BEFORE enabling global IRQs (`MIE = 1`) so zero aliasing ever occurs!
+            let node = &mut *node_ptr;
+            node.boot_init();
+        }
         enable_global_irqs();
         loop {
-            node.poll_background_rs485();
+            FocFirmwareNode::poll_background_from_raw_ptr(node_ptr);
         }
     }
 }

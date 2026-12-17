@@ -352,5 +352,29 @@ mod tests {
         let mut non_trace = [0u8; 64];
         let n_nt = encode_frame_no_alloc(0x81, &[0x00, 0x0F, b'a', b'b'], &mut non_trace).unwrap();
         assert!(decode_trace_chunk_frame(&non_trace[..n_nt]).is_none());
+
+        // Saturation, buffer-bound, bad-len, bad-CRC, and malformed trace chunk edges
+        let mut tiny = [0u8; 5];
+        assert!(encode_frame_no_alloc(0x81, &[], &mut non_trace).is_none());
+        assert!(encode_frame_no_alloc(0x81, &[0u8; 97], &mut [0u8; 128]).is_none());
+        assert!(encode_frame_no_alloc(0x81, &[0x00, 0x0F], &mut tiny).is_none());
+        assert!(decode_frame_no_alloc(&[0xF7, 0x81, 0x02, 0x00, 0x0F, 0x00]).is_none());
+        non_trace[n_nt - 1] ^= 0x55;
+        assert!(decode_frame_no_alloc(&non_trace[..n_nt]).is_none());
+
+        let sat_hi = TraceSample8::from_physical(9.0, 50.0, 900_000.0, 1.5, 0x0F);
+        assert_eq!(sat_hi.pos_err_0p01_mrad, 32_767);
+        assert_eq!(sat_hi.iq_ma, 32_767);
+        assert_eq!(sat_hi.leso_z3_0p1_rad_s2, 32_767);
+        assert_eq!(sat_hi.v_util_u8, 255);
+        let sat_lo = TraceSample8::from_physical(-9.0, -50.0, -900_000.0, -0.2, 0x00);
+        assert_eq!(sat_lo.pos_err_0p01_mrad, -32_768);
+        assert_eq!(sat_lo.iq_ma, -32_768);
+        assert_eq!(sat_lo.leso_z3_0p1_rad_s2, -32_768);
+        assert_eq!(sat_lo.v_util_u8, 0);
+
+        let mut bad_chunk = [0u8; 64];
+        let nb = encode_frame_no_alloc(0x81, &[0x00, FUNC_TRACE_RING, 0, 0, 9, 1], &mut bad_chunk).unwrap();
+        assert!(decode_trace_chunk_frame(&bad_chunk[..nb]).is_none());
     }
 }

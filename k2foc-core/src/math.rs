@@ -15,7 +15,8 @@ pub fn copysign_f32(mag: f32, sign: f32) -> f32 {
 
 #[inline(always)]
 pub fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
-    if x < lo {
+    // NaN-safe ordering: `!(NaN >= lo)` is true, clamping `NaN` safely to `lo`.
+    if !(x >= lo) {
         lo
     } else if x > hi {
         hi
@@ -58,12 +59,23 @@ pub fn hypot_f32(x: f32, y: f32) -> f32 {
     sqrt_f32(x * x + y * y)
 }
 
-/// Wrap any finite angle in radians into `[0, 2\pi)` using 2-part Cody-Waite reduction
-/// (`TAU_HI + TAU_LO`) so precision stays `< 3e-7 rad` even across hundreds of revolutions.
+/// Wrap any angle in radians into `[0, 2\pi)` in strictly bounded `O(1)` time (zero `while` loops),
+/// using 2-part Cody-Waite reduction (`TAU_HI + TAU_LO`) for `< 3e-7 rad` precision across normal
+/// travel and `% TAU` fallback for extreme `|angle_rad| > 1.0e6` so the `28.571 kHz` ISR can never hang.
 #[inline]
 pub fn wrap_angle_2pi_f32(angle_rad: f32) -> f32 {
     if !angle_rad.is_finite() {
         return 0.0;
+    }
+    if abs_f32(angle_rad) > 1.0e6 {
+        let mut r = angle_rad % TAU;
+        if r < 0.0 {
+            r += TAU;
+        }
+        if !(0.0..TAU).contains(&r) {
+            r = 0.0;
+        }
+        return r;
     }
     // Exact split `TAU = TAU_HI + TAU_LO` where `TAU_HI` has 12 trailing zero mantissa bits
     const TAU_HI: f32 = f32::from_bits(0x40c9_0000); // 6.28125 exact
@@ -73,11 +85,16 @@ pub fn wrap_angle_2pi_f32(angle_rad: f32) -> f32 {
     let q = (angle_rad * (1.0 / TAU)) as i32;
     let qf = q as f32;
     let mut r = ((angle_rad - qf * TAU_HI) - qf * TAU_LO) - qf * TAU_ERR;
-    while r < 0.0 {
+    if r < 0.0 {
         r += TAU;
-    }
-    while r >= TAU {
+        if r < 0.0 {
+            r = 0.0;
+        }
+    } else if r >= TAU {
         r -= TAU;
+        if r >= TAU {
+            r = 0.0;
+        }
     }
     r
 }
@@ -139,5 +156,15 @@ mod tests {
         }
         assert!((wrap_angle_pi_f32(TAU - 0.05) - (-0.05)).abs() < 1.0e-5);
         assert!((wrap_angle_pi_f32(-TAU + 0.05) - 0.05).abs() < 1.0e-5);
+
+        // Edge cases: negative sqrt -> NaN, +INF/NaN passthrough, NaN-safe clamp, and extreme O(1) angle wrap
+        assert!(sqrt_f32(-4.0).is_nan());
+        assert_eq!(sqrt_f32(f32::INFINITY), f32::INFINITY);
+        assert!(sqrt_f32(f32::NAN).is_nan());
+        assert_eq!(clamp_f32(f32::NAN, -2.0, 2.0), -2.0);
+        assert_eq!(wrap_angle_2pi_f32(f32::NAN), 0.0);
+        assert_eq!(wrap_angle_2pi_f32(f32::INFINITY), 0.0);
+        assert!((0.0..TAU).contains(&wrap_angle_2pi_f32(1.0e9)));
+        assert!((0.0..TAU).contains(&wrap_angle_2pi_f32(-1.0e9)));
     }
 }

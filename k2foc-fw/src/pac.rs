@@ -100,6 +100,7 @@ pub const GPIO_BCR_OFF: u32 = 0x14;
 
 pub const GPIO_MODE_AIN: u32 = 0b0000;
 pub const GPIO_MODE_IN_FLOATING: u32 = 0b0100;
+pub const GPIO_MODE_IPU: u32 = 0b1000; // Input with pull-up (`GPIOx_OUTDR[pin] = 1`, matching stock `0x48`)
 pub const GPIO_MODE_OUT_PP_50MHZ: u32 = 0b0011;
 pub const GPIO_MODE_AF_PP_50MHZ: u32 = 0b1011;
 
@@ -177,6 +178,8 @@ pub const USART_CTLR1_OFF: u32 = 0x0C;
 pub const USART_CTLR3_OFF: u32 = 0x14;
 
 pub const USART_STATR_ERR_MASK: u32 = 0x0F; // PE | FE | NE | ORE
+pub const USART_STATR_ORE: u32 = 1 << 3;
+pub const USART_STATR_RXNE: u32 = 1 << 5;
 pub const USART_STATR_TC: u32 = 1 << 6;
 pub const USART_STATR_TXE: u32 = 1 << 7;
 pub const USART_CTLR1_RE: u32 = 1 << 2;
@@ -198,6 +201,8 @@ pub const DMA_CFGR_CIRCULAR_RX_HIGH: u32 = (1 << 0) | (1 << 5) | (1 << 7) | (0b1
 pub const IWDG_CTLR_OFF: u32 = 0x00;
 pub const IWDG_PSCR_OFF: u32 = 0x04;
 pub const IWDG_RLDR_OFF: u32 = 0x08;
+pub const IWDG_STATR_OFF: u32 = 0x0C;
+pub const IWDG_STATR_PVU_RVU: u32 = 0x03; // Prescaler/Reload Value Update busy in 40 kHz LSI domain
 pub const IWDG_KEY_RELOAD: u32 = 0xAAAA;
 pub const IWDG_KEY_ENABLE: u32 = 0xCCCC;
 pub const IWDG_KEY_UNLOCK: u32 = 0x5555;
@@ -232,9 +237,9 @@ pub trait ChipIo {
     /// Perform a 4-byte `SPI1` full-duplex burst (`[0x30, 0x03, 0x00, 0x00]` for `MT6826S`/`MT6835`),
     /// returning `None` only on hardware bus timeout.
     fn spi1_transfer4(&mut self, tx: [u8; 4]) -> Option<[u8; 4]>;
-    /// Transmit one byte over `USART3` (called while `PA0` `DE/~RE` is HIGH).
+    /// Transmit one byte over `USART3` (`PA0` `MT6826S` MTP pin stays strictly `LOW`).
     fn usart3_tx_byte(&mut self, byte: u8) -> bool;
-    /// Wait (bounded) for `USART3_STATR.TC == 1` before releasing `PA0` `DE/~RE` LOW.
+    /// Wait (bounded) for `USART3_STATR.TC == 1` before re-enabling `USART3_CTLR1.RE`.
     fn usart3_wait_tc(&self) -> bool;
 }
 
@@ -258,6 +263,64 @@ impl RealCh32v303Io {
         Self {
             rx_dma_ring: [0u8; 256],
         }
+    }
+
+    /// Direct volatile `USART3` half-duplex frame transmission executed with global interrupts
+    /// enabled (`MIE = 1`) and zero live `&mut FocFirmwareNode` references:
+    /// 1. Waits ~60 us (`9,000` cycles @ `144 MHz`) RX->TX turnaround for `nozzle_mcu` software `DE`,
+    /// 2. Forces `PA0 = LOW` and disables `USART3_CTLR1.RE` to suppress half-duplex self-echo,
+    /// 3. Shifts all wire bytes and waits for `TC == 1`,
+    /// 4. Flushes any turnaround glitch byte and re-enables `USART3_CTLR1.RE`.
+    pub unsafe fn transmit_rs485_mmio_direct(wire: &[u8]) -> bool {
+        if wire.is_empty() {
+            return false;
+        }
+        for _ in 0..4_500u32 {
+            core::hint::spin_loop();
+        }
+        core::ptr::write_volatile((GPIOA_BASE + GPIO_BCR_OFF) as usize as *mut u32, 1 << 0);
+        let ctlr1_ptr = (USART3_BASE + USART_CTLR1_OFF) as usize as *mut u32;
+        let statr_ptr = (USART3_BASE + USART_STATR_OFF) as usize as *const u32;
+        let datar_ptr = (USART3_BASE + USART_DATAR_OFF) as usize as *mut u32;
+
+        let saved_ctlr1 = core::ptr::read_volatile(ctlr1_ptr);
+        core::ptr::write_volatile(ctlr1_ptr, saved_ctlr1 & !USART_CTLR1_RE);
+        let _ = core::ptr::read_volatile(statr_ptr);
+
+        let mut ok = true;
+        for &b in wire {
+            let mut guard = 20_000u32;
+            while (core::ptr::read_volatile(statr_ptr) & USART_STATR_TXE) == 0 {
+                guard -= 1;
+                if guard == 0 {
+                    ok = false;
+                    break;
+                }
+            }
+            if !ok {
+                break;
+            }
+            core::ptr::write_volatile(datar_ptr, b as u32);
+        }
+        if ok {
+            let mut tc_guard = 40_000u32;
+            while (core::ptr::read_volatile(statr_ptr) & USART_STATR_TC) == 0 {
+                tc_guard -= 1;
+                if tc_guard == 0 {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        for _ in 0..800u32 {
+            core::hint::spin_loop();
+        }
+        let post_statr = core::ptr::read_volatile(statr_ptr);
+        if (post_statr & (USART_STATR_RXNE | USART_STATR_ORE)) != 0 {
+            let _ = core::ptr::read_volatile(datar_ptr as *const u32);
+        }
+        core::ptr::write_volatile(ctlr1_ptr, saved_ctlr1 | USART_CTLR1_RE);
+        ok
     }
 }
 
@@ -442,10 +505,14 @@ pub struct SimCh32v303Io {
     pub tx_wire_capture: [u8; 512],
     pub tx_wire_len: usize,
     pub pa0_was_high_during_tx: bool,
+    pub usart3_tx_fail: bool,
+    pub usart3_tc_fail: bool,
+    pub adc_jeoc_timeout: bool,
 
     pub iwdg_ctlr: u32,
     pub iwdg_pscr: u32,
     pub iwdg_rldr: u32,
+    pub iwdg_statr: u32,
     pub iwdg_reload_count: u32,
     pub pfic_ienr2: u32,
     pub pfic_iprior: [u8; 64],
@@ -531,9 +598,13 @@ impl SimCh32v303Io {
             tx_wire_capture: [0u8; 512],
             tx_wire_len: 0,
             pa0_was_high_during_tx: false,
+            usart3_tx_fail: false,
+            usart3_tc_fail: false,
+            adc_jeoc_timeout: false,
             iwdg_ctlr: 0,
             iwdg_pscr: 0,
             iwdg_rldr: 0,
+            iwdg_statr: 0,
             iwdg_reload_count: 0,
             pfic_ienr2: 0,
             pfic_iprior: [0u8; 64],
@@ -663,14 +734,26 @@ impl ChipIo for SimCh32v303Io {
             a if a == TIM3_BASE + TIM_CNT_OFF => self.tim3_cnt & 0xFFFF,
             a if a == TIM3_BASE + TIM_PSC_OFF => self.tim3_psc,
             a if a == TIM3_BASE + TIM_ATRLR_OFF => self.tim3_atrlr,
-            a if a == ADC1_BASE + ADC_STATR_OFF => self.adc1_statr,
+            a if a == ADC1_BASE + ADC_STATR_OFF => {
+                if self.adc_jeoc_timeout {
+                    self.adc1_statr & !ADC_STATR_JEOC
+                } else {
+                    self.adc1_statr | ADC_STATR_JEOC
+                }
+            }
             a if a == ADC1_BASE + ADC_CTLR1_OFF => self.adc1_ctlr1,
             a if a == ADC1_BASE + ADC_CTLR2_OFF => {
                 self.adc1_ctlr2 & !(ADC_CTLR2_CAL | ADC_CTLR2_RSTCAL)
             }
             a if a == ADC1_BASE + ADC_IDATAR1_OFF => self.adc1_idatar1 & 0x0FFF,
             a if a == ADC1_BASE + ADC_RDATAR_OFF => self.adc1_rdatar & 0x0FFF,
-            a if a == ADC2_BASE + ADC_STATR_OFF => self.adc2_statr,
+            a if a == ADC2_BASE + ADC_STATR_OFF => {
+                if self.adc_jeoc_timeout {
+                    self.adc2_statr & !ADC_STATR_JEOC
+                } else {
+                    self.adc2_statr | ADC_STATR_JEOC
+                }
+            }
             a if a == ADC2_BASE + ADC_CTLR1_OFF => self.adc2_ctlr1,
             a if a == ADC2_BASE + ADC_CTLR2_OFF => {
                 self.adc2_ctlr2 & !(ADC_CTLR2_CAL | ADC_CTLR2_RSTCAL)
@@ -686,6 +769,9 @@ impl ChipIo for SimCh32v303Io {
             a if a == DMA1_CH3_BASE + DMA_CFGR_OFF => self.dma1_ch3_cfgr,
             a if a == DMA1_CH3_BASE + DMA_CNTR_OFF => self.dma1_ch3_cntr,
             a if a == IWDG_BASE + IWDG_CTLR_OFF => self.iwdg_ctlr,
+            a if a == IWDG_BASE + IWDG_PSCR_OFF => self.iwdg_pscr,
+            a if a == IWDG_BASE + IWDG_RLDR_OFF => self.iwdg_rldr,
+            a if a == IWDG_BASE + IWDG_STATR_OFF => self.iwdg_statr,
             a if a == PFIC_BASE + PFIC_IENR2_OFF => self.pfic_ienr2,
             a if a == STK_BASE + STK_CTLR_OFF => self.stk_ctlr,
             a if a == STK_BASE + STK_CNTL_OFF => self.stk_cycles as u32,
@@ -782,7 +868,7 @@ impl ChipIo for SimCh32v303Io {
             a if a == TIM3_BASE + TIM_CNT_OFF => self.tim3_cnt = val & 0xFFFF,
             a if a == TIM3_BASE + TIM_PSC_OFF => self.tim3_psc = val,
             a if a == TIM3_BASE + TIM_ATRLR_OFF => self.tim3_atrlr = val,
-            a if a == ADC1_BASE + ADC_STATR_OFF => self.adc1_statr = val,
+            a if a == ADC1_BASE + ADC_STATR_OFF => self.adc1_statr &= val,
             a if a == ADC1_BASE + ADC_CTLR1_OFF => self.adc1_ctlr1 = val,
             a if a == ADC1_BASE + ADC_CTLR2_OFF => {
                 self.adc1_ctlr2 = val;
@@ -790,7 +876,7 @@ impl ChipIo for SimCh32v303Io {
                     self.adc1_statr |= ADC_STATR_EOC | ADC_STATR_JEOC;
                 }
             }
-            a if a == ADC2_BASE + ADC_STATR_OFF => self.adc2_statr = val,
+            a if a == ADC2_BASE + ADC_STATR_OFF => self.adc2_statr &= val,
             a if a == ADC2_BASE + ADC_CTLR1_OFF => self.adc2_ctlr1 = val,
             a if a == ADC2_BASE + ADC_CTLR2_OFF => {
                 self.adc2_ctlr2 = val;
@@ -813,6 +899,7 @@ impl ChipIo for SimCh32v303Io {
             }
             a if a == IWDG_BASE + IWDG_PSCR_OFF => self.iwdg_pscr = val,
             a if a == IWDG_BASE + IWDG_RLDR_OFF => self.iwdg_rldr = val,
+            a if a == IWDG_BASE + IWDG_STATR_OFF => self.iwdg_statr = val,
             a if a == PFIC_BASE + PFIC_IENR2_OFF => self.pfic_ienr2 |= val,
             a if a == STK_BASE + STK_CTLR_OFF => self.stk_ctlr = val,
             _ => {}
@@ -884,6 +971,9 @@ impl ChipIo for SimCh32v303Io {
     }
 
     fn usart3_tx_byte(&mut self, byte: u8) -> bool {
+        if self.usart3_tx_fail {
+            return false;
+        }
         if self.pa0_rs485_de_high() {
             self.pa0_was_high_during_tx = true;
         }
@@ -895,7 +985,7 @@ impl ChipIo for SimCh32v303Io {
     }
 
     fn usart3_wait_tc(&self) -> bool {
-        true
+        !self.usart3_tc_fail
     }
 }
 
@@ -1015,5 +1105,26 @@ mod tests {
         io.write_u32(GPIOA_BASE + GPIO_BSHR_OFF, 1 << 0);
         let _ = io.usart3_tx_byte(0xAA);
         assert!(io.pa0_was_high_during_tx);
+
+        // Non-PLL `RCC_CFGR0`, `USART3_DATAR` read, `IWDG_STATR`, TX overflow guard, TX/TC failures, JEOC timeout
+        io.write_u32(RCC_BASE + RCC_CFGR0_OFF, 0);
+        assert_eq!(io.read_u32(RCC_BASE + RCC_CFGR0_OFF), 0);
+        assert_eq!(io.read_u32(USART3_BASE + USART_DATAR_OFF), 0);
+        io.write_u32(IWDG_BASE + IWDG_STATR_OFF, 0x03);
+        assert_eq!(io.read_u32(IWDG_BASE + IWDG_STATR_OFF), 0x03);
+        io.adc_jeoc_timeout = true;
+        assert_eq!(io.read_u32(ADC1_BASE + ADC_STATR_OFF) & ADC_STATR_JEOC, 0);
+        assert_eq!(io.read_u32(ADC2_BASE + ADC_STATR_OFF) & ADC_STATR_JEOC, 0);
+        for _ in 0..520 {
+            assert!(io.usart3_tx_byte(0x55));
+        }
+        assert_eq!(io.tx_wire_len, 512);
+        io.usart3_tx_fail = true;
+        assert!(!io.usart3_tx_byte(0x55));
+        io.usart3_tc_fail = true;
+        assert!(!io.usart3_wait_tc());
+        assert_eq!(io.read_u32(FACTORY_IDENTITY_FLASH_ADDR), u32::MAX);
+        assert_eq!(io.read_u16(BOOTLOADER_MAGIC_SRAM_ADDR), 0x5B25);
+        assert_eq!(io.read_u8(FACTORY_PARAM_FLASH_ADDR), 0xFF);
     }
 }

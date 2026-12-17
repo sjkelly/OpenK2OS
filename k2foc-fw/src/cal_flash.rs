@@ -2,9 +2,9 @@
 //! `dev_uuid` (`0x0802_2B00`, `magic = 0x5A5A` with `U_ID` fallback) decoders, plus the
 //! `+0x200` (`0x0000_3200` / `0x0800_3200`) packed bootloader image header.
 
-use core::f32::consts::PI;
-
-use k2foc_core::{abs_f32, BoardSpec, FACTORY_CAL_FLASH_KEY};
+use k2foc_core::{
+    abs_f32, BoardSpec, ELEC_RAD_PER_ENCODER_COUNT, FACTORY_CAL_FLASH_KEY,
+};
 
 use crate::pac::{
     ChipIo, FACTORY_IDENTITY_FLASH_ADDR, FACTORY_PARAM_FLASH_ADDR, UID_BASE_ADDR,
@@ -40,7 +40,10 @@ impl PackedBootImageHeader {
 // Exact byte offsets inside `0x0802_2C00` (verified from `FlashManager::RegisterParam` `0x68b0..0x7650`):
 pub const CAL_OFF_PARAM_VERSION_U16: u32 = 0x000; // ID 0x00 = 0x024B
 pub const CAL_OFF_BOOT_KEY_U16: u32 = 0x002; // ID 0x01 = 0x5B25
-pub const CAL_OFF_ELEC_OFFSET_DEG_F32: u32 = 0x018; // ID 0x09 (degrees 0..360!)
+/// `ID 0x09` (`+0x018`): stored in `15-bit` `MT6826S` encoder counts (`0..655.36`, e.g. `482.09` on K2 Plus Y!),
+/// NOT electrical degrees (`GetElecAngleRad` `0x0beea..0x0bf14`: `counts * (50 * 2*pi / 32768)`).
+pub const CAL_OFF_ELEC_OFFSET_COUNTS_F32: u32 = 0x018;
+pub const CAL_OFF_ELEC_OFFSET_DEG_F32: u32 = CAL_OFF_ELEC_OFFSET_COUNTS_F32; // Alias kept for test readability
 pub const CAL_OFF_PHASE_INVERT_I16: u32 = 0x01C; // ID 0x0A (0 = normal, 1 = invert)
 pub const CAL_OFF_STALL_MODE_U16: u32 = 0x020; // ID 0x0C
 pub const CAL_OFF_STALL_CUR_A_F32: u32 = 0x022; // ID 0x0D
@@ -64,7 +67,8 @@ pub const ID_OFF_BYTESUM_U16: u32 = 0x08E;
 pub struct LoadedCalibration {
     pub valid_flash_page: bool,
     pub stored_shunt_mismatch: bool,
-    pub elec_offset_deg: f32,
+    /// Raw `ID 0x09` value stored in `0x0802_2C18` (`MT6826S` `15-bit` encoder counts, `0..655.36`).
+    pub elec_offset_counts: f32,
     pub elec_offset_rad: f32,
     pub elec_offset_err_deg: f32,
     pub phase_order_invert: bool,
@@ -105,11 +109,10 @@ pub fn read_factory_or_uid_uuid<IO: ChipIo>(io: &IO) -> [u8; 8] {
         }
     }
 
-    let w0 = io.read_u32(UID_BASE_ADDR);
-    let w1 = io.read_u32(UID_BASE_ADDR + 4);
-    let w2 = io.read_u32(UID_BASE_ADDR + 8);
-    let lo = (w0 ^ w2.rotate_left(13)).to_le_bytes();
-    let hi = (w1 ^ w2.rotate_right(7)).to_le_bytes();
+    // Matches stock `mot0_023`/`mot0_022` (`0x04834` + `0x0f3a6..0x0f3ca`) verbatim:
+    // copies raw `[U_ID[0], U_ID[1]]` little-endian bytes when `0x0802_2B00` is blank.
+    let lo = io.read_u32(UID_BASE_ADDR).to_le_bytes();
+    let hi = io.read_u32(UID_BASE_ADDR + 4).to_le_bytes();
     [lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]]
 }
 
@@ -140,7 +143,7 @@ pub fn load_factory_calibration<IO: ChipIo>(io: &IO, spec: &BoardSpec) -> Loaded
         return LoadedCalibration {
             valid_flash_page: false,
             stored_shunt_mismatch: false,
-            elec_offset_deg: 0.0,
+            elec_offset_counts: 0.0,
             elec_offset_rad: 0.0,
             elec_offset_err_deg: 99.0,
             phase_order_invert: matches!(
@@ -158,16 +161,17 @@ pub fn load_factory_calibration<IO: ChipIo>(io: &IO, spec: &BoardSpec) -> Loaded
     let actual_csum = compute_cal_page_halfword_checksum(io);
     let csum_ok = expected_csum == actual_csum;
 
-    let raw_offset_deg = read_f32_le(io, FACTORY_PARAM_FLASH_ADDR + CAL_OFF_ELEC_OFFSET_DEG_F32);
+    let raw_offset_counts =
+        read_f32_le(io, FACTORY_PARAM_FLASH_ADDR + CAL_OFF_ELEC_OFFSET_COUNTS_F32);
     let raw_err_deg = read_f32_le(io, FACTORY_PARAM_FLASH_ADDR + CAL_OFF_ELEC_ERR_DEG_F32);
     let raw_phase_inv = io.read_u16(FACTORY_PARAM_FLASH_ADDR + CAL_OFF_PHASE_INVERT_I16) as i16;
     let raw_dir = read_f32_le(io, FACTORY_PARAM_FLASH_ADDR + CAL_OFF_MOTION_DIR_F32);
     let raw_shunt = read_f32_le(io, FACTORY_PARAM_FLASH_ADDR + CAL_OFF_R_SHUNT_OHM_F32);
     let raw_gain = read_f32_le(io, FACTORY_PARAM_FLASH_ADDR + CAL_OFF_AMP_GAIN_F32);
 
-    let finite_ok = raw_offset_deg.is_finite()
+    let finite_ok = raw_offset_counts.is_finite()
         && raw_err_deg.is_finite()
-        && abs_f32(raw_offset_deg) <= 720.0
+        && abs_f32(raw_offset_counts) <= 720.0
         && abs_f32(raw_err_deg) <= 15.0;
 
     let stored_shunt = if raw_shunt.is_finite() && raw_shunt > 0.005 && raw_shunt < 0.50 {
@@ -186,13 +190,13 @@ pub fn load_factory_calibration<IO: ChipIo>(io: &IO, spec: &BoardSpec) -> Loaded
     } else {
         1.0
     };
-    let elec_offset_deg = if finite_ok { raw_offset_deg } else { 0.0 };
+    let elec_offset_counts = if finite_ok { raw_offset_counts } else { 0.0 };
 
     LoadedCalibration {
         valid_flash_page: csum_ok && finite_ok,
         stored_shunt_mismatch: shunt_mismatch,
-        elec_offset_deg,
-        elec_offset_rad: elec_offset_deg * (PI / 180.0),
+        elec_offset_counts,
+        elec_offset_rad: elec_offset_counts * ELEC_RAD_PER_ENCODER_COUNT,
         elec_offset_err_deg: if raw_err_deg.is_finite() {
             raw_err_deg
         } else {
@@ -257,10 +261,35 @@ mod tests {
         let cal_nan = load_factory_calibration(&io, &spec_023);
         assert!(!cal_nan.valid_flash_page);
         assert_eq!(cal_nan.motion_dir, -1.0);
-        assert_eq!(cal_nan.elec_offset_deg, 0.0);
+        assert_eq!(cal_nan.elec_offset_counts, 0.0);
         assert_eq!(cal_nan.elec_offset_err_deg, 99.0);
         assert_eq!(cal_nan.stored_amp_gain_v_v, spec_023.amp_gain_v_v);
         assert_eq!(cal_nan.stored_r_shunt_ohm, spec_023.r_shunt_ohm);
         assert_eq!(cal_nan.dev_uuid, [9, 8, 7, 6, 5, 4, 3, 2]);
+
+        // 4. Valid `0x5A5A` + valid byte-sum with all-zero UUID falls back to raw `[U_ID[0], U_ID[1]]`;
+        //    real K2 Plus `Y = +482.09` (> 360) and `Z = -74.39` (< 0) MT6826S count offsets validate cleanly!
+        io.flash_identity_2b00.fill(0);
+        io.flash_identity_2b00[0..2].copy_from_slice(&ID_MAGIC_5A5A.to_le_bytes());
+        let zsum: u16 = io.flash_identity_2b00[..0x8E]
+            .iter()
+            .fold(0u16, |a, &b| a.wrapping_add(b as u16));
+        io.flash_identity_2b00[0x8E..0x90].copy_from_slice(&zsum.to_le_bytes());
+        assert_eq!(read_factory_or_uid_uuid(&io), cal_blank.dev_uuid);
+
+        for counts in [482.0904_f32, -74.3902_f32, 223.6904_f32] {
+            io.flash_cal_2c00.fill(0);
+            io.flash_cal_2c00[0..2].copy_from_slice(&FACTORY_CAL_FLASH_KEY.to_le_bytes());
+            io.flash_cal_2c00[0x18..0x1C].copy_from_slice(&counts.to_le_bytes());
+            io.flash_cal_2c00[0x2E..0x32].copy_from_slice(&1.0f32.to_le_bytes());
+            io.flash_cal_2c00[0x36..0x3A].copy_from_slice(&0.18f32.to_le_bytes());
+            io.flash_cal_2c00[0x3E..0x42].copy_from_slice(&20.0f32.to_le_bytes());
+            io.flash_cal_2c00[0x42..0x46].copy_from_slice(&0.05f32.to_le_bytes());
+            let cs = compute_cal_page_halfword_checksum(&io);
+            io.flash_cal_2c00[0x100..0x102].copy_from_slice(&cs.to_le_bytes());
+            let cal_real = load_factory_calibration(&io, &spec_023);
+            assert!(cal_real.valid_flash_page);
+            assert!((cal_real.elec_offset_rad - counts * ELEC_RAD_PER_ENCODER_COUNT).abs() < 1.0e-5);
+        }
     }
 }

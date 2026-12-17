@@ -211,6 +211,91 @@ class TestK2FocImageAndVerifier(unittest.TestCase):
                 with contextlib.redirect_stdout(io.StringIO()):
                     self.assertEqual(verifier.main(), 0)
 
+            # SRAM above 0x2000_5000 ceiling, bad CLI arg count, and subprocess error exit
+            over_20k_secs = fake_secs.replace("20002000 002000 0013f8", "20004800 002000 001000")
+            with mock.patch.object(
+                verifier, "run", side_effect=lambda cmd: fake_hdr if "-h" in cmd else over_20k_secs
+            ):
+                with contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(verifier.verify_pair(elf_p, bin_p, "k2foc_03_023"), 1)
+
+            with mock.patch("sys.argv", ["verify-ch32v303-fw.py"]):
+                with self.assertRaises(SystemExit):
+                    verifier.main()
+
+            with mock.patch("subprocess.run") as m_sub:
+                m_sub.return_value.returncode = 2
+                m_sub.return_value.stderr = "readelf boom"
+                with self.assertRaises(SystemExit):
+                    verifier.run(["readelf", "-h", "nope"])
+
+    def test_cross_variant_stamp_guard_022_transport_and_flash_alias_vectors(self):
+        k2foc_image = _load_module("k2foc_image", "tools/motor/k2foc_image.py")
+
+        # 1. Cross-variant 023 <-> 022 stamping is strictly rejected
+        raw_023 = self._make_synthetic_raw_bin(1024)
+        with self.assertRaises(ValueError):
+            k2foc_image.stamp_image(raw_023, tag="k2foc_03_022")
+
+        raw_rodata_022 = bytearray(self._make_synthetic_raw_bin(1024))
+        raw_rodata_022[0x200:0x20C] = b"custom_fw\x00\x00\x00"
+        raw_rodata_022[0x260:0x26C] = b"k2foc_03_022"
+        with self.assertRaises(ValueError):
+            k2foc_image.stamp_image(bytes(raw_rodata_022), tag="k2foc_03_023")
+
+        # 2. Valid 022 image selects `mcu_util_115200_via_nozzle_mcu_0x04fb_transparent` transport
+        raw_022 = bytearray(self._make_synthetic_raw_bin(1024))
+        raw_022[0x200:0x20C] = b"k2foc_03_022"
+        stamped_022 = k2foc_image.stamp_image(bytes(raw_022))
+        plan_022 = k2foc_image.generate_bench_dfu_plan(stamped_022, addr=0x81)
+        self.assertEqual(
+            plan_022["transport"], "mcu_util_115200_via_nozzle_mcu_0x04fb_transparent"
+        )
+
+        # 3. Flash-alias (`0x0800_3000`) vectors, negative JAL decode, empty tag, zero vectors, out-of-range JAL
+        flash_vec = bytearray(self._make_synthetic_raw_bin(1024))
+        for idx in (2, 3, 5, 12, 14, 39, 41, 45):
+            struct.pack_into("<I", flash_vec, 0x038 + idx * 4, 0x0800_3240)
+        stamped_flash = k2foc_image.stamp_image(bytes(flash_vec))
+        self.assertEqual(k2foc_image.inspect_image(stamped_flash)["code_base"], "0x08003000")
+
+        # Negative JAL offset (`jal x0, -4` = `0xffdff06f`) from 0x3000 -> 0x2ffc (out of range!)
+        self.assertEqual(k2foc_image.decode_jal_target(0xFFDF_F06F, 0x3000), 0x2FFC)
+        neg_jal = bytearray(self._make_synthetic_raw_bin(1024))
+        struct.pack_into("<I", neg_jal, 0x000, 0xFFDF_F06F)
+        with self.assertRaises(ValueError):
+            k2foc_image.stamp_image(bytes(neg_jal))
+
+        blank_tag = bytearray(self._make_synthetic_raw_bin(1024))
+        blank_tag[0x200:0x20C] = b"\x00" * 12
+        with self.assertRaises(ValueError):
+            k2foc_image.stamp_image(bytes(blank_tag), tag=None)
+
+        zero_vecs = bytearray(self._make_synthetic_raw_bin(1024))
+        zero_vecs[0x038:0x200] = b"\x00" * (0x200 - 0x038)
+        with self.assertRaises(ValueError):
+            k2foc_image.stamp_image(bytes(zero_vecs))
+
+        with self.assertRaises(ValueError):
+            k2foc_image.compute_header_crc16(b"\x00" * 16)
+
+        with tempfile.TemporaryDirectory() as td2:
+            p22 = Path(td2) / "fw022.bin"
+            p22.write_bytes(stamped_022)
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(
+                    k2foc_image.main(["inspect", str(p22), "--expected-variant", "022", "--require-stamped"]),
+                    0,
+                )
+                self.assertEqual(
+                    k2foc_image.main(["inspect", str(p22), "--expected-variant", "023", "--require-stamped"]),
+                    1,
+                )
+                self.assertEqual(
+                    k2foc_image.main(["bench-dfu-plan", str(p22), "--expected-variant", "023"]),
+                    1,
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

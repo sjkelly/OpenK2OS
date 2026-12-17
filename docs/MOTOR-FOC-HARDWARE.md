@@ -12,15 +12,15 @@ Despite sharing an STM32-style `0x4000_0000` peripheral bus layout, the K2 serie
 
 | Sub-Board | Creality Tag | MCU Silicon | Core / ISA | Clock | Flash / SRAM | Role |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **NEMA17 Axis Servos (`X`, `Y`, `Z`, `Z1`)** | `mot*_021_C30` / `mot*_023_C30` | **WCH `CH32V303CBT6`** (48-pin) | **QingKe V4F** 32-bit RISC-V (`RV32IMACFXW`, hardware `float32` FPU) | `12.0 MHz` HSE × `12` PLL = **`144.0 MHz`** | `256 KiB` physical `D8` Flash / `32 KiB` SRAM (`sp = 0x20005000`) | 2-phase 50-pole-pair FOC (`50 mΩ` shunts, `4.0 A` cont / `5.5 A` FWC) |
-| **Extruder Pancake Servo (`E`)** | `mot*_022_C30` | **WCH `CH32V303CBT6`** (48-pin) | **QingKe V4F** 32-bit RISC-V (`RV32IMACFXW`, hardware `float32` FPU) | `12.0 MHz` HSE × `12` PLL = **`144.0 MHz`** | `256 KiB` physical `D8` Flash / `32 KiB` SRAM (`sp = 0x20005000`) | 2-phase 50-pole-pair FOC (**`20 mΩ` shunts**, `2.5 A` cont, `FWC` off) |
+| **NEMA17 Axis Servos (`X`, `Y`, `Z`, `Z1`)** | `mot*_021_C30` / `mot*_023_C30` | **WCH `CH32V303CBT6`** (48-pin) | **QingKe V4F** 32-bit RISC-V (`RV32IMACFXW`, hardware `float32` FPU) | `12.0 MHz` HSE × `12` PLL = **`144.0 MHz`** | `128 KiB` zero-wait Flash (`256 KiB` physical) / **`20 KiB` zero-wait SRAM (`0x2000_0000..0x2000_5000`, `sp = 0x20005000`)** | 2-phase 50-pole-pair FOC (`50 mΩ` shunts, `4.0 A` cont / `5.5 A` FWC) |
+| **Extruder Pancake Servo (`E`)** | `mot*_022_C30` | **WCH `CH32V303CBT6`** (48-pin) | **QingKe V4F** 32-bit RISC-V (`RV32IMACFXW`, hardware `float32` FPU) | `12.0 MHz` HSE × `12` PLL = **`144.0 MHz`** | `128 KiB` zero-wait Flash (`256 KiB` physical) / **`20 KiB` zero-wait SRAM (`0x2000_0000..0x2000_5000`, `sp = 0x20005000`)** | 2-phase 50-pole-pair FOC (**`20 mΩ` shunts**, `2.5 A` cont, `FWC` off) |
 | **Auto Belt Tensioners (`0x21`, `0x22`)** | `bet0_023_C03` | **WCH `CH32V003`** | **QingKe V2A** 32-bit RISC-V (`RV32EC`) | `48 MHz` HSI | `16 KiB` Flash / `2 KiB` SRAM | Strain-gauge belt tensioner (`140 N`) |
 | **Mainboard & Toolhead MCUs** | `mcu0_*_G32` / `noz0_*_G30` | **GigaDevice `GD32F303`** | ARM **Cortex-M4F** | `120 MHz` | `256–512 KiB` Flash / `48–64 KiB` SRAM | Klipper step generation, heaters, HX711, `transparent_send` |
 
 ### Key QingKe V4F Silicon & Startup Details
 - **Vendor CSRs configured at reset:**
   - `corecfgr` (`CSR 0xBC0`) = `0x1F` (pipeline & branch-prediction tuning).
-  - `intsyscr` (`CSR 0x804`) = `0x0B` (`HWSTKEN | INESTEN | PMTCFG=2`: single-cycle hardware prologue/epilogue integer register stacking + 4-level preemption nesting; ISRs using `float32` manually save/restore `ft0..ft11` and `fa0..fa7`).
+  - `intsyscr` (`CSR 0x804`): stock `mot2_002_081` sets `0x0B` (`HWSTKEN | INESTEN | PMTCFG=2`); pure-Rust `k2foc-fw` sets **`0x00`** (standard software RISC-V ABI prologue/epilogue + non-nested atomic `TIM1_UP` / `EXTI9_5` ISR execution, eliminating QingKe V4F hardware-FPU stack-nesting hazards).
   - `mstatus` (`CSR 0x300`) |= `0x6088` (`FS = 0b11` enabling hardware single-precision FPU + `MPIE` + `MIE`).
   - `mtvec` (`CSR 0x305`) = `0x0000303B` (`base = 0x00003038`, Mode `3` = absolute 32-bit handler pointer table).
 - **Interrupt Controller & SysTick:** WCH **PFIC** at `0xE000E000` and **QingKe V4 64-bit `STK` (SysTick)** at `0xE000F000` (distinct from ARM Cortex-M's `0xE000E010`), plus factory die-temperature calibration `TS_CAL` at `0x1FFFF720` and 96-bit unique ID `U_ID` at `0x1FFFF7E8..0x1FFFF7F3`.
@@ -65,7 +65,7 @@ All 22 active pins fit within the 48-pin **`CH32V303CBT6`** (`LQFP48` / `CBU6` `
 | **`PA3`** | `AIN` (Analog) | **`ADC1_IN3`** (Rank 1, `28.5` cyc) | In (Analog) | **Phase A Current Shunt (`Ia`)** — sampled simultaneously with `PA2` (`ADC1` Ranks 2 & 3 sample internal `TempSensor` ch `16` and `Vrefint` ch `17`) |
 | **`PA4`** | `Out_PP` (`50 MHz`, idle `HIGH`) | Software CS (`GPIOA->BCR/BSHR`) | Out | **`SPI1_NSS` (Encoder Chip Select, Active-LOW)** |
 | **`PA5`** | `AF_PP` (`50 MHz`) | **`SPI1_SCK`** (`PCLK2 / 16 = 9.0 MHz`) | Out | **Magnetic Encoder SPI Clock** |
-| **`PA6`** | `IN_FLOATING` | **`SPI1_MISO`** | In | **Magnetic Encoder SPI Data Out (`MISO`)** |
+| **`PA6`** | `IPU` (Pull-Up) | **`SPI1_MISO`** | In | **Magnetic Encoder SPI Data Out (`MISO`)** |
 | **`PA7`** | `AF_PP` (`50 MHz`) | **`SPI1_MOSI`** | Out | **Magnetic Encoder SPI Data In (`MOSI`)** |
 | **`PA8`** | `AF_PP` (`50 MHz`) | **`TIM1_CH1`** (`28.571 kHz` Center-Aligned) | Out | **H-Bridge PWM 1 (Phase A+)** — 4-PWM full-bridge input (`ARR = 2520`, `PSC = 0`) |
 | **`PA9`** | `AF_PP` (`50 MHz`) | **`TIM1_CH2`** (`28.571 kHz` Center-Aligned) | Out | **H-Bridge PWM 2 (Phase A-)** |
@@ -74,12 +74,12 @@ All 22 active pins fit within the 48-pin **`CH32V303CBT6`** (`LQFP48` / `CBU6` `
 | **`PA13`** | Default Debug (`SDI`) | **WCH 2-Wire `SWDIO`** *(not remapped)* | Bi-dir | **WCH-LinkE 2-Wire SDI Debug / Programming Data** (left active in firmware!) |
 | **`PA14`** | Default Debug (`SDI`) | **WCH 2-Wire `SWCLK`** *(not remapped)* | In | **WCH-LinkE 2-Wire SDI Debug / Programming Clock** |
 | **`PB3`** | `Out_PP` (boot `LOW`; temp `IN` on `0x0e`) | Software GPIO | Bi-dir | **`STALL / FAULT` Endstop Output** to mainboard (`PB11`/`PB12`/`PB13`/`PA10`/`nozzle:PB12`); briefly switched to input during `0x0e 0x01` wake |
-| **`PB4`** | `IPD` / `IN_FLOATING` | **`TIM3_CH1`** (`GPIO_PartialRemap_TIM3`) | In | **`STEP` Pulse Input** — clocks `TIM3->CNT` directly in hardware (`0` CPU interrupts per step!) + `2 × STEP` wake address strap |
-| **`PB5`** | `IN_FLOATING` | Polled in `TIM1_UP` ISR (`k2foc-fw`) / `main()` (`stock`) | In | **Hardware `~ENABLE` (`~EN`) Input (Active-LOW)** — `0` = energized (latches current encoder angle as zero tracking error on `1 → 0` edge), `1` = bridges disabled/coasting (`k2foc-fw` forces `PB9 = LOW` inside the `28.571 kHz` `TIM1_UP` ISR within `≤ 35 µs`) |
-| **`PB8`** | `IN_FLOATING` | **`EXTI8` (`EXTI9_5_IRQn`, `mtvec[39]`)** | In | **`DIR` Direction Input** — edge ISR flips `TIM3->CTLR1.DIR` (`Up` vs. `Down` hardware pulse counting) + `1 × DIR` wake address strap |
+| **`PB4`** | `IPU` (Pull-Up) | **`TIM3_CH1`** (`GPIO_PartialRemap_TIM3`) | In | **`STEP` Pulse Input** — clocks `TIM3->CNT` directly in hardware (`0` CPU interrupts per step!) + `2 × STEP` wake address strap |
+| **`PB5`** | `IPU` (Pull-Up, fail-safe OFF) | Polled in `TIM1_UP` ISR (`k2foc-fw`) / `main()` (`stock`) | In | **Hardware `~ENABLE` (`~EN`) Input (Active-LOW)** — `0` = energized (latches current encoder angle as zero tracking error on `1 → 0` edge), `1` = bridges disabled/coasting (`IPU` ensures open/unplugged harness defaults safely to `HIGH` = OFF; `k2foc-fw` forces `PB9 = LOW` inside the `28.571 kHz` `TIM1_UP` ISR within `≤ 35 µs`) |
+| **`PB8`** | `IPU` (Pull-Up) | **`EXTI8` (`EXTI9_5_IRQn`, `mtvec[39]`)** | In | **`DIR` Direction Input** — edge ISR sets `TIM3->CTLR1.DIR` (`PB8 == HIGH` counts **UP** `DIR = 0` when `motion_dir > 0`, `PB8 == LOW` counts **DOWN** `DIR = 1`) + `1 × DIR` wake address strap |
 | **`PB9`** | `Out_PP` (`50 MHz`) | Software GPIO | Out | **H-Bridge Gate-Driver `ENABLE / ~SLEEP` Output** (`1` = power stage active, `0` = power stage disabled) |
-| **`PB10`** | `AF_PP` (`50 MHz`) | **`USART3_TX`** (`DMA1_Channel2`) | Out | **RS485 `230,400` 8N1 Transmit** (256-byte ping-pong DMA TX buffer) |
-| **`PB11`** | `IN_FLOATING` | **`USART3_RX`** (`DMA1_Channel3` + `IDLE`) | In | **RS485 `230,400` 8N1 Receive** (stock: `100 B` non-circular DMA; `k2foc-fw`: **`256 B` circular DMA ring**) |
+| **`PB10`** | `AF_PP` (`50 MHz`) | **`USART3_TX`** (`DMA1_Channel2`) | Out | **RS485 `230,400` 8N1 Transmit** (receiver `RE` disabled during TX with half-duplex turnaround guard) |
+| **`PB11`** | `IPU` (Pull-Up) | **`USART3_RX`** (`DMA1_Channel3` + `IDLE`) | In | **RS485 `230,400` 8N1 Receive** (stock: `100 B` non-circular DMA; `k2foc-fw`: **`256 B` circular DMA ring**) |
 | **`PC13`** | `Out_PP` | Software GPIO | Out | **Onboard Status Heartbeat LED** |
 | **`PD0` / `PD1`** | Crystal Oscillator | **`OSC_IN` / `OSC_OUT`** | Analog | **`12.000 MHz` External `HSE` Crystal** (`PLL = HSE × 12 = 144 MHz`, `PCLK2 = 144 MHz`, `PCLK1 = 72 MHz`, `ADCCLK = PCLK2 / 8 = 18 MHz`) |
 
@@ -94,11 +94,11 @@ With `step_subdivision = 16` (`200 × 16 = 3,200` microsteps/rev) and `singletur
 
 ### 4-PWM Power Stage & Current/Voltage Conversion
 - **PWM Timer (`TIM1`):** Center-Aligned Mode 1 (`TIM_CounterMode_CenterAligned1`), `pwm_period_s = 35 µs` (**`28.571 kHz`** PWM carrier, `ARR = 0.5 × 35 µs × 144 MHz = 2,520`, `PSC = 0`).
-- **4-PWM Modulation (`PA8..PA11`):** Drives four half-bridge logic inputs (`TIM1_CH1..CH4`) into dual H-bridge pre-drivers/ICs with internal shoot-through protection (modeled in feedforward compensation with `mos_Ron = 0.20 Ω`, `mos_deadtime = 250 ns`, `mos_rise_fall_time = 150 ns`, `mos_max_peak_current = 6.0 A`, `mos_max_continuous_current = 4.0 A`).
+- **4-PWM Modulation (`PA8..PA11`):** Drives four half-bridge logic inputs (`TIM1_CH1..CH4`) using **unipolar slow-decay clamping (`[ARR, ARR - |d|]` / `[ARR - |d|, ARR]`, neutral `[2520, 2520, 2520, 2520]`)** into dual H-bridge pre-drivers/ICs so `TIM1` valley (`CNT = 0`) holds `(1, 1)` across the full low-side shunt ADC sampling window with zero `(0, 0)` High-Z crossover distortion.
 - **Synchronized Dual-ADC Sampling (`TIM1_TRGO = Update` → `TIM1_UP_IRQn`):**
-  - At startup (with PWM outputs at 50% / zero phase current), the firmware averages raw 12-bit ADC samples on `PA3` (`ADC1_IN3`) and `PA2` (`ADC2_IN2`) to record zero-current midpoint offsets `(offset_a, offset_b)` (~`2048` counts).
-  - Phase currents in Amperes:
-    $$I_A = \text{dir} \cdot \frac{(\text{ADC1\_IN3} - \text{offset}_A) \cdot 3.3\text{ V}}{4096 \cdot R_{\text{shunt}} \cdot 20.0}, \qquad I_B = \text{dir} \cdot \text{phase\_inv} \cdot \frac{(\text{ADC2\_IN2} - \text{offset}_B) \cdot 3.3\text{ V}}{4096 \cdot R_{\text{shunt}} \cdot 20.0}$$
+  - At startup (with `PB9 = LOW` and neutral PWM / zero phase current), the firmware averages raw 12-bit ADC samples on `PA3` (`ADC1_IN3`) and `PA2` (`ADC2_IN2`), validating that both zero-current midpoints sit strictly within `1900..=2196` LSB (`1.53..1.77 V`) with `<= 96` LSB peak-to-peak ripple before arming.
+  - **Inverted PCB Shunt Sense Polarity (`(offset - raw)`, independent of `motion_dir`):** On the `C30` PCB, positive motor winding current drives the `20.0 V/V` current-sense op-amp *below* its `1.65 V` midpoint (`cs->sign = -1` unconditionally, while `phase_order_invert` `0x0A` flips Phase B in Inverse Park):
+    $$I_A = \frac{(\text{offset}_A - \text{ADC1\_IN3}) \cdot 3.3\text{ V}}{4096 \cdot R_{\text{shunt}} \cdot 20.0}, \qquad I_B = \frac{(\text{offset}_B - \text{ADC2\_IN2}) \cdot 3.3\text{ V}}{4096 \cdot R_{\text{shunt}} \cdot 20.0}$$
     giving **`0.8057 mA / LSB`** (`±1.65 A` around a `1.65 V` midpoint for low-noise CoreXY/Z microstepping, where typical motion/stall currents are `0.05–0.70 A`) on `50 mΩ` `021/023` boards, and **`2.014 mA / LSB`** (`±4.125 A` around a `1.65 V` midpoint for `2.5 A` high-torque extrusion peaks) on `20 mΩ` `022` extruder boards. Both `amp_gain` (`0x1c`) and `R_shunt` (`0x1e`) can be queried live over RS485 via opcode `0x06`.
   - DC supply bus voltage on `PA1` (`ADC2_IN1`):
     $$V_{\text{bus}} = \text{ADC2\_IN1} \cdot \frac{3.3\text{ V}}{4096} \cdot 11.234 \quad (\approx 9.050\text{ mV / LSB}, \text{ max } 37.07\text{ V})$$
@@ -144,7 +144,7 @@ The `CH32V303` physical flash (`0x0800_0000`, zero-wait I-Code aliased at `0x000
 | Flash Address (I-Code Alias) | Size | Contents & Porting Rules |
 | :--- | :--- | :--- |
 | `0x0800_0000 .. 0x0800_2FFF` (`0x0000..0x2FFF`) | **`12 KiB`** | **Factory Bootloader** — on `021/023` axis boards (`mcu_util_485`, `230,400` 8N1), listens at `0xFD` (`0xA1` UID read → `0xA0` DFU addr assign) and speaks `opcode 0xF0` IAP (`[0x00]` version, `[0x03]` sector size, `[0x01]` update req, raw `u32` len, raw chunks → `0x75`/`0x20`, `[0x02]` start app; `0x06` private flash erase is CFS-only and never sent to motors); on `022` extruder boards (`mcu_util`, `115,200` 8N1 via `nozzle_mcu` `0x04FB` bootloader transparent bridge), streams `1,024 B` sectors + `~sum`. **Preserve untouched** so stock `mot*_C30-*.bin` can always be restored. |
-| `0x0800_3000 .. 0x0802_27FF` (`0x3000..0x227FF`) | **`126 KiB` ceiling** (`k2foc-fw` caps at `120 KiB` = `0x0802_0FFF`) | **Application Firmware** (stock `mot2_002_081` is `113.7 KiB`; pure-Rust `k2foc-fw` is **`37.16 KiB`**, ending at `0x0800_C4A8` with a **`89.84 KiB` guard band** below `0x0802_2C00`). Entry `+0x000` is `.option norvc` `jal x0, _reset` + `12 × nop` + `ebreak`; `+0x038` (`0x3038`) is the `114`-entry Mode-3 `mtvec` table; `+0x200` (`0x3200`) holds the `18`-byte `#pragma pack(1)` image header (**no cryptographic signature**). |
+| `0x0800_3000 .. 0x0802_27FF` (`0x3000..0x227FF`) | **`126 KiB` ceiling** (`k2foc-fw` caps at `120 KiB` = `0x0802_0FFF`) | **Application Firmware** (stock `mot2_002_081` is `113.7 KiB`; pure-Rust `k2foc-fw` is **`36.98 KiB`**, ending at `0x0800_C3F0` with a **`90.02 KiB` guard band** below `0x0802_2C00`). Entry `+0x000` is `.option norvc` `jal x0, _reset` + `12 × nop` + `ebreak`; `+0x038` (`0x3038`) is the `114`-entry Mode-3 `mtvec` table; `+0x200` (`0x3200`) holds the `18`-byte `#pragma pack(1)` image header (**no cryptographic signature**). |
 | `0x0802_2B00 .. 0x0802_2BFF` (`0x22B00..0x22BFF`) | **`256 B`** *(top quarter of `1 KiB` erase page `0x0802_2800`)* | **Factory Production Identity Block** — `+0x00` `u16` magic `0x5A5A`, `+0x0C..+0x14` `8-byte` `dev_uuid` (returned by `opcode 0x12`), `+0x8E` `u16` byte-sum over `[0x00..0x8E)`. **Never extend application images past `0x0802_2800`**; on fresh bench chips without `0x5A5A`, `k2foc-fw` deterministically folds the `96-bit` silicon `U_ID` at `0x1FFF_F7E8..0x1FFF_F7F3`. |
 | `0x0802_2C00 .. 0x0802_2FFF` (`0x22C00..0x22FFF`) | **`1 KiB`** (`262 B` across `77` packed params) | **Factory Calibration & Persisted Parameters Page** (`flash_param_version = 0x024B`). Read-only in `k2foc-fw` (`opcode 0x07` rejected; zero Flash unlock/erase/write instructions compiled in). |
 
@@ -153,18 +153,21 @@ The `CH32V303` physical flash (`0x0800_0000`, zero-wait I-Code aliased at `0x000
 - **`+0x20C .. +0x20E` (`u16` LE):** MSB-first **`CRC-16/BUYPASS`** (`poly = 0x8005`, `init = 0x0000`, non-reflected, `xorout = 0x0000`) computed over the full `.bin` image with all 6 bytes **`[+0x20C .. +0x212)` (`app_crc16` + `app_len`) zeroed** — verified 100% across all 26 stock Creality OTA `.bin` images and stamped post-`objcopy` by [`tools/motor/k2foc_image.py`](../tools/motor/k2foc_image.py).
 - **`+0x20E .. +0x212` (`u32` LE, unaligned `#pragma pack(1)`):** Exact `.bin` byte length (`mcu_util_485` / `mcu_util` streams `.bin` files verbatim).
 - **`+0x212 .. +0x220` (`14 B`):** Zero padding before executable `.text` resumes at `+0x220` (`0x0000_3220`).
-- **Flash-Free `opcode 0x0B` Bootloader Re-Entry & Brick-Proof `IWDG` Guard:** When stationary (`PB9` off or `|spd| <= 0.5 rad/s`), `opcode 0x0B` disables `PB9` and neutralizes `TIM1`, writes `0x8567` (`u16`) to SRAM **`0x2000_1EC0`** (without touching Flash), and starts the independent watchdog (`IWDG->CTLR = 0xCCCC`) so the `12 KiB` factory bootloader stays in DFU mode across reset. In addition, `k2foc-fw` keeps `0x2000_1EC0 = 0x8567` with a `2.0 s` `IWDG` armed across boot until both `28.571 kHz` `TIM1_UP` ISR ticks (`>= 256`) and valid host RS485 traffic (`rx_frames_ok >= 1`) are confirmed, and both `_k2foc_fault_trap` and `#[panic_handler]` stamp `0x8567` + trigger `IWDG` reset for automatic DFU recovery. `k2foc-fw/memory.x` places `.data`/`.bss` at `0x2000_2000..0x2000_8000` so `0x2000_1EC0` is strictly isolated.
+- **Flash-Free `opcode 0x0B` (`00 0b 00`) Bootloader Re-Entry, `45 s` Comms-Deadman & `PE12` Hardware Power Kill:** When stationary (`PB9` off or `|spd| <= 0.5 rad/s`), unicast `opcode 0x0B` with sub-byte `0x00` (`00 0b 00`; CFS broadcast `0xFF [0x00, 0x0B, 0x01]` is ignored) disables `PB9` and `TIM1.MOE`, writes `0x8567` (`u16`) to SRAM **`0x2000_1EC0`** (without touching Flash), waits for `IWDG_STATR` (`PVU|RVU == 0`), and forces a fast `~6.4 ms` `IWDG` reset (`PR=0, RLR=1`) into the `12 KiB` factory bootloader. In addition:
+  1. `k2foc-fw` keeps `0x2000_1EC0 = 0x8567` armed across boot until `>= 256` `TIM1_UP` ticks, `>= 1` valid **unicast** RS485 request, and `>= 1` transmitted RS485 reply are confirmed — and if bilateral unicast comms do not succeed within **`45.0 s`** of boot (`BOOT_COMMS_DEADMAN_TICKS = 1,285,714`), `k2foc-fw` automatically falls back into the factory DFU bootloader so a bus/protocol regression can never strand an in-printer MCU without SWD.
+  2. Both `_k2foc_fault_trap` (including unused Mode-3 vector slot `#14`) and `#[panic_handler]` immediately cut `PB9`/`TIM1`, stamp `0x8567`, and trigger `IWDG` reset into DFU. `k2foc-fw/memory.x` restricts `.data`/`.bss`/stack to `0x2000_2000..0x2000_5000` (`12 KiB` slice inside the `20 KiB` zero-wait SRAM configuration) so `0x2000_1EC0` is strictly isolated.
+  3. On the K2 Plus host SoC (Allwinner `T113-S4`), **`PE12` (`Linux sysfs GPIO 140`, active-LOW: `0` = `24 V` ON, `1` = `24 V` OFF)** switches downstream MCU `24 V` power (`mcu0`, `noz0`, and `022`), providing both a `< 1 ms` software emergency power kill over SSH and repeatable cold-boot entry into `noz0` (`/dev/ttyS3` `115,200`) + `022`'s `mcu_util` (`0x04FB` transparent) bootloader window without opening the printer.
 
 ### Exact `0x0802_2C00` (`key = 0x024B`) Factory Calibration Byte Offsets
 Verified against all 77 `FlashManager::RegisterParam` registrations:
 - **`+0x000` (`ID 0x00`, `u16`):** `flash_param_version = 0x024B` (`587`)
 - **`+0x002` (`ID 0x01`, `u16`):** `boot_key = 0x5B25`
-- **`+0x018` (`ID 0x09`, `f32`):** **`elec_offset` stored in electrical degrees (`0..360°`)** — multiply by $\pi / 180$ for radians!
+- **`+0x018` (`ID 0x09`, `f32`):** **`elec_offset` stored in `15-bit` `MT6826S` encoder counts per electrical cycle (`0 .. 655.36`, where `32768 / 50 = 655.36` counts = $2\pi$ electrical radians — NOT degrees!)** — multiply by $50 \cdot 2\pi / 32768 \approx 0.009587380\text{ rad/count}$! (Values above `360.0` such as `+482.09` and `+458.28` occur routinely on live K2 Plus axes because the range is `[0, 655.36)` counts.)
 - **`+0x01C` (`ID 0x0A`, `i16`):** `phase_order_invert` (`0` = normal, `1` = inverted)
 - **`+0x02E` (`ID 0x15`, `f32`):** `motion_dir` (`+1.0` or `-1.0`)
 - **`+0x036` (`ID 0x19`, `f32`):** `elec_offset_err_deg`
 - **`+0x03E` (`ID 0x1C`, `f32`):** `driver_board_amp_gain` (`20.0 V/V`)
-- **`+0x042` (`ID 0x1E`, `f32`):** **`driver_board_R_of_current_sample_ohm`** (`0.05 Ω` on `021/023` NEMA17 vs. `0.02 Ω` on `022` extruder — checked by `k2foc-fw` *before* energizing coils, followed by a startup `256`-tick low-voltage $u_d / i_d$ phase-resistance gate!)
+- **`+0x042` (`ID 0x1E`, `f32`):** **`driver_board_R_of_current_sample_ohm`** (`0.05 Ω` on `021/023` NEMA17 vs. `0.02 Ω` on `022` extruder — checked by `k2foc-fw` *before* energizing coils, followed on first `PB5 = LOW` enable by a deadtime-safe `256`-tick `0.75 V` / `1.00 V` signed $u_d / i_d$ phase-resistance gate and `<= 4.5 V` positive-work probation clamp!)
 - **`+0x100` (`ID 0xE1`, `u16`):** `flash_checksum` (`u16` wrapping sum of all `u16` halfwords across `[0x000..0x106)` excluding `+0x100`).
 
 ### Stock `mot2_002_081` Cooperative Main-Loop `PB5 ~EN` Hazard (Fixed in `k2foc-fw`)
@@ -182,17 +185,18 @@ Stock `mot2_002_081` polls hardware `PB5` (`~EN`), `zazen` idle current foldback
 # Cross-compile, stamp +0x200 headers, and verify ELF/binary invariants for both 023 (50 mOhm) & 022 (20 mOhm):
 nix build '.?submodules=1#k2foc-fw'
 ls -lh result/share/k2foc/
-# -> k2foc-023-axis.bin (36.02 KiB, tag=k2foc_03_023) + k2foc_023_axis.elf
-# -> k2foc-022-extruder.bin (36.02 KiB, tag=k2foc_03_022) + k2foc_022_extruder.elf
+# -> k2foc-023-axis.bin (36.98 KiB, tag=k2foc_03_023) + k2foc_023_axis.elf
+# -> k2foc-022-extruder.bin (36.98 KiB, tag=k2foc_03_022) + k2foc_022_extruder.elf
 
-# Inspect header CRC-16, Mode-3 vector handlers, and guard band below 0x0802_2B00 / 0x0802_2C00:
-python3 tools/motor/k2foc_image.py inspect result/share/k2foc/k2foc-023-axis.bin --require-stamped
+# Inspect header CRC-16, Mode-3 vector handlers, variant tag, and guard band below 0x0802_2B00 / 0x0802_2C00:
+python3 tools/motor/k2foc_image.py inspect result/share/k2foc/k2foc-023-axis.bin --expected-variant 023 --require-stamped
+python3 tools/motor/k2foc_image.py inspect result/share/k2foc/k2foc-022-extruder.bin --expected-variant 022 --require-stamped
 
-# Generate a dry-run RS485 0xF7 DFU frame plan for detached bench bring-up:
-python3 tools/motor/k2foc_image.py bench-dfu-plan result/share/k2foc/k2foc-023-axis.bin --addr 0x81
+# Generate a dry-run RS485 0xF7 / nozzle_mcu 0x04FB DFU plan:
+python3 tools/motor/k2foc_image.py bench-dfu-plan result/share/k2foc/k2foc-023-axis.bin --addr 0x81 --expected-variant 023
 ```
 
-### Bench Bring-Up Safety Checklist
-1. **Start on a spare detached motor with a current-limited `24 V` bench PSU (`≤ 0.50 A` initial limit)** connected via a **WCH-LinkE** (`3V3`, `GND`, `PA13/SWDIO`, `PA14/SWCLK`) and an isolated USB-RS485 adapter. **Never flash in-printer gantry/extruder motors until detached bench validation completes.**
-2. **Back up full flash (`0x0800_0000 .. 0x0803_FFFF`, especially bootloader `0x0000..0x2FFF`, identity `0x22B00..0x22BFF`, and calibration `0x22C00..0x22FFF`)** via `wlink dump` before flashing anything; if Readout Protection (`RDP`) is active on a given batch, record `elec_offset` (`0x09`) and `phase_order_invert` (`0x0a`) over RS485 (`MOTOR_SYS_PARAM DATA=2`) **before** unlocking flash, as unlocking `RDP` mass-erases `0x0800_0000` and `0x0802_2C00` (the encoder's internal `MT6826S`/`MT6835` EEPROM LUT survives MCU mass-erase untouched!).
-3. **Verify `R_shunt` (`50 mΩ` `k2foc-023-axis.bin` on NEMA17 vs. `20 mΩ` `k2foc-022-extruder.bin` on pancake extruder)**, confirm `ERR_BIT_SHUNT_MISMATCH` (`bit 12`) stays `0`, verify `PB9` drops within `35 µs` whenever `PB5` (`~EN`) goes high, and capture a `512`-sample `opcode 0x17` trace (`FOC_TRACE_ARM` / `FOC_TRACE_READ`) before raising the PSU current limit.
+### Bench & No-Bench In-Printer Bring-Up Safety Checklist
+1. **Choose `Stage 3A` (Detached Bench) or `Stage 3B` (No-Bench In-Printer Gate) in [MOTOR-FOC-COMMISSIONING.md](MOTOR-FOC-COMMISSIONING.md):** When a spare detached motor + `0.50 A` `24 V` bench PSU + `WCH-LinkE` (`3V3`, `GND`, `PA13/SWDIO`, `PA14/SWCLK`) are available, validate on the bench first (`Stage 3A`). When deploying directly inside an assembled K2 Plus (`Stage 3B`), pass the `>= 98%`-coverage `SimFocHardwareRig` SIL suite and `verify-ch32v303-fw.py` gate, prepare host `PE12` (`GPIO 140`) `< 1 ms` `24 V` power kill, and follow the two-phase **passive `PB5 = HIGH` `0x0B 0x00` DFU rollback proof → `<= 4.5 V` probation-clamped enable** sequence starting on the unloaded extruder `E` (`Stage 4`).
+2. **Archive factory calibration (`0x09` `MT6826S` counts `0..655.36`, `0x0a`, `0x15`, `0x19`, `0x1c`, `0x1e`, `0x12` `dev_uuid`) and stock `.bin` images before any DFU:** If using SWD on a detached bench board (`wlink dump`), note that unlocking Readout Protection (`RDP`) mass-erases `0x0800_0000` and `0x0802_2C00` (whereas the `MT6826S`/`MT6835` encoder's internal EEPROM LUT survives untouched)—always record RS485 parameters first and prefer the non-destructive `0x0B 0x00` factory bootloader DFU path.
+3. **Verify `R_shunt` (`50 mΩ` `k2foc-023-axis.bin` on NEMA17 vs. `20 mΩ` `k2foc-022-extruder.bin` on pancake extruder)**, confirm `ERR_BIT_CAL_INVALID`, `ERR_BIT_ADC_FAULT`, and `ERR_BIT_SHUNT_MISMATCH` stay `0`, confirm `PB9` drops within `<= 35 µs` whenever `PB5` (`~EN`) goes high (`M84`), and capture a `512`-sample `opcode 0x17` trace (`FOC_TRACE_ARM` / `FOC_TRACE_READ`) on each commissioned axis.

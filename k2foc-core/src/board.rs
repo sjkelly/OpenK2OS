@@ -21,6 +21,13 @@ pub const OUTER_LOOP_DT_S: f32 = 140.0e-6;
 pub const STEPPER_POLE_PAIRS: u8 = 50;
 /// MagnTek `MT6826S` / `MT6835` SPI `15-bit` (`0..32,767`) mechanical counts per revolution.
 pub const ENCODER_COUNTS_PER_REV: u32 = 32_768;
+/// `MT6826S` encoder counts per electrical cycle (`32768 / 50 = 655.36`, stock `g_app->0x11c`).
+pub const ENCODER_COUNTS_PER_ELEC_PERIOD: f32 =
+    (ENCODER_COUNTS_PER_REV as f32) / (STEPPER_POLE_PAIRS as f32);
+/// Electrical radians per `MT6826S` `15-bit` encoder count (`50 * 2\pi / 32768 = 0.009587380`,
+/// verified in stock `g_app::Start` `0x0f4f4..0x0f54c` & `GetElecAngleRad` `0x0beea..0x0bf14`).
+pub const ELEC_RAD_PER_ENCODER_COUNT: f32 =
+    ((STEPPER_POLE_PAIRS as f32) * TAU) / (ENCODER_COUNTS_PER_REV as f32);
 /// `TIM3` `16×` microstepping counts per mechanical revolution (`200 * 16 = 3,200`).
 pub const STEP_PULSES_PER_REV: i32 = 3_200;
 
@@ -71,8 +78,11 @@ pub struct BoardSpec {
     pub default_leso_wd: f32,
     pub default_leso_b0k: f32,
     pub overspeed_limit_rad_s: f32,
+    pub overspeed_trip_s: f32,
+    pub cont_oc_trip_s: f32,
     pub track_err_limit_rad: f32,
     pub track_err_trip_s: f32,
+    pub zazen_trigger_s: f32,
     pub min_vbus_v: f32,
     pub max_mcu_temp_c: f32,
 }
@@ -107,8 +117,11 @@ impl BoardSpec {
         default_leso_wd: 400.0,
         default_leso_b0k: 1.0,
         overspeed_limit_rad_s: 314.16,
+        overspeed_trip_s: 0.10,
+        cont_oc_trip_s: 1.0,
         track_err_limit_rad: 0.30,
         track_err_trip_s: 0.10,
+        zazen_trigger_s: 1.0,
         min_vbus_v: 20.0,
         max_mcu_temp_c: 115.0,
     };
@@ -142,8 +155,11 @@ impl BoardSpec {
         default_leso_wd: 400.0,
         default_leso_b0k: 1.0,
         overspeed_limit_rad_s: 104.72,
+        overspeed_trip_s: 0.10,
+        cont_oc_trip_s: 6.0, // Matches live K2 Plus `022` `0xB5 = 6.0 s` high-flow peak allowance
         track_err_limit_rad: 999.0, // Disabled on extruder so nozzle clogs skip safely instead of latching offline
         track_err_trip_s: 1.0,
+        zazen_trigger_s: 1.0,
         min_vbus_v: 20.0,
         max_mcu_temp_c: 115.0,
     };
@@ -163,15 +179,19 @@ impl BoardSpec {
     }
 
     /// Convert raw 12-bit `ADC1_IN3` / `ADC2_IN2` sample into phase current (`A`).
+    ///
+    /// Verified in stock `mot0_023`/`mot0_022` (`CurrentSensor::Init` `0x06786`/`0x067f6` &
+    /// `ReadIa`/`ReadIb` `0x05eca..0x05f36`): `C30` shunt op-amps invert current polarity
+    /// (`cs->sign = -1` unconditionally; `+I` swings `PA3`/`PA2` below the `1.65 V` midpoint).
     #[inline(always)]
     pub fn adc_to_current_a(&self, raw_12b: u16, zero_offset_lsb: f32, sign: f32) -> f32 {
-        ((raw_12b as f32) - zero_offset_lsb) * self.current_a_per_lsb() * sign
+        (zero_offset_lsb - (raw_12b as f32)) * self.current_a_per_lsb() * sign
     }
 
     /// Inverse conversion (for `28.571 kHz` SIL dual-ADC quantization simulation).
     #[inline(always)]
     pub fn current_a_to_adc(&self, current_a: f32, zero_offset_lsb: f32, sign: f32) -> u16 {
-        let lsb = zero_offset_lsb + (current_a * sign) / self.current_a_per_lsb();
+        let lsb = zero_offset_lsb - (current_a * sign) / self.current_a_per_lsb();
         clamp_f32(lsb + 0.5, 0.0, 4095.0) as u16
     }
 
@@ -202,24 +222,34 @@ impl BoardSpec {
     }
 
     /// Startup hardware safety gate: before asserting full closed-loop torque, a gentle low-voltage
-    /// $d$-axis alignment pulse (`ud_probe` = `0.15 V` on `023` or `0.06 V` on `022`) measures
-    /// steady $i_d$. If a `50 mΩ` firmware build is accidentally booted on a `20 mΩ` extruder PCB
-    /// (or vice versa), apparent $R_{\text{app}} = u_d / i_d$ differs from nominal by **`6.4×`**!
-    /// Rejects any mismatch outside `[0.48×, 1.95×]` of expected loop resistance.
+    /// $d$-axis alignment pulse (`ud_probe` = `0.75 V` on `023` or `1.00 V` on `022`, well above the
+    /// `~0.18 V` `24 V` H-bridge deadtime threshold) measures signed steady $i_d$. If a `50 mΩ`
+    /// firmware build is accidentally booted on a `20 mΩ` extruder PCB (or vice versa), apparent
+    /// $R_{\text{app}} = u_d / i_d$ differs from nominal by **`> 5.0×`**!
+    /// Rejects any mismatch outside `[0.45×, 2.35×]` of expected loop resistance.
     pub fn verify_shunt_and_winding_resistance(
         &self,
         ud_probe_v: f32,
         measured_id_a: f32,
     ) -> Result<f32, ShuntCheckFault> {
+        if !ud_probe_v.is_finite() || !measured_id_a.is_finite() || ud_probe_v <= 0.0 {
+            return Err(ShuntCheckFault::ResistanceTooHighOrShuntMismatch);
+        }
         if abs_f32(measured_id_a) < 0.015 {
             return Err(ShuntCheckFault::PhaseOpenCircuit);
         }
-        let r_meas = abs_f32(ud_probe_v / measured_id_a);
+        // Signed check: `+ud_probe_v > 0` along `theta_e` MUST produce positive `+measured_id_a > 0`!
+        // Negative `measured_id_a` catches inverted current-sense polarity or `> 90 deg` `elec_offset` error
+        // BEFORE closed-loop PI can experience positive-feedback runaway on `24 V`!
+        if measured_id_a < 0.015 {
+            return Err(ShuntCheckFault::CurrentPolarityOrCommutationInverted);
+        }
+        let r_meas = ud_probe_v / measured_id_a;
         let r_exp = self.effective_loop_r_ohm();
-        if r_meas < 0.48 * r_exp {
+        if r_meas < 0.45 * r_exp {
             return Err(ShuntCheckFault::ResistanceTooLowOrShuntMismatch);
         }
-        if r_meas > 1.95 * r_exp {
+        if r_meas > 2.35 * r_exp {
             return Err(ShuntCheckFault::ResistanceTooHighOrShuntMismatch);
         }
         Ok(r_meas)
@@ -229,6 +259,7 @@ impl BoardSpec {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShuntCheckFault {
     PhaseOpenCircuit,
+    CurrentPolarityOrCommutationInverted,
     ResistanceTooLowOrShuntMismatch,
     ResistanceTooHighOrShuntMismatch,
 }
@@ -262,25 +293,51 @@ mod tests {
         assert!((axis.current_a_per_lsb() - 0.000_805_664).abs() < 1.0e-7);
         assert!((ext.current_a_per_lsb() - 0.002_014_16).abs() < 1.0e-7);
 
-        // True physical current on `023` under `0.15 V`: `I_true = 0.15 / (0.78 + 0.40) = 0.1271 A`
-        let i_true_023 = 0.15 / axis.effective_loop_r_ohm();
-        assert!(axis.verify_shunt_and_winding_resistance(0.15, i_true_023).is_ok());
+        // True physical current on `023` under `0.75 V`: `I_true = 0.75 / (0.78 + 0.40) = 0.6356 A`
+        let i_true_023 = 0.75 / axis.effective_loop_r_ohm();
+        assert!(axis.verify_shunt_and_winding_resistance(0.75, i_true_023).is_ok());
 
         // If `023` (`50 mΩ` scaling) runs on `022` hardware (`20 mΩ` shunts, `R_eff = 2.40 Ω`),
-        // true current is `0.15 / 2.40 = 0.0625 A`, which develops `0.0625 * 0.02 * 20 = 25 mV`,
-        // mis-decoded by `50 mΩ` scale as `0.025 A` -> `R_meas = 6.0 Ω` (`5.1x` > `1.95x`) -> REJECTED!
-        let misdecoded_on_022 = (0.15 / ext.effective_loop_r_ohm()) * (ext.r_shunt_ohm / axis.r_shunt_ohm);
+        // apparent resistance is `5.08x` nominal (`> 2.35x`) -> REJECTED!
+        let misdecoded_on_022 = (0.75 / ext.effective_loop_r_ohm()) * (ext.r_shunt_ohm / axis.r_shunt_ohm);
         assert_eq!(
-            axis.verify_shunt_and_winding_resistance(0.15, misdecoded_on_022),
+            axis.verify_shunt_and_winding_resistance(0.75, misdecoded_on_022),
             Err(ShuntCheckFault::ResistanceTooHighOrShuntMismatch)
         );
 
         // Conversely, `022` (`20 mΩ` scaling) booted on `023` hardware (`50 mΩ` shunts, `R_eff = 1.18 Ω`):
-        // mis-decoded current is `2.5x` HIGHER -> `R_meas = 0.47 Ω` (`0.20x` < `0.48x`) -> REJECTED!
-        let misdecoded_on_023 = (0.06 / axis.effective_loop_r_ohm()) * (axis.r_shunt_ohm / ext.r_shunt_ohm);
+        // mis-decoded current is `2.5x` HIGHER -> `R_meas = 0.47 Ω` (`0.20x` < `0.45x`) -> REJECTED!
+        let misdecoded_on_023 = (1.00 / axis.effective_loop_r_ohm()) * (axis.r_shunt_ohm / ext.r_shunt_ohm);
         assert_eq!(
-            ext.verify_shunt_and_winding_resistance(0.06, misdecoded_on_023),
+            ext.verify_shunt_and_winding_resistance(1.00, misdecoded_on_023),
             Err(ShuntCheckFault::ResistanceTooLowOrShuntMismatch)
         );
+
+        // Signed shunt-probe check catches 180-deg inverted current feedback or non-finite probe inputs!
+        assert_eq!(
+            ext.verify_shunt_and_winding_resistance(1.00, -0.025),
+            Err(ShuntCheckFault::CurrentPolarityOrCommutationInverted)
+        );
+        assert_eq!(
+            ext.verify_shunt_and_winding_resistance(-1.00, 0.025),
+            Err(ShuntCheckFault::ResistanceTooHighOrShuntMismatch)
+        );
+        assert_eq!(
+            ext.verify_shunt_and_winding_resistance(1.00, f32::NAN),
+            Err(ShuntCheckFault::ResistanceTooHighOrShuntMismatch)
+        );
+
+        // FactoryCalibration::validate checks key, finite offset, and +-15 deg alignment bound
+        let cal_ok = FactoryCalibration {
+            flash_key: FACTORY_CAL_FLASH_KEY,
+            elec_offset_rad: 223.69 * ELEC_RAD_PER_ENCODER_COUNT,
+            phase_order_invert: true,
+            elec_offset_err_deg: -0.25,
+            dev_uuid: [1, 2, 3, 4, 5, 6, 7, 8],
+        };
+        assert!(cal_ok.validate());
+        assert!(!(FactoryCalibration { flash_key: 0, ..cal_ok }).validate());
+        assert!(!(FactoryCalibration { elec_offset_rad: f32::NAN, ..cal_ok }).validate());
+        assert!(!(FactoryCalibration { elec_offset_err_deg: 22.0, ..cal_ok }).validate());
     }
 }

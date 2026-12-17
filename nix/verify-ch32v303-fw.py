@@ -13,8 +13,8 @@ APP_ICODE_BASE = 0x0000_3000
 APP_FLASH_BASE = 0x0800_3000
 MAX_APP_BYTES = 120 * 1024  # 0x0001_E000 -> ends <= 0x0802_1000 (< 0x0802_2B00 / 0x0802_2C00)
 MIN_RAM_ADDR = 0x2000_2000  # Keeps 0x2000_1EC0 bootloader SRAM boot_key isolated
-MAX_RAM_END = 0x2000_8000
-MAX_STATIC_RAM_BYTES = 12 * 1024  # Leaves >= 12 KiB stack headroom
+MAX_RAM_END = 0x2000_5000  # Matches stock mot0_023/mot0_022 20 KiB SRAM ceiling (sp = 0x2000_5000)
+MAX_STATIC_RAM_BYTES = 8 * 1024  # Leaves >= 4 KiB stack headroom below 0x2000_5000
 
 
 def run(cmd: list[str]) -> str:

@@ -2,14 +2,15 @@
  * - Preserves 12 KiB factory RS485 bootloader at 0x0800_0000..0x0800_2FFF (alias 0x0000_0000..0x0000_2FFF).
  * - Links application on QingKe V4F zero-wait I-Code alias 0x0000_3000..0x0002_0FFF (120 KiB max),
  *   leaving a 6.75 KiB guard band below 0x0802_2B00 (factory dev_uuid page) and 0x0802_2C00 (0x024B calibration page).
- * - Places application .data/.bss/stack in 0x2000_2000..0x2000_8000 (24 KiB), keeping 0x2000_1EC0
+ * - Places application .data/.bss/stack in 0x2000_2000..0x2000_5000 (12 KiB, matching stock
+ *   `mot0_023`/`mot0_022` `sp = 0x2000_5000` 20 KiB SRAM ceiling), keeping 0x2000_1EC0
  *   (bootloader RAM handoff boot_key = 0x8567 / 0x5B25) completely isolated from .bss/.data zeroing.
  */
 
 MEMORY
 {
   FLASH (rx)  : ORIGIN = 0x00003000, LENGTH = 120K
-  RAM   (rwx) : ORIGIN = 0x20002000, LENGTH = 24K
+  RAM   (rwx) : ORIGIN = 0x20002000, LENGTH = 12K
 }
 
 ENTRY(_k2foc_entry)

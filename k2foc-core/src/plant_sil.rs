@@ -8,7 +8,7 @@ use crate::board::{
     BoardSpec, INNER_LOOP_DT_S, MCU_SYSCLK_HZ, STEPPER_POLE_PAIRS, STEP_PULSES_PER_REV,
     TIM1_PWM_ARR,
 };
-use crate::foc::{duties_4pwm_to_phase_voltages, FocController};
+use crate::foc::{duties_4pwm_to_phase_voltages_with_deadtime, FocController};
 use crate::math::{clamp_f32, sin_cos_f32};
 
 /// Physical 2-phase `50`-pole-pair hybrid stepper + dual H-bridge + `12-bit` dual-ADC + `15-bit`
@@ -33,6 +33,9 @@ pub struct StepperPlantTwin {
     pub mcu_temp_c: f32,
     pub adc_offset_a_lsb: f32,
     pub adc_offset_b_lsb: f32,
+    /// Physical `24 V` H-bridge shoot-through deadtime in `TIM1` (`144 MHz`) counts (`14` = `194 ns`
+    /// cycle pulse-width blanking, swallowing sub-deadtime `< 194 ns` duty pulses just like real silicon!).
+    pub deadtime_counts: u16,
 }
 
 impl StepperPlantTwin {
@@ -61,21 +64,34 @@ impl StepperPlantTwin {
             mcu_temp_c: 38.0,
             adc_offset_a_lsb: 2048.0,
             adc_offset_b_lsb: 2048.0,
+            deadtime_counts: 14,
         }
+    }
+
+    /// Read quantized `15-bit` (`0..32,767`) `MT6826S` SPI angle, decoded currents, and raw `12-bit`
+    /// `ADC1_IN3` / `ADC2_IN2` words + rail-saturation flag (`raw <= 24 || raw >= 4072`).
+    pub fn sample_sensors_with_raw(
+        &self,
+        controller_spec: &BoardSpec,
+    ) -> (u16, f32, f32, bool, u16, u16) {
+        let enc_15b = BoardSpec::mech_rad_to_encoder_15b(self.theta_mech_rad);
+        let b_sign = if self.true_phase_invert { -1.0 } else { 1.0 };
+        // True shunt amplifier voltages quantized by the `12-bit` `3.3 V` ADCs:
+        let raw_adc_a = self.spec.current_a_to_adc(self.ia_true_a, self.adc_offset_a_lsb, 1.0);
+        let raw_adc_b = self.spec.current_a_to_adc(self.ib_true_a, self.adc_offset_b_lsb, b_sign);
+        let adc_sat = !(25..4072).contains(&raw_adc_a) || !(25..4072).contains(&raw_adc_b);
+        // Decoded by the MCU firmware using `controller_spec`:
+        let ia_meas = controller_spec.adc_to_current_a(raw_adc_a, self.adc_offset_a_lsb, 1.0);
+        let ib_meas_raw = controller_spec.adc_to_current_a(raw_adc_b, self.adc_offset_b_lsb, 1.0);
+        (enc_15b, ia_meas, ib_meas_raw, adc_sat, raw_adc_a, raw_adc_b)
     }
 
     /// Read quantized `15-bit` (`0..32,767`) `MT6826S` SPI angle and `12-bit` (`0..4095`) `ADC1_IN3`/`ADC2_IN2`
     /// phase current samples (then decoded through `controller_spec`'s shunt scale so shunt-mismatch tests
     /// exercise the exact physical voltage divider path!).
     pub fn sample_sensors(&self, controller_spec: &BoardSpec) -> (u16, f32, f32) {
-        let enc_15b = BoardSpec::mech_rad_to_encoder_15b(self.theta_mech_rad);
-        let b_sign = if self.true_phase_invert { -1.0 } else { 1.0 };
-        // True shunt amplifier voltages quantized by the `12-bit` `3.3 V` ADCs:
-        let raw_adc_a = self.spec.current_a_to_adc(self.ia_true_a, self.adc_offset_a_lsb, 1.0);
-        let raw_adc_b = self.spec.current_a_to_adc(self.ib_true_a, self.adc_offset_b_lsb, b_sign);
-        // Decoded by the MCU firmware using `controller_spec`:
-        let ia_meas = controller_spec.adc_to_current_a(raw_adc_a, self.adc_offset_a_lsb, 1.0);
-        let ib_meas_raw = controller_spec.adc_to_current_a(raw_adc_b, self.adc_offset_b_lsb, 1.0);
+        let (enc_15b, ia_meas, ib_meas_raw, _, _, _) =
+            self.sample_sensors_with_raw(controller_spec);
         (enc_15b, ia_meas, ib_meas_raw)
     }
 
@@ -83,7 +99,12 @@ impl StepperPlantTwin {
     /// using 4 RK2 midpoint sub-steps (`dt_sub = 8.75 µs`, `114.285 kHz`).
     pub fn advance_pwm_period(&mut self, ccr_duties: [u16; 4], bridge_enabled: bool) {
         let (va_term, vb_term_pin) = if bridge_enabled {
-            duties_4pwm_to_phase_voltages(ccr_duties, self.vbus_v, TIM1_PWM_ARR)
+            duties_4pwm_to_phase_voltages_with_deadtime(
+                ccr_duties,
+                self.vbus_v,
+                TIM1_PWM_ARR,
+                self.deadtime_counts,
+            )
         } else {
             (0.0, 0.0)
         };
@@ -235,12 +256,14 @@ impl SilServoAxis {
     /// Execute one `35.0 µs` (`28.571 kHz`) tick when `self.step_total` and `self.latest_edge_cycles`
     /// have already been driven externally (e.g. directly from `k2chelper` `stepcompress` `queue_step` pulses!).
     pub fn tick_28k57_explicit_steps(&mut self, pb5_en_low: bool) {
-        let (enc_15b, ia_meas, ib_meas_raw) = self.plant.sample_sensors(&self.ctrl.spec);
-        let duties = self.ctrl.step_28k57(
+        let (enc_15b, ia_meas, ib_meas_raw, adc_sat, _, _) =
+            self.plant.sample_sensors_with_raw(&self.ctrl.spec);
+        let duties = self.ctrl.step_28k57_with_adc_sat(
             pb5_en_low,
             enc_15b,
             ia_meas,
             ib_meas_raw,
+            adc_sat,
             self.plant.vbus_v,
             self.plant.mcu_temp_c,
             self.step_total,
@@ -408,6 +431,17 @@ mod tests {
             peak_iq_a <= 0.88,
             "torque-clamped homing must bound contact current near 0.70A, got {peak_iq_a:.3}A"
         );
+        // Continue pressing briefly (`wm <= 0` bumper rebound) then retract gently off bumper + freewheel decay!
+        for _ in 0..20 {
+            home.tick_28k57_at_speed(true, 12.0);
+        }
+        for _ in 0..450 {
+            home.tick_28k57_at_speed(true, -4.0);
+        }
+        assert!(!home.ctrl.pb3_stall_asserted);
+        for _ in 0..40 {
+            home.tick_28k57_at_speed(false, 0.0);
+        }
 
         // 3. `022` (`20 mΩ`) Pancake extruder servo `zazen` idle soak (>1.05 s) & instant wake
         let mut ext = SilServoAxis::new(BoardSpec::EXTRUDER_PANCAKE_022, 0.55, true, 0.8e-5);
@@ -423,5 +457,6 @@ mod tests {
         }
         assert!(!ext.ctrl.zazen_active);
         assert_eq!(ext.ctrl.error_bits, 0);
+        let (_enc_s, _ia_s, _ib_s) = ext.plant.sample_sensors(&ext.ctrl.spec);
     }
 }
