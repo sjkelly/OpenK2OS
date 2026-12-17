@@ -1798,6 +1798,44 @@ pub struct BracketedTrackingSample {
     pub dt_bracket_ms: f64,
 }
 
+/// Compact Moonraker-friendly summary of the last `opcode 0x17` (`FOC_TRACE_READ`) capture.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FocTraceStatusEntry {
+    pub motor: String,
+    pub captured: usize,
+    pub decimation: u8,
+    pub sample_dt_us: f64,
+    pub rms_err_mrad: f64,
+    pub max_abs_err_mrad: f64,
+    pub rms_err_um: Option<f64>,
+    pub max_abs_err_um: Option<f64>,
+    pub peak_iq_a: f64,
+    pub peak_leso_z3_rad_s2: f64,
+    pub peak_v_util_pct: f64,
+    pub fwc_samples: usize,
+    pub zazen_samples: usize,
+}
+
+impl From<&bus_proto::TraceSummaryReport> for FocTraceStatusEntry {
+    fn from(r: &bus_proto::TraceSummaryReport) -> Self {
+        Self {
+            motor: r.motor.clone(),
+            captured: r.captured,
+            decimation: r.decimation,
+            sample_dt_us: r.sample_dt_us,
+            rms_err_mrad: r.rms_err_mrad,
+            max_abs_err_mrad: r.max_abs_err_mrad,
+            rms_err_um: r.rms_err_um,
+            max_abs_err_um: r.max_abs_err_um,
+            peak_iq_a: r.peak_iq_a,
+            peak_leso_z3_rad_s2: r.peak_leso_z3_rad_s2,
+            peak_v_util_pct: r.peak_v_util_pct,
+            fwc_samples: r.fwc_samples,
+            zazen_samples: r.zazen_samples,
+        }
+    }
+}
+
 /// Closed-loop FOC motor bus controller (`[k2_motor_bus]`).
 pub struct K2MotorBus {
     pub cfg: K2MotorBusConfig,
@@ -1814,6 +1852,7 @@ pub struct K2MotorBus {
     pub temps: BTreeMap<String, f64>,
     pub temp_sensors: BTreeMap<String, MotorMcuTempSensor>,
     pub last_telemetry: BTreeMap<String, MotorTelemetrySample>,
+    pub last_trace_summary: BTreeMap<String, FocTraceStatusEntry>,
     winding_cache: FxHashMap<String, MotorWindingParams>,
     temp_hot: FxHashMap<String, bool>,
     verified_sys_params: FxHashMap<(String, u8), f64>,
@@ -1855,6 +1894,7 @@ impl K2MotorBus {
             temps: BTreeMap::new(),
             temp_sensors,
             last_telemetry: BTreeMap::new(),
+            last_trace_summary: BTreeMap::new(),
             winding_cache: FxHashMap::default(),
             temp_hot: FxHashMap::default(),
             verified_sys_params: FxHashMap::default(),
@@ -2991,6 +3031,100 @@ impl K2MotorBus {
         Ok(sample)
     }
 
+    /// Arm the `k2foc-fw` `512`-sample (`4 KiB`) SRAM trace ring (`opcode 0x17`, `TRACE_SUB_ARM`).
+    pub fn arm_foc_trace_ring(
+        &mut self,
+        transport: &mut dyn MotorBusTransport,
+        name: &str,
+        decimation: u8,
+        trigger_on_motion: bool,
+    ) -> Result<u8, String> {
+        let decim = decimation.clamp(1, 32);
+        let req = [
+            0x00,
+            bus_proto::FUNC_TRACE_RING,
+            bus_proto::TRACE_SUB_ARM,
+            decim,
+            u8::from(trigger_on_motion),
+        ];
+        let (frame_opt, _) = self.motor_request(transport, name, &req, None, 0.2)?;
+        let Some(frame) = frame_opt else {
+            return Err(format!(
+                "motor {}: no reply to FOC_TRACE_ARM (opcode 0x17 requires k2foc-fw)",
+                name.to_ascii_uppercase()
+            ));
+        };
+        if frame.func != bus_proto::FUNC_TRACE_RING || frame.payload.first() != Some(&0x00) {
+            return Err(format!(
+                "motor {}: unexpected FOC_TRACE_ARM reply func=0x{:02x} payload={}",
+                name.to_ascii_uppercase(),
+                frame.func,
+                bus_proto::encode_hex(&frame.payload)
+            ));
+        }
+        Ok(frame.payload.get(1).copied().unwrap_or(decim).max(1))
+    }
+
+    /// Read up to `max_samples` (`1..=512`) from the `k2foc-fw` SRAM trace ring via DMA-safe
+    /// `<= 58 B` `TRACE_SUB_READ_CHUNK` frames (`6` samples per frame — works over `/dev/ttyS5`
+    /// and `nozzle_mcu` `e_transparent_send`).
+    pub fn read_foc_trace_ring(
+        &mut self,
+        transport: &mut dyn MotorBusTransport,
+        name: &str,
+        max_samples: usize,
+        mm_per_rev: f64,
+    ) -> Result<(bus_proto::TraceRingStatus, bus_proto::TraceSummaryReport), String> {
+        let lower = name.trim().to_ascii_lowercase();
+        let status_req = [
+            0x00,
+            bus_proto::FUNC_TRACE_RING,
+            bus_proto::TRACE_SUB_STATUS,
+        ];
+        let (st_frame_opt, _) = self.motor_request(transport, &lower, &status_req, None, 0.2)?;
+        let Some(st_frame) = st_frame_opt else {
+            return Err(format!(
+                "motor {}: no reply to FOC_TRACE_READ status (opcode 0x17 requires k2foc-fw)",
+                lower.to_ascii_uppercase()
+            ));
+        };
+        let status = bus_proto::decode_trace_status(&st_frame)?;
+        let target = (status.captured as usize).min(max_samples.clamp(1, 512));
+        let mut samples = Vec::with_capacity(target);
+        let mut decimation = 1u8;
+        let mut idx = 0usize;
+        while idx < target {
+            let want = (target - idx).min(bus_proto::TRACE_MAX_SAMPLES_PER_CHUNK) as u8;
+            let idx_le = (idx as u16).to_le_bytes();
+            let chunk_req = [
+                0x00,
+                bus_proto::FUNC_TRACE_RING,
+                bus_proto::TRACE_SUB_READ_CHUNK,
+                idx_le[0],
+                idx_le[1],
+                want,
+            ];
+            let (chunk_opt, _) = self.motor_request(transport, &lower, &chunk_req, None, 0.2)?;
+            let Some(chunk_frame) = chunk_opt else {
+                return Err(format!(
+                    "motor {}: trace chunk read timed out at sample {idx}/{target}",
+                    lower.to_ascii_uppercase()
+                ));
+            };
+            let decoded = bus_proto::decode_trace_chunk(&chunk_frame)?;
+            decimation = decoded.decimation.max(1);
+            if decoded.samples.is_empty() {
+                break;
+            }
+            idx += decoded.samples.len();
+            samples.extend(decoded.samples);
+        }
+        let report = bus_proto::summarize_trace_samples(&lower, decimation, mm_per_rev, samples);
+        self.last_trace_summary
+            .insert(lower, FocTraceStatusEntry::from(&report));
+        Ok((status, report))
+    }
+
     pub fn read_value(
         &mut self,
         transport: &mut dyn MotorBusTransport,
@@ -3984,6 +4118,156 @@ impl K2MotorBus {
         Ok(())
     }
 
+    fn resolve_trace_target_motors(
+        &self,
+        gcmd: &GcodeParams,
+        has_e: bool,
+        default_spec: &str,
+    ) -> Result<Vec<String>, String> {
+        let names = self.motor_names(has_e);
+        let raw_motor = gcmd
+            .get_str("MOTOR")
+            .unwrap_or(default_spec)
+            .trim()
+            .to_ascii_lowercase();
+        if raw_motor == "all" {
+            Ok(names)
+        } else if names.contains(&raw_motor) {
+            Ok(vec![raw_motor])
+        } else {
+            Self::parse_axis_spec(&raw_motor, &names)
+                .map_err(|_| format!("MOTOR must be all or one of {}", names.join(", ")))
+        }
+    }
+
+    fn sanitize_tmp_trace_out_path(raw: &str) -> Result<std::path::PathBuf, String> {
+        let trimmed = raw.trim();
+        let fname = trimmed.strip_prefix("/tmp/").unwrap_or(trimmed);
+        if fname.is_empty()
+            || fname == "."
+            || fname.contains("..")
+            || fname.contains('/')
+            || fname.contains('\\')
+            || !fname
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        {
+            return Err(format!(
+                "FOC_TRACE_READ: OUT={raw:?} must be a plain filename under /tmp (e.g. OUT=foc_trace_x.json)"
+            ));
+        }
+        Ok(std::path::Path::new("/tmp").join(fname))
+    }
+
+    pub fn cmd_foc_trace_arm(
+        &mut self,
+        host: &mut dyn HostAdapter,
+        transport: &mut dyn MotorBusTransport,
+        gcmd: &GcodeParams,
+    ) -> Result<(), String> {
+        let targets = self.resolve_trace_target_motors(gcmd, transport.has_e_bridge(), "xy")?;
+        let decim_i = gcmd.get_i64("DECIM", Some(1))?.unwrap_or(1);
+        if !(1..=32).contains(&decim_i) {
+            return Err("FOC_TRACE_ARM: DECIM must be between 1 and 32".to_string());
+        }
+        let trig_i = gcmd.get_i64("TRIGGER", Some(1))?.unwrap_or(1);
+        if !(0..=1).contains(&trig_i) {
+            return Err("FOC_TRACE_ARM: TRIGGER must be 0 or 1".to_string());
+        }
+        let mut armed_axes = Vec::new();
+        let mut applied_decim = decim_i as u8;
+        for axis in &targets {
+            applied_decim =
+                self.arm_foc_trace_ring(transport, axis, decim_i as u8, trig_i != 0)?;
+            armed_axes.push(axis.to_ascii_uppercase());
+        }
+        let dt_us = (f64::from(applied_decim)) * (1_000_000.0 / bus_proto::MOTOR_OUTER_LOOP_HZ);
+        let window_ms = (512.0 * dt_us) / 1000.0;
+        host.respond_info(&format!(
+            "FOC Trace Armed: motors={} decim={} ({dt_us:.1}us/sample, {window_ms:.1}ms window, trigger={})",
+            armed_axes.join(","),
+            applied_decim,
+            if trig_i != 0 { "motion" } else { "immediate" }
+        ));
+        Ok(())
+    }
+
+    pub fn cmd_foc_trace_read(
+        &mut self,
+        host: &mut dyn HostAdapter,
+        transport: &mut dyn MotorBusTransport,
+        gcmd: &GcodeParams,
+    ) -> Result<(), String> {
+        let targets = self.resolve_trace_target_motors(gcmd, transport.has_e_bridge(), "x")?;
+        let samples_i = gcmd.get_i64("SAMPLES", Some(512))?.unwrap_or(512);
+        if !(1..=512).contains(&samples_i) {
+            return Err("FOC_TRACE_READ: SAMPLES must be between 1 and 512".to_string());
+        }
+        let out_path = match gcmd.get_str("OUT") {
+            Some(raw) => Some(Self::sanitize_tmp_trace_out_path(raw)?),
+            None => None,
+        };
+
+        let mut lines = Vec::new();
+        let mut reports = Vec::new();
+        for axis in targets {
+            let mm_per_rev = match axis.as_str() {
+                "x" | "y" => 40.0,
+                "z" | "z1" => 8.0,
+                _ => 22.6,
+            };
+            let (status, rep) =
+                self.read_foc_trace_ring(transport, &axis, samples_i as usize, mm_per_rev)?;
+            let rms_um = rep
+                .rms_err_um
+                .map_or_else(|| format!("{:.3}mrad", rep.rms_err_mrad), |u| format!("{u:.2}um"));
+            let max_um = rep.max_abs_err_um.map_or_else(
+                || format!("{:.3}mrad", rep.max_abs_err_mrad),
+                |u| format!("{u:.2}um"),
+            );
+            lines.push(format!(
+                "{}: captured={}/{} (armed={}, trig={}, done={}) dt={:.1}us rms_err={} max_err={} peak_iq={:.3}A peak_z3={:.0}rad/s2 peak_V={:.1}% fwc={} zazen={}",
+                axis.to_ascii_uppercase(),
+                rep.captured,
+                status.captured,
+                u8::from(status.armed),
+                u8::from(status.triggered),
+                u8::from(status.complete),
+                rep.sample_dt_us,
+                rms_um,
+                max_um,
+                rep.peak_iq_a,
+                rep.peak_leso_z3_rad_s2,
+                rep.peak_v_util_pct,
+                rep.fwc_samples,
+                rep.zazen_samples,
+            ));
+            reports.push(rep);
+        }
+
+        if let Some(ref p) = out_path {
+            if let Ok(meta) = std::fs::symlink_metadata(p) {
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "FOC_TRACE_READ: refusing to overwrite symlink {}",
+                        p.display()
+                    ));
+                }
+            }
+            let payload = if reports.len() == 1 {
+                serde_json::to_string_pretty(&reports[0]).map_err(|e| e.to_string())?
+            } else {
+                serde_json::to_string_pretty(&reports).map_err(|e| e.to_string())?
+            };
+            std::fs::write(p, payload)
+                .map_err(|e| format!("FOC_TRACE_READ: failed writing {}: {e}", p.display()))?;
+            lines.push(format!("saved={}", p.display()));
+        }
+
+        host.respond_info(&format!("FOC Trace Capture:\n{}", lines.join("\n")));
+        Ok(())
+    }
+
     pub fn cmd_motor_bus_send(
         &mut self,
         host: &mut dyn HostAdapter,
@@ -4134,6 +4418,7 @@ impl K2MotorBus {
             "x_kp_unrestored": self.temp_x_kp.is_some(),
             "bus_errors": self.bus_errors,
             "telemetry": self.last_telemetry,
+            "trace_summary": self.last_trace_summary,
         })
     }
 
@@ -16193,6 +16478,8 @@ impl K2CfsHarkSuite {
             "MOTOR_E_ADDR" => self.motor_bus.cmd_motor_e_addr(host, transport)?,
             "MOTOR_VALUES" => self.motor_bus.cmd_motor_values(host, transport, &gcmd)?,
             "MOTOR_TELEMETRY" => self.motor_bus.cmd_motor_telemetry(host, transport, &gcmd)?,
+            "FOC_TRACE_ARM" => self.motor_bus.cmd_foc_trace_arm(host, transport, &gcmd)?,
+            "FOC_TRACE_READ" => self.motor_bus.cmd_foc_trace_read(host, transport, &gcmd)?,
             "MOTOR_BUS_SEND" => self.motor_bus.cmd_motor_bus_send(host, transport, &gcmd)?,
             // Section 2A: Slot & Tool-Map Store + PID profiles
             "CFS_SLOTS" => self.cfs_slots.cmd_cfs_slots(host, self.cfs.fitted),
@@ -16639,6 +16926,9 @@ mod tests {
         drop_protection_reply: bool,
         calib_offset_reply: Vec<u8>,
         calib_encoder_replies: VecDeque<Vec<u8>>,
+        trace_armed: bool,
+        trace_decimation: u8,
+        trace_samples: Vec<[u8; 8]>,
     }
 
     impl Default for SimMotorState {
@@ -16663,6 +16953,9 @@ mod tests {
                     p
                 },
                 calib_encoder_replies: VecDeque::new(),
+                trace_armed: false,
+                trace_decimation: 1,
+                trace_samples: Vec::new(),
             }
         }
     }
@@ -16881,6 +17174,64 @@ mod tests {
                         .unwrap()
                     }
                 }
+                bus_proto::FUNC_TRACE_RING => match payload.get(2).copied() {
+                    Some(bus_proto::TRACE_SUB_STATUS) => {
+                        let cap = (m.trace_samples.len() as u16).to_le_bytes();
+                        let mut flags = 0u8;
+                        if m.trace_armed {
+                            flags |= 1 << 0;
+                        }
+                        if !m.trace_samples.is_empty() {
+                            flags |= 1 << 1;
+                            if !m.trace_armed {
+                                flags |= 1 << 2;
+                            }
+                        }
+                        bus_proto::build_frame(
+                            addr,
+                            &[0x00, bus_proto::FUNC_TRACE_RING, cap[0], cap[1], flags],
+                        )
+                        .unwrap()
+                    }
+                    Some(bus_proto::TRACE_SUB_ARM) => {
+                        let decim = payload.get(3).copied().unwrap_or(1).clamp(1, 32);
+                        m.trace_decimation = decim;
+                        m.trace_armed = true;
+                        m.trace_samples.clear();
+                        bus_proto::build_frame(
+                            addr,
+                            &[0x00, bus_proto::FUNC_TRACE_RING, 0x00, decim],
+                        )
+                        .unwrap()
+                    }
+                    Some(bus_proto::TRACE_SUB_READ_CHUNK) if payload.len() >= 6 => {
+                        let start = u16::from_le_bytes([payload[3], payload[4]]) as usize;
+                        let req = (payload[5] as usize)
+                            .clamp(1, bus_proto::TRACE_MAX_SAMPLES_PER_CHUNK);
+                        let st = start.min(m.trace_samples.len());
+                        let avail = m.trace_samples.len().saturating_sub(st);
+                        let n = avail.min(req);
+                        let idx_le = (st as u16).to_le_bytes();
+                        let mut p = vec![
+                            0x00,
+                            bus_proto::FUNC_TRACE_RING,
+                            idx_le[0],
+                            idx_le[1],
+                            n as u8,
+                            m.trace_decimation,
+                        ];
+                        for s in &m.trace_samples[st..st + n] {
+                            p.extend_from_slice(s);
+                        }
+                        let wire = bus_proto::build_frame(addr, &p).unwrap();
+                        assert!(
+                            wire.len() <= 58,
+                            "trace chunk wire frame must stay <= 58B for nozzle_mcu bridge"
+                        );
+                        wire
+                    }
+                    _ => Vec::new(),
+                },
                 _ => Vec::new(),
             }
         }
@@ -19291,5 +19642,84 @@ mod tests {
         assert_eq!(ov.target, 300.0);
         assert_eq!(ov.name, "controller_pos_loop_pid_param_kp");
         assert!(!bus.restore_x_kp_if_needed(&mut tr).unwrap());
+    }
+
+    #[test]
+    fn test_foc_trace_arm_and_read_chunked_dma_safe_over_rs485_and_nozzle_bridge() {
+        let mut host = MockHost::new();
+        let mut tr = MockTransport::new();
+        let mut bus = K2MotorBus::new(K2MotorBusConfig::default());
+        assert!(bus.wake_motors(&mut host, &mut tr).unwrap());
+
+        // Arm both RS485 motor X (`0x81`) and `nozzle_mcu` extruder motor E (`0x85`) with DECIM=2
+        host.infos.clear();
+        bus.cmd_foc_trace_arm(
+            &mut host,
+            &mut tr,
+            &GcodeParams::parse_line("FOC_TRACE_ARM MOTOR=xe DECIM=2 TRIGGER=1"),
+        )
+        .unwrap();
+        let arm_line = host.infos.last().expect("FOC_TRACE_ARM output");
+        assert!(
+            arm_line.contains("motors=X,E") && arm_line.contains("decim=2"),
+            "arm_line={arm_line}"
+        );
+
+        // Populate 15 synthetic 8-byte trace samples (3 chunks: 6 + 6 + 3) on X and E
+        let pack_sample = |err_0p01_mrad: i16, iq_ma: i16, z3_0p1: i16, v_u8: u8, flags: u8| {
+            let mut b = [0u8; 8];
+            b[0..2].copy_from_slice(&err_0p01_mrad.to_le_bytes());
+            b[2..4].copy_from_slice(&iq_ma.to_le_bytes());
+            b[4..6].copy_from_slice(&z3_0p1.to_le_bytes());
+            b[6] = v_u8;
+            b[7] = flags;
+            b
+        };
+        for &addr in &[0x81u8, 0x85u8] {
+            let m = tr.motors.get_mut(&addr).unwrap();
+            for i in 0..15i16 {
+                // `50` * `0.01 mrad` = `0.50 mrad` (`3.183 um` at `40 mm/rev`), `iq = 1.250 A`, `fwc` on last 3 samples
+                let flags = if i >= 12 { 1 << 1 } else { 0 };
+                m.trace_samples
+                    .push(pack_sample(50, 1250, -320, 204, flags));
+            }
+            m.trace_armed = false;
+        }
+
+        // Reject path traversal on `OUT=`
+        assert!(bus
+            .cmd_foc_trace_read(
+                &mut host,
+                &mut tr,
+                &GcodeParams::parse_line("FOC_TRACE_READ MOTOR=x OUT=../evil.json"),
+            )
+            .is_err());
+
+        let out_name = format!("k2foc_trace_test_{}.json", std::process::id());
+        let out_path = std::path::Path::new("/tmp").join(&out_name);
+        let _ = std::fs::remove_file(&out_path);
+
+        host.infos.clear();
+        bus.cmd_foc_trace_read(
+            &mut host,
+            &mut tr,
+            &GcodeParams::parse_line(&format!("FOC_TRACE_READ MOTOR=xe SAMPLES=15 OUT={out_name}")),
+        )
+        .unwrap();
+        let read_line = host.infos.last().expect("FOC_TRACE_READ output");
+        assert!(read_line.contains("X: captured=15/15"), "read_line={read_line}");
+        assert!(read_line.contains("E: captured=15/15"), "read_line={read_line}");
+        assert!(read_line.contains("peak_iq=1.250A"), "read_line={read_line}");
+        assert!(read_line.contains("fwc=3"), "read_line={read_line}");
+
+        let st = bus.get_status();
+        assert_eq!(st["trace_summary"]["x"]["captured"], json!(15));
+        assert_eq!(st["trace_summary"]["e"]["fwc_samples"], json!(3));
+
+        let saved_json: Value =
+            serde_json::from_str(&std::fs::read_to_string(&out_path).unwrap()).unwrap();
+        assert_eq!(saved_json.as_array().unwrap().len(), 2);
+        assert_eq!(saved_json[0]["samples"].as_array().unwrap().len(), 15);
+        let _ = std::fs::remove_file(&out_path);
     }
 }

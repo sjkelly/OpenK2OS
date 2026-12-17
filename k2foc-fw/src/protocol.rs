@@ -1,0 +1,835 @@
+//! `#![no_std]` `0xF7` RS485 protocol server for `k2foc-fw`, compatible with stock
+//! `k2busd` / `k2klippy` (`0x05`, `0x06`, `0x08` all 19 channels `0x00..=0x12`, `0x0B`
+//! bootloader re-entry, `0x0C` fault query/clear, `0x0E` `0x81 + DIR + 2*STEP` wake &
+//! handshake, `0x0F` version, `0x11` `PB3` stall modes, `0x12` `dev_uuid`, `0x13`/`0x14`
+//! details) plus Phase 2/3 **`0x17` (`FUNC_TRACE_RING`)** `<= 58 B` DMA-safe post-move
+//! `512`-sample SRAM burst readout.
+
+use k2foc_core::{
+    abs_f32, clamp_f32, crc8_maxim07, encode_frame_no_alloc, max_f32, wrap_angle_2pi_f32,
+    BoardSpec, FocController, StallPinMode, ERR_BIT_SHUNT_MISMATCH, FRAME_HEAD, FUNC_TRACE_RING,
+    STEP_PULSES_PER_REV, TRACE_SUB_ARM, TRACE_SUB_READ_CHUNK, TRACE_SUB_STATUS,
+};
+
+use crate::cal_flash::LoadedCalibration;
+use crate::hal::Ch32FocHal;
+use crate::pac::ChipIo;
+
+pub const FUNC_CONTROL: u8 = 0x05;
+pub const FUNC_SYS_PARAM: u8 = 0x06;
+pub const FUNC_FLASH_PARAM: u8 = 0x07;
+pub const FUNC_GET: u8 = 0x08;
+pub const FUNC_ENTER_BOOTLOADER: u8 = 0x0B;
+pub const FUNC_PROTECTION: u8 = 0x0C;
+pub const FUNC_RS485_ADDR: u8 = 0x0E;
+pub const FUNC_VERSION: u8 = 0x0F;
+pub const FUNC_STALL_MODE: u8 = 0x11;
+pub const FUNC_DEV_UUID: u8 = 0x12;
+pub const FUNC_ERR_DETAIL: u8 = 0x13;
+pub const FUNC_CUT_DETAIL: u8 = 0x14;
+
+pub const SYS_PARAM_WRITE: u8 = 0x01;
+pub const SYS_PARAM_READ: u8 = 0x02;
+pub const SYS_PARAM_APPLY: u8 = 0x03;
+pub const SYS_PARAM_UNREADABLE: u8 = 0xAF;
+
+pub const FRAME_STATUS_STALL: u8 = 0x01;
+pub const FRAME_STATUS_ERROR: u8 = 0x02;
+pub const FRAME_STATUS_WARNING: u8 = 0x04;
+
+/// Staged RAM parameters modified via `0x06 0x01` (`SYS_PARAM_WRITE`) and committed atomically
+/// on `0x06 0x03` (`SYS_PARAM_APPLY`).
+#[derive(Clone, Copy)]
+pub struct StagedRamParams {
+    pub pos_kp: f32,
+    pub spd_kp: f32,
+    pub spd_ki: f32,
+    pub spd_kc: f32,
+    pub cur_kp: f32,
+    pub cur_ki: f32,
+    pub cur_kc: f32,
+    pub en_ffd_idiq: bool,
+    pub en_ffd_uduq: bool,
+    pub leso_b0k: f32,
+    pub leso_z3k: f32,
+    pub leso_wp: f32,
+    pub leso_ws: f32,
+    pub leso_wd: f32,
+    pub fwc_enabled: bool,
+    pub fwc_i_max_a: f32,
+    pub fwc_wm_base_rad_s: f32,
+    pub stall_mode: StallPinMode,
+    pub stall_cur_a: f32,
+    pub stall_pos_err_rad: f32,
+    pub protect_peak_cur_a: f32,
+    pub protect_cont_cur_a: f32,
+    pub protect_cont_time_s: f32,
+    pub protect_overspeed_rad_s: f32,
+    pub protect_overspeed_time_s: f32,
+    pub protect_track_err_rad: f32,
+    pub protect_track_time_s: f32,
+    pub protect_vbus_min_v: f32,
+    pub protect_mcu_temp_max_c: f32,
+    pub protect_cont_clear_time_s: f32,
+    pub zazen_enabled: bool,
+    pub zazen_trigger_time_s: f32,
+}
+
+impl StagedRamParams {
+    pub const fn from_spec_const(s: &BoardSpec) -> Self {
+        Self {
+            pos_kp: s.default_pos_kp,
+            spd_kp: s.default_spd_kp,
+            spd_ki: s.default_spd_ki,
+            spd_kc: s.default_spd_kc,
+            cur_kp: s.default_cur_kp,
+            cur_ki: s.default_cur_ki,
+            cur_kc: 0.5,
+            en_ffd_idiq: true,
+            en_ffd_uduq: true,
+            leso_b0k: s.default_leso_b0k,
+            leso_z3k: 0.0,
+            leso_wp: s.default_leso_wp,
+            leso_ws: s.default_leso_ws,
+            leso_wd: s.default_leso_wd,
+            fwc_enabled: s.fwc_enabled,
+            fwc_i_max_a: s.i_peak_limit_a,
+            fwc_wm_base_rad_s: s.fwc_wm_base_rad_s,
+            stall_mode: StallPinMode::PrintProtection,
+            stall_cur_a: 0.70,
+            stall_pos_err_rad: 0.012,
+            protect_peak_cur_a: s.i_peak_limit_a,
+            protect_cont_cur_a: s.i_cont_limit_a,
+            protect_cont_time_s: 1.0,
+            protect_overspeed_rad_s: s.overspeed_limit_rad_s,
+            protect_overspeed_time_s: 0.1,
+            protect_track_err_rad: s.track_err_limit_rad,
+            protect_track_time_s: s.track_err_trip_s,
+            protect_vbus_min_v: s.min_vbus_v,
+            protect_mcu_temp_max_c: s.max_mcu_temp_c,
+            protect_cont_clear_time_s: 0.5,
+            zazen_enabled: true,
+            zazen_trigger_time_s: 1.0,
+        }
+    }
+
+    pub fn from_controller(foc: &FocController) -> Self {
+        let s = &foc.spec;
+        Self {
+            pos_kp: foc.pos_kp,
+            spd_kp: foc.spd_kp,
+            spd_ki: foc.spd_ki,
+            spd_kc: foc.spd_kc,
+            cur_kp: foc.cur_kp,
+            cur_ki: foc.cur_ki,
+            cur_kc: 0.5,
+            en_ffd_idiq: foc.en_ffd_idiq,
+            en_ffd_uduq: foc.en_ffd_uduq,
+            leso_b0k: s.default_leso_b0k,
+            leso_z3k: foc.leso.z3_comp_gain,
+            leso_wp: s.default_leso_wp,
+            leso_ws: foc.leso.ws_rad_s,
+            leso_wd: foc.leso.wd_rad_s,
+            fwc_enabled: s.fwc_enabled,
+            fwc_i_max_a: s.i_peak_limit_a,
+            fwc_wm_base_rad_s: s.fwc_wm_base_rad_s,
+            stall_mode: foc.stall_mode,
+            stall_cur_a: foc.stall_current_a,
+            stall_pos_err_rad: foc.stall_pos_err_rad,
+            protect_peak_cur_a: s.i_peak_limit_a,
+            protect_cont_cur_a: s.i_cont_limit_a,
+            protect_cont_time_s: 1.0,
+            protect_overspeed_rad_s: s.overspeed_limit_rad_s,
+            protect_overspeed_time_s: 0.1,
+            protect_track_err_rad: s.track_err_limit_rad,
+            protect_track_time_s: s.track_err_trip_s,
+            protect_vbus_min_v: s.min_vbus_v,
+            protect_mcu_temp_max_c: s.max_mcu_temp_c,
+            protect_cont_clear_time_s: 0.5,
+            zazen_enabled: foc.zazen_enabled,
+            zazen_trigger_time_s: 1.0,
+        }
+    }
+
+    pub fn apply_to(&self, foc: &mut FocController) {
+        foc.pos_kp = clamp_f32(self.pos_kp, 1.0, 1200.0);
+        foc.spd_kp = clamp_f32(self.spd_kp, 0.001, 5.0);
+        foc.spd_ki = clamp_f32(self.spd_ki, 0.0, 500.0);
+        foc.spd_kc = clamp_f32(self.spd_kc, 0.0, 10.0);
+        foc.cur_kp = clamp_f32(self.cur_kp, 0.05, 30.0);
+        foc.cur_ki = clamp_f32(self.cur_ki, 0.0, 5000.0);
+        foc.en_ffd_idiq = self.en_ffd_idiq;
+        foc.en_ffd_uduq = self.en_ffd_uduq;
+        foc.zazen_enabled = self.zazen_enabled;
+        foc.stall_mode = self.stall_mode;
+        foc.stall_current_a = clamp_f32(self.stall_cur_a, 0.10, foc.spec.i_cont_limit_a);
+        foc.stall_pos_err_rad = clamp_f32(self.stall_pos_err_rad, 0.001, 1.5);
+
+        let b0_base = foc.spec.ke_v_s_rad / max_f32(foc.spec.rotor_inertia_kg_m2, 1.0e-7);
+        foc.leso.ws_rad_s = clamp_f32(self.leso_ws, 200.0, 9000.0);
+        foc.leso.wd_rad_s = clamp_f32(self.leso_wd, 10.0, 2500.0);
+        foc.leso.b0_rad_s2_per_a = b0_base * clamp_f32(self.leso_b0k, 0.20, 5.0);
+        foc.leso.z3_comp_gain = clamp_f32(self.leso_z3k, 0.0, 1.0);
+
+        foc.spec.fwc_enabled = self.fwc_enabled;
+        foc.spec.i_peak_limit_a = clamp_f32(self.fwc_i_max_a, 0.5, 6.0);
+        foc.spec.fwc_wm_base_rad_s = clamp_f32(self.fwc_wm_base_rad_s, 30.0, 350.0);
+        foc.spec.i_cont_limit_a = clamp_f32(self.protect_cont_cur_a, 0.25, 4.5);
+        foc.spec.overspeed_limit_rad_s = clamp_f32(self.protect_overspeed_rad_s, 20.0, 500.0);
+        foc.spec.track_err_limit_rad = clamp_f32(self.protect_track_err_rad, 0.02, 1000.0);
+        foc.spec.track_err_trip_s = clamp_f32(self.protect_track_time_s, 0.002, 10.0);
+        foc.spec.min_vbus_v = clamp_f32(self.protect_vbus_min_v, 10.0, 30.0);
+        foc.spec.max_mcu_temp_c = clamp_f32(self.protect_mcu_temp_max_c, 60.0, 130.0);
+    }
+}
+
+/// Streaming zero-allocation `0xF7` RS485 frame parser (`<= 128` bytes max frame).
+pub struct StreamFrameParser {
+    buf: [u8; 128],
+    len: usize,
+}
+
+impl Default for StreamFrameParser {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StreamFrameParser {
+    pub const fn new() -> Self {
+        Self {
+            buf: [0u8; 128],
+            len: 0,
+        }
+    }
+
+    /// Push one byte; returns `Some(total_len)` when a valid CRC-8 `0xF7` frame sits in `self.buf[..total_len]`.
+    pub fn push_byte(&mut self, byte: u8) -> Option<[u8; 128]> {
+        if self.len == 0 {
+            if byte == FRAME_HEAD {
+                self.buf[0] = FRAME_HEAD;
+                self.len = 1;
+            }
+            return None;
+        }
+
+        if self.len >= self.buf.len() {
+            self.resync_from(1);
+        }
+        self.buf[self.len] = byte;
+        self.len += 1;
+
+        while self.len >= 3 {
+            let lbyte = self.buf[2] as usize;
+            let expected_total = lbyte + 3;
+            if !(3..=100).contains(&lbyte) || expected_total > self.buf.len() {
+                self.resync_from(1);
+                continue;
+            }
+            if self.len < expected_total {
+                return None;
+            }
+            let crc = crc8_maxim07(&self.buf[2..expected_total - 1]);
+            if self.buf[expected_total - 1] == crc {
+                let mut out = [0u8; 128];
+                out[..expected_total].copy_from_slice(&self.buf[..expected_total]);
+                self.consume_prefix(expected_total);
+                return Some(out);
+            } else {
+                // False `0xF7` inside another device's payload — shift by 1 byte and keep scanning
+                self.resync_from(1);
+            }
+        }
+        None
+    }
+
+    fn consume_prefix(&mut self, count: usize) {
+        if count >= self.len {
+            self.len = 0;
+            return;
+        }
+        let rem = self.len - count;
+        let mut i = 0;
+        while i < rem {
+            self.buf[i] = self.buf[count + i];
+            i += 1;
+        }
+        self.len = rem;
+        if self.buf[0] != FRAME_HEAD {
+            self.resync_from(0);
+        }
+    }
+
+    fn resync_from(&mut self, start: usize) {
+        let mut pos = start;
+        while pos < self.len {
+            if self.buf[pos] == FRAME_HEAD {
+                let rem = self.len - pos;
+                let mut i = 0;
+                while i < rem {
+                    self.buf[i] = self.buf[pos + i];
+                    i += 1;
+                }
+                self.len = rem;
+                return;
+            }
+            pos += 1;
+        }
+        self.len = 0;
+    }
+}
+
+pub struct Rs485Server {
+    pub rs485_addr: u8,
+    pub sw_control_enabled: bool,
+    pub version_tag: [u8; 12],
+    pub staged: StagedRamParams,
+    pub rx_frames_ok: u32,
+    parser: StreamFrameParser,
+}
+
+impl Rs485Server {
+    pub const fn new_const(initial_addr: u8, version_tag: [u8; 12], spec: &BoardSpec) -> Self {
+        Self {
+            rs485_addr: initial_addr,
+            sw_control_enabled: true,
+            version_tag,
+            staged: StagedRamParams::from_spec_const(spec),
+            rx_frames_ok: 0,
+            parser: StreamFrameParser::new(),
+        }
+    }
+
+    pub fn new(initial_addr: u8, version_tag: [u8; 12], foc: &FocController) -> Self {
+        Self {
+            rs485_addr: initial_addr,
+            sw_control_enabled: true,
+            version_tag,
+            staged: StagedRamParams::from_controller(foc),
+            rx_frames_ok: 0,
+            parser: StreamFrameParser::new(),
+        }
+    }
+
+    #[inline]
+    pub fn status_byte(foc: &FocController) -> u8 {
+        let mut st = 0u8;
+        if foc.pb3_stall_asserted {
+            st |= FRAME_STATUS_STALL;
+        }
+        if foc.error_bits != 0 {
+            st |= FRAME_STATUS_ERROR;
+        }
+        if foc.warning_bits != 0 {
+            st |= FRAME_STATUS_WARNING;
+        }
+        st
+    }
+
+    /// Feed circular DMA bytes into the `0xF7` parser and service any matching requests.
+    pub fn poll<IO: ChipIo>(
+        &mut self,
+        io: &mut IO,
+        hal: &mut Ch32FocHal,
+        foc: &mut FocController,
+        cal: &LoadedCalibration,
+    ) {
+        let mut pending_frames = [[0u8; 128]; 4];
+        let mut pending_count = 0usize;
+
+        hal.drain_rs485_circular_rx(io, |b| {
+            if let Some(frame) = self.parser.push_byte(b) {
+                let dst = frame[1];
+                let for_us = dst == self.rs485_addr || dst == 0xFE || dst == 0xFF;
+                if for_us && pending_count < pending_frames.len() {
+                    pending_frames[pending_count] = frame;
+                    pending_count += 1;
+                }
+            }
+        });
+
+        for frame_buf in pending_frames.iter().take(pending_count) {
+            let total_len = (frame_buf[2] as usize) + 3;
+            self.handle_valid_frame(io, hal, foc, cal, &frame_buf[..total_len]);
+        }
+    }
+
+    pub fn handle_valid_frame<IO: ChipIo>(
+        &mut self,
+        io: &mut IO,
+        hal: &mut Ch32FocHal,
+        foc: &mut FocController,
+        cal: &LoadedCalibration,
+        frame: &[u8],
+    ) {
+        if frame.len() < 6 {
+            return;
+        }
+        let dst = frame[1];
+        let is_bcast = dst == 0xFE || dst == 0xFF;
+        if !is_bcast && dst != self.rs485_addr {
+            return;
+        }
+        self.rx_frames_ok = self.rx_frames_ok.wrapping_add(1);
+
+        let func = frame[4];
+        let data = &frame[5..frame.len() - 1];
+        let st = Self::status_byte(foc);
+        let mut tx_wire = [0u8; 100];
+
+        match func {
+            FUNC_RS485_ADDR => {
+                let sub = data.first().copied().unwrap_or(0);
+                if sub == 0x01 {
+                    self.rs485_addr = hal.latch_wake_rs485_addr(io, foc.pb3_stall_asserted);
+                    if !is_bcast {
+                        let p = [st, FUNC_RS485_ADDR, self.rs485_addr];
+                        if let Some(n) = encode_frame_no_alloc(self.rs485_addr, &p, &mut tx_wire) {
+                            hal.transmit_rs485_frame(io, &tx_wire[..n]);
+                        }
+                    }
+                } else if sub == 0x02 && !is_bcast {
+                    let p = [st, FUNC_RS485_ADDR, self.rs485_addr];
+                    if let Some(n) = encode_frame_no_alloc(self.rs485_addr, &p, &mut tx_wire) {
+                        hal.transmit_rs485_frame(io, &tx_wire[..n]);
+                    }
+                }
+            }
+
+            FUNC_VERSION if !is_bcast => {
+                let mut p = [0u8; 14];
+                p[0] = st;
+                p[1] = FUNC_VERSION;
+                p[2..14].copy_from_slice(&self.version_tag);
+                if let Some(n) = encode_frame_no_alloc(self.rs485_addr, &p, &mut tx_wire) {
+                    hal.transmit_rs485_frame(io, &tx_wire[..n]);
+                }
+            }
+
+            FUNC_DEV_UUID if !is_bcast => {
+                let mut p = [0u8; 10];
+                p[0] = st;
+                p[1] = FUNC_DEV_UUID;
+                p[2..10].copy_from_slice(&cal.dev_uuid);
+                if let Some(n) = encode_frame_no_alloc(self.rs485_addr, &p, &mut tx_wire) {
+                    hal.transmit_rs485_frame(io, &tx_wire[..n]);
+                }
+            }
+
+            FUNC_CONTROL => {
+                let sub = data.first().copied().unwrap_or(0);
+                match sub {
+                    0x01 => self.sw_control_enabled = true,
+                    0x02 => {
+                        self.sw_control_enabled = false;
+                        hal.force_bridge_off_and_neutral_pwm(io);
+                    }
+                    _ => {}
+                }
+                if !is_bcast {
+                    let active = (self.sw_control_enabled && foc.pb9_bridge_enabled) as u8;
+                    let p = [st, FUNC_CONTROL, active];
+                    if let Some(n) = encode_frame_no_alloc(self.rs485_addr, &p, &mut tx_wire) {
+                        hal.transmit_rs485_frame(io, &tx_wire[..n]);
+                    }
+                }
+            }
+
+            FUNC_PROTECTION => {
+                let sub = data.first().copied().unwrap_or(0x0B);
+                if matches!(sub, 0x02 | 0x05) {
+                    // Never clear permanent hardware shunt-mismatch latches without reboot!
+                    let permanent = foc.error_bits & ERR_BIT_SHUNT_MISMATCH;
+                    foc.clear_faults();
+                    foc.error_bits |= permanent;
+                    hal.set_pb3_stall_pin(io, foc.pb3_stall_asserted);
+                }
+                if !is_bcast {
+                    let new_st = Self::status_byte(foc);
+                    let e = foc.error_bits.to_le_bytes();
+                    let w = foc.warning_bits.to_le_bytes();
+                    let p = [
+                        new_st,
+                        FUNC_PROTECTION,
+                        e[0],
+                        e[1],
+                        e[2],
+                        e[3],
+                        w[0],
+                        w[1],
+                        w[2],
+                        w[3],
+                    ];
+                    if let Some(n) = encode_frame_no_alloc(self.rs485_addr, &p, &mut tx_wire) {
+                        hal.transmit_rs485_frame(io, &tx_wire[..n]);
+                    }
+                }
+            }
+
+            FUNC_STALL_MODE => {
+                let sub = data.first().copied().unwrap_or(0x04);
+                match sub {
+                    0x01 => {
+                        foc.stall_mode = StallPinMode::HomingStall;
+                        self.staged.stall_mode = StallPinMode::HomingStall;
+                        foc.pb3_stall_asserted = false;
+                        hal.set_pb3_stall_pin(io, false);
+                    }
+                    0x02 => {
+                        foc.stall_mode = StallPinMode::PrintProtection;
+                        self.staged.stall_mode = StallPinMode::PrintProtection;
+                        foc.pb3_stall_asserted = foc.error_bits != 0;
+                        hal.set_pb3_stall_pin(io, foc.pb3_stall_asserted);
+                    }
+                    0x03 => {
+                        foc.stall_mode = StallPinMode::CutterStall;
+                        self.staged.stall_mode = StallPinMode::CutterStall;
+                        foc.pb3_stall_asserted = false;
+                        hal.set_pb3_stall_pin(io, false);
+                    }
+                    _ => {}
+                }
+                if !is_bcast {
+                    let p = [Self::status_byte(foc), FUNC_STALL_MODE, foc.stall_mode as u8];
+                    if let Some(n) = encode_frame_no_alloc(self.rs485_addr, &p, &mut tx_wire) {
+                        hal.transmit_rs485_frame(io, &tx_wire[..n]);
+                    }
+                }
+            }
+
+            FUNC_SYS_PARAM => {
+                let sub = data.first().copied().unwrap_or(0);
+                match sub {
+                    SYS_PARAM_READ if !is_bcast && data.len() >= 2 => {
+                        let pid = data[1];
+                        let mut p = [0u8; 8];
+                        p[0] = st;
+                        p[1] = FUNC_SYS_PARAM;
+                        let plen = self.encode_param_read(pid, foc, cal, &mut p[2..]);
+                        if let Some(n) =
+                            encode_frame_no_alloc(self.rs485_addr, &p[..2 + plen], &mut tx_wire)
+                        {
+                            hal.transmit_rs485_frame(io, &tx_wire[..n]);
+                        }
+                    }
+                    SYS_PARAM_WRITE if data.len() >= 4 => {
+                        let pid = data[1];
+                        let ok = self.stage_param_write(pid, &data[2..]);
+                        if !is_bcast {
+                            let code = if ok { 0x00 } else { SYS_PARAM_UNREADABLE };
+                            let p = [st, FUNC_SYS_PARAM, code];
+                            if let Some(n) = encode_frame_no_alloc(self.rs485_addr, &p, &mut tx_wire)
+                            {
+                                hal.transmit_rs485_frame(io, &tx_wire[..n]);
+                            }
+                        }
+                    }
+                    SYS_PARAM_APPLY => {
+                        self.staged.apply_to(foc);
+                        if !is_bcast {
+                            let p = [Self::status_byte(foc), FUNC_SYS_PARAM, 0x00];
+                            if let Some(n) = encode_frame_no_alloc(self.rs485_addr, &p, &mut tx_wire)
+                            {
+                                hal.transmit_rs485_frame(io, &tx_wire[..n]);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            FUNC_FLASH_PARAM if !is_bcast => {
+                // Structurally read-only firmware: reject flash write requests safely
+                let p = [st | FRAME_STATUS_WARNING, FUNC_FLASH_PARAM, SYS_PARAM_UNREADABLE];
+                if let Some(n) = encode_frame_no_alloc(self.rs485_addr, &p, &mut tx_wire) {
+                    hal.transmit_rs485_frame(io, &tx_wire[..n]);
+                }
+            }
+
+            FUNC_GET if !is_bcast => {
+                // Up to 19 requested 4-byte channels (`2 + 19 * 4 = 78 B <= 96 B` payload cap!)
+                let max_ch = data.len().min(19);
+                let mut p = [0u8; 80];
+                p[0] = st;
+                p[1] = FUNC_GET;
+                let mut off = 2usize;
+                for &ch in data.iter().take(max_ch) {
+                    let word = self.read_telemetry_channel_le(ch, io, hal, foc);
+                    p[off..off + 4].copy_from_slice(&word);
+                    off += 4;
+                }
+                if let Some(n) = encode_frame_no_alloc(self.rs485_addr, &p[..off], &mut tx_wire) {
+                    hal.transmit_rs485_frame(io, &tx_wire[..n]);
+                }
+            }
+
+            FUNC_TRACE_RING => {
+                let sub = data.first().copied().unwrap_or(TRACE_SUB_STATUS);
+                match sub {
+                    TRACE_SUB_STATUS if !is_bcast => {
+                        let cap = (foc.trace_ring.len() as u16).to_le_bytes();
+                        let mut flags = 0u8;
+                        if foc.trace_ring.is_armed() {
+                            flags |= 1 << 0;
+                        }
+                        if foc.trace_ring.is_triggered() {
+                            flags |= 1 << 1;
+                        }
+                        if foc.trace_ring.is_complete() {
+                            flags |= 1 << 2;
+                        }
+                        let p = [st, FUNC_TRACE_RING, cap[0], cap[1], flags];
+                        if let Some(n) = encode_frame_no_alloc(self.rs485_addr, &p, &mut tx_wire) {
+                            hal.transmit_rs485_frame(io, &tx_wire[..n]);
+                        }
+                    }
+                    TRACE_SUB_ARM => {
+                        let decim = data.get(1).copied().unwrap_or(1).clamp(1, 32);
+                        let trig_motion = data.get(2).copied().unwrap_or(1) != 0;
+                        foc.trace_ring.arm(decim, trig_motion);
+                        if !is_bcast {
+                            let p = [st, FUNC_TRACE_RING, 0x00, decim];
+                            if let Some(n) =
+                                encode_frame_no_alloc(self.rs485_addr, &p, &mut tx_wire)
+                            {
+                                hal.transmit_rs485_frame(io, &tx_wire[..n]);
+                            }
+                        }
+                    }
+                    TRACE_SUB_READ_CHUNK if !is_bcast => {
+                        let start_idx = if data.len() >= 3 {
+                            u16::from_le_bytes([data[1], data[2]])
+                        } else {
+                            0
+                        };
+                        let req_cnt = data.get(3).copied().unwrap_or(6);
+                        let mut chunk_wire = [0u8; 64];
+                        if let Some(n) = foc.trace_ring.encode_chunk_reply(
+                            self.rs485_addr,
+                            st,
+                            start_idx,
+                            req_cnt,
+                            &mut chunk_wire,
+                        ) {
+                            hal.transmit_rs485_frame(io, &chunk_wire[..n]);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            FUNC_ENTER_BOOTLOADER if !is_bcast => {
+                if foc.pb9_bridge_enabled && abs_f32(foc.spd_fdb_rad_s) > 0.5 {
+                    let p = [st | FRAME_STATUS_WARNING, FUNC_ENTER_BOOTLOADER, 0x01];
+                    if let Some(n) = encode_frame_no_alloc(self.rs485_addr, &p, &mut tx_wire) {
+                        hal.transmit_rs485_frame(io, &tx_wire[..n]);
+                    }
+                } else {
+                    let p = [st, FUNC_ENTER_BOOTLOADER, 0x00];
+                    if let Some(n) = encode_frame_no_alloc(self.rs485_addr, &p, &mut tx_wire) {
+                        hal.transmit_rs485_frame(io, &tx_wire[..n]);
+                    }
+                    hal.enter_factory_rs485_bootloader(io);
+                }
+            }
+
+            FUNC_ERR_DETAIL | FUNC_CUT_DETAIL if !is_bcast => {
+                let e = foc.error_bits.to_le_bytes();
+                let iq = foc.iq_fdb_a.to_le_bytes();
+                let p = [st, func, e[0], e[1], e[2], e[3], iq[0], iq[1], iq[2], iq[3]];
+                if let Some(n) = encode_frame_no_alloc(self.rs485_addr, &p, &mut tx_wire) {
+                    hal.transmit_rs485_frame(io, &tx_wire[..n]);
+                }
+            }
+
+            _ => {}
+        }
+    }
+
+    fn read_telemetry_channel_le<IO: ChipIo>(
+        &self,
+        ch: u8,
+        io: &IO,
+        hal: &Ch32FocHal,
+        foc: &FocController,
+    ) -> [u8; 4] {
+        match ch {
+            0x00 => 0u32.to_le_bytes(),
+            0x01 => wrap_angle_2pi_f32(foc.pos_ref_rad).to_le_bytes(),
+            0x02 => foc.spd_ref_rad_s.to_le_bytes(),
+            0x03 => foc.id_ref_a.to_le_bytes(),
+            0x04 => foc.iq_ref_a.to_le_bytes(),
+            0x05 => wrap_angle_2pi_f32(foc.pos_fdb_unwrapped_rad).to_le_bytes(),
+            0x06 => foc.spd_fdb_rad_s.to_le_bytes(),
+            0x07 => foc.id_fdb_a.to_le_bytes(),
+            0x08 => foc.iq_fdb_a.to_le_bytes(),
+            0x09 => foc.ia_fdb_a.to_le_bytes(),
+            0x0A => foc.ib_fdb_a.to_le_bytes(),
+            0x0B => {
+                let wrapped = hal.tim3_step_total.rem_euclid(STEP_PULSES_PER_REV as i64) as i32;
+                wrapped.to_le_bytes()
+            }
+            0x0C => (foc.pb9_bridge_enabled as u32).to_le_bytes(),
+            0x0D => ((!hal.is_pb5_enable_low(io)) as u32).to_le_bytes(), // 0 = enabled, 1 = PB5 high
+            0x0E => (foc.zazen_active as u32).to_le_bytes(),
+            0x0F => (hal.last_encoder_15b as u32).to_le_bytes(),
+            0x10 => BoardSpec::encoder_15b_to_mech_rad(hal.last_encoder_15b).to_le_bytes(),
+            0x11 => foc.mcu_temp_c.to_le_bytes(),
+            0x12 => foc.vbus_v.to_le_bytes(),
+            _ => 0u32.to_le_bytes(),
+        }
+    }
+
+    fn encode_param_read(
+        &self,
+        pid: u8,
+        foc: &FocController,
+        cal: &LoadedCalibration,
+        out: &mut [u8],
+    ) -> usize {
+        let put_f32 = |v: f32, dst: &mut [u8]| -> usize {
+            dst[..4].copy_from_slice(&v.to_le_bytes());
+            4
+        };
+        let put_u16 = |v: u16, dst: &mut [u8]| -> usize {
+            dst[..2].copy_from_slice(&v.to_le_bytes());
+            2
+        };
+        let put_i16 = |v: i16, dst: &mut [u8]| -> usize {
+            dst[..2].copy_from_slice(&v.to_le_bytes());
+            2
+        };
+
+        let s = &self.staged;
+        match pid {
+            0x00 => put_u16(k2foc_core::FACTORY_CAL_FLASH_KEY, out),
+            0x04 => put_f32(k2foc_core::INNER_LOOP_DT_S, out),
+            0x05 => put_f32(k2foc_core::OUTER_LOOP_DT_S, out),
+            0x07 => put_u16(1, out),
+            0x09 => put_f32(cal.elec_offset_deg, out),
+            0x0A => put_i16(if cal.phase_order_invert { 1 } else { 0 }, out),
+            0x0C => put_u16(s.stall_mode as u16, out),
+            0x0D => put_f32(s.stall_cur_a, out),
+            0x0E => put_f32(s.stall_pos_err_rad, out),
+            0x15 => put_f32(cal.motion_dir, out),
+            0x19 => put_f32(cal.elec_offset_err_deg, out),
+            0x1A => put_f32(foc.vbus_v, out),
+            0x1C => put_f32(foc.spec.amp_gain_v_v, out),
+            0x1E => put_f32(foc.spec.r_shunt_ohm, out),
+            0x29 => put_f32(foc.spec.r_phase_ohm, out),
+            0x2A => put_f32(foc.spec.l_phase_h, out),
+            0x2B => put_f32(foc.spec.ke_v_s_rad, out),
+            0x42 => put_u16(s.en_ffd_idiq as u16, out),
+            0x43 => put_u16(s.en_ffd_uduq as u16, out),
+            0x46 => put_f32(s.pos_kp, out),
+            0x56 => put_f32(s.spd_kp, out),
+            0x57 => put_f32(s.spd_ki, out),
+            0x59 => put_f32(s.spd_kc, out),
+            0x5E => put_u16(0, out), // FAL permanently 0 in k2foc-fw (no singularity lockup)
+            0x66 => put_f32(s.cur_kp, out),
+            0x67 => put_f32(s.cur_ki, out),
+            0x69 => put_f32(s.cur_kc, out),
+            0x6E => put_u16(0, out),
+            0x74 => put_f32(s.leso_b0k, out),
+            0x76 => put_f32(s.leso_z3k, out),
+            0x77 => put_f32(s.leso_wp, out),
+            0x78 => put_f32(s.leso_ws, out),
+            0x79 => put_f32(s.leso_wd, out),
+            0x7A => put_u16(s.fwc_enabled as u16, out),
+            0x7B => put_f32(s.fwc_i_max_a, out),
+            0x7F => put_f32(s.fwc_wm_base_rad_s, out),
+            0x80 => put_u16(0, out),
+            0xAD => put_u16(1, out),
+            0xB3 => put_f32(s.protect_peak_cur_a, out),
+            0xB4 => put_f32(s.protect_cont_cur_a, out),
+            0xB5 => put_f32(s.protect_cont_time_s, out),
+            0xB6 => put_f32(s.protect_overspeed_rad_s, out),
+            0xB7 => put_f32(s.protect_overspeed_time_s, out),
+            0xBB => put_f32(s.protect_track_err_rad, out),
+            0xBC => put_f32(s.protect_track_time_s, out),
+            0xBD => put_f32(s.protect_vbus_min_v, out),
+            0xBE => put_f32(s.protect_mcu_temp_max_c, out),
+            0xC8 => put_u16(16, out),
+            0xCC => put_u16(0, out),
+            0xD9 => put_u16(s.zazen_enabled as u16, out),
+            0xDA => put_f32(s.zazen_trigger_time_s, out),
+            0xE3 => put_f32(s.protect_cont_clear_time_s, out),
+            _ => {
+                out[0] = SYS_PARAM_UNREADABLE;
+                1
+            }
+        }
+    }
+
+    fn stage_param_write(&mut self, pid: u8, val: &[u8]) -> bool {
+        // Firmware-enforced blocklist matching `k2busd::proto::BLOCKED_WRITE_PARAM_IDS`
+        if matches!(pid, 0x09 | 0x0A | 0x19 | 0x5E | 0x6E | 0xCC) {
+            return false;
+        }
+        let rd_f32 = |b: &[u8]| -> Option<f32> {
+            if b.len() < 4 {
+                return None;
+            }
+            let f = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+            if f.is_finite() {
+                Some(f)
+            } else {
+                None
+            }
+        };
+        let rd_u16 = |b: &[u8]| -> Option<u16> {
+            if b.len() < 2 {
+                None
+            } else {
+                Some(u16::from_le_bytes([b[0], b[1]]))
+            }
+        };
+
+        let s = &mut self.staged;
+        match pid {
+            0x0C => {
+                let Some(m) = rd_u16(val) else {
+                    return false;
+                };
+                s.stall_mode = match m {
+                    1 => StallPinMode::HomingStall,
+                    3 => StallPinMode::CutterStall,
+                    _ => StallPinMode::PrintProtection,
+                };
+                true
+            }
+            0x0D => rd_f32(val).map(|v| s.stall_cur_a = v).is_some(),
+            0x0E => rd_f32(val).map(|v| s.stall_pos_err_rad = v).is_some(),
+            0x42 => rd_u16(val).map(|v| s.en_ffd_idiq = v != 0).is_some(),
+            0x43 => rd_u16(val).map(|v| s.en_ffd_uduq = v != 0).is_some(),
+            0x46 => rd_f32(val).map(|v| s.pos_kp = v).is_some(),
+            0x56 => rd_f32(val).map(|v| s.spd_kp = v).is_some(),
+            0x57 => rd_f32(val).map(|v| s.spd_ki = v).is_some(),
+            0x59 => rd_f32(val).map(|v| s.spd_kc = v).is_some(),
+            0x66 => rd_f32(val).map(|v| s.cur_kp = v).is_some(),
+            0x67 => rd_f32(val).map(|v| s.cur_ki = v).is_some(),
+            0x69 => rd_f32(val).map(|v| s.cur_kc = v).is_some(),
+            0x74 => rd_f32(val).map(|v| s.leso_b0k = v).is_some(),
+            0x76 => rd_f32(val).map(|v| s.leso_z3k = v).is_some(),
+            0x77 => rd_f32(val).map(|v| s.leso_wp = v).is_some(),
+            0x78 => rd_f32(val).map(|v| s.leso_ws = v).is_some(),
+            0x79 => rd_f32(val).map(|v| s.leso_wd = v).is_some(),
+            0x7A => rd_u16(val).map(|v| s.fwc_enabled = v != 0).is_some(),
+            0x7B => rd_f32(val).map(|v| s.fwc_i_max_a = v).is_some(),
+            0x7F => rd_f32(val).map(|v| s.fwc_wm_base_rad_s = v).is_some(),
+            0xB3 => rd_f32(val).map(|v| s.protect_peak_cur_a = v).is_some(),
+            0xB4 => rd_f32(val).map(|v| s.protect_cont_cur_a = v).is_some(),
+            0xB5 => rd_f32(val).map(|v| s.protect_cont_time_s = v).is_some(),
+            0xB6 => rd_f32(val).map(|v| s.protect_overspeed_rad_s = v).is_some(),
+            0xB7 => rd_f32(val).map(|v| s.protect_overspeed_time_s = v).is_some(),
+            0xBB => rd_f32(val).map(|v| s.protect_track_err_rad = v).is_some(),
+            0xBC => rd_f32(val).map(|v| s.protect_track_time_s = v).is_some(),
+            0xBD => rd_f32(val).map(|v| s.protect_vbus_min_v = v).is_some(),
+            0xBE => rd_f32(val).map(|v| s.protect_mcu_temp_max_c = v).is_some(),
+            0xD9 => rd_u16(val).map(|v| s.zazen_enabled = v != 0).is_some(),
+            0xDA => rd_f32(val).map(|v| s.zazen_trigger_time_s = v).is_some(),
+            0xE3 => rd_f32(val).map(|v| s.protect_cont_clear_time_s = v).is_some(),
+            _ => false,
+        }
+    }
+}

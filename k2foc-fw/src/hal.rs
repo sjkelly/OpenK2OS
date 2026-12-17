@@ -1,0 +1,722 @@
+//! `CH32V303CBT6` FOC servo hardware layer:
+//! - `12.0 MHz` HSE × 12 PLL = `144.0 MHz` clock tree + `QingKe V4` `64-bit` `144 MHz` `STK`
+//! - `TIM1` `28.571 kHz` (`ARR = 2520`) Center-Aligned 4-PWM (`PA8..PA11`) + `PB9` gate enable
+//! - Synchronized `ADC1` (`PA3` `Ia`, `IN16` die temp) + `ADC2` (`PA2` `Ib`, `PA1` `Vbus`)
+//!   with `256`-sample zero-current midpoint calibration
+//! - MagnTek `MT6826S` / `MT6835` `18 MHz` `SPI1` `15-bit` burst reader (`[0x30, 0x03, 0, 0] >> 1`)
+//! - `TIM3` External Clock Mode 1 (`PB4` `STEP`, `0` interrupts/step) + `EXTI8` (`PB8` `DIR`)
+//! - Circular `256`-byte `USART3_RX` `DMA1_Channel3` (`CIRC = 1`) + `PA0` `DE/~RE` RS485 TX
+
+use k2foc_core::{
+    clamp_f32, inv_park_2phase, modulate_4pwm_duties, park_2phase, sin_cos_f32, BoardSpec,
+    BoardVariant, ShuntCheckFault, ERR_BIT_ENCODER_READ, ERR_BIT_PHASE_OPEN,
+    ERR_BIT_SHUNT_MISMATCH, STEPPER_POLE_PAIRS, TIM1_PWM_ARR,
+};
+
+use crate::pac::*;
+
+/// Startup non-invasive $d$-axis shunt/winding resistance probe (`256` ISR ticks = `8.96 ms`).
+const SHUNT_PROBE_TOTAL_TICKS: u16 = 256;
+const SHUNT_PROBE_SETTLE_TICKS: u16 = 128;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShuntProbeStatus {
+    Pending,
+    Running { tick: u16 },
+    Passed,
+    Faulted(u32),
+}
+
+pub struct Ch32FocHal {
+    pub adc_ia_zero_lsb: f32,
+    pub adc_ib_zero_lsb: f32,
+    pub motion_dir_sign: f32,
+    pub last_encoder_15b: u16,
+    pub cached_vbus_v: f32,
+    pub cached_mcu_temp_c: f32,
+    last_tim3_cnt_u16: u16,
+    pub tim3_step_total: i64,
+    pub latest_step_edge_cycles: Option<u32>,
+    rx_dma_read_idx: u8,
+    slow_adc_div: u8,
+    pub shunt_probe: ShuntProbeStatus,
+    shunt_probe_id_accum: f32,
+    pub measured_loop_r_ohm: f32,
+    heartbeat_div: u16,
+}
+
+impl Default for Ch32FocHal {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Ch32FocHal {
+    pub const fn new() -> Self {
+        Self {
+            adc_ia_zero_lsb: 2048.0,
+            adc_ib_zero_lsb: 2048.0,
+            motion_dir_sign: 1.0,
+            last_encoder_15b: 0,
+            cached_vbus_v: 24.5,
+            cached_mcu_temp_c: 35.0,
+            last_tim3_cnt_u16: 0,
+            tim3_step_total: 0,
+            latest_step_edge_cycles: None,
+            rx_dma_read_idx: 0,
+            slow_adc_div: 0,
+            shunt_probe: ShuntProbeStatus::Pending,
+            shunt_probe_id_accum: 0.0,
+            measured_loop_r_ohm: 0.0,
+            heartbeat_div: 0,
+        }
+    }
+
+    /// Bring up clocks, boot-safe GPIOs, `STK`, `TIM1` (neutral 50%, `PB9` LOW), `ADC1`+`ADC2`
+    /// zero-current midpoint calibration, `SPI1`, `TIM3` + `EXTI8`, `USART3` circular `256 B`
+    /// `DMA1_Channel3` RX ring, and `PFIC` IRQ enables.
+    pub fn init_hardware<IO: ChipIo>(&mut self, io: &mut IO, motion_dir_sign: f32) {
+        self.motion_dir_sign = if motion_dir_sign < 0.0 { -1.0 } else { 1.0 };
+
+        self.init_clocks_144mhz(io);
+        self.init_gpios_boot_safe(io);
+        self.init_stk_144mhz(io);
+        self.init_tim1_center_4pwm_neutral(io);
+        self.init_dual_adc_and_calibrate_zero(io);
+        self.init_spi1_18mhz_mt6826s(io);
+        self.init_tim3_step_and_exti8_dir(io);
+        self.init_usart3_circular_dma_rs485(io);
+        self.init_pfic_interrupts(io);
+
+        // Mark normal boot magic in uninitialized SRAM `0x2000_1EC0` so unexpected watchdogs
+        // reboot into the application rather than halting in DFU; `opcode 0x0B` writes `0x8567`.
+        io.write_u16(BOOTLOADER_MAGIC_SRAM_ADDR, BOOTLOADER_MAGIC_NORMAL_APP);
+
+        // Prime initial Vbus, die temp, and encoder snapshot before first ISR tick
+        self.poll_slow_adc_vbus_and_temp(io);
+        if let Some(enc) = self.read_mt6826s_15b(io) {
+            self.last_encoder_15b = enc;
+        }
+    }
+
+    fn init_clocks_144mhz<IO: ChipIo>(&self, io: &mut IO) {
+        // 2 Flash wait states + prefetch buffer for 144 MHz HCLK
+        io.write_u32(
+            FLASH_R_BASE + FLASH_ACTLR_OFF,
+            FLASH_ACTLR_LATENCY_2_PRFTBE,
+        );
+
+        let ctlr = io.read_u32(RCC_BASE + RCC_CTLR_OFF) | RCC_CTLR_HSION | RCC_CTLR_HSEON;
+        io.write_u32(RCC_BASE + RCC_CTLR_OFF, ctlr);
+        let mut guard = 65_535u32;
+        while (io.read_u32(RCC_BASE + RCC_CTLR_OFF) & RCC_CTLR_HSERDY) == 0 && guard > 0 {
+            guard -= 1;
+        }
+
+        // HCLK = SYSCLK (144 MHz), PCLK2 = HCLK (144 MHz), PCLK1 = HCLK/2 (72 MHz),
+        // ADCCLK = PCLK2/8 (18 MHz), PLL = 12 MHz HSE * 12 = 144 MHz (`0x0029_C400`)
+        let cfgr0 = RCC_CFGR0_PPRE1_DIV2
+            | RCC_CFGR0_ADCPRE_DIV8
+            | RCC_CFGR0_PLLSRC_HSE
+            | RCC_CFGR0_PLLMUL12;
+        io.write_u32(RCC_BASE + RCC_CFGR0_OFF, cfgr0);
+
+        let ctlr_pll = io.read_u32(RCC_BASE + RCC_CTLR_OFF) | RCC_CTLR_PLLON;
+        io.write_u32(RCC_BASE + RCC_CTLR_OFF, ctlr_pll);
+        guard = 65_535;
+        while (io.read_u32(RCC_BASE + RCC_CTLR_OFF) & RCC_CTLR_PLLRDY) == 0 && guard > 0 {
+            guard -= 1;
+        }
+
+        io.write_u32(RCC_BASE + RCC_CFGR0_OFF, cfgr0 | RCC_CFGR0_SW_PLL);
+        guard = 65_535;
+        while (io.read_u32(RCC_BASE + RCC_CFGR0_OFF) & RCC_CFGR0_SWS_MASK) != RCC_CFGR0_SWS_PLL
+            && guard > 0
+        {
+            guard -= 1;
+        }
+
+        // Enable peripheral clocks
+        io.write_u32(RCC_BASE + RCC_AHBPCENR_OFF, RCC_AHB_DMA1EN);
+        io.write_u32(
+            RCC_BASE + RCC_APB2PCENR_OFF,
+            RCC_APB2_AFIOEN
+                | RCC_APB2_IOPAEN
+                | RCC_APB2_IOPBEN
+                | RCC_APB2_IOPCEN
+                | RCC_APB2_IOPDEN
+                | RCC_APB2_ADC1EN
+                | RCC_APB2_ADC2EN
+                | RCC_APB2_TIM1EN
+                | RCC_APB2_SPI1EN,
+        );
+        io.write_u32(
+            RCC_BASE + RCC_APB1PCENR_OFF,
+            RCC_APB1_TIM3EN | RCC_APB1_USART3EN,
+        );
+    }
+
+    fn init_gpios_boot_safe<IO: ChipIo>(&self, io: &mut IO) {
+        // Drive safe output latches BEFORE enabling output drivers:
+        // PA0 (RS485 DE) = LOW, PA4 (SPI1 CS) = HIGH, PB3 (STALL) = LOW, PB9 (BRIDGE EN) = LOW
+        io.write_u32(GPIOA_BASE + GPIO_BCR_OFF, 1 << 0);
+        io.write_u32(GPIOA_BASE + GPIO_BSHR_OFF, 1 << 4);
+        io.write_u32(GPIOB_BASE + GPIO_BCR_OFF, (1 << 3) | (1 << 9));
+        io.write_u32(GPIOC_BASE + GPIO_BCR_OFF, 1 << 13);
+
+        // GPIOA[7:0]: PA0=Out_PP, PA1..3=AIN, PA4=Out_PP, PA5=AF_PP, PA6=IN_FLOAT, PA7=AF_PP
+        let pa_cfglr = (GPIO_MODE_OUT_PP_50MHZ << 0)
+            | (GPIO_MODE_AIN << 4)
+            | (GPIO_MODE_AIN << 8)
+            | (GPIO_MODE_AIN << 12)
+            | (GPIO_MODE_OUT_PP_50MHZ << 16)
+            | (GPIO_MODE_AF_PP_50MHZ << 20)
+            | (GPIO_MODE_IN_FLOATING << 24)
+            | (GPIO_MODE_AF_PP_50MHZ << 28);
+        io.write_u32(GPIOA_BASE + GPIO_CFGLR_OFF, pa_cfglr);
+
+        // GPIOA[15:8]: PA8..11 = TIM1_CH1..4 AF_PP; preserve PA13/PA14 WCH-LinkE 2-wire SDI!
+        let pa_cfghr_keep = io.read_u32(GPIOA_BASE + GPIO_CFGHR_OFF) & 0xFFFF_0000;
+        let pa_cfghr = pa_cfghr_keep
+            | (GPIO_MODE_AF_PP_50MHZ << 0)
+            | (GPIO_MODE_AF_PP_50MHZ << 4)
+            | (GPIO_MODE_AF_PP_50MHZ << 8)
+            | (GPIO_MODE_AF_PP_50MHZ << 12);
+        io.write_u32(GPIOA_BASE + GPIO_CFGHR_OFF, pa_cfghr);
+
+        // GPIOB[7:0]: PB3=Out_PP (STALL), PB4=IN_FLOAT (TIM3_CH1 STEP), PB5=IN_FLOAT (~EN)
+        let pb_cfglr_keep = io.read_u32(GPIOB_BASE + GPIO_CFGLR_OFF) & 0xFF00_0FFF;
+        let pb_cfglr = pb_cfglr_keep
+            | (GPIO_MODE_OUT_PP_50MHZ << 12)
+            | (GPIO_MODE_IN_FLOATING << 16)
+            | (GPIO_MODE_IN_FLOATING << 20);
+        io.write_u32(GPIOB_BASE + GPIO_CFGLR_OFF, pb_cfglr);
+
+        // GPIOB[15:8]: PB8=IN_FLOAT (DIR), PB9=Out_PP (BRIDGE EN), PB10=AF_PP (TX), PB11=IN_FLOAT (RX)
+        let pb_cfghr_keep = io.read_u32(GPIOB_BASE + GPIO_CFGHR_OFF) & 0xFFFF_0000;
+        let pb_cfghr = pb_cfghr_keep
+            | (GPIO_MODE_IN_FLOATING << 0)
+            | (GPIO_MODE_OUT_PP_50MHZ << 4)
+            | (GPIO_MODE_AF_PP_50MHZ << 8)
+            | (GPIO_MODE_IN_FLOATING << 12);
+        io.write_u32(GPIOB_BASE + GPIO_CFGHR_OFF, pb_cfghr);
+
+        // GPIOC[15:8]: PC13=Out_PP (status heartbeat LED)
+        let pc_cfghr_keep = io.read_u32(GPIOC_BASE + GPIO_CFGHR_OFF) & !(0xF << 20);
+        io.write_u32(
+            GPIOC_BASE + GPIO_CFGHR_OFF,
+            pc_cfghr_keep | (GPIO_MODE_OUT_PP_50MHZ << 20),
+        );
+
+        // AFIO: PartialRemap_TIM3 (`PB4 = TIM3_CH1`) without touching SWJ_CFG (`PA13/PA14` SDI active)
+        let pcfr1 = (io.read_u32(AFIO_BASE + AFIO_PCFR1_OFF) & !AFIO_PCFR1_TIM3_REMAP_MASK)
+            | AFIO_PCFR1_TIM3_PARTIAL_REMAP;
+        io.write_u32(AFIO_BASE + AFIO_PCFR1_OFF, pcfr1);
+    }
+
+    fn init_stk_144mhz<IO: ChipIo>(&self, io: &mut IO) {
+        io.write_u32(STK_BASE + STK_CTLR_OFF, STK_CTLR_STE_HCLK);
+    }
+
+    fn init_tim1_center_4pwm_neutral<IO: ChipIo>(&self, io: &mut IO) {
+        let mid = (TIM1_PWM_ARR / 2) as u32;
+        io.write_u32(TIM1_BASE + TIM_CTLR1_OFF, 0);
+        io.write_u32(TIM1_BASE + TIM_PSC_OFF, 0);
+        io.write_u32(TIM1_BASE + TIM_ATRLR_OFF, TIM1_PWM_ARR as u32);
+        // RPTCR = 1 in Center-Aligned Mode 1 fires UIF + TRGO once per full 35 us up-down carrier
+        io.write_u32(TIM1_BASE + TIM_RPTCR_OFF, 1);
+        io.write_u32(TIM1_BASE + TIM_CH1CVR_OFF, mid);
+        io.write_u32(TIM1_BASE + TIM_CH2CVR_OFF, mid);
+        io.write_u32(TIM1_BASE + TIM_CH3CVR_OFF, mid);
+        io.write_u32(TIM1_BASE + TIM_CH4CVR_OFF, mid);
+        // PWM Mode 1 (`0b110 << 4`) + OCxPE (`1 << 3`) = `0x68` on all 4 channels
+        io.write_u32(TIM1_BASE + TIM_CHCTLR1_OFF, 0x6868);
+        io.write_u32(TIM1_BASE + TIM_CHCTLR2_OFF, 0x6868);
+        io.write_u32(TIM1_BASE + TIM_CCER_OFF, 0x1111);
+        io.write_u32(TIM1_BASE + TIM_CTLR2_OFF, TIM_CTLR2_MMS_UPDATE);
+        io.write_u32(TIM1_BASE + TIM_SWEVGR_OFF, TIM_SWEVGR_UG);
+        io.write_u32(TIM1_BASE + TIM_INTFR_OFF, 0);
+        io.write_u32(TIM1_BASE + TIM_BDTR_OFF, TIM_BDTR_MOE);
+        io.write_u32(TIM1_BASE + TIM_DMAINTENR_OFF, TIM_DMAINTENR_UIE);
+        io.write_u32(
+            TIM1_BASE + TIM_CTLR1_OFF,
+            TIM_CTLR1_CMS_CENTER1 | TIM_CTLR1_ARPE | TIM_CTLR1_CEN,
+        );
+    }
+
+    fn init_dual_adc_and_calibrate_zero<IO: ChipIo>(&mut self, io: &mut IO) {
+        // Sample times: IN3 (`Ia`, PA3) & IN2 (`Ib`, PA2) = 28.5 cycles (`0b011`);
+        // IN1 (`Vbus`, PA1) & IN16 (`TempSensor`) = 239.5 cycles (`0b111`).
+        io.write_u32(ADC1_BASE + ADC_SAMPTR2_OFF, 0b011 << (3 * 3));
+        io.write_u32(ADC1_BASE + ADC_SAMPTR1_OFF, 0b111 << (6 * 3)); // ch 16
+        io.write_u32(
+            ADC2_BASE + ADC_SAMPTR2_OFF,
+            (0b111 << (1 * 3)) | (0b011 << (2 * 3)),
+        );
+
+        // Injected 1-conversion sequence (`JL=0` -> `JSQ4` bits 19:15):
+        // ADC1 injected = ch 3 (`PA3` `Ia`), ADC2 injected = ch 2 (`PA2` `Ib`)
+        io.write_u32(ADC1_BASE + ADC_ISQR_OFF, 3u32 << 15);
+        io.write_u32(ADC2_BASE + ADC_ISQR_OFF, 2u32 << 15);
+
+        // Regular 1-conversion sequence (`L=0` -> `SQ1` bits 4:0):
+        // ADC1 regular = ch 16 (`TempSensor`), ADC2 regular = ch 1 (`PA1` `Vbus`)
+        io.write_u32(ADC1_BASE + ADC_RSQR3_OFF, 16);
+        io.write_u32(ADC2_BASE + ADC_RSQR3_OFF, 1);
+
+        io.write_u32(
+            ADC1_BASE + ADC_CTLR1_OFF,
+            ADC_CTLR1_DUALMOD_INJEC_SIMULT,
+        );
+        io.write_u32(ADC2_BASE + ADC_CTLR1_OFF, 0);
+
+        // Power on + self-calibrate ADC1 & ADC2 while PB9 is LOW (zero phase current!)
+        for &base in &[ADC1_BASE, ADC2_BASE] {
+            let extra = if base == ADC1_BASE {
+                ADC_CTLR2_TSVREFE
+            } else {
+                0
+            };
+            io.write_u32(base + ADC_CTLR2_OFF, ADC_CTLR2_ADON | extra);
+            io.write_u32(
+                base + ADC_CTLR2_OFF,
+                ADC_CTLR2_ADON | ADC_CTLR2_RSTCAL | extra,
+            );
+            let mut g = 8192u32;
+            while (io.read_u32(base + ADC_CTLR2_OFF) & ADC_CTLR2_RSTCAL) != 0 && g > 0 {
+                g -= 1;
+            }
+            io.write_u32(base + ADC_CTLR2_OFF, ADC_CTLR2_ADON | ADC_CTLR2_CAL | extra);
+            g = 8192;
+            while (io.read_u32(base + ADC_CTLR2_OFF) & ADC_CTLR2_CAL) != 0 && g > 0 {
+                g -= 1;
+            }
+        }
+
+        // Measure 256 software-triggered injected pairs for zero-current midpoint offsets
+        let mut sum_a = 0u32;
+        let mut sum_b = 0u32;
+        let sw_inj_1 = ADC_CTLR2_ADON
+            | ADC_CTLR2_TSVREFE
+            | ADC_CTLR2_JEXTTRIG
+            | ADC_CTLR2_JEXTSEL_SW
+            | ADC_CTLR2_EXTTRIG
+            | ADC_CTLR2_EXTSEL_SW;
+        io.write_u32(ADC1_BASE + ADC_CTLR2_OFF, sw_inj_1);
+        io.write_u32(
+            ADC2_BASE + ADC_CTLR2_OFF,
+            ADC_CTLR2_ADON | ADC_CTLR2_JEXTTRIG | ADC_CTLR2_JEXTSEL_SW | ADC_CTLR2_EXTTRIG | ADC_CTLR2_EXTSEL_SW,
+        );
+        for _ in 0..256 {
+            io.write_u32(ADC1_BASE + ADC_STATR_OFF, 0);
+            io.write_u32(ADC1_BASE + ADC_CTLR2_OFF, sw_inj_1 | ADC_CTLR2_JSWSTART);
+            let mut g = 1024u32;
+            while (io.read_u32(ADC1_BASE + ADC_STATR_OFF) & ADC_STATR_JEOC) == 0 && g > 0 {
+                g -= 1;
+            }
+            sum_a += io.read_u32(ADC1_BASE + ADC_IDATAR1_OFF) & 0x0FFF;
+            sum_b += io.read_u32(ADC2_BASE + ADC_IDATAR1_OFF) & 0x0FFF;
+        }
+        let avg_a = (sum_a as f32) / 256.0;
+        let avg_b = (sum_b as f32) / 256.0;
+        self.adc_ia_zero_lsb = clamp_f32(avg_a, 1800.0, 2300.0);
+        self.adc_ib_zero_lsb = clamp_f32(avg_b, 1800.0, 2300.0);
+
+        // Switch ADC1 injected trigger to hardware `TIM1_TRGO` (`JEXTSEL = 000`) and kick regular Vbus/Temp
+        io.write_u32(
+            ADC1_BASE + ADC_CTLR2_OFF,
+            ADC_CTLR2_ADON
+                | ADC_CTLR2_TSVREFE
+                | ADC_CTLR2_JEXTTRIG
+                | ADC_CTLR2_EXTTRIG
+                | ADC_CTLR2_EXTSEL_SW
+                | ADC_CTLR2_SWSTART,
+        );
+        io.write_u32(
+            ADC2_BASE + ADC_CTLR2_OFF,
+            ADC_CTLR2_ADON
+                | ADC_CTLR2_JEXTTRIG
+                | ADC_CTLR2_EXTTRIG
+                | ADC_CTLR2_EXTSEL_SW
+                | ADC_CTLR2_SWSTART,
+        );
+    }
+
+    fn init_spi1_18mhz_mt6826s<IO: ChipIo>(&self, io: &mut IO) {
+        io.write_u32(GPIOA_BASE + GPIO_BSHR_OFF, 1 << 4); // CS idle HIGH
+        io.write_u32(SPI1_BASE + SPI_CTLR1_OFF, SPI1_CTLR1_18MHZ_MODE3);
+    }
+
+    fn init_tim3_step_and_exti8_dir<IO: ChipIo>(&mut self, io: &mut IO) {
+        io.write_u32(TIM3_BASE + TIM_CTLR1_OFF, 0);
+        io.write_u32(TIM3_BASE + TIM_PSC_OFF, 0);
+        io.write_u32(TIM3_BASE + TIM_ATRLR_OFF, 0xFFFF);
+        // CH1 = TI1 input with digital glitch filter `IC1F = 4` (`0x0041`)
+        io.write_u32(TIM3_BASE + TIM_CHCTLR1_OFF, 0x0041);
+        io.write_u32(TIM3_BASE + TIM_CCER_OFF, 0x0000);
+        // External Clock Mode 1 (`SMS = 111`) clocked by `TI1FP1` (`TS = 101`) = `0x0057`
+        io.write_u32(TIM3_BASE + TIM_SMCFGR_OFF, 0x0057);
+        io.write_u32(TIM3_BASE + TIM_CNT_OFF, 0);
+        self.last_tim3_cnt_u16 = 0;
+        self.tim3_step_total = 0;
+
+        // Route PB8 -> EXTI8 (both edges) and sync initial `TIM3->CTLR1.DIR`
+        let exticr3 = (io.read_u32(AFIO_BASE + AFIO_EXTICR3_OFF) & !0x000F) | 0x0001;
+        io.write_u32(AFIO_BASE + AFIO_EXTICR3_OFF, exticr3);
+        io.write_u32(
+            EXTI_BASE + EXTI_RTENR_OFF,
+            io.read_u32(EXTI_BASE + EXTI_RTENR_OFF) | EXTI_LINE8_PB8_DIR,
+        );
+        io.write_u32(
+            EXTI_BASE + EXTI_FTENR_OFF,
+            io.read_u32(EXTI_BASE + EXTI_FTENR_OFF) | EXTI_LINE8_PB8_DIR,
+        );
+        io.write_u32(EXTI_BASE + EXTI_INTFR_OFF, EXTI_LINE8_PB8_DIR);
+        io.write_u32(
+            EXTI_BASE + EXTI_INTENR_OFF,
+            io.read_u32(EXTI_BASE + EXTI_INTENR_OFF) | EXTI_LINE8_PB8_DIR,
+        );
+
+        self.sync_tim3_dir_from_pb8(io, true);
+    }
+
+    fn init_usart3_circular_dma_rs485<IO: ChipIo>(&mut self, io: &mut IO) {
+        io.write_u32(GPIOA_BASE + GPIO_BCR_OFF, 1 << 0); // PA0 DE/~RE = Receive
+        io.write_u32(USART3_BASE + USART_CTLR1_OFF, 0);
+        io.write_u32(USART3_BASE + USART_BRR_OFF, USART3_BRR_230400_AT_72MHZ);
+        io.bind_rx_dma_ring();
+        self.rx_dma_read_idx = 0;
+        io.write_u32(USART3_BASE + USART_CTLR3_OFF, USART_CTLR3_DMAR);
+        io.write_u32(
+            USART3_BASE + USART_CTLR1_OFF,
+            USART_CTLR1_UE | USART_CTLR1_RE | USART_CTLR1_TE,
+        );
+    }
+
+    fn init_pfic_interrupts<IO: ChipIo>(&self, io: &mut IO) {
+        // Give `EXTI9_5` (`DIR` edge) highest preemption priority `0x00` (`0` jitter direction flip)
+        // and `TIM1_UP` (`28.571 kHz` FOC ISR) priority `0x20`.
+        io.write_u8(PFIC_BASE + PFIC_IPRIOR_OFF + (IRQN_EXTI9_5 as u32), 0x00);
+        io.write_u8(PFIC_BASE + PFIC_IPRIOR_OFF + (IRQN_TIM1_UP as u32), 0x20);
+        let mask = (1u32 << (IRQN_EXTI9_5 - 32)) | (1u32 << (IRQN_TIM1_UP - 32));
+        io.write_u32(PFIC_BASE + PFIC_IENR2_OFF, mask);
+    }
+
+    /// Synchronize `TIM3->CTLR1.DIR` immediately from live `PB8` (`DIR`) pin state.
+    #[inline]
+    pub fn sync_tim3_dir_from_pb8<IO: ChipIo>(&self, io: &mut IO, enable_cen: bool) {
+        let pb8_high = (io.read_u32(GPIOB_BASE + GPIO_INDR_OFF) & (1 << 8)) != 0;
+        let invert_for_motion_dir = self.motion_dir_sign < 0.0;
+        let count_down = pb8_high ^ invert_for_motion_dir;
+        let mut ctlr1 = if enable_cen { TIM_CTLR1_CEN } else { 0 };
+        if count_down {
+            ctlr1 |= TIM_CTLR1_DIR_DOWN;
+        }
+        io.write_u32(TIM3_BASE + TIM_CTLR1_OFF, ctlr1);
+    }
+
+    /// `EXTI9_5_IRQHandler` (`mtvec[39]`): `PB8` `DIR` edge ISR.
+    #[inline]
+    pub fn on_exti8_dir_irq<IO: ChipIo>(&self, io: &mut IO) {
+        io.write_u32(EXTI_BASE + EXTI_INTFR_OFF, EXTI_LINE8_PB8_DIR);
+        self.sync_tim3_dir_from_pb8(io, true);
+    }
+
+    /// Read `15-bit` (`0..32,767`) mechanical angle from MagnTek `MT6826S` / `MT6835` over `SPI1`.
+    #[inline]
+    pub fn read_mt6826s_15b<IO: ChipIo>(&mut self, io: &mut IO) -> Option<u16> {
+        io.write_u32(GPIOA_BASE + GPIO_BCR_OFF, 1 << 4); // CS LOW
+        let rx = io.spi1_transfer4([0x30, 0x03, 0x00, 0x00]);
+        io.write_u32(GPIOA_BASE + GPIO_BSHR_OFF, 1 << 4); // CS HIGH
+        let bytes = rx?;
+        let raw16 = ((bytes[2] as u16) << 8) | (bytes[3] as u16);
+        let enc15 = (raw16 >> 1) & 0x7FFF;
+        self.last_encoder_15b = enc15;
+        Some(enc15)
+    }
+
+    /// Read active-LOW `PB5` (`~EN`): returns `true` when asserted (`PB5 == 0`).
+    #[inline(always)]
+    pub fn is_pb5_enable_low<IO: ChipIo>(&self, io: &IO) -> bool {
+        (io.read_u32(GPIOB_BASE + GPIO_INDR_OFF) & (1 << 5)) == 0
+    }
+
+    /// Immediately cut H-bridge power (`PB9 = LOW`) and set neutral `50%` `TIM1_CH1..4` duties.
+    #[inline(always)]
+    pub fn force_bridge_off_and_neutral_pwm<IO: ChipIo>(&self, io: &mut IO) {
+        io.write_u32(GPIOB_BASE + GPIO_BCR_OFF, 1 << 9);
+        let mid = (TIM1_PWM_ARR / 2) as u32;
+        io.write_u32(TIM1_BASE + TIM_CH1CVR_OFF, mid);
+        io.write_u32(TIM1_BASE + TIM_CH2CVR_OFF, mid);
+        io.write_u32(TIM1_BASE + TIM_CH3CVR_OFF, mid);
+        io.write_u32(TIM1_BASE + TIM_CH4CVR_OFF, mid);
+    }
+
+    #[inline(always)]
+    pub fn write_pwm_and_bridge_en<IO: ChipIo>(&self, io: &mut IO, ccr: [u16; 4], bridge_en: bool) {
+        io.write_u32(TIM1_BASE + TIM_CH1CVR_OFF, ccr[0] as u32);
+        io.write_u32(TIM1_BASE + TIM_CH2CVR_OFF, ccr[1] as u32);
+        io.write_u32(TIM1_BASE + TIM_CH3CVR_OFF, ccr[2] as u32);
+        io.write_u32(TIM1_BASE + TIM_CH4CVR_OFF, ccr[3] as u32);
+        if bridge_en {
+            io.write_u32(GPIOB_BASE + GPIO_BSHR_OFF, 1 << 9);
+        } else {
+            io.write_u32(GPIOB_BASE + GPIO_BCR_OFF, 1 << 9);
+        }
+    }
+
+    #[inline(always)]
+    pub fn set_pb3_stall_pin<IO: ChipIo>(&self, io: &mut IO, asserted: bool) {
+        if asserted {
+            io.write_u32(GPIOB_BASE + GPIO_BSHR_OFF, 1 << 3);
+        } else {
+            io.write_u32(GPIOB_BASE + GPIO_BCR_OFF, 1 << 3);
+        }
+    }
+
+    /// Unwrap `16-bit` `TIM3->CNT` (`PB4` hardware `STEP` pulse counter) into 64-bit cumulative
+    /// microsteps and capture `144 MHz` `STK->CNTL` timestamp when step pulses arrived.
+    #[inline]
+    pub fn sample_tim3_steps_and_stk<IO: ChipIo>(&mut self, io: &IO) -> (i64, Option<u32>) {
+        let now_cnt = (io.read_u32(TIM3_BASE + TIM_CNT_OFF) & 0xFFFF) as u16;
+        let now_stk = io.read_u32(STK_BASE + STK_CNTL_OFF);
+        let delta = (now_cnt.wrapping_sub(self.last_tim3_cnt_u16)) as i16;
+        self.last_tim3_cnt_u16 = now_cnt;
+        if delta != 0 {
+            self.tim3_step_total += delta as i64;
+            self.latest_step_edge_cycles = Some(now_stk);
+        }
+        (self.tim3_step_total, self.latest_step_edge_cycles)
+    }
+
+    /// Read simultaneous `Ia` (`PA3`, `ADC1->IDATAR1`) and `Ib` (`PA2`, `ADC2->IDATAR1`).
+    #[inline(always)]
+    pub fn read_phase_currents_ab<IO: ChipIo>(&self, io: &IO, spec: &BoardSpec) -> (f32, f32) {
+        let raw_a = (io.read_u32(ADC1_BASE + ADC_IDATAR1_OFF) & 0x0FFF) as u16;
+        let raw_b = (io.read_u32(ADC2_BASE + ADC_IDATAR1_OFF) & 0x0FFF) as u16;
+        let ia = spec.adc_to_current_a(raw_a, self.adc_ia_zero_lsb, self.motion_dir_sign);
+        let ib = spec.adc_to_current_a(raw_b, self.adc_ib_zero_lsb, self.motion_dir_sign);
+        (ia, ib)
+    }
+
+    /// Non-blocking `446 Hz` background regular-channel read of `PA1` `Vbus` and `IN16` `TS_CAL` die temp.
+    pub fn poll_slow_adc_vbus_and_temp<IO: ChipIo>(&mut self, io: &mut IO) {
+        if (io.read_u32(ADC2_BASE + ADC_STATR_OFF) & ADC_STATR_EOC) != 0 {
+            let raw_vbus = (io.read_u32(ADC2_BASE + ADC_RDATAR_OFF) & 0x0FFF) as u16;
+            let v = BoardSpec::adc_to_vbus_v(raw_vbus);
+            if v > 2.0 {
+                self.cached_vbus_v = v;
+            }
+        }
+        if (io.read_u32(ADC1_BASE + ADC_STATR_OFF) & ADC_STATR_EOC) != 0 {
+            let raw_temp = (io.read_u32(ADC1_BASE + ADC_RDATAR_OFF) & 0x0FFF) as u16;
+            self.cached_mcu_temp_c = Self::convert_die_temp_c(raw_temp, io.read_u32(TS_CAL_ADDR));
+        }
+
+        // Re-trigger next regular conversion pair without blocking
+        io.write_u32(
+            ADC1_BASE + ADC_CTLR2_OFF,
+            ADC_CTLR2_ADON
+                | ADC_CTLR2_TSVREFE
+                | ADC_CTLR2_JEXTTRIG
+                | ADC_CTLR2_EXTTRIG
+                | ADC_CTLR2_EXTSEL_SW
+                | ADC_CTLR2_SWSTART,
+        );
+        io.write_u32(
+            ADC2_BASE + ADC_CTLR2_OFF,
+            ADC_CTLR2_ADON
+                | ADC_CTLR2_JEXTTRIG
+                | ADC_CTLR2_EXTTRIG
+                | ADC_CTLR2_EXTSEL_SW
+                | ADC_CTLR2_SWSTART,
+        );
+    }
+
+    #[inline]
+    pub fn convert_die_temp_c(raw_12b: u16, ts_cal_word: u32) -> f32 {
+        let cal_lo = (ts_cal_word & 0xFFFF) as u16;
+        let cal_hi = ((ts_cal_word >> 16) & 0xFFFF) as u16;
+        let (v25_mv, t0_c) = if (1100..=1800).contains(&cal_lo) && (15..=40).contains(&cal_hi) {
+            (cal_lo as f32, cal_hi as f32)
+        } else {
+            (1430.0, 25.0)
+        };
+        let vsense_mv = (raw_12b as f32) * (3300.0 / 4096.0);
+        clamp_f32(t0_c + (v25_mv - vsense_mv) / 4.3, -40.0, 150.0)
+    }
+
+    /// Tick periodic slow-ADC + LED heartbeat inside the `28.571 kHz` ISR (`0` blocking loops).
+    #[inline]
+    pub fn tick_aux_28k57<IO: ChipIo>(&mut self, io: &mut IO, faulted: bool) {
+        self.slow_adc_div = self.slow_adc_div.wrapping_add(1);
+        if (self.slow_adc_div & 0x3F) == 0 {
+            self.poll_slow_adc_vbus_and_temp(io);
+        }
+        self.heartbeat_div = self.heartbeat_div.wrapping_add(1);
+        let blink_mask = if faulted { 0x0FFF } else { 0x3FFF };
+        if (self.heartbeat_div & blink_mask) == 0 {
+            if (io.read_u32(GPIOC_BASE + GPIO_OUTDR_OFF) & (1 << 13)) != 0 {
+                io.write_u32(GPIOC_BASE + GPIO_BCR_OFF, 1 << 13);
+            } else {
+                io.write_u32(GPIOC_BASE + GPIO_BSHR_OFF, 1 << 13);
+            }
+        }
+    }
+
+    /// Execute one tick of the one-time startup $u_d / i_d$ shunt & winding resistance safety gate.
+    /// Returns `Some(ccr)` while probing (before closed-loop torque is handed to `FocController`),
+    /// or `None` once `ShuntProbeStatus::Passed`.
+    pub fn step_startup_shunt_probe<IO: ChipIo>(
+        &mut self,
+        io: &mut IO,
+        spec: &BoardSpec,
+        elec_offset_rad: f32,
+        phase_order_invert: bool,
+        ia_a: f32,
+        ib_a_raw: f32,
+    ) -> Option<Result<[u16; 4], u32>> {
+        match self.shunt_probe {
+            ShuntProbeStatus::Passed => None,
+            ShuntProbeStatus::Faulted(bits) => {
+                self.force_bridge_off_and_neutral_pwm(io);
+                Some(Err(bits))
+            }
+            ShuntProbeStatus::Pending => {
+                self.shunt_probe = ShuntProbeStatus::Running { tick: 0 };
+                self.shunt_probe_id_accum = 0.0;
+                self.step_startup_shunt_probe(
+                    io,
+                    spec,
+                    elec_offset_rad,
+                    phase_order_invert,
+                    ia_a,
+                    ib_a_raw,
+                )
+            }
+            ShuntProbeStatus::Running { tick } => {
+                let Some(enc_15b) = self.read_mt6826s_15b(io) else {
+                    self.shunt_probe = ShuntProbeStatus::Faulted(ERR_BIT_ENCODER_READ);
+                    self.force_bridge_off_and_neutral_pwm(io);
+                    return Some(Err(ERR_BIT_ENCODER_READ));
+                };
+                let ud_probe_v = match spec.variant {
+                    BoardVariant::Nema17Axis023 => 0.15,
+                    BoardVariant::ExtruderPancake022 => 0.06,
+                };
+                let mech_rad = BoardSpec::encoder_15b_to_mech_rad(enc_15b);
+                let elec_rad = (STEPPER_POLE_PAIRS as f32) * mech_rad - elec_offset_rad;
+                let (sin_e, cos_e) = sin_cos_f32(elec_rad);
+                let ib_a = if phase_order_invert {
+                    -ib_a_raw
+                } else {
+                    ib_a_raw
+                };
+                let (id_meas, _iq_meas) = park_2phase(ia_a, ib_a, sin_e, cos_e);
+
+                if tick >= SHUNT_PROBE_SETTLE_TICKS {
+                    self.shunt_probe_id_accum += id_meas;
+                }
+
+                let next_tick = tick + 1;
+                if next_tick >= SHUNT_PROBE_TOTAL_TICKS {
+                    let samples = (SHUNT_PROBE_TOTAL_TICKS - SHUNT_PROBE_SETTLE_TICKS) as f32;
+                    let avg_id = self.shunt_probe_id_accum / samples;
+                    match spec.verify_shunt_and_winding_resistance(ud_probe_v, avg_id) {
+                        Ok(r_meas) => {
+                            self.measured_loop_r_ohm = r_meas;
+                            self.shunt_probe = ShuntProbeStatus::Passed;
+                            return None;
+                        }
+                        Err(ShuntCheckFault::PhaseOpenCircuit) => {
+                            self.shunt_probe = ShuntProbeStatus::Faulted(ERR_BIT_PHASE_OPEN);
+                            self.force_bridge_off_and_neutral_pwm(io);
+                            return Some(Err(ERR_BIT_PHASE_OPEN));
+                        }
+                        Err(_) => {
+                            self.shunt_probe = ShuntProbeStatus::Faulted(ERR_BIT_SHUNT_MISMATCH);
+                            self.force_bridge_off_and_neutral_pwm(io);
+                            return Some(Err(ERR_BIT_SHUNT_MISMATCH));
+                        }
+                    }
+                }
+
+                self.shunt_probe = ShuntProbeStatus::Running { tick: next_tick };
+                let (va, vb_rot) = inv_park_2phase(ud_probe_v, 0.0, sin_e, cos_e);
+                let vb_phys = if phase_order_invert { -vb_rot } else { vb_rot };
+                let ccr = modulate_4pwm_duties(va, vb_phys, self.cached_vbus_v, TIM1_PWM_ARR);
+                self.write_pwm_and_bridge_en(io, ccr, true);
+                Some(Ok(ccr))
+            }
+        }
+    }
+
+    /// Drain newly received bytes from the `256`-byte hardware circular `DMA1_Channel3` (`USART3_RX`)
+    /// ring without EVER disabling or reloading `DMA1_Channel3`.
+    ///
+    /// Any transient `USART3` `ORE`/`FE`/`NE` error flag is cleared in place via `STATR` + `DATAR`.
+    pub fn drain_rs485_circular_rx<IO: ChipIo, F: FnMut(u8)>(&mut self, io: &IO, mut on_byte: F) {
+        let statr = io.read_u32(USART3_BASE + USART_STATR_OFF);
+        if (statr & USART_STATR_ERR_MASK) != 0 {
+            let _ = io.read_u32(USART3_BASE + USART_DATAR_OFF);
+        }
+        let cntr = io.read_u32(DMA1_CH3_BASE + DMA_CNTR_OFF);
+        let write_idx = (256u32.wrapping_sub(cntr) & 0xFF) as u8;
+        let mut guard = 0u16;
+        while self.rx_dma_read_idx != write_idx && guard < 256 {
+            let b = io.read_rx_dma_byte(self.rx_dma_read_idx);
+            self.rx_dma_read_idx = self.rx_dma_read_idx.wrapping_add(1);
+            on_byte(b);
+            guard += 1;
+        }
+    }
+
+    /// Transmit a `0xF7` reply frame over `USART3` (`PB10`), asserting `PA0` (`DE/~RE = HIGH`)
+    /// only across the frame and waiting for `TC` before returning `PA0 = LOW`.
+    pub fn transmit_rs485_frame<IO: ChipIo>(&self, io: &mut IO, wire: &[u8]) {
+        if wire.is_empty() {
+            return;
+        }
+        io.write_u32(GPIOA_BASE + GPIO_BSHR_OFF, 1 << 0); // PA0 DE = HIGH
+        // Clear any prior TC bit before shifting bytes out
+        let _ = io.read_u32(USART3_BASE + USART_STATR_OFF);
+        for &b in wire {
+            if !io.usart3_tx_byte(b) {
+                break;
+            }
+        }
+        let _ = io.usart3_wait_tc();
+        io.write_u32(GPIOA_BASE + GPIO_BCR_OFF, 1 << 0); // PA0 ~RE = LOW
+    }
+
+    /// Latch multi-drop RS485 address `0x81 + DIR + 2 * STEP` during `0x0E 0x01` wake,
+    /// briefly floating `PB3` matching stock `mot2_002_081` strapping behavior.
+    pub fn latch_wake_rs485_addr<IO: ChipIo>(&self, io: &mut IO, pb3_was_high: bool) -> u8 {
+        let saved_cfglr = io.read_u32(GPIOB_BASE + GPIO_CFGLR_OFF);
+        let float_pb3 = (saved_cfglr & !(0xF << 12)) | (GPIO_MODE_IN_FLOATING << 12);
+        io.write_u32(GPIOB_BASE + GPIO_CFGLR_OFF, float_pb3);
+
+        let indr = io.read_u32(GPIOB_BASE + GPIO_INDR_OFF);
+        let dir_bit = ((indr >> 8) & 1) as u8; // PB8 = DIR
+        let step_bit = ((indr >> 4) & 1) as u8; // PB4 = STEP
+        let addr = 0x81u8 + dir_bit + 2 * step_bit;
+
+        self.set_pb3_stall_pin(io, pb3_was_high);
+        io.write_u32(GPIOB_BASE + GPIO_CFGLR_OFF, saved_cfglr);
+        addr
+    }
+
+    /// Trigger safe re-entry into the `12 KiB` factory RS485 bootloader (`0x0800_0000`):
+    /// 1. Cuts `PB9 = LOW` and sets neutral `TIM1` PWM duties,
+    /// 2. Writes `0x8567` to `0x2000_1EC0` (`boot_key` SRAM magic checked by factory bootloader),
+    /// 3. Starts hardware `IWDG` (`IWDG->CTLR = 0xCCCC`) with minimum reload so silicon resets cleanly.
+    pub fn enter_factory_rs485_bootloader<IO: ChipIo>(&self, io: &mut IO) {
+        self.force_bridge_off_and_neutral_pwm(io);
+        io.write_u16(BOOTLOADER_MAGIC_SRAM_ADDR, BOOTLOADER_MAGIC_ENTER_DFU);
+        io.write_u32(IWDG_BASE + IWDG_CTLR_OFF, IWDG_KEY_UNLOCK);
+        io.write_u32(IWDG_BASE + IWDG_PSCR_OFF, 0); // /4 prescaler (~10 kHz)
+        io.write_u32(IWDG_BASE + IWDG_RLDR_OFF, 2); // ~0.3 ms reset
+        io.write_u32(IWDG_BASE + IWDG_CTLR_OFF, IWDG_KEY_RELOAD);
+        io.write_u32(IWDG_BASE + IWDG_CTLR_OFF, IWDG_KEY_ENABLE);
+    }
+}

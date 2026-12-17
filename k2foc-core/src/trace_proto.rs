@@ -187,6 +187,16 @@ impl TraceRing512 {
     }
 
     #[inline]
+    pub fn is_armed(&self) -> bool {
+        self.armed
+    }
+
+    #[inline]
+    pub fn is_triggered(&self) -> bool {
+        self.triggered
+    }
+
+    #[inline]
     pub fn is_complete(&self) -> bool {
         !self.armed && self.captured > 0
     }

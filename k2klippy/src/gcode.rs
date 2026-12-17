@@ -4761,6 +4761,8 @@ const K2_SUITE_COMMANDS: &[&str] = &[
     "MOTOR_E_ADDR",
     "MOTOR_VALUES",
     "MOTOR_TELEMETRY",
+    "FOC_TRACE_ARM",
+    "FOC_TRACE_READ",
     "MOTOR_BUS_SEND",
     "CFS_SLOTS",
     "CFS_SLOTS_CLOSE",

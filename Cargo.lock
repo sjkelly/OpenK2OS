@@ -737,6 +737,13 @@ name = "k2foc-core"
 version = "0.1.0"
 
 [[package]]
+name = "k2foc-fw"
+version = "0.1.0"
+dependencies = [
+ "k2foc-core",
+]
+
+[[package]]
 name = "k2gcode"
 version = "0.1.0"
 dependencies = [

@@ -269,11 +269,36 @@ cycle. `k2busd` therefore enforces two hardware guardrails:
 2. Holds the bus idle for `6 ms` after any `>= 100`-byte motor reply before
    transmitting the next request.
 
+Note also that stock `mot2_002_081` polls hardware `PB5` (`~EN`) and `zazen` in the
+same cooperative `main()` loop as `DMA1_Channel3`, so a wedged `main()` loop on stock
+firmware leaves the `28.571 kHz` FOC ISR energizing the windings even after `M84`
+de-asserts `PB5`. Pure-Rust `k2foc-fw` eliminates both hazards by running
+`DMA1_Channel3` in `256`-byte hardware circular mode and enforcing `PB5` (`~EN`)
+power-stage cutoff directly inside the `28.571 kHz` (`35 µs`) `TIM1_UP` ISR.
+
 `tools/motor/run_motor_tests.py` and `analyze_motor_tests.py` remain available for
 bench diagnostic `0x15`/`0x16` captures, while production runtime telemetry and
 autotuning use strictly `10`-byte `opcode 0x08` (`get`) frames (`0%` DMA overflow
 risk on `/dev/ttyS5` and compatible with `nozzle_mcu`'s `64`-byte `transparent_send`
 extruder bridge).
+
+### `opcode 0x17` (`FOC_TRACE_ARM` / `FOC_TRACE_READ`) DMA-Safe `512`-Sample SRAM Burst Capture (`k2foc-fw`)
+
+On motors running `k2foc-fw`, `opcode 0x17` (`FUNC_TRACE_RING`) captures `512`
+`8`-byte `TraceSample8` records (`(pos_err_0p01_mrad_i16, iq_mA_i16,
+leso_z3_0p1_rad_s2_i16, v_util_u8, flags_u8)`) in SRAM during motion with zero RS485
+traffic, then streams them out post-`M400` in **`6`-sample (`58`-byte wire)** chunks
+that stay strictly below both the `100`-byte `/dev/ttyS5` peer DMA buffer and
+`nozzle_mcu`'s `64`-byte `transparent_send` bridge:
+
+- **`FOC_TRACE_ARM [MOTOR=xy|x|y|z|z1|e|all] [DECIM=1..32] [TRIGGER=1|0]`:** Arms
+  the `512`-sample capture (`00 17 02 <decim> <trigger>`; `140 µs .. 4.48 ms` per
+  sample = `71.7 ms .. 2.29 s` window).
+- **`FOC_TRACE_READ [MOTOR=x] [SAMPLES=1..512] [OUT=foc_trace_x.json]`:** Queries
+  `00 17 01` status and streams `00 17 03 <idx_lo> <idx_hi> 06` chunks, reporting
+  `rms_err_um`, `max_abs_err_um`, `peak_iq_a`, `peak_leso_z3_rad_s2`,
+  `peak_v_util_pct`, `fwc_samples`, and `zazen_samples` (updating
+  `k2_motor_bus.trace_summary` and optionally writing full JSON under `/tmp/`).
 
 ### `MOTOR_TELEMETRY`, `FOC_SERVO_AUTOTUNE` & `Synced PA` Delay Alignment
 

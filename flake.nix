@@ -35,7 +35,7 @@
       #   k2prtouch -> CPU1 CFFI PRTouch strain-gauge & LIS2DW accelerator (.so)
       k2RustBinCrates = [ "k2busd" "k2cam" "k2gcode" "k2init" "k2klippy" "k2pa" "k2raker" "k2vision" ];
       k2RustLibCrates = [ "k2chelper" "k2fast" "k2prtouch" ];
-      k2RustPureLibCrates = [ "k2foc-core" ];
+      k2RustPureLibCrates = [ "k2foc-core" "k2foc-fw" ];
       k2RustCrates = [ "k2bin" ] ++ k2RustBinCrates ++ k2RustLibCrates ++ k2RustPureLibCrates;
       workspaceVersion = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).workspace.package.version;
 
@@ -60,6 +60,7 @@
               ./patches/klipper
               ./tools/assemble.py
               ./tools/k2plus/make_k2plus_cfg.py
+              ./tools/motor/k2foc_image.py
               (noBytecode ./config)
               (noBytecode ./k2-extras)
               (fs.maybeMissing ./upstream/klipper/klippy)
@@ -77,7 +78,10 @@
           ]);
 
           rustToolchain = pkgs.rust-bin.stable.latest.default.override {
-            targets = [ "armv7-unknown-linux-musleabihf" ];
+            targets = [
+              "armv7-unknown-linux-musleabihf"
+              "riscv32imafc-unknown-none-elf"
+            ];
           };
           rustCovToolchain = rustToolchain.override {
             extensions = [ "llvm-tools" ];
@@ -129,6 +133,7 @@
                       (dir + "/src")
                       (fs.maybeMissing (dir + "/build.rs"))
                       (fs.maybeMissing (dir + "/exports.map"))
+                      (fs.maybeMissing (dir + "/memory.x"))
                     ]
                     ++ pkgs.lib.optionals includeTests [
                       (fs.maybeMissing (dir + "/tests"))
@@ -267,6 +272,55 @@
             python3 ${./nix/verify-c-helper.py} "$out/lib/c_helper.so"
           '';
 
+          # Zero-dependency #![no_std] pure-Rust RV32IMAFC (QingKe V4F / WCH CH32V303CBT6)
+          # FOC servo firmware for C30 axis (`023`, 50 mOhm) and extruder (`022`, 20 mOhm) boards.
+          k2foc-fw = helpers.rustPlatform.buildRustPackage {
+            pname = "k2foc-fw";
+            version = workspaceVersion;
+            src = helpers.mkRustWorkspaceSrc false;
+            cargoLock.lockFile = ./Cargo.lock;
+
+            nativeBuildInputs = [
+              pkgs.llvmPackages.bintools
+              pkgs.binutils
+              pkgs.python3
+            ];
+
+            dontUseCmakeConfigure = true;
+            dontStrip = true;
+            dontPatchELF = true;
+            doCheck = false;
+
+            buildPhase = ''
+              runHook preBuild
+              export HOME="$TMPDIR"
+              cargo build --release --offline -p k2foc-fw --target riscv32imafc-unknown-none-elf
+              runHook postBuild
+            '';
+
+            installPhase = ''
+              runHook preInstall
+              mkdir -p "$out/share/k2foc"
+              for spec in \
+                "k2foc_023_axis:k2foc-023-axis.bin:k2foc_03_023" \
+                "k2foc_022_extruder:k2foc-022-extruder.bin:k2foc_03_022"; do
+                IFS=":" read -r bin_name out_bin tag <<< "$spec"
+                elf_src="target/riscv32imafc-unknown-none-elf/release/$bin_name"
+                elf_dst="$out/share/k2foc/''${bin_name}.elf"
+                raw_bin="$TMPDIR/''${bin_name}.raw.bin"
+                stamped_bin="$out/share/k2foc/$out_bin"
+
+                install -Dm644 "$elf_src" "$elf_dst"
+                llvm-objcopy -O binary "$elf_src" "$raw_bin"
+                python3 ${./tools/motor/k2foc_image.py} stamp "$raw_bin" "$stamped_bin" --tag "$tag"
+                python3 ${./nix/verify-ch32v303-fw.py} "$elf_dst" "$stamped_bin" "$tag"
+              done
+              python3 ${./tools/motor/k2foc_image.py} inspect "$out/share/k2foc/k2foc-023-axis.bin" --json > "$out/share/k2foc/k2foc-023-axis.manifest.json"
+              python3 ${./tools/motor/k2foc_image.py} inspect "$out/share/k2foc/k2foc-022-extruder.bin" --json > "$out/share/k2foc/k2foc-022-extruder.manifest.json"
+              runHook postInstall
+            '';
+          };
+
           # Build Hark K2 edition of Mainsail from pinned git submodule source.
           mainsail = pkgs.buildNpmPackage {
             pname = "mainsail-hark";
@@ -393,6 +447,7 @@
           inherit
             c-helper
             k2-bins
+            k2foc-fw
             mainsail
             helixscreen
             bundle
@@ -459,6 +514,7 @@
         in
         {
           inherit rust-tests;
+          k2foc-fw = self.packages.${pkgs.stdenv.hostPlatform.system}.k2foc-fw;
 
           # Host Python test suite assembled directly without forcing ARMv7
           # cross-compilation (k2-bins/c-helper) or Node.js Mainsail builds.
@@ -632,6 +688,7 @@
               pkgs.cpio
               pkgs.zig
               pkgs.binutils
+              pkgs.llvmPackages.bintools
               pkgs.gnupatch
               pkgs.squashfsTools
               pkgs.openssh

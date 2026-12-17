@@ -1,0 +1,51 @@
+//! `k2foc_022_extruder`: Freestanding `CH32V303CBT6` (`QingKe V4F`) 2-phase FOC firmware binary
+//! for Creality K2 / K2 Plus NEMA14 pancake extruder servo (`E` — `022` PCB, **`20 mΩ` shunts**).
+
+#![cfg_attr(target_arch = "riscv32", no_std)]
+#![cfg_attr(target_arch = "riscv32", no_main)]
+#![deny(warnings)]
+
+#[cfg(target_arch = "riscv32")]
+mod fw_target {
+    use core::cell::UnsafeCell;
+    use k2foc_core::BoardVariant;
+    use k2foc_fw::{
+        riscv_rt::enable_global_irqs, FocFirmwareNode, PackedBootImageHeader, RealCh32v303Io,
+    };
+
+    #[used]
+    #[link_section = ".k2foc_hdr"]
+    static BOOT_HEADER: PackedBootImageHeader = PackedBootImageHeader::new(*b"k2foc_03_022");
+
+    struct SyncNode(UnsafeCell<FocFirmwareNode<RealCh32v303Io>>);
+    unsafe impl Sync for SyncNode {}
+
+    static G_NODE: SyncNode = SyncNode(UnsafeCell::new(FocFirmwareNode::new_const(
+        RealCh32v303Io::new(),
+        BoardVariant::ExtruderPancake022,
+        *b"k2foc_03_022",
+    )));
+
+    #[no_mangle]
+    pub unsafe extern "C" fn _k2foc_rust_exti9_5_isr() {
+        (*G_NODE.0.get()).on_dir_exti8_irq();
+    }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn _k2foc_rust_tim1_up_isr() {
+        let _ = (*G_NODE.0.get()).on_tim1_up_foc_isr_28k57();
+    }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn _k2foc_rust_main() -> ! {
+        let node = &mut *G_NODE.0.get();
+        node.boot_init();
+        enable_global_irqs();
+        loop {
+            node.poll_background_rs485();
+        }
+    }
+}
+
+#[cfg(not(target_arch = "riscv32"))]
+fn main() {}

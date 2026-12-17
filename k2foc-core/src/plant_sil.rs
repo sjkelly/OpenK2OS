@@ -186,7 +186,6 @@ impl SilServoAxis {
     ) -> Self {
         let mut ctrl = FocController::new(spec, elec_offset_rad, phase_invert);
         ctrl.ffd_total_inertia_kg_m2 = spec.rotor_inertia_kg_m2 + reflected_load_inertia_kg_m2;
-        ctrl.leso.z3_comp_gain = 0.50;
         Self {
             ctrl,
             plant: StepperPlantTwin::new(

@@ -44,6 +44,13 @@ pub const FUNC_ERR_DETAIL: u8 = 0x13;
 pub const FUNC_CUT_DETAIL: u8 = 0x14;
 pub const FUNC_POS_DATA: u8 = 0x15;
 pub const FUNC_SPD_DATA: u8 = 0x16;
+/// Phase 2/3 `k2foc-fw` DMA-safe (`<= 58 B`) post-move `512`-sample SRAM burst trace ring.
+pub const FUNC_TRACE_RING: u8 = 0x17;
+pub const TRACE_SUB_STATUS: u8 = 0x01;
+pub const TRACE_SUB_ARM: u8 = 0x02;
+pub const TRACE_SUB_READ_CHUNK: u8 = 0x03;
+pub const TRACE_MAX_SAMPLES_PER_CHUNK: usize = 6;
+pub const TRACE_RING_CAPACITY: usize = 512;
 
 pub const SYS_PARAM_WRITE: u8 = 0x01;
 pub const SYS_PARAM_READ: u8 = 0x02;
@@ -78,12 +85,14 @@ pub const GET_VBUS: u8 = 0x12;
 pub const BLOCKED_WRITE_PARAM_IDS: [u8; 6] = [0x09, 0x0A, 0x19, 0x5E, 0x6E, 0xCC];
 
 /// Read-only 3+-byte `(func, subcmd)` motor requests eligible for automatic retry.
-const READ_REQUESTS: [(u8, u8); 5] = [
+const READ_REQUESTS: [(u8, u8); 7] = [
     (FUNC_CONTROL, 0x04),
     (FUNC_SYS_PARAM, SYS_PARAM_READ),
     (FUNC_PROTECTION, 0x0B),
     (FUNC_STALL_MODE, 0x04),
     (FUNC_DEV_UUID, 0x02),
+    (FUNC_TRACE_RING, TRACE_SUB_STATUS),
+    (FUNC_TRACE_RING, TRACE_SUB_READ_CHUNK),
 ];
 
 /// Read-only 2-byte `[0x00, func]` motor requests eligible for automatic retry.
@@ -995,6 +1004,176 @@ pub fn compute_voltage_ellipse_margin(
     }
 }
 
+/// Decoded `opcode 0x17` (`FUNC_TRACE_RING`, `TRACE_SUB_STATUS`) reply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TraceRingStatus {
+    pub captured: u16,
+    pub armed: bool,
+    pub triggered: bool,
+    pub complete: bool,
+}
+
+/// Decoded physical `8`-byte `TraceSample8` sample from `opcode 0x17` (`TRACE_SUB_READ_CHUNK`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct TraceSampleDecoded {
+    pub pos_err_mrad: f64,
+    pub iq_a: f64,
+    pub leso_z3_rad_s2: f64,
+    pub v_utilization: f64,
+    pub zazen_active: bool,
+    pub fwc_active: bool,
+    pub stall_pin_pb3: bool,
+    pub fault_active: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TraceChunkDecoded {
+    pub start_index: u16,
+    pub decimation: u8,
+    pub samples: Vec<TraceSampleDecoded>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TraceSummaryReport {
+    pub motor: String,
+    pub captured: usize,
+    pub decimation: u8,
+    pub sample_dt_us: f64,
+    pub rms_err_mrad: f64,
+    pub max_abs_err_mrad: f64,
+    pub rms_err_um: Option<f64>,
+    pub max_abs_err_um: Option<f64>,
+    pub peak_iq_a: f64,
+    pub peak_leso_z3_rad_s2: f64,
+    pub peak_v_util_pct: f64,
+    pub fwc_samples: usize,
+    pub zazen_samples: usize,
+    pub samples: Vec<TraceSampleDecoded>,
+}
+
+pub fn decode_trace_status(frame: &ParsedFrame) -> Result<TraceRingStatus, String> {
+    if frame.func != FUNC_TRACE_RING || frame.payload.len() < 3 {
+        return Err(format!(
+            "invalid trace status reply (func=0x{:02x}, len={})",
+            frame.func,
+            frame.payload.len()
+        ));
+    }
+    let captured = u16::from_le_bytes([frame.payload[0], frame.payload[1]]);
+    let flags = frame.payload[2];
+    Ok(TraceRingStatus {
+        captured,
+        armed: (flags & (1 << 0)) != 0,
+        triggered: (flags & (1 << 1)) != 0,
+        complete: (flags & (1 << 2)) != 0,
+    })
+}
+
+pub fn decode_trace_chunk(frame: &ParsedFrame) -> Result<TraceChunkDecoded, String> {
+    if frame.func != FUNC_TRACE_RING || frame.payload.len() < 4 {
+        return Err(format!(
+            "invalid trace chunk header (func=0x{:02x}, len={})",
+            frame.func,
+            frame.payload.len()
+        ));
+    }
+    let start_index = u16::from_le_bytes([frame.payload[0], frame.payload[1]]);
+    let n = frame.payload[2] as usize;
+    let decimation = frame.payload[3].max(1);
+    if n > TRACE_MAX_SAMPLES_PER_CHUNK || frame.payload.len() != 4 + n * 8 {
+        return Err(format!(
+            "invalid trace chunk count={} for payload len={}",
+            n,
+            frame.payload.len()
+        ));
+    }
+    let mut samples = Vec::with_capacity(n);
+    for i in 0..n {
+        let base = 4 + i * 8;
+        let err_raw = i16::from_le_bytes([frame.payload[base], frame.payload[base + 1]]);
+        let iq_raw = i16::from_le_bytes([frame.payload[base + 2], frame.payload[base + 3]]);
+        let z3_raw = i16::from_le_bytes([frame.payload[base + 4], frame.payload[base + 5]]);
+        let v_u8 = frame.payload[base + 6];
+        let flags = frame.payload[base + 7];
+        samples.push(TraceSampleDecoded {
+            pos_err_mrad: (err_raw as f64) * 0.01,
+            iq_a: (iq_raw as f64) * 0.001,
+            leso_z3_rad_s2: (z3_raw as f64) * 10.0,
+            v_utilization: (v_u8 as f64) / 255.0,
+            zazen_active: (flags & (1 << 0)) != 0,
+            fwc_active: (flags & (1 << 1)) != 0,
+            stall_pin_pb3: (flags & (1 << 2)) != 0,
+            fault_active: (flags & (1 << 3)) != 0,
+        });
+    }
+    Ok(TraceChunkDecoded {
+        start_index,
+        decimation,
+        samples,
+    })
+}
+
+pub fn summarize_trace_samples(
+    motor: &str,
+    decimation: u8,
+    mm_per_rev: f64,
+    samples: Vec<TraceSampleDecoded>,
+) -> TraceSummaryReport {
+    let dec = decimation.max(1);
+    let sample_dt_us = (dec as f64) * (1_000_000.0 / MOTOR_OUTER_LOOP_HZ);
+    let captured = samples.len();
+    let mut sum_sq_mrad = 0.0_f64;
+    let mut max_abs_mrad = 0.0_f64;
+    let mut peak_iq = 0.0_f64;
+    let mut peak_z3 = 0.0_f64;
+    let mut peak_v = 0.0_f64;
+    let mut fwc_samples = 0usize;
+    let mut zazen_samples = 0usize;
+    for s in &samples {
+        sum_sq_mrad += s.pos_err_mrad * s.pos_err_mrad;
+        max_abs_mrad = max_abs_mrad.max(s.pos_err_mrad.abs());
+        peak_iq = peak_iq.max(s.iq_a.abs());
+        peak_z3 = peak_z3.max(s.leso_z3_rad_s2.abs());
+        peak_v = peak_v.max(s.v_utilization * 100.0);
+        if s.fwc_active {
+            fwc_samples += 1;
+        }
+        if s.zazen_active {
+            zazen_samples += 1;
+        }
+    }
+    let rms_err_mrad = if captured > 0 {
+        (sum_sq_mrad / (captured as f64)).sqrt()
+    } else {
+        0.0
+    };
+    let (rms_err_um, max_abs_err_um) = if mm_per_rev > 0.0 {
+        let um_per_mrad = mm_per_rev / (2.0 * std::f64::consts::PI);
+        (
+            Some(rms_err_mrad * um_per_mrad),
+            Some(max_abs_mrad * um_per_mrad),
+        )
+    } else {
+        (None, None)
+    };
+    TraceSummaryReport {
+        motor: motor.to_string(),
+        captured,
+        decimation: dec,
+        sample_dt_us,
+        rms_err_mrad,
+        max_abs_err_mrad: max_abs_mrad,
+        rms_err_um,
+        max_abs_err_um,
+        peak_iq_a: peak_iq,
+        peak_leso_z3_rad_s2: peak_z3,
+        peak_v_util_pct: peak_v,
+        fwc_samples,
+        zazen_samples,
+        samples,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1285,5 +1464,34 @@ mod tests {
         assert!(det.faulted);
         assert_eq!(det.error_code, 0x100);
         assert_eq!(det.errors, vec!["excessive position tracking error"]);
+
+        // `0x17` trace ring read requests are retryable, arm is mutating
+        assert!(is_read_request(0x81, &[0x00, FUNC_TRACE_RING, TRACE_SUB_STATUS]));
+        assert!(is_read_request(0x81, &[0x00, FUNC_TRACE_RING, TRACE_SUB_READ_CHUNK, 0, 0, 6]));
+        assert!(!is_read_request(0x81, &[0x00, FUNC_TRACE_RING, TRACE_SUB_ARM, 1, 1]));
+
+        let mut chunk_payload = vec![0x00, FUNC_TRACE_RING, 0x06, 0x00, 0x02, 0x01];
+        // Sample 0: err = +25 (0.25 mrad), iq = -450 (-0.450 A), z3 = 120 (1200 rad/s^2), v = 128 (~50.2%), flags = 0x02 (fwc)
+        chunk_payload.extend_from_slice(&25i16.to_le_bytes());
+        chunk_payload.extend_from_slice(&(-450i16).to_le_bytes());
+        chunk_payload.extend_from_slice(&120i16.to_le_bytes());
+        chunk_payload.extend_from_slice(&[128, 0x02]);
+        // Sample 1
+        chunk_payload.extend_from_slice(&(-25i16).to_le_bytes());
+        chunk_payload.extend_from_slice(&300i16.to_le_bytes());
+        chunk_payload.extend_from_slice(&(-80i16).to_le_bytes());
+        chunk_payload.extend_from_slice(&[64, 0x00]);
+        let chunk_wire = build_frame(0x82, &chunk_payload).unwrap();
+        assert!(chunk_wire.len() <= 58);
+        let chunk_parsed = parse_frame(&chunk_wire).unwrap();
+        let chunk = decode_trace_chunk(&chunk_parsed).unwrap();
+        assert_eq!(chunk.start_index, 6);
+        assert_eq!(chunk.decimation, 1);
+        assert_eq!(chunk.samples.len(), 2);
+        let rep = summarize_trace_samples("y", chunk.decimation, 40.0, chunk.samples);
+        assert_eq!(rep.captured, 2);
+        assert_eq!(rep.fwc_samples, 1);
+        assert!((rep.peak_iq_a - 0.450).abs() < 1.0e-6);
+        assert!((rep.rms_err_mrad - 0.25).abs() < 1.0e-6);
     }
 }

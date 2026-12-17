@@ -1,0 +1,886 @@
+//! `CH32V303CBT6` (`QingKe V4F`) memory-mapped peripheral register definitions and
+//! host-testable `ChipIo` hardware abstraction seam (`RealCh32v303Io` on `riscv32`,
+//! deterministic `SimCh32v303Io` for host unit & SIL tests).
+
+// ---- Peripheral base addresses (WCH CH32V30x / QingKe V4F memory map) ----
+pub const TIM3_BASE: u32 = 0x4000_0400;
+pub const IWDG_BASE: u32 = 0x4000_3000;
+pub const USART3_BASE: u32 = 0x4000_4800;
+pub const AFIO_BASE: u32 = 0x4001_0000;
+pub const EXTI_BASE: u32 = 0x4001_0400;
+pub const GPIOA_BASE: u32 = 0x4001_0800;
+pub const GPIOB_BASE: u32 = 0x4001_0C00;
+pub const GPIOC_BASE: u32 = 0x4001_1000;
+pub const GPIOD_BASE: u32 = 0x4001_1400;
+pub const ADC1_BASE: u32 = 0x4001_2400;
+pub const ADC2_BASE: u32 = 0x4001_2800;
+pub const TIM1_BASE: u32 = 0x4001_2C00;
+pub const SPI1_BASE: u32 = 0x4001_3000;
+pub const DMA1_BASE: u32 = 0x4002_0000;
+pub const RCC_BASE: u32 = 0x4002_1000;
+pub const FLASH_R_BASE: u32 = 0x4002_2000;
+
+pub const PFIC_BASE: u32 = 0xE000_E000;
+pub const STK_BASE: u32 = 0xE000_F000;
+
+pub const TS_CAL_ADDR: u32 = 0x1FFF_F720;
+pub const UID_BASE_ADDR: u32 = 0x1FFF_F7E8;
+
+/// Read-only factory production identity block (`0x5A5A` magic, `dev_uuid` at `+0x0C..+0x14`,
+/// `16-bit` byte checksum at `+0x8E`) discovered right below `0x0802_2C00`.
+pub const FACTORY_IDENTITY_FLASH_ADDR: u32 = 0x0802_2B00;
+/// Read-only factory calibration & parameter page (`flash_param_version = 0x024B`, `77` entries).
+pub const FACTORY_PARAM_FLASH_ADDR: u32 = 0x0802_2C00;
+/// Uninitialized SRAM address checked by the `12 KiB` factory RS485 bootloader on `IWDG` reset:
+/// `0x8567` = stay in RS485 DFU bootloader; `0x5B25` = boot application at `0x0800_3000`.
+pub const BOOTLOADER_MAGIC_SRAM_ADDR: u32 = 0x2000_1EC0;
+pub const BOOTLOADER_MAGIC_ENTER_DFU: u16 = 0x8567;
+pub const BOOTLOADER_MAGIC_NORMAL_APP: u16 = 0x5B25;
+
+// ---- RCC offsets & bits ----
+pub const RCC_CTLR_OFF: u32 = 0x00;
+pub const RCC_CFGR0_OFF: u32 = 0x04;
+pub const RCC_APB2PRSTR_OFF: u32 = 0x0C;
+pub const RCC_APB1PRSTR_OFF: u32 = 0x10;
+pub const RCC_AHBPCENR_OFF: u32 = 0x14;
+pub const RCC_APB2PCENR_OFF: u32 = 0x18;
+pub const RCC_APB1PCENR_OFF: u32 = 0x1C;
+
+pub const RCC_CTLR_HSION: u32 = 1 << 0;
+pub const RCC_CTLR_HSEON: u32 = 1 << 16;
+pub const RCC_CTLR_HSERDY: u32 = 1 << 17;
+pub const RCC_CTLR_PLLON: u32 = 1 << 24;
+pub const RCC_CTLR_PLLRDY: u32 = 1 << 25;
+
+pub const RCC_CFGR0_SW_MASK: u32 = 0x03;
+pub const RCC_CFGR0_SW_PLL: u32 = 0x02;
+pub const RCC_CFGR0_SWS_MASK: u32 = 0x0C;
+pub const RCC_CFGR0_SWS_PLL: u32 = 0x08;
+pub const RCC_CFGR0_PPRE1_DIV2: u32 = 0x04 << 8; // APB1 = 72 MHz
+pub const RCC_CFGR0_ADCPRE_DIV8: u32 = 0x03 << 14; // ADCCLK = 18 MHz
+pub const RCC_CFGR0_PLLSRC_HSE: u32 = 1 << 16;
+pub const RCC_CFGR0_PLLMUL12: u32 = 0x0A << 18; // 12 MHz * 12 = 144 MHz (0x0028_0000)
+
+pub const RCC_AHB_DMA1EN: u32 = 1 << 0;
+pub const RCC_APB2_AFIOEN: u32 = 1 << 0;
+pub const RCC_APB2_IOPAEN: u32 = 1 << 2;
+pub const RCC_APB2_IOPBEN: u32 = 1 << 3;
+pub const RCC_APB2_IOPCEN: u32 = 1 << 4;
+pub const RCC_APB2_IOPDEN: u32 = 1 << 5;
+pub const RCC_APB2_ADC1EN: u32 = 1 << 9;
+pub const RCC_APB2_ADC2EN: u32 = 1 << 10;
+pub const RCC_APB2_TIM1EN: u32 = 1 << 11;
+pub const RCC_APB2_SPI1EN: u32 = 1 << 12;
+pub const RCC_APB1_TIM3EN: u32 = 1 << 1;
+pub const RCC_APB1_USART3EN: u32 = 1 << 18;
+
+// ---- FLASH read wait-state control (no unlock/erase/write registers exposed!) ----
+pub const FLASH_ACTLR_OFF: u32 = 0x00;
+pub const FLASH_ACTLR_LATENCY_2_PRFTBE: u32 = 0x12;
+
+// ---- AFIO & EXTI ----
+pub const AFIO_PCFR1_OFF: u32 = 0x04;
+pub const AFIO_EXTICR3_OFF: u32 = 0x10;
+pub const AFIO_PCFR1_TIM3_PARTIAL_REMAP: u32 = 0x02 << 10; // PB4 = TIM3_CH1, PB5 = TIM3_CH2
+pub const AFIO_PCFR1_TIM3_REMAP_MASK: u32 = 0x03 << 10;
+
+pub const EXTI_INTENR_OFF: u32 = 0x00;
+pub const EXTI_RTENR_OFF: u32 = 0x08;
+pub const EXTI_FTENR_OFF: u32 = 0x0C;
+pub const EXTI_INTFR_OFF: u32 = 0x14;
+pub const EXTI_LINE8_PB8_DIR: u32 = 1 << 8;
+
+// ---- GPIO ----
+pub const GPIO_CFGLR_OFF: u32 = 0x00;
+pub const GPIO_CFGHR_OFF: u32 = 0x04;
+pub const GPIO_INDR_OFF: u32 = 0x08;
+pub const GPIO_OUTDR_OFF: u32 = 0x0C;
+pub const GPIO_BSHR_OFF: u32 = 0x10;
+pub const GPIO_BCR_OFF: u32 = 0x14;
+
+pub const GPIO_MODE_AIN: u32 = 0b0000;
+pub const GPIO_MODE_IN_FLOATING: u32 = 0b0100;
+pub const GPIO_MODE_OUT_PP_50MHZ: u32 = 0b0011;
+pub const GPIO_MODE_AF_PP_50MHZ: u32 = 0b1011;
+
+// ---- TIM1 / TIM3 ----
+pub const TIM_CTLR1_OFF: u32 = 0x00;
+pub const TIM_CTLR2_OFF: u32 = 0x04;
+pub const TIM_SMCFGR_OFF: u32 = 0x08;
+pub const TIM_DMAINTENR_OFF: u32 = 0x0C;
+pub const TIM_INTFR_OFF: u32 = 0x10;
+pub const TIM_SWEVGR_OFF: u32 = 0x14;
+pub const TIM_CHCTLR1_OFF: u32 = 0x18;
+pub const TIM_CHCTLR2_OFF: u32 = 0x1C;
+pub const TIM_CCER_OFF: u32 = 0x20;
+pub const TIM_CNT_OFF: u32 = 0x24;
+pub const TIM_PSC_OFF: u32 = 0x28;
+pub const TIM_ATRLR_OFF: u32 = 0x2C;
+pub const TIM_RPTCR_OFF: u32 = 0x30;
+pub const TIM_CH1CVR_OFF: u32 = 0x34;
+pub const TIM_CH2CVR_OFF: u32 = 0x38;
+pub const TIM_CH3CVR_OFF: u32 = 0x3C;
+pub const TIM_CH4CVR_OFF: u32 = 0x40;
+pub const TIM_BDTR_OFF: u32 = 0x44;
+
+pub const TIM_CTLR1_CEN: u32 = 1 << 0;
+pub const TIM_CTLR1_DIR_DOWN: u32 = 1 << 4;
+pub const TIM_CTLR1_CMS_CENTER1: u32 = 0x01 << 5;
+pub const TIM_CTLR1_ARPE: u32 = 1 << 7;
+pub const TIM_CTLR2_MMS_UPDATE: u32 = 0x02 << 4;
+pub const TIM_DMAINTENR_UIE: u32 = 1 << 0;
+pub const TIM_INTFR_UIF: u32 = 1 << 0;
+pub const TIM_SWEVGR_UG: u32 = 1 << 0;
+pub const TIM_BDTR_MOE: u32 = 1 << 15;
+
+// ---- ADC1 / ADC2 ----
+pub const ADC_STATR_OFF: u32 = 0x00;
+pub const ADC_CTLR1_OFF: u32 = 0x04;
+pub const ADC_CTLR2_OFF: u32 = 0x08;
+pub const ADC_SAMPTR1_OFF: u32 = 0x0C;
+pub const ADC_SAMPTR2_OFF: u32 = 0x10;
+pub const ADC_RSQR3_OFF: u32 = 0x34;
+pub const ADC_ISQR_OFF: u32 = 0x38;
+pub const ADC_IDATAR1_OFF: u32 = 0x3C;
+pub const ADC_RDATAR_OFF: u32 = 0x4C;
+
+pub const ADC_STATR_EOC: u32 = 1 << 1;
+pub const ADC_STATR_JEOC: u32 = 1 << 2;
+pub const ADC_CTLR1_DUALMOD_INJEC_SIMULT: u32 = 0x05 << 16;
+pub const ADC_CTLR2_ADON: u32 = 1 << 0;
+pub const ADC_CTLR2_CAL: u32 = 1 << 2;
+pub const ADC_CTLR2_RSTCAL: u32 = 1 << 3;
+pub const ADC_CTLR2_JEXTTRIG: u32 = 1 << 15; // JEXTSEL=000 (TIM1_TRGO)
+pub const ADC_CTLR2_JEXTSEL_SW: u32 = 0x07 << 12;
+pub const ADC_CTLR2_JSWSTART: u32 = 1 << 21;
+pub const ADC_CTLR2_EXTSEL_SW: u32 = 0x07 << 17;
+pub const ADC_CTLR2_EXTTRIG: u32 = 1 << 20;
+pub const ADC_CTLR2_SWSTART: u32 = 1 << 22;
+pub const ADC_CTLR2_TSVREFE: u32 = 1 << 23;
+
+// ---- SPI1 ----
+pub const SPI_CTLR1_OFF: u32 = 0x00;
+pub const SPI_STATR_OFF: u32 = 0x08;
+pub const SPI_DATAR_OFF: u32 = 0x0C;
+pub const SPI_STATR_RXNE: u32 = 1 << 0;
+pub const SPI_STATR_TXE: u32 = 1 << 1;
+pub const SPI_STATR_BSY: u32 = 1 << 7;
+// Mode 3 (CPOL=1, CPHA=1), Master, PCLK2/8 = 18 MHz, SPE=1, SSM=1, SSI=1
+pub const SPI1_CTLR1_18MHZ_MODE3: u32 =
+    (1 << 0) | (1 << 1) | (1 << 2) | (0b010 << 3) | (1 << 6) | (1 << 8) | (1 << 9);
+
+// ---- USART3 & DMA1_Channel3 (Circular RX) ----
+pub const USART_STATR_OFF: u32 = 0x00;
+pub const USART_DATAR_OFF: u32 = 0x04;
+pub const USART_BRR_OFF: u32 = 0x08;
+pub const USART_CTLR1_OFF: u32 = 0x0C;
+pub const USART_CTLR3_OFF: u32 = 0x14;
+
+pub const USART_STATR_ERR_MASK: u32 = 0x0F; // PE | FE | NE | ORE
+pub const USART_STATR_TC: u32 = 1 << 6;
+pub const USART_STATR_TXE: u32 = 1 << 7;
+pub const USART_CTLR1_RE: u32 = 1 << 2;
+pub const USART_CTLR1_TE: u32 = 1 << 3;
+pub const USART_CTLR1_UE: u32 = 1 << 13;
+pub const USART_CTLR3_DMAR: u32 = 1 << 6;
+/// `PCLK1 = 72 MHz` / `230,400` baud = `312.5` -> `0x0139` (`+0.16%` baud error).
+pub const USART3_BRR_230400_AT_72MHZ: u32 = 313;
+
+pub const DMA1_CH3_BASE: u32 = DMA1_BASE + 0x08 + 2 * 20; // USART3_RX
+pub const DMA_CFGR_OFF: u32 = 0x00;
+pub const DMA_CNTR_OFF: u32 = 0x04;
+pub const DMA_PADDR_OFF: u32 = 0x08;
+pub const DMA_MADDR_OFF: u32 = 0x0C;
+/// `EN=1 | CIRC=1 (bit 5) | MINC=1 (bit 7) | PL=High (bits 13:12 = 10)`
+pub const DMA_CFGR_CIRCULAR_RX_HIGH: u32 = (1 << 0) | (1 << 5) | (1 << 7) | (0b10 << 12);
+
+// ---- IWDG ----
+pub const IWDG_CTLR_OFF: u32 = 0x00;
+pub const IWDG_PSCR_OFF: u32 = 0x04;
+pub const IWDG_RLDR_OFF: u32 = 0x08;
+pub const IWDG_KEY_RELOAD: u32 = 0xAAAA;
+pub const IWDG_KEY_ENABLE: u32 = 0xCCCC;
+pub const IWDG_KEY_UNLOCK: u32 = 0x5555;
+
+// ---- PFIC & QingKe V4 64-bit STK ----
+pub const PFIC_IENR2_OFF: u32 = 0x104;
+pub const PFIC_IPRIOR_OFF: u32 = 0x400;
+pub const IRQN_EXTI9_5: usize = 39; // IENR2 bit 7
+pub const IRQN_TIM1_UP: usize = 41; // IENR2 bit 9
+
+pub const STK_CTLR_OFF: u32 = 0x00;
+pub const STK_CNTL_OFF: u32 = 0x08;
+pub const STK_CNTH_OFF: u32 = 0x0C;
+pub const STK_CTLR_STE_HCLK: u32 = (1 << 0) | (1 << 2); // Free-running 144 MHz counter
+
+/// Zero-overhead register & memory bus trait so identical firmware logic executes on real
+/// `CH32V303CBT6` volatile MMIO (`RealCh32v303Io`) and deterministic host tests (`SimCh32v303Io`).
+pub trait ChipIo {
+    fn read_u32(&self, addr: u32) -> u32;
+    fn write_u32(&mut self, addr: u32, val: u32);
+    fn read_u16(&self, addr: u32) -> u16;
+    fn write_u16(&mut self, addr: u32, val: u16);
+    fn read_u8(&self, addr: u32) -> u8;
+    fn write_u8(&mut self, addr: u32, val: u8);
+
+    /// Read a byte from the `256`-byte circular `USART3_RX` DMA buffer at `idx`.
+    fn read_rx_dma_byte(&self, idx: u8) -> u8;
+    /// Bind the physical RAM address of the `256`-byte circular `USART3_RX` DMA ring to `DMA1_CH3`.
+    fn bind_rx_dma_ring(&mut self);
+    /// Perform a 4-byte `SPI1` full-duplex burst (`[0x30, 0x03, 0x00, 0x00]` for `MT6826S`/`MT6835`),
+    /// returning `None` only on hardware bus timeout.
+    fn spi1_transfer4(&mut self, tx: [u8; 4]) -> Option<[u8; 4]>;
+    /// Transmit one byte over `USART3` (called while `PA0` `DE/~RE` is HIGH).
+    fn usart3_tx_byte(&mut self, byte: u8) -> bool;
+    /// Wait (bounded) for `USART3_STATR.TC == 1` before releasing `PA0` `DE/~RE` LOW.
+    fn usart3_wait_tc(&self) -> bool;
+}
+
+/// Real `CH32V303CBT6` volatile MMIO implementation (`0` abstraction overhead under LTO).
+pub struct RealCh32v303Io {
+    rx_dma_ring: [u8; 256],
+}
+
+impl Default for RealCh32v303Io {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RealCh32v303Io {
+    pub const fn new() -> Self {
+        Self {
+            rx_dma_ring: [0u8; 256],
+        }
+    }
+}
+
+impl ChipIo for RealCh32v303Io {
+    #[inline(always)]
+    fn read_u32(&self, addr: u32) -> u32 {
+        unsafe { core::ptr::read_volatile(addr as usize as *const u32) }
+    }
+
+    #[inline(always)]
+    fn write_u32(&mut self, addr: u32, val: u32) {
+        unsafe { core::ptr::write_volatile(addr as usize as *mut u32, val) }
+    }
+
+    #[inline(always)]
+    fn read_u16(&self, addr: u32) -> u16 {
+        unsafe { core::ptr::read_volatile(addr as usize as *const u16) }
+    }
+
+    #[inline(always)]
+    fn write_u16(&mut self, addr: u32, val: u16) {
+        unsafe { core::ptr::write_volatile(addr as usize as *mut u16, val) }
+    }
+
+    #[inline(always)]
+    fn read_u8(&self, addr: u32) -> u8 {
+        unsafe { core::ptr::read_volatile(addr as usize as *const u8) }
+    }
+
+    #[inline(always)]
+    fn write_u8(&mut self, addr: u32, val: u8) {
+        unsafe { core::ptr::write_volatile(addr as usize as *mut u8, val) }
+    }
+
+    #[inline(always)]
+    fn read_rx_dma_byte(&self, idx: u8) -> u8 {
+        unsafe { core::ptr::read_volatile(self.rx_dma_ring.as_ptr().add(idx as usize)) }
+    }
+
+    #[inline]
+    fn bind_rx_dma_ring(&mut self) {
+        let maddr = self.rx_dma_ring.as_ptr() as usize as u32;
+        self.write_u32(DMA1_CH3_BASE + DMA_CFGR_OFF, 0);
+        self.write_u32(DMA1_CH3_BASE + DMA_PADDR_OFF, USART3_BASE + USART_DATAR_OFF);
+        self.write_u32(DMA1_CH3_BASE + DMA_MADDR_OFF, maddr);
+        self.write_u32(DMA1_CH3_BASE + DMA_CNTR_OFF, 256);
+        self.write_u32(DMA1_CH3_BASE + DMA_CFGR_OFF, DMA_CFGR_CIRCULAR_RX_HIGH);
+    }
+
+    #[inline]
+    fn spi1_transfer4(&mut self, tx: [u8; 4]) -> Option<[u8; 4]> {
+        let mut rx = [0u8; 4];
+        // Drain any stale RX byte before CS-framed burst
+        if (self.read_u32(SPI1_BASE + SPI_STATR_OFF) & SPI_STATR_RXNE) != 0 {
+            let _ = self.read_u32(SPI1_BASE + SPI_DATAR_OFF);
+        }
+        for i in 0..4 {
+            let mut guard = 256u32;
+            while (self.read_u32(SPI1_BASE + SPI_STATR_OFF) & SPI_STATR_TXE) == 0 {
+                guard -= 1;
+                if guard == 0 {
+                    return None;
+                }
+            }
+            self.write_u32(SPI1_BASE + SPI_DATAR_OFF, tx[i] as u32);
+            guard = 256;
+            while (self.read_u32(SPI1_BASE + SPI_STATR_OFF) & SPI_STATR_RXNE) == 0 {
+                guard -= 1;
+                if guard == 0 {
+                    return None;
+                }
+            }
+            rx[i] = (self.read_u32(SPI1_BASE + SPI_DATAR_OFF) & 0xFF) as u8;
+        }
+        let mut bsy_guard = 256u32;
+        while (self.read_u32(SPI1_BASE + SPI_STATR_OFF) & SPI_STATR_BSY) != 0 {
+            bsy_guard -= 1;
+            if bsy_guard == 0 {
+                break;
+            }
+        }
+        Some(rx)
+    }
+
+    #[inline]
+    fn usart3_tx_byte(&mut self, byte: u8) -> bool {
+        let mut guard = 20_000u32;
+        while (self.read_u32(USART3_BASE + USART_STATR_OFF) & USART_STATR_TXE) == 0 {
+            guard -= 1;
+            if guard == 0 {
+                return false;
+            }
+        }
+        self.write_u32(USART3_BASE + USART_DATAR_OFF, byte as u32);
+        true
+    }
+
+    #[inline]
+    fn usart3_wait_tc(&self) -> bool {
+        let mut guard = 40_000u32;
+        while (self.read_u32(USART3_BASE + USART_STATR_OFF) & USART_STATR_TC) == 0 {
+            guard -= 1;
+            if guard == 0 {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Deterministic in-memory `CH32V303CBT6` peripheral + flash + circular DMA simulator
+/// so host `cargo test` verifies every register write, `PB5` ISR cutoff, circular `256 B` DMA wrap,
+/// `0x0E` wake strap, and `0x0802_2C00` calibration decode without physical silicon attached.
+pub struct SimCh32v303Io {
+    pub rcc_ctlr: u32,
+    pub rcc_cfgr0: u32,
+    pub rcc_ahbpcenr: u32,
+    pub rcc_apb2pcenr: u32,
+    pub rcc_apb1pcenr: u32,
+    pub flash_actlr: u32,
+    pub afio_pcfr1: u32,
+    pub afio_exticr3: u32,
+    pub exti_intenr: u32,
+    pub exti_rtenr: u32,
+    pub exti_ftenr: u32,
+    pub exti_intfr: u32,
+
+    pub gpioa_cfglr: u32,
+    pub gpioa_cfghr: u32,
+    pub gpioa_indr: u32,
+    pub gpioa_outdr: u32,
+    pub gpiob_cfglr: u32,
+    pub gpiob_cfghr: u32,
+    pub gpiob_indr: u32,
+    pub gpiob_outdr: u32,
+    pub gpioc_cfghr: u32,
+    pub gpioc_outdr: u32,
+
+    pub tim1_ctlr1: u32,
+    pub tim1_ctlr2: u32,
+    pub tim1_dmaintenr: u32,
+    pub tim1_intfr: u32,
+    pub tim1_chctlr1: u32,
+    pub tim1_chctlr2: u32,
+    pub tim1_ccer: u32,
+    pub tim1_psc: u32,
+    pub tim1_atrlr: u32,
+    pub tim1_ccr: [u32; 4],
+    pub tim1_bdtr: u32,
+
+    pub tim3_ctlr1: u32,
+    pub tim3_smcfgr: u32,
+    pub tim3_chctlr1: u32,
+    pub tim3_ccer: u32,
+    pub tim3_cnt: u32,
+    pub tim3_psc: u32,
+    pub tim3_atrlr: u32,
+
+    pub adc1_statr: u32,
+    pub adc1_ctlr1: u32,
+    pub adc1_ctlr2: u32,
+    pub adc1_idatar1: u32,
+    pub adc1_rdatar: u32,
+    pub adc2_statr: u32,
+    pub adc2_ctlr1: u32,
+    pub adc2_ctlr2: u32,
+    pub adc2_idatar1: u32,
+    pub adc2_rdatar: u32,
+
+    pub spi1_ctlr1: u32,
+    pub encoder_15b: u16,
+    pub encoder_timeout: bool,
+
+    pub usart3_statr: u32,
+    pub usart3_brr: u32,
+    pub usart3_ctlr1: u32,
+    pub usart3_ctlr3: u32,
+    pub dma1_ch3_cfgr: u32,
+    pub dma1_ch3_cntr: u32,
+    pub rx_dma_ring: [u8; 256],
+    pub tx_wire_capture: [u8; 512],
+    pub tx_wire_len: usize,
+    pub pa0_de_was_high_for_all_tx: bool,
+
+    pub iwdg_ctlr: u32,
+    pub iwdg_pscr: u32,
+    pub iwdg_rldr: u32,
+    pub pfic_ienr2: u32,
+    pub pfic_iprior: [u8; 64],
+    pub stk_ctlr: u32,
+    pub stk_cycles: u64,
+
+    pub ts_cal_word: u32,
+    pub uid_words: [u32; 3],
+    pub bootloader_magic_sram: u16,
+    pub flash_identity_2b00: [u8; 256],
+    pub flash_cal_2c00: [u8; 1024],
+}
+
+impl Default for SimCh32v303Io {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SimCh32v303Io {
+    pub const fn new() -> Self {
+        Self {
+            rcc_ctlr: RCC_CTLR_HSION | RCC_CTLR_HSERDY | RCC_CTLR_PLLRDY,
+            rcc_cfgr0: RCC_CFGR0_SWS_PLL,
+            rcc_ahbpcenr: 0,
+            rcc_apb2pcenr: 0,
+            rcc_apb1pcenr: 0,
+            flash_actlr: 0,
+            afio_pcfr1: 0,
+            afio_exticr3: 0,
+            exti_intenr: 0,
+            exti_rtenr: 0,
+            exti_ftenr: 0,
+            exti_intfr: 0,
+            gpioa_cfglr: 0x4444_4444,
+            gpioa_cfghr: 0x4444_4444,
+            gpioa_indr: 0,
+            gpioa_outdr: 0,
+            gpiob_cfglr: 0x4444_4444,
+            gpiob_cfghr: 0x4444_4444,
+            gpiob_indr: 1 << 5, // PB5 (~EN) defaults HIGH (disabled) at boot
+            gpiob_outdr: 0,
+            gpioc_cfghr: 0x4444_4444,
+            gpioc_outdr: 0,
+            tim1_ctlr1: 0,
+            tim1_ctlr2: 0,
+            tim1_dmaintenr: 0,
+            tim1_intfr: 0,
+            tim1_chctlr1: 0,
+            tim1_chctlr2: 0,
+            tim1_ccer: 0,
+            tim1_psc: 0,
+            tim1_atrlr: 0,
+            tim1_ccr: [0; 4],
+            tim1_bdtr: 0,
+            tim3_ctlr1: 0,
+            tim3_smcfgr: 0,
+            tim3_chctlr1: 0,
+            tim3_ccer: 0,
+            tim3_cnt: 0,
+            tim3_psc: 0,
+            tim3_atrlr: 0,
+            adc1_statr: ADC_STATR_EOC | ADC_STATR_JEOC,
+            adc1_ctlr1: 0,
+            adc1_ctlr2: 0,
+            adc1_idatar1: 2048,
+            adc1_rdatar: 1750, // ~35 C nominal die temp raw ADC
+            adc2_statr: ADC_STATR_EOC | ADC_STATR_JEOC,
+            adc2_ctlr1: 0,
+            adc2_ctlr2: 0,
+            adc2_idatar1: 2048,
+            adc2_rdatar: 2728, // ~24.69 V nominal Vbus raw ADC
+            spi1_ctlr1: 0,
+            encoder_15b: 0,
+            encoder_timeout: false,
+            usart3_statr: USART_STATR_TXE | USART_STATR_TC,
+            usart3_brr: 0,
+            usart3_ctlr1: 0,
+            usart3_ctlr3: 0,
+            dma1_ch3_cfgr: 0,
+            dma1_ch3_cntr: 256,
+            rx_dma_ring: [0u8; 256],
+            tx_wire_capture: [0u8; 512],
+            tx_wire_len: 0,
+            pa0_de_was_high_for_all_tx: true,
+            iwdg_ctlr: 0,
+            iwdg_pscr: 0,
+            iwdg_rldr: 0,
+            pfic_ienr2: 0,
+            pfic_iprior: [0u8; 64],
+            stk_ctlr: 0,
+            stk_cycles: 0,
+            ts_cal_word: (25u32 << 16) | 1430u32, // 1.43 V @ 25 C
+            uid_words: [0x3322_1100, 0x7766_5544, 0xBBAA_9988],
+            bootloader_magic_sram: BOOTLOADER_MAGIC_NORMAL_APP,
+            flash_identity_2b00: [0xFF; 256],
+            flash_cal_2c00: [0xFF; 1024],
+        }
+    }
+
+    /// Push incoming RS485 wire bytes into the circular `256`-byte `DMA1_Channel3` RX ring,
+    /// wrapping `CNTR` (`256 -> 1 -> 256`) identically to `CH32V303` circular DMA silicon!
+    pub fn push_rs485_rx_bytes(&mut self, bytes: &[u8]) {
+        assert_ne!(
+            self.dma1_ch3_cfgr & (1 << 5),
+            0,
+            "DMA1_Channel3 must have CIRC=1 enabled"
+        );
+        for &b in bytes {
+            let wr = ((256u32.saturating_sub(self.dma1_ch3_cntr)) & 0xFF) as usize;
+            self.rx_dma_ring[wr] = b;
+            self.dma1_ch3_cntr -= 1;
+            if self.dma1_ch3_cntr == 0 {
+                self.dma1_ch3_cntr = 256;
+            }
+        }
+    }
+
+    pub fn take_tx_bytes(&mut self) -> ([u8; 512], usize) {
+        let out = self.tx_wire_capture;
+        let n = self.tx_wire_len;
+        self.tx_wire_len = 0;
+        (out, n)
+    }
+
+    #[inline]
+    pub fn set_pb5_enable_active_low(&mut self, enabled: bool) {
+        if enabled {
+            self.gpiob_indr &= !(1 << 5);
+        } else {
+            self.gpiob_indr |= 1 << 5;
+        }
+    }
+
+    #[inline]
+    pub fn set_step_dir_pins(&mut self, step_pb4_high: bool, dir_pb8_high: bool) {
+        if step_pb4_high {
+            self.gpiob_indr |= 1 << 4;
+        } else {
+            self.gpiob_indr &= !(1 << 4);
+        }
+        if dir_pb8_high {
+            self.gpiob_indr |= 1 << 8;
+        } else {
+            self.gpiob_indr &= !(1 << 8);
+        }
+    }
+
+    #[inline]
+    pub fn pb9_bridge_gate_high(&self) -> bool {
+        (self.gpiob_outdr & (1 << 9)) != 0
+    }
+
+    #[inline]
+    pub fn pb3_stall_pin_high(&self) -> bool {
+        (self.gpiob_outdr & (1 << 3)) != 0
+    }
+
+    #[inline]
+    pub fn pa0_rs485_de_high(&self) -> bool {
+        (self.gpioa_outdr & (1 << 0)) != 0
+    }
+}
+
+impl ChipIo for SimCh32v303Io {
+    fn read_u32(&self, addr: u32) -> u32 {
+        match addr {
+            a if a == RCC_BASE + RCC_CTLR_OFF => self.rcc_ctlr | RCC_CTLR_HSERDY | RCC_CTLR_PLLRDY,
+            a if a == RCC_BASE + RCC_CFGR0_OFF => {
+                if (self.rcc_cfgr0 & RCC_CFGR0_SW_MASK) == RCC_CFGR0_SW_PLL {
+                    (self.rcc_cfgr0 & !RCC_CFGR0_SWS_MASK) | RCC_CFGR0_SWS_PLL
+                } else {
+                    self.rcc_cfgr0
+                }
+            }
+            a if a == RCC_BASE + RCC_AHBPCENR_OFF => self.rcc_ahbpcenr,
+            a if a == RCC_BASE + RCC_APB2PCENR_OFF => self.rcc_apb2pcenr,
+            a if a == RCC_BASE + RCC_APB1PCENR_OFF => self.rcc_apb1pcenr,
+            a if a == FLASH_R_BASE + FLASH_ACTLR_OFF => self.flash_actlr,
+            a if a == AFIO_BASE + AFIO_PCFR1_OFF => self.afio_pcfr1,
+            a if a == AFIO_BASE + AFIO_EXTICR3_OFF => self.afio_exticr3,
+            a if a == EXTI_BASE + EXTI_INTENR_OFF => self.exti_intenr,
+            a if a == EXTI_BASE + EXTI_RTENR_OFF => self.exti_rtenr,
+            a if a == EXTI_BASE + EXTI_FTENR_OFF => self.exti_ftenr,
+            a if a == EXTI_BASE + EXTI_INTFR_OFF => self.exti_intfr,
+            a if a == GPIOA_BASE + GPIO_CFGLR_OFF => self.gpioa_cfglr,
+            a if a == GPIOA_BASE + GPIO_CFGHR_OFF => self.gpioa_cfghr,
+            a if a == GPIOA_BASE + GPIO_INDR_OFF => self.gpioa_indr,
+            a if a == GPIOA_BASE + GPIO_OUTDR_OFF => self.gpioa_outdr,
+            a if a == GPIOB_BASE + GPIO_CFGLR_OFF => self.gpiob_cfglr,
+            a if a == GPIOB_BASE + GPIO_CFGHR_OFF => self.gpiob_cfghr,
+            a if a == GPIOB_BASE + GPIO_INDR_OFF => self.gpiob_indr,
+            a if a == GPIOB_BASE + GPIO_OUTDR_OFF => self.gpiob_outdr,
+            a if a == GPIOC_BASE + GPIO_CFGHR_OFF => self.gpioc_cfghr,
+            a if a == GPIOC_BASE + GPIO_OUTDR_OFF => self.gpioc_outdr,
+            a if a == TIM1_BASE + TIM_CTLR1_OFF => self.tim1_ctlr1,
+            a if a == TIM1_BASE + TIM_CTLR2_OFF => self.tim1_ctlr2,
+            a if a == TIM1_BASE + TIM_DMAINTENR_OFF => self.tim1_dmaintenr,
+            a if a == TIM1_BASE + TIM_INTFR_OFF => self.tim1_intfr,
+            a if a == TIM1_BASE + TIM_CHCTLR1_OFF => self.tim1_chctlr1,
+            a if a == TIM1_BASE + TIM_CHCTLR2_OFF => self.tim1_chctlr2,
+            a if a == TIM1_BASE + TIM_CCER_OFF => self.tim1_ccer,
+            a if a == TIM1_BASE + TIM_PSC_OFF => self.tim1_psc,
+            a if a == TIM1_BASE + TIM_ATRLR_OFF => self.tim1_atrlr,
+            a if a == TIM1_BASE + TIM_CH1CVR_OFF => self.tim1_ccr[0],
+            a if a == TIM1_BASE + TIM_CH2CVR_OFF => self.tim1_ccr[1],
+            a if a == TIM1_BASE + TIM_CH3CVR_OFF => self.tim1_ccr[2],
+            a if a == TIM1_BASE + TIM_CH4CVR_OFF => self.tim1_ccr[3],
+            a if a == TIM1_BASE + TIM_BDTR_OFF => self.tim1_bdtr,
+            a if a == TIM3_BASE + TIM_CTLR1_OFF => self.tim3_ctlr1,
+            a if a == TIM3_BASE + TIM_SMCFGR_OFF => self.tim3_smcfgr,
+            a if a == TIM3_BASE + TIM_CHCTLR1_OFF => self.tim3_chctlr1,
+            a if a == TIM3_BASE + TIM_CCER_OFF => self.tim3_ccer,
+            a if a == TIM3_BASE + TIM_CNT_OFF => self.tim3_cnt & 0xFFFF,
+            a if a == TIM3_BASE + TIM_PSC_OFF => self.tim3_psc,
+            a if a == TIM3_BASE + TIM_ATRLR_OFF => self.tim3_atrlr,
+            a if a == ADC1_BASE + ADC_STATR_OFF => self.adc1_statr,
+            a if a == ADC1_BASE + ADC_CTLR1_OFF => self.adc1_ctlr1,
+            a if a == ADC1_BASE + ADC_CTLR2_OFF => {
+                self.adc1_ctlr2 & !(ADC_CTLR2_CAL | ADC_CTLR2_RSTCAL)
+            }
+            a if a == ADC1_BASE + ADC_IDATAR1_OFF => self.adc1_idatar1 & 0x0FFF,
+            a if a == ADC1_BASE + ADC_RDATAR_OFF => self.adc1_rdatar & 0x0FFF,
+            a if a == ADC2_BASE + ADC_STATR_OFF => self.adc2_statr,
+            a if a == ADC2_BASE + ADC_CTLR1_OFF => self.adc2_ctlr1,
+            a if a == ADC2_BASE + ADC_CTLR2_OFF => {
+                self.adc2_ctlr2 & !(ADC_CTLR2_CAL | ADC_CTLR2_RSTCAL)
+            }
+            a if a == ADC2_BASE + ADC_IDATAR1_OFF => self.adc2_idatar1 & 0x0FFF,
+            a if a == ADC2_BASE + ADC_RDATAR_OFF => self.adc2_rdatar & 0x0FFF,
+            a if a == SPI1_BASE + SPI_CTLR1_OFF => self.spi1_ctlr1,
+            a if a == USART3_BASE + USART_STATR_OFF => self.usart3_statr,
+            a if a == USART3_BASE + USART_DATAR_OFF => 0,
+            a if a == USART3_BASE + USART_BRR_OFF => self.usart3_brr,
+            a if a == USART3_BASE + USART_CTLR1_OFF => self.usart3_ctlr1,
+            a if a == USART3_BASE + USART_CTLR3_OFF => self.usart3_ctlr3,
+            a if a == DMA1_CH3_BASE + DMA_CFGR_OFF => self.dma1_ch3_cfgr,
+            a if a == DMA1_CH3_BASE + DMA_CNTR_OFF => self.dma1_ch3_cntr,
+            a if a == IWDG_BASE + IWDG_CTLR_OFF => self.iwdg_ctlr,
+            a if a == PFIC_BASE + PFIC_IENR2_OFF => self.pfic_ienr2,
+            a if a == STK_BASE + STK_CTLR_OFF => self.stk_ctlr,
+            a if a == STK_BASE + STK_CNTL_OFF => self.stk_cycles as u32,
+            a if a == STK_BASE + STK_CNTH_OFF => (self.stk_cycles >> 32) as u32,
+            TS_CAL_ADDR => self.ts_cal_word,
+            a if a == UID_BASE_ADDR => self.uid_words[0],
+            a if a == UID_BASE_ADDR + 4 => self.uid_words[1],
+            a if a == UID_BASE_ADDR + 8 => self.uid_words[2],
+            a if (FACTORY_IDENTITY_FLASH_ADDR..FACTORY_IDENTITY_FLASH_ADDR + 253).contains(&a) => {
+                let o = (a - FACTORY_IDENTITY_FLASH_ADDR) as usize;
+                u32::from_le_bytes([
+                    self.flash_identity_2b00[o],
+                    self.flash_identity_2b00[o + 1],
+                    self.flash_identity_2b00[o + 2],
+                    self.flash_identity_2b00[o + 3],
+                ])
+            }
+            a if (FACTORY_PARAM_FLASH_ADDR..FACTORY_PARAM_FLASH_ADDR + 1021).contains(&a) => {
+                let o = (a - FACTORY_PARAM_FLASH_ADDR) as usize;
+                u32::from_le_bytes([
+                    self.flash_cal_2c00[o],
+                    self.flash_cal_2c00[o + 1],
+                    self.flash_cal_2c00[o + 2],
+                    self.flash_cal_2c00[o + 3],
+                ])
+            }
+            _ => 0,
+        }
+    }
+
+    fn write_u32(&mut self, addr: u32, val: u32) {
+        match addr {
+            a if a == RCC_BASE + RCC_CTLR_OFF => self.rcc_ctlr = val,
+            a if a == RCC_BASE + RCC_CFGR0_OFF => self.rcc_cfgr0 = val,
+            a if a == RCC_BASE + RCC_AHBPCENR_OFF => self.rcc_ahbpcenr = val,
+            a if a == RCC_BASE + RCC_APB2PCENR_OFF => self.rcc_apb2pcenr = val,
+            a if a == RCC_BASE + RCC_APB1PCENR_OFF => self.rcc_apb1pcenr = val,
+            a if a == FLASH_R_BASE + FLASH_ACTLR_OFF => self.flash_actlr = val,
+            a if a == AFIO_BASE + AFIO_PCFR1_OFF => self.afio_pcfr1 = val,
+            a if a == AFIO_BASE + AFIO_EXTICR3_OFF => self.afio_exticr3 = val,
+            a if a == EXTI_BASE + EXTI_INTENR_OFF => self.exti_intenr = val,
+            a if a == EXTI_BASE + EXTI_RTENR_OFF => self.exti_rtenr = val,
+            a if a == EXTI_BASE + EXTI_FTENR_OFF => self.exti_ftenr = val,
+            a if a == EXTI_BASE + EXTI_INTFR_OFF => self.exti_intfr &= !val,
+            a if a == GPIOA_BASE + GPIO_CFGLR_OFF => self.gpioa_cfglr = val,
+            a if a == GPIOA_BASE + GPIO_CFGHR_OFF => self.gpioa_cfghr = val,
+            a if a == GPIOA_BASE + GPIO_OUTDR_OFF => self.gpioa_outdr = val & 0xFFFF,
+            a if a == GPIOA_BASE + GPIO_BSHR_OFF => {
+                let set = val & 0xFFFF;
+                let clr = (val >> 16) & 0xFFFF;
+                self.gpioa_outdr = (self.gpioa_outdr | set) & !clr;
+            }
+            a if a == GPIOA_BASE + GPIO_BCR_OFF => {
+                self.gpioa_outdr &= !(val & 0xFFFF);
+            }
+            a if a == GPIOB_BASE + GPIO_CFGLR_OFF => self.gpiob_cfglr = val,
+            a if a == GPIOB_BASE + GPIO_CFGHR_OFF => self.gpiob_cfghr = val,
+            a if a == GPIOB_BASE + GPIO_OUTDR_OFF => self.gpiob_outdr = val & 0xFFFF,
+            a if a == GPIOB_BASE + GPIO_BSHR_OFF => {
+                let set = val & 0xFFFF;
+                let clr = (val >> 16) & 0xFFFF;
+                self.gpiob_outdr = (self.gpiob_outdr | set) & !clr;
+            }
+            a if a == GPIOB_BASE + GPIO_BCR_OFF => {
+                self.gpiob_outdr &= !(val & 0xFFFF);
+            }
+            a if a == GPIOC_BASE + GPIO_CFGHR_OFF => self.gpioc_cfghr = val,
+            a if a == GPIOC_BASE + GPIO_BSHR_OFF => {
+                let set = val & 0xFFFF;
+                let clr = (val >> 16) & 0xFFFF;
+                self.gpioc_outdr = (self.gpioc_outdr | set) & !clr;
+            }
+            a if a == GPIOC_BASE + GPIO_BCR_OFF => {
+                self.gpioc_outdr &= !(val & 0xFFFF);
+            }
+            a if a == TIM1_BASE + TIM_CTLR1_OFF => self.tim1_ctlr1 = val,
+            a if a == TIM1_BASE + TIM_CTLR2_OFF => self.tim1_ctlr2 = val,
+            a if a == TIM1_BASE + TIM_DMAINTENR_OFF => self.tim1_dmaintenr = val,
+            a if a == TIM1_BASE + TIM_INTFR_OFF => self.tim1_intfr = val,
+            a if a == TIM1_BASE + TIM_CHCTLR1_OFF => self.tim1_chctlr1 = val,
+            a if a == TIM1_BASE + TIM_CHCTLR2_OFF => self.tim1_chctlr2 = val,
+            a if a == TIM1_BASE + TIM_CCER_OFF => self.tim1_ccer = val,
+            a if a == TIM1_BASE + TIM_PSC_OFF => self.tim1_psc = val,
+            a if a == TIM1_BASE + TIM_ATRLR_OFF => self.tim1_atrlr = val,
+            a if a == TIM1_BASE + TIM_CH1CVR_OFF => self.tim1_ccr[0] = val,
+            a if a == TIM1_BASE + TIM_CH2CVR_OFF => self.tim1_ccr[1] = val,
+            a if a == TIM1_BASE + TIM_CH3CVR_OFF => self.tim1_ccr[2] = val,
+            a if a == TIM1_BASE + TIM_CH4CVR_OFF => self.tim1_ccr[3] = val,
+            a if a == TIM1_BASE + TIM_BDTR_OFF => self.tim1_bdtr = val,
+            a if a == TIM3_BASE + TIM_CTLR1_OFF => self.tim3_ctlr1 = val,
+            a if a == TIM3_BASE + TIM_SMCFGR_OFF => self.tim3_smcfgr = val,
+            a if a == TIM3_BASE + TIM_CHCTLR1_OFF => self.tim3_chctlr1 = val,
+            a if a == TIM3_BASE + TIM_CCER_OFF => self.tim3_ccer = val,
+            a if a == TIM3_BASE + TIM_CNT_OFF => self.tim3_cnt = val & 0xFFFF,
+            a if a == TIM3_BASE + TIM_PSC_OFF => self.tim3_psc = val,
+            a if a == TIM3_BASE + TIM_ATRLR_OFF => self.tim3_atrlr = val,
+            a if a == ADC1_BASE + ADC_STATR_OFF => self.adc1_statr = val,
+            a if a == ADC1_BASE + ADC_CTLR1_OFF => self.adc1_ctlr1 = val,
+            a if a == ADC1_BASE + ADC_CTLR2_OFF => {
+                self.adc1_ctlr2 = val;
+                if (val & (ADC_CTLR2_SWSTART | ADC_CTLR2_JSWSTART)) != 0 {
+                    self.adc1_statr |= ADC_STATR_EOC | ADC_STATR_JEOC;
+                }
+            }
+            a if a == ADC2_BASE + ADC_STATR_OFF => self.adc2_statr = val,
+            a if a == ADC2_BASE + ADC_CTLR1_OFF => self.adc2_ctlr1 = val,
+            a if a == ADC2_BASE + ADC_CTLR2_OFF => {
+                self.adc2_ctlr2 = val;
+                if (val & (ADC_CTLR2_SWSTART | ADC_CTLR2_JSWSTART)) != 0 {
+                    self.adc2_statr |= ADC_STATR_EOC | ADC_STATR_JEOC;
+                }
+            }
+            a if a == SPI1_BASE + SPI_CTLR1_OFF => self.spi1_ctlr1 = val,
+            a if a == USART3_BASE + USART_STATR_OFF => self.usart3_statr = val,
+            a if a == USART3_BASE + USART_BRR_OFF => self.usart3_brr = val,
+            a if a == USART3_BASE + USART_CTLR1_OFF => self.usart3_ctlr1 = val,
+            a if a == USART3_BASE + USART_CTLR3_OFF => self.usart3_ctlr3 = val,
+            a if a == DMA1_CH3_BASE + DMA_CFGR_OFF => self.dma1_ch3_cfgr = val,
+            a if a == DMA1_CH3_BASE + DMA_CNTR_OFF => self.dma1_ch3_cntr = val,
+            a if a == IWDG_BASE + IWDG_CTLR_OFF => self.iwdg_ctlr = val,
+            a if a == IWDG_BASE + IWDG_PSCR_OFF => self.iwdg_pscr = val,
+            a if a == IWDG_BASE + IWDG_RLDR_OFF => self.iwdg_rldr = val,
+            a if a == PFIC_BASE + PFIC_IENR2_OFF => self.pfic_ienr2 |= val,
+            a if a == STK_BASE + STK_CTLR_OFF => self.stk_ctlr = val,
+            _ => {}
+        }
+    }
+
+    fn read_u16(&self, addr: u32) -> u16 {
+        match addr {
+            BOOTLOADER_MAGIC_SRAM_ADDR => self.bootloader_magic_sram,
+            a if (FACTORY_IDENTITY_FLASH_ADDR..FACTORY_IDENTITY_FLASH_ADDR + 255).contains(&a) => {
+                let o = (a - FACTORY_IDENTITY_FLASH_ADDR) as usize;
+                u16::from_le_bytes([self.flash_identity_2b00[o], self.flash_identity_2b00[o + 1]])
+            }
+            a if (FACTORY_PARAM_FLASH_ADDR..FACTORY_PARAM_FLASH_ADDR + 1023).contains(&a) => {
+                let o = (a - FACTORY_PARAM_FLASH_ADDR) as usize;
+                u16::from_le_bytes([self.flash_cal_2c00[o], self.flash_cal_2c00[o + 1]])
+            }
+            _ => 0,
+        }
+    }
+
+    fn write_u16(&mut self, addr: u32, val: u16) {
+        if addr == BOOTLOADER_MAGIC_SRAM_ADDR {
+            self.bootloader_magic_sram = val;
+        }
+    }
+
+    fn read_u8(&self, addr: u32) -> u8 {
+        match addr {
+            a if (FACTORY_IDENTITY_FLASH_ADDR..FACTORY_IDENTITY_FLASH_ADDR + 256).contains(&a) => {
+                self.flash_identity_2b00[(a - FACTORY_IDENTITY_FLASH_ADDR) as usize]
+            }
+            a if (FACTORY_PARAM_FLASH_ADDR..FACTORY_PARAM_FLASH_ADDR + 1024).contains(&a) => {
+                self.flash_cal_2c00[(a - FACTORY_PARAM_FLASH_ADDR) as usize]
+            }
+            a if (PFIC_BASE + PFIC_IPRIOR_OFF..PFIC_BASE + PFIC_IPRIOR_OFF + 64).contains(&a) => {
+                self.pfic_iprior[(a - (PFIC_BASE + PFIC_IPRIOR_OFF)) as usize]
+            }
+            _ => 0,
+        }
+    }
+
+    fn write_u8(&mut self, addr: u32, val: u8) {
+        if (PFIC_BASE + PFIC_IPRIOR_OFF..PFIC_BASE + PFIC_IPRIOR_OFF + 64).contains(&addr) {
+            self.pfic_iprior[(addr - (PFIC_BASE + PFIC_IPRIOR_OFF)) as usize] = val;
+        }
+    }
+
+    fn read_rx_dma_byte(&self, idx: u8) -> u8 {
+        self.rx_dma_ring[idx as usize]
+    }
+
+    fn bind_rx_dma_ring(&mut self) {
+        self.dma1_ch3_cntr = 256;
+        self.dma1_ch3_cfgr = DMA_CFGR_CIRCULAR_RX_HIGH;
+    }
+
+    fn spi1_transfer4(&mut self, tx: [u8; 4]) -> Option<[u8; 4]> {
+        if self.encoder_timeout {
+            return None;
+        }
+        // MagnTek MT6826S / MT6835 burst read `[0x30, 0x03, 0x00, 0x00]` -> 15-bit angle << 1
+        if tx[0] == 0x30 && tx[1] == 0x03 {
+            let shifted = (self.encoder_15b & 0x7FFF) << 1;
+            Some([0x00, 0x00, (shifted >> 8) as u8, (shifted & 0xFF) as u8])
+        } else {
+            Some([0u8; 4])
+        }
+    }
+
+    fn usart3_tx_byte(&mut self, byte: u8) -> bool {
+        if !self.pa0_rs485_de_high() {
+            self.pa0_de_was_high_for_all_tx = false;
+        }
+        if self.tx_wire_len < self.tx_wire_capture.len() {
+            self.tx_wire_capture[self.tx_wire_len] = byte;
+            self.tx_wire_len += 1;
+        }
+        true
+    }
+
+    fn usart3_wait_tc(&self) -> bool {
+        true
+    }
+}

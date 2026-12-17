@@ -322,6 +322,19 @@ pub struct StepEdgePll {
 }
 
 impl StepEdgePll {
+    pub const fn new_const(bandwidth_rad_s: f32) -> Self {
+        Self {
+            theta_hat_rad: 0.0,
+            omega_hat_rad_s: 0.0,
+            alpha_hat_rad_s2: 0.0,
+            last_step_total: 0,
+            last_edge_cycles: 0,
+            has_prev_edge: false,
+            idle_time_s: 0.0,
+            bw_rad_s: bandwidth_rad_s,
+        }
+    }
+
     pub fn new(bandwidth_rad_s: f32) -> Self {
         Self {
             theta_hat_rad: 0.0,
@@ -451,6 +464,21 @@ pub struct LesoObserver {
 }
 
 impl LesoObserver {
+    pub const fn new_const(spec: &BoardSpec) -> Self {
+        let b0 = (spec.ke_v_s_rad / spec.rotor_inertia_kg_m2) * spec.default_leso_b0k;
+        Self {
+            z1_pos_rad: 0.0,
+            z2_vel_rad_s: 0.0,
+            z3_dist_rad_s2: 0.0,
+            last_wrapped_enc_rad: 0.0,
+            initialized: false,
+            ws_rad_s: spec.default_leso_ws,
+            wd_rad_s: spec.default_leso_wd,
+            b0_rad_s2_per_a: b0,
+            z3_comp_gain: 0.0,
+        }
+    }
+
     pub fn new(spec: &BoardSpec) -> Self {
         let b0 = spec.ke_v_s_rad / max_f32(spec.rotor_inertia_kg_m2, 1.0e-7);
         Self {
@@ -464,6 +492,14 @@ impl LesoObserver {
             b0_rad_s2_per_a: b0 * max_f32(spec.default_leso_b0k, 0.25),
             z3_comp_gain: 0.0, // Matches stock `z3k = 0` default; configurable in RAM
         }
+    }
+
+    pub fn reset_state(&mut self) {
+        self.z1_pos_rad = 0.0;
+        self.z2_vel_rad_s = 0.0;
+        self.z3_dist_rad_s2 = 0.0;
+        self.last_wrapped_enc_rad = 0.0;
+        self.initialized = false;
     }
 
     pub fn update(&mut self, wrapped_mech_rad: f32, iq_applied_a: f32, dt_s: f32) -> (f32, f32, f32) {
@@ -511,10 +547,16 @@ pub enum StallPinMode {
 }
 
 /// Latched protection error bits matching `k2busd::proto` (`opcode 0x0C`).
+pub const ERR_BIT_ENCODER_MUTATION: u32 = 1 << 0;
+pub const ERR_BIT_ENCODER_READ: u32 = 1 << 1;
 pub const ERR_BIT_PEAK_OVERCURRENT: u32 = 1 << 2;
 pub const ERR_BIT_CONT_OVERCURRENT: u32 = 1 << 3;
+pub const ERR_BIT_HW_OVERCURRENT: u32 = 1 << 4;
 pub const ERR_BIT_OVERSPEED: u32 = 1 << 5;
 pub const ERR_BIT_TRACKING_ERROR: u32 = 1 << 8;
+pub const ERR_BIT_PHASE_OPEN: u32 = 1 << 11;
+pub const ERR_BIT_SHUNT_MISMATCH: u32 = 1 << 12;
+pub const WARN_BIT_COMM_ERROR: u32 = 1 << 0;
 pub const WARN_BIT_UNDERVOLTAGE: u32 = 1 << 1;
 pub const WARN_BIT_OVERTEMP: u32 = 1 << 2;
 
@@ -585,6 +627,71 @@ pub struct FocController {
 }
 
 impl FocController {
+    pub const fn new_const(
+        spec: BoardSpec,
+        elec_offset_rad: f32,
+        phase_order_invert: bool,
+    ) -> Self {
+        let leso = LesoObserver::new_const(&spec);
+        Self {
+            spec,
+            elec_offset_rad,
+            phase_order_invert,
+            use_step_edge_pll: true,
+            pos_kp: spec.default_pos_kp,
+            spd_kp: spec.default_spd_kp,
+            spd_ki: spec.default_spd_ki,
+            spd_kc: spec.default_spd_kc,
+            cur_kp: spec.default_cur_kp,
+            cur_ki: spec.default_cur_ki,
+            en_ffd_idiq: true,
+            en_ffd_uduq: true,
+            ffd_total_inertia_kg_m2: spec.rotor_inertia_kg_m2,
+            zazen_enabled: true,
+            stall_mode: StallPinMode::PrintProtection,
+            stall_current_a: 0.70,
+            stall_pos_err_rad: 0.012,
+            cutter_current_a: 1.50,
+            step_pll: StepEdgePll::new_const(900.0),
+            legacy_diff: DiscreteStepDiff {
+                last_steps: 0,
+                theta_rad: 0.0,
+                omega_filt_rad_s: 0.0,
+            },
+            leso,
+            spd_i_a: 0.0,
+            cur_d_i_v: 0.0,
+            cur_q_i_v: 0.0,
+            outer_div: 0,
+            pos_ref_rad: 0.0,
+            pos_fdb_unwrapped_rad: 0.0,
+            spd_ref_rad_s: 0.0,
+            spd_fdb_rad_s: 0.0,
+            id_ref_a: 0.0,
+            iq_ref_a: 0.0,
+            id_fdb_a: 0.0,
+            iq_fdb_a: 0.0,
+            ia_fdb_a: 0.0,
+            ib_fdb_a: 0.0,
+            vbus_v: 24.5,
+            mcu_temp_c: 35.0,
+            v_utilization: 0.0,
+            zazen_active: false,
+            pb3_stall_asserted: false,
+            pb9_bridge_enabled: false,
+            error_bits: 0,
+            warning_bits: 0,
+            still_timer_s: 0.0,
+            overcurrent_timer_s: 0.0,
+            overspeed_timer_s: 0.0,
+            track_err_timer_s: 0.0,
+            stall_hold_timer_s: 0.0,
+            was_hw_enabled: false,
+            step_zero_anchor_rad: 0.0,
+            trace_ring: TraceRing512::new(),
+        }
+    }
+
     pub fn new(spec: BoardSpec, elec_offset_rad: f32, phase_order_invert: bool) -> Self {
         Self {
             spec,
@@ -705,10 +812,11 @@ impl FocController {
         }
 
         if !self.was_hw_enabled {
-            // `1 -> 0` enable edge: anchor zero tracking error at current rotor angle!
+            // `1 -> 0` enable edge: anchor zero tracking error at current rotor angle
+            // while preserving any RAM-tuned LESO bandwidths (`ws`, `wd`, `b0k`, `z3k`)!
             self.was_hw_enabled = true;
             self.pb9_bridge_enabled = true;
-            self.leso = LesoObserver::new(&self.spec);
+            self.leso.reset_state();
             let (z1, _, _) = self.leso.update(mech_wrapped_rad, 0.0, OUTER_LOOP_DT_S);
             let step_rad = (tim3_step_total as f32) * (TAU / (STEP_PULSES_PER_REV as f32));
             self.step_zero_anchor_rad = z1 - step_rad;

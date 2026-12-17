@@ -75,11 +75,11 @@ All 22 active pins fit within the 48-pin **`CH32V303CBT6`** (`LQFP48` / `CBU6` `
 | **`PA14`** | Default Debug (`SDI`) | **WCH 2-Wire `SWCLK`** *(not remapped)* | In | **WCH-LinkE 2-Wire SDI Debug / Programming Clock** |
 | **`PB3`** | `Out_PP` (boot `LOW`; temp `IN` on `0x0e`) | Software GPIO | Bi-dir | **`STALL / FAULT` Endstop Output** to mainboard (`PB11`/`PB12`/`PB13`/`PA10`/`nozzle:PB12`); briefly switched to input during `0x0e 0x01` wake |
 | **`PB4`** | `IPD` / `IN_FLOATING` | **`TIM3_CH1`** (`GPIO_PartialRemap_TIM3`) | In | **`STEP` Pulse Input** — clocks `TIM3->CNT` directly in hardware (`0` CPU interrupts per step!) + `2 × STEP` wake address strap |
-| **`PB5`** | `IN_FLOATING` | Polled in control loop | In | **Hardware `~ENABLE` (`~EN`) Input (Active-LOW)** — `0` = energized (latches current encoder angle as zero tracking error on `1 → 0` edge), `1` = bridges disabled/coasting |
+| **`PB5`** | `IN_FLOATING` | Polled in `TIM1_UP` ISR (`k2foc-fw`) / `main()` (`stock`) | In | **Hardware `~ENABLE` (`~EN`) Input (Active-LOW)** — `0` = energized (latches current encoder angle as zero tracking error on `1 → 0` edge), `1` = bridges disabled/coasting (`k2foc-fw` forces `PB9 = LOW` inside the `28.571 kHz` `TIM1_UP` ISR within `≤ 35 µs`) |
 | **`PB8`** | `IN_FLOATING` | **`EXTI8` (`EXTI9_5_IRQn`, `mtvec[39]`)** | In | **`DIR` Direction Input** — edge ISR flips `TIM3->CTLR1.DIR` (`Up` vs. `Down` hardware pulse counting) + `1 × DIR` wake address strap |
 | **`PB9`** | `Out_PP` (`50 MHz`) | Software GPIO | Out | **H-Bridge Gate-Driver `ENABLE / ~SLEEP` Output** (`1` = power stage active, `0` = power stage disabled) |
 | **`PB10`** | `AF_PP` (`50 MHz`) | **`USART3_TX`** (`DMA1_Channel2`) | Out | **RS485 `230,400` 8N1 Transmit** (256-byte ping-pong DMA TX buffer) |
-| **`PB11`** | `IN_FLOATING` | **`USART3_RX`** (`DMA1_Channel3` + `IDLE`) | In | **RS485 `230,400` 8N1 Receive** (100-byte DMA RX buffer framed by `USART_FLAG_IDLE`) |
+| **`PB11`** | `IN_FLOATING` | **`USART3_RX`** (`DMA1_Channel3` + `IDLE`) | In | **RS485 `230,400` 8N1 Receive** (stock: `100 B` non-circular DMA; `k2foc-fw`: **`256 B` circular DMA ring**) |
 | **`PC13`** | `Out_PP` | Software GPIO | Out | **Onboard Status Heartbeat LED** |
 | **`PD0` / `PD1`** | Crystal Oscillator | **`OSC_IN` / `OSC_OUT`** | Analog | **`12.000 MHz` External `HSE` Crystal** (`PLL = HSE × 12 = 144 MHz`, `PCLK2 = 144 MHz`, `PCLK1 = 72 MHz`, `ADCCLK = PCLK2 / 8 = 18 MHz`) |
 
@@ -137,28 +137,62 @@ flowchart LR
 
 ---
 
-## 6. Flash Memory Map & Unencrypted RS485 Bootloader
+## 6. Flash Memory Map, `+0x200` Image Header & Factory Calibration Layout
 
-The `CH32V303` physical flash (`0x0800_0000`, aliased to `0x0000_0000`) is partitioned into three regions:
+The `CH32V303` physical flash (`0x0800_0000`, zero-wait I-Code aliased at `0x0000_0000`) is partitioned into four regions:
 
-| Flash Address (Alias) | Size | Contents & Porting Rules |
+| Flash Address (I-Code Alias) | Size | Contents & Porting Rules |
 | :--- | :--- | :--- |
-| `0x0800_0000 .. 0x0800_2FFF` (`0x0000..0x2FFF`) | **`12 KiB`** | **Factory RS485 Bootloader** — speaks CRC-8 `0xF7` frames at `230,400` baud (`set_slave_addr` → `get_version` → `erase_flash` → `app_len` → `app_data` → `start_app`). **Preserve untouched** so stock `mot*_C30-*.bin` can always be restored over RS485. |
-| `0x0800_3000 .. 0x0802_2BFF` (`0x3000..0x22BFF`) | **`127 KiB` max** | **Application Firmware** (`mot*_C30-mot2_002_081.bin` is `113.7 KiB`, ending at `0x0801_F6BC`). Entry `+0x000` is `j _start`; `+0x038` (`0x3038`) is the `mtvec` table (`SW_Handler` at `mtvec[14]` executes `jr x0` to re-enter the bootloader, triggered by RS485 opcode `0x0b` with RAM magic `0xFFFF8567`); `+0x200` (`0x3200`) holds the 12-byte ASCII build tag (`mot2_002_081`) followed at `+0x20C` by a 4-byte image checksum (**no cryptographic RSA/ECDSA/AES signature**). |
-| `0x0802_2C00 .. 0x0802_2FFF` (`0x22C00..0x22FFF`) | **`1 KiB`** | **Factory Calibration & Persisted Parameters Page** (`flash_param_version / key = 0x024B = 587`, `1024`-byte erase page). Holds per-motor factory `elec_offset` (`0x09`), `phase_order_invert` (`0x0a`), `elec_offset_err_deg` (`0x19`), and `8-byte` `dev_uuid`. **Never erase this page**—custom open-source firmware can read factory calibration directly from `0x0802_2C00`! |
+| `0x0800_0000 .. 0x0800_2FFF` (`0x0000..0x2FFF`) | **`12 KiB`** | **Factory RS485 Bootloader** — speaks CRC-8 `0xF7` frames (`opcode 0xF0` IAP: `query_state` → `erase_flash` → `app_len` → `app_data` → `start_app`) at `230,400` baud. **Preserve untouched** so stock `mot*_C30-*.bin` can always be restored over RS485. |
+| `0x0800_3000 .. 0x0802_27FF` (`0x3000..0x227FF`) | **`126 KiB` ceiling** (`k2foc-fw` caps at `120 KiB` = `0x0802_0FFF`) | **Application Firmware** (stock `mot2_002_081` is `113.7 KiB`; pure-Rust `k2foc-fw` is **`36.02 KiB`**, ending at `0x0800_C010` with a **`90.98 KiB` guard band** below `0x0802_2C00`). Entry `+0x000` is `.option norvc` `jal x0, _reset` + `12 × nop` + `ebreak`; `+0x038` (`0x3038`) is the `114`-entry Mode-3 `mtvec` table; `+0x200` (`0x3200`) holds the `18`-byte `#pragma pack(1)` image header (**no cryptographic signature**). |
+| `0x0802_2B00 .. 0x0802_2BFF` (`0x22B00..0x22BFF`) | **`256 B`** *(top quarter of `1 KiB` erase page `0x0802_2800`)* | **Factory Production Identity Block** — `+0x00` `u16` magic `0x5A5A`, `+0x0C..+0x14` `8-byte` `dev_uuid` (returned by `opcode 0x12`), `+0x8E` `u16` byte-sum over `[0x00..0x8E)`. **Never extend application images past `0x0802_2800`**; on fresh bench chips without `0x5A5A`, `k2foc-fw` deterministically folds the `96-bit` silicon `U_ID` at `0x1FFF_F7E8..0x1FFF_F7F3`. |
+| `0x0802_2C00 .. 0x0802_2FFF` (`0x22C00..0x22FFF`) | **`1 KiB`** (`262 B` across `77` packed params) | **Factory Calibration & Persisted Parameters Page** (`flash_param_version = 0x024B`). Read-only in `k2foc-fw` (`opcode 0x07` rejected; zero Flash unlock/erase/write instructions compiled in). |
+
+### Exact `+0x200` (`0x0800_3200`) `#pragma pack(1)` Bootloader Image Header & `opcode 0x0B` Re-Entry
+- **`+0x200 .. +0x20C` (`12 B`):** ASCII firmware version tag (`k2foc_03_023` / `k2foc_03_022`, returned verbatim by `opcode 0x0F`).
+- **`+0x20C .. +0x20E` (`u16` LE):** `16-bit` image CRC-16/MODBUS tag stamped post-`objcopy` by [`tools/motor/k2foc_image.py`](../tools/motor/k2foc_image.py).
+- **`+0x20E .. +0x212` (`u32` LE, unaligned `#pragma pack(1)`):** Exact `.bin` byte length (`mcu_util_485` streams `.bin` files verbatim over `opcode 0xF0`).
+- **`+0x212 .. +0x220` (`14 B`):** Zero padding before executable `.text` resumes at `+0x220` (`0x0000_3220`).
+- **Flash-Free `opcode 0x0B` Bootloader Re-Entry:** When stationary (`PB9` off or `|spd| <= 0.5 rad/s`), `opcode 0x0B` disables `PB9` and `TIM1` `MOE`, writes `0x8567` (`u16`) to SRAM **`0x2000_1EC0`** (without touching Flash), and starts the independent watchdog (`IWDG->CTLR = 0xCCCC`) so the `12 KiB` factory bootloader stays in DFU mode across reset. `k2foc-fw/memory.x` places `.data`/`.bss` at `0x2000_2000..0x2000_8000` so `0x2000_1EC0` is strictly isolated.
+
+### Exact `0x0802_2C00` (`key = 0x024B`) Factory Calibration Byte Offsets
+Verified against all 77 `FlashManager::RegisterParam` registrations:
+- **`+0x000` (`ID 0x00`, `u16`):** `flash_param_version = 0x024B` (`587`)
+- **`+0x002` (`ID 0x01`, `u16`):** `boot_key = 0x5B25`
+- **`+0x018` (`ID 0x09`, `f32`):** **`elec_offset` stored in electrical degrees (`0..360°`)** — multiply by $\pi / 180$ for radians!
+- **`+0x01C` (`ID 0x0A`, `i16`):** `phase_order_invert` (`0` = normal, `1` = inverted)
+- **`+0x02E` (`ID 0x15`, `f32`):** `motion_dir` (`+1.0` or `-1.0`)
+- **`+0x036` (`ID 0x19`, `f32`):** `elec_offset_err_deg`
+- **`+0x03E` (`ID 0x1C`, `f32`):** `driver_board_amp_gain` (`20.0 V/V`)
+- **`+0x042` (`ID 0x1E`, `f32`):** **`driver_board_R_of_current_sample_ohm`** (`0.05 Ω` on `021/023` NEMA17 vs. `0.02 Ω` on `022` extruder — checked by `k2foc-fw` *before* energizing coils, followed by a startup `256`-tick low-voltage $u_d / i_d$ phase-resistance gate!)
+- **`+0x100` (`ID 0xE1`, `u16`):** `flash_checksum` (`u16` wrapping sum of all `u16` halfwords across `[0x000..0x106)` excluding `+0x100`).
+
+### Stock `mot2_002_081` Cooperative Main-Loop `PB5 ~EN` Hazard (Fixed in `k2foc-fw`)
+Stock `mot2_002_081` polls hardware `PB5` (`~EN`), `zazen` idle current foldback, and its non-circular `100 B` `USART3_RX` `DMA1_Channel3` buffer cooperatively inside `main()`'s `while(1)` loop rather than inside `TIM1_UP_IRQn`. If an oversized RS485 burst wedges or stalls `while(1)`, the `28.571 kHz` FOC interrupt continues driving full holding current even after Klipper `M84` pulls `PB5 HIGH`, causing `~100 °C` idle coil heating and `~1 Hz` watchdog/cogging ticks until a `24 V` power cycle. `k2foc-fw` fixes both root causes structurally:
+1. **`PB5` (`~EN`) is sampled directly inside the `28.571 kHz` (`35 µs`) `TIM1_UP` FOC ISR**, forcing `PB9 = LOW` and `50%` neutral PWM duty within `≤ 35 µs` even if the background main loop is completely frozen.
+2. **`USART3_RX` `DMA1_Channel3` runs in hardware `CIRC` (`256 B` circular ring) mode** (`CNTR` never hits `0`), eliminating multi-drop peer-frame DMA lockups.
 
 ---
 
-## 7. Open-Source Firmware Porting Guide
+## 7. Pure-Rust `k2foc-fw` Build, Image Inspection & Detached Bench Bring-Up
 
-### Recommended Open-Source Stacks
-1. **Pure-Rust `#![no_std]` (`ch32-hal` + `fluxkit` / `foc`):**
-   - Target `riscv32imafc-unknown-none-elf` using [`ch32-rs/ch32-hal`](https://github.com/ch32-rs/ch32-hal) (`ch32v303cb` feature), linking at `FLASH = 0x08003000, LENGTH = 127K` (or `0x08000000` on a spare bench board via WCH-LinkE SDI after backing up flash).
-   - Share `K2-OpenKlipper`'s existing CRC-8 `0xF7` framing from [`k2busd/src/proto.rs`](../k2busd/src/proto.rs) directly as a `#![no_std]` crate.
-2. **C / C++ (`openwch/ch32v307` EVT + `StepperServoCAN` + `VESC` FWC):**
-   - WCH's Apache/BSD-licensed `CH32V30x` EVT SDK matches the exact SPL register calls (`TIM1` center-aligned 4-PWM, `ADC_Mode_RegSimult` on `PA3`/`PA2`, `TIM3` external clock on `PB4`, `USART3` DMA on `PB10`/`PB11`), onto which 2-phase Park/SVPWM (`StepperServoCAN` / `SimpleFOC` `StepperDriver4PWM`) and negative-$i_d$ field weakening (`VESC`) port cleanly.
+`K2-OpenKlipper` includes a complete zero-external-dependency `#![no_std]` `RV32IMAFC` (`ilp32f` hardware single-float) firmware implementation in [`k2foc-fw/`](../k2foc-fw/) sharing [`k2foc-core/`](../k2foc-core/) directly with `k2klippy`, `k2fast`, and `k2busd`:
+
+```bash
+# Cross-compile, stamp +0x200 headers, and verify ELF/binary invariants for both 023 (50 mOhm) & 022 (20 mOhm):
+nix build '.?submodules=1#k2foc-fw'
+ls -lh result/share/k2foc/
+# -> k2foc-023-axis.bin (36.02 KiB, tag=k2foc_03_023) + k2foc_023_axis.elf
+# -> k2foc-022-extruder.bin (36.02 KiB, tag=k2foc_03_022) + k2foc_022_extruder.elf
+
+# Inspect header CRC-16, Mode-3 vector handlers, and guard band below 0x0802_2B00 / 0x0802_2C00:
+python3 tools/motor/k2foc_image.py inspect result/share/k2foc/k2foc-023-axis.bin --require-stamped
+
+# Generate a dry-run RS485 0xF7 DFU frame plan for detached bench bring-up:
+python3 tools/motor/k2foc_image.py bench-dfu-plan result/share/k2foc/k2foc-023-axis.bin --addr 0x81
+```
 
 ### Bench Bring-Up Safety Checklist
-1. **Start on a spare detached motor with a current-limited `24 V` bench PSU (`0.5–1.0 A` limit)** connected via a **WCH-LinkE** (`3V3`, `GND`, `PA13/SWDIO`, `PA14/SWCLK`) and an isolated USB-RS485 adapter.
-2. **Back up full flash (`0x0800_0000 .. 0x0803_FFFF`, especially bootloader `0x0000..0x2FFF` and calibration `0x22C00..0x22FFF`)** via `wlink dump` before flashing anything; if Readout Protection (`RDP`) is active on a given batch, record `elec_offset` (`0x09`) and `phase_order_invert` (`0x0a`) over RS485 (`MOTOR_SYS_PARAM DATA=2`) **before** unlocking flash, as unlocking `RDP` mass-erases `0x0800_0000` and `0x0802_2C00` (the encoder's internal `MT6826S`/`MT6835` EEPROM LUT survives MCU mass-erase untouched!).
-3. **Verify `R_shunt` (`50 mΩ` on NEMA17 vs. `20 mΩ` on pancake extruder)** and confirm `PB9` disables the H-bridges cleanly whenever `PB5` (`~EN`) is high or a fault trips.
+1. **Start on a spare detached motor with a current-limited `24 V` bench PSU (`≤ 0.50 A` initial limit)** connected via a **WCH-LinkE** (`3V3`, `GND`, `PA13/SWDIO`, `PA14/SWCLK`) and an isolated USB-RS485 adapter. **Never flash in-printer gantry/extruder motors until detached bench validation completes.**
+2. **Back up full flash (`0x0800_0000 .. 0x0803_FFFF`, especially bootloader `0x0000..0x2FFF`, identity `0x22B00..0x22BFF`, and calibration `0x22C00..0x22FFF`)** via `wlink dump` before flashing anything; if Readout Protection (`RDP`) is active on a given batch, record `elec_offset` (`0x09`) and `phase_order_invert` (`0x0a`) over RS485 (`MOTOR_SYS_PARAM DATA=2`) **before** unlocking flash, as unlocking `RDP` mass-erases `0x0800_0000` and `0x0802_2C00` (the encoder's internal `MT6826S`/`MT6835` EEPROM LUT survives MCU mass-erase untouched!).
+3. **Verify `R_shunt` (`50 mΩ` `k2foc-023-axis.bin` on NEMA17 vs. `20 mΩ` `k2foc-022-extruder.bin` on pancake extruder)**, confirm `ERR_BIT_SHUNT_MISMATCH` (`bit 12`) stays `0`, verify `PB9` drops within `35 µs` whenever `PB5` (`~EN`) goes high, and capture a `512`-sample `opcode 0x17` trace (`FOC_TRACE_ARM` / `FOC_TRACE_READ`) before raising the PSU current limit.
