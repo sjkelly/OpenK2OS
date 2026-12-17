@@ -3,9 +3,10 @@
 //! - `TIM1` `28.571 kHz` (`ARR = 2520`) Center-Aligned 4-PWM (`PA8..PA11`) + `PB9` gate enable
 //! - Synchronized `ADC1` (`PA3` `Ia`, `IN16` die temp) + `ADC2` (`PA2` `Ib`, `PA1` `Vbus`)
 //!   with `256`-sample zero-current midpoint calibration
-//! - MagnTek `MT6826S` / `MT6835` `18 MHz` `SPI1` `15-bit` burst reader (`[0x30, 0x03, 0, 0] >> 1`)
+//! - MagnTek `MT6826S` / `MT6835` `9.0 MHz` (`PCLK2/16`) `SPI1` `15-bit` burst reader (`[0x30, 0x03, 0, 0] >> 1`)
 //! - `TIM3` External Clock Mode 1 (`PB4` `STEP`, `0` interrupts/step) + `EXTI8` (`PB8` `DIR`)
-//! - Circular `256`-byte `USART3_RX` `DMA1_Channel3` (`CIRC = 1`) + `PA0` `DE/~RE` RS485 TX
+//! - Circular `256`-byte `USART3_RX` `DMA1_Channel3` (`CIRC = 1`) + auto-direction RS485 TX (`PA0` kept strictly `LOW`)
+//! - Brick-proof `2.0 s` hardware `IWDG` + `0x2000_1EC0 = 0x8567` auto-DFU boot guard
 
 use k2foc_core::{
     clamp_f32, inv_park_2phase, modulate_4pwm_duties, park_2phase, sin_cos_f32, BoardSpec,
@@ -43,6 +44,7 @@ pub struct Ch32FocHal {
     shunt_probe_id_accum: f32,
     pub measured_loop_r_ohm: f32,
     heartbeat_div: u16,
+    pub dfu_reset_pending: bool,
 }
 
 impl Default for Ch32FocHal {
@@ -69,6 +71,7 @@ impl Ch32FocHal {
             shunt_probe_id_accum: 0.0,
             measured_loop_r_ohm: 0.0,
             heartbeat_div: 0,
+            dfu_reset_pending: false,
         }
     }
 
@@ -83,14 +86,18 @@ impl Ch32FocHal {
         self.init_stk_144mhz(io);
         self.init_tim1_center_4pwm_neutral(io);
         self.init_dual_adc_and_calibrate_zero(io);
-        self.init_spi1_18mhz_mt6826s(io);
+        self.init_spi1_9mhz_mt6826s(io);
         self.init_tim3_step_and_exti8_dir(io);
         self.init_usart3_circular_dma_rs485(io);
         self.init_pfic_interrupts(io);
 
-        // Mark normal boot magic in uninitialized SRAM `0x2000_1EC0` so unexpected watchdogs
-        // reboot into the application rather than halting in DFU; `opcode 0x0B` writes `0x8567`.
-        io.write_u16(BOOTLOADER_MAGIC_SRAM_ADDR, BOOTLOADER_MAGIC_NORMAL_APP);
+        // Fail-safe boot guard: keep `0x2000_1EC0 = 0x8567` (`ENTER_DFU`) and arm hardware `IWDG`
+        // (`~2.0 s`) across startup. `FocFirmwareNode::poll_background_rs485` only promotes
+        // `0x2000_1EC0` to `0x5B25` (`NORMAL_APP`) once BOTH `TIM1_UP` (`28.571 kHz` ISR) and
+        // valid host RS485 traffic (`rx_frames_ok >= 1`) are confirmed healthy!
+        self.dfu_reset_pending = false;
+        io.write_u16(BOOTLOADER_MAGIC_SRAM_ADDR, BOOTLOADER_MAGIC_ENTER_DFU);
+        self.arm_boot_watchdog_2s(io);
 
         // Prime initial Vbus, die temp, and encoder snapshot before first ISR tick
         self.poll_slow_adc_vbus_and_temp(io);
@@ -342,9 +349,9 @@ impl Ch32FocHal {
         );
     }
 
-    fn init_spi1_18mhz_mt6826s<IO: ChipIo>(&self, io: &mut IO) {
+    fn init_spi1_9mhz_mt6826s<IO: ChipIo>(&self, io: &mut IO) {
         io.write_u32(GPIOA_BASE + GPIO_BSHR_OFF, 1 << 4); // CS idle HIGH
-        io.write_u32(SPI1_BASE + SPI_CTLR1_OFF, SPI1_CTLR1_18MHZ_MODE3);
+        io.write_u32(SPI1_BASE + SPI_CTLR1_OFF, SPI1_CTLR1_9MHZ_MODE3);
     }
 
     fn init_tim3_step_and_exti8_dir<IO: ChipIo>(&mut self, io: &mut IO) {
@@ -671,13 +678,16 @@ impl Ch32FocHal {
         }
     }
 
-    /// Transmit a `0xF7` reply frame over `USART3` (`PB10`), asserting `PA0` (`DE/~RE = HIGH`)
-    /// only across the frame and waiting for `TC` before returning `PA0 = LOW`.
+    /// Transmit a `0xF7` reply frame over `USART3` (`PB10`).
+    ///
+    /// Verified from disassembled `mot0_023_C30` / `mot0_022_C30`: the `C30` PCB uses an
+    /// auto-direction RS485 transceiver (zero GPIO `DE/~RE` pin), while `PA0` is `MT6826S` MTP
+    /// programming / aux control and MUST stay strictly `LOW` during runtime operation.
     pub fn transmit_rs485_frame<IO: ChipIo>(&self, io: &mut IO, wire: &[u8]) {
         if wire.is_empty() {
             return;
         }
-        io.write_u32(GPIOA_BASE + GPIO_BSHR_OFF, 1 << 0); // PA0 DE = HIGH
+        io.write_u32(GPIOA_BASE + GPIO_BCR_OFF, 1 << 0); // Ensure PA0 stays strictly LOW
         // Clear any prior TC bit before shifting bytes out
         let _ = io.read_u32(USART3_BASE + USART_STATR_OFF);
         for &b in wire {
@@ -686,7 +696,6 @@ impl Ch32FocHal {
             }
         }
         let _ = io.usart3_wait_tc();
-        io.write_u32(GPIOA_BASE + GPIO_BCR_OFF, 1 << 0); // PA0 ~RE = LOW
     }
 
     /// Latch multi-drop RS485 address `0x81 + DIR + 2 * STEP` during `0x0E 0x01` wake,
@@ -706,11 +715,38 @@ impl Ch32FocHal {
         addr
     }
 
+    /// Arm `~2.0 s` hardware `IWDG` (`40 kHz / 32 = 1.25 kHz`, `RLDR = 2500`).
+    pub fn arm_boot_watchdog_2s<IO: ChipIo>(&self, io: &mut IO) {
+        io.write_u32(IWDG_BASE + IWDG_CTLR_OFF, IWDG_KEY_UNLOCK);
+        io.write_u32(IWDG_BASE + IWDG_PSCR_OFF, IWDG_PSCR_DIV32);
+        io.write_u32(IWDG_BASE + IWDG_RLDR_OFF, IWDG_RLDR_BOOT_GUARD_2S);
+        io.write_u32(IWDG_BASE + IWDG_CTLR_OFF, IWDG_KEY_RELOAD);
+        io.write_u32(IWDG_BASE + IWDG_CTLR_OFF, IWDG_KEY_ENABLE);
+    }
+
+    /// Pet hardware `IWDG` while `dfu_reset_pending` is false.
+    #[inline]
+    pub fn pet_watchdog<IO: ChipIo>(&self, io: &mut IO) {
+        if !self.dfu_reset_pending {
+            io.write_u32(IWDG_BASE + IWDG_CTLR_OFF, IWDG_KEY_RELOAD);
+        }
+    }
+
+    /// Promote `0x2000_1EC0` from `0x8567` (`ENTER_DFU`) to `0x5B25` (`NORMAL_APP`) once both
+    /// `28.571 kHz` ISR ticks and valid RS485 host comms have been confirmed post-boot.
+    #[inline]
+    pub fn confirm_normal_app_boot<IO: ChipIo>(&self, io: &mut IO) {
+        if !self.dfu_reset_pending {
+            io.write_u16(BOOTLOADER_MAGIC_SRAM_ADDR, BOOTLOADER_MAGIC_NORMAL_APP);
+        }
+    }
+
     /// Trigger safe re-entry into the `12 KiB` factory RS485 bootloader (`0x0800_0000`):
     /// 1. Cuts `PB9 = LOW` and sets neutral `TIM1` PWM duties,
     /// 2. Writes `0x8567` to `0x2000_1EC0` (`boot_key` SRAM magic checked by factory bootloader),
     /// 3. Starts hardware `IWDG` (`IWDG->CTLR = 0xCCCC`) with minimum reload so silicon resets cleanly.
-    pub fn enter_factory_rs485_bootloader<IO: ChipIo>(&self, io: &mut IO) {
+    pub fn enter_factory_rs485_bootloader<IO: ChipIo>(&mut self, io: &mut IO) {
+        self.dfu_reset_pending = true;
         self.force_bridge_off_and_neutral_pwm(io);
         io.write_u16(BOOTLOADER_MAGIC_SRAM_ADDR, BOOTLOADER_MAGIC_ENTER_DFU);
         io.write_u32(IWDG_BASE + IWDG_CTLR_OFF, IWDG_KEY_UNLOCK);

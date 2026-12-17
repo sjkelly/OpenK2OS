@@ -6,8 +6,9 @@ use core::arch::global_asm;
 use core::panic::PanicInfo;
 
 use crate::pac::{
-    GPIOB_BASE, GPIO_BCR_OFF, TIM1_BASE, TIM_CH1CVR_OFF, TIM_CH2CVR_OFF, TIM_CH3CVR_OFF,
-    TIM_CH4CVR_OFF,
+    BOOTLOADER_MAGIC_ENTER_DFU, BOOTLOADER_MAGIC_SRAM_ADDR, GPIOB_BASE, GPIO_BCR_OFF, IWDG_BASE,
+    IWDG_CTLR_OFF, IWDG_KEY_ENABLE, IWDG_KEY_RELOAD, IWDG_KEY_UNLOCK, IWDG_PSCR_OFF, IWDG_RLDR_OFF,
+    TIM1_BASE, TIM_CH1CVR_OFF, TIM_CH2CVR_OFF, TIM_CH3CVR_OFF, TIM_CH4CVR_OFF,
 };
 
 global_asm!(
@@ -135,6 +136,20 @@ _k2foc_fault_trap:
     addi t0, t0, -0x400                /* GPIOB_BASE */
     li t1, (1 << 9)
     sw t1, 0x14(t0)                    /* GPIOB->BCR = PB9 LOW */
+    /* Brick-proof auto-DFU fallback: stamp 0x8567 at 0x20001EC0 and trigger immediate IWDG reset */
+    lui t0, 0x20002
+    li t1, 0x8567
+    sh t1, -0x140(t0)                  /* *(u16*)0x20001EC0 = 0x8567 (ENTER_DFU) */
+    lui t0, 0x40003                    /* 0x40003000 = IWDG_BASE */
+    li t1, 0x5555
+    sw t1, 0x00(t0)
+    sw zero, 0x04(t0)
+    li t1, 2
+    sw t1, 0x08(t0)
+    li t1, 0xaaaa
+    sw t1, 0x00(t0)
+    li t1, 0xcccc
+    sw t1, 0x00(t0)
 6:
     j 6b
 
@@ -283,7 +298,8 @@ pub unsafe fn enable_global_irqs() {
 }
 
 /// Fail-safe panic handler: immediately masks interrupts, drives `PB9 = LOW` (disabling H-bridge
-/// gate drivers), and sets neutral `50%` PWM duties on `TIM1_CH1..4`.
+/// gate drivers), sets neutral `50%` PWM duties on `TIM1_CH1..4`, stamps `0x8567` at `0x2000_1EC0`,
+/// and triggers an immediate `IWDG` reset back into the `12 KiB` factory bootloader.
 #[panic_handler]
 fn panic(_info: &PanicInfo) -> ! {
     unsafe {
@@ -300,6 +316,24 @@ fn panic(_info: &PanicInfo) -> ! {
         core::ptr::write_volatile((TIM1_BASE + TIM_CH2CVR_OFF) as usize as *mut u32, mid);
         core::ptr::write_volatile((TIM1_BASE + TIM_CH3CVR_OFF) as usize as *mut u32, mid);
         core::ptr::write_volatile((TIM1_BASE + TIM_CH4CVR_OFF) as usize as *mut u32, mid);
+        core::ptr::write_volatile(
+            BOOTLOADER_MAGIC_SRAM_ADDR as usize as *mut u16,
+            BOOTLOADER_MAGIC_ENTER_DFU,
+        );
+        core::ptr::write_volatile(
+            (IWDG_BASE + IWDG_CTLR_OFF) as usize as *mut u32,
+            IWDG_KEY_UNLOCK,
+        );
+        core::ptr::write_volatile((IWDG_BASE + IWDG_PSCR_OFF) as usize as *mut u32, 0);
+        core::ptr::write_volatile((IWDG_BASE + IWDG_RLDR_OFF) as usize as *mut u32, 2);
+        core::ptr::write_volatile(
+            (IWDG_BASE + IWDG_CTLR_OFF) as usize as *mut u32,
+            IWDG_KEY_RELOAD,
+        );
+        core::ptr::write_volatile(
+            (IWDG_BASE + IWDG_CTLR_OFF) as usize as *mut u32,
+            IWDG_KEY_ENABLE,
+        );
     }
     loop {
         core::hint::spin_loop();

@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """k2foc_image.py — CH32V303CBT6 C30 `+0x200` Bootloader Header Stamper, Inspector & Dry-Run DFU Planner.
 
-Verifies QingKe V4F Mode-3 vector table invariants at `0x0000_3000` / `0x0800_3000`, stamps the
-18-byte `#pragma pack(1)` metadata header at file offset `+0x200` (`0x0800_3200`), enforces the
-120 KiB flash ceiling (`6.75 KiB` guard band below factory `0x0802_2B00` `dev_uuid` and
-`0x0802_2C00` `0x024B` calibration pages), and generates dry-run RS485 `0xF7` DFU plans for
-detached bench bring-up.
+Bootloader `+0x200` header checksum verified across all 26 stock Creality OTA `.bin` images and
+disassembled `/usr/bin/mcu_util` + `/usr/bin/mcu_util_485`:
+- `app_crc16` (`+0x20C..+0x20E`, LE `u16`) is MSB-first `CRC-16/BUYPASS` (`poly=0x8005`,
+  `init=0x0000`, non-reflected, `xorout=0x0000`) over the full `.bin` image with all 6 bytes
+  `[0x20C..0x212)` (`app_crc16` + `app_len`) zeroed.
 """
 
 from __future__ import annotations
@@ -29,15 +29,18 @@ VECTOR_TABLE_OFFSET = 0x038
 VECTOR_TABLE_ENTRIES = 114
 
 FRAME_HEAD = 0xF7
+ADDR_BOOT_MOTOR_DEFAULT = 0xFD
 FUNC_ENTER_BOOTLOADER = 0x0B
+FUNC_BOOT_ASSIGN_ADDR = 0xA0
+FUNC_BOOT_GET_UID = 0xA1
 FUNC_BOOT_IAP = 0xF0
 
-# Bootloader IAP (`0xF0`) subcommands verified from stock `mcu_util_485`:
-IAP_SUB_STATE_QUERY = 0x01
-IAP_SUB_ERASE_FLASH = 0x02
-IAP_SUB_APP_LEN = 0x03
-IAP_SUB_APP_DATA = 0x04
-IAP_SUB_START_APP = 0x06
+# Bootloader IAP (`0xF0` on RS485 `mcu_util_485`, or complemented `cmd, ~cmd` on `mcu_util` UART):
+IAP_SUB_GET_VERSION = 0x00
+IAP_SUB_UPDATE_REQUEST = 0x01
+IAP_SUB_START_APP = 0x02
+IAP_SUB_GET_SECTOR_SIZE = 0x03
+# Note: `0x06` (`erase_private_flash`) is CFS-only (`dev_type in {1, 10}`) and NEVER sent to motors!
 
 
 def crc8_maxim07(data: bytes) -> int:
@@ -65,25 +68,25 @@ def build_rs485_frame(addr: int, payload: bytes) -> bytes:
     return bytes([FRAME_HEAD, addr]) + body + bytes([crc])
 
 
-def crc16_modbus(data: bytes) -> int:
-    """Reflected CRC-16/MODBUS (`poly=0xA001`, `init=0xFFFF`)."""
-    crc = 0xFFFF
+def crc16_buypass(data: bytes) -> int:
+    """MSB-first CRC-16/BUYPASS (`poly=0x8005`, `init=0x0000`, non-reflected, `xorout=0x0000`)."""
+    crc = 0x0000
     for byte in data:
-        crc ^= byte
+        crc ^= byte << 8
         for _ in range(8):
-            if crc & 1:
-                crc = (crc >> 1) ^ 0xA001
+            if crc & 0x8000:
+                crc = ((crc << 1) ^ 0x8005) & 0xFFFF
             else:
-                crc >>= 1
-    return crc & 0xFFFF
+                crc = (crc << 1) & 0xFFFF
+    return crc
 
 
 def compute_header_crc16(image: bytes) -> int:
-    """Compute CRC-16/MODBUS over image with `+0x20C..+0x20E` zeroed."""
+    """Compute CRC-16/BUYPASS over image with `[+0x20C..+0x212)` (`crc16` + `app_len`) zeroed."""
     if len(image) < HEADER_CODE_RESUME:
         raise ValueError(f"image too small ({len(image)} B < {HEADER_CODE_RESUME} B)")
-    masked = image[: HEADER_OFFSET + 0x0C] + b"\x00\x00" + image[HEADER_OFFSET + 0x0E :]
-    return crc16_modbus(masked)
+    masked = image[: HEADER_OFFSET + 0x0C] + (b"\x00" * 6) + image[HEADER_OFFSET + 0x12 :]
+    return crc16_buypass(masked)
 
 
 def decode_jal_target(inst: int, pc: int) -> int:
@@ -184,8 +187,8 @@ def inspect_image(image: bytes) -> dict[str, Any]:
             "version_tag_hex": raw_tag.hex(),
             "version_tag_valid_ascii": is_clean_ascii,
             "stored_crc16": f"0x{stored_crc16:04x}",
-            "computed_crc16_modbus": f"0x{computed_crc16:04x}",
-            "crc16_matches_modbus": stored_crc16 == computed_crc16,
+            "computed_crc16_buypass": f"0x{computed_crc16:04x}",
+            "crc16_matches_buypass": stored_crc16 == computed_crc16,
             "embedded_len_bytes": embedded_len,
             "len_matches_file": embedded_len == len(image),
             "reserved_tail_all_zero": reserved_tail == (b"\x00" * 14),
@@ -195,7 +198,7 @@ def inspect_image(image: bytes) -> dict[str, Any]:
 
 
 def stamp_image(raw_image: bytes, tag: str | None = None) -> bytes:
-    """Stamp `+0x200` `version_tag`, `+0x20E` `u32` byte length, and `+0x20C` `u16` CRC-16/MODBUS."""
+    """Stamp `+0x200` `version_tag`, `+0x20E` `u32` byte length, and `+0x20C` `u16` CRC-16/BUYPASS."""
     validate_entry_and_vectors(raw_image)
     buf = bytearray(raw_image)
 
@@ -217,60 +220,94 @@ def stamp_image(raw_image: bytes, tag: str | None = None) -> bytes:
     return bytes(buf)
 
 
-def generate_bench_dfu_plan(image: bytes, addr: int, chunk_size: int = 64) -> dict[str, Any]:
-    """Build a dry-run RS485 `0xF7` bootloader IAP frame plan (zero live serial ports opened)."""
+def generate_bench_dfu_plan(
+    image: bytes,
+    addr: int,
+    chunk_size: int = 64,
+    dfu_addr: int = 0x85,
+) -> dict[str, Any]:
+    """Build a dry-run RS485 `0xF7` (`mcu_util_485`) bootloader IAP frame plan (zero live ports opened)."""
     if not (0x81 <= addr <= 0x8F):
         raise ValueError(f"motor RS485 address must be in 0x81..=0x8F, got {addr:#x}")
+    if not (0x81 <= dfu_addr <= 0x8F):
+        raise ValueError(f"DFU temporary RS485 address must be in 0x81..=0x8F, got {dfu_addr:#x}")
     if not (16 <= chunk_size <= 64):
         raise ValueError(f"chunk_size must be in 16..=64 bytes for DMA safety, got {chunk_size}")
 
     info = inspect_image(image)
-    if not info["header"]["len_matches_file"]:
+    if not (info["header"]["len_matches_file"] and info["header"]["crc16_matches_buypass"]):
         raise ValueError(
-            f"refusing DFU plan on unstamped image (embedded_len={info['header']['embedded_len_bytes']} != {len(image)})"
+            f"refusing DFU plan on unstamped/invalid image "
+            f"(embedded_len={info['header']['embedded_len_bytes']}, actual={len(image)}, "
+            f"crc_ok={info['header']['crc16_matches_buypass']})"
         )
 
-    enter_boot_frame = build_rs485_frame(addr, bytes([0x00, FUNC_ENTER_BOOTLOADER, 0x01]))
-    query_state_frame = build_rs485_frame(addr, bytes([0x00, FUNC_BOOT_IAP, IAP_SUB_STATE_QUERY]))
-    erase_frame = build_rs485_frame(addr, bytes([0x00, FUNC_BOOT_IAP, IAP_SUB_ERASE_FLASH]))
+    # Verified `mcu_util_485` RS485 bootloader sequence:
+    # 1. Runtime `0x0B` (`[0x00, 0x0B, 0x00]`) -> `0x2000_1EC0 = 0x8567` + `IWDG` reset
+    # 2. Bootloader listens at `0xFD`: `0xA1` `[0xFD, 0xFD]` -> `12 B` chip UID; `0xA0` `[dfu_addr, uid[0..12]]`
+    # 3. `0xF0` at `dfu_addr`: `[0x00]` version, `[0x03]` sector size, `[0x01]` update req -> `'u'`,
+    #    raw `u32 LE len` (no sub-byte!) -> `'u'`, raw `<chunk_bytes>` (no sub-byte!) -> `0x75`/`0x20`,
+    #    `[0x02]` start_app -> `'u'`. (`0x06` private flash erase is NEVER issued for motor `dev_type == 2`.)
+    enter_boot_frame = build_rs485_frame(addr, bytes([0x00, FUNC_ENTER_BOOTLOADER, 0x00]))
+    get_uid_frame = build_rs485_frame(
+        ADDR_BOOT_MOTOR_DEFAULT,
+        bytes([0x00, FUNC_BOOT_GET_UID, ADDR_BOOT_MOTOR_DEFAULT, ADDR_BOOT_MOTOR_DEFAULT]),
+    )
+    assign_addr_example = build_rs485_frame(
+        ADDR_BOOT_MOTOR_DEFAULT,
+        bytes([0x00, FUNC_BOOT_ASSIGN_ADDR, dfu_addr]) + (b"\x00" * 12),
+    )
+    get_version_frame = build_rs485_frame(dfu_addr, bytes([0x00, FUNC_BOOT_IAP, IAP_SUB_GET_VERSION]))
+    get_sector_frame = build_rs485_frame(
+        dfu_addr, bytes([0x00, FUNC_BOOT_IAP, IAP_SUB_GET_SECTOR_SIZE])
+    )
+    update_req_frame = build_rs485_frame(
+        dfu_addr, bytes([0x00, FUNC_BOOT_IAP, IAP_SUB_UPDATE_REQUEST])
+    )
     app_len_frame = build_rs485_frame(
-        addr, bytes([0x00, FUNC_BOOT_IAP, IAP_SUB_APP_LEN]) + struct.pack("<I", len(image))
+        dfu_addr, bytes([0x00, FUNC_BOOT_IAP]) + struct.pack("<I", len(image))
     )
 
     data_chunks = []
     for seq, off in enumerate(range(0, len(image), chunk_size)):
         piece = image[off : off + chunk_size]
-        frame = build_rs485_frame(
-            addr,
-            bytes([0x00, FUNC_BOOT_IAP, IAP_SUB_APP_DATA]) + struct.pack("<H", seq) + piece,
-        )
+        frame = build_rs485_frame(dfu_addr, bytes([0x00, FUNC_BOOT_IAP]) + piece)
         data_chunks.append((seq, off, len(piece), frame.hex()))
 
-    start_app_frame = build_rs485_frame(addr, bytes([0x00, FUNC_BOOT_IAP, IAP_SUB_START_APP]))
+    start_app_frame = build_rs485_frame(dfu_addr, bytes([0x00, FUNC_BOOT_IAP, IAP_SUB_START_APP]))
 
     return {
         "mode": "dry_run_bench_only",
         "target_rs485_addr": f"0x{addr:02x}",
+        "bootloader_default_addr": f"0x{ADDR_BOOT_MOTOR_DEFAULT:02x}",
+        "assigned_dfu_addr": f"0x{dfu_addr:02x}",
         "version_tag": info["header"]["version_tag_ascii"],
         "image_bytes": len(image),
-        "image_crc16_modbus": info["header"]["stored_crc16"],
+        "image_crc16_buypass": info["header"]["stored_crc16"],
         "chunk_payload_bytes": chunk_size,
         "total_data_frames": len(data_chunks),
         "preserves_factory_0x08022b00_and_0x08022c00": True,
+        "extruder_022_note": (
+            "Extruder 022 uses mcu_util 115200 8N1 point-to-point UART bridged via nozzle_mcu "
+            "bootloader transparent mode (0x04FB .. 1024B sectors + ~sum .. 0x02FD .. 0x05FA)."
+        ),
         "safety_checklist": [
-            "1. Detach motor + C30 backpack from printer gantry/extruder mechanics.",
+            "1. Detach motor + C30 backpack from printer gantry/extruder mechanics (or verify unloaded safe gate).",
             "2. Power bench RS485 harness from a 24.0 V bench PSU current-limited to <= 0.50 A.",
-            "3. Back up factory 0x0802_2B00..0x0802_3000 via SWD (wlink) or read-only param dump first.",
+            "3. Back up factory 0x0802_2B00..0x0802_3000 via SWD (wlink) or complete 0x06/0x12 RS485 param dump first.",
             "4. Verify PB5 ~EN hardware cutoff, 0x0F version tag, and 0x08 telemetry before raising current limit.",
         ],
         "frames": {
             "1_enter_bootloader_0x0b": enter_boot_frame.hex(),
-            "2_iap_query_state": query_state_frame.hex(),
-            "3_iap_erase_app_flash": erase_frame.hex(),
-            "4_iap_send_app_len": app_len_frame.hex(),
-            "5_iap_first_data_chunk": data_chunks[0][3] if data_chunks else "",
-            "5_iap_last_data_chunk": data_chunks[-1][3] if data_chunks else "",
-            "6_iap_start_app": start_app_frame.hex(),
+            "2_boot_get_uid_0xfd_0xa1": get_uid_frame.hex(),
+            "3_boot_assign_addr_0xfd_0xa0_template": assign_addr_example.hex(),
+            "4_iap_get_version_0xf0_0x00": get_version_frame.hex(),
+            "5_iap_get_sector_size_0xf0_0x03": get_sector_frame.hex(),
+            "6_iap_update_request_0xf0_0x01": update_req_frame.hex(),
+            "7_iap_send_raw_app_len_0xf0": app_len_frame.hex(),
+            "8_iap_first_data_chunk_0xf0": data_chunks[0][3] if data_chunks else "",
+            "8_iap_last_data_chunk_0xf0": data_chunks[-1][3] if data_chunks else "",
+            "9_iap_start_app_0xf0_0x02": start_app_frame.hex(),
         },
     }
 
@@ -301,7 +338,7 @@ def main(argv: list[str] | None = None) -> int:
     p_insp.add_argument(
         "--require-stamped",
         action="store_true",
-        help="Exit non-zero if embedded length or CRC-16/MODBUS does not match",
+        help="Exit non-zero if embedded length or CRC-16/BUYPASS does not match",
     )
 
     p_dfu = sub.add_parser(
@@ -347,14 +384,14 @@ def main(argv: list[str] | None = None) -> int:
                 f"Header len:  {hdr['embedded_len_bytes']} B (matches_file={hdr['len_matches_file']})"
             )
             print(
-                f"Header CRC:  stored={hdr['stored_crc16']} modbus={hdr['computed_crc16_modbus']} "
-                f"(matches={hdr['crc16_matches_modbus']})"
+                f"Header CRC:  stored={hdr['stored_crc16']} buypass={hdr['computed_crc16_buypass']} "
+                f"(matches={hdr['crc16_matches_buypass']})"
             )
             print(f"Entry JAL:   {info['entry_jal_target']} (12xNOP+EBREAK={info['strict_12nop_ebreak_entry']})")
             print(f"TIM1_UP ISR: {info['vectors']['tim1_up_vec41']} | EXTI9_5 ISR: {info['vectors']['exti9_5_vec39']}")
         if args.require_stamped and not (
             info["header"]["len_matches_file"]
-            and info["header"]["crc16_matches_modbus"]
+            and info["header"]["crc16_matches_buypass"]
             and info["header"]["version_tag_valid_ascii"]
         ):
             return 1
@@ -367,10 +404,10 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(plan, indent=2))
         else:
             print(
-                f"Bench DFU Dry-Run Plan: addr={plan['target_rs485_addr']} "
+                f"Bench DFU Dry-Run Plan: addr={plan['target_rs485_addr']}->dfu={plan['assigned_dfu_addr']} "
                 f"tag={plan['version_tag']!r} bytes={plan['image_bytes']} "
                 f"chunks={plan['total_data_frames']}x{plan['chunk_payload_bytes']}B "
-                f"crc16={plan['image_crc16_modbus']}"
+                f"crc16={plan['image_crc16_buypass']}"
             )
             for item in plan["safety_checklist"]:
                 print(f"  {item}")

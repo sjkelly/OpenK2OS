@@ -59,12 +59,12 @@ All 22 active pins fit within the 48-pin **`CH32V303CBT6`** (`LQFP48` / `CBU6` `
 
 | Pin | GPIO Mode | Peripheral / IRQ | Direction | Signal & Hardware Function |
 | :--- | :--- | :--- | :--- | :--- |
-| **`PA0`** | `Out_PP` (`50 MHz`, boot `LOW`) | Software GPIO | Out | **RS485 Transceiver `DE / ~RE`** (`0` = Receive, `1` = Transmit) |
+| **`PA0`** | `Out_PP` (`50 MHz`, strictly `LOW`) | Software GPIO | Out | **`MT6826S` MTP Programming / Aux Control** — kept strictly `LOW` in normal runtime operation (`C30` uses an auto-direction RS485 transceiver with zero GPIO `DE/~RE` toggling) |
 | **`PA1`** | `AIN` (Analog) | **`ADC2_IN1`** (Rank 2, `239.5` cyc) | In (Analog) | **24 V Motor Supply Bus Sense (`Vbus`)** — voltage divider gain **`11.234×`** (`Vbus = raw * (3.3 / 4096) * 11.234`; ~`24.68 V` nominal) |
 | **`PA2`** | `AIN` (Analog) | **`ADC2_IN2`** (Rank 1, `28.5` cyc) | In (Analog) | **Phase B Current Shunt (`Ib`)** — sampled simultaneously with `PA3` (`ADC_Mode_RegSimult`) |
 | **`PA3`** | `AIN` (Analog) | **`ADC1_IN3`** (Rank 1, `28.5` cyc) | In (Analog) | **Phase A Current Shunt (`Ia`)** — sampled simultaneously with `PA2` (`ADC1` Ranks 2 & 3 sample internal `TempSensor` ch `16` and `Vrefint` ch `17`) |
 | **`PA4`** | `Out_PP` (`50 MHz`, idle `HIGH`) | Software CS (`GPIOA->BCR/BSHR`) | Out | **`SPI1_NSS` (Encoder Chip Select, Active-LOW)** |
-| **`PA5`** | `AF_PP` (`50 MHz`) | **`SPI1_SCK`** (`PCLK2 / 8 = 18 MHz`) | Out | **Magnetic Encoder SPI Clock** |
+| **`PA5`** | `AF_PP` (`50 MHz`) | **`SPI1_SCK`** (`PCLK2 / 16 = 9.0 MHz`) | Out | **Magnetic Encoder SPI Clock** |
 | **`PA6`** | `IN_FLOATING` | **`SPI1_MISO`** | In | **Magnetic Encoder SPI Data Out (`MISO`)** |
 | **`PA7`** | `AF_PP` (`50 MHz`) | **`SPI1_MOSI`** | Out | **Magnetic Encoder SPI Data In (`MOSI`)** |
 | **`PA8`** | `AF_PP` (`50 MHz`) | **`TIM1_CH1`** (`28.571 kHz` Center-Aligned) | Out | **H-Bridge PWM 1 (Phase A+)** — 4-PWM full-bridge input (`ARR = 2520`, `PSC = 0`) |
@@ -105,7 +105,7 @@ With `step_subdivision = 16` (`200 × 16 = 3,200` microsteps/rev) and `singletur
   - Die temperature (`ADC1_IN16`) uses WCH's factory `TS_CAL` calibration word at `0x1FFFF720`.
 
 ### MagnTek `MT6826S` / `MT6835` 15-Bit Magnetic Shaft Encoder (`SPI1`)
-The shaft sensor on `SPI1` (`PA4` manual CS, `PA5` SCK @ `18 MHz`, `PA6` MISO, `PA7` MOSI, `8-bit` frames) speaks the **MagnTek `MT6826S` / `MT6835`** 4-bit-command + 12-bit-address register protocol:
+The shaft sensor on `SPI1` (`PA4` manual CS, `PA5` SCK @ `9.0 MHz` = `PCLK2 / 16`, `PA6` MISO, `PA7` MOSI, `8-bit` frames) speaks the **MagnTek `MT6826S` / `MT6835`** 4-bit-command + 12-bit-address register protocol:
 - **Fast Burst Angle Read (`[0x30, 0x03, 0x00, 0x00]`):** Opcode `0x3` (`Read`) starting at register `0x003` (`Angle[15:8]`, `Angle[7:0]`), shifted right by 1 bit (`>> 1`) to yield a **15-bit (`0..32,767` counts/rev = `1.2207 µm` linear resolution on a 20T GT2 pulley)** mechanical shaft angle.
 - **Register Write (`0x60 | addr[11:8], addr[7:0], data`)** & **Self-Calibration Status Poll (`[0x31, 0x13, 0x00]` → reg `0x113`)**.
 - **On-Die Encoder EEPROM Burn (`[0xC0, 0x00, 0x00]` + `6,000 ms` wait):**
@@ -143,17 +143,17 @@ The `CH32V303` physical flash (`0x0800_0000`, zero-wait I-Code aliased at `0x000
 
 | Flash Address (I-Code Alias) | Size | Contents & Porting Rules |
 | :--- | :--- | :--- |
-| `0x0800_0000 .. 0x0800_2FFF` (`0x0000..0x2FFF`) | **`12 KiB`** | **Factory RS485 Bootloader** — speaks CRC-8 `0xF7` frames (`opcode 0xF0` IAP: `query_state` → `erase_flash` → `app_len` → `app_data` → `start_app`) at `230,400` baud. **Preserve untouched** so stock `mot*_C30-*.bin` can always be restored over RS485. |
-| `0x0800_3000 .. 0x0802_27FF` (`0x3000..0x227FF`) | **`126 KiB` ceiling** (`k2foc-fw` caps at `120 KiB` = `0x0802_0FFF`) | **Application Firmware** (stock `mot2_002_081` is `113.7 KiB`; pure-Rust `k2foc-fw` is **`36.02 KiB`**, ending at `0x0800_C010` with a **`90.98 KiB` guard band** below `0x0802_2C00`). Entry `+0x000` is `.option norvc` `jal x0, _reset` + `12 × nop` + `ebreak`; `+0x038` (`0x3038`) is the `114`-entry Mode-3 `mtvec` table; `+0x200` (`0x3200`) holds the `18`-byte `#pragma pack(1)` image header (**no cryptographic signature**). |
+| `0x0800_0000 .. 0x0800_2FFF` (`0x0000..0x2FFF`) | **`12 KiB`** | **Factory Bootloader** — on `021/023` axis boards (`mcu_util_485`, `230,400` 8N1), listens at `0xFD` (`0xA1` UID read → `0xA0` DFU addr assign) and speaks `opcode 0xF0` IAP (`[0x00]` version, `[0x03]` sector size, `[0x01]` update req, raw `u32` len, raw chunks → `0x75`/`0x20`, `[0x02]` start app; `0x06` private flash erase is CFS-only and never sent to motors); on `022` extruder boards (`mcu_util`, `115,200` 8N1 via `nozzle_mcu` `0x04FB` bootloader transparent bridge), streams `1,024 B` sectors + `~sum`. **Preserve untouched** so stock `mot*_C30-*.bin` can always be restored. |
+| `0x0800_3000 .. 0x0802_27FF` (`0x3000..0x227FF`) | **`126 KiB` ceiling** (`k2foc-fw` caps at `120 KiB` = `0x0802_0FFF`) | **Application Firmware** (stock `mot2_002_081` is `113.7 KiB`; pure-Rust `k2foc-fw` is **`37.16 KiB`**, ending at `0x0800_C4A8` with a **`89.84 KiB` guard band** below `0x0802_2C00`). Entry `+0x000` is `.option norvc` `jal x0, _reset` + `12 × nop` + `ebreak`; `+0x038` (`0x3038`) is the `114`-entry Mode-3 `mtvec` table; `+0x200` (`0x3200`) holds the `18`-byte `#pragma pack(1)` image header (**no cryptographic signature**). |
 | `0x0802_2B00 .. 0x0802_2BFF` (`0x22B00..0x22BFF`) | **`256 B`** *(top quarter of `1 KiB` erase page `0x0802_2800`)* | **Factory Production Identity Block** — `+0x00` `u16` magic `0x5A5A`, `+0x0C..+0x14` `8-byte` `dev_uuid` (returned by `opcode 0x12`), `+0x8E` `u16` byte-sum over `[0x00..0x8E)`. **Never extend application images past `0x0802_2800`**; on fresh bench chips without `0x5A5A`, `k2foc-fw` deterministically folds the `96-bit` silicon `U_ID` at `0x1FFF_F7E8..0x1FFF_F7F3`. |
 | `0x0802_2C00 .. 0x0802_2FFF` (`0x22C00..0x22FFF`) | **`1 KiB`** (`262 B` across `77` packed params) | **Factory Calibration & Persisted Parameters Page** (`flash_param_version = 0x024B`). Read-only in `k2foc-fw` (`opcode 0x07` rejected; zero Flash unlock/erase/write instructions compiled in). |
 
 ### Exact `+0x200` (`0x0800_3200`) `#pragma pack(1)` Bootloader Image Header & `opcode 0x0B` Re-Entry
 - **`+0x200 .. +0x20C` (`12 B`):** ASCII firmware version tag (`k2foc_03_023` / `k2foc_03_022`, returned verbatim by `opcode 0x0F`).
-- **`+0x20C .. +0x20E` (`u16` LE):** `16-bit` image CRC-16/MODBUS tag stamped post-`objcopy` by [`tools/motor/k2foc_image.py`](../tools/motor/k2foc_image.py).
-- **`+0x20E .. +0x212` (`u32` LE, unaligned `#pragma pack(1)`):** Exact `.bin` byte length (`mcu_util_485` streams `.bin` files verbatim over `opcode 0xF0`).
+- **`+0x20C .. +0x20E` (`u16` LE):** MSB-first **`CRC-16/BUYPASS`** (`poly = 0x8005`, `init = 0x0000`, non-reflected, `xorout = 0x0000`) computed over the full `.bin` image with all 6 bytes **`[+0x20C .. +0x212)` (`app_crc16` + `app_len`) zeroed** — verified 100% across all 26 stock Creality OTA `.bin` images and stamped post-`objcopy` by [`tools/motor/k2foc_image.py`](../tools/motor/k2foc_image.py).
+- **`+0x20E .. +0x212` (`u32` LE, unaligned `#pragma pack(1)`):** Exact `.bin` byte length (`mcu_util_485` / `mcu_util` streams `.bin` files verbatim).
 - **`+0x212 .. +0x220` (`14 B`):** Zero padding before executable `.text` resumes at `+0x220` (`0x0000_3220`).
-- **Flash-Free `opcode 0x0B` Bootloader Re-Entry:** When stationary (`PB9` off or `|spd| <= 0.5 rad/s`), `opcode 0x0B` disables `PB9` and `TIM1` `MOE`, writes `0x8567` (`u16`) to SRAM **`0x2000_1EC0`** (without touching Flash), and starts the independent watchdog (`IWDG->CTLR = 0xCCCC`) so the `12 KiB` factory bootloader stays in DFU mode across reset. `k2foc-fw/memory.x` places `.data`/`.bss` at `0x2000_2000..0x2000_8000` so `0x2000_1EC0` is strictly isolated.
+- **Flash-Free `opcode 0x0B` Bootloader Re-Entry & Brick-Proof `IWDG` Guard:** When stationary (`PB9` off or `|spd| <= 0.5 rad/s`), `opcode 0x0B` disables `PB9` and neutralizes `TIM1`, writes `0x8567` (`u16`) to SRAM **`0x2000_1EC0`** (without touching Flash), and starts the independent watchdog (`IWDG->CTLR = 0xCCCC`) so the `12 KiB` factory bootloader stays in DFU mode across reset. In addition, `k2foc-fw` keeps `0x2000_1EC0 = 0x8567` with a `2.0 s` `IWDG` armed across boot until both `28.571 kHz` `TIM1_UP` ISR ticks (`>= 256`) and valid host RS485 traffic (`rx_frames_ok >= 1`) are confirmed, and both `_k2foc_fault_trap` and `#[panic_handler]` stamp `0x8567` + trigger `IWDG` reset for automatic DFU recovery. `k2foc-fw/memory.x` places `.data`/`.bss` at `0x2000_2000..0x2000_8000` so `0x2000_1EC0` is strictly isolated.
 
 ### Exact `0x0802_2C00` (`key = 0x024B`) Factory Calibration Byte Offsets
 Verified against all 77 `FlashManager::RegisterParam` registrations:

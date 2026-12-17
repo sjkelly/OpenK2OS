@@ -380,15 +380,21 @@ impl Rs485Server {
         match func {
             FUNC_RS485_ADDR => {
                 let sub = data.first().copied().unwrap_or(0);
+                let single_drop_022 =
+                    matches!(foc.spec.variant, k2foc_core::BoardVariant::ExtruderPancake022);
                 if sub == 0x01 {
-                    self.rs485_addr = hal.latch_wake_rs485_addr(io, foc.pb3_stall_asserted);
+                    if !single_drop_022 {
+                        self.rs485_addr = hal.latch_wake_rs485_addr(io, foc.pb3_stall_asserted);
+                    }
                     if !is_bcast {
                         let p = [st, FUNC_RS485_ADDR, self.rs485_addr];
                         if let Some(n) = encode_frame_no_alloc(self.rs485_addr, &p, &mut tx_wire) {
                             hal.transmit_rs485_frame(io, &tx_wire[..n]);
                         }
                     }
-                } else if sub == 0x02 && !is_bcast {
+                } else if sub == 0x02 && (!is_bcast || single_drop_022) {
+                    // Note: `MOTOR_E_ADDR` on point-to-point `nozzle_mcu` queries `0xFF` `[0x00, 0x0E, 0x02]`;
+                    // single-drop `022` replies safely with zero multi-drop collision risk.
                     let p = [st, FUNC_RS485_ADDR, self.rs485_addr];
                     if let Some(n) = encode_frame_no_alloc(self.rs485_addr, &p, &mut tx_wire) {
                         hal.transmit_rs485_frame(io, &tx_wire[..n]);
@@ -618,16 +624,20 @@ impl Rs485Server {
                 }
             }
 
-            FUNC_ENTER_BOOTLOADER if !is_bcast => {
+            FUNC_ENTER_BOOTLOADER => {
                 if foc.pb9_bridge_enabled && abs_f32(foc.spd_fdb_rad_s) > 0.5 {
-                    let p = [st | FRAME_STATUS_WARNING, FUNC_ENTER_BOOTLOADER, 0x01];
-                    if let Some(n) = encode_frame_no_alloc(self.rs485_addr, &p, &mut tx_wire) {
-                        hal.transmit_rs485_frame(io, &tx_wire[..n]);
+                    if !is_bcast {
+                        let p = [st | FRAME_STATUS_WARNING, FUNC_ENTER_BOOTLOADER, 0x01];
+                        if let Some(n) = encode_frame_no_alloc(self.rs485_addr, &p, &mut tx_wire) {
+                            hal.transmit_rs485_frame(io, &tx_wire[..n]);
+                        }
                     }
                 } else {
-                    let p = [st, FUNC_ENTER_BOOTLOADER, 0x00];
-                    if let Some(n) = encode_frame_no_alloc(self.rs485_addr, &p, &mut tx_wire) {
-                        hal.transmit_rs485_frame(io, &tx_wire[..n]);
+                    if !is_bcast {
+                        let p = [st, FUNC_ENTER_BOOTLOADER, 0x00];
+                        if let Some(n) = encode_frame_no_alloc(self.rs485_addr, &p, &mut tx_wire) {
+                            hal.transmit_rs485_frame(io, &tx_wire[..n]);
+                        }
                     }
                     hal.enter_factory_rs485_bootloader(io);
                 }
@@ -1083,6 +1093,7 @@ mod tests {
         foc.error_bits = 0;
 
         // Spinning motor (`pb9_bridge_enabled = true`, `spd = 25 rad/s`) refuses `0x0B` bootloader jump!
+        hal.confirm_normal_app_boot(&mut io);
         foc.pb9_bridge_enabled = true;
         foc.spd_fdb_rad_s = 25.0;
         let (_, st_bl, _, d_bl, _) = send_and_parse(
@@ -1097,6 +1108,7 @@ mod tests {
         .unwrap();
         assert_ne!(st_bl & FRAME_STATUS_WARNING, 0);
         assert_eq!(d_bl[0], 0x01);
+        assert!(!hal.dfu_reset_pending);
         assert_eq!(io.bootloader_magic_sram, crate::pac::BOOTLOADER_MAGIC_NORMAL_APP);
 
         // Broadcast `0xFE` applies stall mode without transmitting a bus-colliding reply

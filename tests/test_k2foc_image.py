@@ -74,7 +74,15 @@ class TestK2FocImageAndVerifier(unittest.TestCase):
             self.assertTrue(info["strict_12nop_ebreak_entry"])
             self.assertEqual(info["header"]["version_tag_ascii"], "k2foc_03_023")
             self.assertTrue(info["header"]["len_matches_file"])
-            self.assertTrue(info["header"]["crc16_matches_modbus"])
+            self.assertTrue(info["header"]["crc16_matches_buypass"])
+            # Standard CRC-16/BUYPASS check vector: ASCII "123456789" -> 0xFEE8
+            self.assertEqual(k2foc_image.crc16_buypass(b"123456789"), 0xFEE8)
+            # Changing embedded_len at +0x20E..+0x212 must NOT alter masked header CRC input `[0x20C..0x212)`
+            stamped_bytes = out_p.read_bytes()
+            self.assertEqual(
+                info["header"]["stored_crc16"],
+                f"0x{k2foc_image.crc16_buypass(stamped_bytes[:0x20C] + (b'\x00' * 6) + stamped_bytes[0x212:]):04x}",
+            )
 
             plan_json = io.StringIO()
             with contextlib.redirect_stdout(plan_json):
@@ -87,7 +95,11 @@ class TestK2FocImageAndVerifier(unittest.TestCase):
             plan = json.loads(plan_json.getvalue())
             self.assertEqual(plan["mode"], "dry_run_bench_only")
             self.assertEqual(plan["target_rs485_addr"], "0x82")
+            self.assertEqual(plan["bootloader_default_addr"], "0xfd")
+            self.assertEqual(plan["assigned_dfu_addr"], "0x85")
             self.assertEqual(plan["total_data_frames"], 22)
+            # Verify raw 4-byte length frame uses `0xF0` with NO extra sub-byte (`len = 1 + 2 + 4 = 7 -> 0x07`)
+            self.assertTrue(plan["frames"]["7_iap_send_raw_app_len_0xf0"].startswith("f7850700f000040000"))
 
     def test_rejects_oversized_bad_tag_bad_addr_or_bad_vector_image(self):
         k2foc_image = _load_module("k2foc_image", "tools/motor/k2foc_image.py")
@@ -111,6 +123,8 @@ class TestK2FocImageAndVerifier(unittest.TestCase):
         stamped = k2foc_image.stamp_image(self._make_synthetic_raw_bin(1024))
         with self.assertRaises(ValueError):
             k2foc_image.generate_bench_dfu_plan(stamped, addr=0x01)
+        with self.assertRaises(ValueError):
+            k2foc_image.generate_bench_dfu_plan(stamped, addr=0x81, dfu_addr=0x02)
         with self.assertRaises(ValueError):
             k2foc_image.generate_bench_dfu_plan(stamped, addr=0x81, chunk_size=128)
         with self.assertRaises(ValueError):

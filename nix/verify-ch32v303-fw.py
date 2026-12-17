@@ -24,16 +24,17 @@ def run(cmd: list[str]) -> str:
     return res.stdout
 
 
-def crc16_modbus(data: bytes) -> int:
-    crc = 0xFFFF
+def crc16_buypass(data: bytes) -> int:
+    """MSB-first CRC-16/BUYPASS (`poly=0x8005`, `init=0x0000`, non-reflected, `xorout=0x0000`)."""
+    crc = 0x0000
     for byte in data:
-        crc ^= byte
+        crc ^= byte << 8
         for _ in range(8):
-            if crc & 1:
-                crc = (crc >> 1) ^ 0xA001
+            if crc & 0x8000:
+                crc = ((crc << 1) ^ 0x8005) & 0xFFFF
             else:
-                crc >>= 1
-    return crc & 0xFFFF
+                crc = (crc << 1) & 0xFFFF
+    return crc
 
 
 def parse_sections(sec_text: str) -> dict[str, tuple[int, int]]:
@@ -122,14 +123,14 @@ def verify_pair(elf_path: Path, bin_path: Path, expected_tag: str) -> int:
 
         raw_tag = img[0x200:0x20C].rstrip(b"\x00").decode("ascii", errors="replace")
         stored_crc16, embedded_len = struct.unpack_from("<HI", img, 0x20C)
-        expected_crc16 = crc16_modbus(img[:0x20C] + b"\x00\x00" + img[0x20E:])
+        expected_crc16 = crc16_buypass(img[:0x20C] + (b"\x00" * 6) + img[0x212:])
         if raw_tag != expected_tag:
             errors.append(f"+0x200 version_tag {raw_tag!r} != expected {expected_tag!r}")
         if embedded_len != len(img):
             errors.append(f"+0x20E embedded length {embedded_len} != actual {len(img)}")
         if stored_crc16 != expected_crc16:
             errors.append(
-                f"+0x20C CRC-16/MODBUS 0x{stored_crc16:04x} != computed 0x{expected_crc16:04x}"
+                f"+0x20C CRC-16/BUYPASS 0x{stored_crc16:04x} != computed 0x{expected_crc16:04x}"
             )
         if img[0x212:0x220] != (b"\x00" * 14):
             errors.append("+0x212..+0x220 reserved header tail is non-zero")

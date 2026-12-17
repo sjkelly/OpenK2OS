@@ -167,7 +167,7 @@ python3 tools/motor/k2foc_image.py inspect result/share/k2foc/k2foc-023-axis.bin
 python3 tools/motor/k2foc_image.py inspect result/share/k2foc/k2foc-022-extruder.bin --require-stamped
 python3 tools/motor/k2foc_image.py bench-dfu-plan result/share/k2foc/k2foc-023-axis.bin --addr 0x81
 ```
-Confirm `matches_file=True`, `crc16_matches_modbus=True`, `12xNOP+EBREAK=True`, and `> 90 KiB` guard band below `0x0802_2B00` / `0x0802_2C00`.
+Confirm `matches_file=True`, `crc16_matches_buypass=True`, `12xNOP+EBREAK=True`, and `~90 KiB` guard band below `0x0802_2B00` / `0x0802_2C00`.
 
 ### Step 3.2 — Full `256 KiB` Bench Flash Backup
 1. With `24 V` off (or `PB5 = HIGH` disabled), dump full physical Flash via `wlink`:
@@ -204,7 +204,9 @@ Once Stage 3 passes on the bench, the **extruder motor `E` (`022`, `20 mΩ`)** i
 
 ### Procedure & Gates
 1. Unload filament completely (`UNLOAD_FILAMENT` / `CFS_UNLOAD`), cool hotend `< 45 °C`, and confirm `M84` (`driver_enabled = false`).
-2. Flash **`k2foc-022-extruder.bin`** (`tag = k2foc_03_022`) **exclusively** to extruder motor `E` via `nozzle_mcu` `0x0B` → `0xF0` (`<= 48 B` data chunks so every `0xF0` frame stays `< 64 B` across `transparent_send`).
+2. Flash **`k2foc-022-extruder.bin`** (`tag = k2foc_03_022`) **exclusively** to extruder motor `E`:
+   - Send runtime `opcode 0x0B` (`00 0b 00`) to `E` (`0x81` over `nozzle_mcu` `transparent_send`) to set `0x2000_1EC0 = 0x8567` + `IWDG` reset into `E`'s `12 KiB` `115,200` UART bootloader.
+   - Stop `k2klippy`, reset `nozzle_mcu` (`/dev/ttyS3`) into its `2.5–3.5 s` `115,200` `mcu_util` bootloader window (`0x75` handshake), enter `noz0` bootloader transparent mode (`0x04FB`), stream `k2foc-022-extruder.bin` in `1,024 B` sectors + `~sum` (`0x00FF` version, `0x03FC` sector size, `0x01FE` update request, `4 B` len + `~sum`, sectors → `[0x75, 0x8A]` / `[0x20, 0xDF]`, `0x02FD` start app), exit transparent mode (`0x05FA`), start `noz0` (`0x02FD`), and restart `k2klippy`.
 3. Run `MOTOR_INIT`, `MOTOR_FAULTS`, and `MOTOR_TELEMETRY MOTOR=e`:
    - Confirm `E` wakes at its expected address (`0x81`/`0x85`), `error_code = 0` (`20 mΩ` shunt probe passed), `Vbus ≈ 24.5 V`, and `0x06` read of `0x1e` reports `0.02 Ω`.
 4. **Cold Unloaded Step & `512`-Sample `opcode 0x17` Trace Test (via `nozzle_mcu`):**
@@ -269,4 +271,4 @@ Run a complete 60+ minute multi-feature print (combining `SMART_HOME_Z`, `SMART_
 | :--- | :--- | :--- | :--- |
 | **RAM Servo Gains / Envelope** | Undesired acoustic hum or Experimental `Kp`/`LESO` trial | `SET_FOC_KINEMATICS_ENVELOPE ENABLE=0` + `MOTOR_INIT` (or `24 V` power-cycle; RAM writes never touch `0x0802_2C00` Flash) | `< 3 s` |
 | **Host K2OS Image (`Slot A` ↔ `Slot B`)** | Any host daemon regression after `deploy-os` | One-shot trial reverts automatically on reboot; after `--persist-only`, point `fw_setenv boot_normal "$(fw_printenv -n boot_safe)" && reboot` | `~25 s` |
-| **Motor MCU Firmware (`k2foc-fw` → Stock `mot2_002_081`)** | Any motor-MCU anomaly during Stage 3–5 | Stop motion (`M84` + `M400`), enter factory `12 KiB` RS485 bootloader via `opcode 0x0B` (`0x2000_1EC0 = 0x8567` + `IWDG`), stream backed-up stock `mot0_023_C30-mot2_002_081.bin` (`X/Y/Z/Z1`) or `mot0_022_C30-mot2_002_081.bin` (`E`) over `opcode 0xF0`, and `MOTOR_INIT` (`0x0802_2B00` & `0x0802_2C00` factory calibration remain untouched) | `~15 s / motor` |
+| **Motor MCU Firmware (`k2foc-fw` → Stock `mot2_002_081`)** | Any motor-MCU anomaly during Stage 3–5 | Stop motion (`M84` + `M400`), enter factory `12 KiB` bootloader via `opcode 0x0B` (`0x2000_1EC0 = 0x8567` + `IWDG`; also armed automatically on boot/fault by `k2foc-fw`'s `2.0 s` `IWDG` guard), stream backed-up stock `mot0_023_C30-mot2_002_081.bin` (`X/Y/Z/Z1` via `0xFD` `0xA1`/`0xA0` + `0xF0`) or `mot0_022_C30-mot2_002_081.bin` (`E` via `noz0` `0x04FB` `115,200` transparent bootloader), and `MOTOR_INIT` (`0x0802_2B00` & `0x0802_2C00` factory calibration remain untouched) | `~15 s / motor` |

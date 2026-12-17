@@ -19,6 +19,8 @@ pub struct FocFirmwareNode<IO: ChipIo> {
     pub cal: LoadedCalibration,
     pub rs485: Rs485Server,
     pub isr_ticks: u32,
+    pub boot_confirmed: bool,
+    last_iwdg_isr_ticks: u32,
 }
 
 impl<IO: ChipIo> FocFirmwareNode<IO> {
@@ -43,6 +45,8 @@ impl<IO: ChipIo> FocFirmwareNode<IO> {
             },
             rs485: Rs485Server::new_const(0x81, version_tag, &spec),
             isr_ticks: 0,
+            boot_confirmed: false,
+            last_iwdg_isr_ticks: 0,
         }
     }
 
@@ -64,6 +68,8 @@ impl<IO: ChipIo> FocFirmwareNode<IO> {
             self.foc.error_bits |= ERR_BIT_SHUNT_MISMATCH;
         }
         self.hal.init_hardware(&mut self.io, self.cal.motion_dir);
+        self.boot_confirmed = false;
+        self.last_iwdg_isr_ticks = 0;
         // Default wake address before broadcast `0x0E 0x01` is `0x81` (also works immediately for
         // single-drop extruder `0x81` on `nozzle_mcu`!)
         self.rs485.rs485_addr = 0x81;
@@ -159,11 +165,26 @@ impl<IO: ChipIo> FocFirmwareNode<IO> {
         ccr
     }
 
-    /// Cooperative background RS485 protocol poll (drains circular `256 B` `DMA1_Channel3` RX ring).
+    /// Cooperative background RS485 protocol poll (drains circular `256 B` `DMA1_Channel3` RX ring)
+    /// and brick-proof `IWDG` + `0x2000_1EC0` boot health supervisor:
+    /// - Pets `IWDG` only while `TIM1_UP` (`28.571 kHz` ISR) advances and `!dfu_reset_pending`.
+    /// - Keeps `0x2000_1EC0 == 0x8567` (`ENTER_DFU`) until `isr_ticks >= 256` AND `rx_frames_ok >= 1`,
+    ///   then promotes `0x2000_1EC0` to `0x5B25` (`NORMAL_APP`).
     #[inline]
     pub fn poll_background_rs485(&mut self) {
         self.rs485
             .poll(&mut self.io, &mut self.hal, &mut self.foc, &self.cal);
+        if !self.hal.dfu_reset_pending {
+            let ticks_since_pet = self.isr_ticks.wrapping_sub(self.last_iwdg_isr_ticks);
+            if (self.last_iwdg_isr_ticks == 0 && self.isr_ticks > 0) || ticks_since_pet >= 512 {
+                self.hal.pet_watchdog(&mut self.io);
+                self.last_iwdg_isr_ticks = self.isr_ticks;
+            }
+            if !self.boot_confirmed && self.isr_ticks >= 256 && self.rs485.rx_frames_ok >= 1 {
+                self.hal.confirm_normal_app_boot(&mut self.io);
+                self.boot_confirmed = true;
+            }
+        }
     }
 }
 
@@ -240,8 +261,8 @@ mod tests {
         node.poll_background_rs485();
         let (tx, tn) = node.io.take_tx_bytes();
         assert!(
-            node.io.pa0_de_was_high_for_all_tx && !node.io.pa0_rs485_de_high(),
-            "PA0 DE/~RE must assert HIGH across TX and return LOW immediately on TC"
+            !node.io.pa0_was_high_during_tx && !node.io.pa0_rs485_de_high(),
+            "PA0 (MT6826S MTP/aux pin) must remain strictly LOW across all RS485 TX replies"
         );
         tx[..tn].to_vec()
     }
@@ -283,6 +304,52 @@ mod tests {
         assert_eq!(node.io.tim1_atrlr, TIM1_PWM_ARR as u32);
         assert_ne!(node.io.dma1_ch3_cfgr & (1 << 5), 0); // CIRC = 1!
         assert!(!node.io.pb9_bridge_gate_high());
+        // Boot guard: `0x2000_1EC0` stays `0x8567` (ENTER_DFU) with `2.0 s` IWDG armed until
+        // BOTH `isr_ticks >= 256` AND `rx_frames_ok >= 1` are confirmed!
+        assert_eq!(node.io.bootloader_magic_sram, BOOTLOADER_MAGIC_ENTER_DFU);
+        assert_eq!(node.io.iwdg_ctlr, IWDG_KEY_ENABLE);
+        assert_eq!(node.io.iwdg_rldr, IWDG_RLDR_BOOT_GUARD_2S);
+        assert!(!node.boot_confirmed);
+        for _ in 0..300 {
+            let _ = node.on_tim1_up_foc_isr_28k57();
+        }
+        node.poll_background_rs485();
+        // Still `0x8567` because zero RS485 frames have been received yet!
+        assert_eq!(node.io.bootloader_magic_sram, BOOTLOADER_MAGIC_ENTER_DFU);
+        assert!(!node.boot_confirmed);
+        assert!(node.io.iwdg_reload_count >= 2);
+        // Once a valid RS485 frame arrives, `0x2000_1EC0` promotes to `0x5B25` (`NORMAL_APP`)!
+        let _ = send_req(&mut node, 0x81, &[0x00, FUNC_VERSION]);
+        assert!(node.boot_confirmed);
+        assert_eq!(node.io.bootloader_magic_sram, BOOTLOADER_MAGIC_NORMAL_APP);
+
+        // Case C: Single-drop `022` extruder answers `MOTOR_E_ADDR` broadcast `0xFF` `[0x00, 0x0E, 0x02]`
+        // and honors first-frame `0x0B` DFU re-entry without promoting `0x2000_1EC0`!
+        let mut ext_sim = SimCh32v303Io::new();
+        stamp_sim_factory_flash(&mut ext_sim, 223.69, true, 0.02, expected_uuid);
+        let mut ext_node =
+            FocFirmwareNode::new_const(ext_sim, BoardVariant::ExtruderPancake022, *b"k2foc_03_022");
+        ext_node.boot_init();
+        for _ in 0..300 {
+            let _ = ext_node.on_tim1_up_foc_isr_28k57();
+        }
+        let e_bcast_addr = send_req(&mut ext_node, 0xFF, &[0x00, FUNC_RS485_ADDR, 0x02]);
+        let (ea, _, ef, ed) = decode_frame_no_alloc(&e_bcast_addr).expect("022 bcast 0x0e 0x02");
+        assert_eq!((ea, ef, ed), (0x81, FUNC_RS485_ADDR, &[0x81][..]));
+
+        let mut dfu_sim = SimCh32v303Io::new();
+        stamp_sim_factory_flash(&mut dfu_sim, 180.0, false, 0.05, expected_uuid);
+        let mut dfu_node =
+            FocFirmwareNode::new_const(dfu_sim, BoardVariant::Nema17Axis023, *b"k2foc_03_023");
+        dfu_node.boot_init();
+        for _ in 0..300 {
+            let _ = dfu_node.on_tim1_up_foc_isr_28k57();
+        }
+        let _ = send_req(&mut dfu_node, 0xFE, &[0x00, FUNC_ENTER_BOOTLOADER, 0x00]);
+        assert!(dfu_node.hal.dfu_reset_pending);
+        assert!(!dfu_node.boot_confirmed);
+        assert_eq!(dfu_node.io.bootloader_magic_sram, BOOTLOADER_MAGIC_ENTER_DFU);
+        assert_eq!(dfu_node.io.iwdg_rldr, 2);
     }
 
     #[test]

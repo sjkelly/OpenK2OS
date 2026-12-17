@@ -165,9 +165,9 @@ pub const SPI_DATAR_OFF: u32 = 0x0C;
 pub const SPI_STATR_RXNE: u32 = 1 << 0;
 pub const SPI_STATR_TXE: u32 = 1 << 1;
 pub const SPI_STATR_BSY: u32 = 1 << 7;
-// Mode 3 (CPOL=1, CPHA=1), Master, PCLK2/8 = 18 MHz, SPE=1, SSM=1, SSI=1
-pub const SPI1_CTLR1_18MHZ_MODE3: u32 =
-    (1 << 0) | (1 << 1) | (1 << 2) | (0b010 << 3) | (1 << 6) | (1 << 8) | (1 << 9);
+// Mode 3 (CPOL=1, CPHA=1), Master, PCLK2/16 = 9.0 MHz (`0b011 << 3`, matching stock `mot2_002_081`), SPE=1, SSM=1, SSI=1
+pub const SPI1_CTLR1_9MHZ_MODE3: u32 =
+    (1 << 0) | (1 << 1) | (1 << 2) | (0b011 << 3) | (1 << 6) | (1 << 8) | (1 << 9);
 
 // ---- USART3 & DMA1_Channel3 (Circular RX) ----
 pub const USART_STATR_OFF: u32 = 0x00;
@@ -201,6 +201,8 @@ pub const IWDG_RLDR_OFF: u32 = 0x08;
 pub const IWDG_KEY_RELOAD: u32 = 0xAAAA;
 pub const IWDG_KEY_ENABLE: u32 = 0xCCCC;
 pub const IWDG_KEY_UNLOCK: u32 = 0x5555;
+pub const IWDG_PSCR_DIV32: u32 = 3; // ~40 kHz LSI / 32 = 1.25 kHz
+pub const IWDG_RLDR_BOOT_GUARD_2S: u32 = 2500; // ~2.0 s boot/loop watchdog timeout
 
 // ---- PFIC & QingKe V4 64-bit STK ----
 pub const PFIC_IENR2_OFF: u32 = 0x104;
@@ -439,11 +441,12 @@ pub struct SimCh32v303Io {
     pub rx_dma_ring: [u8; 256],
     pub tx_wire_capture: [u8; 512],
     pub tx_wire_len: usize,
-    pub pa0_de_was_high_for_all_tx: bool,
+    pub pa0_was_high_during_tx: bool,
 
     pub iwdg_ctlr: u32,
     pub iwdg_pscr: u32,
     pub iwdg_rldr: u32,
+    pub iwdg_reload_count: u32,
     pub pfic_ienr2: u32,
     pub pfic_iprior: [u8; 64],
     pub stk_ctlr: u32,
@@ -527,10 +530,11 @@ impl SimCh32v303Io {
             rx_dma_ring: [0u8; 256],
             tx_wire_capture: [0u8; 512],
             tx_wire_len: 0,
-            pa0_de_was_high_for_all_tx: true,
+            pa0_was_high_during_tx: false,
             iwdg_ctlr: 0,
             iwdg_pscr: 0,
             iwdg_rldr: 0,
+            iwdg_reload_count: 0,
             pfic_ienr2: 0,
             pfic_iprior: [0u8; 64],
             stk_ctlr: 0,
@@ -801,7 +805,12 @@ impl ChipIo for SimCh32v303Io {
             a if a == USART3_BASE + USART_CTLR3_OFF => self.usart3_ctlr3 = val,
             a if a == DMA1_CH3_BASE + DMA_CFGR_OFF => self.dma1_ch3_cfgr = val,
             a if a == DMA1_CH3_BASE + DMA_CNTR_OFF => self.dma1_ch3_cntr = val,
-            a if a == IWDG_BASE + IWDG_CTLR_OFF => self.iwdg_ctlr = val,
+            a if a == IWDG_BASE + IWDG_CTLR_OFF => {
+                self.iwdg_ctlr = val;
+                if val == IWDG_KEY_RELOAD {
+                    self.iwdg_reload_count = self.iwdg_reload_count.wrapping_add(1);
+                }
+            }
             a if a == IWDG_BASE + IWDG_PSCR_OFF => self.iwdg_pscr = val,
             a if a == IWDG_BASE + IWDG_RLDR_OFF => self.iwdg_rldr = val,
             a if a == PFIC_BASE + PFIC_IENR2_OFF => self.pfic_ienr2 |= val,
@@ -875,8 +884,8 @@ impl ChipIo for SimCh32v303Io {
     }
 
     fn usart3_tx_byte(&mut self, byte: u8) -> bool {
-        if !self.pa0_rs485_de_high() {
-            self.pa0_de_was_high_for_all_tx = false;
+        if self.pa0_rs485_de_high() {
+            self.pa0_was_high_during_tx = true;
         }
         if self.tx_wire_len < self.tx_wire_capture.len() {
             self.tx_wire_capture[self.tx_wire_len] = byte;
@@ -1002,8 +1011,9 @@ mod tests {
         io.encoder_timeout = true;
         assert_eq!(io.spi1_transfer4([0x30, 0x03, 0x00, 0x00]), None);
 
-        // Transmitting while PA0 DE is low flags `pa0_de_was_high_for_all_tx = false`
+        // Transmitting while PA0 is forced HIGH flags `pa0_was_high_during_tx = true`
+        io.write_u32(GPIOA_BASE + GPIO_BSHR_OFF, 1 << 0);
         let _ = io.usart3_tx_byte(0xAA);
-        assert!(!io.pa0_de_was_high_for_all_tx);
+        assert!(io.pa0_was_high_during_tx);
     }
 }
