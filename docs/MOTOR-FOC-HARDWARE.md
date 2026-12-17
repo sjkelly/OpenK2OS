@@ -2,7 +2,7 @@
 
 Clean-room hardware interoperability datasheet for the closed-loop Field-Oriented Control (FOC) stepper-servo backpack boards used on the **Creality K2 (`F021`)**, **K2 Pro (`F012`)**, and **K2 Plus (`F008`)** (`X`, `Y`, `Z`, `Z1`, and `E`).
 
-> **Provenance:** Derived strictly from factual hardware register initialization (`RCC`, `GPIO`, `AFIO`, `TIM`, `ADC`, `DMA`, `SPI`, `USART`, `EXTI`, `FLASH`), vector-table layout, and supervised live RS485 telemetry verification on owned K2 Plus (`F008` / `CR0CN240319C13`) hardware. Zero proprietary source code or binary images are included. See [MOTOR-CONTROLLER.md](MOTOR-CONTROLLER.md) for the host-side RS485 wire protocol and [MOTOR-FOC-KINEMATICS-INTEGRATION.md](MOTOR-FOC-KINEMATICS-INTEGRATION.md) for the `#![no_std]` Rust FOC & `k2klippy` kinematics co-design architecture.
+> **Provenance:** Derived strictly from factual hardware register initialization (`RCC`, `GPIO`, `AFIO`, `TIM`, `ADC`, `DMA`, `SPI`, `USART`, `EXTI`, `FLASH`), vector-table layout, and supervised live RS485 telemetry verification on owned K2 Plus (`F008` / `CR0CN240319C13`) hardware. Zero proprietary source code or binary images are included. See [MOTOR-CONTROLLER.md](MOTOR-CONTROLLER.md) for the host-side RS485 wire protocol, [MOTOR-FOC-KINEMATICS-INTEGRATION.md](MOTOR-FOC-KINEMATICS-INTEGRATION.md) for the `#![no_std]` Rust FOC & `k2klippy` kinematics co-design architecture, and [MOTOR-FOC-COMMISSIONING.md](MOTOR-FOC-COMMISSIONING.md) for the staged `Stage 0..5` bench & in-printer hardware commissioning runbook.
 
 ---
 

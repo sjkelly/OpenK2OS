@@ -4,7 +4,7 @@ K2-OpenKlipper replaces Creality's closed appliance stack on the **K2 (`F021`)**
 
 ## Installation, OS & Deployment
 - [INSTALL.md](INSTALL.md) — End-user installation (2-minute USB stick `.img` or SSH `deploy-os`), OrcaSlicer setup, `CFS_TOOL_MAP`, and instant A/B rollback to stock Creality OS
-- [NIX-DEPLOY.md](NIX-DEPLOY.md) — Declarative Nix build, 12-crate `k2bin` / `k2host` workspace architecture, 16-check ARMv7 QEMU integration suite, and atomic A/B flashing
+- [NIX-DEPLOY.md](NIX-DEPLOY.md) — Declarative Nix build, 14-crate `k2bin` / `k2host` + `k2foc-fw` workspace architecture, 16-check ARMv7 QEMU integration suite, and atomic A/B flashing
 - [HARDWARE-AND-OS.md](HARDWARE-AND-OS.md) — K2 Plus T113-i SoC & eMMC partition inventory, GPIO map, mainline Linux `6.18` kernel bring-up, and Zero-Python SquashFS OS layout
 - [K2-PLUS-BETA.md](K2-PLUS-BETA.md) — Step-by-step first-run hardware verification checklist for K2 Plus (`F008`)
 
@@ -19,6 +19,7 @@ K2-OpenKlipper replaces Creality's closed appliance stack on the **K2 (`F021`)**
 - [MOTOR-CONTROLLER.md](MOTOR-CONTROLLER.md) — RS485 closed-loop FOC servo protocol (`k2busd`), 19 opcodes & 19 `0x08` telemetry channels (`Vbus`, `ia`/`ib`, `id`/`iq`, encoder), wake addressing, RAM-only parameter table (`0x46` `Kp`, LESO/ADRC), `FOC_SERVO_AUTOTUNE`, and `FAL` safety rules
 - [MOTOR-FOC-HARDWARE.md](MOTOR-FOC-HARDWARE.md) — Bare-metal WCH `CH32V303CBT6` (`RV32IMACF` @ `144 MHz`) FOC backpack pinout, `20 mΩ` vs. `50 mΩ` board shunt split, `MT6826S`/`MT6835` 15-bit SPI encoder, flash/bootloader map, and open-source FOC porting spec
 - [MOTOR-FOC-KINEMATICS-INTEGRATION.md](MOTOR-FOC-KINEMATICS-INTEGRATION.md) — `#![no_std]` Rust FOC servo (`k2foc-core` / `k2foc-fw`) & `k2klippy` kinematics co-design: cooperating `STEP`/`DIR` + RS485 dual-path topology, `144 MHz` step-edge PLL feedforward, `Synced PA` servo delay sync, `24 V` 2-phase voltage-ellipse envelope, `28.571 kHz` SIL plant twin, and torque × HX711 rheology fusion
+- [MOTOR-FOC-COMMISSIONING.md](MOTOR-FOC-COMMISSIONING.md) — Staged 6-gate (`Stage 0`..`Stage 5`) FOC servo & kinematics hardware commissioning guide: read-only calibration archive, 5-minute `zazen` thermal soak, `24 V` CoreXY diamond sprints, `2×2` rheology verification, detached `0.50 A` bench `k2foc-fw` bring-up, unloaded extruder `E` trial, atomic CoreXY pair rollout, and `0x0B`/`0xF0` rollback matrix
 - [CFS-PROTOCOL.md](CFS-PROTOCOL.md) — 4-slot Creality Filament System (CFS) RS485 framing, RFID decoding, feed/unload state machine, and runout failover
 
 ## Status, Parity & Roadmap

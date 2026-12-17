@@ -4,6 +4,7 @@ Architectural blueprint for re-implementing the Creality K2 / K2 Plus closed-loo
 
 - **Companion Hardware Datasheet:** [MOTOR-FOC-HARDWARE.md](MOTOR-FOC-HARDWARE.md) (`CH32V303CBT6` pinout, `50 mΩ` vs. `20 mΩ` shunt split, `MT6826S`/`MT6835` SPI protocol, flash & bootloader layout)
 - **Companion Wire Protocol & Autotuner Reference:** [MOTOR-CONTROLLER.md](MOTOR-CONTROLLER.md) (`0xF7` CRC-8 framing, 19 opcodes, 19 `0x08` telemetry channels, multi-drop `DMA1_Channel3` guardrails, `MOTOR_TELEMETRY`, and `FOC_SERVO_AUTOTUNE`)
+- **Companion Hardware Commissioning Runbook:** [MOTOR-FOC-COMMISSIONING.md](MOTOR-FOC-COMMISSIONING.md) (6-stage progressive commissioning gates from read-only calibration archive and 5-minute `zazen` soak through detached `0.50 A` bench `k2foc-fw` bring-up, unloaded extruder trial, atomic CoreXY rollout, and `0x0B`/`0xF0` rollback)
 
 ---
 
