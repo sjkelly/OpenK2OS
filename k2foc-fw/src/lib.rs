@@ -33,6 +33,9 @@ pub mod protocol;
 #[cfg(target_arch = "riscv32")]
 pub mod riscv_rt;
 
+#[cfg(not(target_arch = "riscv32"))]
+pub use app::sim_rig;
+
 pub use app::*;
 pub use cal_flash::*;
 pub use hal::*;

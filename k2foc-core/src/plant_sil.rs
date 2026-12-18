@@ -431,12 +431,19 @@ mod tests {
             peak_iq_a <= 0.88,
             "torque-clamped homing must bound contact current near 0.70A, got {peak_iq_a:.3}A"
         );
-        // Continue pressing briefly (`wm <= 0` bumper rebound) then retract gently off bumper + freewheel decay!
+        // Continue pressing past `bumper_stop_rad` so `wm` drives positive then rebounds `wm <= 0`,
+        // then retract gently off bumper + freewheel decay!
+        home.plant.bumper_stop_rad = Some(home.plant.theta_mech_rad - 0.002);
+        home.plant.omega_mech_rad_s = 5.0;
+        for _ in 0..40 {
+            home.tick_28k57_at_speed(true, 12.0);
+        }
+        home.plant.omega_mech_rad_s = -2.0;
         for _ in 0..20 {
             home.tick_28k57_at_speed(true, 12.0);
         }
-        for _ in 0..450 {
-            home.tick_28k57_at_speed(true, -4.0);
+        for _ in 0..1200 {
+            home.tick_28k57_at_speed(true, -10.0);
         }
         assert!(!home.ctrl.pb3_stall_asserted);
         for _ in 0..40 {

@@ -344,8 +344,40 @@ pub fn corexy_voltage_ellipse_limits(
 /// Reconstructs smooth continuous `(\hat{\theta}_{ref}, \hat{\omega}_{ref}, \hat{\alpha}_{ref})`
 /// directly from `TIM3` step pulses and `144 MHz` edge timestamps, eliminating the phase lag and
 /// `12.5 µm` step-quantization ripple of stock `7.143 kHz` `TIM3->CNT` finite differencing!
+/// Normalize `(turns, rad)` so `rad` remains inside `[0.0, TAU)`, carrying whole revolutions into `turns`.
+#[inline]
+fn normalize_turns_rad(mut turns: i32, mut rad: f32) -> (i32, f32) {
+    if !rad.is_finite() {
+        return (turns, 0.0);
+    }
+    if rad >= TAU || rad < -TAU {
+        let k = (rad * (1.0 / TAU)) as i32;
+        turns = turns.saturating_add(k);
+        rad -= (k as f32) * TAU;
+    }
+    while rad >= TAU {
+        rad -= TAU;
+        turns = turns.saturating_add(1);
+    }
+    while rad < 0.0 {
+        rad += TAU;
+        turns = turns.saturating_sub(1);
+    }
+    (turns, rad)
+}
+
+/// Signed unwrapped difference `(a_turns, a_rad) - (b_turns, b_rad)` computing integer turn
+/// subtraction before `f32` conversion so tracking error preserves full `24`-bit `f32` mantissa
+/// precision even at `200,000,000+` cumulative steps.
+#[inline]
+fn diff_turns_rad(a_turns: i32, a_rad: f32, b_turns: i32, b_rad: f32) -> f32 {
+    let dt = a_turns.saturating_sub(b_turns);
+    (dt as f32) * TAU + (a_rad - b_rad)
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct StepEdgePll {
+    pub theta_turns: i32,
     pub theta_hat_rad: f32,
     pub omega_hat_rad_s: f32,
     pub alpha_hat_rad_s2: f32,
@@ -359,6 +391,7 @@ pub struct StepEdgePll {
 impl StepEdgePll {
     pub const fn new_const(bandwidth_rad_s: f32) -> Self {
         Self {
+            theta_turns: 0,
             theta_hat_rad: 0.0,
             omega_hat_rad_s: 0.0,
             alpha_hat_rad_s2: 0.0,
@@ -372,6 +405,7 @@ impl StepEdgePll {
 
     pub fn new(bandwidth_rad_s: f32) -> Self {
         Self {
+            theta_turns: 0,
             theta_hat_rad: 0.0,
             omega_hat_rad_s: 0.0,
             alpha_hat_rad_s2: 0.0,
@@ -384,7 +418,8 @@ impl StepEdgePll {
     }
 
     pub fn reset(&mut self, initial_theta_rad: f32, step_total: i64, now_cycles: u32) {
-        self.theta_hat_rad = initial_theta_rad;
+        self.theta_turns = step_total.div_euclid(STEP_PULSES_PER_REV as i64) as i32;
+        self.theta_hat_rad = wrap_angle_2pi_f32(initial_theta_rad);
         self.omega_hat_rad_s = 0.0;
         self.alpha_hat_rad_s2 = 0.0;
         self.last_step_total = step_total;
@@ -395,6 +430,10 @@ impl StepEdgePll {
 
     /// Update at `7.143 kHz` (`dt = 140 µs`) using cumulative `TIM3` step count `step_total`
     /// and the `144 MHz` cycle timestamp `latest_edge_cycles` of the most recent step edge.
+    ///
+    /// Keeps `theta_hat_rad` strictly in `[0, 2\pi)` (`rem_euclid(STEP_PULSES_PER_REV)` in `i64`
+    /// prior to `f32` conversion) while tracking `theta_turns: i32` so multi-hour prints never
+    /// lose `f32` mantissa precision and multi-turn load slip never wraps `+-pi`.
     pub fn update_outer_tick(
         &mut self,
         step_total: i64,
@@ -402,16 +441,27 @@ impl StepEdgePll {
         dt_s: f32,
     ) -> (f32, f32, f32) {
         let rad_per_step = TAU / (STEP_PULSES_PER_REV as f32);
-        let raw_theta = (step_total as f32) * rad_per_step;
+        let rev_steps = STEP_PULSES_PER_REV as i64;
+        let raw_turns = step_total.div_euclid(rev_steps) as i32;
+        let rem_steps = step_total.rem_euclid(rev_steps);
+        let raw_theta = (rem_steps as f32) * rad_per_step;
 
-        // 1. Predict forward by `dt_s`
-        self.theta_hat_rad += self.omega_hat_rad_s * dt_s + 0.5 * self.alpha_hat_rad_s2 * dt_s * dt_s;
+        // 1. Predict forward by `dt_s` in `(theta_turns, [0, 2\pi))`
+        let (pred_turns, pred_theta) = normalize_turns_rad(
+            self.theta_turns,
+            self.theta_hat_rad
+                + self.omega_hat_rad_s * dt_s
+                + 0.5 * self.alpha_hat_rad_s2 * dt_s * dt_s,
+        );
+        self.theta_turns = pred_turns;
+        self.theta_hat_rad = pred_theta;
         self.omega_hat_rad_s += self.alpha_hat_rad_s2 * dt_s;
 
         let d_steps = step_total - self.last_step_total;
         if d_steps != 0 {
             self.idle_time_s = 0.0;
-            // Exact `144 MHz` (`6.94 ns`) inter-edge velocity measurement when edge timestamp is present!
+            // `144 MHz` inter-edge velocity measurement; confidence-weighted for `35 µs`-quantized
+            // `TIM1_UP` polling (`5,040` cycles/tick) so single-tick edges cannot inject `iq_ffd` spikes.
             if let Some(edge_cyc) = latest_edge_cycles {
                 if self.has_prev_edge {
                     let d_cyc = edge_cyc.wrapping_sub(self.last_edge_cycles);
@@ -419,9 +469,13 @@ impl StepEdgePll {
                         let dt_edge = (d_cyc as f32) / (MCU_SYSCLK_HZ as f32);
                         let omega_edge = ((d_steps as f32) * rad_per_step) / dt_edge;
                         let omega_err = omega_edge - self.omega_hat_rad_s;
-                        self.omega_hat_rad_s += 0.55 * omega_err;
-                        self.alpha_hat_rad_s2 +=
-                            clamp_f32(0.22 * (omega_err / max_f32(dt_s, 5.0e-5)), -80_000.0, 80_000.0);
+                        let q_weight = clamp_f32((d_cyc as f32) / 10_080.0, 0.35, 1.0);
+                        self.omega_hat_rad_s += (0.55 * q_weight) * omega_err;
+                        self.alpha_hat_rad_s2 += clamp_f32(
+                            (0.22 * q_weight) * (omega_err / max_f32(dt_s, 5.0e-5)),
+                            -80_000.0,
+                            80_000.0,
+                        );
                     }
                 }
                 self.last_edge_cycles = edge_cyc;
@@ -430,11 +484,12 @@ impl StepEdgePll {
             self.last_step_total = step_total;
         } else {
             self.idle_time_s += dt_s;
-            // If no step arrived for longer than `1.6x` the expected inter-step interval, decay velocity smoothly
-            let expected_step_dt = if abs_f32(self.omega_hat_rad_s) > 0.2 {
-                rad_per_step / abs_f32(self.omega_hat_rad_s)
+            // If no step arrived for longer than `1.6x` the expected inter-step interval (capped at `5 ms`),
+            // decay velocity smoothly to zero
+            let expected_step_dt = if abs_f32(self.omega_hat_rad_s) > 0.4 {
+                min_f32(rad_per_step / abs_f32(self.omega_hat_rad_s), 0.005)
             } else {
-                0.010
+                0.003
             };
             if self.idle_time_s > max_f32(1.6 * expected_step_dt, 2.5 * dt_s) {
                 self.omega_hat_rad_s *= 0.55;
@@ -447,12 +502,15 @@ impl StepEdgePll {
             }
         }
 
-        // 2. Critically-damped `\alpha-\beta-\gamma` correction against `raw_theta`
+        // 2. Critically-damped `\alpha-\beta-\gamma` correction against `(raw_turns, raw_theta)`
         let w = self.bw_rad_s;
-        let err = raw_theta - self.theta_hat_rad;
+        let err = diff_turns_rad(raw_turns, raw_theta, self.theta_turns, self.theta_hat_rad);
         let g_alpha = 1.0 - (1.0 / (1.0 + 2.0 * w * dt_s));
         let g_beta = (w * w * dt_s) / (1.0 + 1.4 * w * dt_s);
-        self.theta_hat_rad += g_alpha * err;
+        let (corr_turns, corr_theta) =
+            normalize_turns_rad(self.theta_turns, self.theta_hat_rad + g_alpha * err);
+        self.theta_turns = corr_turns;
+        self.theta_hat_rad = corr_theta;
         self.omega_hat_rad_s += g_beta * err;
         self.alpha_hat_rad_s2 = clamp_f32(self.alpha_hat_rad_s2 * 0.96, -90_000.0, 90_000.0);
 
@@ -465,6 +523,7 @@ impl StepEdgePll {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DiscreteStepDiff {
     last_steps: i64,
+    pub theta_turns: i32,
     pub theta_rad: f32,
     pub omega_filt_rad_s: f32,
 }
@@ -474,7 +533,10 @@ impl DiscreteStepDiff {
         let rad_per_step = TAU / (STEP_PULSES_PER_REV as f32);
         let d_steps = step_total - self.last_steps;
         self.last_steps = step_total;
-        self.theta_rad = (step_total as f32) * rad_per_step;
+        let rev_steps = STEP_PULSES_PER_REV as i64;
+        self.theta_turns = step_total.div_euclid(rev_steps) as i32;
+        let rem_steps = step_total.rem_euclid(rev_steps);
+        self.theta_rad = (rem_steps as f32) * rad_per_step;
         let raw_w = ((d_steps as f32) * rad_per_step) / max_f32(dt_s, 1.0e-5);
         // Stock smoothing needed to suppress `12.5 µm` step-count quantization noise (~350 Hz LPF -> ~0.5 ms lag)
         self.omega_filt_rad_s += 0.26 * (raw_w - self.omega_filt_rad_s);
@@ -483,15 +545,16 @@ impl DiscreteStepDiff {
 }
 
 /// Gao-parameterized 3rd-order Linear Extended State Observer (`LESO`):
-/// Estimates continuous unwrapped mechanical angle `z1` (`rad`), shaft angular velocity `z2` (`rad/s`),
-/// and lumped external/cogging disturbance acceleration `z3` (`rad/s^2`).
+/// Estimates revolution-tracked mechanical angle `(z1_turns, z1_pos_rad in [0, 2\pi))`,
+/// shaft angular velocity `z2` (`rad/s`), and lumped external/cogging disturbance acceleration `z3` (`rad/s^2`).
 #[derive(Debug, Clone, Copy)]
 pub struct LesoObserver {
+    pub z1_turns: i32,
     pub z1_pos_rad: f32,
     pub z2_vel_rad_s: f32,
     pub z3_dist_rad_s2: f32,
-    last_wrapped_enc_rad: f32,
     initialized: bool,
+    pub wp_rad_s: f32,
     pub ws_rad_s: f32,
     pub wd_rad_s: f32,
     pub b0_rad_s2_per_a: f32,
@@ -502,11 +565,12 @@ impl LesoObserver {
     pub const fn new_const(spec: &BoardSpec) -> Self {
         let b0 = (spec.ke_v_s_rad / spec.rotor_inertia_kg_m2) * spec.default_leso_b0k;
         Self {
+            z1_turns: 0,
             z1_pos_rad: 0.0,
             z2_vel_rad_s: 0.0,
             z3_dist_rad_s2: 0.0,
-            last_wrapped_enc_rad: 0.0,
             initialized: false,
+            wp_rad_s: spec.default_leso_wp,
             ws_rad_s: spec.default_leso_ws,
             wd_rad_s: spec.default_leso_wd,
             b0_rad_s2_per_a: b0,
@@ -517,11 +581,12 @@ impl LesoObserver {
     pub fn new(spec: &BoardSpec) -> Self {
         let b0 = spec.ke_v_s_rad / max_f32(spec.rotor_inertia_kg_m2, 1.0e-7);
         Self {
+            z1_turns: 0,
             z1_pos_rad: 0.0,
             z2_vel_rad_s: 0.0,
             z3_dist_rad_s2: 0.0,
-            last_wrapped_enc_rad: 0.0,
             initialized: false,
+            wp_rad_s: spec.default_leso_wp,
             ws_rad_s: spec.default_leso_ws,
             wd_rad_s: spec.default_leso_wd,
             b0_rad_s2_per_a: b0 * max_f32(spec.default_leso_b0k, 0.25),
@@ -530,39 +595,39 @@ impl LesoObserver {
     }
 
     pub fn reset_state(&mut self) {
+        self.z1_turns = 0;
         self.z1_pos_rad = 0.0;
         self.z2_vel_rad_s = 0.0;
         self.z3_dist_rad_s2 = 0.0;
-        self.last_wrapped_enc_rad = 0.0;
         self.initialized = false;
     }
 
     pub fn update(&mut self, wrapped_mech_rad: f32, iq_applied_a: f32, dt_s: f32) -> (f32, f32, f32) {
+        let w_meas = wrap_angle_2pi_f32(wrapped_mech_rad);
         if !self.initialized {
-            self.last_wrapped_enc_rad = wrapped_mech_rad;
-            self.z1_pos_rad = wrapped_mech_rad;
+            self.z1_turns = 0;
+            self.z1_pos_rad = w_meas;
             self.z2_vel_rad_s = 0.0;
             self.z3_dist_rad_s2 = 0.0;
             self.initialized = true;
             return (self.z1_pos_rad, 0.0, 0.0);
         }
-        // Unwrap `15-bit` `[0, 2\pi)` encoder delta cleanly across revolution boundaries
-        let d_enc = wrap_angle_pi_f32(wrapped_mech_rad - self.last_wrapped_enc_rad);
-        self.last_wrapped_enc_rad = wrapped_mech_rad;
-        // Reconstruct unwrapped measured angle anchored near `z1`
-        let meas_unwrapped = self.z1_pos_rad + wrap_angle_pi_f32(wrapped_mech_rad - wrap_angle_2pi_f32(self.z1_pos_rad));
-        let _ = d_enc;
 
         // Discrete-stable Tustin/pole-clamped observer gains (`w_eff` bounded below Nyquist `0.35 / dt_s`)
         let w_pos = min_f32(self.ws_rad_s, 0.35 / max_f32(dt_s, 1.0e-5));
         let w_dist = min_f32(self.wd_rad_s, 0.20 * w_pos);
-        let err = meas_unwrapped - self.z1_pos_rad;
+        let err = wrap_angle_pi_f32(w_meas - self.z1_pos_rad);
 
         let alpha1 = 1.0 - (1.0 / (1.0 + 2.0 * w_pos * dt_s));
         let beta2 = (w_pos * w_pos * dt_s) / (1.0 + 1.5 * w_pos * dt_s);
         let beta3 = w_dist * beta2;
 
-        self.z1_pos_rad += dt_s * self.z2_vel_rad_s + alpha1 * err;
+        let (new_turns, new_z1) = normalize_turns_rad(
+            self.z1_turns,
+            self.z1_pos_rad + dt_s * self.z2_vel_rad_s + alpha1 * err,
+        );
+        self.z1_turns = new_turns;
+        self.z1_pos_rad = new_z1;
         self.z2_vel_rad_s += dt_s * (self.z3_dist_rad_s2 + self.b0_rad_s2_per_a * iq_applied_a) + beta2 * err;
         self.z3_dist_rad_s2 = clamp_f32(self.z3_dist_rad_s2 + beta3 * err, -250_000.0, 250_000.0);
 
@@ -615,6 +680,10 @@ pub struct FocController {
     pub spd_kc: f32,
     pub cur_kp: f32,
     pub cur_ki: f32,
+    pub cur_kc: f32,
+    pub protect_peak_cur_a: f32,
+    pub fwc_i_max_a: f32,
+    pub cont_oc_clear_time_s: f32,
     pub en_ffd_idiq: bool,
     pub en_ffd_uduq: bool,
     /// Total rotor + reflected gantry/filament inertia (`kg*m^2`) for acceleration torque feedforward.
@@ -635,6 +704,7 @@ pub struct FocController {
     outer_div: u8,
 
     // Live setpoints & telemetry (`opcode 0x08`)
+    pub pos_ref_turns: i32,
     pub pos_ref_rad: f32,
     pub pos_fdb_unwrapped_rad: f32,
     pub spd_ref_rad_s: f32,
@@ -667,7 +737,9 @@ pub struct FocController {
     encoder_mutation_streak: u8,
     hw_oc_streak: u8,
     was_hw_enabled: bool,
+    step_zero_anchor_turns: i32,
     step_zero_anchor_rad: f32,
+    pending_step_anchor: Option<i64>,
     /// First-enable low-power probation clamp (`vmax <= 4.5 V`, `|iq| <= 0.85 A`) until
     /// closed-loop motion verifies positive mechanical work (`> +0.015 A*rad`).
     pub probation_active: bool,
@@ -695,6 +767,10 @@ impl FocController {
             spd_kc: spec.default_spd_kc,
             cur_kp: spec.default_cur_kp,
             cur_ki: spec.default_cur_ki,
+            cur_kc: 0.5,
+            protect_peak_cur_a: spec.i_peak_limit_a,
+            fwc_i_max_a: spec.i_peak_limit_a,
+            cont_oc_clear_time_s: 0.5,
             en_ffd_idiq: true,
             en_ffd_uduq: true,
             ffd_total_inertia_kg_m2: spec.rotor_inertia_kg_m2,
@@ -706,6 +782,7 @@ impl FocController {
             step_pll: StepEdgePll::new_const(900.0),
             legacy_diff: DiscreteStepDiff {
                 last_steps: 0,
+                theta_turns: 0,
                 theta_rad: 0.0,
                 omega_filt_rad_s: 0.0,
             },
@@ -714,6 +791,7 @@ impl FocController {
             cur_d_i_v: 0.0,
             cur_q_i_v: 0.0,
             outer_div: 0,
+            pos_ref_turns: 0,
             pos_ref_rad: 0.0,
             pos_fdb_unwrapped_rad: 0.0,
             spd_ref_rad_s: 0.0,
@@ -744,7 +822,9 @@ impl FocController {
             encoder_mutation_streak: 0,
             hw_oc_streak: 0,
             was_hw_enabled: false,
+            step_zero_anchor_turns: 0,
             step_zero_anchor_rad: 0.0,
+            pending_step_anchor: None,
             probation_active: false,
             probation_work_a_rad: 0.0,
             trace_ring: TraceRing512::new(),
@@ -763,6 +843,10 @@ impl FocController {
             spd_kc: spec.default_spd_kc,
             cur_kp: spec.default_cur_kp,
             cur_ki: spec.default_cur_ki,
+            cur_kc: 0.5,
+            protect_peak_cur_a: spec.i_peak_limit_a,
+            fwc_i_max_a: spec.i_peak_limit_a,
+            cont_oc_clear_time_s: 0.5,
             en_ffd_idiq: true,
             en_ffd_uduq: true,
             ffd_total_inertia_kg_m2: spec.rotor_inertia_kg_m2,
@@ -778,6 +862,7 @@ impl FocController {
             cur_d_i_v: 0.0,
             cur_q_i_v: 0.0,
             outer_div: 0,
+            pos_ref_turns: 0,
             pos_ref_rad: 0.0,
             pos_fdb_unwrapped_rad: 0.0,
             spd_ref_rad_s: 0.0,
@@ -808,11 +893,28 @@ impl FocController {
             encoder_mutation_streak: 0,
             hw_oc_streak: 0,
             was_hw_enabled: false,
+            step_zero_anchor_turns: 0,
             step_zero_anchor_rad: 0.0,
+            pending_step_anchor: None,
             probation_active: false,
             probation_work_a_rad: 0.0,
             trace_ring: TraceRing512::new(),
         }
+    }
+
+    /// Record the step counter observed at the start of the `9 ms` startup shunt probe so any
+    /// early `STEP` pulses arriving during the probe are preserved when closed-loop control begins.
+    #[inline]
+    pub fn latch_pre_enable_step_anchor(&mut self, step_total: i64) {
+        if self.pending_step_anchor.is_none() {
+            self.pending_step_anchor = Some(step_total);
+        }
+    }
+
+    /// Clear any pending pre-enable step anchor (e.g. if `PB5` returns `HIGH` mid-probe).
+    #[inline]
+    pub fn clear_pre_enable_step_anchor(&mut self) {
+        self.pending_step_anchor = None;
     }
 
     pub fn clear_faults(&mut self) {
@@ -826,6 +928,9 @@ impl FocController {
         self.encoder_mutation_streak = 0;
         self.hw_oc_streak = 0;
         self.cmd_i_envelope_a = 0.0;
+        if self.probation_active {
+            self.probation_work_a_rad = 0.0;
+        }
         if self.stall_mode == StallPinMode::PrintProtection {
             self.pb3_stall_asserted = false;
         }
@@ -835,6 +940,7 @@ impl FocController {
     fn disarm_bridge_outputs(&mut self) -> [u16; 4] {
         self.pb9_bridge_enabled = false;
         self.was_hw_enabled = false;
+        self.pending_step_anchor = None;
         self.spd_i_a = 0.0;
         self.cur_d_i_v = 0.0;
         self.cur_q_i_v = 0.0;
@@ -845,7 +951,6 @@ impl FocController {
         self.last_v_cmd_v = 0.0;
         self.encoder_mutation_streak = 0;
         self.hw_oc_streak = 0;
-        self.cmd_i_envelope_a = 0.0;
         if self.stall_mode == StallPinMode::PrintProtection && self.error_bits != 0 {
             self.pb3_stall_asserted = true;
         }
@@ -933,24 +1038,47 @@ impl FocController {
 
         if !self.was_hw_enabled {
             // `1 -> 0` enable edge: anchor zero tracking error at current rotor angle
-            // while preserving any RAM-tuned LESO bandwidths (`ws`, `wd`, `b0k`, `z3k`)!
+            // while preserving any RAM-tuned LESO bandwidths (`ws`, `wd`, `b0k`, `z3k`),
+            // and optionally recovering `<= 0.15 rad` of early steps emitted during the `9 ms` shunt probe!
             self.was_hw_enabled = true;
             self.pb9_bridge_enabled = true;
+            self.outer_div = 0;
             self.prev_encoder_mech_rad = mech_wrapped_rad;
             self.encoder_mutation_streak = 0;
             self.hw_oc_streak = 0;
             self.phase_runaway_timer_s = 0.0;
             self.leso.reset_state();
             let (z1, _, _) = self.leso.update(mech_wrapped_rad, 0.0, OUTER_LOOP_DT_S);
-            let step_rad = (tim3_step_total as f32) * (TAU / (STEP_PULSES_PER_REV as f32));
-            self.step_zero_anchor_rad = z1 - step_rad;
+            let rad_per_step = TAU / (STEP_PULSES_PER_REV as f32);
+            let rev_steps = STEP_PULSES_PER_REV as i64;
+            let anchor_steps = match self.pending_step_anchor.take() {
+                Some(s0) => {
+                    let delta = (tim3_step_total - s0).clamp(-76, 76);
+                    tim3_step_total - delta
+                }
+                None => tim3_step_total,
+            };
+            let anchor_turns = anchor_steps.div_euclid(rev_steps) as i32;
+            let anchor_rad = (anchor_steps.rem_euclid(rev_steps) as f32) * rad_per_step;
+            let step_turns = tim3_step_total.div_euclid(rev_steps) as i32;
+            let step_rad = (tim3_step_total.rem_euclid(rev_steps) as f32) * rad_per_step;
+            let (az_turns, az_rad) =
+                normalize_turns_rad(self.leso.z1_turns - anchor_turns, z1 - anchor_rad);
+            self.step_zero_anchor_turns = az_turns;
+            self.step_zero_anchor_rad = az_rad;
             self.step_pll.reset(step_rad, tim3_step_total, latest_step_edge_cycles.unwrap_or(0));
             self.legacy_diff = DiscreteStepDiff {
                 last_steps: tim3_step_total,
+                theta_turns: step_turns,
                 theta_rad: step_rad,
                 omega_filt_rad_s: 0.0,
             };
-            self.pos_ref_rad = z1;
+            let (ref_t0, ref_r0) = normalize_turns_rad(
+                self.step_zero_anchor_turns.saturating_add(step_turns),
+                self.step_zero_anchor_rad + step_rad,
+            );
+            self.pos_ref_turns = ref_t0;
+            self.pos_ref_rad = ref_r0;
             self.pos_fdb_unwrapped_rad = z1;
         } else {
             // Single-tick unphysical SPI angle jump (> 0.35 rad in 35 us = > 10,000 rad/s!)
@@ -998,44 +1126,53 @@ impl FocController {
 
         // 1:4 Outer Position / Speed / LESO / FWC / Protection Loop (`7.143 kHz` = `140 µs`)
         if self.outer_div == 0 {
-            let prev_z1 = self.pos_fdb_unwrapped_rad;
+            let prev_z1_turns = self.leso.z1_turns;
+            let prev_z1 = self.leso.z1_pos_rad;
             let (z1_pos, z2_vel, z3_dist) =
                 self.leso.update(mech_wrapped_rad, self.iq_fdb_a, OUTER_LOOP_DT_S);
             self.pos_fdb_unwrapped_rad = z1_pos;
             self.spd_fdb_rad_s = z2_vel;
 
+            let (step_turns, step_theta, step_omega, alpha_ref_rad_s2) = if self.use_step_edge_pll {
+                let (th, w, a) = self.step_pll.update_outer_tick(
+                    tim3_step_total,
+                    latest_step_edge_cycles,
+                    OUTER_LOOP_DT_S,
+                );
+                (self.step_pll.theta_turns, th, w, a)
+            } else {
+                let (th, w) = self.legacy_diff.update(tim3_step_total, OUTER_LOOP_DT_S);
+                (self.legacy_diff.theta_turns, th, w, 0.0)
+            };
+            // Include `0.5 * OUTER_LOOP_DT_S` (`70 µs`) ZOH mid-window phase lead so `1:4` outer-loop
+            // decimation never lags continuous `TIM3` steps during `800-1,100 mm/s` CoreXY sprints!
+            let (ref_turns, ref_rad) = normalize_turns_rad(
+                self.step_zero_anchor_turns.saturating_add(step_turns),
+                self.step_zero_anchor_rad + step_theta + 0.5 * OUTER_LOOP_DT_S * step_omega,
+            );
+            self.pos_ref_turns = ref_turns;
+            self.pos_ref_rad = ref_rad;
+
+            let pos_err = diff_turns_rad(ref_turns, ref_rad, self.leso.z1_turns, z1_pos);
             if self.probation_active {
-                let d_z1 = z1_pos - prev_z1;
+                let d_z1 = diff_turns_rad(self.leso.z1_turns, z1_pos, prev_z1_turns, prev_z1);
                 if abs_f32(self.iq_ref_a) > 0.04 {
-                    self.probation_work_a_rad += self.iq_ref_a * d_z1;
+                    let work = self.iq_ref_a * d_z1;
+                    if work > 0.0 {
+                        self.probation_work_a_rad += work;
+                    } else if abs_f32(pos_err) > 0.025 && pos_err * d_z1 < 0.0 {
+                        // Only accumulate negative work when tracking error is actually diverging
+                        // (e.g. 180-deg wrong `elec_offset` or swapped motor phases), never during
+                        // healthy gravity-assisted downward Z moves where `pos_err` remains near zero!
+                        self.probation_work_a_rad += work;
+                    }
                     if self.probation_work_a_rad >= 0.015 {
                         self.probation_active = false;
                     } else if self.probation_work_a_rad <= -0.012 {
-                        // Negative mechanical work (`iq_ref * d_theta < 0`) immediately catches
-                        // 180-deg wrong `elec_offset`, inverted encoder, or swapped motor phases
-                        // within `< 1 deg` (`< 15 ms`) at `<= 0.85 A / <= 4.5 V`!
                         self.error_bits |= ERR_BIT_PHASE_RUNAWAY;
                     }
                 }
             }
-
-            let (step_theta, step_omega, alpha_ref_rad_s2) = if self.use_step_edge_pll {
-                self.step_pll.update_outer_tick(
-                    tim3_step_total,
-                    latest_step_edge_cycles,
-                    OUTER_LOOP_DT_S,
-                )
-            } else {
-                let (th, w) = self.legacy_diff.update(tim3_step_total, OUTER_LOOP_DT_S);
-                (th, w, 0.0)
-            };
-            let _ = self.legacy_diff.update(tim3_step_total, OUTER_LOOP_DT_S);
-            // Include `0.5 * OUTER_LOOP_DT_S` (`70 µs`) ZOH mid-window phase lead so `1:4` outer-loop
-            // decimation never lags continuous `TIM3` steps during `800-1,100 mm/s` CoreXY sprints!
-            self.pos_ref_rad =
-                self.step_zero_anchor_rad + step_theta + 0.5 * OUTER_LOOP_DT_S * step_omega;
-
-            let pos_err = self.pos_ref_rad - z1_pos;
             let moving = abs_f32(step_omega) > 0.15 || abs_f32(pos_err) > 0.002;
             if moving {
                 self.still_timer_s = 0.0;
@@ -1090,14 +1227,15 @@ impl FocController {
             } else {
                 base_iq_cap
             };
-            let (id_fwc, iq_fwc) = solve_fwc_current_ref(
+            let (id_fwc_raw, iq_fwc_raw) = solve_fwc_current_ref(
                 &self.spec,
                 z2_vel,
                 clamp_f32(iq_unsat, -mode_iq_cap, mode_iq_cap),
                 vbus_v,
             );
-            self.id_ref_a = id_fwc;
-            self.iq_ref_a = iq_fwc;
+            let fwc_cap = max_f32(self.fwc_i_max_a, 0.1);
+            self.id_ref_a = clamp_f32(id_fwc_raw, -fwc_cap, 0.0);
+            self.iq_ref_a = clamp_f32(iq_fwc_raw, -fwc_cap, fwc_cap);
 
             let aw_err = self.iq_ref_a - iq_unsat;
             self.spd_i_a = clamp_f32(
@@ -1107,7 +1245,7 @@ impl FocController {
             );
 
             // Torque-clamped stall / cutter detection (`PB3`) & protection checks
-            self.evaluate_stall_and_protections(pos_err, z2_vel, z3_dist);
+            self.evaluate_stall_and_protections(pos_err, z2_vel, z3_dist, adc_rail_saturated);
 
             // Push to `512`-sample SRAM burst trace ring (`opcode 0x17`)
             let mut flags = 0u8;
@@ -1166,8 +1304,15 @@ impl FocController {
         let mut vd_ff = 0.0_f32;
         let mut vq_ff = 0.0_f32;
         if self.en_ffd_uduq {
+            // Physical BEMF (`Ke * wm`) and rotational cross-coupling (`+-we * L * i`) follow
+            // actual rotor velocity `spd_fdb_rad_s`, blending `0.5 * (spd_ref - spd_fdb)` phase
+            // lead during healthy dynamic tracking (`|dv| <= 35 rad/s`) and tapering smoothly to
+            // `0` across `35..70 rad/s` so a saturated stall/jam (`spd_ref = +-361 rad/s`) never
+            // injects phantom decoupling/BEMF voltages!
             let wm_ff = if self.en_ffd_idiq {
-                0.5 * (self.spd_ref_rad_s + self.spd_fdb_rad_s)
+                let dv = self.spd_ref_rad_s - self.spd_fdb_rad_s;
+                let lead_scale = clamp_f32((70.0 - abs_f32(dv)) * (1.0 / 35.0), 0.0, 1.0);
+                self.spd_fdb_rad_s + 0.5 * dv * lead_scale
             } else {
                 self.spd_fdb_rad_s
             };
@@ -1194,6 +1339,11 @@ impl FocController {
             return self.disarm_bridge_outputs();
         }
         let (vd, vq, v_util) = clamp_voltage_disk(vd_raw, vq_raw, vmax);
+        if self.cur_kc > 0.0 && (vd != vd_raw || vq != vq_raw) {
+            let aw_gain = clamp_f32(self.cur_kc, 0.0, 2.0) * 0.1;
+            self.cur_d_i_v = clamp_f32(self.cur_d_i_v + aw_gain * (vd - vd_raw), -vmax, vmax);
+            self.cur_q_i_v = clamp_f32(self.cur_q_i_v + aw_gain * (vq - vq_raw), -vmax, vmax);
+        }
         self.v_utilization = v_util;
         self.last_v_cmd_v = hypot_f32(vd, vq);
 
@@ -1213,19 +1363,40 @@ impl FocController {
         modulate_4pwm_duties(va_out, vb_out, vbus_v, TIM1_PWM_ARR)
     }
 
-    fn evaluate_stall_and_protections(&mut self, pos_err: f32, omega_fdb: f32, z3_dist: f32) {
+    fn evaluate_stall_and_protections(
+        &mut self,
+        pos_err: f32,
+        omega_fdb: f32,
+        z3_dist: f32,
+        adc_rail_saturated: bool,
+    ) {
         let i_mag = hypot_f32(self.id_fdb_a, self.iq_fdb_a);
         // 1. Hardware/software peak & continuous overcurrent
-        if i_mag > self.spec.i_peak_limit_a * 1.25 {
+        if i_mag > self.protect_peak_cur_a * 1.25 {
             self.error_bits |= ERR_BIT_PEAK_OVERCURRENT;
         }
-        if i_mag > self.spec.i_cont_limit_a * 1.05 {
+        // On `023` (`50 mOhm`, `+-1.65 A` ADC clip), `PrintProtection` caps `|iq_ref|` at
+        // `i_cont_limit_a` (`4.0 A`), while the ADC clips at `1.65 A` per phase (`<= 2.33 A`
+        // vector norm). Treat sustained rail-saturated saturation against the ceiling
+        // (`hypot(id_ref, iq_ref) >= 0.98 * i_cont_limit_a`) as continuous overcurrent so a
+        // locked/jammed `023` coil cannot thermally cook behind ADC clipping!
+        let over_cont_limit = if adc_rail_saturated
+            && matches!(self.spec.variant, crate::board::BoardVariant::Nema17Axis023)
+        {
+            i_mag > self.spec.i_cont_limit_a * 1.05
+                || hypot_f32(self.id_ref_a, self.iq_ref_a) >= self.spec.i_cont_limit_a * 0.98
+        } else {
+            i_mag > self.spec.i_cont_limit_a * 1.05
+        };
+        if over_cont_limit {
             self.overcurrent_timer_s += OUTER_LOOP_DT_S;
             if self.overcurrent_timer_s >= self.spec.cont_oc_trip_s {
                 self.error_bits |= ERR_BIT_CONT_OVERCURRENT;
             }
         } else {
-            self.overcurrent_timer_s = max_f32(0.0, self.overcurrent_timer_s - 2.0 * OUTER_LOOP_DT_S);
+            let decay_rate = self.spec.cont_oc_trip_s / max_f32(self.cont_oc_clear_time_s, 0.05);
+            self.overcurrent_timer_s =
+                max_f32(0.0, self.overcurrent_timer_s - decay_rate * OUTER_LOOP_DT_S);
         }
 
         // 2. Overspeed
@@ -1519,7 +1690,7 @@ mod tests {
         assert!(foc.pb3_stall_asserted);
         // `clear_faults` in CutterStall preserves stall pin until retract clears tracking error
         foc.clear_faults();
-        for _ in 0..16 {
+        for _ in 0..28 {
             let _ = foc.step_28k57(true, 0, 0.0, 0.0, 24.5, 35.0, 0, None);
         }
         assert!(!foc.pb3_stall_asserted);
@@ -1573,7 +1744,7 @@ mod tests {
 
         // Hardware ADC rail short (`adc_rail_saturated = true` for 3 ticks) trips `ERR_BIT_HW_OVERCURRENT`
         for _ in 0..3 {
-            let _ = g.step_28k57_with_adc_sat(true, 100, 4.1, 0.0, true, 24.5, 35.0, 0, None);
+            let _ = g.step_28k57_with_adc_sat(true, 100, 3.95, 0.0, true, 24.5, 35.0, 0, None);
         }
         assert_ne!(g.error_bits & ERR_BIT_HW_OVERCURRENT, 0);
         g.clear_faults();
@@ -1590,5 +1761,43 @@ mod tests {
         g.cur_kp = f32::NAN;
         assert_eq!(g.step_28k57(true, 100, 0.0, 0.0, 24.5, 35.0, 0, None), NEUTRAL_DUTIES_4PWM);
         assert_ne!(g.error_bits & ERR_BIT_PHASE_RUNAWAY, 0);
+
+        // 7. Full FWC Circle-1 x Circle-2 sweep, `normalize_turns_rad` edge cases, and probation runaway timeout
+        assert_eq!(normalize_turns_rad(5, f32::NAN), (5, 0.0));
+        let (t_up, r_up) = normalize_turns_rad(0, 3.5 * TAU);
+        assert!(t_up == 3 && (0.0..TAU).contains(&r_up));
+        let (t_dn, r_dn) = normalize_turns_rad(2, -1.25 * TAU);
+        assert!(t_dn == 0 && (0.0..TAU).contains(&r_dn));
+        assert_eq!(normalize_turns_rad(0, TAU), (1, 0.0));
+
+        // Sweep omega & Vbus so `max_iq_and_opt_id_at_speed` traverses Circle-1 x Circle-2 intersection
+        for &vbus in &[14.0_f32, 18.0, 24.0] {
+            for step in (60..=400).step_by(10) {
+                let (iq_lim, id_lim) = max_iq_and_opt_id_at_speed(&axis, step as f32, vbus, 0.76);
+                assert!(iq_lim.is_finite() && id_lim.is_finite() && id_lim <= 0.0);
+            }
+        }
+        // Explicitly exercise the high-speed Circle-1 x Circle-2 intersection where unconstrained `iq`
+        // falls outside current circle (`id_uncon^2 + iq_at_id_c^2 > i_lim^2`)
+        let mut high_ke = axis;
+        high_ke.ke_v_s_rad = 0.08;
+        high_ke.l_phase_h = 0.001;
+        high_ke.i_peak_limit_a = 1.5;
+        high_ke.i_cont_limit_a = 1.5;
+        for w in (30..=260).step_by(5) {
+            let (iq_x, id_x) = max_iq_and_opt_id_at_speed(&high_ke, w as f32, 24.0, 0.76);
+            assert!(iq_x >= 0.0 && id_x <= 0.0);
+        }
+
+        // Probation locked-rotor runaway timeout (`last_v_cmd_v >= 4.4 && |omega| < 1.5` for `>= 45 ms`)
+        let mut prob = FocController::new(BoardSpec::EXTRUDER_PANCAKE_022, 0.0, false);
+        prob.probation_active = true;
+        let _ = prob.step_28k57(true, 100, 0.0, 0.0, 24.5, 35.0, 0, None);
+        for _ in 0..1500 {
+            let _ = prob.step_28k57(true, 100, 0.0, 0.0, 24.5, 35.0, 400, None);
+        }
+        assert_ne!(prob.error_bits & ERR_BIT_PHASE_RUNAWAY, 0);
+        prob.clear_faults();
+        assert_eq!(prob.probation_work_a_rad, 0.0);
     }
 }

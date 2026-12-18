@@ -48,6 +48,9 @@ impl<IO: ChipIo> FocFirmwareNode<IO> {
                 motion_dir: 1.0,
                 stored_r_shunt_ohm: spec.r_shunt_ohm,
                 stored_amp_gain_v_v: spec.amp_gain_v_v,
+                raw_flash_key: 0,
+                expected_csum: 0,
+                actual_csum: 0,
                 dev_uuid: [0u8; 8],
             },
             rs485: Rs485Server::new_const(0x81, version_tag, &spec),
@@ -146,6 +149,8 @@ impl<IO: ChipIo> FocFirmwareNode<IO> {
         let vbus_in_window = self.hal.cached_vbus_v.is_finite()
             && (16.0..=30.0).contains(&self.hal.cached_vbus_v);
         if !pb5_en_low || !vbus_in_window || self.foc.error_bits != 0 {
+            self.hal.reset_running_shunt_probe();
+            self.foc.clear_pre_enable_step_anchor();
             self.hal.force_bridge_off_and_neutral_pwm(&mut self.io);
             let enc = enc_opt.unwrap_or(self.hal.last_encoder_15b);
             let ccr = self.foc.step_28k57_with_adc_sat(
@@ -165,6 +170,9 @@ impl<IO: ChipIo> FocFirmwareNode<IO> {
         }
 
         // One-time startup low-voltage d-axis shunt & winding resistance verification gate
+        if matches!(self.hal.shunt_probe, crate::hal::ShuntProbeStatus::Pending) {
+            self.foc.latch_pre_enable_step_anchor(step_total);
+        }
         if let Some(probe_res) = self.hal.step_startup_shunt_probe(
             &mut self.io,
             &self.foc.spec,
@@ -178,6 +186,7 @@ impl<IO: ChipIo> FocFirmwareNode<IO> {
                 Ok(ccr) => ccr,
                 Err(err_bit) => {
                     self.foc.error_bits |= err_bit;
+                    self.foc.clear_pre_enable_step_anchor();
                     self.hal.force_bridge_off_and_neutral_pwm(&mut self.io);
                     let ccr = self.foc.step_28k57_with_adc_sat(
                         false,
@@ -287,7 +296,7 @@ impl FocFirmwareNode<crate::pac::RealCh32v303Io> {
             let node = &mut *node_ptr;
             let ticks = node.isr_ticks;
             if let Some((frame_buf, total_len)) = node.rs485.drain_and_pop_next_frame(
-                &node.io,
+                &mut node.io,
                 &mut node.hal,
                 &mut node.foc,
                 ticks,
@@ -324,21 +333,16 @@ impl FocFirmwareNode<crate::pac::RealCh32v303Io> {
     }
 }
 
-#[cfg(test)]
-mod tests {
+#[cfg(not(target_arch = "riscv32"))]
+pub mod sim_rig {
     use super::*;
     use crate::cal_flash::*;
     use crate::pac::*;
-    use crate::protocol::*;
-    use core::f32::consts::PI;
     use k2foc_core::{
-        decode_frame_no_alloc, decode_trace_chunk_frame, encode_frame_no_alloc, StepperPlantTwin,
-        ELEC_RAD_PER_ENCODER_COUNT, FACTORY_CAL_FLASH_KEY, FUNC_TRACE_RING, MCU_SYSCLK_HZ,
-        NEUTRAL_DUTIES_4PWM, TIM1_PWM_ARR, TRACE_RING_CAPACITY, TRACE_SUB_ARM,
-        TRACE_SUB_READ_CHUNK, TRACE_SUB_STATUS,
+        encode_frame_no_alloc, StepperPlantTwin, ELEC_RAD_PER_ENCODER_COUNT, FACTORY_CAL_FLASH_KEY,
     };
 
-    fn stamp_sim_factory_flash(
+    pub fn stamp_sim_factory_flash(
         sim: &mut SimCh32v303Io,
         elec_offset_counts: f32,
         phase_invert: bool,
@@ -389,6 +393,210 @@ mod tests {
             CAL_OFF_FLASH_CHECKSUM_U16,
             csum,
         );
+    }
+
+    /// True MMIO-register-coupled Digital Twin (`FocFirmwareNode<SimCh32v303Io>` <-> `StepperPlantTwin`)
+    /// with zero shortcuts: reads `TIM1_CH1..4CVR`, `TIM1_BDTR.MOE`, `TIM1_CTLR1.CEN`, and `PB9`
+    /// from `SimCh32v303Io`, quantizes ADCs + `MT6826S`, and drives `PB8`/`PB4` (`EXTI8` + `TIM3`).
+    pub struct SimFocHardwareRig {
+        pub node: FocFirmwareNode<SimCh32v303Io>,
+        pub plant: StepperPlantTwin,
+        pub is_nozzle_64b_bridge: bool,
+        pub substep_accum: f32,
+        pub last_dir_pb8_high: bool,
+    }
+
+    impl SimFocHardwareRig {
+        #[allow(clippy::too_many_arguments)]
+        pub fn new_from_k2plus_cal(
+            fw_variant: BoardVariant,
+            fw_tag: [u8; 12],
+            flash_offset_counts: f32,
+            flash_phase_inv: bool,
+            flash_r_shunt: f32,
+            flash_motion_dir: f32,
+            uuid: [u8; 8],
+            plant_spec: BoardSpec,
+            true_offset_counts: f32,
+            true_phase_inv: bool,
+            load_inertia: f32,
+            is_nozzle_64b_bridge: bool,
+        ) -> Self {
+            Self::new_with_sim_io(
+                SimCh32v303Io::new(),
+                fw_variant,
+                fw_tag,
+                flash_offset_counts,
+                flash_phase_inv,
+                flash_r_shunt,
+                flash_motion_dir,
+                uuid,
+                plant_spec,
+                true_offset_counts,
+                true_phase_inv,
+                load_inertia,
+                is_nozzle_64b_bridge,
+            )
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub fn new_with_sim_io(
+            mut sim: SimCh32v303Io,
+            fw_variant: BoardVariant,
+            fw_tag: [u8; 12],
+            flash_offset_counts: f32,
+            flash_phase_inv: bool,
+            flash_r_shunt: f32,
+            flash_motion_dir: f32,
+            uuid: [u8; 8],
+            plant_spec: BoardSpec,
+            true_offset_counts: f32,
+            true_phase_inv: bool,
+            load_inertia: f32,
+            is_nozzle_64b_bridge: bool,
+        ) -> Self {
+            let mut plant = StepperPlantTwin::new(
+                plant_spec,
+                true_offset_counts * ELEC_RAD_PER_ENCODER_COUNT,
+                true_phase_inv,
+                load_inertia,
+            );
+            plant.adc_offset_a_lsb = 2031.0;
+            plant.adc_offset_b_lsb = 2064.0;
+            sim.adc1_idatar1 = 2031;
+            sim.adc2_idatar1 = 2064;
+            sim.encoder_15b = BoardSpec::mech_rad_to_encoder_15b(plant.theta_mech_rad);
+
+            stamp_sim_factory_flash(
+                &mut sim,
+                flash_offset_counts,
+                flash_phase_inv,
+                flash_r_shunt,
+                uuid,
+            );
+            sim.flash_cal_2c00[CAL_OFF_MOTION_DIR_F32 as usize..CAL_OFF_MOTION_DIR_F32 as usize + 4]
+                .copy_from_slice(&flash_motion_dir.to_le_bytes());
+            let csum = compute_cal_page_halfword_checksum(&sim);
+            sim.flash_cal_2c00
+                [CAL_OFF_FLASH_CHECKSUM_U16 as usize..CAL_OFF_FLASH_CHECKSUM_U16 as usize + 2]
+                .copy_from_slice(&csum.to_le_bytes());
+
+            // Default `PB8` (`DIR`) HIGH matching `GPIO_MODE_IPU` pull-up idle state
+            sim.set_step_dir_pins(false, true);
+            let mut node = FocFirmwareNode::new_const(sim, fw_variant, fw_tag);
+            node.boot_init();
+            Self {
+                node,
+                plant,
+                is_nozzle_64b_bridge,
+                substep_accum: 0.0,
+                last_dir_pb8_high: true,
+            }
+        }
+
+        pub fn sync_analog_and_encoder_mmio(&mut self) {
+            let (_, _, _, _, raw_a, raw_b) = self.plant.sample_sensors_with_raw(&self.node.foc.spec);
+            self.node.io.encoder_15b =
+                BoardSpec::mech_rad_to_encoder_15b(self.plant.theta_mech_rad);
+            self.node.io.adc1_idatar1 = raw_a as u32;
+            self.node.io.adc2_idatar1 = raw_b as u32;
+            let raw_vbus = ((self.plant.vbus_v / 11.234) * (4096.0 / 3.3) + 0.5)
+                .clamp(0.0, 4095.0) as u32;
+            let vsense_mv = 1430.0 - 4.3 * (self.plant.mcu_temp_c - 25.0);
+            let raw_temp = (vsense_mv * (4096.0 / 3300.0) + 0.5).clamp(0.0, 4095.0) as u32;
+            self.node.io.adc2_rdatar = raw_vbus;
+            self.node.io.adc1_rdatar = raw_temp;
+        }
+
+        #[inline]
+        pub fn inject_explicit_step_pulse(&mut self, dir_pb8_high: bool) {
+            if dir_pb8_high != self.last_dir_pb8_high {
+                self.last_dir_pb8_high = dir_pb8_high;
+                self.node.io.set_step_dir_pins(false, dir_pb8_high);
+                self.node.on_dir_exti8_irq();
+            }
+            if (self.node.io.tim3_ctlr1 & TIM_CTLR1_CEN) != 0 {
+                if (self.node.io.tim3_ctlr1 & TIM_CTLR1_DIR_DOWN) != 0 {
+                    self.node.io.tim3_cnt = (self.node.io.tim3_cnt.wrapping_sub(1)) & 0xFFFF;
+                } else {
+                    self.node.io.tim3_cnt = (self.node.io.tim3_cnt.wrapping_add(1)) & 0xFFFF;
+                }
+            }
+        }
+
+        pub fn step_35us_no_speed_gen(&mut self) {
+            let cycles_per_tick = 5_040u64; // 144 MHz / 28,571.429 Hz
+            self.node.io.stk_cycles = self.node.io.stk_cycles.wrapping_add(cycles_per_tick);
+
+            let mmio_ccr = [
+                self.node.io.tim1_ccr[0] as u16,
+                self.node.io.tim1_ccr[1] as u16,
+                self.node.io.tim1_ccr[2] as u16,
+                self.node.io.tim1_ccr[3] as u16,
+            ];
+            let bridge_live = (self.node.io.tim1_bdtr & TIM_BDTR_MOE) != 0
+                && (self.node.io.tim1_ctlr1 & TIM_CTLR1_CEN) != 0
+                && self.node.io.pb9_bridge_gate_high();
+            self.plant.advance_pwm_period(mmio_ccr, bridge_live);
+            self.sync_analog_and_encoder_mmio();
+            let _ = self.node.on_tim1_up_foc_isr_28k57();
+        }
+
+        pub fn step_35us_at_cmd_speed(&mut self, omega_cmd_rad_s: f32) {
+            let steps_per_rad = (k2foc_core::STEP_PULSES_PER_REV as f32) / core::f32::consts::TAU;
+            let d_steps_f = omega_cmd_rad_s * k2foc_core::INNER_LOOP_DT_S * steps_per_rad;
+            self.substep_accum += d_steps_f;
+
+            while self.substep_accum >= 1.0 || self.substep_accum <= -1.0 {
+                let want_pb8_high = if self.substep_accum >= 1.0 {
+                    self.substep_accum -= 1.0;
+                    true
+                } else {
+                    self.substep_accum += 1.0;
+                    false
+                };
+                self.inject_explicit_step_pulse(want_pb8_high);
+            }
+            self.step_35us_no_speed_gen();
+        }
+
+        pub fn transact_rs485_raw(&mut self, addr: u8, payload: &[u8]) -> ([u8; 512], usize) {
+            let mut wire = [0u8; 104];
+            let n = encode_frame_no_alloc(addr, payload, &mut wire).expect("encode req");
+            if self.is_nozzle_64b_bridge {
+                assert!(n <= 64, "nozzle_mcu TX wire {n} B exceeds 64 B cap");
+            }
+            self.node.io.push_rs485_rx_bytes(&wire[..n]);
+            self.node.poll_background_rs485();
+            let (tx, tn) = self.node.io.take_tx_bytes();
+            assert!(!self.node.io.pa0_was_high_during_tx && !self.node.io.pa0_rs485_de_high());
+            if self.is_nozzle_64b_bridge {
+                assert!(tn <= 64, "nozzle_mcu RX reply {tn} B exceeds 64 B cap");
+            }
+            (tx, tn)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    pub use super::sim_rig::{stamp_sim_factory_flash, SimFocHardwareRig};
+    use crate::pac::*;
+    use crate::protocol::*;
+    use core::f32::consts::PI;
+    use k2foc_core::{
+        decode_frame_no_alloc, decode_trace_chunk_frame, encode_frame_no_alloc, StepperPlantTwin,
+        ELEC_RAD_PER_ENCODER_COUNT, FUNC_TRACE_RING, MCU_SYSCLK_HZ,
+        NEUTRAL_DUTIES_4PWM, TIM1_PWM_ARR, TRACE_RING_CAPACITY, TRACE_SUB_ARM,
+        TRACE_SUB_READ_CHUNK, TRACE_SUB_STATUS,
+    };
+
+    impl SimFocHardwareRig {
+        fn transact_rs485(&mut self, addr: u8, payload: &[u8]) -> std::vec::Vec<u8> {
+            let (tx, tn) = self.transact_rs485_raw(addr, payload);
+            tx[..tn].to_vec()
+        }
     }
 
     fn send_req(node: &mut FocFirmwareNode<SimCh32v303Io>, addr: u8, payload: &[u8]) -> std::vec::Vec<u8> {
@@ -692,154 +900,6 @@ mod tests {
         // Even if a stray `TIM1_UP` fires before silicon reset completes, `dfu_reset_pending` keeps `PB9 = LOW`!
         let _ = node.on_tim1_up_foc_isr_28k57();
         assert!(!node.io.pb9_bridge_gate_high());
-    }
-
-    /// True MMIO-register-coupled Digital Twin (`FocFirmwareNode<SimCh32v303Io>` <-> `StepperPlantTwin`)
-    /// with zero shortcuts:
-    /// - Reads `TIM1_CH1..4CVR`, `TIM1_BDTR.MOE`, `TIM1_CTLR1.CEN`, and `PB9` directly from `SimCh32v303Io`,
-    /// - Quantizes `Ia`, `Ib` (with `b_sign = -1` when `true_phase_invert` and realistic non-2048 offsets
-    ///   `2031`/`2064` calibrated at `boot_init()`), plus dynamic `Vbus` (`ADC2_RDATAR`) & `Temp` (`ADC1_RDATAR`),
-    /// - Drives `PB8` (`DIR` -> `EXTI8` ISR) and `PB4` (`STEP` -> `TIM3` up/down counter with `u16` wrap)!
-    struct SimFocHardwareRig {
-        node: FocFirmwareNode<SimCh32v303Io>,
-        plant: StepperPlantTwin,
-        is_nozzle_64b_bridge: bool,
-        substep_accum: f32,
-        last_dir_pb8_high: bool,
-    }
-
-    impl SimFocHardwareRig {
-        fn new_from_k2plus_cal(
-            fw_variant: BoardVariant,
-            fw_tag: [u8; 12],
-            flash_offset_counts: f32,
-            flash_phase_inv: bool,
-            flash_r_shunt: f32,
-            flash_motion_dir: f32,
-            uuid: [u8; 8],
-            plant_spec: BoardSpec,
-            true_offset_counts: f32,
-            true_phase_inv: bool,
-            load_inertia: f32,
-            is_nozzle_64b_bridge: bool,
-        ) -> Self {
-            let mut sim = SimCh32v303Io::new();
-            let mut plant = StepperPlantTwin::new(
-                plant_spec,
-                true_offset_counts * ELEC_RAD_PER_ENCODER_COUNT,
-                true_phase_inv,
-                load_inertia,
-            );
-            plant.adc_offset_a_lsb = 2031.0;
-            plant.adc_offset_b_lsb = 2064.0;
-            sim.adc1_idatar1 = 2031;
-            sim.adc2_idatar1 = 2064;
-            sim.encoder_15b = BoardSpec::mech_rad_to_encoder_15b(plant.theta_mech_rad);
-
-            stamp_sim_factory_flash(
-                &mut sim,
-                flash_offset_counts,
-                flash_phase_inv,
-                flash_r_shunt,
-                uuid,
-            );
-            sim.flash_cal_2c00[CAL_OFF_MOTION_DIR_F32 as usize..CAL_OFF_MOTION_DIR_F32 as usize + 4]
-                .copy_from_slice(&flash_motion_dir.to_le_bytes());
-            let csum = compute_cal_page_halfword_checksum(&sim);
-            sim.flash_cal_2c00
-                [CAL_OFF_FLASH_CHECKSUM_U16 as usize..CAL_OFF_FLASH_CHECKSUM_U16 as usize + 2]
-                .copy_from_slice(&csum.to_le_bytes());
-
-            // Default `PB8` (`DIR`) HIGH matching `GPIO_MODE_IPU` pull-up idle state
-            sim.set_step_dir_pins(false, true);
-            let mut node = FocFirmwareNode::new_const(sim, fw_variant, fw_tag);
-            node.boot_init();
-            Self {
-                node,
-                plant,
-                is_nozzle_64b_bridge,
-                substep_accum: 0.0,
-                last_dir_pb8_high: true,
-            }
-        }
-
-        fn sync_analog_and_encoder_mmio(&mut self) {
-            let (_, _, _, _, raw_a, raw_b) = self.plant.sample_sensors_with_raw(&self.node.foc.spec);
-            self.node.io.encoder_15b =
-                BoardSpec::mech_rad_to_encoder_15b(self.plant.theta_mech_rad);
-            self.node.io.adc1_idatar1 = raw_a as u32;
-            self.node.io.adc2_idatar1 = raw_b as u32;
-            // `Vbus` (`PA1`, `11.234x` divider) & internal `TempSensor` (`IN16`, `1430 mV @ 25 C, -4.3 mV/C`)
-            let raw_vbus = ((self.plant.vbus_v / 11.234) * (4096.0 / 3.3) + 0.5)
-                .clamp(0.0, 4095.0) as u32;
-            let vsense_mv = 1430.0 - 4.3 * (self.plant.mcu_temp_c - 25.0);
-            let raw_temp = (vsense_mv * (4096.0 / 3300.0) + 0.5).clamp(0.0, 4095.0) as u32;
-            self.node.io.adc2_rdatar = raw_vbus;
-            self.node.io.adc1_rdatar = raw_temp;
-        }
-
-        /// Advance one `35.0 us` (`28.571 kHz`) cycle using ONLY MMIO registers and hardware `PB8`/`PB4` pulses!
-        fn step_35us_at_cmd_speed(&mut self, omega_cmd_rad_s: f32) {
-            let cycles_per_tick = 5_040u64; // 144 MHz / 28,571.429 Hz
-            self.node.io.stk_cycles = self.node.io.stk_cycles.wrapping_add(cycles_per_tick);
-
-            // Drive physical `PB8` (`DIR`) + `EXTI8` ISR and `PB4` (`STEP`) -> `TIM3->CNT` up/down counter!
-            let steps_per_rad = (k2foc_core::STEP_PULSES_PER_REV as f32) / core::f32::consts::TAU;
-            let d_steps_f = omega_cmd_rad_s * k2foc_core::INNER_LOOP_DT_S * steps_per_rad;
-            self.substep_accum += d_steps_f;
-
-            while self.substep_accum >= 1.0 || self.substep_accum <= -1.0 {
-                let want_pb8_high = if self.substep_accum >= 1.0 {
-                    self.substep_accum -= 1.0;
-                    true
-                } else {
-                    self.substep_accum += 1.0;
-                    false
-                };
-                if want_pb8_high != self.last_dir_pb8_high {
-                    self.last_dir_pb8_high = want_pb8_high;
-                    self.node.io.set_step_dir_pins(false, want_pb8_high);
-                    self.node.on_dir_exti8_irq();
-                }
-                if (self.node.io.tim3_ctlr1 & TIM_CTLR1_CEN) != 0 {
-                    if (self.node.io.tim3_ctlr1 & TIM_CTLR1_DIR_DOWN) != 0 {
-                        self.node.io.tim3_cnt = (self.node.io.tim3_cnt.wrapping_sub(1)) & 0xFFFF;
-                    } else {
-                        self.node.io.tim3_cnt = (self.node.io.tim3_cnt.wrapping_add(1)) & 0xFFFF;
-                    }
-                }
-            }
-
-            // Integrate plant from true MMIO `TIM1_CH1..4CVR` + `MOE` + `CEN` + `PB9`!
-            let mmio_ccr = [
-                self.node.io.tim1_ccr[0] as u16,
-                self.node.io.tim1_ccr[1] as u16,
-                self.node.io.tim1_ccr[2] as u16,
-                self.node.io.tim1_ccr[3] as u16,
-            ];
-            let bridge_live = (self.node.io.tim1_bdtr & TIM_BDTR_MOE) != 0
-                && (self.node.io.tim1_ctlr1 & TIM_CTLR1_CEN) != 0
-                && self.node.io.pb9_bridge_gate_high();
-            self.plant.advance_pwm_period(mmio_ccr, bridge_live);
-            self.sync_analog_and_encoder_mmio();
-            let _ = self.node.on_tim1_up_foc_isr_28k57();
-        }
-
-        fn transact_rs485(&mut self, addr: u8, payload: &[u8]) -> std::vec::Vec<u8> {
-            let mut wire = [0u8; 104];
-            let n = encode_frame_no_alloc(addr, payload, &mut wire).expect("encode req");
-            if self.is_nozzle_64b_bridge {
-                assert!(n <= 64, "nozzle_mcu TX wire {n} B exceeds 64 B cap");
-            }
-            self.node.io.push_rs485_rx_bytes(&wire[..n]);
-            self.node.poll_background_rs485();
-            let (tx, tn) = self.node.io.take_tx_bytes();
-            assert!(!self.node.io.pa0_was_high_during_tx && !self.node.io.pa0_rs485_de_high());
-            if self.is_nozzle_64b_bridge {
-                assert!(tn <= 64, "nozzle_mcu RX reply {tn} B exceeds 64 B cap");
-            }
-            tx[..tn].to_vec()
-        }
     }
 
     #[test]
@@ -1325,6 +1385,249 @@ mod tests {
         assert!(
             (0..32768).contains(&enc_pos_i32),
             "0x08 ch 0x10 must encode i32 15-bit encoder counts, got {enc_pos_i32}"
+        );
+    }
+
+    #[test]
+    fn sil_dirty_bootloader_200m_steps_gravity_z_probation_early_steps_sweep_and_023_jam() {
+        // 1. Dirty RS485 bootloader handoff: PLL locked on HSI/2, dirty PFIC, ADC EOC latency,
+        //    sticky USART3 FE, RX loopback echo trap when RE=1, and IWDG PVU|RVU busy countdown!
+        let mut dirty_rig = SimFocHardwareRig::new_with_sim_io(
+            SimCh32v303Io::dirty_bootloader_preset(),
+            BoardVariant::Nema17Axis023,
+            *b"k2foc_03_023",
+            296.36,
+            false,
+            0.05,
+            1.0,
+            [0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0x01],
+            BoardSpec::NEMA17_AXIS_023,
+            296.36,
+            false,
+            1.2e-5,
+            false,
+        );
+        // Never leave `APB2` GPIO reset bits set, reach 144 MHz HSE*12, clear PFIC, avoid dual trigger
+        assert_eq!(dirty_rig.node.io.rcc_cfgr0 & (RCC_CFGR0_PLLSRC_HSE | RCC_CFGR0_PLLMUL12 | RCC_CFGR0_SW_MASK),
+            RCC_CFGR0_PLLSRC_HSE | RCC_CFGR0_PLLMUL12 | RCC_CFGR0_SW_PLL);
+        assert_eq!(dirty_rig.node.io.rcc_apb2prstr, 0);
+        assert!(!dirty_rig.node.io.adc2_dual_trigger_violation);
+        assert_eq!(
+            dirty_rig.node.io.pfic_ienr2,
+            (1u32 << (IRQN_EXTI9_5 - 32)) | (1u32 << (IRQN_TIM1_UP - 32))
+        );
+        assert!(dirty_rig.node.hal.cached_vbus_v > 20.0);
+        assert_eq!(dirty_rig.node.io.usart3_statr & USART_STATR_ERR_MASK, 0);
+
+        // Wake & confirm loopback echo suppression leaves RX DMA clean on reply
+        assert!(dirty_rig.transact_rs485(0xFE, &[0x00, FUNC_RS485_ADDR, 0x01]).is_empty());
+        let addr = dirty_rig.node.rs485.rs485_addr;
+        for _ in 0..260 {
+            dirty_rig.step_35us_at_cmd_speed(0.0);
+        }
+        let ver_rep = dirty_rig.transact_rs485(addr, &[0x00, FUNC_VERSION]);
+        assert_eq!(decode_frame_no_alloc(&ver_rep).unwrap().3, b"k2foc_03_023");
+        dirty_rig.node.poll_background_rs485();
+        assert_eq!(dirty_rig.node.rs485.rx_frames_ok, 2); // No self-echo loop!
+
+        // 2. 200,000,000-step (`1.2e9` print ticks) f32 mantissa soak: forward + reverse 6,400 steps!
+        dirty_rig.node.io.set_pb5_enable_active_low(true);
+        for _ in 0..265 {
+            dirty_rig.step_35us_at_cmd_speed(0.0);
+        }
+        dirty_rig.node.foc.step_28k57(false, dirty_rig.node.io.encoder_15b, 0.0, 0.0, 24.5, 35.0, 200_000_000, None);
+        dirty_rig.node.hal.tim3_step_total = 200_000_000;
+        for _ in 0..800 {
+            dirty_rig.step_35us_at_cmd_speed(20.0);
+        }
+        for _ in 0..800 {
+            dirty_rig.step_35us_at_cmd_speed(-20.0);
+        }
+        for _ in 0..1_500 {
+            dirty_rig.step_35us_at_cmd_speed(0.0);
+        }
+        assert_eq!(dirty_rig.node.foc.error_bits, 0);
+        let err_200m = k2foc_core::wrap_angle_pi_f32(
+            dirty_rig.node.foc.pos_ref_rad - dirty_rig.node.foc.pos_fdb_unwrapped_rad,
+        );
+        assert!(err_200m.abs() < 0.015, "200M-step residual error {err_200m:.5} too high");
+
+        // 3. Gravity-assisted Dual-Z downward move during `probation_active` graduates cleanly,
+        //    whereas 180-deg inverted electrical phase STILL trips `ERR_BIT_PHASE_RUNAWAY`!
+        let mut z_rig = SimFocHardwareRig::new_from_k2plus_cal(
+            BoardVariant::Nema17Axis023,
+            *b"k2foc_03_023",
+            100.0,
+            false,
+            0.05,
+            1.0,
+            [3; 8],
+            BoardSpec::NEMA17_AXIS_023,
+            100.0,
+            false,
+            1.5e-5,
+            false,
+        );
+        z_rig.plant.external_load_torque_nm = -0.06; // Gravity assists downward motion
+        z_rig.node.io.set_pb5_enable_active_low(true);
+        for _ in 0..270 {
+            z_rig.step_35us_at_cmd_speed(0.0);
+        }
+        for _ in 0..6_000 {
+            z_rig.step_35us_at_cmd_speed(15.0);
+        }
+        assert_eq!(z_rig.node.foc.error_bits, 0);
+        assert!(!z_rig.node.foc.probation_active);
+
+        let mut bad_phase = SimFocHardwareRig::new_from_k2plus_cal(
+            BoardVariant::Nema17Axis023,
+            *b"k2foc_03_023",
+            100.0,
+            false,
+            0.05,
+            1.0,
+            [4; 8],
+            BoardSpec::NEMA17_AXIS_023,
+            427.68, // 180 electrical deg off!
+            false,
+            1.2e-5,
+            false,
+        );
+        bad_phase.node.io.set_pb5_enable_active_low(true);
+        for _ in 0..3_000 {
+            bad_phase.step_35us_at_cmd_speed(18.0);
+        }
+        assert_ne!(
+            bad_phase.node.foc.error_bits & k2foc_core::ERR_BIT_PHASE_RUNAWAY,
+            0
+        );
+
+        // 4. Early steps arriving during the 9 ms shunt probe are preserved & mid-probe PB5 glitch resets cleanly
+        let mut early_rig = SimFocHardwareRig::new_from_k2plus_cal(
+            BoardVariant::Nema17Axis023,
+            *b"k2foc_03_023",
+            150.0,
+            false,
+            0.05,
+            1.0,
+            [5; 8],
+            BoardSpec::NEMA17_AXIS_023,
+            150.0,
+            false,
+            1.2e-5,
+            false,
+        );
+        let th_start = early_rig.plant.theta_mech_rad;
+        early_rig.node.io.set_pb5_enable_active_low(true);
+        for k in 0..256u16 {
+            if k >= 20 && k < 260 && (k % 10) == 0 {
+                early_rig.inject_explicit_step_pulse(true); // 24 early positive steps!
+            }
+            early_rig.step_35us_no_speed_gen();
+        }
+        assert_eq!(early_rig.node.hal.shunt_probe, crate::hal::ShuntProbeStatus::Passed);
+        for _ in 0..2_000 {
+            early_rig.step_35us_no_speed_gen();
+        }
+        let expected_disp = 24.0 * (core::f32::consts::TAU / (k2foc_core::STEP_PULSES_PER_REV as f32));
+        let actual_disp = early_rig.plant.theta_mech_rad - th_start;
+        assert!((actual_disp - expected_disp).abs() < 0.01, "early steps lost: {actual_disp} vs {expected_disp}");
+
+        let mut glitch_rig = SimFocHardwareRig::new_from_k2plus_cal(
+            BoardVariant::Nema17Axis023,
+            *b"k2foc_03_023",
+            150.0,
+            false,
+            0.05,
+            1.0,
+            [6; 8],
+            BoardSpec::NEMA17_AXIS_023,
+            150.0,
+            false,
+            1.2e-5,
+            false,
+        );
+        glitch_rig.node.io.set_pb5_enable_active_low(true);
+        for _ in 0..100 {
+            glitch_rig.step_35us_no_speed_gen();
+        }
+        assert!(matches!(glitch_rig.node.hal.shunt_probe, crate::hal::ShuntProbeStatus::Running { .. }));
+        glitch_rig.node.io.set_pb5_enable_active_low(false);
+        glitch_rig.step_35us_no_speed_gen();
+        assert_eq!(glitch_rig.node.hal.shunt_probe, crate::hal::ShuntProbeStatus::Pending);
+        glitch_rig.node.io.set_pb5_enable_active_low(true);
+        for _ in 0..270 {
+            glitch_rig.step_35us_no_speed_gen();
+        }
+        assert_eq!(glitch_rig.node.hal.shunt_probe, crate::hal::ShuntProbeStatus::Passed);
+
+        // 5. 35 us-quantized speed sweep (`5, 50, 200, 500, 800 mm/s` -> `0.785 .. 125.66 rad/s` on 40mm/rev)
+        for &mm_s in &[5.0_f32, 50.0, 200.0, 500.0, 800.0] {
+            let omega = (mm_s / 40.0) * core::f32::consts::TAU;
+            for k in 0..400u16 {
+                let ramp = (k as f32 + 1.0) / 400.0;
+                early_rig.step_35us_at_cmd_speed(omega * ramp);
+            }
+            for _ in 0..800 {
+                early_rig.step_35us_at_cmd_speed(omega);
+            }
+            for k in 0..400u16 {
+                let ramp = 1.0 - (k as f32 + 1.0) / 400.0;
+                early_rig.step_35us_at_cmd_speed(omega * ramp);
+            }
+            for _ in 0..400 {
+                early_rig.step_35us_at_cmd_speed(0.0);
+            }
+            assert_eq!(early_rig.node.foc.error_bits, 0, "faulted at {mm_s} mm/s");
+        }
+        // Negative-step TIM3 DIR_DOWN edge on `sim_rig::inject_explicit_step_pulse(false)`
+        early_rig.inject_explicit_step_pulse(false);
+        early_rig.step_35us_no_speed_gen();
+
+        // 6. 023 sustained > 1.65 A ADC-clipped jam trips `ERR_BIT_CONT_OVERCURRENT`!
+        let mut jam_rig = SimFocHardwareRig::new_from_k2plus_cal(
+            BoardVariant::Nema17Axis023,
+            *b"k2foc_03_023",
+            150.0,
+            false,
+            0.05,
+            1.0,
+            [7; 8],
+            BoardSpec::NEMA17_AXIS_023,
+            150.0,
+            false,
+            1.2e-5,
+            false,
+        );
+        jam_rig.node.io.set_pb5_enable_active_low(true);
+        for _ in 0..270 {
+            jam_rig.step_35us_at_cmd_speed(0.0);
+        }
+        for _ in 0..3_000 {
+            jam_rig.step_35us_at_cmd_speed(15.0);
+        }
+        jam_rig.node.foc.spec.track_err_limit_rad = 999.0; // Isolate thermal OC path
+        jam_rig.node.foc.spec.cont_oc_trip_s = 0.25;
+        jam_rig.plant.bumper_stop_rad = Some(jam_rig.plant.theta_mech_rad + 0.002);
+        for _ in 0..16_000 {
+            jam_rig.step_35us_at_cmd_speed(20.0);
+            if (jam_rig.node.foc.error_bits & k2foc_core::ERR_BIT_CONT_OVERCURRENT) != 0 {
+                break;
+            }
+        }
+        assert!(
+            jam_rig.plant.theta_mech_rad > 0.0,
+            "jammed rotor must stay pinned at bumper without reverse runaway (th={:.3}, wm={:.2})",
+            jam_rig.plant.theta_mech_rad,
+            jam_rig.plant.omega_mech_rad_s
+        );
+        assert_ne!(
+            jam_rig.node.foc.error_bits & k2foc_core::ERR_BIT_CONT_OVERCURRENT,
+            0,
+            "expected sustained >1.65A ADC-clipped jam to trip CONT_OVERCURRENT (error_bits={:#x}, th={:.3}, wm={:.2})",
+            jam_rig.node.foc.error_bits,
+            jam_rig.plant.theta_mech_rad,
+            jam_rig.plant.omega_mech_rad_s
         );
     }
 }

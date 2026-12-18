@@ -152,6 +152,19 @@ class TestK2FocImageAndVerifier(unittest.TestCase):
   [ 3] .data             PROGBITS        20002000 002000 0013f8 00  WA  0   0  8
   [ 4] .bss              NOBITS          200033f8 0033f8 000000 00  WA  0   0  4
 """
+        fake_disasm = """00003220 <_k2foc_reset>:
+    3220: csrci mstatus, 8
+    3224: lui t0, 0x40011
+    3228: addi t0, t0, -1024
+    322c: li t1, 512
+    3230: sw t1, 20(t0)
+    3234: lui t0, 0x3
+    3238: addi t0, t0, 580
+    323c: jr t0
+    3240: auipc sp, 0x1ffff
+00003280 <_k2foc_default_irq>:
+    3280: j 0x3290 <_k2foc_fault_trap>
+"""
         with tempfile.TemporaryDirectory() as td:
             td_p = Path(td)
             elf_p = td_p / "fw.elf"
@@ -160,6 +173,8 @@ class TestK2FocImageAndVerifier(unittest.TestCase):
             bin_p.write_bytes(stamped)
 
             def fake_run(cmd):
+                if "llvm-objdump" in cmd[0]:
+                    return fake_disasm
                 if "-h" in cmd:
                     return fake_hdr
                 return fake_secs
@@ -173,7 +188,11 @@ class TestK2FocImageAndVerifier(unittest.TestCase):
             # Corrupt SRAM address into `0x20001EC0` bootloader magic zone -> must fail!
             bad_secs = fake_secs.replace("20002000", "20001e00")
             with mock.patch.object(
-                verifier, "run", side_effect=lambda cmd: fake_hdr if "-h" in cmd else bad_secs
+                verifier,
+                "run",
+                side_effect=lambda cmd: fake_disasm
+                if "llvm-objdump" in cmd[0]
+                else (fake_hdr if "-h" in cmd else bad_secs),
             ):
                 with contextlib.redirect_stderr(io.StringIO()):
                     self.assertEqual(verifier.verify_pair(elf_p, bin_p, "k2foc_03_023"), 1)
@@ -200,7 +219,11 @@ class TestK2FocImageAndVerifier(unittest.TestCase):
             bad_bin_p = td_p / "bad.bin"
             bad_bin_p.write_bytes(bytes(corrupt_bin))
             with mock.patch.object(
-                verifier, "run", side_effect=lambda cmd: bad_hdr if "-h" in cmd else bad_all_secs
+                verifier,
+                "run",
+                side_effect=lambda cmd: fake_disasm
+                if "llvm-objdump" in cmd[0]
+                else (bad_hdr if "-h" in cmd else bad_all_secs),
             ):
                 with contextlib.redirect_stderr(io.StringIO()):
                     self.assertEqual(verifier.verify_pair(elf_p, bad_bin_p, "k2foc_03_023"), 1)
@@ -214,7 +237,11 @@ class TestK2FocImageAndVerifier(unittest.TestCase):
             # SRAM above 0x2000_5000 ceiling, bad CLI arg count, and subprocess error exit
             over_20k_secs = fake_secs.replace("20002000 002000 0013f8", "20004800 002000 001000")
             with mock.patch.object(
-                verifier, "run", side_effect=lambda cmd: fake_hdr if "-h" in cmd else over_20k_secs
+                verifier,
+                "run",
+                side_effect=lambda cmd: fake_disasm
+                if "llvm-objdump" in cmd[0]
+                else (fake_hdr if "-h" in cmd else over_20k_secs),
             ):
                 with contextlib.redirect_stderr(io.StringIO()):
                     self.assertEqual(verifier.verify_pair(elf_p, bin_p, "k2foc_03_023"), 1)
@@ -295,6 +322,28 @@ class TestK2FocImageAndVerifier(unittest.TestCase):
                     k2foc_image.main(["bench-dfu-plan", str(p22), "--expected-variant", "023"]),
                     1,
                 )
+
+    def test_verify_ch32v303_fw_disassembly_audits(self):
+        verifier = _load_module("verify_ch32v303_fw", "nix/verify-ch32v303-fw.py")
+        clean = """00003220 <_k2foc_reset>:
+    3220: lui t0, 0x3
+    3224: addi t0, t0, 560
+    3228: jr t0
+    322c: auipc sp, 0x1ffff
+00003280 <_k2foc_default_irq>:
+    3280: j 0x3290 <_k2foc_fault_trap>
+00003300 <_k2foc_tim1_up_trampoline>:
+    3300: addi sp, sp, -160
+00003400 <_k2foc_rust_tim1_up_isr>:
+    3400: addi sp, sp, -256
+"""
+        self.assertEqual(verifier.audit_disassembly(clean), [])
+        self.assertTrue(verifier.audit_disassembly(clean + "    3404: fadd.d fa0, fa1, fa2\n"))
+        self.assertTrue(verifier.audit_disassembly(clean + "    3404: lui a0, 0x40022\n"))
+        self.assertTrue(verifier.audit_disassembly(clean.replace("jr t0", "auipc t1, 0\n    jr t0")))
+        self.assertTrue(verifier.audit_disassembly(clean.replace("-256", "-1200")))
+        self.assertTrue(verifier.audit_disassembly(clean.replace("-160", "-1000").replace("-256", "-1100")))
+        self.assertTrue(verifier.audit_disassembly(clean.replace("j 0x3290 <_k2foc_fault_trap>", "mret")))
 
 
 if __name__ == "__main__":

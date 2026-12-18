@@ -63,7 +63,7 @@ impl Ch32FocHal {
             adc_offset_cal_ok: true,
             motion_dir_inverted: false,
             last_encoder_15b: 0,
-            cached_vbus_v: 24.5,
+            cached_vbus_v: 0.0,
             cached_mcu_temp_c: 35.0,
             last_tim3_cnt_u16: 0,
             tim3_step_total: 0,
@@ -88,11 +88,29 @@ impl Ch32FocHal {
         self.init_clocks_144mhz(io);
         self.init_gpios_boot_safe(io);
         self.init_stk_144mhz(io);
-        self.init_tim1_center_4pwm_neutral(io);
         self.init_dual_adc_and_calibrate_zero(io);
         self.init_spi1_9mhz_mt6826s(io);
         self.init_tim3_step_and_exti8_dir(io);
         self.init_usart3_circular_dma_rs485(io);
+
+        // Wait (bounded) for the initial regular ADC1 (Temp) + ADC2 (Vbus) conversion pair BEFORE
+        // starting `TIM1` (`28.571 kHz` ISR) and `PFIC` interrupts so `cached_vbus_v` never uses a dummy seed!
+        let mut eoc_guard = 4_096u32;
+        while ((io.read_u32(ADC1_BASE + ADC_STATR_OFF) & ADC_STATR_EOC) == 0
+            || (io.read_u32(ADC2_BASE + ADC_STATR_OFF) & ADC_STATR_EOC) == 0)
+            && eoc_guard > 0
+        {
+            eoc_guard -= 1;
+        }
+        self.poll_slow_adc_vbus_and_temp(io);
+        if let Some(enc) = self.read_mt6826s_15b(io) {
+            self.last_encoder_15b = enc;
+        }
+
+        // Clear stale injected EOC flags before `TIM1_TRGO` starts firing, then start `TIM1` and wipe/re-arm PFIC.
+        io.write_u32(ADC1_BASE + ADC_STATR_OFF, !ADC_STATR_JEOC);
+        io.write_u32(ADC2_BASE + ADC_STATR_OFF, !ADC_STATR_JEOC);
+        self.init_tim1_center_4pwm_neutral(io);
         self.init_pfic_interrupts(io);
 
         // Fail-safe boot guard: keep `0x2000_1EC0 = 0x8567` (`ENTER_DFU`) and arm hardware `IWDG`
@@ -103,20 +121,40 @@ impl Ch32FocHal {
         self.tx_frames_ok = 0;
         io.write_u16(BOOTLOADER_MAGIC_SRAM_ADDR, BOOTLOADER_MAGIC_ENTER_DFU);
         self.arm_boot_watchdog_2s(io);
-
-        // Prime initial Vbus, die temp, and encoder snapshot before first ISR tick
-        self.poll_slow_adc_vbus_and_temp(io);
-        if let Some(enc) = self.read_mt6826s_15b(io) {
-            self.last_encoder_15b = enc;
-        }
     }
 
     fn init_clocks_144mhz<IO: ChipIo>(&self, io: &mut IO) {
         // Note: `CH32V303` executes from internal zero-wait code Flash (`0x0000_3000`);
         // stock `SystemInit` (`0x03598`) never writes `0x4002_2000`.
-        let ctlr = io.read_u32(RCC_BASE + RCC_CTLR_OFF) | RCC_CTLR_HSION | RCC_CTLR_HSEON;
-        io.write_u32(RCC_BASE + RCC_CTLR_OFF, ctlr);
+        // 1. Switch safely back to 8 MHz HSI before touching PLL multiplier/source (bootloader
+        //    may have left PLLON=1, while CH32V303 ignores writes to PLLSRC/PLLMUL when PLLON=1).
+        let ctlr_hsi = io.read_u32(RCC_BASE + RCC_CTLR_OFF) | RCC_CTLR_HSION;
+        io.write_u32(RCC_BASE + RCC_CTLR_OFF, ctlr_hsi);
         let mut guard = 65_535u32;
+        while (io.read_u32(RCC_BASE + RCC_CTLR_OFF) & RCC_CTLR_HSIRDY) == 0 && guard > 0 {
+            guard -= 1;
+        }
+        let cfgr0_hsi = io.read_u32(RCC_BASE + RCC_CFGR0_OFF) & !RCC_CFGR0_SW_MASK;
+        io.write_u32(RCC_BASE + RCC_CFGR0_OFF, cfgr0_hsi | RCC_CFGR0_SW_HSI);
+        guard = 65_535;
+        while (io.read_u32(RCC_BASE + RCC_CFGR0_OFF) & RCC_CFGR0_SWS_MASK) != RCC_CFGR0_SWS_HSI
+            && guard > 0
+        {
+            guard -= 1;
+        }
+        io.write_u32(
+            RCC_BASE + RCC_CTLR_OFF,
+            io.read_u32(RCC_BASE + RCC_CTLR_OFF) & !RCC_CTLR_PLLON,
+        );
+        guard = 65_535;
+        while (io.read_u32(RCC_BASE + RCC_CTLR_OFF) & RCC_CTLR_PLLRDY) != 0 && guard > 0 {
+            guard -= 1;
+        }
+
+        // 2. Enable 12 MHz HSE, configure 144 MHz PLL tree, wait for PLLRDY, switch SYSCLK to PLL
+        let ctlr = io.read_u32(RCC_BASE + RCC_CTLR_OFF) | RCC_CTLR_HSEON;
+        io.write_u32(RCC_BASE + RCC_CTLR_OFF, ctlr);
+        guard = 65_535;
         while (io.read_u32(RCC_BASE + RCC_CTLR_OFF) & RCC_CTLR_HSERDY) == 0 && guard > 0 {
             guard -= 1;
         }
@@ -144,7 +182,7 @@ impl Ch32FocHal {
             guard -= 1;
         }
 
-        // Enable peripheral clocks
+        // 3. Enable peripheral clocks and pulse reset ONLY on non-GPIO peripherals (never reset IOPA/IOPB!)
         io.write_u32(RCC_BASE + RCC_AHBPCENR_OFF, RCC_AHB_DMA1EN);
         io.write_u32(
             RCC_BASE + RCC_APB2PCENR_OFF,
@@ -162,6 +200,10 @@ impl Ch32FocHal {
             RCC_BASE + RCC_APB1PCENR_OFF,
             RCC_APB1_TIM3EN | RCC_APB1_USART3EN,
         );
+        io.write_u32(RCC_BASE + RCC_APB2PRSTR_OFF, RCC_APB2_NON_GPIO_RESET_MASK);
+        io.write_u32(RCC_BASE + RCC_APB2PRSTR_OFF, 0);
+        io.write_u32(RCC_BASE + RCC_APB1PRSTR_OFF, RCC_APB1_PERIPH_RESET_MASK);
+        io.write_u32(RCC_BASE + RCC_APB1PRSTR_OFF, 0);
     }
 
     fn init_gpios_boot_safe<IO: ChipIo>(&self, io: &mut IO) {
@@ -228,6 +270,10 @@ impl Ch32FocHal {
     }
 
     fn init_stk_144mhz<IO: ChipIo>(&self, io: &mut IO) {
+        io.write_u32(STK_BASE + STK_CTLR_OFF, 0);
+        io.write_u32(STK_BASE + STK_SR_OFF, 0);
+        io.write_u32(STK_BASE + STK_CNTL_OFF, 0);
+        io.write_u32(STK_BASE + STK_CNTH_OFF, 0);
         io.write_u32(STK_BASE + STK_CTLR_OFF, STK_CTLR_STE_HCLK);
     }
 
@@ -294,10 +340,7 @@ impl Ch32FocHal {
                 0
             };
             io.write_u32(base + ADC_CTLR2_OFF, ADC_CTLR2_ADON | extra);
-            #[cfg(target_arch = "riscv32")]
-            for _ in 0..600u32 {
-                core::hint::spin_loop(); // >= 3 us t_STAB before RSTCAL
-            }
+            io.delay_cycles(720); // >= 5 us t_STAB @ 144 MHz before RSTCAL
             io.write_u32(
                 base + ADC_CTLR2_OFF,
                 ADC_CTLR2_ADON | ADC_CTLR2_RSTCAL | extra,
@@ -367,7 +410,8 @@ impl Ch32FocHal {
         self.adc_ia_zero_lsb = if bounds_ok { avg_a } else { 2048.0 };
         self.adc_ib_zero_lsb = if bounds_ok { avg_b } else { 2048.0 };
 
-        // Switch ADC1 injected trigger to hardware `TIM1_TRGO` (`JEXTSEL = 000`) and kick regular Vbus/Temp
+        // Switch master ADC1 injected trigger to hardware `TIM1_TRGO` (`JEXTSEL = 000`) and keep
+        // slave ADC2 on `JEXTSEL_SW` (`JEXTTRIG=0`) so `TIM1_TRGO` never double-triggers slave `ADC2`.
         io.write_u32(
             ADC1_BASE + ADC_CTLR2_OFF,
             ADC_CTLR2_ADON
@@ -380,7 +424,7 @@ impl Ch32FocHal {
         io.write_u32(
             ADC2_BASE + ADC_CTLR2_OFF,
             ADC_CTLR2_ADON
-                | ADC_CTLR2_JEXTTRIG
+                | ADC_CTLR2_JEXTSEL_SW
                 | ADC_CTLR2_EXTTRIG
                 | ADC_CTLR2_EXTSEL_SW
                 | ADC_CTLR2_SWSTART,
@@ -428,6 +472,7 @@ impl Ch32FocHal {
     fn init_usart3_circular_dma_rs485<IO: ChipIo>(&mut self, io: &mut IO) {
         io.write_u32(GPIOA_BASE + GPIO_BCR_OFF, 1 << 0); // PA0 MT6826S MTP = strictly LOW
         io.write_u32(USART3_BASE + USART_CTLR1_OFF, 0);
+        io.usart3_clear_error_flags();
         io.write_u32(USART3_BASE + USART_BRR_OFF, USART3_BRR_230400_AT_72MHZ);
         io.bind_rx_dma_ring();
         self.rx_dma_read_idx = 0;
@@ -439,6 +484,16 @@ impl Ch32FocHal {
     }
 
     fn init_pfic_interrupts<IO: ChipIo>(&self, io: &mut IO) {
+        // Clear any leftover bootloader interrupts and pending flags across all 128 PFIC lines first.
+        io.write_u32(PFIC_BASE + PFIC_IRER1_OFF, u32::MAX);
+        io.write_u32(PFIC_BASE + PFIC_IRER2_OFF, u32::MAX);
+        io.write_u32(PFIC_BASE + PFIC_IRER3_OFF, u32::MAX);
+        io.write_u32(PFIC_BASE + PFIC_IRER4_OFF, u32::MAX);
+        io.write_u32(PFIC_BASE + PFIC_IPRR1_OFF, u32::MAX);
+        io.write_u32(PFIC_BASE + PFIC_IPRR2_OFF, u32::MAX);
+        io.write_u32(PFIC_BASE + PFIC_IPRR3_OFF, u32::MAX);
+        io.write_u32(PFIC_BASE + PFIC_IPRR4_OFF, u32::MAX);
+
         // Give `EXTI9_5` (`DIR` edge) highest preemption priority `0x00` (`0` jitter direction flip)
         // and `TIM1_UP` (`28.571 kHz` FOC ISR) priority `0x20`.
         io.write_u8(PFIC_BASE + PFIC_IPRIOR_OFF + (IRQN_EXTI9_5 as u32), 0x00);
@@ -606,7 +661,7 @@ impl Ch32FocHal {
         io.write_u32(
             ADC2_BASE + ADC_CTLR2_OFF,
             ADC_CTLR2_ADON
-                | ADC_CTLR2_JEXTTRIG
+                | ADC_CTLR2_JEXTSEL_SW
                 | ADC_CTLR2_EXTTRIG
                 | ADC_CTLR2_EXTSEL_SW
                 | ADC_CTLR2_SWSTART,
@@ -750,20 +805,31 @@ impl Ch32FocHal {
         }
     }
 
+    /// Abort an interrupted `Running` startup shunt probe back to `Pending` without discarding a
+    /// `Passed` or `Faulted` latch (e.g. if `PB5` disables or `Vbus` leaves window mid-probe).
+    #[inline]
+    pub fn reset_running_shunt_probe(&mut self) {
+        if matches!(self.shunt_probe, ShuntProbeStatus::Running { .. }) {
+            self.shunt_probe = ShuntProbeStatus::Pending;
+            self.shunt_probe_id_accum = 0.0;
+        }
+    }
+
     /// Drain newly received bytes from the `256`-byte hardware circular `DMA1_Channel3` (`USART3_RX`)
     /// ring without EVER disabling or reloading `DMA1_Channel3`.
     ///
-    /// Returns `(bytes_drained, had_uart_error)`. Note: `USART3_DATAR` is only read manually when
-    /// `ORE` (`bit 3`) is set, so the CPU never steals an active `RXNE` byte out from under `DMA1_CH3`.
+    /// Returns `(bytes_drained, had_uart_error)`. Clears `ORE` or sticky `FE`/`NE`/`PE` (when
+    /// `RXNE == 0`) via `io.usart3_clear_error_flags()`, so the CPU never steals an active `RXNE`
+    /// byte out from under `DMA1_CH3`.
     pub fn drain_rs485_circular_rx<IO: ChipIo, F: FnMut(u8)>(
         &mut self,
-        io: &IO,
+        io: &mut IO,
         mut on_byte: F,
     ) -> (usize, bool) {
         let statr = io.read_u32(USART3_BASE + USART_STATR_OFF);
         let had_err = (statr & USART_STATR_ERR_MASK) != 0;
-        if (statr & USART_STATR_ORE) != 0 {
-            let _ = io.read_u32(USART3_BASE + USART_DATAR_OFF);
+        if had_err {
+            io.usart3_clear_error_flags();
         }
         let cntr = io.read_u32(DMA1_CH3_BASE + DMA_CNTR_OFF);
         let write_idx = (256u32.wrapping_sub(cntr) & 0xFF) as u8;
@@ -786,10 +852,7 @@ impl Ch32FocHal {
         if wire.is_empty() {
             return false;
         }
-        #[cfg(target_arch = "riscv32")]
-        for _ in 0..4_500u32 {
-            core::hint::spin_loop(); // ~60 us RX->TX turnaround for nozzle_mcu software DE
-        }
+        io.delay_cycles(8_640); // 60 us RX->TX turnaround at 144 MHz STK for nozzle_mcu software DE
         io.write_u32(GPIOA_BASE + GPIO_BCR_OFF, 1 << 0); // Ensure PA0 stays strictly LOW
         let saved_ctlr1 = io.read_u32(USART3_BASE + USART_CTLR1_OFF);
         io.write_u32(USART3_BASE + USART_CTLR1_OFF, saved_ctlr1 & !USART_CTLR1_RE);
@@ -805,10 +868,8 @@ impl Ch32FocHal {
         if ok && !io.usart3_wait_tc() {
             ok = false;
         }
-        #[cfg(target_arch = "riscv32")]
-        for _ in 0..800u32 {
-            core::hint::spin_loop();
-        }
+        io.delay_cycles(3_600); // 25 us bus release guard at 144 MHz STK
+        io.usart3_clear_error_flags();
         let post_statr = io.read_u32(USART3_BASE + USART_STATR_OFF);
         if (post_statr & (USART_STATR_RXNE | USART_STATR_ORE)) != 0 {
             let _ = io.read_u32(USART3_BASE + USART_DATAR_OFF);
@@ -986,7 +1047,9 @@ mod tests {
 
         // `USART3_STATR_ORE` clear path + TX byte / TC failure branches
         io2.usart3_statr |= USART_STATR_ORE | USART_STATR_RXNE;
-        let (_, had_err) = hal2.drain_rs485_circular_rx(&io2, |_| {});
+        io2.push_rs485_rx_bytes(&[0xF7]);
+        let (drained, had_err) = hal2.drain_rs485_circular_rx(&mut io2, |_| {});
+        assert_eq!(drained, 1);
         assert!(had_err);
         io2.usart3_tx_fail = true;
         assert!(!hal2.transmit_rs485_frame(&mut io2, &[0xF7, 0x81]));
@@ -1012,5 +1075,89 @@ mod tests {
         hal2.confirm_normal_app_boot(&mut io2);
         assert_eq!(io2.iwdg_reload_count, reloads_before);
         assert_eq!(io2.bootloader_magic_sram, BOOTLOADER_MAGIC_ENTER_DFU);
+    }
+
+    #[test]
+    fn hal_clock_adc_iwdg_timeouts_fail_safe_uvlo_and_probe_reset() {
+        // Wrapper forcing `RCC` ready/switch timeouts, `ADC` calibration/EOC timeouts, and `IWDG` busy timeout
+        struct TimeoutIo(SimCh32v303Io);
+        impl ChipIo for TimeoutIo {
+            fn read_u32(&self, addr: u32) -> u32 {
+                match addr {
+                    a if a == RCC_BASE + RCC_CTLR_OFF => RCC_CTLR_PLLRDY, // Stuck: HSIRDY=0, PLLRDY=1, HSERDY=0!
+                    a if a == RCC_BASE + RCC_CFGR0_OFF => 0x04,           // SWS=01 (never HSI and never PLL!)
+                    a if a == ADC1_BASE + ADC_STATR_OFF || a == ADC2_BASE + ADC_STATR_OFF => 0,
+                    a if a == ADC1_BASE + ADC_CTLR2_OFF || a == ADC2_BASE + ADC_CTLR2_OFF => {
+                        ADC_CTLR2_RSTCAL | ADC_CTLR2_CAL
+                    }
+                    a if a == IWDG_BASE + IWDG_STATR_OFF => IWDG_STATR_PVU_RVU,
+                    _ => self.0.read_u32(addr),
+                }
+            }
+            fn write_u32(&mut self, addr: u32, val: u32) {
+                self.0.write_u32(addr, val);
+            }
+            fn read_u16(&self, addr: u32) -> u16 {
+                self.0.read_u16(addr)
+            }
+            fn write_u16(&mut self, addr: u32, val: u16) {
+                self.0.write_u16(addr, val);
+            }
+            fn read_u8(&self, addr: u32) -> u8 {
+                self.0.read_u8(addr)
+            }
+            fn write_u8(&mut self, addr: u32, val: u8) {
+                self.0.write_u8(addr, val);
+            }
+            fn read_rx_dma_byte(&self, idx: u8) -> u8 {
+                self.0.read_rx_dma_byte(idx)
+            }
+            fn bind_rx_dma_ring(&mut self) {
+                self.0.bind_rx_dma_ring();
+            }
+            fn spi1_transfer4(&mut self, tx: [u8; 4]) -> Option<[u8; 4]> {
+                self.0.spi1_transfer4(tx)
+            }
+            fn usart3_tx_byte(&mut self, byte: u8) -> bool {
+                self.0.usart3_tx_byte(byte)
+            }
+            fn usart3_wait_tc(&self) -> bool {
+                self.0.usart3_wait_tc()
+            }
+            fn delay_cycles(&mut self, cycles: u32) {
+                self.0.delay_cycles(cycles);
+            }
+            fn usart3_clear_error_flags(&mut self) {
+                self.0.usart3_clear_error_flags();
+            }
+        }
+
+        let mut tio = TimeoutIo(SimCh32v303Io::new());
+        tio.0.encoder_timeout = true;
+        let mut th = Ch32FocHal::new();
+        th.init_hardware(&mut tio, 1.0);
+        // Fail-safe UVLO: when initial regular `ADC2` `EOC` never sets, `cached_vbus_v` stays `0.0`!
+        assert_eq!(th.cached_vbus_v, 0.0);
+        assert!(!th.adc_offset_cal_ok);
+
+        // `reset_running_shunt_probe` resets `Running` back to `Pending` without disturbing `Passed`
+        let spec = BoardSpec::NEMA17_AXIS_023;
+        let _ = th.step_startup_shunt_probe(&mut tio.0, &spec, 0.0, false, Some(0), 0.1, 0.0);
+        assert!(matches!(th.shunt_probe, ShuntProbeStatus::Running { .. }));
+        th.reset_running_shunt_probe();
+        assert_eq!(th.shunt_probe, ShuntProbeStatus::Pending);
+        th.shunt_probe = ShuntProbeStatus::Passed;
+        th.reset_running_shunt_probe();
+        assert_eq!(th.shunt_probe, ShuntProbeStatus::Passed);
+
+        let _ = tio.read_u16(BOOTLOADER_MAGIC_SRAM_ADDR);
+        let _ = tio.read_u8(FACTORY_IDENTITY_FLASH_ADDR);
+        let _ = tio.read_rx_dma_byte(0);
+        let _ = tio.spi1_transfer4([0x30, 0x03, 0, 0]);
+        let _ = tio.usart3_tx_byte(0xF7);
+        let _ = tio.usart3_wait_tc();
+
+        th.enter_factory_rs485_bootloader(&mut tio);
+        assert!(th.dfu_reset_pending);
     }
 }

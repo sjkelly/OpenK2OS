@@ -75,6 +75,9 @@ pub struct LoadedCalibration {
     pub motion_dir: f32,
     pub stored_r_shunt_ohm: f32,
     pub stored_amp_gain_v_v: f32,
+    pub raw_flash_key: u16,
+    pub expected_csum: u16,
+    pub actual_csum: u16,
     pub dev_uuid: [u8; 8],
 }
 
@@ -153,6 +156,9 @@ pub fn load_factory_calibration<IO: ChipIo>(io: &IO, spec: &BoardSpec) -> Loaded
             motion_dir: 1.0,
             stored_r_shunt_ohm: spec.r_shunt_ohm,
             stored_amp_gain_v_v: spec.amp_gain_v_v,
+            raw_flash_key: key,
+            expected_csum: 0,
+            actual_csum: 0,
             dev_uuid,
         };
     }
@@ -206,6 +212,9 @@ pub fn load_factory_calibration<IO: ChipIo>(io: &IO, spec: &BoardSpec) -> Loaded
         motion_dir,
         stored_r_shunt_ohm: stored_shunt,
         stored_amp_gain_v_v: stored_gain,
+        raw_flash_key: key,
+        expected_csum,
+        actual_csum,
         dev_uuid,
     }
 }

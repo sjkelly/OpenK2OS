@@ -1,6 +1,7 @@
 pub mod arc_swap;
 pub mod bus;
 pub mod client;
+pub mod dfu;
 pub mod monitor;
 pub mod proto;
 pub mod serial;
@@ -170,6 +171,11 @@ USAGE:
   k2busd ctl [--socket /var/run/k2busd.sock] temps [x|y|z|z1|addr...]
   k2busd ctl [--socket /var/run/k2busd.sock] param read <motor|addr> <id> [--type TYPE]
   k2busd ctl [--socket /var/run/k2busd.sock] param write <motor|addr> <id> <val> [--type TYPE]
+  k2busd dfu inspect <bin> [--expected-variant 023|022]
+  k2busd dfu probe-023 [--serial /dev/ttyS5] [--baud 230400] [--addr 0x81] [--dfu-addr 0x85] [--enter-boot]
+  k2busd dfu flash-023 <bin> [--serial /dev/ttyS5] [--addr 0x81] [--dfu-addr 0x85] [--chunk-size 48] [--enter-boot] [--dry-run | --execute]
+  k2busd dfu probe-022 [--serial /dev/ttyS3] [--baud 115200] [--no-enter-transparent]
+  k2busd dfu flash-022 <bin> [--serial /dev/ttyS3] [--baud 115200] [--no-enter-transparent] [--dry-run | --execute]
 
 XFER OPTIONS:
   --read-len N       Maximum reply frame length (default: 64)
@@ -214,6 +220,25 @@ pub fn cli_main_args(raw_args: Vec<String>) -> i32 {
             return 1;
         }
         return 0;
+    }
+
+    if args.first().map(|s| s.as_str()) == Some("dfu") {
+        match dfu::run_dfu_cli(&args[1..]) {
+            Ok(resp) => {
+                match serde_json::to_string(&resp) {
+                    Ok(s) => println!("{s}"),
+                    Err(e) => {
+                        eprintln!("k2busd dfu: {e}");
+                        return 1;
+                    }
+                }
+                return 0;
+            }
+            Err(e) => {
+                eprintln!("k2busd dfu: {e}");
+                return 1;
+            }
+        }
     }
 
     let daemon_args = if args.first().map(|s| s.as_str()) == Some("serve") {

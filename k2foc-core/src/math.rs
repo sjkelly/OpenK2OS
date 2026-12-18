@@ -87,7 +87,7 @@ pub fn wrap_angle_2pi_f32(angle_rad: f32) -> f32 {
     let mut r = ((angle_rad - qf * TAU_HI) - qf * TAU_LO) - qf * TAU_ERR;
     if r < 0.0 {
         r += TAU;
-        if r < 0.0 {
+        if r < 0.0 || r >= TAU {
             r = 0.0;
         }
     } else if r >= TAU {
@@ -166,5 +166,24 @@ mod tests {
         assert_eq!(wrap_angle_2pi_f32(f32::INFINITY), 0.0);
         assert!((0.0..TAU).contains(&wrap_angle_2pi_f32(1.0e9)));
         assert!((0.0..TAU).contains(&wrap_angle_2pi_f32(-1.0e9)));
+        // Sweep negative subnormals and large multi-turn boundaries triggering `r >= TAU` / clamp
+        assert!((0.0..TAU).contains(&wrap_angle_2pi_f32(-1.0e-12)));
+        for m in [10_000.0_f32, 50_000.0_f32, 100_000.0_f32] {
+            for delta in [-1.0e-2_f32, -1.0e-3, -1.0e-4, -1.0e-5, 0.0, 1.0e-4] {
+                let x = m * TAU + delta;
+                assert!((0.0..TAU).contains(&wrap_angle_2pi_f32(x)));
+                assert!((0.0..TAU).contains(&wrap_angle_2pi_f32(-x)));
+            }
+        }
+        // Extreme `> 1e6` negative & positive modulo boundary check
+        for n in 0..64u32 {
+            let x = -1.0e7_f32 - (n as f32) * (TAU * 0.25);
+            assert!((0.0..TAU).contains(&wrap_angle_2pi_f32(x)));
+            let x_ulp = -((10_000_000.0_f32 / TAU).round() * TAU) - (n as f32) * 1.0e-4;
+            assert!((0.0..TAU).contains(&wrap_angle_2pi_f32(x_ulp)));
+        }
+        let max_below_tau = f32::from_bits(TAU.to_bits() - 1);
+        assert!((0.0..TAU).contains(&wrap_angle_2pi_f32(-1.0e-9)));
+        assert!((0.0..TAU).contains(&wrap_angle_2pi_f32(max_below_tau + 100.0 * TAU)));
     }
 }

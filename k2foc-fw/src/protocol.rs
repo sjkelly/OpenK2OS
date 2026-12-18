@@ -6,15 +6,15 @@
 //! `512`-sample SRAM burst readout.
 
 use k2foc_core::{
-    abs_f32, clamp_f32, crc8_maxim07, encode_frame_no_alloc, max_f32, min_f32, wrap_angle_2pi_f32,
+    abs_f32, clamp_f32, crc8_maxim07, encode_frame_no_alloc, max_f32, wrap_angle_2pi_f32,
     BoardSpec, FocController, StallPinMode, FRAME_HEAD, FUNC_TRACE_RING, PERMANENT_BOOT_ERROR_MASK,
     STEP_PULSES_PER_REV, TRACE_SUB_ARM, TRACE_SUB_READ_CHUNK, TRACE_SUB_STATUS,
     WARN_BIT_COMM_ERROR,
 };
 
 use crate::cal_flash::LoadedCalibration;
-use crate::hal::Ch32FocHal;
-use crate::pac::ChipIo;
+use crate::hal::{Ch32FocHal, ShuntProbeStatus};
+use crate::pac::{ChipIo, BOOTLOADER_MAGIC_NORMAL_APP, BOOTLOADER_MAGIC_SRAM_ADDR};
 
 pub const FUNC_CONTROL: u8 = 0x05;
 pub const FUNC_SYS_PARAM: u8 = 0x06;
@@ -116,6 +116,7 @@ impl StagedRamParams {
 
     pub fn from_controller(foc: &FocController) -> Self {
         let s = &foc.spec;
+        let b0_base = s.ke_v_s_rad / max_f32(s.rotor_inertia_kg_m2, 1.0e-7);
         Self {
             pos_kp: foc.pos_kp,
             spd_kp: foc.spd_kp,
@@ -123,21 +124,21 @@ impl StagedRamParams {
             spd_kc: foc.spd_kc,
             cur_kp: foc.cur_kp,
             cur_ki: foc.cur_ki,
-            cur_kc: 0.5,
+            cur_kc: foc.cur_kc,
             en_ffd_idiq: foc.en_ffd_idiq,
             en_ffd_uduq: foc.en_ffd_uduq,
-            leso_b0k: s.default_leso_b0k,
+            leso_b0k: foc.leso.b0_rad_s2_per_a / max_f32(b0_base, 1.0),
             leso_z3k: foc.leso.z3_comp_gain,
-            leso_wp: s.default_leso_wp,
+            leso_wp: foc.leso.wp_rad_s,
             leso_ws: foc.leso.ws_rad_s,
             leso_wd: foc.leso.wd_rad_s,
             fwc_enabled: s.fwc_enabled,
-            fwc_i_max_a: s.i_peak_limit_a,
+            fwc_i_max_a: foc.fwc_i_max_a,
             fwc_wm_base_rad_s: s.fwc_wm_base_rad_s,
             stall_mode: foc.stall_mode,
             stall_cur_a: foc.stall_current_a,
             stall_pos_err_rad: foc.stall_pos_err_rad,
-            protect_peak_cur_a: s.i_peak_limit_a,
+            protect_peak_cur_a: foc.protect_peak_cur_a,
             protect_cont_cur_a: s.i_cont_limit_a,
             protect_cont_time_s: s.cont_oc_trip_s,
             protect_overspeed_rad_s: s.overspeed_limit_rad_s,
@@ -146,45 +147,80 @@ impl StagedRamParams {
             protect_track_time_s: s.track_err_trip_s,
             protect_vbus_min_v: s.min_vbus_v,
             protect_mcu_temp_max_c: s.max_mcu_temp_c,
-            protect_cont_clear_time_s: 0.5,
+            protect_cont_clear_time_s: foc.cont_oc_clear_time_s,
             zazen_enabled: foc.zazen_enabled,
             zazen_trigger_time_s: s.zazen_trigger_s,
         }
     }
 
-    pub fn apply_to(&self, foc: &mut FocController) {
+    pub fn apply_to(&mut self, foc: &mut FocController) {
         foc.pos_kp = clamp_f32(self.pos_kp, 1.0, 1200.0);
+        self.pos_kp = foc.pos_kp;
         foc.spd_kp = clamp_f32(self.spd_kp, 0.001, 5.0);
+        self.spd_kp = foc.spd_kp;
         foc.spd_ki = clamp_f32(self.spd_ki, 0.0, 500.0);
+        self.spd_ki = foc.spd_ki;
         foc.spd_kc = clamp_f32(self.spd_kc, 0.0, 10.0);
+        self.spd_kc = foc.spd_kc;
         foc.cur_kp = clamp_f32(self.cur_kp, 0.05, 30.0);
+        self.cur_kp = foc.cur_kp;
         foc.cur_ki = clamp_f32(self.cur_ki, 0.0, 5000.0);
+        self.cur_ki = foc.cur_ki;
+        foc.cur_kc = clamp_f32(self.cur_kc, 0.0, 2.0);
+        self.cur_kc = foc.cur_kc;
         foc.en_ffd_idiq = self.en_ffd_idiq;
         foc.en_ffd_uduq = self.en_ffd_uduq;
         foc.zazen_enabled = self.zazen_enabled;
         foc.stall_mode = self.stall_mode;
+
+        // Apply `i_cont_limit_a` BEFORE `stall_current_a` so raising both in one batch takes effect!
+        foc.spec.i_cont_limit_a = clamp_f32(self.protect_cont_cur_a, 0.25, 4.5);
+        self.protect_cont_cur_a = foc.spec.i_cont_limit_a;
         foc.stall_current_a = clamp_f32(self.stall_cur_a, 0.10, foc.spec.i_cont_limit_a);
+        self.stall_cur_a = foc.stall_current_a;
         foc.stall_pos_err_rad = clamp_f32(self.stall_pos_err_rad, 0.001, 1.5);
+        self.stall_pos_err_rad = foc.stall_pos_err_rad;
 
         let b0_base = foc.spec.ke_v_s_rad / max_f32(foc.spec.rotor_inertia_kg_m2, 1.0e-7);
+        let b0k = clamp_f32(self.leso_b0k, 0.20, 5.0);
+        self.leso_b0k = b0k;
+        foc.leso.b0_rad_s2_per_a = b0_base * b0k;
+        foc.leso.wp_rad_s = clamp_f32(self.leso_wp, 50.0, 9000.0);
+        self.leso_wp = foc.leso.wp_rad_s;
         foc.leso.ws_rad_s = clamp_f32(self.leso_ws, 200.0, 9000.0);
+        self.leso_ws = foc.leso.ws_rad_s;
         foc.leso.wd_rad_s = clamp_f32(self.leso_wd, 10.0, 2500.0);
-        foc.leso.b0_rad_s2_per_a = b0_base * clamp_f32(self.leso_b0k, 0.20, 5.0);
+        self.leso_wd = foc.leso.wd_rad_s;
         foc.leso.z3_comp_gain = clamp_f32(self.leso_z3k, 0.0, 1.0);
+        self.leso_z3k = foc.leso.z3_comp_gain;
 
         foc.spec.fwc_enabled = self.fwc_enabled;
-        let peak_cap = min_f32(self.fwc_i_max_a, self.protect_peak_cur_a);
-        foc.spec.i_peak_limit_a = clamp_f32(peak_cap, 0.35, 6.0);
+        foc.fwc_i_max_a = clamp_f32(self.fwc_i_max_a, 0.35, 6.0);
+        self.fwc_i_max_a = foc.fwc_i_max_a;
+        foc.protect_peak_cur_a = clamp_f32(self.protect_peak_cur_a, 0.35, 6.0);
+        self.protect_peak_cur_a = foc.protect_peak_cur_a;
+        foc.spec.i_peak_limit_a = foc.protect_peak_cur_a;
         foc.spec.fwc_wm_base_rad_s = clamp_f32(self.fwc_wm_base_rad_s, 30.0, 350.0);
-        foc.spec.i_cont_limit_a = clamp_f32(self.protect_cont_cur_a, 0.25, 4.5);
+        self.fwc_wm_base_rad_s = foc.spec.fwc_wm_base_rad_s;
+
         foc.spec.cont_oc_trip_s = clamp_f32(self.protect_cont_time_s, 0.02, 30.0);
+        self.protect_cont_time_s = foc.spec.cont_oc_trip_s;
+        foc.cont_oc_clear_time_s = clamp_f32(self.protect_cont_clear_time_s, 0.05, 30.0);
+        self.protect_cont_clear_time_s = foc.cont_oc_clear_time_s;
         foc.spec.overspeed_limit_rad_s = clamp_f32(self.protect_overspeed_rad_s, 20.0, 500.0);
+        self.protect_overspeed_rad_s = foc.spec.overspeed_limit_rad_s;
         foc.spec.overspeed_trip_s = clamp_f32(self.protect_overspeed_time_s, 0.005, 5.0);
+        self.protect_overspeed_time_s = foc.spec.overspeed_trip_s;
         foc.spec.track_err_limit_rad = clamp_f32(self.protect_track_err_rad, 0.02, 1000.0);
+        self.protect_track_err_rad = foc.spec.track_err_limit_rad;
         foc.spec.track_err_trip_s = clamp_f32(self.protect_track_time_s, 0.002, 10.0);
+        self.protect_track_time_s = foc.spec.track_err_trip_s;
         foc.spec.zazen_trigger_s = clamp_f32(self.zazen_trigger_time_s, 0.05, 30.0);
+        self.zazen_trigger_time_s = foc.spec.zazen_trigger_s;
         foc.spec.min_vbus_v = clamp_f32(self.protect_vbus_min_v, 10.0, 30.0);
+        self.protect_vbus_min_v = foc.spec.min_vbus_v;
         foc.spec.max_mcu_temp_c = clamp_f32(self.protect_mcu_temp_max_c, 60.0, 130.0);
+        self.protect_mcu_temp_max_c = foc.spec.max_mcu_temp_c;
     }
 }
 
@@ -369,7 +405,7 @@ impl Rs485Server {
     /// resetting any truncated partial frame after `> 5.0 ms` (`143` `28.571 kHz` ticks) of bus silence.
     pub fn drain_and_pop_next_frame<IO: ChipIo>(
         &mut self,
-        io: &IO,
+        io: &mut IO,
         hal: &mut Ch32FocHal,
         foc: &mut FocController,
         now_isr_ticks: u32,
@@ -735,10 +771,66 @@ impl Rs485Server {
                 }
             }
 
-            FUNC_ERR_DETAIL | FUNC_CUT_DETAIL if !is_bcast => {
+            FUNC_ERR_DETAIL if !is_bcast => {
                 let e = foc.error_bits.to_le_bytes();
                 let iq = foc.iq_fdb_a.to_le_bytes();
-                let p = [st, func, e[0], e[1], e[2], e[3], iq[0], iq[1], iq[2], iq[3]];
+                let fkey = cal.raw_flash_key.to_le_bytes();
+                let exp_c = cal.expected_csum.to_le_bytes();
+                let act_c = cal.actual_csum.to_le_bytes();
+                let ia_z = (clamp_f32(hal.adc_ia_zero_lsb, 0.0, 65535.0) as u16).to_le_bytes();
+                let ib_z = (clamp_f32(hal.adc_ib_zero_lsb, 0.0, 65535.0) as u16).to_le_bytes();
+                let r_mohm = (clamp_f32(hal.measured_loop_r_ohm * 1000.0, 0.0, 65535.0) as u16)
+                    .to_le_bytes();
+                let vbus_mv =
+                    (clamp_f32(hal.cached_vbus_v * 1000.0, 0.0, 65535.0) as u16).to_le_bytes();
+                let probe_state = match hal.shunt_probe {
+                    ShuntProbeStatus::Pending => 0u8,
+                    ShuntProbeStatus::Running { .. } => 1u8,
+                    ShuntProbeStatus::Passed => 2u8,
+                    ShuntProbeStatus::Faulted(_) => 3u8,
+                };
+                let boot_ok = if io.read_u16(BOOTLOADER_MAGIC_SRAM_ADDR)
+                    == BOOTLOADER_MAGIC_NORMAL_APP
+                {
+                    1u8
+                } else {
+                    0u8
+                };
+                let p = [
+                    st,
+                    FUNC_ERR_DETAIL,
+                    e[0],
+                    e[1],
+                    e[2],
+                    e[3],
+                    iq[0],
+                    iq[1],
+                    iq[2],
+                    iq[3],
+                    fkey[0],
+                    fkey[1],
+                    exp_c[0],
+                    exp_c[1],
+                    act_c[0],
+                    act_c[1],
+                    ia_z[0],
+                    ia_z[1],
+                    ib_z[0],
+                    ib_z[1],
+                    r_mohm[0],
+                    r_mohm[1],
+                    vbus_mv[0],
+                    vbus_mv[1],
+                    probe_state,
+                    boot_ok,
+                ];
+                tx_len = encode_frame_no_alloc(self.rs485_addr, &p, tx_wire).unwrap_or(0);
+            }
+
+            FUNC_CUT_DETAIL if !is_bcast => {
+                let e = foc.error_bits.to_le_bytes();
+                let iq = foc.iq_fdb_a.to_le_bytes();
+                let p = [st, FUNC_CUT_DETAIL, e[0], e[1], e[2], e[3], iq[0], iq[1], iq[2], iq[3]];
                 tx_len = encode_frame_no_alloc(self.rs485_addr, &p, tx_wire).unwrap_or(0);
             }
 
@@ -1331,5 +1423,115 @@ mod tests {
         p_full.ingest_byte(0x11); // non-SOF byte ignored at len == 0
         assert_eq!(p_full.buffered_len(), 0);
         srv_022.poll(&mut io, &mut hal, &mut foc_022, &cal_022);
+
+        // 7. Clamp readback sync on `0x06`, decoupled `0x7B`/`0xB3`, `0x13` 26B diagnostics across
+        //    all `ShuntProbeStatus` variants + `boot_confirmed`, broadcast `0x06`, `consume_prefix` trailing
+        //    non-SOF byte, UART error + bad CRC warning bit, and `TRACE_SUB_READ_CHUNK` payload!
+        assert!(send_and_parse(
+            &mut srv_022,
+            &mut io,
+            &mut hal,
+            &mut foc_022,
+            &cal_022,
+            0xFE,
+            &[0x00, FUNC_SYS_PARAM, SYS_PARAM_WRITE, 0x46, 0x00, 0x70, 0x47, 0x46],
+        )
+        .is_none()); // broadcast write 3500.0 -> clamped to 1200.0 on apply!
+        assert!(send_and_parse(
+            &mut srv_022,
+            &mut io,
+            &mut hal,
+            &mut foc_022,
+            &cal_022,
+            0xFE,
+            &[0x00, FUNC_SYS_PARAM, SYS_PARAM_APPLY],
+        )
+        .is_none());
+        let (_, _, _, kp_rb, _) = send_and_parse(
+            &mut srv_022,
+            &mut io,
+            &mut hal,
+            &mut foc_022,
+            &cal_022,
+            0x81,
+            &[0x00, FUNC_SYS_PARAM, SYS_PARAM_READ, 0x46],
+        )
+        .unwrap();
+        assert!((f32::from_le_bytes(kp_rb[..4].try_into().unwrap()) - 1200.0).abs() < 1e-3);
+
+        // Decoupled `0x7B` (`fwc_i_max_a`) vs `0xB3` (`protect_peak_cur_a`), plus `0x77`/`0x69`/`0xE3`
+        let f7b = 2.1_f32.to_le_bytes();
+        let fb3 = 4.4_f32.to_le_bytes();
+        let _ = send_and_parse(&mut srv_022, &mut io, &mut hal, &mut foc_022, &cal_022, 0x81, &[0x00, FUNC_SYS_PARAM, SYS_PARAM_WRITE, 0x7B, f7b[0], f7b[1], f7b[2], f7b[3]]).unwrap();
+        let _ = send_and_parse(&mut srv_022, &mut io, &mut hal, &mut foc_022, &cal_022, 0x81, &[0x00, FUNC_SYS_PARAM, SYS_PARAM_WRITE, 0xB3, fb3[0], fb3[1], fb3[2], fb3[3]]).unwrap();
+        let _ = send_and_parse(&mut srv_022, &mut io, &mut hal, &mut foc_022, &cal_022, 0x81, &[0x00, FUNC_SYS_PARAM, SYS_PARAM_APPLY]).unwrap();
+        let (_, _, _, rb7b, _) = send_and_parse(&mut srv_022, &mut io, &mut hal, &mut foc_022, &cal_022, 0x81, &[0x00, FUNC_SYS_PARAM, SYS_PARAM_READ, 0x7B]).unwrap();
+        let (_, _, _, rbb3, _) = send_and_parse(&mut srv_022, &mut io, &mut hal, &mut foc_022, &cal_022, 0x81, &[0x00, FUNC_SYS_PARAM, SYS_PARAM_READ, 0xB3]).unwrap();
+        assert!((f32::from_le_bytes(rb7b[..4].try_into().unwrap()) - 2.1).abs() < 1e-4);
+        assert!((f32::from_le_bytes(rbb3[..4].try_into().unwrap()) - 4.4).abs() < 1e-4);
+        assert!(send_and_parse(&mut srv_022, &mut io, &mut hal, &mut foc_022, &cal_022, 0x81, &[0x00, FUNC_SYS_PARAM, 0x99]).is_none());
+
+        // `FUNC_ERR_DETAIL` (`0x13`) 26B payload across Pending(0)/Running(1)/Passed(2)/Faulted(3) & boot_confirmed=1
+        hal.confirm_normal_app_boot(&mut io);
+        for (probe, exp_state) in [
+            (ShuntProbeStatus::Pending, 0u8),
+            (ShuntProbeStatus::Running { tick: 12 }, 1u8),
+            (ShuntProbeStatus::Passed, 2u8),
+            (ShuntProbeStatus::Faulted(1), 3u8),
+        ] {
+            hal.shunt_probe = probe;
+            let (_, _, _, err_d, err_l) = send_and_parse(
+                &mut srv_022,
+                &mut io,
+                &mut hal,
+                &mut foc_022,
+                &cal_022,
+                0x81,
+                &[0x00, FUNC_ERR_DETAIL],
+            )
+            .unwrap();
+            assert_eq!(err_l, 24);
+            assert_eq!(err_d[22], exp_state);
+            assert_eq!(err_d[23], 1); // `BOOTLOADER_MAGIC_NORMAL_APP` confirmed
+        }
+
+        // Valid frame followed by non-SOF garbage exercises `consume_prefix` trailing resync
+        io.push_rs485_rx_bytes(&f1[..n1]);
+        io.push_rs485_rx_bytes(&[0x12, 0x34]);
+        srv_022.poll_at_tick(&mut io, &mut hal, &mut foc_022, &cal_022, 210);
+        let _ = io.take_tx_bytes();
+
+        // UART framing error + bad CRC frame sets `WARN_BIT_COMM_ERROR`
+        foc_022.warning_bits = 0;
+        io.usart3_statr |= crate::pac::USART_STATR_FE;
+        io.push_rs485_rx_bytes(&[0xF7, 0x81, 0x03, 0x00, FUNC_VERSION, 0xEE]);
+        srv_022.poll_at_tick(&mut io, &mut hal, &mut foc_022, &cal_022, 220);
+        assert_ne!(foc_022.warning_bits & WARN_BIT_COMM_ERROR, 0);
+
+        // `TRACE_SUB_STATUS` while triggered (not yet complete) & `TRACE_SUB_READ_CHUNK` valid chunk
+        foc_022.trace_ring.arm(1, false);
+        foc_022.trace_ring.push_outer_tick(true, k2foc_core::TraceSample8::default());
+        let (_, _, _, tr_mid, _) = send_and_parse(
+            &mut srv_022,
+            &mut io,
+            &mut hal,
+            &mut foc_022,
+            &cal_022,
+            0x81,
+            &[0x00, FUNC_TRACE_RING, TRACE_SUB_STATUS],
+        )
+        .unwrap();
+        assert_eq!(tr_mid[2] & 0x07, 0x03); // armed + triggered, not yet complete!
+        let (_, _, _, tr_chk, chk_l) = send_and_parse(
+            &mut srv_022,
+            &mut io,
+            &mut hal,
+            &mut foc_022,
+            &cal_022,
+            0x81,
+            &[0x00, FUNC_TRACE_RING, TRACE_SUB_READ_CHUNK, 0, 0, 1],
+        )
+        .unwrap();
+        assert!(chk_l >= 12 && tr_chk[0] == 0);
     }
 }

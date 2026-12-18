@@ -49,6 +49,160 @@ def parse_sections(sec_text: str) -> dict[str, tuple[int, int]]:
     return out
 
 
+_F64_INSN_RE = re.compile(
+    r"^\s*[0-9a-fA-F]+:\s*(?:fld|fsd|fadd\.d|fsub\.d|fmul\.d|fdiv\.d|fsqrt\.d|"
+    r"fmadd\.d|fmsub\.d|fnmadd\.d|fnmsub\.d|fcvt\.(?:d\.|[a-z0-9_]+\.d)|"
+    r"feq\.d|flt\.d|fle\.d|fsgnj[nx]?\.d|fmv\.d(?:\.x)?|fclass\.d)\b"
+)
+_FLASH_CTRL_RE = re.compile(r"\b0x40022(?:[0-9a-fA-F]*)?\b", re.IGNORECASE)
+_STACK_ALLOC_RE = re.compile(
+    r"\b(?:c\.addi16sp|addi)\s+(?:sp\s*,\s*)+(-?(?:0x[0-9a-fA-F]+|\d+))\b"
+)
+
+
+def _parse_int_imm(raw: str) -> int:
+    return int(raw, 0)
+
+
+def audit_disassembly(
+    disasm: str, vectors: tuple[int, ...] | None = None
+) -> list[str]:
+    """Verify QingKe V4F ELF disassembly invariants (no f64, no flash ctrl, ICode jump, stack, IRQ trap)."""
+    errors: list[str] = []
+    cur_func = "<unknown>"
+    funcs: dict[str, list[str]] = {}
+    func_stack_bytes: dict[str, int] = {}
+    insn_lines: list[tuple[int, str]] = []
+    insn_by_addr: dict[int, str] = {}
+    prev_was_auipc_sp = False
+    mret_addrs: list[int] = []
+
+    for line in disasm.splitlines():
+        sym_m = re.match(r"^[0-9a-fA-F]+\s+<([^>]+)>:\s*$", line)
+        if sym_m:
+            cur_func = sym_m.group(1)
+            funcs.setdefault(cur_func, [])
+            func_stack_bytes.setdefault(cur_func, 0)
+            prev_was_auipc_sp = False
+            continue
+
+        funcs.setdefault(cur_func, []).append(line)
+
+        addr_m = re.match(r"^\s*([0-9a-fA-F]+):\s*(.+)$", line)
+        if addr_m:
+            addr = int(addr_m.group(1), 16)
+            asm_body = addr_m.group(2).strip()
+            insn_lines.append((addr, asm_body))
+            insn_by_addr[addr] = asm_body
+            if re.match(r"^mret\b", asm_body):
+                mret_addrs.append(addr)
+
+        if _F64_INSN_RE.search(line):
+            errors.append(
+                f"Forbidden f64 double-precision instruction in {cur_func}: {line.strip()}"
+            )
+        if _FLASH_CTRL_RE.search(line):
+            errors.append(
+                f"Forbidden Flash-controller 0x4002_2xxx reference in {cur_func}: {line.strip()}"
+            )
+
+        sp_m = _STACK_ALLOC_RE.search(line)
+        if sp_m and not prev_was_auipc_sp:
+            imm = _parse_int_imm(sp_m.group(1))
+            if imm < 0:
+                func_stack_bytes[cur_func] = max(func_stack_bytes.get(cur_func, 0), -imm)
+
+        prev_was_auipc_sp = bool(
+            addr_m and re.match(r"^auipc\s+sp\s*,", addr_m.group(2).strip())
+        )
+
+    # Check single-function and combined ISR stack frame bounds
+    for fn_name, frame_b in func_stack_bytes.items():
+        if frame_b > 1024:
+            errors.append(f"Stack frame in {fn_name} ({frame_b} B) exceeds 1024 B budget")
+    if "_k2foc_tim1_up_trampoline" in func_stack_bytes or "_k2foc_exti9_5_trampoline" in func_stack_bytes:
+        tim1_stack = func_stack_bytes.get("_k2foc_tim1_up_trampoline", 0) + func_stack_bytes.get(
+            "_k2foc_rust_tim1_up_isr", 0
+        )
+        exti_stack = func_stack_bytes.get("_k2foc_exti9_5_trampoline", 0) + func_stack_bytes.get(
+            "_k2foc_rust_exti9_5_isr", 0
+        )
+        if max(tim1_stack, exti_stack) > 2048:
+            errors.append(
+                f"Combined ISR stack depth exceeds 2048 B (TIM1_UP={tim1_stack} B, EXTI9_5={exti_stack} B)"
+            )
+    elif max(func_stack_bytes.values(), default=0) > 1024:
+        errors.append("Stripped ELF function stack frame exceeds 1024 B")
+
+    # Verify `_k2foc_default_irq` never returns via bare `mret`
+    if "_k2foc_default_irq" in funcs:
+        for line in funcs["_k2foc_default_irq"]:
+            if re.search(r"^\s*[0-9a-fA-F]+:\s*mret\b", line):
+                errors.append("_k2foc_default_irq must jump to _k2foc_fault_trap instead of mret")
+                break
+    elif vectors is not None:
+        nmi_vec = vectors[2]
+        nmi_insn = insn_by_addr.get(nmi_vec, "")
+        if not nmi_insn or re.match(r"^mret\b", nmi_insn):
+            errors.append(
+                f"Default IRQ handler at NMI vector 0x{nmi_vec:08x} must trap instead of mret (got {nmi_insn!r})"
+            )
+        if len(mret_addrs) > 2:
+            errors.append(
+                f"Expected at most 2 mret instructions (EXTI9_5 + TIM1_UP), found {len(mret_addrs)}"
+            )
+
+    # Verify reset routine canonicalizes PC to 0x0000_3xxx before any `auipc` instruction
+    reset_lines: list[str] = []
+    if "_k2foc_reset" in funcs:
+        reset_lines = funcs["_k2foc_reset"]
+    else:
+        entry_insn = insn_by_addr.get(APP_ICODE_BASE, "")
+        j_m = re.search(r"\bj(?:al)?\s+(?:zero\s*,\s*)?(0x[0-9a-fA-F]+)", entry_insn)
+        if j_m:
+            reset_addr = int(j_m.group(1), 16)
+            idx = next((k for k, (a, _) in enumerate(insn_lines) if a == reset_addr), None)
+            if idx is not None:
+                reset_lines = [f"    {a:x}: {txt}" for a, txt in insn_lines[idx : idx + 24]]
+
+    if not reset_lines:
+        errors.append("Missing reset sequence (<_k2foc_reset> / .init entry target) in disassembly")
+    else:
+        regs: dict[str, int] = {}
+        canonical_jump_seen = False
+        saw_auipc_before_jump = False
+        for line in reset_lines:
+            if not canonical_jump_seen and re.search(r"^\s*[0-9a-fA-F]+:\s*auipc\b", line):
+                saw_auipc_before_jump = True
+                break
+            lui_m = re.search(r"\b(?:c\.)?lui\s+([a-z0-9]+)\s*,\s*(0x[0-9a-fA-F]+|-?\d+)", line)
+            if lui_m:
+                regs[lui_m.group(1)] = (_parse_int_imm(lui_m.group(2)) << 12) & 0xFFFF_FFFF
+                continue
+            addi_m = re.search(
+                r"\b(?:c\.)?addi\s+([a-z0-9]+)\s*,\s*([a-z0-9]+)\s*,\s*(-?(?:0x[0-9a-fA-F]+|\d+))",
+                line,
+            )
+            if addi_m:
+                rd, rs1, imm_s = addi_m.group(1), addi_m.group(2), addi_m.group(3)
+                if rs1 in regs:
+                    regs[rd] = (regs[rs1] + _parse_int_imm(imm_s)) & 0xFFFF_FFFF
+                continue
+            jr_m = re.search(r"\b(?:c\.)?j(?:al)?r\s+(?:zero\s*,\s*)?([a-z0-9]+)", line)
+            if jr_m:
+                target = regs.get(jr_m.group(1), 0)
+                if APP_ICODE_BASE <= target < APP_ICODE_BASE + MAX_APP_BYTES:
+                    canonical_jump_seen = True
+                    break
+
+        if saw_auipc_before_jump or not canonical_jump_seen:
+            errors.append(
+                "_k2foc_reset must canonicalize PC via lui+addi+jr to 0x0000_3xxx BEFORE any auipc"
+            )
+
+    return errors
+
+
 def verify_pair(elf_path: Path, bin_path: Path, expected_tag: str) -> int:
     errors: list[str] = []
     if not elf_path.is_file():
@@ -60,6 +214,7 @@ def verify_pair(elf_path: Path, bin_path: Path, expected_tag: str) -> int:
 
     hdr = run(["readelf", "-h", str(elf_path)])
     secs_raw = run(["readelf", "-SW", str(elf_path)])
+    disasm_raw = run(["llvm-objdump", "-d", "--no-show-raw-insn", str(elf_path)])
 
     if not re.search(r"Class:\s+ELF32\b", hdr):
         errors.append("Expected ELF32 binary")
@@ -96,6 +251,11 @@ def verify_pair(elf_path: Path, bin_path: Path, expected_tag: str) -> int:
         )
 
     img = bin_path.read_bytes()
+    vectors_opt: tuple[int, ...] | None = None
+    if len(img) >= 0x220:
+        vectors_opt = struct.unpack_from("<114I", img, 0x038)
+    errors.extend(audit_disassembly(disasm_raw, vectors=vectors_opt))
+
     if not (0x220 <= len(img) <= MAX_APP_BYTES):
         errors.append(f"Binary size {len(img)} B outside [0x220, {MAX_APP_BYTES}]")
     else:

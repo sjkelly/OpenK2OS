@@ -47,14 +47,17 @@ pub const RCC_APB2PCENR_OFF: u32 = 0x18;
 pub const RCC_APB1PCENR_OFF: u32 = 0x1C;
 
 pub const RCC_CTLR_HSION: u32 = 1 << 0;
+pub const RCC_CTLR_HSIRDY: u32 = 1 << 1;
 pub const RCC_CTLR_HSEON: u32 = 1 << 16;
 pub const RCC_CTLR_HSERDY: u32 = 1 << 17;
 pub const RCC_CTLR_PLLON: u32 = 1 << 24;
 pub const RCC_CTLR_PLLRDY: u32 = 1 << 25;
 
 pub const RCC_CFGR0_SW_MASK: u32 = 0x03;
+pub const RCC_CFGR0_SW_HSI: u32 = 0x00;
 pub const RCC_CFGR0_SW_PLL: u32 = 0x02;
 pub const RCC_CFGR0_SWS_MASK: u32 = 0x0C;
+pub const RCC_CFGR0_SWS_HSI: u32 = 0x00;
 pub const RCC_CFGR0_SWS_PLL: u32 = 0x08;
 pub const RCC_CFGR0_PPRE1_DIV2: u32 = 0x04 << 8; // APB1 = 72 MHz
 pub const RCC_CFGR0_ADCPRE_DIV8: u32 = 0x03 << 14; // ADCCLK = 18 MHz
@@ -71,8 +74,12 @@ pub const RCC_APB2_ADC1EN: u32 = 1 << 9;
 pub const RCC_APB2_ADC2EN: u32 = 1 << 10;
 pub const RCC_APB2_TIM1EN: u32 = 1 << 11;
 pub const RCC_APB2_SPI1EN: u32 = 1 << 12;
+/// Non-GPIO APB2 peripheral reset mask (never reset IOPA/IOPB/IOPC/IOPD so PB9 never glitches).
+pub const RCC_APB2_NON_GPIO_RESET_MASK: u32 =
+    RCC_APB2_AFIOEN | RCC_APB2_ADC1EN | RCC_APB2_ADC2EN | RCC_APB2_TIM1EN | RCC_APB2_SPI1EN;
 pub const RCC_APB1_TIM3EN: u32 = 1 << 1;
 pub const RCC_APB1_USART3EN: u32 = 1 << 18;
+pub const RCC_APB1_PERIPH_RESET_MASK: u32 = RCC_APB1_TIM3EN | RCC_APB1_USART3EN;
 
 // ---- FLASH read wait-state control (no unlock/erase/write registers exposed!) ----
 pub const FLASH_ACTLR_OFF: u32 = 0x00;
@@ -177,6 +184,9 @@ pub const USART_BRR_OFF: u32 = 0x08;
 pub const USART_CTLR1_OFF: u32 = 0x0C;
 pub const USART_CTLR3_OFF: u32 = 0x14;
 
+pub const USART_STATR_PE: u32 = 1 << 0;
+pub const USART_STATR_FE: u32 = 1 << 1;
+pub const USART_STATR_NE: u32 = 1 << 2;
 pub const USART_STATR_ERR_MASK: u32 = 0x0F; // PE | FE | NE | ORE
 pub const USART_STATR_ORE: u32 = 1 << 3;
 pub const USART_STATR_RXNE: u32 = 1 << 5;
@@ -211,11 +221,20 @@ pub const IWDG_RLDR_BOOT_GUARD_2S: u32 = 2500; // ~2.0 s boot/loop watchdog time
 
 // ---- PFIC & QingKe V4 64-bit STK ----
 pub const PFIC_IENR2_OFF: u32 = 0x104;
+pub const PFIC_IRER1_OFF: u32 = 0x180;
+pub const PFIC_IRER2_OFF: u32 = 0x184;
+pub const PFIC_IRER3_OFF: u32 = 0x188;
+pub const PFIC_IRER4_OFF: u32 = 0x18C;
+pub const PFIC_IPRR1_OFF: u32 = 0x280;
+pub const PFIC_IPRR2_OFF: u32 = 0x284;
+pub const PFIC_IPRR3_OFF: u32 = 0x288;
+pub const PFIC_IPRR4_OFF: u32 = 0x28C;
 pub const PFIC_IPRIOR_OFF: u32 = 0x400;
 pub const IRQN_EXTI9_5: usize = 39; // IENR2 bit 7
 pub const IRQN_TIM1_UP: usize = 41; // IENR2 bit 9
 
 pub const STK_CTLR_OFF: u32 = 0x00;
+pub const STK_SR_OFF: u32 = 0x04;
 pub const STK_CNTL_OFF: u32 = 0x08;
 pub const STK_CNTH_OFF: u32 = 0x0C;
 pub const STK_CTLR_STE_HCLK: u32 = (1 << 0) | (1 << 2); // Free-running 144 MHz counter
@@ -241,6 +260,10 @@ pub trait ChipIo {
     fn usart3_tx_byte(&mut self, byte: u8) -> bool;
     /// Wait (bounded) for `USART3_STATR.TC == 1` before re-enabling `USART3_CTLR1.RE`.
     fn usart3_wait_tc(&self) -> bool;
+    /// Busy-wait `cycles` at `144 MHz` `STK` (`SYSCLK`).
+    fn delay_cycles(&mut self, cycles: u32);
+    /// Clear sticky `USART3` `ORE` or (`FE`/`NE`/`PE` when `RXNE == 0`) without stealing active `DMA1_CH3` bytes.
+    fn usart3_clear_error_flags(&mut self);
 }
 
 /// Real `CH32V303CBT6` volatile MMIO implementation (`0` abstraction overhead under LTO).
@@ -265,19 +288,38 @@ impl RealCh32v303Io {
         }
     }
 
+    /// Deterministic cycle-accurate delay using the `144 MHz` `QingKe V4` `STK->CNTL` counter.
+    #[inline]
+    pub unsafe fn delay_stk_cycles_mmio(cycles: u32) {
+        if cycles == 0 {
+            return;
+        }
+        let ctlr = core::ptr::read_volatile((STK_BASE + STK_CTLR_OFF) as usize as *const u32);
+        if (ctlr & 1) == 0 {
+            for _ in 0..cycles {
+                core::hint::spin_loop();
+            }
+            return;
+        }
+        let cntl_ptr = (STK_BASE + STK_CNTL_OFF) as usize as *const u32;
+        let start = core::ptr::read_volatile(cntl_ptr);
+        let mut guard = cycles.saturating_mul(2).max(256);
+        while core::ptr::read_volatile(cntl_ptr).wrapping_sub(start) < cycles && guard > 0 {
+            guard -= 1;
+        }
+    }
+
     /// Direct volatile `USART3` half-duplex frame transmission executed with global interrupts
     /// enabled (`MIE = 1`) and zero live `&mut FocFirmwareNode` references:
-    /// 1. Waits ~60 us (`9,000` cycles @ `144 MHz`) RX->TX turnaround for `nozzle_mcu` software `DE`,
+    /// 1. Waits `60 µs` (`8,640` `144 MHz` `STK` cycles) RX->TX turnaround for `nozzle_mcu` software `DE`,
     /// 2. Forces `PA0 = LOW` and disables `USART3_CTLR1.RE` to suppress half-duplex self-echo,
     /// 3. Shifts all wire bytes and waits for `TC == 1`,
-    /// 4. Flushes any turnaround glitch byte and re-enables `USART3_CTLR1.RE`.
+    /// 4. Flushes any turnaround glitch byte / sticky UART error flags and re-enables `USART3_CTLR1.RE`.
     pub unsafe fn transmit_rs485_mmio_direct(wire: &[u8]) -> bool {
         if wire.is_empty() {
             return false;
         }
-        for _ in 0..4_500u32 {
-            core::hint::spin_loop();
-        }
+        Self::delay_stk_cycles_mmio(8_640);
         core::ptr::write_volatile((GPIOA_BASE + GPIO_BCR_OFF) as usize as *mut u32, 1 << 0);
         let ctlr1_ptr = (USART3_BASE + USART_CTLR1_OFF) as usize as *mut u32;
         let statr_ptr = (USART3_BASE + USART_STATR_OFF) as usize as *const u32;
@@ -312,11 +354,9 @@ impl RealCh32v303Io {
                 }
             }
         }
-        for _ in 0..800u32 {
-            core::hint::spin_loop();
-        }
+        Self::delay_stk_cycles_mmio(3_600);
         let post_statr = core::ptr::read_volatile(statr_ptr);
-        if (post_statr & (USART_STATR_RXNE | USART_STATR_ORE)) != 0 {
+        if (post_statr & (USART_STATR_RXNE | USART_STATR_ERR_MASK)) != 0 {
             let _ = core::ptr::read_volatile(datar_ptr as *const u32);
         }
         core::ptr::write_volatile(ctlr1_ptr, saved_ctlr1 | USART_CTLR1_RE);
@@ -430,6 +470,21 @@ impl ChipIo for RealCh32v303Io {
         }
         true
     }
+
+    #[inline]
+    fn delay_cycles(&mut self, cycles: u32) {
+        unsafe { Self::delay_stk_cycles_mmio(cycles) }
+    }
+
+    #[inline]
+    fn usart3_clear_error_flags(&mut self) {
+        let statr = self.read_u32(USART3_BASE + USART_STATR_OFF);
+        if (statr & USART_STATR_ERR_MASK) != 0
+            && ((statr & USART_STATR_ORE) != 0 || (statr & USART_STATR_RXNE) == 0)
+        {
+            let _ = self.read_u32(USART3_BASE + USART_DATAR_OFF);
+        }
+    }
 }
 
 /// Deterministic in-memory `CH32V303CBT6` peripheral + flash + circular DMA simulator
@@ -438,6 +493,8 @@ impl ChipIo for RealCh32v303Io {
 pub struct SimCh32v303Io {
     pub rcc_ctlr: u32,
     pub rcc_cfgr0: u32,
+    pub rcc_apb2prstr: u32,
+    pub rcc_apb1prstr: u32,
     pub rcc_ahbpcenr: u32,
     pub rcc_apb2pcenr: u32,
     pub rcc_apb1pcenr: u32,
@@ -508,6 +565,14 @@ pub struct SimCh32v303Io {
     pub usart3_tx_fail: bool,
     pub usart3_tc_fail: bool,
     pub adc_jeoc_timeout: bool,
+    pub rcc_enforce_pll_lock: bool,
+    pub adc2_dual_trigger_violation: bool,
+    pub adc_eoc_latency: u8,
+    adc1_eoc_cnt: core::cell::Cell<u8>,
+    adc2_eoc_cnt: core::cell::Cell<u8>,
+    pub usart3_loopback_echo_on_re: bool,
+    pub iwdg_busy_reads: u8,
+    iwdg_busy_cnt: core::cell::Cell<u8>,
 
     pub iwdg_ctlr: u32,
     pub iwdg_pscr: u32,
@@ -515,8 +580,11 @@ pub struct SimCh32v303Io {
     pub iwdg_statr: u32,
     pub iwdg_reload_count: u32,
     pub pfic_ienr2: u32,
+    pub pfic_irer: [u32; 4],
+    pub pfic_iprr: [u32; 4],
     pub pfic_iprior: [u8; 64],
     pub stk_ctlr: u32,
+    pub stk_sr: u32,
     pub stk_cycles: u64,
 
     pub ts_cal_word: u32,
@@ -535,8 +603,10 @@ impl Default for SimCh32v303Io {
 impl SimCh32v303Io {
     pub const fn new() -> Self {
         Self {
-            rcc_ctlr: RCC_CTLR_HSION | RCC_CTLR_HSERDY | RCC_CTLR_PLLRDY,
+            rcc_ctlr: RCC_CTLR_HSION | RCC_CTLR_HSIRDY | RCC_CTLR_HSERDY | RCC_CTLR_PLLRDY,
             rcc_cfgr0: RCC_CFGR0_SWS_PLL,
+            rcc_apb2prstr: 0,
+            rcc_apb1prstr: 0,
             rcc_ahbpcenr: 0,
             rcc_apb2pcenr: 0,
             rcc_apb1pcenr: 0,
@@ -601,14 +671,25 @@ impl SimCh32v303Io {
             usart3_tx_fail: false,
             usart3_tc_fail: false,
             adc_jeoc_timeout: false,
+            rcc_enforce_pll_lock: false,
+            adc2_dual_trigger_violation: false,
+            adc_eoc_latency: 0,
+            adc1_eoc_cnt: core::cell::Cell::new(0),
+            adc2_eoc_cnt: core::cell::Cell::new(0),
+            usart3_loopback_echo_on_re: false,
+            iwdg_busy_reads: 0,
+            iwdg_busy_cnt: core::cell::Cell::new(0),
             iwdg_ctlr: 0,
             iwdg_pscr: 0,
             iwdg_rldr: 0,
             iwdg_statr: 0,
             iwdg_reload_count: 0,
             pfic_ienr2: 0,
+            pfic_irer: [0; 4],
+            pfic_iprr: [0; 4],
             pfic_iprior: [0u8; 64],
             stk_ctlr: 0,
+            stk_sr: 0,
             stk_cycles: 0,
             ts_cal_word: (25u32 << 16) | 1430u32, // 1.43 V @ 25 C
             uid_words: [0x3322_1100, 0x7766_5544, 0xBBAA_9988],
@@ -616,6 +697,33 @@ impl SimCh32v303Io {
             flash_identity_2b00: [0xFF; 256],
             flash_cal_2c00: [0xFF; 1024],
         }
+    }
+
+    /// Dirty factory RS485 bootloader handoff preset: leaves `PLLON=1` on HSI/2 with locked
+    /// `CFGR0`, dirty PFIC interrupts (`0xFFFF_FFFF`), non-zero timers/STK, `4`-poll ADC EOC
+    /// latency, `USART3` sticky `FE` + loopback echo if `RE` is left on, and `IWDG` `PVU|RVU`
+    /// busy countdown.
+    pub fn dirty_bootloader_preset() -> Self {
+        let mut s = Self::new();
+        s.rcc_ctlr = RCC_CTLR_HSION
+            | RCC_CTLR_HSIRDY
+            | RCC_CTLR_HSEON
+            | RCC_CTLR_HSERDY
+            | RCC_CTLR_PLLON
+            | RCC_CTLR_PLLRDY;
+        s.rcc_cfgr0 = (0x04 << 18) | RCC_CFGR0_SW_PLL;
+        s.rcc_enforce_pll_lock = true;
+        s.pfic_ienr2 = 0xFFFF_FFFF;
+        s.adc1_statr = 0;
+        s.adc2_statr = 0;
+        s.adc_eoc_latency = 4;
+        s.usart3_loopback_echo_on_re = true;
+        s.usart3_statr = USART_STATR_TXE | USART_STATR_TC | USART_STATR_FE;
+        s.iwdg_busy_reads = 3;
+        s.tim1_ctlr1 = 0x1234;
+        s.tim3_cnt = 0xBEEF;
+        s.stk_cycles = 0x1234_5678_9ABC_DEF0;
+        s
     }
 
     /// Push incoming RS485 wire bytes into the circular `256`-byte `DMA1_Channel3` RX ring,
@@ -685,14 +793,26 @@ impl SimCh32v303Io {
 impl ChipIo for SimCh32v303Io {
     fn read_u32(&self, addr: u32) -> u32 {
         match addr {
-            a if a == RCC_BASE + RCC_CTLR_OFF => self.rcc_ctlr | RCC_CTLR_HSERDY | RCC_CTLR_PLLRDY,
-            a if a == RCC_BASE + RCC_CFGR0_OFF => {
-                if (self.rcc_cfgr0 & RCC_CFGR0_SW_MASK) == RCC_CFGR0_SW_PLL {
-                    (self.rcc_cfgr0 & !RCC_CFGR0_SWS_MASK) | RCC_CFGR0_SWS_PLL
-                } else {
-                    self.rcc_cfgr0
+            a if a == RCC_BASE + RCC_CTLR_OFF => {
+                let mut ctlr =
+                    self.rcc_ctlr & !(RCC_CTLR_HSIRDY | RCC_CTLR_HSERDY | RCC_CTLR_PLLRDY);
+                if (ctlr & RCC_CTLR_HSION) != 0 {
+                    ctlr |= RCC_CTLR_HSIRDY;
                 }
+                if (ctlr & RCC_CTLR_HSEON) != 0 {
+                    ctlr |= RCC_CTLR_HSERDY;
+                }
+                if (ctlr & RCC_CTLR_PLLON) != 0 {
+                    ctlr |= RCC_CTLR_PLLRDY;
+                }
+                ctlr
             }
+            a if a == RCC_BASE + RCC_CFGR0_OFF => {
+                let sw = self.rcc_cfgr0 & RCC_CFGR0_SW_MASK;
+                (self.rcc_cfgr0 & !RCC_CFGR0_SWS_MASK) | ((sw << 2) & RCC_CFGR0_SWS_MASK)
+            }
+            a if a == RCC_BASE + RCC_APB2PRSTR_OFF => self.rcc_apb2prstr,
+            a if a == RCC_BASE + RCC_APB1PRSTR_OFF => self.rcc_apb1prstr,
             a if a == RCC_BASE + RCC_AHBPCENR_OFF => self.rcc_ahbpcenr,
             a if a == RCC_BASE + RCC_APB2PCENR_OFF => self.rcc_apb2pcenr,
             a if a == RCC_BASE + RCC_APB1PCENR_OFF => self.rcc_apb1pcenr,
@@ -735,11 +855,20 @@ impl ChipIo for SimCh32v303Io {
             a if a == TIM3_BASE + TIM_PSC_OFF => self.tim3_psc,
             a if a == TIM3_BASE + TIM_ATRLR_OFF => self.tim3_atrlr,
             a if a == ADC1_BASE + ADC_STATR_OFF => {
-                if self.adc_jeoc_timeout {
-                    self.adc1_statr & !ADC_STATR_JEOC
+                let jeoc_bit = if self.adc_jeoc_timeout {
+                    0
                 } else {
-                    self.adc1_statr | ADC_STATR_JEOC
+                    ADC_STATR_JEOC
+                };
+                let mut st = (self.adc1_statr & !ADC_STATR_JEOC) | jeoc_bit;
+                let rem = self.adc1_eoc_cnt.get();
+                if rem > 0 {
+                    self.adc1_eoc_cnt.set(rem - 1);
+                    st &= !ADC_STATR_EOC;
+                } else if self.adc_eoc_latency > 0 && (self.adc1_ctlr2 & ADC_CTLR2_SWSTART) != 0 {
+                    st |= ADC_STATR_EOC;
                 }
+                st
             }
             a if a == ADC1_BASE + ADC_CTLR1_OFF => self.adc1_ctlr1,
             a if a == ADC1_BASE + ADC_CTLR2_OFF => {
@@ -748,11 +877,20 @@ impl ChipIo for SimCh32v303Io {
             a if a == ADC1_BASE + ADC_IDATAR1_OFF => self.adc1_idatar1 & 0x0FFF,
             a if a == ADC1_BASE + ADC_RDATAR_OFF => self.adc1_rdatar & 0x0FFF,
             a if a == ADC2_BASE + ADC_STATR_OFF => {
-                if self.adc_jeoc_timeout {
-                    self.adc2_statr & !ADC_STATR_JEOC
+                let jeoc_bit = if self.adc_jeoc_timeout {
+                    0
                 } else {
-                    self.adc2_statr | ADC_STATR_JEOC
+                    ADC_STATR_JEOC
+                };
+                let mut st = (self.adc2_statr & !ADC_STATR_JEOC) | jeoc_bit;
+                let rem = self.adc2_eoc_cnt.get();
+                if rem > 0 {
+                    self.adc2_eoc_cnt.set(rem - 1);
+                    st &= !ADC_STATR_EOC;
+                } else if self.adc_eoc_latency > 0 && (self.adc2_ctlr2 & ADC_CTLR2_SWSTART) != 0 {
+                    st |= ADC_STATR_EOC;
                 }
+                st
             }
             a if a == ADC2_BASE + ADC_CTLR1_OFF => self.adc2_ctlr1,
             a if a == ADC2_BASE + ADC_CTLR2_OFF => {
@@ -771,9 +909,26 @@ impl ChipIo for SimCh32v303Io {
             a if a == IWDG_BASE + IWDG_CTLR_OFF => self.iwdg_ctlr,
             a if a == IWDG_BASE + IWDG_PSCR_OFF => self.iwdg_pscr,
             a if a == IWDG_BASE + IWDG_RLDR_OFF => self.iwdg_rldr,
-            a if a == IWDG_BASE + IWDG_STATR_OFF => self.iwdg_statr,
+            a if a == IWDG_BASE + IWDG_STATR_OFF => {
+                let rem = self.iwdg_busy_cnt.get();
+                if rem > 0 {
+                    self.iwdg_busy_cnt.set(rem - 1);
+                    IWDG_STATR_PVU_RVU
+                } else {
+                    self.iwdg_statr
+                }
+            }
             a if a == PFIC_BASE + PFIC_IENR2_OFF => self.pfic_ienr2,
+            a if a == PFIC_BASE + PFIC_IRER1_OFF => self.pfic_irer[0],
+            a if a == PFIC_BASE + PFIC_IRER2_OFF => self.pfic_irer[1],
+            a if a == PFIC_BASE + PFIC_IRER3_OFF => self.pfic_irer[2],
+            a if a == PFIC_BASE + PFIC_IRER4_OFF => self.pfic_irer[3],
+            a if a == PFIC_BASE + PFIC_IPRR1_OFF => self.pfic_iprr[0],
+            a if a == PFIC_BASE + PFIC_IPRR2_OFF => self.pfic_iprr[1],
+            a if a == PFIC_BASE + PFIC_IPRR3_OFF => self.pfic_iprr[2],
+            a if a == PFIC_BASE + PFIC_IPRR4_OFF => self.pfic_iprr[3],
             a if a == STK_BASE + STK_CTLR_OFF => self.stk_ctlr,
+            a if a == STK_BASE + STK_SR_OFF => self.stk_sr,
             a if a == STK_BASE + STK_CNTL_OFF => self.stk_cycles as u32,
             a if a == STK_BASE + STK_CNTH_OFF => (self.stk_cycles >> 32) as u32,
             TS_CAL_ADDR => self.ts_cal_word,
@@ -805,7 +960,16 @@ impl ChipIo for SimCh32v303Io {
     fn write_u32(&mut self, addr: u32, val: u32) {
         match addr {
             a if a == RCC_BASE + RCC_CTLR_OFF => self.rcc_ctlr = val,
-            a if a == RCC_BASE + RCC_CFGR0_OFF => self.rcc_cfgr0 = val,
+            a if a == RCC_BASE + RCC_CFGR0_OFF => {
+                if self.rcc_enforce_pll_lock && (self.rcc_ctlr & RCC_CTLR_PLLON) != 0 {
+                    const PLL_LOCK_MASK: u32 = 0x003F_0000;
+                    self.rcc_cfgr0 = (self.rcc_cfgr0 & PLL_LOCK_MASK) | (val & !PLL_LOCK_MASK);
+                } else {
+                    self.rcc_cfgr0 = val;
+                }
+            }
+            a if a == RCC_BASE + RCC_APB2PRSTR_OFF => self.rcc_apb2prstr = val,
+            a if a == RCC_BASE + RCC_APB1PRSTR_OFF => self.rcc_apb1prstr = val,
             a if a == RCC_BASE + RCC_AHBPCENR_OFF => self.rcc_ahbpcenr = val,
             a if a == RCC_BASE + RCC_APB2PCENR_OFF => self.rcc_apb2pcenr = val,
             a if a == RCC_BASE + RCC_APB1PCENR_OFF => self.rcc_apb1pcenr = val,
@@ -872,16 +1036,38 @@ impl ChipIo for SimCh32v303Io {
             a if a == ADC1_BASE + ADC_CTLR1_OFF => self.adc1_ctlr1 = val,
             a if a == ADC1_BASE + ADC_CTLR2_OFF => {
                 self.adc1_ctlr2 = val;
-                if (val & (ADC_CTLR2_SWSTART | ADC_CTLR2_JSWSTART)) != 0 {
-                    self.adc1_statr |= ADC_STATR_EOC | ADC_STATR_JEOC;
+                if (val & ADC_CTLR2_SWSTART) != 0 {
+                    if self.adc_eoc_latency > 0 {
+                        self.adc1_statr &= !ADC_STATR_EOC;
+                        self.adc1_eoc_cnt.set(self.adc_eoc_latency);
+                    } else {
+                        self.adc1_statr |= ADC_STATR_EOC;
+                    }
+                }
+                if (val & ADC_CTLR2_JSWSTART) != 0 {
+                    self.adc1_statr |= ADC_STATR_JEOC;
                 }
             }
             a if a == ADC2_BASE + ADC_STATR_OFF => self.adc2_statr &= val,
             a if a == ADC2_BASE + ADC_CTLR1_OFF => self.adc2_ctlr1 = val,
             a if a == ADC2_BASE + ADC_CTLR2_OFF => {
+                if (self.adc1_ctlr1 & ADC_CTLR1_DUALMOD_INJEC_SIMULT) != 0
+                    && (val & ADC_CTLR2_JEXTTRIG) != 0
+                    && (val & ADC_CTLR2_JEXTSEL_SW) == 0
+                {
+                    self.adc2_dual_trigger_violation = true;
+                }
                 self.adc2_ctlr2 = val;
-                if (val & (ADC_CTLR2_SWSTART | ADC_CTLR2_JSWSTART)) != 0 {
-                    self.adc2_statr |= ADC_STATR_EOC | ADC_STATR_JEOC;
+                if (val & ADC_CTLR2_SWSTART) != 0 {
+                    if self.adc_eoc_latency > 0 {
+                        self.adc2_statr &= !ADC_STATR_EOC;
+                        self.adc2_eoc_cnt.set(self.adc_eoc_latency);
+                    } else {
+                        self.adc2_statr |= ADC_STATR_EOC;
+                    }
+                }
+                if (val & ADC_CTLR2_JSWSTART) != 0 {
+                    self.adc2_statr |= ADC_STATR_JEOC;
                 }
             }
             a if a == SPI1_BASE + SPI_CTLR1_OFF => self.spi1_ctlr1 = val,
@@ -897,11 +1083,39 @@ impl ChipIo for SimCh32v303Io {
                     self.iwdg_reload_count = self.iwdg_reload_count.wrapping_add(1);
                 }
             }
-            a if a == IWDG_BASE + IWDG_PSCR_OFF => self.iwdg_pscr = val,
-            a if a == IWDG_BASE + IWDG_RLDR_OFF => self.iwdg_rldr = val,
+            a if a == IWDG_BASE + IWDG_PSCR_OFF => {
+                self.iwdg_pscr = val;
+                if self.iwdg_busy_reads > 0 {
+                    self.iwdg_busy_cnt.set(self.iwdg_busy_reads);
+                }
+            }
+            a if a == IWDG_BASE + IWDG_RLDR_OFF => {
+                self.iwdg_rldr = val;
+                if self.iwdg_busy_reads > 0 {
+                    self.iwdg_busy_cnt.set(self.iwdg_busy_reads);
+                }
+            }
             a if a == IWDG_BASE + IWDG_STATR_OFF => self.iwdg_statr = val,
             a if a == PFIC_BASE + PFIC_IENR2_OFF => self.pfic_ienr2 |= val,
+            a if a == PFIC_BASE + PFIC_IRER1_OFF => self.pfic_irer[0] |= val,
+            a if a == PFIC_BASE + PFIC_IRER2_OFF => {
+                self.pfic_irer[1] |= val;
+                self.pfic_ienr2 &= !val;
+            }
+            a if a == PFIC_BASE + PFIC_IRER3_OFF => self.pfic_irer[2] |= val,
+            a if a == PFIC_BASE + PFIC_IRER4_OFF => self.pfic_irer[3] |= val,
+            a if a == PFIC_BASE + PFIC_IPRR1_OFF => self.pfic_iprr[0] |= val,
+            a if a == PFIC_BASE + PFIC_IPRR2_OFF => self.pfic_iprr[1] |= val,
+            a if a == PFIC_BASE + PFIC_IPRR3_OFF => self.pfic_iprr[2] |= val,
+            a if a == PFIC_BASE + PFIC_IPRR4_OFF => self.pfic_iprr[3] |= val,
             a if a == STK_BASE + STK_CTLR_OFF => self.stk_ctlr = val,
+            a if a == STK_BASE + STK_SR_OFF => self.stk_sr = val,
+            a if a == STK_BASE + STK_CNTL_OFF => {
+                self.stk_cycles = (self.stk_cycles & 0xFFFF_FFFF_0000_0000) | (val as u64);
+            }
+            a if a == STK_BASE + STK_CNTH_OFF => {
+                self.stk_cycles = (self.stk_cycles & 0x0000_0000_FFFF_FFFF) | ((val as u64) << 32);
+            }
             _ => {}
         }
     }
@@ -977,6 +1191,12 @@ impl ChipIo for SimCh32v303Io {
         if self.pa0_rs485_de_high() {
             self.pa0_was_high_during_tx = true;
         }
+        if self.usart3_loopback_echo_on_re
+            && (self.usart3_ctlr1 & USART_CTLR1_RE) != 0
+            && (self.dma1_ch3_cfgr & (1 << 5)) != 0
+        {
+            self.push_rs485_rx_bytes(&[byte]);
+        }
         if self.tx_wire_len < self.tx_wire_capture.len() {
             self.tx_wire_capture[self.tx_wire_len] = byte;
             self.tx_wire_len += 1;
@@ -986,6 +1206,19 @@ impl ChipIo for SimCh32v303Io {
 
     fn usart3_wait_tc(&self) -> bool {
         !self.usart3_tc_fail
+    }
+
+    fn delay_cycles(&mut self, cycles: u32) {
+        self.stk_cycles = self.stk_cycles.wrapping_add(cycles as u64);
+    }
+
+    fn usart3_clear_error_flags(&mut self) {
+        if (self.usart3_statr & USART_STATR_ERR_MASK) != 0
+            && ((self.usart3_statr & USART_STATR_ORE) != 0
+                || (self.usart3_statr & USART_STATR_RXNE) == 0)
+        {
+            self.usart3_statr &= !USART_STATR_ERR_MASK;
+        }
     }
 }
 
@@ -1001,6 +1234,8 @@ mod tests {
         let probe_addrs = [
             RCC_BASE + RCC_CTLR_OFF,
             RCC_BASE + RCC_CFGR0_OFF,
+            RCC_BASE + RCC_APB2PRSTR_OFF,
+            RCC_BASE + RCC_APB1PRSTR_OFF,
             RCC_BASE + RCC_AHBPCENR_OFF,
             RCC_BASE + RCC_APB2PCENR_OFF,
             RCC_BASE + RCC_APB1PCENR_OFF,
@@ -1063,7 +1298,16 @@ mod tests {
             IWDG_BASE + IWDG_PSCR_OFF,
             IWDG_BASE + IWDG_RLDR_OFF,
             PFIC_BASE + PFIC_IENR2_OFF,
+            PFIC_BASE + PFIC_IRER1_OFF,
+            PFIC_BASE + PFIC_IRER2_OFF,
+            PFIC_BASE + PFIC_IRER3_OFF,
+            PFIC_BASE + PFIC_IRER4_OFF,
+            PFIC_BASE + PFIC_IPRR1_OFF,
+            PFIC_BASE + PFIC_IPRR2_OFF,
+            PFIC_BASE + PFIC_IPRR3_OFF,
+            PFIC_BASE + PFIC_IPRR4_OFF,
             STK_BASE + STK_CTLR_OFF,
+            STK_BASE + STK_SR_OFF,
             STK_BASE + STK_CNTL_OFF,
             STK_BASE + STK_CNTH_OFF,
             TS_CAL_ADDR,
@@ -1076,6 +1320,32 @@ mod tests {
             let v = io.read_u32(a);
             io.write_u32(a, v);
         }
+
+        // Verify `dirty_bootloader_preset()`, PLL lock guard, ADC2 dual-trigger violation detector,
+        // `adc_eoc_latency`, `iwdg_busy_reads`, `usart3_loopback_echo_on_re`, and `delay_cycles`!
+        let mut dirty = SimCh32v303Io::dirty_bootloader_preset();
+        let locked_before = dirty.read_u32(RCC_BASE + RCC_CFGR0_OFF);
+        dirty.write_u32(RCC_BASE + RCC_CFGR0_OFF, RCC_CFGR0_PLLSRC_HSE | RCC_CFGR0_PLLMUL12);
+        assert_eq!(dirty.read_u32(RCC_BASE + RCC_CFGR0_OFF) & 0x003F_0000, locked_before & 0x003F_0000);
+        dirty.write_u32(ADC1_BASE + ADC_CTLR1_OFF, ADC_CTLR1_DUALMOD_INJEC_SIMULT);
+        dirty.write_u32(ADC2_BASE + ADC_CTLR2_OFF, ADC_CTLR2_ADON | ADC_CTLR2_JEXTTRIG);
+        assert!(dirty.adc2_dual_trigger_violation);
+        dirty.write_u32(ADC1_BASE + ADC_CTLR2_OFF, ADC_CTLR2_ADON | ADC_CTLR2_SWSTART);
+        dirty.write_u32(ADC2_BASE + ADC_CTLR2_OFF, ADC_CTLR2_ADON | ADC_CTLR2_SWSTART);
+        assert_eq!(dirty.read_u32(ADC1_BASE + ADC_STATR_OFF) & ADC_STATR_EOC, 0);
+        assert_eq!(dirty.read_u32(ADC2_BASE + ADC_STATR_OFF) & ADC_STATR_EOC, 0);
+        dirty.write_u32(IWDG_BASE + IWDG_PSCR_OFF, IWDG_PSCR_DIV32);
+        assert_eq!(dirty.read_u32(IWDG_BASE + IWDG_STATR_OFF) & IWDG_STATR_PVU_RVU, IWDG_STATR_PVU_RVU);
+        dirty.bind_rx_dma_ring();
+        dirty.write_u32(USART3_BASE + USART_CTLR1_OFF, USART_CTLR1_UE | USART_CTLR1_TE | USART_CTLR1_RE);
+        assert!(dirty.usart3_tx_byte(0xF7));
+        assert_eq!(dirty.read_rx_dma_byte(0), 0xF7);
+        dirty.usart3_statr = USART_STATR_TXE | USART_STATR_TC | USART_STATR_FE;
+        dirty.usart3_clear_error_flags();
+        assert_eq!(dirty.usart3_statr & USART_STATR_ERR_MASK, 0);
+        let stk0 = dirty.stk_cycles;
+        dirty.delay_cycles(5040);
+        assert_eq!(dirty.stk_cycles, stk0 + 5040);
 
         // GPIO BSHR upper-16 reset bits +GPIOC BSHR/BCR
         io.write_u32(GPIOA_BASE + GPIO_BSHR_OFF, 1 << 0);

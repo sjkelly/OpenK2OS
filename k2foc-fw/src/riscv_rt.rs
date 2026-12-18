@@ -82,7 +82,18 @@ _k2foc_reset:
     li t1, (1 << 9)
     sw t1, 0x14(t0)                    /* GPIOB->BCR = PB9 LOW */
 
-    /* 2. Initialize stack pointer at verified 20 KiB SRAM ceiling (0x20005000) */
+    /* 2. Canonicalize PC to zero-wait 0x0000_3xxx I-Code space BEFORE any PC-relative `la`!
+     * If the factory RS485 bootloader jumped to XIP alias 0x0800_3000, this switches
+     * instruction fetch out of 0x0800_xxxx immediately. */
+    .option push
+    .option norelax
+    lui t0, %hi(_k2foc_reset_icode)
+    addi t0, t0, %lo(_k2foc_reset_icode)
+    jr t0
+    .option pop
+_k2foc_reset_icode:
+
+    /* 3. Initialize stack pointer at verified 20 KiB SRAM ceiling (0x20005000) */
     la sp, _stack_top
 
     /* 3. Copy .data from FLASH (_sidata) to SRAM (_sdata.._edata) */
@@ -124,7 +135,7 @@ _k2foc_reset:
 
     .p2align 2
 _k2foc_default_irq:
-    mret
+    j _k2foc_fault_trap
 
     .p2align 2
 _k2foc_fault_trap:

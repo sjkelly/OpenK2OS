@@ -4292,108 +4292,106 @@ fn test_shaper_synced_and_2state_viscoelastic_extruder_pa_g92_nonzero_and_step_c
     );
 }
 
-#[test]
-fn test_e2e_k2fast_k2chelper_queue_step_into_28k57_3axis_k2foc_core_sil_twins() {
-    use k2foc_core::{BoardSpec, SilServoAxis, INNER_LOOP_DT_S, MCU_SYSCLK_HZ};
+fn decode_step_edges_from_mcu_cmds(
+    cmds: &[String],
+    target_oid: u32,
+    invert_dir: bool,
+    mcu_hz: f64,
+) -> (Option<u64>, Vec<(u64, i64)>) {
+    let mut cur_clk64: u64 = 0;
+    let mut last_clk32: u32 = 0;
+    let mut has_clk = false;
+    let mut dir_step: i64 = if invert_dir { 1 } else { -1 };
+    let mut first_clk: Option<u64> = None;
+    let mut edges: Vec<(u64, i64)> = Vec::new();
+    let _ = mcu_hz;
 
-    // Helper: reconstruct exact `(step_time_s_rel, step_delta: i64)` hardware `STEP`/`DIR` edges
-    // from `GD32F303` (`120 MHz`) `reset_step_clock` / `set_next_step_dir` / `queue_step` commands.
-    fn decode_step_edges_from_mcu_cmds(
-        cmds: &[String],
-        target_oid: u32,
-        invert_dir: bool,
-        mcu_hz: f64,
-    ) -> (Option<u64>, Vec<(u64, i64)>) {
-        let mut cur_clk64: u64 = 0;
-        let mut last_clk32: u32 = 0;
-        let mut has_clk = false;
-        let mut dir_step: i64 = if invert_dir { 1 } else { -1 };
-        let mut first_clk: Option<u64> = None;
-        let mut edges: Vec<(u64, i64)> = Vec::new();
-        let _ = mcu_hz;
+    let unwrap32 = |prev64: u64, prev32: u32, next32: u32| -> (u64, u32) {
+        let diff = next32.wrapping_sub(prev32) as i32;
+        let next64 = (prev64 as i64 + diff as i64).max(0) as u64;
+        (next64, next32)
+    };
 
-        let unwrap32 = |prev64: u64, prev32: u32, next32: u32| -> (u64, u32) {
-            let diff = next32.wrapping_sub(prev32) as i32;
-            let next64 = (prev64 as i64 + diff as i64).max(0) as u64;
-            (next64, next32)
-        };
-
-        for line in cmds {
-            if line.starts_with("reset_step_clock ") {
-                let mut oid = u32::MAX;
-                let mut clk = 0u32;
-                for tok in line.split_whitespace().skip(1) {
-                    if let Some(v) = tok.strip_prefix("oid=") {
-                        oid = v.parse().unwrap_or(u32::MAX);
-                    } else if let Some(v) = tok.strip_prefix("clock=") {
-                        clk = v.parse().unwrap_or(0);
-                    }
+    for line in cmds {
+        if line.starts_with("reset_step_clock ") {
+            let mut oid = u32::MAX;
+            let mut clk = 0u32;
+            for tok in line.split_whitespace().skip(1) {
+                if let Some(v) = tok.strip_prefix("oid=") {
+                    oid = v.parse().unwrap_or(u32::MAX);
+                } else if let Some(v) = tok.strip_prefix("clock=") {
+                    clk = v.parse().unwrap_or(0);
                 }
-                if oid == target_oid {
+            }
+            if oid == target_oid {
+                if !has_clk {
+                    cur_clk64 = clk as u64;
+                    last_clk32 = clk;
+                    has_clk = true;
+                } else {
+                    let (c64, c32) = unwrap32(cur_clk64, last_clk32, clk);
+                    cur_clk64 = c64;
+                    last_clk32 = c32;
+                }
+            }
+        } else if line.starts_with("set_next_step_dir ") {
+            let mut oid = u32::MAX;
+            let mut d = 0u32;
+            for tok in line.split_whitespace().skip(1) {
+                if let Some(v) = tok.strip_prefix("oid=") {
+                    oid = v.parse().unwrap_or(u32::MAX);
+                } else if let Some(v) = tok.strip_prefix("dir=") {
+                    d = v.parse().unwrap_or(0);
+                }
+            }
+            if oid == target_oid {
+                let raw = if d != 0 { 1 } else { -1 };
+                dir_step = if invert_dir { -raw } else { raw };
+            }
+        } else if line.starts_with("queue_step ") {
+            let mut oid = u32::MAX;
+            let mut iv = 0u32;
+            let mut cnt = 0u32;
+            let mut add = 0i32;
+            for tok in line.split_whitespace().skip(1) {
+                if let Some(v) = tok.strip_prefix("oid=") {
+                    oid = v.parse().unwrap_or(u32::MAX);
+                } else if let Some(v) = tok.strip_prefix("interval=") {
+                    iv = v.parse().unwrap_or(0);
+                } else if let Some(v) = tok.strip_prefix("count=") {
+                    cnt = v.parse().unwrap_or(0);
+                } else if let Some(v) = tok.strip_prefix("add=") {
+                    add = v.parse().unwrap_or(0);
+                }
+            }
+            if oid == target_oid && cnt > 0 {
+                let mut cur_iv = iv;
+                for _ in 0..cnt {
+                    let next32 = last_clk32.wrapping_add(cur_iv);
                     if !has_clk {
-                        cur_clk64 = clk as u64;
-                        last_clk32 = clk;
+                        cur_clk64 = next32 as u64;
+                        last_clk32 = next32;
                         has_clk = true;
                     } else {
-                        let (c64, c32) = unwrap32(cur_clk64, last_clk32, clk);
+                        let (c64, c32) = unwrap32(cur_clk64, last_clk32, next32);
                         cur_clk64 = c64;
                         last_clk32 = c32;
                     }
-                }
-            } else if line.starts_with("set_next_step_dir ") {
-                let mut oid = u32::MAX;
-                let mut d = 0u32;
-                for tok in line.split_whitespace().skip(1) {
-                    if let Some(v) = tok.strip_prefix("oid=") {
-                        oid = v.parse().unwrap_or(u32::MAX);
-                    } else if let Some(v) = tok.strip_prefix("dir=") {
-                        d = v.parse().unwrap_or(0);
+                    if first_clk.is_none() {
+                        first_clk = Some(cur_clk64);
                     }
-                }
-                if oid == target_oid {
-                    let raw = if d != 0 { 1 } else { -1 };
-                    dir_step = if invert_dir { -raw } else { raw };
-                }
-            } else if line.starts_with("queue_step ") {
-                let mut oid = u32::MAX;
-                let mut iv = 0u32;
-                let mut cnt = 0u32;
-                let mut add = 0i32;
-                for tok in line.split_whitespace().skip(1) {
-                    if let Some(v) = tok.strip_prefix("oid=") {
-                        oid = v.parse().unwrap_or(u32::MAX);
-                    } else if let Some(v) = tok.strip_prefix("interval=") {
-                        iv = v.parse().unwrap_or(0);
-                    } else if let Some(v) = tok.strip_prefix("count=") {
-                        cnt = v.parse().unwrap_or(0);
-                    } else if let Some(v) = tok.strip_prefix("add=") {
-                        add = v.parse().unwrap_or(0);
-                    }
-                }
-                if oid == target_oid && cnt > 0 {
-                    let mut cur_iv = iv;
-                    for _ in 0..cnt {
-                        let next32 = last_clk32.wrapping_add(cur_iv);
-                        if !has_clk {
-                            cur_clk64 = next32 as u64;
-                            last_clk32 = next32;
-                            has_clk = true;
-                        } else {
-                            let (c64, c32) = unwrap32(cur_clk64, last_clk32, next32);
-                            cur_clk64 = c64;
-                            last_clk32 = c32;
-                        }
-                        if first_clk.is_none() {
-                            first_clk = Some(cur_clk64);
-                        }
-                        edges.push((cur_clk64, dir_step));
-                        cur_iv = ((cur_iv as i64) + (add as i64)) as u32;
-                    }
+                    edges.push((cur_clk64, dir_step));
+                    cur_iv = ((cur_iv as i64) + (add as i64)) as u32;
                 }
             }
         }
-        (first_clk, edges)
     }
+    (first_clk, edges)
+}
+
+#[test]
+fn test_e2e_k2fast_k2chelper_queue_step_into_28k57_3axis_k2foc_core_sil_twins() {
+    use k2foc_core::{BoardSpec, SilServoAxis, INNER_LOOP_DT_S, MCU_SYSCLK_HZ};
 
     let fake_main = RunningFakeMcu::spawn("gd32f303xe", 120_000_000.0);
     let fake_nozzle = RunningFakeMcu::spawn("gd32f303xb", 120_000_000.0);
@@ -4607,4 +4605,431 @@ fn test_e2e_k2fast_k2chelper_queue_step_into_28k57_3axis_k2foc_core_sil_twins() 
         servo_y.tracking_error_um(),
         servo_e.tracking_error_um()
     );
+}
+
+#[test]
+fn test_e2e_k2klippy_motor_bus_and_stepcompress_into_5x_k2foc_fw_nodes() {
+    use k2busd::bus::CheckMode;
+    use k2busd::proto::{build_frame, find_reply, ParamType};
+    use k2foc_core::{
+        wrap_angle_pi_f32, BoardSpec, BoardVariant, ELEC_RAD_PER_ENCODER_COUNT, INNER_LOOP_DT_S,
+        STEP_PULSES_PER_REV,
+    };
+    use k2foc_fw::sim_rig::SimFocHardwareRig;
+    use k2klippy::k2_cfs_hark::{
+        BusXferOutcome, FanReading, HostAdapter, K2MotorBus, K2MotorBusConfig, MotorBusTransport,
+        ParamOverrideSpec, PrintStateSnapshot, ToolheadSnapshot, WakePinSpec,
+    };
+
+    struct Sim5MotorHost {
+        now: f64,
+        raws: Vec<String>,
+        infos: Vec<String>,
+    }
+
+    impl HostAdapter for Sim5MotorHost {
+        fn monotonic(&self) -> f64 {
+            self.now
+        }
+        fn pause(&mut self, seconds: f64) {
+            self.now += seconds.max(0.0);
+        }
+        fn respond_info(&mut self, msg: &str) {
+            self.infos.push(msg.to_string());
+        }
+        fn respond_raw(&mut self, line: &str) {
+            self.raws.push(line.to_string());
+        }
+        fn run_gcode(&mut self, _script: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn print_state(&self) -> PrintStateSnapshot {
+            PrintStateSnapshot::default()
+        }
+        fn toolhead_state(&self) -> ToolheadSnapshot {
+            ToolheadSnapshot::default()
+        }
+        fn fan_state(&self, _name: &str) -> Option<FanReading> {
+            None
+        }
+        fn set_chamber_heater(&mut self, _target: f64, _max_power: f64) {}
+        fn set_toolhead_z_position(&mut self, _new_z: f64) {}
+    }
+
+    struct Sim5MotorBusTransport {
+        axes: Vec<SimFocHardwareRig>, // [x, y, z, z1]
+        e: SimFocHardwareRig,
+        pins: BTreeMap<(String, String), u8>,
+    }
+
+    impl Sim5MotorBusTransport {
+        fn sync_axis_strap_pins(&mut self) {
+            let strap_specs = [
+                ("PB8", "PB7"),
+                ("PB10", "PB9"),
+                ("PB6", "PB5"),
+                ("PB15", "PA1"),
+            ];
+            for (rig, (step_p, dir_p)) in self.axes.iter_mut().zip(strap_specs.iter()) {
+                let s = self
+                    .pins
+                    .get(&("mcu".to_string(), (*step_p).to_string()))
+                    .copied()
+                    .unwrap_or(1)
+                    != 0;
+                let d = self
+                    .pins
+                    .get(&("mcu".to_string(), (*dir_p).to_string()))
+                    .copied()
+                    .unwrap_or(1)
+                    != 0;
+                rig.node.io.set_step_dir_pins(s, d);
+            }
+        }
+    }
+
+    impl MotorBusTransport for Sim5MotorBusTransport {
+        fn rs485_xfer(
+            &mut self,
+            addr: u8,
+            payload: &[u8],
+            read_len: usize,
+            _timeout_ms: u64,
+            mode: CheckMode,
+            _retry: Option<bool>,
+        ) -> Result<BusXferOutcome, String> {
+            let wire = build_frame(addr, payload)?;
+            let mut combined_rx = Vec::new();
+            for rig in &mut self.axes {
+                if rig.node.isr_ticks < 260 {
+                    for _ in 0..(260 - rig.node.isr_ticks) {
+                        rig.step_35us_no_speed_gen();
+                    }
+                }
+                rig.node.io.push_rs485_rx_bytes(&wire);
+                rig.node.poll_background_rs485();
+                let (tx, tn) = rig.node.io.take_tx_bytes();
+                if tn > 0 {
+                    combined_rx.extend_from_slice(&tx[..tn]);
+                }
+            }
+            if read_len == 0 {
+                return Ok(BusXferOutcome {
+                    resp: Vec::new(),
+                    rejects: Vec::new(),
+                    retried: false,
+                    read_failed: false,
+                    suppressed: false,
+                });
+            }
+            if mode == CheckMode::Strict {
+                let expect_func = payload.get(1).copied();
+                let (found, _rem, rejects) =
+                    find_reply(&combined_rx, addr, expect_func, Some(read_len.max(128)));
+                Ok(BusXferOutcome {
+                    resp: found.unwrap_or_default(),
+                    rejects,
+                    retried: false,
+                    read_failed: false,
+                    suppressed: false,
+                })
+            } else {
+                Ok(BusXferOutcome {
+                    resp: combined_rx,
+                    rejects: Vec::new(),
+                    retried: false,
+                    read_failed: false,
+                    suppressed: false,
+                })
+            }
+        }
+
+        fn has_e_bridge(&self) -> bool {
+            true
+        }
+
+        fn e_transparent_send(&mut self, write: &[u8], _timeout_ms: u32) -> Result<Vec<u8>, String> {
+            assert!(write.len() <= 64, "nozzle_mcu bridge TX {} > 64 B", write.len());
+            if self.e.node.isr_ticks < 260 {
+                for _ in 0..(260 - self.e.node.isr_ticks) {
+                    self.e.step_35us_no_speed_gen();
+                }
+            }
+            self.e.node.io.push_rs485_rx_bytes(write);
+            self.e.node.poll_background_rs485();
+            let (tx, tn) = self.e.node.io.take_tx_bytes();
+            assert!(tn <= 64, "nozzle_mcu bridge RX {tn} > 64 B");
+            Ok(tx[..tn].to_vec())
+        }
+
+        fn read_wake_pin(&mut self, chip: &str, pin: &str) -> Result<u8, String> {
+            Ok(self
+                .pins
+                .get(&(chip.to_string(), pin.to_string()))
+                .copied()
+                .unwrap_or(1))
+        }
+
+        fn set_wake_pin(&mut self, chip: &str, pin: &str, level: u8) -> Result<(), String> {
+            self.pins.insert((chip.to_string(), pin.to_string()), level);
+            self.sync_axis_strap_pins();
+            Ok(())
+        }
+    }
+
+    // 1. Instantiate 5 live `k2foc-fw` firmware rigs (`X, Y, Z, Z1` on 023 + `E` on 022)
+    let axis_offsets = [296.36_f32, 482.09_f32, -74.39_f32, 458.28_f32];
+    let mut axes: Vec<SimFocHardwareRig> = axis_offsets
+        .iter()
+        .enumerate()
+        .map(|(i, &off)| {
+            SimFocHardwareRig::new_from_k2plus_cal(
+                BoardVariant::Nema17Axis023,
+                *b"k2foc_03_023",
+                off,
+                false,
+                0.05,
+                1.0,
+                [0xCD, 0xAB, 0x00, 0x00, 0x00, 0x00, 0x00, (i as u8) + 1],
+                BoardSpec::NEMA17_AXIS_023,
+                off,
+                false,
+                1.2e-5,
+                false,
+            )
+        })
+        .collect();
+    let e_rig = SimFocHardwareRig::new_from_k2plus_cal(
+        BoardVariant::ExtruderPancake022,
+        *b"k2foc_03_022",
+        223.6904,
+        true,
+        0.02,
+        1.0,
+        [0x5A, 0x5A, 0xE0, 0x22, 0x11, 0x22, 0x33, 0x44],
+        BoardSpec::EXTRUDER_PANCAKE_022,
+        223.6904,
+        true,
+        0.6e-5,
+        true,
+    );
+    for rig in &mut axes {
+        rig.sync_analog_and_encoder_mmio();
+    }
+
+    let mut cfg = K2MotorBusConfig::default();
+    cfg.cfs_detect = false;
+    cfg.wake_delay_s = 0.01;
+    cfg.extruder_addrs = vec![0x81];
+    cfg.wake_pins = vec![
+        WakePinSpec::parse("PB8=0").unwrap(),
+        WakePinSpec::parse("PB7=0").unwrap(),
+        WakePinSpec::parse("PB10=0").unwrap(),
+        WakePinSpec::parse("PB9=1").unwrap(),
+        WakePinSpec::parse("PB6=1").unwrap(),
+        WakePinSpec::parse("PB5=0").unwrap(),
+        WakePinSpec::parse("PB15=1").unwrap(),
+        WakePinSpec::parse("PA1=1").unwrap(),
+        WakePinSpec::parse("nozzle_mcu:PB4=0").unwrap(),
+        WakePinSpec::parse("nozzle_mcu:PB5=0").unwrap(),
+    ];
+    cfg.param_overrides.insert(
+        "x".to_string(),
+        vec![ParamOverrideSpec {
+            pid: 0x46,
+            name: "controller_pos_loop_pid_param_kp".to_string(),
+            vtype: ParamType::Float,
+            target: 300.0,
+        }],
+    );
+
+    let mut bus = K2MotorBus::new(cfg);
+    let mut host = Sim5MotorHost {
+        now: 1.0,
+        raws: Vec::new(),
+        infos: Vec::new(),
+    };
+    let mut transport = Sim5MotorBusTransport {
+        axes,
+        e: e_rig,
+        pins: BTreeMap::new(),
+    };
+
+    // 2. Wake & initialize all 5 motors via real `K2MotorBus::wake_motors`
+    assert!(bus.wake_motors(&mut host, &mut transport).unwrap());
+    assert!(bus.motors_ready);
+    assert_eq!(bus.motors.len(), 5);
+    assert!(bus.motors.values().all(|&ok| ok));
+    assert!(bus.calibration_warnings.is_empty(), "{:?}", bus.calibration_warnings);
+    assert!(bus.param_override_warnings.is_empty(), "{:?}", bus.param_override_warnings);
+    assert!((transport.axes[0].node.foc.pos_kp - 300.0).abs() < 1.0e-3);
+    for rig in &transport.axes {
+        assert!(rig.node.boot_confirmed);
+    }
+    assert!(transport.e.node.boot_confirmed);
+
+    // Arm `0x17` SRAM trace rings on X & E via `K2MotorBus`
+    bus.arm_foc_trace_ring(&mut transport, "x", 1, true).unwrap();
+    bus.arm_foc_trace_ring(&mut transport, "e", 1, true).unwrap();
+
+    // 3. Drive synchronized CoreXY + Dual-Z + Extruder move through real `Toolhead` + `k2fast` + `stepcompress`
+    let fake_main = RunningFakeMcu::spawn("gd32f303xe", 120_000_000.0);
+    let fake_nozzle = RunningFakeMcu::spawn("gd32f303xb", 120_000_000.0);
+    let mut registry = McuRegistry::new();
+    let main_cs = McuClockSync::Primary(Arc::clone(registry.primary_clocksync()));
+    let noz_cs = McuClockSync::new_secondary(Arc::clone(registry.primary_clocksync()));
+    let mcu_main = Mcu::with_fast_timeouts(
+        "mcu",
+        McuTransport::RawFd {
+            fd: fake_main.host_fd,
+            fd_type: SQT_UART,
+            client_id: 0,
+            own_fd: true,
+        },
+        main_cs,
+        Duration::from_millis(2),
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    let mcu_nozzle = Mcu::with_fast_timeouts(
+        "nozzle_mcu",
+        McuTransport::RawFd {
+            fd: fake_nozzle.host_fd,
+            fd_type: SQT_UART,
+            client_id: 0,
+            own_fd: true,
+        },
+        noz_cs,
+        Duration::from_millis(2),
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    registry.insert_mcu(Arc::clone(&mcu_main));
+    registry.insert_mcu(Arc::clone(&mcu_nozzle));
+    registry.connect_all_identify().unwrap();
+
+    let mut th_cfg = ToolheadConfig::default();
+    th_cfg.max_velocity = 400.0;
+    th_cfg.max_accel = 8_000.0;
+    th_cfg.square_corner_velocity = 9.0;
+    let mut th = Toolhead::new(Arc::clone(&mcu_main), th_cfg).unwrap();
+    let shared_en = PinParams::parse("!PA9", true, false).unwrap();
+    let sx = make_stepper_cfg("stepper_x", "PB8", "!PB7", 40.0, -10.0, 352.5, 352.5);
+    let sy = make_stepper_cfg("stepper_y", "PB10", "PB9", 40.0, -6.2, 400.0, -6.2);
+    let sz = make_stepper_cfg("stepper_z", "PB6", "PB5", 8.0, -10.0, 360.0, 0.0);
+    let sz1 = make_stepper_cfg("stepper_z1", "PB15", "PA1", 8.0, -10.0, 360.0, 0.0);
+    let mut se = make_stepper_cfg("extruder", "nozzle_mcu:PB5", "!nozzle_mcu:PB4", 6.9, -1000.0, 1000.0, 0.0);
+    se.microsteps = 16;
+    se.full_steps_per_rotation = 200;
+
+    th.add_kinematic_stepper(&sx, Arc::clone(&mcu_main), Some((Arc::clone(&mcu_main), shared_en.clone())), StepperKinSpec::CoreXY(b'+')).unwrap();
+    th.add_kinematic_stepper(&sy, Arc::clone(&mcu_main), Some((Arc::clone(&mcu_main), shared_en.clone())), StepperKinSpec::CoreXY(b'-')).unwrap();
+    th.add_kinematic_stepper(&sz, Arc::clone(&mcu_main), Some((Arc::clone(&mcu_main), shared_en.clone())), StepperKinSpec::Cartesian(b'z')).unwrap();
+    th.add_kinematic_stepper(&sz1, Arc::clone(&mcu_main), Some((Arc::clone(&mcu_main), shared_en)), StepperKinSpec::Cartesian(b'z')).unwrap();
+    th.setup_extruder(&se, ExtruderKinConfig::default(), Arc::clone(&mcu_nozzle), Some((Arc::clone(&mcu_nozzle), PinParams::parse("!nozzle_mcu:PB2", true, false).unwrap()))).unwrap();
+
+    registry.finalize_all(false).unwrap();
+    th.bind_mcu_queues().unwrap();
+    th.set_position([100.0, 100.0, 0.4, 0.0], "xyz").unwrap();
+    th.move_gcode_to([120.0, 115.0, 4.4, 2.0], 180.0).unwrap();
+    th.flush_step_generation().unwrap();
+    thread::sleep(Duration::from_millis(40));
+
+    let oid_x = th.steppers[0].oid;
+    let oid_y = th.steppers[1].oid;
+    let oid_z = th.steppers[2].oid;
+    let oid_z1 = th.steppers[3].oid;
+    let oid_e = th.extruder_stepper.as_ref().unwrap().oid;
+    let main_cmds = fake_main.state.received_cmds.lock().unwrap().clone();
+    let noz_cmds = fake_nozzle.state.received_cmds.lock().unwrap().clone();
+
+    let (t0_x, edges_x) = decode_step_edges_from_mcu_cmds(&main_cmds, oid_x, true, 120_000_000.0);
+    let (t0_y, edges_y) = decode_step_edges_from_mcu_cmds(&main_cmds, oid_y, false, 120_000_000.0);
+    let (t0_z, edges_z) = decode_step_edges_from_mcu_cmds(&main_cmds, oid_z, false, 120_000_000.0);
+    let (t0_z1, edges_z1) = decode_step_edges_from_mcu_cmds(&main_cmds, oid_z1, false, 120_000_000.0);
+    let (t0_e, edges_e) = decode_step_edges_from_mcu_cmds(&noz_cmds, oid_e, true, 120_000_000.0);
+
+    // Clear strap DIR/STEP idle state and enable all 5 `PB5 = LOW` bridges through `9 ms` shunt probe
+    let all_rigs: [&mut SimFocHardwareRig; 5] = {
+        let [rx, ry, rz, rz1] = transport.axes.as_mut_slice() else { unreachable!() };
+        [rx, ry, rz, rz1, &mut transport.e]
+    };
+    for rig in all_rigs {
+        rig.last_dir_pb8_high = true;
+        rig.node.io.set_step_dir_pins(false, true);
+        rig.node.on_dir_exti8_irq();
+        rig.node.io.set_pb5_enable_active_low(true);
+        for _ in 0..270 {
+            rig.step_35us_no_speed_gen();
+        }
+        assert!(rig.node.foc.pb9_bridge_enabled);
+    }
+
+    let t0_main = [t0_x, t0_y, t0_z, t0_z1].into_iter().flatten().min().unwrap();
+    let stream_sets = [
+        (t0_main, &edges_x),
+        (t0_main, &edges_y),
+        (t0_main, &edges_z),
+        (t0_main, &edges_z1),
+        (t0_e.unwrap(), &edges_e),
+    ];
+    let max_last_rel_s = stream_sets
+        .iter()
+        .map(|(t0, ed)| ((ed.last().unwrap().0.saturating_sub(*t0)) as f64) / 120_000_000.0)
+        .fold(0.0_f64, f64::max)
+        + 0.060;
+    let total_ticks = ((max_last_rel_s / (INNER_LOOP_DT_S as f64)).ceil() as usize).min(45_000);
+    let mut cursors = [0usize; 5];
+
+    for k in 0..total_ticks {
+        let t_end_s = ((k + 1) as f64) * (INNER_LOOP_DT_S as f64);
+        for idx in 0..5 {
+            let rig = if idx < 4 {
+                &mut transport.axes[idx]
+            } else {
+                &mut transport.e
+            };
+            let (t0_120m, edges) = stream_sets[idx];
+            let clk120_end = t0_120m + ((t_end_s * 120_000_000.0) as u64);
+            while cursors[idx] < edges.len() && edges[cursors[idx]].0 <= clk120_end {
+                let delta = edges[cursors[idx]].1;
+                rig.inject_explicit_step_pulse(delta >= 0);
+                cursors[idx] += 1;
+            }
+            rig.step_35us_no_speed_gen();
+        }
+    }
+
+    // 4. Verify zero faults, exact step delivery, and tight tracking on all 5 firmware nodes!
+    let labels = ["x", "y", "z", "z1", "e"];
+    let mm_per_rev = [40.0_f32, 40.0, 8.0, 8.0, 6.9];
+    for idx in 0..5 {
+        let rig = if idx < 4 {
+            &transport.axes[idx]
+        } else {
+            &transport.e
+        };
+        assert_eq!(rig.node.foc.error_bits, 0, "motor {} faulted", labels[idx]);
+        assert!(!rig.node.foc.probation_active, "motor {} failed probation", labels[idx]);
+        let start_theta = stream_sets[idx].1.iter().map(|e| e.1).sum::<i64>() as f32
+            * (std::f32::consts::TAU / (STEP_PULSES_PER_REV as f32))
+            + (axis_offsets.get(idx).copied().unwrap_or(223.6904) * ELEC_RAD_PER_ENCODER_COUNT);
+        let err_rad = wrap_angle_pi_f32(
+            rig.node.foc.pos_ref_rad - rig.node.foc.pos_fdb_unwrapped_rad,
+        );
+        let err_um = (err_rad / std::f32::consts::TAU) * mm_per_rev[idx] * 1000.0;
+        let _ = start_theta;
+        assert!(
+            err_um.abs() < 20.0,
+            "motor {} settled error {:.2} um too large",
+            labels[idx],
+            err_um
+        );
+    }
+
+    // 5. Read back `0x17` trace rings from X & E through `K2MotorBus::read_foc_trace_ring`
+    let (st_x, rep_x) = bus.read_foc_trace_ring(&mut transport, "x", 64, 40.0).unwrap();
+    let (st_e, rep_e) = bus.read_foc_trace_ring(&mut transport, "e", 64, 6.9).unwrap();
+    assert!(st_x.captured > 10 && !rep_x.samples.is_empty());
+    assert!(st_e.captured > 10 && !rep_e.samples.is_empty());
 }
