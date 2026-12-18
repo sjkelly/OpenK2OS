@@ -700,6 +700,7 @@ dependencies = [
  "k2klippy",
  "k2pa",
  "k2raker",
+ "k2screen",
  "k2vision",
  "libc",
 ]
@@ -809,6 +810,19 @@ dependencies = [
  "serde",
  "serde_json",
  "slab",
+]
+
+[[package]]
+name = "k2screen"
+version = "0.1.0"
+dependencies = [
+ "k2raker",
+ "libc",
+ "png",
+ "rustc-hash",
+ "serde",
+ "serde_json",
+ "zune-jpeg",
 ]
 
 [[package]]

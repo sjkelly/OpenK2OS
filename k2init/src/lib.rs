@@ -1262,7 +1262,7 @@ pub fn map_s6_service_name(raw_svc: &str) -> Option<&'static str> {
         "moonraker" => Some("moonraker"),
         "klipper-k2busd" | "k2busd" => Some("k2busd"),
         "webcamd" | "k2cam" => Some("k2cam"),
-        "KlipperScreen" | "helixscreen" => Some("helixscreen"),
+        "KlipperScreen" | "helixscreen" | "k2screen" => Some("k2screen"),
         "dropbear" => Some("dropbear"),
         "net-eth0" => Some("net-eth0"),
         "net-wlan0" => Some("net-wlan0"),
@@ -1284,6 +1284,11 @@ fn is_service_running(raw_svc: &str) -> bool {
     let dir = root.join(s6_name);
     if dir.is_dir() {
         return read_live_svstatus(&dir).map(|st| st.is_up()).unwrap_or(false);
+    }
+    if s6_name == "k2screen" && root.join("helixscreen").is_dir() {
+        return read_live_svstatus(&root.join("helixscreen"))
+            .map(|st| st.is_up())
+            .unwrap_or(false);
     }
     if (s6_name == "k2busd" && Path::new("/var/run/k2busd.sock").exists())
         || s6_name == "klipper"
@@ -1336,7 +1341,9 @@ fn systemctl_list_units() -> i32 {
     if root.join("k2cam").is_dir() {
         print_unit_line("webcamd");
     }
-    if root.join("helixscreen").is_dir()
+    if root.join("k2screen").is_dir() {
+        print_unit_line("k2screen");
+    } else if root.join("helixscreen").is_dir()
         && (is_executable_file(Path::new("/opt/helixscreen/bin/helix-screen"))
             || is_executable_file(Path::new("/mnt/UDISK/helixscreen/bin/helix-screen")))
     {
@@ -1437,6 +1444,39 @@ fn systemctl_show(args: &[String]) -> i32 {
     0
 }
 
+pub fn map_cmdline_to_unit(cmdline: &str) -> Option<&'static str> {
+    if let Some(argv0) = cmdline.split_whitespace().next() {
+        let exe = Path::new(argv0)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(argv0);
+        match exe {
+            "k2screen" => return Some("k2screen.service"),
+            "helix-screen" => return Some("KlipperScreen.service"),
+            "k2klippy" | "k2host" => return Some("klipper.service"),
+            "k2raker" | "moonraker" => return Some("moonraker.service"),
+            "k2busd" => return Some("klipper-k2busd.service"),
+            "k2cam" => return Some("webcamd.service"),
+            _ => {}
+        }
+    }
+    if cmdline.contains("k2klippy") || cmdline.contains("k2host") {
+        Some("klipper.service")
+    } else if cmdline.contains("k2screen") {
+        Some("k2screen.service")
+    } else if cmdline.contains("helix-screen") {
+        Some("KlipperScreen.service")
+    } else if cmdline.contains("k2raker") || cmdline.contains("moonraker") {
+        Some("moonraker.service")
+    } else if cmdline.contains("k2busd") {
+        Some("klipper-k2busd.service")
+    } else if cmdline.contains("k2cam") {
+        Some("webcamd.service")
+    } else {
+        None
+    }
+}
+
 fn systemctl_status(args: &[String]) -> i32 {
     let Some(target) = args.first().map(String::as_str).filter(|s| !s.is_empty()) else {
         return 2;
@@ -1463,16 +1503,8 @@ fn systemctl_status(args: &[String]) -> i32 {
                 }
             }
             let cmdline = String::from_utf8_lossy(&buf);
-            if cmdline.contains("k2klippy") || cmdline.contains("k2host") {
-                unit = "klipper.service".to_string();
-            } else if cmdline.contains("k2raker") || cmdline.contains("moonraker") {
-                unit = "moonraker.service".to_string();
-            } else if cmdline.contains("k2busd") {
-                unit = "klipper-k2busd.service".to_string();
-            } else if cmdline.contains("k2cam") {
-                unit = "webcamd.service".to_string();
-            } else if cmdline.contains("helix-screen") {
-                unit = "KlipperScreen.service".to_string();
+            if let Some(mapped) = map_cmdline_to_unit(&cmdline) {
+                unit = mapped.to_string();
             }
         }
     }
@@ -1536,6 +1568,8 @@ fn systemctl_action(action: &str, args: &[String]) -> i32 {
         && root.join("k2host").is_dir()
     {
         dir = root.join("k2host");
+    } else if !dir.is_dir() && s6_name == "k2screen" && root.join("helixscreen").is_dir() {
+        dir = root.join("helixscreen");
     }
     if !dir.is_dir() {
         eprintln!("Service directory missing: {}", dir.display());
@@ -1886,9 +1920,23 @@ mod tests {
         assert_eq!(map_s6_service_name("klipper.service"), Some("klipper"));
         assert_eq!(map_s6_service_name("klipper-k2busd"), Some("k2busd"));
         assert_eq!(map_s6_service_name("webcamd.service"), Some("k2cam"));
-        assert_eq!(map_s6_service_name("KlipperScreen"), Some("helixscreen"));
+        assert_eq!(map_s6_service_name("k2screen"), Some("k2screen"));
+        assert_eq!(map_s6_service_name("KlipperScreen"), Some("k2screen"));
+        assert_eq!(map_s6_service_name("helixscreen"), Some("k2screen"));
         assert_eq!(map_s6_service_name("nginx"), None);
         assert_eq!(map_s6_service_name("tune-irq"), None);
+        assert_eq!(
+            map_cmdline_to_unit("/usr/bin/k2screen run --ui-sock /run/k2raker-ui.sock"),
+            Some("k2screen.service")
+        );
+        assert_eq!(
+            map_cmdline_to_unit("/opt/k2-openklipper/k2host/k2host --raker-log /tmp/m.log"),
+            Some("klipper.service")
+        );
+        assert_eq!(
+            map_cmdline_to_unit("python3 -c loop /opt/k2-openklipper/k2raker/k2raker"),
+            Some("moonraker.service")
+        );
     }
 
     #[test]

@@ -1,0 +1,1017 @@
+//! Event-driven runtime tying [`DisplaySink`], [`InputSource`], [`BacklightPolicy`],
+//! [`WifiControl`], [`UiClient`], and [`UiApp`] together with `libc::poll` (<1% idle CPU),
+//! diff-rect blitting, touch wake absorption, and `SIGUSR1` splash handoff.
+
+use std::io;
+use std::os::unix::io::RawFd;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use k2raker::ui_ipc::{UiCommand, DEFAULT_UI_IPC_SOCKET};
+
+use crate::backlight::{
+    BacklightControl, BacklightPolicy, BacklightState, SimBacklight, SysfsBacklight,
+    DEFAULT_BACKLIGHT_DIR, K2_PWM5_FLOOR_PCT,
+};
+use crate::client::{SimUiClient, UdsUiClient, UiClient};
+use crate::fb::{Canvas, DisplaySink, FbDevice, Rotation, SimDisplay, DEFAULT_FB_PATH};
+use crate::settings::{ScreenSettings, DEFAULT_HELIX_SETTINGS_PATH, DEFAULT_SETTINGS_PATH};
+use crate::thumbs::{ThumbCache, DEFAULT_GCODES_DIR, DEFAULT_THUMB_CACHE_MAX};
+use crate::touch::{EvdevTouch, GestureDetector, InputSource, TouchEvent, DEFAULT_TOUCH_PATH};
+use crate::ui::{Screen, UiApp, UiEffect, LOGICAL_H, LOGICAL_W};
+use crate::wifi::{
+    SimWifi, WifiControl, WifiNetwork, WifiStatus, WpaSupplicantClient, DEFAULT_WPA_CLIENT_DIR,
+    DEFAULT_WPA_CTRL_SOCK,
+};
+
+#[derive(Debug, Clone)]
+pub struct RunConfig {
+    pub fb_path: PathBuf,
+    pub touch_path: PathBuf,
+    pub backlight_dir: PathBuf,
+    pub wpa_ctrl_sock: PathBuf,
+    pub wpa_client_dir: PathBuf,
+    pub ui_ipc_sock: PathBuf,
+    pub gcodes_dir: PathBuf,
+    pub settings_path: PathBuf,
+    pub helix_settings_path: PathBuf,
+    pub rotation: Rotation,
+    pub splash_pid: Option<u32>,
+    pub sim_mode: bool,
+    pub max_frames: Option<u32>,
+    pub screenshot_path: Option<PathBuf>,
+}
+
+impl Default for RunConfig {
+    fn default() -> Self {
+        Self {
+            fb_path: PathBuf::from(DEFAULT_FB_PATH),
+            touch_path: PathBuf::from(DEFAULT_TOUCH_PATH),
+            backlight_dir: PathBuf::from(DEFAULT_BACKLIGHT_DIR),
+            wpa_ctrl_sock: PathBuf::from(DEFAULT_WPA_CTRL_SOCK),
+            wpa_client_dir: PathBuf::from(DEFAULT_WPA_CLIENT_DIR),
+            ui_ipc_sock: PathBuf::from(DEFAULT_UI_IPC_SOCKET),
+            gcodes_dir: PathBuf::from(DEFAULT_GCODES_DIR),
+            settings_path: PathBuf::from(DEFAULT_SETTINGS_PATH),
+            helix_settings_path: PathBuf::from(DEFAULT_HELIX_SETTINGS_PATH),
+            rotation: Rotation::Deg270,
+            splash_pid: None,
+            sim_mode: false,
+            max_frames: None,
+            screenshot_path: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum WifiUpdate {
+    Status(WifiStatus),
+    Scan(Vec<WifiNetwork>),
+    Toast { message: String, is_error: bool },
+}
+
+pub trait WifiRunner {
+    fn raw_fd(&self) -> Option<RawFd> {
+        None
+    }
+    fn request_status(&mut self);
+    fn request_scan(&mut self);
+    fn request_connect(&mut self, ssid: String, psk: Option<String>);
+    fn request_disconnect(&mut self);
+    fn poll_updates(&mut self, out: &mut Vec<WifiUpdate>);
+}
+
+/// Synchronous [`WifiRunner`] used in deterministic simulators and headless tests.
+pub struct SyncWifiRunner<W: WifiControl> {
+    pub wifi: W,
+    pending: Vec<WifiUpdate>,
+}
+
+impl<W: WifiControl> SyncWifiRunner<W> {
+    pub fn new(wifi: W) -> Self {
+        Self {
+            wifi,
+            pending: Vec::new(),
+        }
+    }
+}
+
+impl<W: WifiControl> WifiRunner for SyncWifiRunner<W> {
+    fn request_status(&mut self) {
+        if let Ok(st) = self.wifi.status() {
+            self.pending.push(WifiUpdate::Status(st));
+        }
+    }
+
+    fn request_scan(&mut self) {
+        match self.wifi.scan() {
+            Ok(nets) => self.pending.push(WifiUpdate::Scan(nets)),
+            Err(e) => self.pending.push(WifiUpdate::Toast {
+                message: format!("Wi-Fi scan error: {e}"),
+                is_error: true,
+            }),
+        }
+    }
+
+    fn request_connect(&mut self, ssid: String, psk: Option<String>) {
+        match self.wifi.connect(&ssid, psk.as_deref()) {
+            Ok(()) => {
+                self.pending.push(WifiUpdate::Toast {
+                    message: format!("Connected to {ssid}"),
+                    is_error: false,
+                });
+                if let Ok(st) = self.wifi.status() {
+                    self.pending.push(WifiUpdate::Status(st));
+                }
+            }
+            Err(e) => self.pending.push(WifiUpdate::Toast {
+                message: format!("Wi-Fi connect failed: {e}"),
+                is_error: true,
+            }),
+        }
+    }
+
+    fn request_disconnect(&mut self) {
+        match self.wifi.disconnect() {
+            Ok(()) => {
+                self.pending.push(WifiUpdate::Toast {
+                    message: "Wi-Fi disconnected".to_string(),
+                    is_error: false,
+                });
+                if let Ok(st) = self.wifi.status() {
+                    self.pending.push(WifiUpdate::Status(st));
+                }
+            }
+            Err(e) => self.pending.push(WifiUpdate::Toast {
+                message: format!("Wi-Fi disconnect failed: {e}"),
+                is_error: true,
+            }),
+        }
+    }
+
+    fn poll_updates(&mut self, out: &mut Vec<WifiUpdate>) {
+        out.append(&mut self.pending);
+    }
+}
+
+enum WifiTask {
+    Status,
+    Scan,
+    Connect { ssid: String, psk: Option<String> },
+    Disconnect,
+    Stop,
+}
+
+/// Non-blocking background Wi-Fi runner with wakeup pipe for `libc::poll`.
+pub struct AsyncWifiRunner {
+    req_tx: Sender<WifiTask>,
+    resp_rx: Receiver<WifiUpdate>,
+    wake_rd: RawFd,
+    wake_wr: RawFd,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+impl AsyncWifiRunner {
+    pub fn start(ctrl_sock: PathBuf, client_dir: PathBuf) -> io::Result<Self> {
+        let mut fds = [0 as libc::c_int; 2];
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        for fd in fds {
+            unsafe {
+                let flags = libc::fcntl(fd, libc::F_GETFL);
+                libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+                let fd_flags = libc::fcntl(fd, libc::F_GETFD);
+                libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC);
+            }
+        }
+        let wake_rd = fds[0];
+        let wake_wr = fds[1];
+        let (req_tx, req_rx) = mpsc::channel::<WifiTask>();
+        let (resp_tx, resp_rx) = mpsc::channel::<WifiUpdate>();
+
+        let worker = thread::Builder::new()
+            .name("k2screen-wifi".to_string())
+            .spawn(move || {
+                while let Ok(task) = req_rx.recv() {
+                    if matches!(task, WifiTask::Stop) {
+                        break;
+                    }
+                    let mut runner = match WpaSupplicantClient::connect(&ctrl_sock, &client_dir) {
+                        Ok(c) => Some(SyncWifiRunner::new(c)),
+                        Err(e) => {
+                            let _ = resp_tx.send(WifiUpdate::Toast {
+                                message: format!("wpa_supplicant unavailable: {e}"),
+                                is_error: true,
+                            });
+                            None
+                        }
+                    };
+                    if let Some(ref mut r) = runner {
+                        match task {
+                            WifiTask::Status => r.request_status(),
+                            WifiTask::Scan => r.request_scan(),
+                            WifiTask::Connect { ssid, psk } => r.request_connect(ssid, psk),
+                            WifiTask::Disconnect => r.request_disconnect(),
+                            WifiTask::Stop => break,
+                        }
+                        let mut updates = Vec::new();
+                        r.poll_updates(&mut updates);
+                        for u in updates {
+                            let _ = resp_tx.send(u);
+                        }
+                    }
+                    let b = 1u8;
+                    unsafe {
+                        libc::write(wake_wr, &b as *const u8 as *const libc::c_void, 1);
+                    }
+                }
+            })?;
+
+        Ok(Self {
+            req_tx,
+            resp_rx,
+            wake_rd,
+            wake_wr,
+            worker: Some(worker),
+        })
+    }
+}
+
+impl Drop for AsyncWifiRunner {
+    fn drop(&mut self) {
+        let _ = self.req_tx.send(WifiTask::Stop);
+        if let Some(h) = self.worker.take() {
+            let _ = h.join();
+        }
+        unsafe {
+            libc::close(self.wake_rd);
+            libc::close(self.wake_wr);
+        }
+    }
+}
+
+impl WifiRunner for AsyncWifiRunner {
+    fn raw_fd(&self) -> Option<RawFd> {
+        Some(self.wake_rd)
+    }
+
+    fn request_status(&mut self) {
+        let _ = self.req_tx.send(WifiTask::Status);
+    }
+
+    fn request_scan(&mut self) {
+        let _ = self.req_tx.send(WifiTask::Scan);
+    }
+
+    fn request_connect(&mut self, ssid: String, psk: Option<String>) {
+        let _ = self.req_tx.send(WifiTask::Connect { ssid, psk });
+    }
+
+    fn request_disconnect(&mut self) {
+        let _ = self.req_tx.send(WifiTask::Disconnect);
+    }
+
+    fn poll_updates(&mut self, out: &mut Vec<WifiUpdate>) {
+        let mut buf = [0u8; 32];
+        loop {
+            let n =
+                unsafe { libc::read(self.wake_rd, buf.as_mut_ptr().cast::<libc::c_void>(), 32) };
+            if n <= 0 {
+                break;
+            }
+        }
+        while let Ok(u) = self.resp_rx.try_recv() {
+            out.push(u);
+        }
+    }
+}
+
+struct NullTouch;
+impl InputSource for NullTouch {
+    fn poll_events(&mut self, _out: &mut Vec<TouchEvent>) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+pub struct RuntimeSession<D, I, B, W, C>
+where
+    D: DisplaySink,
+    I: InputSource,
+    B: BacklightControl,
+    W: WifiRunner,
+    C: UiClient,
+{
+    pub display: D,
+    pub input: I,
+    pub backlight: B,
+    pub policy: BacklightPolicy,
+    pub wifi: W,
+    pub client: C,
+    pub app: UiApp,
+    pub thumbs: ThumbCache,
+    pub gesture: GestureDetector,
+    pub settings_path: Option<PathBuf>,
+    pub splash_pid: Option<u32>,
+    pub splash_signaled: bool,
+    pub rendered_frames: u64,
+    canvas: Canvas,
+    prev_canvas: Canvas,
+    has_prev_frame: bool,
+    absorb_until_up: bool,
+    requested_initial_files: bool,
+    was_connected: bool,
+    current_sub_hz: u8,
+    next_wifi_poll_ms: u64,
+}
+
+impl<D, I, B, W, C> RuntimeSession<D, I, B, W, C>
+where
+    D: DisplaySink,
+    I: InputSource,
+    B: BacklightControl,
+    W: WifiRunner,
+    C: UiClient,
+{
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        display: D,
+        input: I,
+        mut backlight: B,
+        wifi: W,
+        client: C,
+        settings: ScreenSettings,
+        settings_path: Option<PathBuf>,
+        gcodes_dir: PathBuf,
+        splash_pid: Option<u32>,
+    ) -> Self {
+        let mut policy = BacklightPolicy::new(0);
+        settings.apply_to_backlight_policy(&mut policy);
+        let _ = backlight.set_power(true);
+        let _ = backlight.set_brightness_pct(settings.brightness_pct);
+
+        Self {
+            display,
+            input,
+            backlight,
+            policy,
+            wifi,
+            client,
+            app: UiApp::new(settings),
+            thumbs: ThumbCache::new(gcodes_dir, DEFAULT_THUMB_CACHE_MAX),
+            gesture: GestureDetector::default(),
+            settings_path,
+            splash_pid,
+            splash_signaled: false,
+            rendered_frames: 0,
+            canvas: Canvas::new_filled(LOGICAL_W, LOGICAL_H, 0),
+            prev_canvas: Canvas::new_filled(LOGICAL_W, LOGICAL_H, 0),
+            has_prev_frame: false,
+            absorb_until_up: false,
+            requested_initial_files: false,
+            was_connected: false,
+            current_sub_hz: 1,
+            next_wifi_poll_ms: 0,
+        }
+    }
+
+    pub fn canvas(&self) -> &Canvas {
+        &self.canvas
+    }
+
+    pub fn desired_sub_hz(&self) -> u8 {
+        if self.policy.state() == BacklightState::Sleeping {
+            return 0;
+        }
+        let active_activity = matches!(
+            self.app.snap.print_state,
+            k2raker::ui_ipc::PrintState::Printing | k2raker::ui_ipc::PrintState::Paused
+        ) || self.app.snap.extruder_target > 0.5
+            || self.app.snap.bed_target > 0.5
+            || self.app.snap.chamber_target > 0.5
+            || matches!(self.app.screen, Screen::Control | Screen::Hardware);
+        if self.policy.state() == BacklightState::Awake && active_activity {
+            4
+        } else {
+            1
+        }
+    }
+
+    pub fn step(&mut self, now_ms: u64) {
+        let prev_bl_state = self.policy.state();
+
+        // 1. Poll touch events with wake absorption (ignore entire wake stroke until Up)
+        let mut raw_events = Vec::new();
+        let _ = self.input.poll_events(&mut raw_events);
+        for ev in raw_events {
+            match ev {
+                TouchEvent::Down { .. } => {
+                    if let Ok(true) = self.policy.on_touch(now_ms, &mut self.backlight) {
+                        self.absorb_until_up = true;
+                        continue;
+                    }
+                    if !self.absorb_until_up {
+                        if let Some(g) = self.gesture.on_event(ev, now_ms) {
+                            let eff = self.app.handle_gesture(g, now_ms);
+                            self.apply_effects(eff);
+                        }
+                    }
+                }
+                TouchEvent::Move { .. } => {
+                    if self.absorb_until_up {
+                        continue;
+                    }
+                    if let Some(g) = self.gesture.on_event(ev, now_ms) {
+                        let eff = self.app.handle_gesture(g, now_ms);
+                        self.apply_effects(eff);
+                    }
+                }
+                TouchEvent::Up { .. } => {
+                    if self.absorb_until_up {
+                        self.absorb_until_up = false;
+                        continue;
+                    }
+                    if let Some(g) = self.gesture.on_event(ev, now_ms) {
+                        let eff = self.app.handle_gesture(g, now_ms);
+                        self.apply_effects(eff);
+                    }
+                }
+            }
+        }
+        if !self.absorb_until_up {
+            if let Some(g) = self.gesture.tick(now_ms) {
+                let eff = self.app.handle_gesture(g, now_ms);
+                self.apply_effects(eff);
+            }
+        }
+
+        // 2. Poll UI IPC snapshots & async command replies
+        match self.client.poll_snapshot() {
+            Ok(Some(snap)) => self.app.on_snapshot(snap),
+            Ok(None) => self.app.set_connected(self.client.is_connected()),
+            Err(_) => {
+                self.app.set_connected(false);
+                self.requested_initial_files = false;
+            }
+        }
+        let is_conn = self.client.is_connected();
+        if is_conn && !self.was_connected {
+            self.current_sub_hz = 1;
+        }
+        self.was_connected = is_conn;
+
+        if is_conn && !self.requested_initial_files {
+            self.requested_initial_files = true;
+            let _ = self.client.submit_command(UiCommand::ListFiles {
+                root: "gcodes".to_string(),
+            });
+        }
+        for env in self.client.drain_replies() {
+            self.app.on_reply(env.reply, now_ms);
+        }
+
+        // 3. Poll Wi-Fi runner updates & passive refresh only when not sleeping
+        let bl_before_tick = self.policy.state();
+        if bl_before_tick != BacklightState::Sleeping && now_ms >= self.next_wifi_poll_ms {
+            self.next_wifi_poll_ms = now_ms.saturating_add(15_000);
+            self.wifi.request_status();
+        }
+        let mut wifi_updates = Vec::new();
+        self.wifi.poll_updates(&mut wifi_updates);
+        for u in wifi_updates {
+            match u {
+                WifiUpdate::Status(st) => self.app.on_wifi_status(st),
+                WifiUpdate::Scan(nets) => self.app.on_wifi_scan(nets, now_ms),
+                WifiUpdate::Toast { message, is_error } => {
+                    self.app.show_toast(message, is_error, now_ms);
+                }
+            }
+        }
+
+        // 4. Tick toast + backlight idle dim/sleep policy + adaptive IPC rate
+        self.app.tick(now_ms);
+        let is_printing = matches!(
+            self.app.snap.print_state,
+            k2raker::ui_ipc::PrintState::Printing | k2raker::ui_ipc::PrintState::Paused
+        );
+        let _ = self
+            .policy
+            .tick(now_ms, is_printing, &mut self.backlight);
+        let cur_bl_state = self.policy.state();
+
+        if prev_bl_state == BacklightState::Sleeping && cur_bl_state != BacklightState::Sleeping {
+            self.app.dirty = true;
+            if is_conn {
+                let _ = self.client.submit_command(UiCommand::GetSnapshot);
+            }
+        }
+
+        if is_conn {
+            let want_hz = self.desired_sub_hz();
+            if want_hz != self.current_sub_hz {
+                if self
+                    .client
+                    .submit_command(UiCommand::Subscribe { active_hz: want_hz })
+                    .is_ok()
+                {
+                    self.current_sub_hz = want_hz;
+                }
+            }
+        }
+
+        // 5. Dirty-rect diff blit when UI needs render and panel is awake/dimmed
+        if cur_bl_state != BacklightState::Sleeping && self.app.dirty {
+            self.app.render(&mut self.canvas, &mut self.thumbs);
+            let dirty_rect = if self.has_prev_frame {
+                self.canvas.diff_bounds(&self.prev_canvas)
+            } else {
+                Some(crate::fb::Rect::new(
+                    0,
+                    0,
+                    LOGICAL_W as i32,
+                    LOGICAL_H as i32,
+                ))
+            };
+            if let Some(r) = dirty_rect {
+                let _ = self.display.present_rect(&self.canvas, r);
+                self.rendered_frames += 1;
+                if self.has_prev_frame {
+                    if let Some((x, y, w, h)) =
+                        r.clamp_u32(self.canvas.width, self.canvas.height)
+                    {
+                        let lw = self.canvas.width as usize;
+                        let x0 = x as usize;
+                        let x1 = x0 + (w as usize);
+                        for row in (y as usize)..((y + h) as usize) {
+                            let off = row * lw;
+                            self.prev_canvas.pixels[off + x0..off + x1]
+                                .copy_from_slice(&self.canvas.pixels[off + x0..off + x1]);
+                        }
+                    }
+                } else {
+                    self.prev_canvas.pixels.copy_from_slice(&self.canvas.pixels);
+                    self.has_prev_frame = true;
+                }
+                if !self.splash_signaled {
+                    self.splash_signaled = true;
+                    if let Some(pid) = self.splash_pid {
+                        signal_splash_handoff(pid);
+                    }
+                }
+            }
+        }
+    }
+
+    fn apply_effects(&mut self, effects: Vec<UiEffect>) {
+        for eff in effects {
+            match eff {
+                UiEffect::SendCommand(cmd) => {
+                    if let Err(e) = self.client.submit_command(cmd) {
+                        self.app.show_toast(format!("IPC error: {e}"), true, 0);
+                    }
+                }
+                UiEffect::SetBacklightPct(pct) => {
+                    self.app.settings.apply_to_backlight_policy(&mut self.policy);
+                    if self.policy.state() == BacklightState::Awake {
+                        let _ = self.backlight.set_brightness_pct(pct);
+                    }
+                }
+                UiEffect::SleepNow => {
+                    self.absorb_until_up = false;
+                    let _ = self.policy.sleep_now(&mut self.backlight);
+                }
+                UiEffect::SaveSettings(s) => {
+                    s.apply_to_backlight_policy(&mut self.policy);
+                    if let Some(ref p) = self.settings_path {
+                        let _ = s.save_atomic(p);
+                    }
+                }
+                UiEffect::WifiRefresh => self.wifi.request_status(),
+                UiEffect::WifiScan => self.wifi.request_scan(),
+                UiEffect::WifiConnect { ssid, psk } => self.wifi.request_connect(ssid, psk),
+                UiEffect::WifiDisconnect => self.wifi.request_disconnect(),
+            }
+        }
+    }
+}
+
+fn signal_splash_handoff(pid: u32) {
+    if pid > 1 {
+        unsafe {
+            libc::kill(pid as libc::pid_t, libc::SIGUSR1);
+        }
+    }
+}
+
+static STOP_RUNTIME: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn handle_stop_sig(_sig: libc::c_int) {
+    STOP_RUNTIME.store(true, Ordering::SeqCst);
+}
+
+#[cfg(target_os = "linux")]
+fn install_runtime_signals() {
+    STOP_RUNTIME.store(false, Ordering::SeqCst);
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = handle_stop_sig as *const () as usize;
+        libc::sigemptyset(&mut sa.sa_mask);
+        sa.sa_flags = 0;
+        libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
+        libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
+    }
+}
+
+pub fn run_main(cfg: &RunConfig) -> i32 {
+    if cfg.sim_mode {
+        return run_sim_session(cfg);
+    }
+    run_hardware(cfg)
+}
+
+fn run_sim_session(cfg: &RunConfig) -> i32 {
+    let settings = ScreenSettings::default();
+    let display = SimDisplay::new(LOGICAL_W, LOGICAL_H, cfg.rotation);
+    let mut sim_client = SimUiClient::new();
+    let touch = crate::touch::SimTouch::default_k2_sim();
+    let bl = SimBacklight::new(settings.brightness_pct, K2_PWM5_FLOOR_PCT);
+    let mut wifi = SimWifi::default();
+    wifi.current = WifiStatus {
+        state: "COMPLETED".to_string(),
+        ssid: "Lab5G".to_string(),
+        bssid: "aa:bb:cc:dd:ee:ff".to_string(),
+        ip_address: "192.168.1.146".to_string(),
+        freq_mhz: 5260,
+        signal_dbm: Some(-58),
+    };
+    sim_client.snap.ip_addresses = vec!["192.168.1.146".to_string()];
+
+    let mut sess = RuntimeSession::new(
+        display,
+        touch,
+        bl,
+        SyncWifiRunner::new(wifi),
+        sim_client,
+        settings,
+        None,
+        cfg.gcodes_dir.clone(),
+        cfg.splash_pid,
+    );
+
+    let frames = cfg.max_frames.unwrap_or(2).clamp(1, 120);
+    for i in 0..frames {
+        sess.step(u64::from(i) * 50);
+    }
+    if let Some(ref out) = cfg.screenshot_path {
+        if let Err(e) = sess.display.save_png(out) {
+            eprintln!("k2screen run --sim: failed writing screenshot {}: {e}", out.display());
+            return 1;
+        }
+    }
+    0
+}
+
+fn run_hardware(cfg: &RunConfig) -> i32 {
+    install_runtime_signals();
+    let settings = ScreenSettings::load_or_migrate(&cfg.settings_path, &cfg.helix_settings_path);
+
+    let fb = match FbDevice::open_with_rotation(&cfg.fb_path, cfg.rotation.degrees()) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("k2screen: failed opening {}: {e}", cfg.fb_path.display());
+            return 1;
+        }
+    };
+    let info = fb.info();
+    let touch: Box<dyn InputSource> =
+        match EvdevTouch::open(&cfg.touch_path, info.xres, info.yres, cfg.rotation) {
+            Ok(t) => Box::new(t),
+            Err(e) => {
+                eprintln!(
+                    "k2screen: warning: touch {} unavailable ({e}); continuing display-only",
+                    cfg.touch_path.display()
+                );
+                Box::new(NullTouch)
+            }
+        };
+
+    struct BoxInput(Box<dyn InputSource>);
+    impl InputSource for BoxInput {
+        fn raw_fd(&self) -> Option<RawFd> {
+            self.0.raw_fd()
+        }
+        fn poll_events(&mut self, out: &mut Vec<TouchEvent>) -> io::Result<()> {
+            self.0.poll_events(out)
+        }
+    }
+
+    struct BoxBacklight(Box<dyn BacklightControl>);
+    impl BacklightControl for BoxBacklight {
+        fn get_brightness_pct(&self) -> io::Result<u8> {
+            self.0.get_brightness_pct()
+        }
+        fn set_brightness_pct(&mut self, pct: u8) -> io::Result<()> {
+            self.0.set_brightness_pct(pct)
+        }
+        fn set_power(&mut self, on: bool) -> io::Result<()> {
+            self.0.set_power(on)
+        }
+        fn probe(&self) -> io::Result<crate::backlight::BacklightProbeInfo> {
+            self.0.probe()
+        }
+    }
+
+    let sys_bl = SysfsBacklight::new(&cfg.backlight_dir, K2_PWM5_FLOOR_PCT);
+    let backlight: Box<dyn BacklightControl> = if sys_bl.probe().is_ok() {
+        Box::new(sys_bl)
+    } else {
+        eprintln!(
+            "k2screen: warning: backlight {} unavailable; using virtual backlight",
+            cfg.backlight_dir.display()
+        );
+        Box::new(SimBacklight::new(settings.brightness_pct, K2_PWM5_FLOOR_PCT))
+    };
+
+    let wifi = match AsyncWifiRunner::start(cfg.wpa_ctrl_sock.clone(), cfg.wpa_client_dir.clone())
+    {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("k2screen: failed starting wifi worker: {e}");
+            return 1;
+        }
+    };
+
+    let client = UdsUiClient::new(&cfg.ui_ipc_sock, 1);
+
+    let mut sess = RuntimeSession::new(
+        fb,
+        BoxInput(touch),
+        BoxBacklight(backlight),
+        wifi,
+        client,
+        settings,
+        Some(cfg.settings_path.clone()),
+        cfg.gcodes_dir.clone(),
+        cfg.splash_pid,
+    );
+
+    let start = Instant::now();
+    while !STOP_RUNTIME.load(Ordering::SeqCst) {
+        let now_ms = start.elapsed().as_millis() as u64;
+        let prev_f = sess.rendered_frames;
+        sess.step(now_ms);
+        if let Some(max_f) = cfg.max_frames {
+            if sess.rendered_frames >= u64::from(max_f) {
+                break;
+            }
+        }
+        if sess.rendered_frames > prev_f {
+            if let Some(ref out) = cfg.screenshot_path {
+                let _ = sess.canvas().save_png(out);
+            }
+        }
+
+        let timeout_ms = if sess.gesture.is_active() {
+            50
+        } else if sess.app.toast.is_some() {
+            100
+        } else {
+            match sess.policy.state() {
+                BacklightState::Sleeping => 1000,
+                BacklightState::Dimmed => 500,
+                BacklightState::Awake => 250,
+            }
+        };
+        let mut fds = Vec::with_capacity(3);
+        if let Some(fd) = sess.input.raw_fd() {
+            fds.push(libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
+        if let Some(fd) = sess.client.raw_fd() {
+            fds.push(libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
+        if let Some(fd) = sess.wifi.raw_fd() {
+            fds.push(libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
+
+        if fds.is_empty() {
+            thread::sleep(Duration::from_millis(timeout_ms as u64));
+        } else {
+            unsafe {
+                libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms);
+            }
+        }
+    }
+
+    0
+}
+
+pub fn capture_fb_to_png(fb_path: &Path, rotation: Rotation, out_png: &Path) -> io::Result<(u32, u32)> {
+    let canvas = FbDevice::capture_canvas(fb_path, rotation)?;
+    canvas.save_png(out_png)?;
+    Ok((canvas.width, canvas.height))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::touch::SimTouch;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn runtime_session_handles_wake_absorption_dirty_rects_and_sim_cli() {
+        let mut cfg = RunConfig::default();
+        cfg.sim_mode = true;
+        cfg.max_frames = Some(3);
+        let seed = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!("k2screen-rt-{}-{seed}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let shot = tmp.join("sim_shot.png");
+        cfg.screenshot_path = Some(shot.clone());
+        assert_eq!(run_main(&cfg), 0);
+        assert!(shot.is_file());
+        assert!(std::fs::read(&shot).unwrap().starts_with(b"\x89PNG"));
+
+        // Exercise RuntimeSession wake-absorption + full sleep + settings atomic save
+        let settings = ScreenSettings {
+            dim_sec: 1,
+            sleep_sec: 2,
+            brightness_pct: 80,
+            dim_brightness_pct: 20,
+            ..ScreenSettings::default()
+        };
+        let display = SimDisplay::new(LOGICAL_W, LOGICAL_H, Rotation::Deg270);
+        let touch = SimTouch::default_k2_sim();
+        let bl = SimBacklight::new(80, K2_PWM5_FLOOR_PCT);
+        let wifi = SimWifi::default();
+        let client = SimUiClient::new();
+        let settings_file = tmp.join("settings.json");
+
+        let mut sess = RuntimeSession::new(
+            display,
+            touch,
+            bl,
+            SyncWifiRunner::new(wifi),
+            client,
+            settings,
+            Some(settings_file.clone()),
+            tmp.clone(),
+            None,
+        );
+
+        // First step renders full frame & requests file list
+        sess.step(0);
+        assert_eq!(sess.rendered_frames, 1);
+        assert_eq!(sess.app.files.len(), 2);
+
+        // Advance past sleep -> backlight turns off
+        sess.step(2500);
+        assert_eq!(sess.policy.state(), BacklightState::Sleeping);
+        assert!(!sess.backlight.power_on);
+
+        // Tap directly over E-STOP while sleeping -> MUST wake backlight & absorb the entire Down+Up!
+        sess.app.render(&mut sess.canvas.clone(), &mut sess.thumbs);
+        let estop_r = sess
+            .app
+            .hit_map
+            .find_rect(|a| matches!(a, crate::ui::UiAction::RequestEstop))
+            .unwrap();
+        let (ex, ey) = estop_r.center();
+        sess.input.push_tap(ex, ey);
+        sess.step(2600);
+        assert_eq!(sess.policy.state(), BacklightState::Awake);
+        assert!(sess.backlight.power_on);
+        assert!(sess.app.modal.is_none()); // E-stop modal was NOT opened!
+
+        // Second tap after wake opens E-STOP confirm modal!
+        sess.input.push_tap(ex, ey);
+        sess.step(2700);
+        assert!(sess.app.modal.is_some());
+
+        // Missing /dev/fb0 for capture_fb_to_png returns error cleanly
+        assert!(capture_fb_to_png(Path::new("/nonexistent/fb0"), Rotation::Deg270, &shot).is_err());
+
+        // Exercise apply_effects (SleepNow, SaveSettings, WifiRefresh/Scan/Connect/Disconnect, SetBacklightPct)
+        sess.apply_effects(vec![
+            UiEffect::SetBacklightPct(75),
+            UiEffect::SaveSettings(ScreenSettings::default()),
+            UiEffect::SleepNow,
+            UiEffect::WifiRefresh,
+            UiEffect::WifiScan,
+            UiEffect::WifiConnect {
+                ssid: "Workshop5G".into(),
+                psk: Some("wrong-pw".into()),
+            },
+            UiEffect::WifiConnect {
+                ssid: "Workshop5G".into(),
+                psk: Some("correct-pass".into()),
+            },
+            UiEffect::WifiDisconnect,
+        ]);
+        sess.step(2800);
+        assert!(settings_file.is_file());
+
+        // Exercise AsyncWifiRunner against a mock UNIX datagram wpa_supplicant socket
+        let wpa_sock = tmp.join("wlan0");
+        let wpa_cli_dir = tmp.join("wpa_cli");
+        std::fs::create_dir_all(&wpa_cli_dir).unwrap();
+        let srv_wpa = std::os::unix::net::UnixDatagram::bind(&wpa_sock).unwrap();
+        let wpa_th = thread::spawn(move || {
+            let mut buf = [0u8; 512];
+            for _ in 0..4 {
+                let Ok((n, peer)) = srv_wpa.recv_from(&mut buf) else {
+                    break;
+                };
+                let cmd = std::str::from_utf8(&buf[..n]).unwrap_or("");
+                let rep = if cmd == "STATUS" {
+                    "wpa_state=COMPLETED\nssid=AsyncNet\nip_address=192.168.1.146\nfreq=5260\n"
+                } else if cmd == "SIGNAL_POLL" {
+                    "RSSI=-60\n"
+                } else if cmd == "SCAN_RESULTS" {
+                    "bssid / frequency / signal level / flags / ssid\naa:bb:cc:11:22:33\t5260\t-60\t[WPA2-PSK]\tAsyncNet\n"
+                } else {
+                    "OK\n"
+                };
+                if let Some(p) = peer.as_pathname() {
+                    let _ = srv_wpa.send_to(rep.as_bytes(), p);
+                }
+            }
+        });
+
+        let mut runner = AsyncWifiRunner::start(wpa_sock, wpa_cli_dir).unwrap();
+        assert!(runner.raw_fd().is_some());
+        runner.request_status();
+        runner.request_scan();
+        let mut updates = Vec::new();
+        let wdl = Instant::now() + Duration::from_secs(3);
+        while updates.len() < 2 && Instant::now() < wdl {
+            runner.poll_updates(&mut updates);
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(updates.len() >= 2);
+        drop(runner);
+        let _ = wpa_th.join();
+
+        // Verify jitter-suppression + Sleeping unsubscribe (hz=0) + wake re-subscribe (>=1 Hz)
+        let mut s2 = RuntimeSession::new(
+            SimDisplay::new(LOGICAL_W, LOGICAL_H, Rotation::Deg270),
+            SimTouch::default_k2_sim(),
+            SimBacklight::new(80, K2_PWM5_FLOOR_PCT),
+            SyncWifiRunner::new(SimWifi::default()),
+            SimUiClient::new(),
+            ScreenSettings {
+                dim_sec: 1,
+                sleep_sec: 2,
+                ..ScreenSettings::default()
+            },
+            None,
+            tmp.clone(),
+            None,
+        );
+        s2.step(0);
+        let frames0 = s2.rendered_frames;
+        assert_eq!(s2.desired_sub_hz(), 1);
+        // Sub-0.1C change (24.50 -> ~24.48C) rounds identically to 24.5° and triggers ZERO renders
+        s2.client.advance_time(0.01);
+        s2.step(250);
+        assert_eq!(s2.rendered_frames, frames0);
+
+        // Sleep transitions sub rate to 0 and skips rendering even when dirty
+        s2.step(2500);
+        assert_eq!(s2.policy.state(), BacklightState::Sleeping);
+        assert_eq!(s2.desired_sub_hz(), 0);
+        assert_eq!(s2.current_sub_hz, 0);
+        s2.app.dirty = true;
+        s2.step(2600);
+        assert_eq!(s2.rendered_frames, frames0);
+
+        // Wake touch restores sub_hz >= 1; identical pixels skip redundant fb blit, new pixels blit immediately
+        s2.input.push_tap(400, 240);
+        s2.step(2700);
+        assert_eq!(s2.policy.state(), BacklightState::Awake);
+        assert_eq!(s2.current_sub_hz, 1);
+        assert_eq!(s2.rendered_frames, frames0);
+        s2.input.push_tap(45, 155); // Tap "Temps" nav button
+        s2.step(2750);
+        assert!(s2.rendered_frames > frames0);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}

@@ -30,6 +30,7 @@ NATIVE_BINS = (
     "k2klippy",
     "k2pa",
     "k2raker",
+    "k2screen",
     "k2vision",
 )
 

@@ -31,7 +31,6 @@ class TestPhase3OsScripts(unittest.TestCase):
             "bin/k2-usb-mount",
             "bin/storage-links.sh",
             "bin/get_sn_mac.sh",
-            "etc/helixscreen/hooks-k2-openklipper.sh",
             "s6/services/getty/run",
             "s6/services/net-eth0/run",
             "s6/services/net-wlan0/run",
@@ -39,7 +38,7 @@ class TestPhase3OsScripts(unittest.TestCase):
             "s6/services/ntpd/run",
             "s6/services/k2host/run",
             "s6/services/k2cam/run",
-            "s6/services/helixscreen/run",
+            "s6/services/k2screen/run",
         ]
         for rel in exec_files:
             p = OS_DIR / rel
@@ -57,8 +56,11 @@ class TestPhase3OsScripts(unittest.TestCase):
             self.assertEqual(os.readlink(ap), "k2host")
         for retired in (
             "etc/nginx.conf",
+            "etc/helixscreen",
             "s6/services/nginx",
             "s6/services/nginx/run",
+            "s6/services/helixscreen",
+            "s6/services/helixscreen/run",
             "s6/services/k2busd",
             "s6/services/k2busd/run",
             "s6/services/tune-irq",
@@ -88,11 +90,13 @@ class TestPhase3OsScripts(unittest.TestCase):
         # Never mount /mnt/UDISK synchronously
         self.assertIn("noatime,nodiratime,commit=60", text)
         self.assertNotIn(",sync", text)
-        # wpa_cli & HelixScreen UNIX client socket directory + debugfs + fast boot
+        # wpa_cli socket directory + debugfs + fast boot + pure-Rust k2splash
         self.assertIn("/run/wpa_supplicant/client", text)
         self.assertIn("mount -t debugfs", text)
         self.assertIn("mount_ext4_fast", text)
-        self.assertIn("/opt/helixscreen/bin/helix-splash", text)
+        self.assertIn("/usr/bin/k2splash", text)
+        self.assertIn("/tmp/k2splash-status", text)
+        self.assertNotIn("/opt/helixscreen", text)
         self.assertIn("4021000.mmc", text)
         self.assertIn("F021) _want_host=k2 ;;", text)
         self.assertIn("F012) _want_host=k2pro ;;", text)
@@ -202,7 +206,7 @@ class TestPhase3OsScripts(unittest.TestCase):
             )
             self.assertTrue((out1 / "k2bin" / "k2bin").is_file())
             self.assertFalse((out1 / "k2bin" / "k2bin").is_symlink())
-            for bname in ("k2busd", "k2cam", "k2gcode", "k2host", "k2init", "k2klippy", "k2pa", "k2raker", "k2vision"):
+            for bname in ("k2busd", "k2cam", "k2gcode", "k2host", "k2init", "k2klippy", "k2pa", "k2raker", "k2screen", "k2vision"):
                 bp = out1 / bname / bname
                 self.assertTrue(bp.is_symlink(), f"{bname}/{bname} must symlink to ../k2bin/k2bin")
                 self.assertEqual(os.readlink(bp), "../k2bin/k2bin")
@@ -245,19 +249,16 @@ class TestPhase3OsScripts(unittest.TestCase):
         self.assertNotIn('exec taskset 0x2 "$BUNDLE/k2host/k2host"', khost)
         self.assertNotIn("klippy.py", khost)
         self.assertNotIn("python", khost)
-        for svc in ("k2cam", "dropbear", "net-eth0", "net-wlan0", "helixscreen"):
+        for svc in ("k2cam", "dropbear", "net-eth0", "net-wlan0", "k2screen"):
             txt = (OS_DIR / "s6" / "services" / svc / "run").read_text(encoding="utf-8")
             self.assertIn("taskset 0x1", txt, f"{svc} must be pinned to CPU0 (taskset 0x1)")
-        helix = (OS_DIR / "s6" / "services" / "helixscreen" / "run").read_text(encoding="utf-8")
-        self.assertIn("HELIX_DIR=/opt/helixscreen", helix)
-        self.assertIn("HELIX_RUN_CFG=/run/helixscreen/config", helix)
-        self.assertIn("HELIX_PD_HELIX_DIR", helix)
-        self.assertNotIn("helix-launcher.sh", helix)
-        self.assertIn('exec taskset 0x1 nice -n "${HELIX_NICE:-10}" "$HELIX_BIN"', helix)
-        self.assertIn("nc -z 127.0.0.1 7126", helix)
-        self.assertIn("Creality K2 (OpenKlipper)", helix)
-        self.assertIn("Creality K2 Pro (OpenKlipper)", helix)
-        self.assertIn("270", helix)
+        kscr = (OS_DIR / "s6" / "services" / "k2screen" / "run").read_text(encoding="utf-8")
+        self.assertIn("/usr/bin/k2screen run", kscr)
+        self.assertIn("/usr/bin/k2splash", kscr)
+        self.assertIn("/run/k2raker-ui.sock", kscr)
+        self.assertIn("270", kscr)
+        self.assertNotIn("/opt/helixscreen/bin/helix-screen", kscr)
+        self.assertNotIn("helix-launcher.sh", kscr)
 
         rootfs_nix = (REPO_ROOT / "nix" / "rootfs-k2plus.nix").read_text(encoding="utf-8")
         self.assertNotIn("pythonEnv", rootfs_nix)
@@ -584,7 +585,10 @@ class TestPhase3OsScripts(unittest.TestCase):
         self.assertIn("CONFIG_TLS=internal", rootfs_nix)
         self.assertIn("vm.swappiness=10", rootfs_nix)
         self.assertIn("vm.stat_interval=10", rootfs_nix)
-        self.assertIn("/opt/helixscreen/assets/zoneinfo", rootfs_nix)
+        self.assertIn("${pkgs.tzdata}/share/zoneinfo", rootfs_nix)
+        self.assertIn("/usr/share/zoneinfo", rootfs_nix)
+        self.assertNotIn("helix-screen", rootfs_nix)
+        self.assertNotIn("arm.stdenv.cc.cc.lib", rootfs_nix)
         self.assertIn("banned_store_prefixes", rootfs_nix)
         self.assertIn('fn.endswith((".py", ".pyc", ".pyo"))', rootfs_nix)
         self.assertIn("Store GC kept", rootfs_nix)

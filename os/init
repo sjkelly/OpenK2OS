@@ -60,17 +60,15 @@ chmod 1777 /tmp /tmp/okl-logs
 
 log "Booting K2-OpenKlipper OS (kernel $(uname -r))"
 
-# Launch early boot splash on /dev/fb0 (<1s after kernel handoff) before
+# Launch pure-Rust early boot splash on /dev/fb0 (<1s after kernel handoff) before
 # mounting ext4 partitions so the LCD transitions seamlessly from U-Boot.
-if [ -c /dev/fb0 ] && [ -x /opt/helixscreen/bin/helix-splash ]; then
-    printf 'Booting K2-OpenKlipper OS...\n' > /tmp/helix-splash-status 2>/dev/null || true
-    HELIX_DISPLAY_BACKEND=fbdev \
-    HELIX_FB_DEVICE=/dev/fb0 \
-    HELIX_DISPLAY_ROTATION=270 \
-    HELIX_DATA_DIR=/opt/helixscreen \
-    HELIX_SPLASH_STATUS_FILE=/tmp/helix-splash-status \
-        taskset 0x1 /opt/helixscreen/bin/helix-splash >/dev/null 2>&1 &
-    printf '%s\n' "$!" > /run/helix-splash.pid 2>/dev/null || true
+if [ -c /dev/fb0 ] && [ -x /usr/bin/k2splash ]; then
+    printf 'Booting K2-OpenKlipper OS...\n' > /tmp/k2splash-status 2>/dev/null || true
+    K2_FB_DEVICE=/dev/fb0 \
+    K2_DISPLAY_ROTATION=270 \
+    K2_SPLASH_STATUS_FILE=/tmp/k2splash-status \
+        taskset 0x1 /usr/bin/k2splash >/dev/null 2>&1 &
+    printf '%s\n' "$!" > /run/k2splash.pid 2>/dev/null || true
 fi
 
 # Fast-path ext4 mount: let the kernel replay clean/normal journals in ~15 ms
@@ -377,8 +375,8 @@ if [ -x /usr/libexec/k2-usb-mount ]; then
 fi
 
 # 10. Stage s6 supervision directory in RAM (/run/service) and exec s6-svscan as PID 1
-if [ -f /tmp/helix-splash-status ]; then
-    printf 'Starting Klipper & Moonraker...\n' > /tmp/helix-splash-status 2>/dev/null || true
+if [ -f /tmp/k2splash-status ]; then
+    printf 'Starting Klipper & Moonraker...\n' > /tmp/k2splash-status 2>/dev/null || true
 fi
 rm -rf /run/service/*
 cp -a /etc/s6/services/. /run/service/

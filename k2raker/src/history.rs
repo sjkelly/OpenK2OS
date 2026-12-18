@@ -351,6 +351,11 @@ impl HistoryManager {
         self.inner.lock().unwrap().filename_aliases.remove(key);
     }
 
+    pub fn resolve_filename_alias(&self, raw_filename: &str) -> String {
+        let guard = self.inner.lock().unwrap();
+        Self::resolve_alias_locked(&guard, raw_filename)
+    }
+
     fn resolve_alias_locked(guard: &HistoryInner, raw_filename: &str) -> String {
         let key = raw_filename.trim_start_matches('/');
         guard

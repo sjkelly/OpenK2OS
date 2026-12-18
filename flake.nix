@@ -33,7 +33,7 @@
       #   k2chelper -> Pure-Rust Klipper motion/stepgen engine library
       #   k2fast    -> Pure-Rust motion, arc, bed-mesh & lookahead library
       #   k2prtouch -> Pure-Rust PRTouch strain-gauge & LIS2DW library
-      k2RustBinCrates = [ "k2busd" "k2cam" "k2gcode" "k2init" "k2klippy" "k2pa" "k2raker" "k2vision" ];
+      k2RustBinCrates = [ "k2busd" "k2cam" "k2gcode" "k2init" "k2klippy" "k2pa" "k2raker" "k2screen" "k2vision" ];
       k2RustPureLibCrates = [ "k2chelper" "k2fast" "k2prtouch" "k2foc-core" "k2foc-fw" ];
       k2RustCrates = [ "k2bin" ] ++ k2RustBinCrates ++ k2RustPureLibCrates;
       workspaceVersion = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).workspace.package.version;
@@ -114,7 +114,6 @@
                 ++ pkgs.lib.optionals includeTests [
                   (noBytecode ./config)
                   ./tools/pa/pa_cal.cfg
-                  (noBytecode ./os/etc/helixscreen)
                 ]
                 ++ pkgs.lib.concatMap
                   (name:
@@ -323,6 +322,7 @@
                 k2busd/k2busd \
                 k2gcode/k2gcode \
                 k2pa/k2pa \
+                k2screen/k2screen \
                 k2vision/k2vision; do
                 if [ ! -x "$out/$f" ]; then
                   echo "FAIL: bundle/$f missing or not executable" >&2
@@ -347,15 +347,10 @@
             inherit pkgs;
           };
 
-          # Pinned static ARMv7 HelixScreen touchscreen UI bundled into /opt/helixscreen.
-          helixscreen = import ./nix/helixscreen.nix {
-            inherit pkgs;
-          };
-
-          # Declarative Nix-built ARMv7 zstd SquashFS OS
-          # (BusyBox + pure-Rust k2init/k2klippy/k2raker/k2cam/k2busd + Dropbear + HelixScreen; zero Python).
+          # Declarative Nix-built 100% Pure-Rust + BusyBox ARMv7 zstd SquashFS OS
+          # (k2init/k2klippy/k2raker/k2cam/k2busd/k2screen/k2splash + Dropbear + wpa_supplicant; zero Python, zero C++ UI).
           rootfs-k2plus = import ./nix/rootfs-k2plus.nix {
-            inherit pkgs bundle helixscreen;
+            inherit pkgs bundle;
           };
 
           # Ready-to-flash Creality USB stick swupdate OTA .img (`CR0CN240110C10_R_*_ota_img_V1.2.0.0.img`)
@@ -374,7 +369,6 @@
             k2-bins
             k2foc-fw
             mainsail
-            helixscreen
             bundle
             kernel-k2plus
             rootfs-k2plus
@@ -479,10 +473,9 @@
               ${./os/bin/storage-links.sh} \
               ${./os/bin/udhcpc-script} \
               ${./os/bin/wpa-udhcpc-action} \
-              ${./os/etc/helixscreen/hooks-k2-openklipper.sh} \
               ${./os/s6/services/dropbear/run} \
               ${./os/s6/services/getty/run} \
-              ${./os/s6/services/helixscreen/run} \
+              ${./os/s6/services/k2screen/run} \
               ${./os/s6/services/k2cam/run} \
               ${./os/s6/services/k2host/run} \
               ${./os/s6/services/net-eth0/run} \

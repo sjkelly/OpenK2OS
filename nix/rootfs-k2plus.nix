@@ -1,6 +1,5 @@
 { pkgs
 , bundle
-, helixscreen
 , osDir ? ../os
 , rootPasswordHash ? "!"
 , authorizedKeys ? ""
@@ -90,6 +89,7 @@ let
       pkgs.pkg-config
       pkgs.perl
       pkgs.bc
+      pkgs.patchelf
     ];
 
     dontConfigure = true;
@@ -105,6 +105,8 @@ let
     installPhase = ''
       runHook preInstall
       install -Dm755 tools/env/fw_printenv "$out/sbin/fw_printenv"
+      "${crossPrefix}strip" --strip-unneeded "$out/sbin/fw_printenv"
+      patchelf --shrink-rpath "$out/sbin/fw_printenv"
       ln -s fw_printenv "$out/sbin/fw_setenv"
       runHook postInstall
     '';
@@ -120,7 +122,6 @@ let
   # all live inside static ARMv7 musl k2bin — zero Python, zero Bash, zero OpenSSL, zero s6.
   runtimePackages = [
     arm.glibc
-    arm.stdenv.cc.cc.lib
     arm.zlib
     arm.busybox
     dropbearPkg
@@ -153,7 +154,7 @@ pkgs.stdenvNoCC.mkDerivation {
     ROOT="$TMPDIR/rootfs"
     mkdir -p "$ROOT"/{bin,sbin,usr/bin,usr/sbin,usr/libexec,lib,usr/lib,etc,dev,proc,sys,run,tmp,overlay,mnt/UDISK,mnt/exUDISK,root,opt,nix/store}
     mkdir -p "$ROOT"/lib/firmware/brcm
-    mkdir -p "$ROOT"/etc/{dropbear,helixscreen,sysctl.d,wifi/wpa_supplicant/sockets,s6/services,profile.d}
+    mkdir -p "$ROOT"/etc/{dropbear,sysctl.d,wifi/wpa_supplicant/sockets,s6/services,profile.d}
     chmod 1777 "$ROOT/tmp"
     chmod 700 "$ROOT/root" "$ROOT/etc/dropbear"
     # Upstream Dropbear reads /root/.ssh/authorized_keys while OpenWrt tooling uses
@@ -184,14 +185,14 @@ pkgs.stdenvNoCC.mkDerivation {
       -o -name "libasan.so*" -o -name "libubsan.so*" -o -name "libtsan.so*" \
       -o -name "liblsan.so*" -o -name "libhwasan.so*" -o -name "libgomp.so*" \
       -o -name "libquadmath.so*" -o -name "libssp.so*" \
-      -o -name "libitm.so*" -o -name "libatomic.so*" \
+      -o -name "libitm.so*" -o -name "libatomic.so*" -o -name "libstdc++.so*" \
       -o -name "libfdisk.so*" -o -name "libmount.so*" -o -name "libsmartcols.so*" \
     \) -delete 2>/dev/null || true
     find "$ROOT/nix/store" -type l \( \
       -name "libasan.so*" -o -name "libubsan.so*" -o -name "libtsan.so*" \
       -o -name "liblsan.so*" -o -name "libhwasan.so*" -o -name "libgomp.so*" \
       -o -name "libquadmath.so*" -o -name "libssp.so*" \
-      -o -name "libitm.so*" -o -name "libatomic.so*" \
+      -o -name "libitm.so*" -o -name "libatomic.so*" -o -name "libstdc++.so*" \
       -o -name "libfdisk.so*" -o -name "libmount.so*" -o -name "libsmartcols.so*" \
     \) -delete 2>/dev/null || true
     rm -rf "$ROOT"/nix/store/*-gcc-*-lib/share 2>/dev/null || true
@@ -264,31 +265,22 @@ pkgs.stdenvNoCC.mkDerivation {
       done
     }
     link_libs "${arm.glibc}/lib"
-    link_libs "${arm.stdenv.cc.cc.lib}/lib"
     link_libs "${arm.zlib}/lib"
     if [ ! -e "$ROOT/lib/ld-linux-armhf.so.3" ]; then
       echo "ERROR: /lib/ld-linux-armhf.so.3 missing from ARMv7 glibc!" >&2
       exit 1
     fi
 
-    # 4. Install K2-OpenKlipper runtime bundle & HelixScreen into immutable /opt
+    # 4. Install pure-Rust K2-OpenKlipper runtime bundle into immutable /opt
     cp -a "${bundle}" "$ROOT/opt/k2-openklipper"
     chmod -R u+w "$ROOT/opt/k2-openklipper"
-    cp -a "${helixscreen}" "$ROOT/opt/helixscreen"
-    chmod -R u+w "$ROOT/opt/helixscreen"
-    # Replace C++ helix-splash with pure-Rust k2splash applet in single-inode k2bin
-    ln -sfn /opt/k2-openklipper/k2bin/k2bin "$ROOT/opt/helixscreen/bin/helix-splash"
+    # Pure-Rust early-boot splash applet in single-inode k2bin
     ln -sfn /opt/k2-openklipper/k2bin/k2bin "$ROOT/usr/bin/k2splash"
-    # helix_print is implemented natively inside pure-Rust k2raker; drop legacy Python plugin dir.
-    rm -rf "$ROOT/opt/helixscreen/moonraker-plugin"
-    # Preserve epoch @1 on HelixScreen ui_xml so theme_token_scan's racy-stat guard
-    # trusts cached XML parses on pass 1 even on offline cold boot before NTP syncs.
-    find "$ROOT/opt/helixscreen/ui_xml" -exec touch -h -d "@1" {} +
 
     # Keep empty docs/ dir so k2raker file_manager registers it with zero warnings (0 bytes)
     mkdir -p "$ROOT/opt/k2-openklipper/docs"
     # Convenience symlinks for multi-call static Rust k2bin & daemons
-    for bin_rel in k2bin/k2bin k2host/k2host k2init/k2init k2klippy/k2klippy k2cam/k2cam k2busd/k2busd k2gcode/k2gcode k2pa/k2pa k2raker/k2raker k2vision/k2vision; do
+    for bin_rel in k2bin/k2bin k2host/k2host k2init/k2init k2klippy/k2klippy k2cam/k2cam k2busd/k2busd k2gcode/k2gcode k2pa/k2pa k2raker/k2raker k2screen/k2screen k2vision/k2vision; do
       if [ -x "$ROOT/opt/k2-openklipper/$bin_rel" ]; then
         bname=$(basename "$bin_rel")
         ln -sfn "/opt/k2-openklipper/$bin_rel" "$ROOT/usr/bin/$bname"
@@ -320,11 +312,8 @@ pkgs.stdenvNoCC.mkDerivation {
     install -Dm755 "${osDir}/bin/storage-links.sh" "$ROOT/usr/libexec/storage-links.sh"
     install -Dm755 "${osDir}/bin/get_sn_mac.sh" "$ROOT/usr/bin/get_sn_mac.sh"
 
-    # Default Moonraker config & HelixScreen platform hooks/templates
+    # Default Moonraker config
     install -Dm644 "${osDir}/etc/moonraker.conf" "$ROOT/etc/moonraker.conf"
-    cp -a "${osDir}/etc/helixscreen/." "$ROOT/etc/helixscreen/"
-    chmod -R u+w "$ROOT/etc/helixscreen"
-    chmod 755 "$ROOT/etc/helixscreen/hooks-k2-openklipper.sh"
 
     # s6 service definitions
     cp -a "${osDir}/s6/services/." "$ROOT/etc/s6/services/"
@@ -432,9 +421,11 @@ video[0-9]+ 0:0 660 */usr/libexec/k2-v4l-hotplug
 sd[a-z][0-9]* 0:0 660 */usr/libexec/k2-usb-mount
 EOF
 
-    # Deduplicate tzdata (3.22 MiB): reuse HelixScreen's bundled IANA zoneinfo tree
-    mkdir -p "$ROOT/usr/share"
-    ln -sfn /opt/helixscreen/assets/zoneinfo "$ROOT/usr/share/zoneinfo"
+    # Slim IANA zoneinfo tree (copied data files, zero /nix/store/tzdata runtime closure)
+    mkdir -p "$ROOT/usr/share/zoneinfo"
+    cp -a "${pkgs.tzdata}/share/zoneinfo/." "$ROOT/usr/share/zoneinfo/"
+    chmod -R u+w "$ROOT/usr/share/zoneinfo"
+    rm -rf "$ROOT/usr/share/zoneinfo/posix" "$ROOT/usr/share/zoneinfo/right"
 
     ${pkgs.lib.optionalString (authorizedKeys != "") ''
       printf '%s\n' ${pkgs.lib.escapeShellArg authorizedKeys} > "$ROOT/etc/dropbear/authorized_keys"
@@ -542,9 +533,10 @@ check_bins = [
     "opt/k2-openklipper/k2gcode/k2gcode",
     "opt/k2-openklipper/k2pa/k2pa",
     "opt/k2-openklipper/k2raker/k2raker",
+    "opt/k2-openklipper/k2screen/k2screen",
     "opt/k2-openklipper/k2vision/k2vision",
-    "opt/helixscreen/bin/helix-screen",
-    "opt/helixscreen/bin/helix-splash",
+    "usr/bin/k2screen",
+    "usr/bin/k2splash",
 ]
 
 def resolve_in_root(p):
@@ -575,6 +567,13 @@ for rel in check_bins:
     fp = resolve_in_root("/" + rel)
     if not os.path.isfile(fp):
         sys.exit(f"ERROR: required binary missing from rootfs: /{rel} -> {fp}")
+
+if os.path.lexists(os.path.join(root, "opt/helixscreen")):
+    sys.exit("ERROR: retired /opt/helixscreen still present in Stage 3 rootfs!")
+for dp, _dns, fns in os.walk(root):
+    for fn in fns:
+        if fn.startswith("libstdc++.so"):
+            sys.exit(f"ERROR: retired {fn} remained in Stage 3 rootfs: /{os.path.relpath(os.path.join(dp, fn), root)}")
 
 if not os.path.isfile(resolve_in_root("/usr/share/zoneinfo/America/New_York")):
     sys.exit("ERROR: /usr/share/zoneinfo/America/New_York missing from rootfs!")
@@ -632,11 +631,11 @@ for chk_sub in ("bin", "sbin", "usr", "lib", "opt"):
                 if not os.path.exists(resolve_in_root(vlink)):
                     sys.exit(f"ERROR: dangling symlink in rootfs: {vlink} -> {raw_target}")
 
-# Verify standard /lib loader + C++ runtime for prebuilt HelixScreen
-for req_lib in ("ld-linux-armhf.so.3", "libc.so.6", "libm.so.6", "libpthread.so.0", "libstdc++.so.6", "libgcc_s.so.1"):
+# Verify minimal C/loader ABI runtime for BusyBox, Dropbear, wpa_supplicant, e2fsprogs
+for req_lib in ("ld-linux-armhf.so.3", "libc.so.6", "libm.so.6", "libpthread.so.0"):
     lp = resolve_in_root("/lib/" + req_lib)
     if not os.path.isfile(lp):
-        sys.exit(f"ERROR: required /lib/{req_lib} missing for HelixScreen ABI compatibility!")
+        sys.exit(f"ERROR: required /lib/{req_lib} missing from rootfs!")
 
 needed_re = re.compile(r"\(NEEDED\)\s+Shared library:\s+\[([^\]]+)\]")
 rpath_re = re.compile(r"\((?:RUNPATH|RPATH)\)\s+Library r(?:un)?path:\s+\[([^\]]+)\]")

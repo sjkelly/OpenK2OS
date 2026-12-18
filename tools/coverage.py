@@ -39,6 +39,7 @@ RUST_BIN_CRATES = (
     "k2klippy",
     "k2pa",
     "k2raker",
+    "k2screen",
     "k2vision",
 )
 RUST_PURE_LIB_CRATES = (

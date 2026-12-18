@@ -27,6 +27,7 @@ use crate::stubs::{
     AccessManager, AnnouncementsStub, DevicePowerStub, PersistApiKeyFn, UpdateManagerStub,
     DB_API_KEY_PATH,
 };
+use crate::ui_ipc::{AppRouterUiBackend, UiIpcServer, DEFAULT_UI_IPC_SOCKET};
 use crate::webcams::WebcamManager;
 use crate::ws::{WsDispatcher, WsHub};
 
@@ -73,6 +74,8 @@ pub struct AppOptions {
     pub direct_klippy: Option<Arc<dyn DirectKlippyBackend>>,
     /// Optional in-process service lifecycle hook for `"klipper"` and embedded `"k2busd"`.
     pub inprocess_service_hook: Option<Arc<dyn InProcessServiceHook>>,
+    /// Optional binary local UI IPC socket path (`/run/k2raker-ui.sock`).
+    pub ui_ipc_socket: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for AppOptions {
@@ -92,6 +95,7 @@ impl std::fmt::Debug for AppOptions {
                 "has_inprocess_service_hook",
                 &self.inprocess_service_hook.is_some(),
             )
+            .field("ui_ipc_socket", &self.ui_ipc_socket)
             .finish()
     }
 }
@@ -111,6 +115,7 @@ impl AppOptions {
             board_identity_path: None,
             direct_klippy: None,
             inprocess_service_hook: None,
+            ui_ipc_socket: Some(PathBuf::from(DEFAULT_UI_IPC_SOCKET)),
         }
     }
 
@@ -127,6 +132,7 @@ impl AppOptions {
             board_identity_path: None,
             direct_klippy: None,
             inprocess_service_hook: None,
+            ui_ipc_socket: None,
         }
     }
 }
@@ -152,6 +158,7 @@ pub struct AppRouter {
     pub announcements: Arc<AnnouncementsStub>,
     pub access: Arc<AccessManager>,
     pub mdns: Option<MdnsResponder>,
+    pub ui_ipc: std::sync::Mutex<Option<UiIpcServer>>,
 }
 
 impl AppRouter {
@@ -356,7 +363,7 @@ impl AppRouter {
             .effective_ui_root()
             .map(|p| fs::canonicalize(&p).unwrap_or(p));
 
-        Ok(Arc::new(Self {
+        let router = Arc::new(Self {
             data_path: opts.data_path,
             ui_root,
             config: Arc::new(opts.config),
@@ -376,11 +383,34 @@ impl AppRouter {
             announcements,
             access,
             mdns,
-        }))
+            ui_ipc: std::sync::Mutex::new(None),
+        });
+
+        if let Some(ui_sock) = opts.ui_ipc_socket {
+            let is_default_run_sock = ui_sock == PathBuf::from(DEFAULT_UI_IPC_SOCKET);
+            let backend = Arc::new(AppRouterUiBackend::new(Arc::downgrade(&router)));
+            match UiIpcServer::start(ui_sock.clone(), backend) {
+                Ok(server) => {
+                    *router.ui_ipc.lock().unwrap() = Some(server);
+                }
+                Err(e) if is_default_run_sock && e.kind() == io::ErrorKind::PermissionDenied => {
+                    eprintln!(
+                        "k2raker: warning: cannot bind {} ({e}); binary UI IPC disabled",
+                        ui_sock.display()
+                    );
+                }
+                Err(e) => return Err(e),
+            }
+        }
+
+        Ok(router)
     }
 
     /// Cleanly stop all background threads and persist any active job shutdown state.
     pub fn shutdown(&self) {
+        if let Some(srv) = self.ui_ipc.lock().unwrap().take() {
+            srv.stop();
+        }
         if let Some(ref m) = self.mdns {
             m.stop();
         }
@@ -1234,6 +1264,7 @@ impl WsRouterProxy {
             announcements: Arc::clone(&self.announcements),
             access: Arc::clone(&self.access),
             mdns: None,
+            ui_ipc: std::sync::Mutex::new(None),
         }
     }
 }

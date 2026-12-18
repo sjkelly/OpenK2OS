@@ -189,7 +189,7 @@ for kv in \
 done
 sec S6_SVCS
 if [ -d /run/service ]; then
-  for name in k2host klipper moonraker k2cam k2busd helixscreen dropbear net-eth0 net-wlan0 ntpd; do
+  for name in k2host klipper moonraker k2cam k2busd k2screen helixscreen dropbear net-eth0 net-wlan0 ntpd; do
     if [ -d "/run/service/$name" ]; then
       st=$(s6-svstat "/run/service/$name" 2>/dev/null || echo "unknown")
       printf '%s:%s\n' "$name" "$st"

@@ -703,18 +703,18 @@ def run_suite(args: argparse.Namespace) -> int:
             def t_rust_helpers_and_k2cam():
                 rc, out = vm.run_cmd(
                     "/usr/bin/k2bin --version >/dev/null && "
-                    "for app in k2host k2init k2klippy k2raker k2cam k2busd k2gcode k2pa k2vision systemctl s6-svscan s6-svc s6-svstat; do "
+                    "for app in k2host k2init k2klippy k2raker k2screen k2cam k2busd k2gcode k2pa k2vision systemctl s6-svscan s6-svc s6-svstat; do "
                     "/usr/bin/k2bin --list | grep -qx \"$app\" || exit 1; done && echo BIN_OK:k2bin && "
                     "(/usr/bin/k2cam --help 2>&1 || true) | grep -q 'usage: k2cam' && echo BIN_OK:k2cam && "
-                    "for b in k2host k2init k2klippy k2busd k2gcode k2pa k2raker k2vision preprocess-cancellation systemctl; do "
+                    "for b in k2host k2init k2klippy k2busd k2gcode k2pa k2raker k2screen k2vision preprocess-cancellation systemctl; do "
                     "\"$(command -v $b)\" --version >/dev/null 2>&1 || exit 1; "
                     "echo \"BIN_OK:$b\"; done && "
                     "/bin/s6-svc --version >/dev/null 2>&1 && echo BIN_OK:s6-svc && "
                     "/bin/s6-svstat --version >/dev/null 2>&1 && echo BIN_OK:s6-svstat && "
-                    "for p in /bin/k2init /bin/s6-svscan /bin/s6-svc /bin/s6-svstat /usr/bin/systemctl /usr/bin/k2klippy /usr/bin/k2host; do "
+                    "for p in /bin/k2init /bin/s6-svscan /bin/s6-svc /bin/s6-svstat /usr/bin/systemctl /usr/bin/k2klippy /usr/bin/k2host /usr/bin/k2screen; do "
                     "[ \"$(readlink -f \"$p\")\" = /opt/k2-openklipper/k2bin/k2bin ] || exit 1; "
                     "done && "
-                    "for b in k2host k2init k2klippy k2busd k2cam k2gcode k2pa k2raker k2vision; do "
+                    "for b in k2host k2init k2klippy k2busd k2cam k2gcode k2pa k2raker k2screen k2vision; do "
                     "[ \"$(readlink -f /opt/k2-openklipper/$b/$b)\" = /opt/k2-openklipper/k2bin/k2bin ] || exit 1; "
                     "done && echo MULTICALL_SYMLINKS_OK && "
                     "/usr/sbin/wpa_supplicant -v >/dev/null && "
@@ -724,7 +724,7 @@ def run_suite(args: argparse.Namespace) -> int:
                 assert_eq("Rust bins rc", rc, 0)
                 for b in (
                     "k2bin", "k2host", "k2init", "k2klippy", "k2cam", "k2busd", "k2gcode",
-                    "k2pa", "k2raker", "k2vision", "preprocess-cancellation",
+                    "k2pa", "k2raker", "k2screen", "k2vision", "preprocess-cancellation",
                     "systemctl", "s6-svc", "s6-svstat",
                 ):
                     assert_in(f"{b} runs on ARMv7", f"BIN_OK:{b}", out)
@@ -745,8 +745,25 @@ def run_suite(args: argparse.Namespace) -> int:
                         if si_data.get("klippy_connected") and si_data.get("klippy_state") == "ready":
                             break
                     time.sleep(0.5)
-                assert_eq(f"k2klippy ready via k2raker (info={si_data})", si_data.get("klippy_state"), "ready")
+                assert_eq("k2klippy ready via k2raker", si_data.get("klippy_state"), "ready")
                 assert_eq("zero missing_klippy_requirements", si_data.get("missing_klippy_requirements", []), [])
+
+                # 1b. Verify pure-Rust binary /run/k2raker-ui.sock via `k2screen probe --json`
+                # and verify full-UI headless runtime (`k2screen run --sim`) produces a valid PNG on ARMv7
+                rc_probe, out_probe = vm.run_cmd("k2screen probe --json")
+                assert_eq("k2screen probe rc", rc_probe, 0)
+                probe_json = json.loads(out_probe)
+                ui_probe = probe_json.get("ui_ipc", {})
+                assert_eq(f"ui_ipc probe ok ({ui_probe})", ui_probe.get("ok"), True)
+                assert_eq("ui_ipc klippy_state ready", ui_probe.get("value", {}).get("klippy_state"), "ready")
+
+                rc_sim, out_sim = vm.run_cmd(
+                    "k2screen run --sim --max-frames 2 --screenshot /tmp/k2screen_qemu.png && "
+                    "test -s /tmp/k2screen_qemu.png && "
+                    "dd if=/tmp/k2screen_qemu.png bs=1 skip=1 count=3 2>/dev/null"
+                )
+                assert_eq("k2screen run --sim rc", rc_sim, 0)
+                assert_eq("k2screen sim screenshot PNG magic", out_sim.strip(), "PNG")
 
                 # 2. Execute G-code + Jinja2 macro on ARMv7 k2klippy via POST /printer/gcode/script
                 gc_payload = json.dumps({"script": "G90\nM83\nQEMU_MACRO_TEST A=19 B=23"}).encode("utf-8")
@@ -931,26 +948,30 @@ def run_suite(args: argparse.Namespace) -> int:
 
             check("Pure-Rust k2init systemctl + s6-svscan 1s auto-respawn + HTTP recovery", t_s6_respawn_and_systemctl)
 
-            def t_helixscreen_abi_libs():
+            def t_k2screen_splash_and_zero_helixscreen():
                 rc, out = vm.run_cmd(
-                    "for f in /lib/ld-linux-armhf.so.3 /lib/libc.so.6 /lib/libm.so.6 "
-                    "/lib/libpthread.so.0 /lib/libstdc++.so.6 /lib/libgcc_s.so.1; do "
-                    "test -r \"$f\" || exit 1; done && echo HELIX_ABI_OK && "
-                    "/opt/helixscreen/bin/helix-screen --version 2>&1 | head -n 1 && "
-                    "/opt/helixscreen/bin/helix-splash --version 2>&1 | head -n 1 && "
-                    "[ \"$(stat -Lc '%d:%i' /opt/helixscreen/bin/helix-splash)\" = \"$(stat -c '%d:%i' /opt/k2-openklipper/k2bin/k2bin)\" ] && "
-                    "echo SPLASH_INODE_OK && "
+                    "test ! -e /opt/helixscreen && echo NO_HELIXSCREEN && "
+                    "test ! -e /lib/libstdc++.so.6 && echo NO_LIBSTDCXX && "
+                    "for f in /lib/ld-linux-armhf.so.3 /lib/libc.so.6 /lib/libm.so.6 /lib/libpthread.so.0; do "
+                    "test -r \"$f\" || exit 1; done && echo CORE_LIBS_OK && "
+                    "/usr/bin/k2screen --version 2>&1 | head -n 1 && "
+                    "/usr/bin/k2splash --version 2>&1 | head -n 1 && "
+                    "[ \"$(stat -Lc '%d:%i' /usr/bin/k2screen)\" = \"$(stat -c '%d:%i' /opt/k2-openklipper/k2bin/k2bin)\" ] && "
+                    "[ \"$(stat -Lc '%d:%i' /usr/bin/k2splash)\" = \"$(stat -c '%d:%i' /opt/k2-openklipper/k2bin/k2bin)\" ] && "
+                    "echo K2SCREEN_INODE_OK && "
                     "/usr/bin/get_sn_mac.sh model && /usr/bin/get_sn_mac.sh mac"
                 )
-                assert_eq("Helix ABI check rc", rc, 0)
-                assert_in("Helix libs present", "HELIX_ABI_OK", out)
-                assert_in("Bundled /opt/helixscreen executes on ARMv7", "helix-screen 1.1.2", out)
-                assert_in("Pure-Rust k2splash executes as helix-splash", "k2splash", out)
-                assert_in("helix-splash shares k2bin inode", "SPLASH_INODE_OK", out)
+                assert_eq("Stage 3 zero-HelixScreen check rc", rc, 0)
+                assert_in("Retired /opt/helixscreen absent", "NO_HELIXSCREEN", out)
+                assert_in("Retired libstdc++.so.6 absent", "NO_LIBSTDCXX", out)
+                assert_in("Core C/loader libs present", "CORE_LIBS_OK", out)
+                assert_in("Pure-Rust k2screen executes on ARMv7", "k2screen", out)
+                assert_in("Pure-Rust k2splash executes on ARMv7", "k2splash", out)
+                assert_in("k2screen and k2splash share k2bin inode", "K2SCREEN_INODE_OK", out)
                 assert_in("get_sn_mac model", "F008", out)
                 assert_in("get_sn_mac mac", "AABBCC112233", out)
 
-            check("Bundled HelixScreen v1.1.2 (/opt/helixscreen) + /lib ABI + open get_sn_mac.sh", t_helixscreen_abi_libs)
+            check("Stage 3 pure-Rust k2screen/k2splash + zero HelixScreen/libstdc++ + get_sn_mac.sh", t_k2screen_splash_and_zero_helixscreen)
 
             def t_password_tz_and_usb_automount():
                 # 1. Verify Dropbear accepts migrated $5$ SHA-256 root password (stock K2 hash format)

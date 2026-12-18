@@ -403,10 +403,12 @@ class NativeHelpersLifecycleTest(unittest.TestCase):
         self.assertIn("--klippy-uds /tmp/klippy_uds", text)
         self.assertNotIn("klippy.py", text)
 
-    def test_helixscreen_plugins_dir_and_hooks_ensured(self):
-        self.assertIn("$HELIX_PD_HELIX/plugins", self._text("os/s6/services/helixscreen/run"))
-        self.assertIn("/etc/helixscreen/hooks-k2-openklipper.sh", self._text("os/s6/services/helixscreen/run"))
-        self.assertIn("/plugins", self._text("os/etc/helixscreen/hooks-k2-openklipper.sh"))
+    def test_k2screen_service_runs_pure_rust_runtime_and_splash(self):
+        run_txt = self._text("os/s6/services/k2screen/run")
+        self.assertIn("/usr/bin/k2screen run", run_txt)
+        self.assertIn("/usr/bin/k2splash", run_txt)
+        self.assertIn("/run/k2raker-ui.sock", run_txt)
+        self.assertNotIn("/opt/helixscreen/bin/helix-screen", run_txt)
 
     def test_assemble_places_native_binaries(self):
         text = self._text("tools/assemble.py")

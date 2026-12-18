@@ -1,0 +1,77 @@
+#!/bin/sh
+set -u
+mkdir -p /tmp/okl-logs
+exec >>/tmp/okl-logs/k2screen-svc.log 2>&1
+
+if [ ! -x /usr/bin/k2screen ] || [ ! -c /dev/fb0 ]; then
+    s6-svc -d . 2>/dev/null || true
+    exit 0
+fi
+
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+export HOME="/root"
+
+if [ -r /etc/TZ ]; then
+    TZ=$(head -n 1 /etc/TZ 2>/dev/null || true)
+    [ -n "$TZ" ] && export TZ
+fi
+
+CFG_DIR=/mnt/UDISK/printer_data_mainline/config/k2screen
+ENV_FILE="$CFG_DIR/k2screen.env"
+SPLASH_STATUS=/tmp/k2splash-status
+
+if [ -r "$ENV_FILE" ]; then
+    # shellcheck disable=SC1090
+    . "$ENV_FILE"
+fi
+
+# Adopt early /init splash PID if running, otherwise start k2splash on service restart
+EARLY_SPLASH_PID=""
+for pid_file in /run/k2splash.pid /run/helix-splash.pid; do
+    if [ -r "$pid_file" ]; then
+        _sp=$(cat "$pid_file" 2>/dev/null || true)
+        if [ -n "$_sp" ] && kill -0 "$_sp" 2>/dev/null; then
+            EARLY_SPLASH_PID=$_sp
+        fi
+        rm -f "$pid_file" 2>/dev/null || true
+    fi
+done
+if [ -z "$EARLY_SPLASH_PID" ] && [ -x /usr/bin/k2splash ] && [ "${K2_NO_SPLASH:-0}" != "1" ]; then
+    printf 'Starting k2screen...\n' > "$SPLASH_STATUS" 2>/dev/null || true
+    K2_FB_DEVICE="${K2_FB_DEVICE:-/dev/fb0}" \
+    K2_DISPLAY_ROTATION="${K2_SCREEN_ROTATION:-270}" \
+    K2_SPLASH_STATUS_FILE="$SPLASH_STATUS" \
+        taskset 0x1 /usr/bin/k2splash >/dev/null 2>&1 &
+    EARLY_SPLASH_PID=$!
+fi
+
+# Lightweight readiness gate on /run/k2raker-ui.sock so CPU0 stays dedicated
+# to startup and k2screen connects on its first pass.
+n=0
+while [ "$n" -lt 150 ]; do
+    if [ -S /run/k2raker-ui.sock ]; then
+        break
+    fi
+    if [ $((n % 10)) -eq 0 ] && [ -n "$EARLY_SPLASH_PID" ]; then
+        printf 'Starting Moonraker & Klipper...\n' > "$SPLASH_STATUS" 2>/dev/null || true
+    fi
+    sleep 0.2 2>/dev/null || sleep 1
+    n=$((n + 1))
+done
+
+echo "${K2_SCREEN_OOM_SCORE_ADJ:-500}" > /proc/self/oom_score_adj 2>/dev/null || true
+mkdir -p "$CFG_DIR" 2>/dev/null || true
+[ -n "$EARLY_SPLASH_PID" ] && printf 'Starting k2screen...\n' > "$SPLASH_STATUS" 2>/dev/null || true
+
+set -- \
+    "--rotate=${K2_SCREEN_ROTATION:-270}" \
+    --fb "${K2_FB_DEVICE:-/dev/fb0}" \
+    --ui-sock /run/k2raker-ui.sock \
+    --gcodes-dir /mnt/UDISK/printer_data_mainline/gcodes \
+    --config "$CFG_DIR/settings.json" \
+    --helix-settings /mnt/UDISK/printer_data_mainline/config/helixscreen/settings.json
+if [ -n "$EARLY_SPLASH_PID" ] && kill -0 "$EARLY_SPLASH_PID" 2>/dev/null; then
+    set -- "--splash-pid=${EARLY_SPLASH_PID}" "$@"
+fi
+
+exec taskset 0x1 nice -n "${K2_SCREEN_NICE:-10}" /usr/bin/k2screen run "$@"

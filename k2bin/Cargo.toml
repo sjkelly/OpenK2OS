@@ -13,5 +13,6 @@ k2init = { path = "../k2init" }
 k2klippy = { path = "../k2klippy" }
 k2pa = { path = "../k2pa" }
 k2raker = { path = "../k2raker" }
+k2screen = { path = "../k2screen" }
 k2vision = { path = "../k2vision" }
 libc = "0.2"

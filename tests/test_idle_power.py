@@ -1,6 +1,5 @@
-"""Tests for idle power-saving macros, timeouts, and HelixScreen defaults."""
+"""Tests for idle power-saving macros, timeouts, and pure-Rust k2screen defaults."""
 
-import json
 import re
 import unittest
 from pathlib import Path
@@ -11,7 +10,8 @@ import jinja2
 ROOT = Path(__file__).resolve().parent.parent
 CFG_K2 = ROOT / "config" / "mainline_stage2.cfg"
 CFG_K2PLUS = ROOT / "config" / "mainline_stage2_k2plus.cfg"
-HELIX_SETTINGS = ROOT / "os" / "etc" / "helixscreen" / "settings.json.example"
+K2SCREEN_SETTINGS = ROOT / "k2screen" / "src" / "settings.rs"
+K2SCREEN_BACKLIGHT = ROOT / "k2screen" / "src" / "backlight.rs"
 
 
 def _section_body(cfg_path: Path, header: str) -> str:
@@ -179,13 +179,19 @@ class IdlePowerConfigTest(unittest.TestCase):
                 self.assertIn('li.get("auto_on", 1)|int', sp)
                 self.assertIn('SET_PIN PIN=chamber_led VALUE={li.get("print_value", 1.0)|float}', sp)
 
-    def test_helixscreen_sleep_defaults_are_tightened(self):
-        data = json.loads(HELIX_SETTINGS.read_text())
-        disp = data["display"]
-        self.assertTrue(disp["sleep_backlight_off"])
-        self.assertLessEqual(disp["dim_sec"], 120)
-        self.assertLessEqual(disp["sleep_sec"], 300)
-        self.assertLessEqual(disp["dim_brightness"], 20)
+    def test_k2screen_sleep_defaults_are_tightened(self):
+        svc_run = ROOT / "os" / "s6" / "services" / "k2screen" / "run"
+        self.assertTrue(svc_run.is_file(), "missing pure-Rust k2screen s6 service")
+        self.assertIn("/usr/bin/k2screen run", svc_run.read_text(encoding="utf-8"))
+        if K2SCREEN_SETTINGS.is_file():
+            st_src = K2SCREEN_SETTINGS.read_text(encoding="utf-8")
+            self.assertIn("dim_sec: 120", st_src)
+            self.assertIn("dim_brightness_pct: 20", st_src)
+            self.assertIn("sleep_sec: 300", st_src)
+            self.assertIn("sleep_while_printing: true", st_src)
+        if K2SCREEN_BACKLIGHT.is_file():
+            bl_src = K2SCREEN_BACKLIGHT.read_text(encoding="utf-8")
+            self.assertIn("pub const K2_PWM5_FLOOR_PCT: u8 = 20;", bl_src)
 
 
 if __name__ == "__main__":

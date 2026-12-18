@@ -26,6 +26,7 @@ pub mod mdns;
 pub mod octoprint;
 pub mod rpc;
 pub mod stubs;
+pub mod ui_ipc;
 pub mod webcams;
 pub mod ws;
 
@@ -250,6 +251,7 @@ OPTIONS:
   -l, --logfile <FILE>          Optional log file path (default: <datapath>/logs/moonraker.log)
       --ui-root <PATH>          Optional static UI directory (default: /opt/k2-openklipper/mainsail if present)
       --ui-ports <CSV>          Comma-separated extra UI HTTP/WS ports (default: 4409,4408 when port == 7126)
+      --ui-ipc-socket <PATH>    Local binary UI IPC UDS path or 'none' (default: /run/k2raker-ui.sock)
       --k2cam-upstream <ADDR>   Upstream k2cam WHEP server for /webcam/* proxy (default: 127.0.0.1:8080)
   -v, --verbose                 Enable verbose diagnostic logging
   -V, --version                 Print version information and exit
@@ -262,6 +264,7 @@ struct CliArgs {
     logfile: Option<std::path::PathBuf>,
     ui_root: Option<std::path::PathBuf>,
     ui_ports: Option<Vec<u16>>,
+    ui_ipc_socket: Option<Option<std::path::PathBuf>>,
     k2cam_upstream: Option<String>,
     verbose: bool,
 }
@@ -300,6 +303,7 @@ fn parse_cli(args: &[String]) -> Result<Option<CliArgs>, String> {
     let mut logfile: Option<std::path::PathBuf> = None;
     let mut ui_root: Option<std::path::PathBuf> = None;
     let mut ui_ports: Option<Vec<u16>> = None;
+    let mut ui_ipc_socket: Option<Option<std::path::PathBuf>> = None;
     let mut k2cam_upstream: Option<String> = None;
     let mut verbose = false;
 
@@ -331,6 +335,9 @@ fn parse_cli(args: &[String]) -> Result<Option<CliArgs>, String> {
             "--ui-ports" => {
                 ui_ports = Some(parse_ports_csv(next_cli_arg(args, &mut i, a)?)?);
             }
+            "--ui-ipc-socket" => {
+                ui_ipc_socket = Some(parse_opt_path_cli(next_cli_arg(args, &mut i, a)?));
+            }
             "--k2cam-upstream" => {
                 k2cam_upstream = Some(next_cli_arg(args, &mut i, a)?.to_string());
             }
@@ -348,6 +355,9 @@ fn parse_cli(args: &[String]) -> Result<Option<CliArgs>, String> {
             }
             other if other.starts_with("--ui-ports=") => {
                 ui_ports = Some(parse_ports_csv(&other["--ui-ports=".len()..])?);
+            }
+            other if other.starts_with("--ui-ipc-socket=") => {
+                ui_ipc_socket = Some(parse_opt_path_cli(&other["--ui-ipc-socket=".len()..]));
             }
             other if other.starts_with("--k2cam-upstream=") => {
                 k2cam_upstream = Some(other["--k2cam-upstream=".len()..].to_string());
@@ -367,9 +377,19 @@ fn parse_cli(args: &[String]) -> Result<Option<CliArgs>, String> {
         logfile,
         ui_root,
         ui_ports,
+        ui_ipc_socket,
         k2cam_upstream,
         verbose,
     }))
+}
+
+fn parse_opt_path_cli(raw: &str) -> Option<std::path::PathBuf> {
+    let t = raw.trim();
+    if t.is_empty() || t.eq_ignore_ascii_case("none") {
+        None
+    } else {
+        Some(std::path::PathBuf::from(t))
+    }
 }
 
 fn log_startup_line(logfile: Option<&std::path::PathBuf>, line: &str) {
@@ -451,7 +471,13 @@ fn run_cli_with_args(args: Vec<String>) -> Result<(), String> {
         ),
     );
 
-    let router = rpc::AppRouter::new(rpc::AppOptions::for_daemon(cli.datapath.clone(), cfg))
+    let mut app_opts = rpc::AppOptions::for_daemon(cli.datapath.clone(), cfg);
+    if let Some(explicit) = cli.ui_ipc_socket {
+        app_opts.ui_ipc_socket = explicit;
+    } else if let Ok(env_val) = std::env::var("K2RAKER_UI_IPC_SOCKET") {
+        app_opts.ui_ipc_socket = parse_opt_path_cli(&env_val);
+    }
+    let router = rpc::AppRouter::new(app_opts)
         .map_err(|e| format!("failed to initialize k2raker subsystems: {e}"))?;
 
     if cli.verbose {

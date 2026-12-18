@@ -55,6 +55,7 @@ pub const ALLOWED_S6_SERVICES: &[&str] = &[
     "k2cam",
     "KlipperScreen",
     "helixscreen",
+    "k2screen",
     "nginx",
     "dropbear",
     "net-eth0",
@@ -84,7 +85,7 @@ pub fn map_s6_service_name(raw_svc: &str) -> Option<&'static str> {
         "moonraker" => Some("moonraker"),
         "klipper-k2busd" | "k2busd" => Some("k2busd"),
         "webcamd" | "k2cam" => Some("k2cam"),
-        "KlipperScreen" | "helixscreen" => Some("helixscreen"),
+        "KlipperScreen" | "helixscreen" | "k2screen" => Some("k2screen"),
         "nginx" => Some("nginx"),
         "dropbear" => Some("dropbear"),
         "net-eth0" => Some("net-eth0"),
@@ -701,6 +702,8 @@ pub struct MachineManager {
     static_cpu_info: Value,
     static_distribution: Value,
     static_sd_info: Value,
+    hostname_str: String,
+    printer_model_str: String,
     extra_allowed_services: Vec<String>,
     inner: Mutex<MachineInner>,
     stopped: AtomicBool,
@@ -742,6 +745,12 @@ impl MachineManager {
         let static_cpu_info =
             parse_cpu_info(&cpuinfo_txt, bid_txt.as_deref(), &meminfo_txt, &machine_arch);
         let static_sd_info = read_sd_info();
+        let hostname_str = read_local_hostname();
+        let printer_model_str = static_cpu_info
+            .get("model")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
 
         let extra_allowed_services = read_asvc_file(&opts.data_path);
         let stop_pipe = StopPipe::new().expect("MachineManager StopPipe::new failed");
@@ -752,6 +761,8 @@ impl MachineManager {
             static_cpu_info,
             static_distribution,
             static_sd_info,
+            hostname_str,
+            printer_model_str,
             extra_allowed_services,
             inner: Mutex::new(MachineInner {
                 available_services: Vec::new(),
@@ -842,6 +853,9 @@ impl MachineManager {
         if dir.is_dir() {
             return check_s6_dir_up(&dir);
         }
+        if s6_name == "k2screen" && root.join("helixscreen").is_dir() {
+            return check_s6_dir_up(&root.join("helixscreen"));
+        }
         if (s6_name == "k2busd" && Path::new("/var/run/k2busd.sock").exists())
             || s6_name == "klipper"
             || s6_name == "moonraker"
@@ -890,7 +904,9 @@ impl MachineManager {
         if root.join("k2cam").is_dir() {
             svcs.push("webcamd".to_string());
         }
-        if root.join("helixscreen").is_dir()
+        if root.join("k2screen").is_dir() {
+            svcs.push("k2screen".to_string());
+        } else if root.join("helixscreen").is_dir()
             && (is_executable_file(Path::new("/opt/helixscreen/bin/helix-screen"))
                 || is_executable_file(Path::new("/mnt/UDISK/helixscreen/bin/helix-screen"))
                 || root.join("helixscreen/supervise").is_dir())
@@ -964,6 +980,35 @@ impl MachineManager {
             .lock()
             .map(|g| g.service_state.clone())
             .unwrap_or_default()
+    }
+
+    pub fn hostname(&self) -> &str {
+        &self.hostname_str
+    }
+
+    pub fn printer_model(&self) -> &str {
+        &self.printer_model_str
+    }
+
+    /// Zero-JSON typed network IP + service state summary for local UI snapshots.
+    pub fn ui_network_and_services(&self) -> (Vec<String>, Vec<(String, bool)>) {
+        let Ok(guard) = self.inner.lock() else {
+            return (Vec::new(), Vec::new());
+        };
+        let mut ips = Vec::new();
+        for info in guard.network.values() {
+            for ip in &info.ip_addresses {
+                if ip.family == "ipv4" && !ip.is_link_local {
+                    ips.push(ip.address.clone());
+                }
+            }
+        }
+        let svcs = guard
+            .service_state
+            .iter()
+            .map(|(name, st)| (name.clone(), st.active_state == "active"))
+            .collect();
+        (ips, svcs)
     }
 
     fn is_service_allowed(&self, svc: &str) -> bool {
@@ -1052,6 +1097,11 @@ impl MachineManager {
         let svc_dir = if (svc == "moonraker" || svc == "klipper") && s6_root.join("k2host").is_dir()
         {
             s6_root.join("k2host")
+        } else if s6_name == "k2screen"
+            && !s6_root.join("k2screen").is_dir()
+            && s6_root.join("helixscreen").is_dir()
+        {
+            s6_root.join("helixscreen")
         } else {
             s6_root.join(s6_name)
         };
@@ -1298,6 +1348,25 @@ impl MachineManager {
     pub fn peripherals_canbus(&self) -> Value {
         json!({ "can_uuids": [] })
     }
+}
+
+fn read_local_hostname() -> String {
+    let mut buf = [0u8; 256];
+    let rc = unsafe { libc::gethostname(buf.as_mut_ptr() as *mut libc::c_char, buf.len()) };
+    if rc == 0 {
+        let nul = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        if let Ok(s) = std::str::from_utf8(&buf[..nul]) {
+            let t = s.trim();
+            if !t.is_empty() {
+                return t.to_string();
+            }
+        }
+    }
+    fs::read_to_string("/etc/hostname")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "k2plus".to_string())
 }
 
 impl Drop for MachineManager {
@@ -1916,6 +1985,17 @@ impl ProcStatsSampler {
             "system_memory": st.system_memory,
             "websocket_connections": ws_count,
         })
+    }
+
+    /// Zero-JSON CPU temperature (°C) and memory usage summary for local UI snapshots.
+    pub fn ui_health_snapshot(&self) -> (f32, u32, u32) {
+        let Ok(st) = self.state.lock() else {
+            return (0.0, 0, 0);
+        };
+        let cpu = st.cpu_temp.unwrap_or(0.0) as f32;
+        let used = st.system_memory.used.min(u32::MAX as u64) as u32;
+        let total = st.system_memory.total.min(u32::MAX as u64) as u32;
+        (cpu, used, total)
     }
 }
 

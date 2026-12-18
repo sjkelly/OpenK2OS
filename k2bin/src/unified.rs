@@ -26,6 +26,7 @@ use k2raker::klippy::{DirectBackendEvent, DirectKlippyBackend, SubscriptionMap};
 use k2raker::machine::InProcessServiceHook;
 use k2raker::rpc::{load_config_for_startup, AppOptions, AppRouter};
 use k2raker::serde_json::{Map, Value};
+use k2raker::ui_ipc::DEFAULT_UI_IPC_SOCKET;
 use k2raker::{
     clear_cli_stop_pipe_signals, http, install_cli_stop_pipe_signals, parse_ports_csv, RpcError,
     RpcResult, StopPipe, API_VERSION_STRING, MOONRAKER_VERSION, VERSION,
@@ -297,6 +298,7 @@ OPTIONS:
       --raker-log <FILE>        Optional moonraker.log path (default: <datapath>/logs/moonraker.log)
       --ui-root <PATH>          Optional static UI directory (default: /opt/k2-openklipper/mainsail)
       --ui-ports <CSV>          Comma-separated extra UI HTTP/WS ports (e.g. 80,4409,4408)
+      --ui-ipc-socket <PATH>    Local binary UI IPC UDS path or 'none' (default: /run/k2raker-ui.sock)
       --k2cam-upstream <ADDR>   Upstream k2cam WHEP server for /webcam/* proxy
       --bus-serial <DEV>        RS485 serial device or 'none' (default: $K2BUSD_SERIAL or /dev/ttyS5)
       --bus-baud <BAUD>         RS485 baud rate (default: $K2BUSD_BAUD or 230400)
@@ -318,6 +320,7 @@ struct K2HostCli {
     raker_log: Option<PathBuf>,
     ui_root: Option<PathBuf>,
     ui_ports: Option<Vec<u16>>,
+    ui_ipc_socket: Option<PathBuf>,
     k2cam_upstream: Option<String>,
     bus_serial: Option<String>,
     bus_baud: u32,
@@ -362,6 +365,7 @@ fn parse_k2host_cli(args: &[String]) -> Result<Option<K2HostCli>, String> {
     let mut raker_log: Option<PathBuf> = None;
     let mut ui_root: Option<PathBuf> = None;
     let mut ui_ports: Option<Vec<u16>> = None;
+    let mut ui_ipc_socket: Option<Option<PathBuf>> = None;
     let mut k2cam_upstream: Option<String> = None;
     let mut bus_serial: Option<Option<String>> = None;
     let mut bus_baud: Option<u32> = None;
@@ -409,6 +413,9 @@ fn parse_k2host_cli(args: &[String]) -> Result<Option<K2HostCli>, String> {
             }
             "--ui-ports" => {
                 ui_ports = Some(parse_ports_csv(next_arg(slice, &mut i, a)?)?);
+            }
+            "--ui-ipc-socket" => {
+                ui_ipc_socket = Some(parse_optional_path(next_arg(slice, &mut i, a)?));
             }
             "--k2cam-upstream" => {
                 k2cam_upstream = Some(next_arg(slice, &mut i, a)?.to_string());
@@ -458,6 +465,11 @@ fn parse_k2host_cli(args: &[String]) -> Result<Option<K2HostCli>, String> {
         .and_then(|s| s.trim().parse::<u32>().ok())
         .unwrap_or(DEFAULT_BUS_BAUD);
     let bbaud = bus_baud.unwrap_or(default_baud);
+    let default_ui_sock = match std::env::var("K2RAKER_UI_IPC_SOCKET") {
+        Ok(s) => parse_optional_path(&s),
+        Err(_) => Some(PathBuf::from(DEFAULT_UI_IPC_SOCKET)),
+    };
+    let uisock = ui_ipc_socket.unwrap_or(default_ui_sock);
 
     Ok(Some(K2HostCli {
         datapath: dp,
@@ -468,6 +480,7 @@ fn parse_k2host_cli(args: &[String]) -> Result<Option<K2HostCli>, String> {
         raker_log: rlog,
         ui_root,
         ui_ports,
+        ui_ipc_socket: uisock,
         k2cam_upstream,
         bus_serial: bserial,
         bus_baud: bbaud,
@@ -595,6 +608,7 @@ fn run_k2host_inner(args: Vec<String>) -> Result<(), String> {
     // 5. Initialize `k2raker` `AppRouter` wired directly to `klippy_handle` via `ArcSwap` +
     //    typed channels (ZERO internal `/tmp/klippy_uds` client connections!).
     let mut app_opts = AppOptions::for_daemon(cli.datapath.clone(), raker_cfg);
+    app_opts.ui_ipc_socket = cli.ui_ipc_socket;
     app_opts.direct_klippy = Some(Arc::new(KlippyDirectAdapter(Arc::clone(&klippy_handle))));
     app_opts.inprocess_service_hook = Some(Arc::new(UnifiedServiceHook {
         klippy: Arc::clone(&klippy_handle),
@@ -786,7 +800,9 @@ mod tests {
         })
         .expect("spawn_klippy_unified");
 
+        let ui_ipc_sock = tmp.join("k2raker-ui.sock");
         let mut app_opts = AppOptions::for_test(data_dir.clone(), MoonrakerConfig::default());
+        app_opts.ui_ipc_socket = Some(ui_ipc_sock.clone());
         app_opts.direct_klippy = Some(Arc::new(KlippyDirectAdapter(Arc::clone(&klippy_handle))));
         app_opts.inprocess_service_hook = Some(Arc::new(UnifiedServiceHook {
             klippy: Arc::clone(&klippy_handle),
@@ -898,6 +914,22 @@ mod tests {
             klippy_handle.cpu1_json_rebuild_count().unwrap(),
             rebuilds_at_start,
             "CPU1 must perform 0 JSON SlowTelemetrySnapshot rebuilds during unified SD print"
+        );
+
+        // Verify zero-JSON binary UI IPC `/run/k2raker-ui.sock` serves live snapshot
+        // while keeping CPU1 JSON rebuild count unchanged at `rebuilds_at_start`!
+        let (ui_snap, _files) = k2screen::client::UdsUiClient::probe_socket(&ui_ipc_sock)
+            .expect("UdsUiClient::probe_socket against unified k2host");
+        assert_eq!(ui_snap.klippy_state, "ready");
+        assert_eq!(
+            ui_snap.print_state,
+            k2raker::ui_ipc::PrintState::Complete
+        );
+        assert_eq!(ui_snap.display_message, "Unified Done");
+        assert_eq!(
+            klippy_handle.cpu1_json_rebuild_count().unwrap(),
+            rebuilds_at_start,
+            "UI binary IPC query must keep CPU1 JSON rebuilds at 0"
         );
 
         // Verify external `/tmp/klippy_uds` listener still serves HelixScreen concurrently!

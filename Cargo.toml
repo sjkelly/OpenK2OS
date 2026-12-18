@@ -14,6 +14,7 @@ members = [
   "k2pa",
   "k2prtouch",
   "k2raker",
+  "k2screen",
   "k2vision",
 ]
 
