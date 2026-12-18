@@ -1,6 +1,6 @@
 # Unit Test Coverage Tracking
 
-K2-OpenKlipper tracks unit and integration test coverage across both its primary **Pure-Rust workspace** (14 crates, including `#![no_std]` `k2foc-core` and `k2foc-fw`) and its **Python codebase** (`k2-extras/`, `nix/`, `tools/`), with a committed baseline ratchet at [`tests/coverage-baseline.json`](../tests/coverage-baseline.json).
+K2-OpenKlipper tracks unit and integration test coverage across both its primary **Pure-Rust workspace** (14 crates, including `#![no_std]` `k2foc-core` and `k2foc-fw`) and its **Python build/host tooling** (`kernel/`, `nix/`, `tools/`), with a committed baseline ratchet at [`tests/coverage-baseline.json`](../tests/coverage-baseline.json).
 
 ## Tooling & Packages
 
@@ -37,52 +37,50 @@ python3 tools/coverage.py --suite rust --html --lcov
 python3 tools/coverage.py --save-baseline
 ```
 
-> **Note for git worktrees**: Ensure the `upstream/klipper` submodule is checked out (`git submodule update --init upstream/klipper`) before running the Python suite.
-
 ## Measurement Scope & Methodology
 
 - **Rust (`cargo llvm-cov --workspace`)**:
   - Measures all workspace source files (`<crate>/src/**/*.rs`; 114 files across 14 crates).
-  - Integration tests under `<crate>/tests/*.rs` are excluded from coverage totals by `cargo-llvm-cov`. Inline `#[cfg(test)]` modules within `src/` are instrumented by standard stable LLVM source-based coverage.
+  - Integration tests under `<crate>/tests/*.rs` are excluded from coverage totals by `cargo llvm-cov`. Inline `#[cfg(test)]` modules within `src/` are instrumented by standard stable LLVM source-based coverage.
   - Reports line, region, and function coverage per crate and per file.
 - **Python (`coverage.py` with `branch = True`)**:
-  - Assembles the exact host test tree used by `nix flake check` (`tools/assemble.py` + host Rust binaries/CFFI libs), runs `unittest discover -s tests`, and maps `klippy/extras/*` back to `k2-extras/*`.
-  - Excludes upstream Klipper files and test files so metrics reflect repository-owned code (`k2-extras/`, `nix/`, `tools/`), including files with `0%` coverage.
+  - Assembles the exact host test tree used by `nix flake check` (`tools/assemble.py` + host Rust binaries), runs `unittest discover -s tests`, and maps `kernel/`, `nix/`, and `tools/` back to repository paths.
+  - Excludes test files so metrics reflect repository-owned build/OS/host scripts (`kernel/`, `nix/`, `tools/`), including files with `0%` coverage.
 
-## Baseline (`cdf41c6`, 2026-12-17)
+## Baseline (2026-12-17)
 
-### Rust Workspace — `76.20%` lines (`86,716 / 113,799`)
+### Rust Workspace — `76.89%` lines (`88,169 / 114,665`)
 
-`394 passed`, `0 failed`, `2 ignored` (`k2cam/tests/live_whep.rs`, `k2chelper/src/itersolve.rs`) across 33 test binaries.
+`397 passed`, `0 failed`, `1 ignored` (`k2cam/tests/live_whep.rs`) across 33 test binaries.
 
 | Crate | Files | Lines | Line % | Region % | Function % | Uncovered |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `k2init` | 2 | 859 / 1,463 | 58.71% | 56.14% | 61.90% | 604 |
+| `k2init` | 2 | 859 / 1,461 | 58.80% | 56.20% | 61.90% | 602 |
 | `k2cam` | 8 | 730 / 1,236 | 59.06% | 60.79% | 60.92% | 506 |
 | `k2prtouch` | 6 | 500 / 789 | 63.37% | 67.23% | 73.33% | 289 |
 | `k2bin` | 2 | 586 / 865 | 67.75% | 62.90% | 48.81% | 279 |
-| `k2raker` | 16 | 12,650 / 17,747 | 71.28% | 70.63% | 68.38% | 5,097 |
-| `k2klippy` | 14 | 39,823 / 54,285 | 73.36% | 72.03% | 64.30% | 14,462 |
+| `k2raker` | 16 | 12,652 / 17,747 | 71.29% | 70.65% | 68.38% | 5,095 |
+| `k2klippy` | 14 | 39,807 / 54,269 | 73.35% | 72.02% | 64.30% | 14,462 |
 | `k2gcode` | 7 | 2,741 / 3,713 | 73.82% | 72.75% | 77.16% | 972 |
 | `k2vision` | 10 | 4,355 / 5,372 | 81.07% | 81.25% | 75.72% | 1,017 |
-| `k2busd` | 9 | 3,491 / 4,278 | 81.60% | 82.41% | 78.68% | 787 |
+| `k2busd` | 9 | 3,492 / 4,278 | 81.63% | 82.43% | 78.68% | 786 |
 | `k2pa` | 9 | 3,940 / 4,712 | 83.62% | 85.39% | 82.30% | 772 |
-| `k2chelper` | 11 | 7,871 / 9,284 | 84.78% | 84.38% | 91.94% | 1,413 |
-| `k2fast` | 8 | 5,490 / 6,212 | 88.38% | 89.61% | 94.88% | 722 |
-| `k2foc-core` | 5 | 1,414 / 1,478 | 95.67% | 95.53% | 98.80% | 64 |
-| `k2foc-fw` | 7 | 2,266 / 2,365 | 95.81% | 96.33% | 97.66% | 99 |
-| **Total** | **114** | **86,716 / 113,799** | **76.20%** | **76.13%** | **70.31%** | **27,083** |
+| `k2chelper` | 11 | 7,895 / 8,836 | 89.35% | 90.92% | 93.06% | 941 |
+| `k2fast` | 8 | 5,529 / 6,212 | 89.01% | 90.35% | 95.35% | 683 |
+| `k2foc-core` | 5 | 1,756 / 1,818 | 96.59% | 96.71% | 100.00% | 62 |
+| `k2foc-fw` | 7 | 3,327 / 3,357 | 99.11% | 99.22% | 98.06% | 30 |
+| **Total** | **114** | **88,169 / 114,665** | **76.89%** | **77.13%** | **70.50%** | **26,496** |
 
-### Python Codebase — `63.07%` lines in `k2-extras` (`56.34%` overall)
+### Python Build & Host Tooling — `26.15%` lines (`567 / 2,168`)
 
-`630 ran`, `5 skipped`, `0 failed`, `0 errors`.
+`100 ran`, `1 skipped`, `0 failed`, `0 errors`.
 
 | Group | Files | Statements | Line % | Branch % | Uncovered |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `k2-extras` | 43 | 9,301 / 14,746 | 63.07% | 51.04% | 5,445 |
-| `nix` | 6 | 268 / 881 | 30.42% | 25.74% | 613 |
-| `tools` | 21 | 217 / 1,742 | 12.46% | 12.11% | 1,525 |
-| **Total** | **70** | **9,786 / 17,369** | **56.34%** | **45.53%** | **7,583** |
+| `kernel` | 1 | 51 / 74 | 68.92% | 50.00% | 23 |
+| `nix` | 5 | 273 / 825 | 33.09% | 28.31% | 552 |
+| `tools` | 16 | 243 / 1,269 | 19.15% | 21.00% | 1,026 |
+| **Total** | **22** | **567 / 2,168** | **26.15%** | **25.06%** | **1,601** |
 
 ## Workflow for Expanding Coverage
 

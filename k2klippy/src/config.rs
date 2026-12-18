@@ -1415,11 +1415,7 @@ mod tests {
                 .unwrap(),
             false
         );
-        assert_eq!(overrides.get_bool("hark_update", "notify").unwrap(), false);
-        assert_eq!(
-            overrides.get_int("hark_update", "check_interval").unwrap(),
-            0
-        );
+        assert!(!overrides.has_section("hark_update"));
 
         let stage1 = KlipperConfig::load(root.join("config/mainline_printer.cfg"))
             .expect("load mainline_printer.cfg");

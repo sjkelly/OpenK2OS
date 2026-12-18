@@ -2,12 +2,12 @@
 # Point the G-code and log folders at either a USB flash drive (/mnt/exUDISK)
 # when `gcode_storage: "usb"` is set, or internal storage + RAM tmpfs logs
 # (/tmp/okl-logs) to keep frequent writes off the eMMC. Invoked by
-# os/s6/services/klipper/run and os/bin/k2-usb-mount.
+# os/s6/services/k2host/run and os/bin/k2-usb-mount.
 # (OKL_* overrides are for tests)
 PDATA=${OKL_PDATA:-/mnt/UDISK/printer_data_mainline}
 DATA=${OKL_DATA:-/mnt/UDISK/printer_data}
 MOUNTS=${OKL_MOUNTS:-/proc/mounts}
-PREFS=$PDATA/config/harkscreen-settings.json
+PREFS=${OKL_STORAGE_PREFS:-$PDATA/config/storage-settings.json}
 USB=${OKL_USB:-/mnt/exUDISK}
 RAM_LOGS_FLAG=${OKL_RAM_LOGS_FLAG:-/mnt/UDISK/.system/ram-logs}
 RAM_LOGS_DIR=${OKL_RAM_LOGS_DIR:-/tmp/okl-logs}

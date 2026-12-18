@@ -2,31 +2,11 @@ import importlib.util
 import os
 import pathlib
 import re
-import shlex
-import shutil
 import subprocess
-import sys
 import tempfile
-import types
 import unittest
-from unittest import mock
 
 ROOT = pathlib.Path(__file__).parents[1]
-EXTRAS = ROOT / "klippy" / "extras"
-
-
-def _load_extra(name):
-    if "extras" not in sys.modules:
-        pkg = types.ModuleType("extras")
-        pkg.__path__ = [str(EXTRAS)]
-        sys.modules["extras"] = pkg
-    spec = importlib.util.spec_from_file_location(
-        "extras." + name, EXTRAS / (name + ".py")
-    )
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules["extras." + name] = mod
-    spec.loader.exec_module(mod)
-    return mod
 
 
 class K2PlusConfigFixesTest(unittest.TestCase):
@@ -277,32 +257,6 @@ class K2PlusConfigFixesTest(unittest.TestCase):
         self.assertNotIn("[output_pin board_dissipation_fan]", self.cfg)
         self.assertIn("[multi_pin exhaust_fan_pins]\npins: PA0", self.cfg)
 
-    def test_temperature_mcu_supports_gd32f303_family(self):
-        if not (ROOT / "klippy" / "extras" / "temperature_mcu.py").is_file():
-            self.skipTest("requires assembled test-tree")
-        sys.path.insert(0, str(ROOT / "klippy"))
-        tmcu = _load_extra("temperature_mcu")
-        for chip in ("gd32f303xe", "gd32f303xb"):
-            sensor = tmcu.PrinterTemperatureMCU.__new__(tmcu.PrinterTemperatureMCU)
-            sensor.temp1 = sensor.temp2 = sensor.adc1 = sensor.adc2 = None
-            sensor.min_temp, sensor.max_temp = -30.0, 100.0
-            fake_mcu = types.SimpleNamespace(
-                get_name=lambda: "mcu",
-                get_constants=lambda c=chip: {"MCU": c},
-                lookup_query_command=lambda *a, **k: None,
-            )
-            sensor.mcu_adc = types.SimpleNamespace(
-                get_mcu=lambda m=fake_mcu: m,
-                setup_adc_sample=lambda *a, **k: None,
-            )
-            sensor.diag_helper = types.SimpleNamespace(
-                setup_diag_minmax=lambda *a, **k: None
-            )
-            sensor.printer = types.SimpleNamespace(config_error=RuntimeError)
-            sensor.handle_mcu_identify()
-            self.assertAlmostEqual(sensor.calc_temp(1.45 / 3.3), 25.0, places=5)
-            self.assertLess(sensor.slope, 0.0)
-
     def test_slicer_compatibility_and_calibration_macros(self):
         import jinja2
 
@@ -370,146 +324,7 @@ class K2PlusConfigFixesTest(unittest.TestCase):
         self.assertNotIn("M204 S20000", self.cfg)
 
 
-class BeltTensionSafetyTest(unittest.TestCase):
-    def test_parks_at_purge_safe_y_lifts_z_and_disables_only_xy(self):
-        _load_extra("k2_motor_proto")
-        bt = _load_extra("k2_belt_tension")
-
-        scripts = []
-
-        class FakeToolhead:
-            def get_status(self, et):
-                return {
-                    "homed_axes": "xyz",
-                    "position": (175.0, 175.0, 2.0, 0.0),
-                    "axis_minimum": (-10.0, -6.2, -10.0, 0.0),
-                    "axis_maximum": (352.5, 400.0, 360.0, 0.0),
-                }
-
-        class FakeConfig:
-            def __init__(self, printer):
-                self._p = printer
-
-            def get_printer(self):
-                return self._p
-
-            def getint(self, name, default=None, **kw):
-                return default
-
-            def getfloat(self, name, default=None, **kw):
-                return default
-
-        reactor = types.SimpleNamespace(monotonic=lambda: 0.0, pause=lambda t: None)
-        gcode = types.SimpleNamespace(
-            register_command=lambda *a, **k: None,
-            run_script_from_command=lambda s: scripts.append(s),
-        )
-        cfs = types.SimpleNamespace(purge_safe_y=345.0)
-        toolhead = FakeToolhead()
-        objs = {"gcode": gcode, "toolhead": toolhead, "k2_cfs": cfs}
-        printer = types.SimpleNamespace(
-            get_reactor=lambda: reactor,
-            lookup_object=lambda n, d=None: objs.get(n, d),
-            register_event_handler=lambda *a: None,
-            command_error=Exception,
-        )
-        mod = bt.K2BeltTension(FakeConfig(printer))
-        mod._tighten = lambda axis, target, gcmd: target
-        mod.read = lambda axis: {
-            "hw": "0102", "sw": "0304", "place": 100,
-            "idle_adc": 500000, "full_adc": 560000, "adc": 500000,
-            "tension": 140.0, "calibrated": True, "ok": True,
-        }
-
-        class FakeGcmd:
-            def get_int(self, name, default=0, **kw):
-                return 1 if name == "CONFIRM" else default
-
-            def get(self, name, default=""):
-                return "X" if name == "AXES" else default
-
-            def get_float(self, name, default=0.0, **kw):
-                return default
-
-            def respond_info(self, msg):
-                pass
-
-            def error(self, msg):
-                return Exception(msg)
-
-        mod.cmd_BELT_TENSION(FakeGcmd())
-
-        # Z lifted before parking because Z=2.0 < 10
-        self.assertIn("G1 Z10 F600", scripts)
-        # Park Y clamped to purge_safe_y (345.0), NOT amax[1] - 20 = 380.0
-        park_moves = [s for s in scripts if s.startswith("G1 X") and "Y" in s]
-        self.assertEqual(len(park_moves), 1)
-        self.assertIn("Y345.0", park_moves[0])
-        self.assertNotIn("Y380.0", park_moves[0])
-        # Never emits global M84; disables X and Y only so Z/Z1 stay powered
-        self.assertNotIn("M84", scripts)
-        self.assertIn("SET_STEPPER_ENABLE STEPPER=stepper_x ENABLE=0", scripts)
-        self.assertIn("SET_STEPPER_ENABLE STEPPER=stepper_y ENABLE=0", scripts)
-
-
-class HarkUpdateImmutableOsTest(unittest.TestCase):
-    def test_cmd_okl_update_directs_to_deploy_os(self):
-        hu = _load_extra("hark_update")
-
-        class FakeConfig:
-            def __init__(self, printer):
-                self._p = printer
-
-            def get_printer(self):
-                return self._p
-
-            def get(self, name, default=None):
-                return default
-
-            def getfloat(self, name, default=0.0, **kw):
-                return default
-
-            def getboolean(self, name, default=False):
-                return default
-
-        reactor = types.SimpleNamespace(monotonic=lambda: 0.0)
-        prompts = []
-        gcode = types.SimpleNamespace(
-            register_command=lambda *a, **k: None,
-            respond_raw=lambda s: prompts.append(s),
-        )
-        printer = types.SimpleNamespace(
-            get_reactor=lambda: reactor,
-            lookup_object=lambda n, d=None: gcode if n == "gcode" else d,
-            register_event_handler=lambda *a: None,
-        )
-        mod = hu.HarkUpdate(FakeConfig(printer))
-        mod.status["latest"] = "v1.0.0"
-        mod.status["update_available"] = True
-
-        gcmd = types.SimpleNamespace(
-            respond_info=lambda m: None,
-            error=lambda m: RuntimeError(m),
-        )
-        with self.assertRaises(RuntimeError) as ctx:
-            mod.cmd_OKL_UPDATE(gcmd)
-        self.assertIn("deploy-os", str(ctx.exception))
-        self.assertIn("// action:prompt_end", prompts)
-
-
-class ScriptAndNginxFixesTest(unittest.TestCase):
-    def test_nginx_4409_has_webcam_location(self):
-        nginx_conf = ROOT / "os" / "etc" / "nginx.conf"
-        if not nginx_conf.is_file():
-            self.skipTest("os/etc/nginx.conf not present")
-        text = nginx_conf.read_text(encoding="utf-8")
-        idx = text.index("listen 4409")
-        block_4409 = text[idx:]
-        self.assertIn("root /opt/k2-openklipper/mainsail;", block_4409)
-        self.assertIn("location /webcam/", block_4409)
-        self.assertIn("proxy_pass http://k2cam_whep/;", block_4409)
-        self.assertIn("proxy_read_timeout 600s;", block_4409)
-
+class ScriptFixesTest(unittest.TestCase):
     def test_k2cam_service_pins_cpu0_and_nice(self):
         svc = ROOT / "os" / "s6" / "services" / "k2cam" / "run"
         if not svc.is_file():
@@ -521,14 +336,12 @@ class ScriptAndNginxFixesTest(unittest.TestCase):
 
     def test_k2plus_overrides_example_defaults(self):
         text = (ROOT / "config" / "k2plus-overrides.example.cfg").read_text(encoding="utf-8")
-        self.assertIn("[hark_update]", text)
-        self.assertIn("check_interval: 0", text)
-        self.assertIn("notify: False", text)
+        self.assertNotIn("[hark_update]", text)
         self.assertIn("variable_scrub_strip: False", text)
         self.assertIn("#probe_arm_below_z: 1.50", text)
 
 
-class RamLogsAndQueueLoggerTest(unittest.TestCase):
+class RamLogsStorageLinksTest(unittest.TestCase):
     def test_storage_links_routes_logs_to_ram_when_flagged(self):
         script = ROOT / "os" / "bin" / "storage-links.sh"
         if not script.is_file():
@@ -565,7 +378,7 @@ class RamLogsAndQueueLoggerTest(unittest.TestCase):
             self.assertTrue(ram_logs.is_dir())
 
             # USB preference still wins over RAM logs when USB drive is mounted
-            (pdata / "config" / "harkscreen-settings.json").write_text(
+            (pdata / "config" / "storage-settings.json").write_text(
                 '{"gcode_storage": "usb"}\n', encoding="utf-8"
             )
             mounts.write_text(f"/dev/sda1 {usb} vfat rw 0 0\n", encoding="utf-8")
@@ -573,42 +386,9 @@ class RamLogsAndQueueLoggerTest(unittest.TestCase):
             self.assertEqual(res2.returncode, 0, msg=res2.stderr)
             self.assertEqual(os.readlink(pdata / "logs"), str(usb / "k2-logs"))
 
-    def test_queuelogger_size_cap_rotates_and_bounds_disk_usage(self):
-        spec = importlib.util.spec_from_file_location(
-            "klippy_queuelogger", ROOT / "klippy" / "queuelogger.py"
-        )
-        ql_mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(ql_mod)
-        import logging
-
-        with tempfile.TemporaryDirectory() as td:
-            log_path = pathlib.Path(td) / "klippy.log"
-            with mock.patch.dict(
-                os.environ,
-                {"KLIPPER_LOG_MAX_BYTES": "1024", "KLIPPER_LOG_BACKUPS": "1"},
-            ):
-                ql = ql_mod.QueueListener(str(log_path))
-                try:
-                    ql.set_rollover_info("k2", "K2 Plus test header")
-                    for i in range(60):
-                        rec = logging.LogRecord(
-                            "klippy", logging.INFO, "", 0,
-                            f"Stats {i:03d}: " + ("x" * 60), (), None,
-                        )
-                        ql.bg_queue.put(rec)
-                finally:
-                    ql.stop()
-                    ql.close()
-            rotated = pathlib.Path(str(log_path) + ".1")
-            self.assertTrue(log_path.is_file())
-            self.assertTrue(rotated.is_file())
-            self.assertFalse(pathlib.Path(str(log_path) + ".2").exists())
-            self.assertLessEqual(log_path.stat().st_size, 2048)
-            self.assertIn("K2 Plus test header", log_path.read_text(encoding="utf-8"))
-
 
 class NativeHelpersLifecycleTest(unittest.TestCase):
-    """K2OS s6 services supervise k2busd/helixscreen and assemble.py stages the 4 Rust binaries."""
+    """K2OS s6 services supervise k2host/helixscreen and assemble.py stages the Rust binaries."""
 
     def _text(self, rel):
         p = ROOT / rel
@@ -623,12 +403,6 @@ class NativeHelpersLifecycleTest(unittest.TestCase):
         self.assertIn("--klippy-uds /tmp/klippy_uds", text)
         self.assertNotIn("klippy.py", text)
 
-    def test_tune_irq_pins_mcu_uarts_to_cpu1_and_io_to_cpu0(self):
-        text = self._text("os/s6/services/tune-irq/run")
-        self.assertIn("ttyS2", text)
-        self.assertIn("ttyS3", text)
-        self.assertIn("ttyS5", text)
-
     def test_helixscreen_plugins_dir_and_hooks_ensured(self):
         self.assertIn("$HELIX_PD_HELIX/plugins", self._text("os/s6/services/helixscreen/run"))
         self.assertIn("/etc/helixscreen/hooks-k2-openklipper.sh", self._text("os/s6/services/helixscreen/run"))
@@ -638,76 +412,13 @@ class NativeHelpersLifecycleTest(unittest.TestCase):
         text = self._text("tools/assemble.py")
         for bname in ("k2busd", "k2cam", "k2gcode", "k2host", "k2init", "k2klippy", "k2pa", "k2raker", "k2vision"):
             self.assertIn(f'"{bname}"', text)
-        self.assertIn("--no-python-klippy", text)
-        self.assertIn('"libk2fast.so"', text)
-        self.assertIn('"libk2prtouch.so"', text)
+        self.assertNotIn("--no-python-klippy", text)
+        self.assertNotIn("libk2fast.so", text)
+        self.assertNotIn("libk2prtouch.so", text)
         self.assertNotIn("k2relay", text)
 
 
-class MoonrakerMachineShimsTest(unittest.TestCase):
-    def test_native_systemctl_supervision_and_power_actions(self):
-        src_c = ROOT / "os" / "src" / "systemctl.c"
-        if not src_c.is_file():
-            self.skipTest("os/src/systemctl.c not present")
-        bin_dir = ROOT / "os" / "bin"
-        for retired in ("sudo", "shutdown", "systemd-detect-virt", "seed-k2cam-webcam"):
-            self.assertFalse((bin_dir / retired).exists(), f"os/bin/{retired} should be retired")
-
-        systemctl = bin_dir / "systemctl"
-        if not systemctl.is_file():
-            cc = shutil.which("cc") or shutil.which("gcc")
-            if not cc:
-                self.skipTest("C compiler required for os/src/systemctl.c")
-            tmp_sc = pathlib.Path(tempfile.mkdtemp()) / "systemctl"
-            subprocess.run(
-                [cc, "-O2", "-Wall", "-Wextra", "-Werror", "-o", str(tmp_sc),
-                 str(src_c)],
-                check=True,
-            )
-            systemctl = tmp_sc
-
-        with tempfile.TemporaryDirectory() as td:
-            state = pathlib.Path(td)
-            (state / "klipper.running").write_text("", encoding="utf-8")
-            (state / "moonraker.running").write_text("", encoding="utf-8")
-            env = dict(os.environ, OKL_SHIM_STATE_DIR=str(state))
-
-            lu = subprocess.run(
-                [str(systemctl), "list-units", "--all",
-                 "--type=service", "--plain", "--no-legend"],
-                env=env, capture_output=True, text=True, check=True,
-            )
-            units = [l.split()[0] for l in lu.stdout.splitlines() if ".service" in l]
-            self.assertEqual(
-                units,
-                ["klipper.service", "moonraker.service", "klipper-k2busd.service",
-                 "webcamd.service", "KlipperScreen.service"],
-            )
-
-            sh_res = subprocess.run(
-                [str(systemctl), "show", "-p",
-                 "ActiveState,SubState", "--value", "klipper", "webcamd"],
-                env=env, capture_output=True, text=True, check=True,
-            )
-            blocks = sh_res.stdout.strip().split("\n\n")
-            self.assertEqual(blocks, ["active\nrunning", "inactive\ndead"])
-
-            subprocess.run(
-                [str(systemctl), "restart", "webcamd"],
-                env=env, capture_output=True, text=True, check=True,
-            )
-            self.assertTrue((state / "webcamd.running").exists())
-            subprocess.run(
-                [str(systemctl), "reboot"],
-                env=env, capture_output=True, text=True, check=True,
-            )
-            subprocess.run(
-                [str(systemctl), "poweroff"],
-                env=env, capture_output=True, text=True, check=True,
-            )
-            actions = (state / "actions.log").read_text(encoding="utf-8").splitlines()
-            self.assertEqual(actions, ["restart webcamd", "reboot", "poweroff"])
-
+class MoonrakerConfigTest(unittest.TestCase):
     def test_moonraker_conf_wires_systemd_cli(self):
         conf_path = ROOT / "os" / "etc" / "moonraker.conf"
         if not conf_path.is_file():
@@ -721,35 +432,6 @@ class LiveCalibrationReliabilityTest(unittest.TestCase):
     def setUpClass(cls):
         cls.k2_cfg = (ROOT / "config" / "mainline_stage2.cfg").read_text(encoding="utf-8")
         cls.k2plus_cfg = (ROOT / "config" / "mainline_stage2_k2plus.cfg").read_text(encoding="utf-8")
-
-    def test_shaper_calibrate_patch_drains_moves_before_numpy_import(self):
-        assembled = ROOT / "klippy" / "extras" / "shaper_calibrate.py"
-        if not assembled.exists():
-            self.skipTest("requires assembled test-tree")
-        mod = _load_extra("shaper_calibrate")
-
-        events = []
-
-        class FakeToolhead:
-            def wait_moves(self):
-                events.append("wait_moves")
-
-        class FakePrinter:
-            command_error = RuntimeError
-
-            def lookup_object(self, name, default=None):
-                return FakeToolhead() if name == "toolhead" else default
-
-        fake_np = object()
-        with mock.patch.object(
-            mod.importlib,
-            "import_module",
-            side_effect=lambda name: (events.append("import:" + name), fake_np)[1],
-        ):
-            sc = mod.ShaperCalibrate(FakePrinter())
-
-        self.assertIs(sc.numpy, fake_np)
-        self.assertEqual(events, ["wait_moves", "import:numpy"])
 
     def test_pa_and_flow_cal_macros_fallback_when_slot_nozzle_temp_is_zero(self):
         for cfg_name, cfg in (("k2", self.k2_cfg), ("k2plus", self.k2plus_cfg)):

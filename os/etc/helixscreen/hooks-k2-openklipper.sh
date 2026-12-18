@@ -13,11 +13,6 @@
 platform_stop_competing_uis() {
     # Release Allwinner z5 video layer if stock boot-play somehow ran
     killall boot-play 2>/dev/null || true
-    # Stop legacy harkscreen if still running during migration
-    if [ -f /tmp/harkscreen.pid ]; then
-        kill "$(cat /tmp/harkscreen.pid)" 2>/dev/null || true
-        rm -f /tmp/harkscreen.pid
-    fi
 }
 
 platform_enable_backlight() {

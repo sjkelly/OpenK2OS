@@ -2899,9 +2899,6 @@ impl GCodeHost {
             objs.push("extrusion_health".to_string());
             objs.push("mechanical_health".to_string());
             objs.push("foc_autotune".to_string());
-            if self.config.has_section("hark_update") {
-                objs.push("hark_update".to_string());
-            }
         }
         for h in self.heaters.keys() {
             objs.push(h.clone());
@@ -8486,16 +8483,6 @@ impl GCodeHost {
             "extrusion_health" => Some(hw.extrusion_health.get_status()),
             "mechanical_health" => Some(hw.mech_health.get_status()),
             "foc_autotune" => Some(hw.foc_autotune.get_status()),
-            "hark_update" => Some(json!({
-                "installed": "v0.12.0-k2klippy-rust",
-                "latest": null,
-                "update_available": false,
-                "notes": "",
-                "url": "",
-                "checked": false,
-                "error": "",
-                "updating": false,
-            })),
             _ => None,
         }
     }

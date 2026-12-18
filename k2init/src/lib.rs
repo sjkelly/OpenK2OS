@@ -1463,10 +1463,7 @@ fn systemctl_status(args: &[String]) -> i32 {
                 }
             }
             let cmdline = String::from_utf8_lossy(&buf);
-            if cmdline.contains("klippy.py")
-                || cmdline.contains("k2klippy")
-                || cmdline.contains("k2host")
-            {
+            if cmdline.contains("k2klippy") || cmdline.contains("k2host") {
                 unit = "klipper.service".to_string();
             } else if cmdline.contains("k2raker") || cmdline.contains("moonraker") {
                 unit = "moonraker.service".to_string();
@@ -1474,7 +1471,7 @@ fn systemctl_status(args: &[String]) -> i32 {
                 unit = "klipper-k2busd.service".to_string();
             } else if cmdline.contains("k2cam") {
                 unit = "webcamd.service".to_string();
-            } else if cmdline.contains("helix-screen") || cmdline.contains("harkscreen") {
+            } else if cmdline.contains("helix-screen") {
                 unit = "KlipperScreen.service".to_string();
             }
         }

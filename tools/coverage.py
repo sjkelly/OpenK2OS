@@ -3,11 +3,9 @@
 
 Measures:
   1. Rust workspace unit & integration test coverage via `cargo llvm-cov`
-     across all 12 crates (lines, regions, functions).
-  2. Python unit & parity test coverage via `coverage.py` (statements +
-     branches) against the assembled Klipper + k2-extras tree, mapping
-     `klippy/extras/*` cleanly back to `k2-extras/*` and excluding upstream
-     Klipper files.
+     across all 14 crates (lines, regions, functions).
+  2. Python unit test coverage via `coverage.py` (statements + branches)
+     across `kernel/`, `nix/`, and `tools/`.
 
 Usage (inside `nix develop` or via `nix run '.?submodules=1#coverage' -- ...`):
   python3 tools/coverage.py                      # Measure Rust + Python and print report
@@ -43,16 +41,14 @@ RUST_BIN_CRATES = (
     "k2raker",
     "k2vision",
 )
-RUST_LIB_CRATES = (
+RUST_PURE_LIB_CRATES = (
     "k2chelper",
     "k2fast",
     "k2prtouch",
-)
-RUST_PURE_LIB_CRATES = (
     "k2foc-core",
     "k2foc-fw",
 )
-RUST_ALL_CRATES = ("k2bin",) + RUST_BIN_CRATES + RUST_LIB_CRATES + RUST_PURE_LIB_CRATES
+RUST_ALL_CRATES = ("k2bin",) + RUST_BIN_CRATES + RUST_PURE_LIB_CRATES
 
 PYTHON_EXCLUDED_REL = {
     "tools/coverage.py",
@@ -63,7 +59,7 @@ def detect_repo_root(explicit: str | None) -> Path:
     if explicit:
         return Path(explicit).resolve()
     cwd = Path.cwd().resolve()
-    if (cwd / "Cargo.toml").is_file() and (cwd / "k2-extras").is_dir():
+    if (cwd / "Cargo.toml").is_file() and (cwd / "k2klippy").is_dir():
         return cwd
     script_root = Path(__file__).resolve().parents[1]
     if (script_root / "Cargo.toml").is_file():
@@ -262,21 +258,14 @@ def measure_rust(
 def ensure_host_rust_artifacts(
     repo_root: Path,
     bins_dir: Path | None,
-    libs_dir: Path | None,
     no_build: bool,
-) -> tuple[Path, Path]:
-    if bins_dir and libs_dir:
-        return bins_dir.resolve(), libs_dir.resolve()
+) -> Path:
+    if bins_dir:
+        return bins_dir.resolve()
 
-    default_dir = repo_root / "target" / "debug"
-    bdir = bins_dir.resolve() if bins_dir else default_dir
-    ldir = libs_dir.resolve() if libs_dir else default_dir
-
+    bdir = repo_root / "target" / "debug"
     needed_bins = ("k2bin",) + RUST_BIN_CRATES
-    needed_libs = tuple(f"lib{name}.so" for name in RUST_LIB_CRATES)
-    missing = [b for b in needed_bins if not (bdir / b).is_file()] + [
-        l for l in needed_libs if not (ldir / l).is_file()
-    ]
+    missing = [b for b in needed_bins if not (bdir / b).is_file()]
 
     if missing:
         if no_build:
@@ -284,7 +273,7 @@ def ensure_host_rust_artifacts(
                 f"Missing host Rust artifacts ({', '.join(missing)}) and --no-build was set."
             )
         print(
-            "==> Building host Rust workspace binaries/libs for Python test suite...",
+            "==> Building host Rust workspace binaries for Python test suite...",
             flush=True,
         )
         subprocess.run(
@@ -293,7 +282,7 @@ def ensure_host_rust_artifacts(
             env=clean_cargo_env(),
             check=True,
         )
-    return bdir, ldir
+    return bdir
 
 
 def parse_unittest_counts(output: str) -> dict[str, int]:
@@ -321,7 +310,7 @@ def parse_unittest_counts(output: str) -> dict[str, int]:
 def collect_repo_python_files(repo_root: Path) -> list[tuple[str, str]]:
     """Return [(group, repo_rel_posix_path)] for all tracked repo Python modules."""
     result: list[tuple[str, str]] = []
-    for group in ("k2-extras", "nix", "tools"):
+    for group in ("kernel", "nix", "tools"):
         base = repo_root / group
         if not base.is_dir():
             continue
@@ -338,20 +327,12 @@ def collect_repo_python_files(repo_root: Path) -> list[tuple[str, str]]:
 def measure_python(
     repo_root: Path,
     bins_dir: Path | None = None,
-    libs_dir: Path | None = None,
     no_build: bool = False,
     emit_html: bool = False,
     emit_lcov: bool = False,
     keep_tree: bool = False,
     verbose: bool = False,
 ) -> dict[str, Any]:
-    upstream_klippy = repo_root / "upstream" / "klipper" / "klippy" / "klippy.py"
-    if not upstream_klippy.is_file():
-        raise RuntimeError(
-            f"Missing upstream Klipper submodule at {upstream_klippy}. "
-            "Run: git submodule update --init upstream/klipper"
-        )
-
     # Verify coverage module is importable in the active Python interpreter.
     chk = subprocess.run(
         [sys.executable, "-m", "coverage", "--version"],
@@ -364,7 +345,7 @@ def measure_python(
             "Enter `nix develop` first."
         )
 
-    bdir, ldir = ensure_host_rust_artifacts(repo_root, bins_dir, libs_dir, no_build)
+    bdir = ensure_host_rust_artifacts(repo_root, bins_dir, no_build)
     cov_out_dir = repo_root / "coverage"
 
     td_obj = tempfile.TemporaryDirectory(prefix="k2-py-cov-")
@@ -380,13 +361,8 @@ def measure_python(
                 str(repo_root),
                 "--out",
                 str(tree),
-                "--c-helper",
-                str(ldir / "libk2chelper.so"),
                 "--bins-dir",
                 str(bdir),
-                "--libs-dir",
-                str(ldir),
-                "--keep-chelper-c-sources",
                 "--skip-k2plus-regen",
             ],
             cwd=str(repo_root),
@@ -412,11 +388,7 @@ def measure_python(
         tree_to_repo: dict[str, tuple[str, str]] = {}
         include_paths: list[str] = []
         for group, rel in tracked:
-            if group == "k2-extras":
-                sub_rel = rel[len("k2-extras/"):]
-                tree_path = (tree / "klippy" / "extras" / sub_rel).resolve()
-            else:
-                tree_path = (tree / rel).resolve()
+            tree_path = (tree / rel).resolve()
             if tree_path.is_file():
                 tp_str = str(tree_path)
                 tree_to_repo[tp_str] = (group, rel)
@@ -441,10 +413,9 @@ def measure_python(
         rc_path.write_text("\n".join(rc_lines), encoding="utf-8")
 
         env = os.environ.copy()
+        env["K2BIN_BIN"] = str(bdir / "k2bin")
         for name in RUST_BIN_CRATES:
             env[f"{name.upper()}_BIN"] = str(bdir / name)
-        for name in RUST_LIB_CRATES:
-            env[f"{name.upper()}_LIB"] = str(ldir / f"lib{name}.so")
         env["PYTHONDONTWRITEBYTECODE"] = "1"
 
         print("==> Running Python test suite under coverage.py...", flush=True)
@@ -723,15 +694,12 @@ def print_python_report(
     print(tot_line)
 
     if top_gaps > 0 and py["files"]:
-        extras_files = [
-            (rel, rec) for rel, rec in py["files"].items() if rec["group"] == "k2-extras"
-        ]
         gaps = sorted(
-            extras_files,
+            py["files"].items(),
             key=lambda kv: (-kv[1]["lines"]["uncovered"], kv[1]["lines"]["percent"], kv[0]),
         )[:top_gaps]
         if gaps:
-            print(f"\nTop {len(gaps)} k2-extras Python files by uncovered lines:")
+            print(f"\nTop {len(gaps)} Python files by uncovered lines:")
             print(f"  {'File':<42} {'Stmts':>13} {'Line%':>8} {'Branch%':>8} {'Uncov':>7}")
             for rel, rec in gaps:
                 print(
@@ -781,10 +749,10 @@ def check_regressions(
 
     if "python" in current:
         cur_py = current["python"]
-        k2_pct = cur_py["groups"].get("k2-extras", {}).get("lines", {}).get("percent")
-        if min_python_lines is not None and k2_pct is not None and k2_pct < min_python_lines:
+        py_pct = cur_py["totals"]["lines"]["percent"]
+        if min_python_lines is not None and py_pct < min_python_lines:
             failures.append(
-                f"Python k2-extras line coverage {k2_pct:.2f}% < required minimum {min_python_lines:.2f}%"
+                f"Python total line coverage {py_pct:.2f}% < required minimum {min_python_lines:.2f}%"
             )
         base_py = (baseline or {}).get("python")
         if base_py:
@@ -849,14 +817,13 @@ def main(argv: list[str] | None = None) -> int:
         "--min-python-lines",
         type=float,
         default=None,
-        help="Optional hard minimum for Python k2-extras line coverage (%%)",
+        help="Optional hard minimum for Python line coverage (%%)",
     )
     ap.add_argument("--json", dest="json_out", default=None, help="Write full JSON report to this path")
     ap.add_argument("--html", action="store_true", help="Emit HTML reports under coverage/{rust,python}/")
     ap.add_argument("--lcov", action="store_true", help="Emit LCOV reports under coverage/{rust,python}.lcov")
     ap.add_argument("--top-gaps", type=int, default=15, help="Show top N uncovered files per suite (default: 15)")
     ap.add_argument("--bins-dir", default=None, help="Prebuilt host Rust binaries directory for Python suite")
-    ap.add_argument("--libs-dir", default=None, help="Prebuilt host Rust shared libs directory for Python suite")
     ap.add_argument("--no-build", action="store_true", help="Do not run `cargo build --workspace` before Python suite")
     ap.add_argument("--keep-tree", action="store_true", help="Preserve temporary assembled Python test tree")
     ap.add_argument("-v", "--verbose", action="store_true", help="Stream underlying test runner output")
@@ -899,7 +866,6 @@ def main(argv: list[str] | None = None) -> int:
         report["python"] = measure_python(
             repo_root,
             bins_dir=Path(args.bins_dir) if args.bins_dir else None,
-            libs_dir=Path(args.libs_dir) if args.libs_dir else None,
             no_build=args.no_build,
             emit_html=args.html,
             emit_lcov=args.lcov,

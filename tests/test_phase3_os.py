@@ -177,8 +177,7 @@ class TestPhase3OsScripts(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             td_path = Path(td)
             fake_src = td_path / "src"
-            (fake_src / "upstream" / "klipper" / "klippy").mkdir(parents=True)
-            (fake_src / "upstream" / "klipper" / "klippy" / "klippy.py").write_text("# stub\n", encoding="utf-8")
+            fake_src.mkdir(parents=True)
             (fake_src / "VERSION").write_text("0.4.25-test\n", encoding="utf-8")
             bins_dir = td_path / "bins"
             bins_dir.mkdir()
@@ -207,32 +206,9 @@ class TestPhase3OsScripts(unittest.TestCase):
                 bp = out1 / bname / bname
                 self.assertTrue(bp.is_symlink(), f"{bname}/{bname} must symlink to ../k2bin/k2bin")
                 self.assertEqual(os.readlink(bp), "../k2bin/k2bin")
-            self.assertTrue((out1 / "klippy" / "klippy.py").is_file())
-
-            # --no-python-klippy omits klippy/ and CFFI .so directories completely
-            out_nopy = td_path / "out_nopy"
-            subprocess.run(
-                [
-                    sys.executable,
-                    str(assemble_py),
-                    "--source-root",
-                    str(fake_src),
-                    "--out",
-                    str(out_nopy),
-                    "--no-python-klippy",
-                    "--bins-dir",
-                    str(bins_dir),
-                    "--skip-k2plus-regen",
-                ],
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-            self.assertFalse((out_nopy / "klippy").exists())
-            self.assertFalse((out_nopy / "k2fast").exists())
-            self.assertFalse((out_nopy / "k2prtouch").exists())
-            for bname in ("k2busd", "k2cam", "k2gcode", "k2host", "k2init", "k2klippy", "k2pa", "k2raker", "k2vision"):
-                self.assertTrue((out_nopy / bname / bname).is_symlink())
+            self.assertFalse((out1 / "klippy").exists())
+            self.assertFalse((out1 / "k2fast").exists())
+            self.assertFalse((out1 / "k2prtouch").exists())
 
             # Standalone --<bname> override fallback still copies directly
             standalone = td_path / "custom_k2raker"
@@ -560,72 +536,6 @@ class TestPhase3OsScripts(unittest.TestCase):
         finally:
             if old_pw is not None:
                 os.environ["K2_PASSWORD"] = old_pw
-
-    def test_klipper_gcode_macro_jinja_bytecode_cache(self):
-        gm_path = REPO_ROOT / "klippy" / "extras" / "gcode_macro.py"
-        if not gm_path.is_file():
-            self.skipTest("assembled klippy/extras/gcode_macro.py not present")
-        spec = importlib.util.spec_from_file_location("okl_gcode_macro_test", gm_path)
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-
-        import jinja2
-
-        env = jinja2.Environment("{%", "%}", "{", "}")
-        script = "{% if val > 10 %}M118 HIGH={val}{% else %}M118 LOW={val}{% endif %}"
-
-        with tempfile.TemporaryDirectory() as td:
-            pre_dir = Path(td) / "prebaked"
-            rt_dir = Path(td) / "runtime"
-            old_pre = mod._PREBAKED_JINJA_CACHE_DIR
-            old_rt_env = os.environ.get("OKL_RUNTIME_JINJA_CACHE_DIR")
-            try:
-                # 1. Pre-bake cache hit renders identically without touching runtime cache
-                n = mod.prebake_jinja_cache(str(pre_dir), [script, ""])
-                self.assertEqual(n, 2)
-                mod._PREBAKED_JINJA_CACHE_DIR = str(pre_dir)
-                os.environ["OKL_RUNTIME_JINJA_CACHE_DIR"] = str(rt_dir)
-                tmpl = mod._load_or_compile_template(env, script)
-                self.assertEqual(tmpl.render({"val": 42}), "M118 HIGH=42")
-                self.assertEqual(tmpl.render({"val": 3}), "M118 LOW=3")
-                self.assertFalse(rt_dir.exists())
-
-                # 2. Runtime cache miss writes .bc atomically to runtime dir and hits on reload
-                custom_script = "G1 X{x} Y{y} F6000"
-                tmpl2 = mod._load_or_compile_template(env, custom_script)
-                self.assertEqual(tmpl2.render({"x": 150, "y": 175}), "G1 X150 Y175 F6000")
-                bc_files = list(rt_dir.glob("*.bc"))
-                self.assertEqual(len(bc_files), 1)
-                tmpl2_hit = mod._load_or_compile_template(env, custom_script)
-                self.assertEqual(tmpl2_hit.render({"x": 10, "y": 20}), "G1 X10 Y20 F6000")
-
-                # 3. TemplateSyntaxError still surfaces through TemplateWrapper as gcode.error
-                class DummyGCode:
-                    class error(Exception):
-                        pass
-
-                class DummyMacroObj:
-                    @staticmethod
-                    def create_template_context():
-                        return {}
-
-                class DummyPrinter:
-                    class config_error(Exception):
-                        pass
-
-                    @staticmethod
-                    def lookup_object(name):
-                        return DummyGCode if name == "gcode" else DummyMacroObj
-
-                with self.assertRaises(DummyGCode.error) as ctx:
-                    mod.TemplateWrapper(DummyPrinter(), env, "gcode_macro BAD:gcode", "{% if unclosed %}")
-                self.assertIn("Error loading template 'gcode_macro BAD:gcode'", str(ctx.exception))
-            finally:
-                mod._PREBAKED_JINJA_CACHE_DIR = old_pre
-                if old_rt_env is None:
-                    os.environ.pop("OKL_RUNTIME_JINJA_CACHE_DIR", None)
-                else:
-                    os.environ["OKL_RUNTIME_JINJA_CACHE_DIR"] = old_rt_env
 
     def test_k2raker_cutover_lean_python_env_and_systemctl_pid_status(self):
         mr = (OS_DIR / "s6" / "services" / "moonraker" / "run").read_text(encoding="utf-8")

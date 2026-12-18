@@ -34,8 +34,8 @@ use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
-/// Embedded OrcaSlicer v2.5.0+ filament preset ID mapping (`k2-extras/hark_orca_ids.json`).
-pub const HARK_ORCA_IDS_JSON: &str = include_str!("../../k2-extras/hark_orca_ids.json");
+/// Embedded OrcaSlicer v2.5.0+ filament preset ID mapping (`k2klippy/src/orca_filament_ids.json`).
+pub const HARK_ORCA_IDS_JSON: &str = include_str!("orca_filament_ids.json");
 
 // ============================================================================
 // Section 0: Decoupled Host / Transport Traits, Atomic JSON I/O & G-Code Params

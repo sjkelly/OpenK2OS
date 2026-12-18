@@ -1,6 +1,3 @@
-[submodule "upstream/klipper"]
-	path = upstream/klipper
-	url = https://github.com/Klipper3d/klipper.git
 [submodule "upstream/mainsail"]
 	path = upstream/mainsail
 	url = https://github.com/grant0013/mainsail.git

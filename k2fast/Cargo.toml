@@ -3,11 +3,11 @@ name = "k2fast"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Zero-dependency no_std CFFI motion, arc, bed-mesh, G-code parser, and lookahead accelerator for Creality K2 CPU1"
+description = "Zero-dependency no_std motion, arc, bed-mesh, G-code parser, and lookahead accelerator for Creality K2 CPU1"
 
 [lib]
 name = "k2fast"
-crate-type = ["cdylib", "staticlib", "rlib"]
+crate-type = ["rlib"]
 
 [features]
 std = []

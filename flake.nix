@@ -20,7 +20,7 @@
           }));
 
       # Workspace crates cross-compiled into a single static ARMv7 Cortex-A7 musl
-      # multi-call binary (k2bin) and ARMv7 glibc CFFI shared libraries:
+      # multi-call binary (k2bin) and RV32IMAFC FOC motor firmware (k2foc-fw):
       #   k2bin     -> Multi-call static ARMv7 musl binary dispatching all tools via argv[0]
       #   k2init    -> Pure-Rust PID-1 supervisor & service control (s6-svscan, s6-svc, s6-svstat, systemctl)
       #   k2klippy  -> Pure-Rust Klipper host daemon
@@ -30,13 +30,12 @@
       #   k2pa      -> PA & Welch FFT input-shaper solver CLI (no NumPy in klippy)
       #   k2raker   -> Pure-Rust Moonraker API 1.4.0 + Mainsail UI/proxy daemon
       #   k2vision  -> Nozzle-camera capture & optical calibration CLI
-      #   k2chelper -> Pure-Rust replacement for Klipper chelper/c_helper.so (.so)
-      #   k2fast    -> CPU1 CFFI motion, arc, bed-mesh & lookahead accelerator (.so)
-      #   k2prtouch -> CPU1 CFFI PRTouch strain-gauge & LIS2DW accelerator (.so)
+      #   k2chelper -> Pure-Rust Klipper motion/stepgen engine library
+      #   k2fast    -> Pure-Rust motion, arc, bed-mesh & lookahead library
+      #   k2prtouch -> Pure-Rust PRTouch strain-gauge & LIS2DW library
       k2RustBinCrates = [ "k2busd" "k2cam" "k2gcode" "k2init" "k2klippy" "k2pa" "k2raker" "k2vision" ];
-      k2RustLibCrates = [ "k2chelper" "k2fast" "k2prtouch" ];
-      k2RustPureLibCrates = [ "k2foc-core" "k2foc-fw" ];
-      k2RustCrates = [ "k2bin" ] ++ k2RustBinCrates ++ k2RustLibCrates ++ k2RustPureLibCrates;
+      k2RustPureLibCrates = [ "k2chelper" "k2fast" "k2prtouch" "k2foc-core" "k2foc-fw" ];
+      k2RustCrates = [ "k2bin" ] ++ k2RustBinCrates ++ k2RustPureLibCrates;
       workspaceVersion = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).workspace.package.version;
 
       mkHelpers = pkgs:
@@ -57,23 +56,16 @@
               ./K2-BUILD-MANIFEST
               ./COPYING
               ./k2cam/k2cam.cfg.example
-              ./patches/klipper
               ./tools/assemble.py
               ./tools/k2plus/make_k2plus_cfg.py
               ./tools/motor/k2foc_image.py
               (noBytecode ./config)
-              (noBytecode ./k2-extras)
-              (fs.maybeMissing ./upstream/klipper/klippy)
             ];
           };
 
           pythonTestEnv = pkgs.python3.withPackages (ps: [
-            ps.cffi
-            ps.greenlet
             ps.pillow
             ps.jinja2
-            ps.pyserial
-            ps.numpy
             ps.coverage
           ]);
 
@@ -118,7 +110,6 @@
                 [
                   ./Cargo.toml
                   ./Cargo.lock
-                  ./k2-extras/hark_orca_ids.json
                 ]
                 ++ pkgs.lib.optionals includeTests [
                   (noBytecode ./config)
@@ -132,7 +123,6 @@
                       (dir + "/Cargo.toml")
                       (dir + "/src")
                       (fs.maybeMissing (dir + "/build.rs"))
-                      (fs.maybeMissing (dir + "/exports.map"))
                       (fs.maybeMissing (dir + "/memory.x"))
                     ]
                     ++ pkgs.lib.optionals includeTests [
@@ -163,8 +153,7 @@
           fs = pkgs.lib.fileset;
           helpers = mkHelpers pkgs;
 
-          # Build and ABI-verify the multi-call static ARMv7 Cortex-A7 musl binary (k2bin)
-          # and 3 ARMv7 glibc CFFI shared libraries in one derivation.
+          # Build and ABI-verify the multi-call static ARMv7 Cortex-A7 musl binary (k2bin).
           k2-bins = helpers.rustPlatform.buildRustPackage {
             pname = "k2-openklipper-bins";
             version = workspaceVersion;
@@ -201,24 +190,6 @@
               export ZIG_GLOBAL_CACHE_DIR="$TMPDIR/zig-global"
               export ZIG_LOCAL_CACHE_DIR="$TMPDIR/zig-local"
               cargo build --release --offline -p k2bin --bin k2bin --target armv7-unknown-linux-musleabihf
-
-              mkdir -p "$TMPDIR/cffi-libs"
-              for lib in ${pkgs.lib.concatStringsSep " " k2RustLibCrates}; do
-                CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_RUSTFLAGS="" \
-                  cargo rustc --release --offline -p "$lib" \
-                  --target armv7-unknown-linux-musleabihf \
-                  --crate-type staticlib \
-                  -- -C target-cpu=cortex-a7 -C relocation-model=pic
-                zig cc \
-                  -target arm-linux-gnueabihf.2.28 \
-                  -mcpu=cortex_a7 -mfpu=neon-vfpv4 \
-                  -O3 -shared -fPIC \
-                  -Wl,-s -Wl,--gc-sections \
-                  -Wl,--version-script="$lib/exports.map" \
-                  -Wl,--whole-archive "target/armv7-unknown-linux-musleabihf/release/lib''${lib}.a" -Wl,--no-whole-archive \
-                  -o "$TMPDIR/cffi-libs/lib''${lib}.so" \
-                  -lm -lc -lpthread
-              done
               runHook postBuild
             '';
 
@@ -229,48 +200,9 @@
               for bin in k2host ${pkgs.lib.concatStringsSep " " k2RustBinCrates}; do
                 ln -s k2bin "$out/bin/$bin"
               done
-
-              for lib in ${pkgs.lib.concatStringsSep " " k2RustLibCrates}; do
-                install -Dm755 "$TMPDIR/cffi-libs/lib''${lib}.so" "$out/lib/lib''${lib}.so"
-              done
-              python3 - "$out/lib"/lib*.so <<'PY'
-              import re, subprocess, sys
-              allowed = {"libc.so.6", "libm.so.6", "libpthread.so.0", "ld-linux-armhf.so.3"}
-              for so in sys.argv[1:]:
-                  hdr = subprocess.check_output(["readelf", "-h", so], text=True)
-                  for pat in (r"Class:\s+ELF32", r"Type:\s+DYN", r"Machine:\s+ARM", r"hard-float ABI"):
-                      if not re.search(pat, hdr):
-                          sys.exit(f"ABI FAIL ({pat}) in {so}:\n{hdr}")
-                  dyn = subprocess.check_output(["readelf", "-d", so], text=True)
-                  needed = set(re.findall(r"\(NEEDED\)\s+Shared library:\s+\[([^\]]+)\]", dyn))
-                  if not needed <= allowed:
-                      sys.exit(f"ABI FAIL: disallowed NEEDED {needed - allowed} in {so}")
-                  ver = subprocess.check_output(["readelf", "--version-info", so], text=True)
-                  for maj, min_ in re.findall(r"GLIBC_(\d+)\.(\d+)", ver):
-                      if (int(maj), int(min_)) > (2, 29):
-                          sys.exit(f"ABI FAIL: GLIBC_{maj}.{min_} > 2.29 in {so}")
-                  syms = subprocess.check_output(["readelf", "-Ws", "--dyn-syms", so], text=True)
-                  if "rust_eh_personality" in syms or "_Unwind_Resume" in syms:
-                      sys.exit(f"ABI FAIL: leaked unwind symbol in {so}")
-                  print(f"ABI CHECK PASS (ARMv7 CFFI DYN): {so}")
-              PY
-              # Pure-Rust c_helper.so replacement must satisfy every Klipper CFFI symbol & ABI check.
-              python3 ${./nix/verify-c-helper.py} "$out/lib/libk2chelper.so"
               runHook postInstall
             '';
           };
-
-          # Pure-Rust replacement for Klipper's chelper/c_helper.so (k2chelper)
-          # cross-compiled for Allwinner T113-i (ARMv7 Cortex-A7, glibc <= 2.29).
-          c-helper = pkgs.runCommand "k2-klipper-c-helper" {
-            nativeBuildInputs = [
-              pkgs.python3
-              pkgs.binutils
-            ];
-          } ''
-            install -Dm755 "${k2-bins}/lib/libk2chelper.so" "$out/lib/c_helper.so"
-            python3 ${./nix/verify-c-helper.py} "$out/lib/c_helper.so"
-          '';
 
           # Zero-dependency #![no_std] pure-Rust RV32IMAFC (QingKe V4F / WCH CH32V303CBT6)
           # FOC servo firmware for C30 axis (`023`, 50 mOhm) and extruder (`022`, 20 mOhm) boards.
@@ -368,7 +300,6 @@
 
             nativeBuildInputs = [
               pkgs.python3
-              pkgs.gnupatch
             ];
 
             dontConfigure = true;
@@ -377,14 +308,9 @@
 
             installPhase = ''
               runHook preInstall
-              if [ ! -f upstream/klipper/klippy/klippy.py ]; then
-                echo "ERROR: submodules missing from flake source. Use '.?submodules=1'." >&2
-                exit 1
-              fi
               python3 tools/assemble.py \
                 --source-root "$PWD" \
                 --out "$out" \
-                --no-python-klippy \
                 --bins-dir "${k2-bins}/bin" \
                 --mainsail "${mainsail}"
 
@@ -445,7 +371,6 @@
         in
         {
           inherit
-            c-helper
             k2-bins
             k2foc-fw
             mainsail
@@ -493,51 +418,36 @@
               for bin in ${pkgs.lib.concatStringsSep " " k2RustBinCrates}; do
                 install -Dm755 "target/debug/$bin" "$out/bin/$bin"
               done
-              for lib in ${pkgs.lib.concatStringsSep " " k2RustLibCrates}; do
-                install -Dm755 "target/debug/lib''${lib}.so" "$out/lib/lib''${lib}.so"
-              done
               runHook postInstall
             '';
           };
 
-          hostBinEnv = (pkgs.lib.listToAttrs (map
+          hostBinEnv = {
+            K2BIN_BIN = "${rust-tests}/bin/k2bin";
+          } // (pkgs.lib.listToAttrs (map
             (name: {
               name = "${pkgs.lib.toUpper name}_BIN";
               value = "${rust-tests}/bin/${name}";
             })
-            k2RustBinCrates)) // (pkgs.lib.listToAttrs (map
-            (name: {
-              name = "${pkgs.lib.toUpper name}_LIB";
-              value = "${rust-tests}/lib/lib${name}.so";
-            })
-            k2RustLibCrates));
+            k2RustBinCrates));
         in
         {
           inherit rust-tests;
           k2foc-fw = self.packages.${pkgs.stdenv.hostPlatform.system}.k2foc-fw;
 
           # Host Python test suite assembled directly without forcing ARMv7
-          # cross-compilation (k2-bins/c-helper) or Node.js Mainsail builds.
+          # cross-compilation (k2-bins) or Node.js Mainsail builds.
           unit-tests = pkgs.runCommand "k2-openklipper-unit-tests" ({
             nativeBuildInputs = [
               helpers.pythonTestEnv
               pkgs.bash
               pkgs.cpio
-              pkgs.gnupatch
-              pkgs.stdenv.cc
             ];
           } // hostBinEnv) ''
-            if [ ! -f "${helpers.appSource}/upstream/klipper/klippy/klippy.py" ]; then
-              echo "ERROR: submodules missing from flake source. Use '.?submodules=1'." >&2
-              exit 1
-            fi
             python3 "${helpers.appSource}/tools/assemble.py" \
               --source-root "${helpers.appSource}" \
               --out "$TMPDIR/tree" \
-              --c-helper "$K2CHELPER_LIB" \
               --bins-dir "${rust-tests}/bin" \
-              --libs-dir "${rust-tests}/lib" \
-              --keep-chelper-c-sources \
               --skip-k2plus-regen
 
             cp -r ${helpers.cleanTree ./tests} "$TMPDIR/tree/tests"
@@ -629,11 +539,9 @@
                   pkgs.cargo-llvm-cov
                   pkgs.cmake
                   pkgs.gnumake
-                  pkgs.gnupatch
                   pkgs.cpio
                   pkgs.bash
                   pkgs.git
-                  pkgs.stdenv.cc
                 ];
                 text = ''
                   exec python3 ${./tools/coverage.py} "$@"

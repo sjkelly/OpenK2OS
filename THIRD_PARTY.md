@@ -2,21 +2,12 @@
 
 This repository combines upstream software with open K2 / K2 Plus integration work.
 
-## Klipper
+## Klipper & Moonraker Compatibility
 
-The assembled `klippy/` host tree is based on Klipper commit
-`d7cea5bb1aca70849f28d0bb98ab1b96b9f6db65`.
-
-Klipper is licensed under GNU GPLv3. See `COPYING` and
-<https://www.klipper3d.org/>.
-
-`klippy/chelper/c_helper.so` is cross-compiled declaratively from the included
-Klipper C sources for the Allwinner T113-i ARMv7 Cortex-A7 platform.
-
-## Moonraker
-
-Moonraker v0.9.3 is fetched declaratively from upstream
-<https://github.com/Arksine/moonraker> (GNU GPLv3).
+`k2klippy`, `k2chelper`, and `k2raker` are pure-Rust GNU GPLv3 reimplementations
+built in this repository against Klipper and Moonraker host/MCU protocols. No
+upstream Klipper (`klippy/`) or Python Moonraker source tree is bundled. See
+`COPYING` and <https://www.klipper3d.org/> / <https://github.com/Arksine/moonraker>.
 
 ## Mainsail (Hark K2 edition)
 

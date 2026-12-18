@@ -1,6 +1,0 @@
-{
-  global:
-    k2fast_*;
-  local:
-    *;
-};
