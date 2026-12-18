@@ -723,6 +723,9 @@ fn run_klippy_internal(
 
 /// Entrypoint invoked by `k2klippy::cli_main()` and unified `k2bin` multi-call dispatch.
 pub fn cli_main_args(args: Vec<String>) -> i32 {
+    if args.get(1).map(String::as_str) == Some("enter-022-boot") {
+        return run_enter_022_boot_cli(&args[2..]);
+    }
     match parse_cli_args(&args) {
         Ok(CliParseOutcome::Help(text)) => {
             print!("{}", text);
@@ -1521,6 +1524,331 @@ fn run_unified_supervisor(
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Enter022BootOpts {
+    serial: String,
+    baud: u32,
+    addr: u8,
+    probe_230400: bool,
+    no_reset_nozzle: bool,
+}
+
+impl Default for Enter022BootOpts {
+    fn default() -> Self {
+        Self {
+            serial: "/dev/ttyS3".to_string(),
+            baud: 230_400,
+            addr: 0x81,
+            probe_230400: false,
+            no_reset_nozzle: false,
+        }
+    }
+}
+
+fn parse_u8_radix_cli(raw: &str) -> Result<u8, String> {
+    if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
+        u8::from_str_radix(hex, 16).map_err(|_| format!("invalid hex byte {raw:?}"))
+    } else {
+        raw.parse::<u8>()
+            .map_err(|_| format!("invalid byte {raw:?}"))
+    }
+}
+
+fn parse_enter_022_boot_args(args: &[String]) -> Result<Option<Enter022BootOpts>, String> {
+    let mut opts = Enter022BootOpts::default();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => return Ok(None),
+            "--serial" => {
+                i += 1;
+                opts.serial = args
+                    .get(i)
+                    .cloned()
+                    .ok_or_else(|| "missing value for --serial".to_string())?;
+            }
+            "--baud" => {
+                i += 1;
+                let s = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --baud".to_string())?;
+                opts.baud = s
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid --baud {s:?}"))?;
+            }
+            "--addr" => {
+                i += 1;
+                let s = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --addr".to_string())?;
+                opts.addr = parse_u8_radix_cli(s)?;
+            }
+            "--probe-230400" => opts.probe_230400 = true,
+            "--no-reset-nozzle" => opts.no_reset_nozzle = true,
+            other => return Err(format!("unknown enter-022-boot option {other:?}")),
+        }
+        i += 1;
+    }
+    Ok(Some(opts))
+}
+
+fn to_hex_lower(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn connect_nozzle_transparent(
+    serial: &str,
+    baud: u32,
+) -> Result<(crate::mcu::McuRegistry, Arc<crate::mcu::Mcu>, u32, usize), String> {
+    use crate::mcu::{McuError, McuRegistry, McuTransport, RestartMethod};
+
+    for attempt in 0..2 {
+        let mut reg = McuRegistry::new();
+        let noz = reg
+            .register_mcu(
+                "nozzle_mcu",
+                McuTransport::Uart {
+                    path: serial.to_string(),
+                    baud,
+                },
+                RestartMethod::Command,
+            )
+            .map_err(|e| format!("register nozzle_mcu failed: {e}"))?;
+        reg.connect_all_identify()
+            .map_err(|e| format!("nozzle_mcu identify failed: {e}"))?;
+        let oid = noz.create_oid();
+        noz.add_config_cmd(format!("config_transparent oid={oid}"), false, false);
+        match noz.finalize_configuration(attempt == 0) {
+            Ok(()) => {
+                let cq = noz.serial.alloc_command_queue() as usize;
+                return Ok((reg, noz, oid, cq));
+            }
+            Err(McuError::ConfigCrcMismatch { .. }) if attempt == 0 => {
+                thread::sleep(Duration::from_millis(25));
+                noz.serial.disconnect();
+                thread::sleep(Duration::from_millis(200));
+            }
+            Err(e) => return Err(format!("nozzle_mcu finalize_configuration failed: {e}")),
+        }
+    }
+    Err("nozzle_mcu did not accept config_transparent after reset".to_string())
+}
+
+fn raw_transparent_send(
+    noz: &crate::mcu::Mcu,
+    oid: u32,
+    cq_addr: usize,
+    write: &[u8],
+    timeout_ms: u32,
+) -> Result<Vec<u8>, String> {
+    use crate::msgproto::ParamValue;
+
+    let cmd_bytes = noz
+        .serial
+        .msgparser
+        .read()
+        .unwrap()
+        .lookup_command("transparent_send oid=%c write=%*s timeout_ms=%u")
+        .map_err(|e| e.to_string())?
+        .encode(&[
+            ParamValue::Int(oid as i64),
+            ParamValue::Bytes(write.to_vec()),
+            ParamValue::Int(timeout_ms as i64),
+        ])
+        .map_err(|e| e.to_string())?;
+    let wait = Duration::from_millis((timeout_ms as u64).saturating_add(500)).max(noz.command_timeout);
+    let resp = noz
+        .serial
+        .send_bytes_with_response_cq(
+            &cmd_bytes,
+            "transparent_response",
+            Some(oid),
+            Some(cq_addr as *mut k2chelper::CommandQueue),
+            wait,
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(resp.msg.get_bytes("read").unwrap_or(&[]).to_vec())
+}
+
+fn e_trans_xfer(
+    noz: &crate::mcu::Mcu,
+    oid: u32,
+    cq_addr: usize,
+    frame: &[u8],
+    timeout_ms: u32,
+    expect_reply: Option<(u8, Option<u8>)>,
+) -> Result<Vec<u8>, String> {
+    let _ = raw_transparent_send(noz, oid, cq_addr, &[], 2);
+    let mut data = raw_transparent_send(noz, oid, cq_addr, frame, timeout_ms)?;
+    if !data.is_empty() {
+        let incomplete = expect_reply.is_some_and(|(addr, func)| {
+            k2busd::proto::find_reply(&data, addr, func, Some(128))
+                .0
+                .is_none()
+        });
+        if incomplete {
+            if let Ok(more) = raw_transparent_send(noz, oid, cq_addr, &[], 50) {
+                data.extend_from_slice(&more);
+            }
+        }
+    }
+    Ok(data)
+}
+
+fn run_enter_022_boot(opts: &Enter022BootOpts) -> Result<JsonValue, String> {
+    use k2busd::proto::{build_frame, find_reply, is_motor_addr, parse_frame};
+
+    let (_reg, noz, oid, cq) = connect_nozzle_transparent(&opts.serial, opts.baud)?;
+    let mut e_addr = opts.addr;
+
+    let ver_req = build_frame(e_addr, &[0x00, 0x0F])?;
+    let mut ver_rx = e_trans_xfer(&noz, oid, cq, &ver_req, 200, Some((e_addr, Some(0x0F))))?;
+    if find_reply(&ver_rx, e_addr, Some(0x0F), Some(64)).0.is_none() {
+        let addr_req = build_frame(0xFF, &[0x00, 0x0E, 0x02])?;
+        let mut addr_rx = e_trans_xfer(&noz, oid, cq, &addr_req, 200, Some((0xFF, Some(0x0E))))?;
+        let mut found = find_reply(&addr_rx, 0xFF, Some(0x0E), Some(64)).0;
+        if found.is_none() {
+            let wake_req = build_frame(0xFE, &[0x00, 0x0E, 0x01])?;
+            let _ = e_trans_xfer(&noz, oid, cq, &wake_req, 40, None);
+            thread::sleep(Duration::from_millis(50));
+            addr_rx = e_trans_xfer(&noz, oid, cq, &addr_req, 200, Some((0xFF, Some(0x0E))))?;
+            found = find_reply(&addr_rx, 0xFF, Some(0x0E), Some(64)).0;
+        }
+        if let Some(frame) = found {
+            if frame.len() >= 2 && is_motor_addr(frame[1]) {
+                e_addr = frame[1];
+                let retry_ver = build_frame(e_addr, &[0x00, 0x0F])?;
+                ver_rx =
+                    e_trans_xfer(&noz, oid, cq, &retry_ver, 200, Some((e_addr, Some(0x0F))))?;
+            }
+        }
+    }
+    if find_reply(&ver_rx, e_addr, Some(0x0F), Some(64)).0.is_none() {
+        return Err(format!(
+            "022 extruder did not reply to 0x0F (addr=0x{e_addr:02x}, rx={})",
+            to_hex_lower(&ver_rx)
+        ));
+    }
+    let pre_version_hex = to_hex_lower(&ver_rx);
+
+    let enter_boot_req = build_frame(e_addr, &[0x00, 0x0B, 0x00])?;
+    let enter_boot_timeout_ms = if opts.probe_230400 { 200 } else { 20 };
+    let _ = e_trans_xfer(&noz, oid, cq, &enter_boot_req, enter_boot_timeout_ms, None);
+
+    let mut post_0b_app_hex = String::new();
+    let mut probe_230400_a1_hex = String::new();
+    let mut probe_230400_a0_hex = String::new();
+    let mut probe_230400_ver_hex = String::new();
+    let mut probe_230400_sec_hex = String::new();
+    let mut probe_230400_start_hex = String::new();
+    let mut got_230400_boot = false;
+
+    if opts.probe_230400 {
+        thread::sleep(Duration::from_millis(700));
+        let post_ver_req = build_frame(e_addr, &[0x00, 0x0F])?;
+        let post_0b_rx =
+            e_trans_xfer(&noz, oid, cq, &post_ver_req, 200, Some((e_addr, Some(0x0F))))?;
+        post_0b_app_hex = to_hex_lower(&post_0b_rx);
+
+        let a1_req = build_frame(0xFD, &[0x00, 0xA1, 0xFD, 0xFD])?;
+        let mut a1_frame = None;
+        for attempt in 0..3 {
+            let rx = e_trans_xfer(&noz, oid, cq, &a1_req, 600, Some((0xFD, Some(0xA1))))?;
+            probe_230400_a1_hex = to_hex_lower(&rx);
+            if let Some(f) = find_reply(&rx, 0xFD, Some(0xA1), Some(64)).0 {
+                a1_frame = Some(f);
+                break;
+            }
+            if attempt + 1 < 3 {
+                thread::sleep(Duration::from_millis(100));
+            }
+        }
+        if let Some(frame) = a1_frame {
+            if let Ok(parsed) = parse_frame(&frame) {
+                if parsed.payload.len() >= 12 {
+                    let uid_slice = if parsed.payload.len() >= 14 {
+                        &parsed.payload[2..14]
+                    } else {
+                        &parsed.payload[0..12]
+                    };
+                    got_230400_boot = true;
+                    let mut a0_payload = Vec::with_capacity(15);
+                    a0_payload.extend_from_slice(&[0x00, 0xA0, 0x85]);
+                    a0_payload.extend_from_slice(uid_slice);
+                    let a0_req = build_frame(0xFD, &a0_payload)?;
+                    let a0_rx =
+                        e_trans_xfer(&noz, oid, cq, &a0_req, 500, Some((0x85, Some(0xA0))))?;
+                    probe_230400_a0_hex = to_hex_lower(&a0_rx);
+
+                    let bver_req = build_frame(0x85, &[0x00, 0xF0, 0x00])?;
+                    let bver_rx =
+                        e_trans_xfer(&noz, oid, cq, &bver_req, 500, Some((0x85, Some(0xF0))))?;
+                    probe_230400_ver_hex = to_hex_lower(&bver_rx);
+
+                    let sec_req = build_frame(0x85, &[0x00, 0xF0, 0x03])?;
+                    let sec_rx =
+                        e_trans_xfer(&noz, oid, cq, &sec_req, 500, Some((0x85, Some(0xF0))))?;
+                    probe_230400_sec_hex = to_hex_lower(&sec_rx);
+
+                    let start_req = build_frame(0x85, &[0x00, 0xF0, 0x02])?;
+                    let start_rx =
+                        e_trans_xfer(&noz, oid, cq, &start_req, 600, Some((0x85, Some(0xF0))))?;
+                    probe_230400_start_hex = to_hex_lower(&start_rx);
+                }
+            }
+        }
+    }
+
+    let mut nozzle_reset_sent = false;
+    if !got_230400_boot && !opts.no_reset_nozzle {
+        let _ = noz.send_reset_command();
+        thread::sleep(Duration::from_millis(if opts.probe_230400 { 25 } else { 20 }));
+        noz.serial.disconnect();
+        nozzle_reset_sent = true;
+    }
+
+    Ok(json!({
+        "ok": true,
+        "e_addr": format!("0x{e_addr:02x}"),
+        "pre_version_hex": pre_version_hex,
+        "post_0b_app_hex": post_0b_app_hex,
+        "probe_230400_a1_hex": probe_230400_a1_hex,
+        "probe_230400_a0_hex": probe_230400_a0_hex,
+        "probe_230400_ver_hex": probe_230400_ver_hex,
+        "probe_230400_sec_hex": probe_230400_sec_hex,
+        "probe_230400_start_hex": probe_230400_start_hex,
+        "nozzle_reset_sent": nozzle_reset_sent,
+    }))
+}
+
+fn run_enter_022_boot_cli(args: &[String]) -> i32 {
+    match parse_enter_022_boot_args(args) {
+        Ok(None) => {
+            println!("Usage: k2klippy enter-022-boot [--serial /dev/ttyS3] [--baud 230400] [--addr 0x81] [--probe-230400] [--no-reset-nozzle]");
+            0
+        }
+        Ok(Some(opts)) => match run_enter_022_boot(&opts) {
+            Ok(val) => {
+                println!("{val}");
+                0
+            }
+            Err(err) => {
+                eprintln!("k2klippy enter-022-boot: {err}");
+                1
+            }
+        },
+        Err(err) => {
+            eprintln!("k2klippy enter-022-boot: {err}");
+            2
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1748,6 +2076,39 @@ mod tests {
 
         handle.shutdown();
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn enter_022_boot_cli_arg_parsing() {
+        let parsed = parse_enter_022_boot_args(&[
+            "--serial".to_string(),
+            "/dev/ttyS3".to_string(),
+            "--baud".to_string(),
+            "230400".to_string(),
+            "--addr".to_string(),
+            "0x82".to_string(),
+            "--probe-230400".to_string(),
+            "--no-reset-nozzle".to_string(),
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            parsed,
+            Enter022BootOpts {
+                serial: "/dev/ttyS3".to_string(),
+                baud: 230_400,
+                addr: 0x82,
+                probe_230400: true,
+                no_reset_nozzle: true,
+            }
+        );
+        assert!(parse_enter_022_boot_args(&["--help".to_string()])
+            .unwrap()
+            .is_none());
+        assert!(parse_enter_022_boot_args(&["--bogus".to_string()]).is_err());
+        assert!(parse_enter_022_boot_args(&["--baud".to_string(), "nope".to_string()]).is_err());
+        assert!(parse_enter_022_boot_args(&["--addr".to_string()]).is_err());
+        assert_eq!(to_hex_lower(&[0xF7, 0x0A]), "f70a");
     }
 
     #[test]

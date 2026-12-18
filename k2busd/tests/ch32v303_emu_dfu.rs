@@ -212,7 +212,7 @@ fn virtual_023_axis_flash_boot_wake_err_detail_and_0x0b_stock_rollback() {
         &Axis023FlashOpts {
             runtime_addr: 0x83,
             dfu_addr: 0x85,
-            chunk_size: 48,
+            chunk_size: 0,
             enter_boot: false,
             verify_wake: true,
             allow_stock_rollback: false,
@@ -222,6 +222,8 @@ fn virtual_023_axis_flash_boot_wake_err_detail_and_0x0b_stock_rollback() {
     .expect("virtual 023 flash + wake verify");
 
     assert!(report.ok && report.app_started);
+    assert_eq!(report.sector_size_bytes, 128);
+    assert_eq!(report.chunks_sent, fw_023.len().div_ceil(128));
     assert_eq!(report.bytes_written, fw_023.len());
     assert_eq!(report.verified_version.as_deref(), Some("k2foc_03_023"));
     let detail = report
@@ -310,6 +312,8 @@ fn virtual_022_extruder_pty_flash_boot_shunt_probe_probation_and_rollback() {
     // 1. Read-only pre-flash probe with --exit-to-app
     let probe = probe_extruder_022_ex(&mut port, true, 1000, true).expect("read-only 022 probe");
     assert!(probe.transparent_entered && probe.exited_to_app);
+    assert_eq!(probe.sector_size_hex, "c03f");
+    assert_eq!(probe.sector_size_bytes, 256);
     assert_eq!(guard.mcu.lock().unwrap().mode, McuMode::AppRunning);
 
     // 2. Simulate PE12 cold power cycle into bootloader and flash real k2foc-022-extruder.bin
@@ -326,6 +330,8 @@ fn virtual_022_extruder_pty_flash_boot_shunt_probe_probation_and_rollback() {
     )
     .expect("flash real 022 firmware over Linux PTY");
     assert!(flash_rep.ok && flash_rep.app_started);
+    assert_eq!(flash_rep.sector_size_bytes, 256);
+    assert_eq!(flash_rep.chunks_sent, fw_022.len().div_ceil(256));
 
     // 3. Advance >= 256 TIM1_UP ticks (`9 ms` of 28.571 kHz MCU runtime), then query version & 0x13 err-detail (`PB5=HIGH`)
     guard.mcu.lock().unwrap().step_app_ticks(260, 1_500);

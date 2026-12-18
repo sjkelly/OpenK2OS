@@ -394,6 +394,20 @@ impl VirtualCh32Motor {
         }
     }
 
+    fn read_app_tag(&self) -> &str {
+        let raw_tag = &self.soc.flash[APP_FLASH_OFFSET + 0x200..APP_FLASH_OFFSET + 0x20C];
+        let trimmed_len = raw_tag.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
+        if trimmed_len > 0
+            && raw_tag[..trimmed_len]
+                .iter()
+                .all(|&b| b.is_ascii_graphic() || b == b' ')
+        {
+            std::str::from_utf8(&raw_tag[..trimmed_len]).unwrap_or("empty")
+        } else {
+            "empty"
+        }
+    }
+
     fn handle_boot_bytes_023(&mut self, bytes: &[u8]) {
         self.mcu_rx_partial.extend_from_slice(bytes);
         let parsed = match parse_frame(&self.mcu_rx_partial) {
@@ -413,20 +427,21 @@ impl VirtualCh32Motor {
             match parsed.func {
                 DFU_FUNC_BOOT_GET_UID => {
                     let uid = self.uid_bytes();
-                    let mut p = Vec::with_capacity(14);
-                    p.extend_from_slice(&[0x00, DFU_FUNC_BOOT_GET_UID]);
+                    let mut p = Vec::with_capacity(16);
+                    p.extend_from_slice(&[0x00, DFU_FUNC_BOOT_GET_UID, 0x02, 0x01]);
                     p.extend_from_slice(&uid);
                     self.push_023_reply(DFU_ADDR_BOOT_DEFAULT, &p);
                 }
                 DFU_FUNC_BOOT_ASSIGN_ADDR => {
                     if parsed.payload.len() >= 13 {
                         let dfu_addr = parsed.payload[0];
-                        if parsed.payload[1..13] == self.uid_bytes() {
+                        let uid = self.uid_bytes();
+                        if parsed.payload[1..13] == uid {
                             self.assigned_dfu_addr = Some(dfu_addr);
-                            self.push_023_reply(
-                                DFU_ADDR_BOOT_DEFAULT,
-                                &[0x00, DFU_FUNC_BOOT_ASSIGN_ADDR, dfu_addr],
-                            );
+                            let mut p = Vec::with_capacity(16);
+                            p.extend_from_slice(&[0x00, DFU_FUNC_BOOT_ASSIGN_ADDR, 0x02, 0x01]);
+                            p.extend_from_slice(&uid);
+                            self.push_023_reply(dfu_addr, &p);
                         }
                     }
                 }
@@ -443,13 +458,12 @@ impl VirtualCh32Motor {
             BootState::Idle => match parsed.payload.as_slice() {
                 [0x00] => {
                     let mut p = vec![0x00, DFU_FUNC_BOOT_IAP];
-                    p.extend_from_slice(b"c30_boot_v1");
+                    p.extend_from_slice(b"mot0_023_C30-");
+                    p.extend_from_slice(self.read_app_tag().as_bytes());
                     self.push_023_reply(parsed.addr, &p);
                 }
                 [0x03] => {
-                    let mut p = vec![0x00, DFU_FUNC_BOOT_IAP];
-                    p.extend_from_slice(&1024u32.to_le_bytes());
-                    self.push_023_reply(parsed.addr, &p);
+                    self.push_023_reply(parsed.addr, &[0x00, DFU_FUNC_BOOT_IAP, 0xE0]);
                 }
                 [0x01] => {
                     self.boot_state_023 = BootState::AwaitLen;
@@ -515,7 +529,8 @@ impl VirtualCh32Motor {
 
         if !self.nozzle_transparent {
             if pkt == [DFU_HEAD_ACK] {
-                self.push_022_ack(DFU_HEAD_ACK);
+                // Live `nozzle_mcu` replies with 1 byte `[0x75]`.
+                self.host_rx_queue.push_back(DFU_HEAD_ACK);
             } else if pkt == [0x04, 0xFB] {
                 self.nozzle_transparent = true;
                 self.push_022_ack(DFU_HEAD_ACK);
@@ -531,16 +546,23 @@ impl VirtualCh32Motor {
 
         match self.boot_state_022 {
             BootState::Idle => {
-                if pkt == [0x00, 0xFF] {
-                    self.host_rx_queue.extend([0x01, 0x09]);
+                if pkt == [DFU_HEAD_ACK] {
+                    // Live `022` silently ignores bare `0x75` inside `0x04FB` transparent mode.
+                } else if pkt == [0x00, 0xFF] {
+                    let mut ver = b"mot2_022_C30-".to_vec();
+                    ver.extend_from_slice(self.read_app_tag().as_bytes());
+                    let csum = ones_comp_sum(&ver);
+                    self.host_rx_queue.extend(ver);
+                    self.host_rx_queue.push_back(csum);
                 } else if pkt == [0x03, 0xFC] {
-                    self.host_rx_queue.extend(1024u16.to_le_bytes());
+                    self.host_rx_queue.extend([0xC0, 0x3F]);
                 } else if pkt == [0x01, 0xFE] {
                     self.boot_state_022 = BootState::AwaitLen;
                     self.rx_stage_buf.clear();
                     self.push_022_ack(DFU_HEAD_ACK);
                 } else if pkt == [0x05, 0xFA] {
                     self.nozzle_transparent = false;
+                    let _ = self.start_app();
                     self.push_022_ack(DFU_HEAD_ACK);
                 } else if pkt == [0x02, 0xFD] {
                     if self.start_app().is_ok() {

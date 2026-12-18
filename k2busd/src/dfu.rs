@@ -295,6 +295,7 @@ pub struct Axis023ProbeResult {
     pub dfu_addr: u8,
     pub chip_uid_hex: String,
     pub boot_version_hex: String,
+    pub boot_version_ascii: String,
     pub sector_size_bytes: u32,
     pub exited_to_app: bool,
 }
@@ -303,6 +304,8 @@ pub struct Axis023ProbeResult {
 pub struct Extruder022ProbeResult {
     pub transparent_entered: bool,
     pub boot_version_hex: String,
+    pub boot_version_ascii: String,
+    pub sector_size_hex: String,
     pub sector_size_bytes: u32,
     pub exited_to_app: bool,
 }
@@ -324,7 +327,7 @@ impl Default for Axis023FlashOpts {
             runtime_addr: 0x81,
             dfu_addr: DFU_ADDR_ASSIGNED_DEFAULT,
             enter_boot: true,
-            chunk_size: 48,
+            chunk_size: 0,
             allow_stock_rollback: false,
             verify_wake: false,
             dry_run: true,
@@ -375,7 +378,24 @@ fn format_hex(bytes: &[u8]) -> String {
     s
 }
 
+fn decode_creality_sector_code(code: u8) -> Option<u32> {
+    let s = code as i8;
+    if s > 0 {
+        Some((s as u32) * 1024)
+    } else if s < 0 {
+        Some((-(s as i32) as u32) * 4)
+    } else {
+        None
+    }
+}
+
 fn parse_sector_size_le(payload: &[u8], default_bytes: u32) -> u32 {
+    if payload.len() == 2 && payload[1] == !payload[0] {
+        return decode_creality_sector_code(payload[0]).unwrap_or(default_bytes);
+    }
+    if payload.len() == 1 {
+        return decode_creality_sector_code(payload[0]).unwrap_or(default_bytes);
+    }
     if payload.len() >= 4 {
         let v = read_u32_le(payload, 0);
         if (128..=8192).contains(&v) {
@@ -407,10 +427,21 @@ fn xfer_rs485_023<P: DfuPort>(
     expect_func: Option<u8>,
     timeout_ms: u64,
 ) -> Result<ParsedFrame, String> {
+    xfer_rs485_023_expect(port, addr, addr, payload, expect_func, timeout_ms)
+}
+
+fn xfer_rs485_023_expect<P: DfuPort>(
+    port: &mut P,
+    tx_addr: u8,
+    expect_addr: u8,
+    payload: &[u8],
+    expect_func: Option<u8>,
+    timeout_ms: u64,
+) -> Result<ParsedFrame, String> {
     if payload.len() >= 2 && payload[1] == DFU_FUNC_BOOT_PRIVATE_ERASE_FORBIDDEN {
         return Err("safety block: opcode 0x06 private flash erase is forbidden on motors".into());
     }
-    let tx = build_frame(addr, payload)?;
+    let tx = build_frame(tx_addr, payload)?;
     port.reset_input()?;
     port.write_all(&tx)?;
 
@@ -418,7 +449,7 @@ fn xfer_rs485_023<P: DfuPort>(
     let mut scratch = [0u8; 256];
     let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(10));
     loop {
-        if let (Some(frame), _, _) = find_reply(&rx_buf, addr, expect_func, Some(128)) {
+        if let (Some(frame), _, _) = find_reply(&rx_buf, expect_addr, expect_func, Some(128)) {
             return parse_frame(&frame);
         }
         let now = Instant::now();
@@ -436,7 +467,7 @@ fn xfer_rs485_023<P: DfuPort>(
         rx_buf.extend_from_slice(&scratch[..n]);
     }
     Err(format!(
-        "timeout waiting for 0xF7 reply from addr 0x{addr:02x} func {:?} (rx {} B)",
+        "timeout waiting for 0xF7 reply from addr 0x{expect_addr:02x} func {:?} (rx {} B)",
         expect_func.map(|f| format!("0x{f:02x}")),
         rx_buf.len()
     ))
@@ -499,47 +530,70 @@ pub fn probe_axis_023_ex<P: DfuPort>(
                 "invalid runtime motor address 0x{runtime_addr:02x} for 0x0B entry"
             ));
         }
-        // Runtime 0x0B may reply before IWDG reset or reset immediately; allow clean reset latency.
+        // Live `023` motors reset via IWDG immediately without replying to `0x0B 0x00`.
         let _ = xfer_rs485_023(
             port,
             runtime_addr,
             &[0x00, DFU_FUNC_RUNTIME_ENTER_BOOT, 0x00],
             Some(DFU_FUNC_RUNTIME_ENTER_BOOT),
-            120,
+            80,
         );
-        port.sleep_ms(80);
+        port.sleep_ms(120);
     }
 
-    let uid_rep = xfer_rs485_023(
-        port,
-        DFU_ADDR_BOOT_DEFAULT,
-        &[
-            0x00,
-            DFU_FUNC_BOOT_GET_UID,
+    let max_attempts = if enter_boot { 12 } else { 4 };
+    let mut uid_rep = None;
+    let mut last_uid_err = String::new();
+    for attempt in 0..max_attempts {
+        match xfer_rs485_023(
+            port,
             DFU_ADDR_BOOT_DEFAULT,
-            DFU_ADDR_BOOT_DEFAULT,
-        ],
-        Some(DFU_FUNC_BOOT_GET_UID),
-        300,
-    )?;
-    if uid_rep.payload.len() < 12 {
+            &[
+                0x00,
+                DFU_FUNC_BOOT_GET_UID,
+                DFU_ADDR_BOOT_DEFAULT,
+                DFU_ADDR_BOOT_DEFAULT,
+            ],
+            Some(DFU_FUNC_BOOT_GET_UID),
+            250,
+        ) {
+            Ok(rep) => {
+                uid_rep = Some(rep);
+                break;
+            }
+            Err(e) => {
+                last_uid_err = e;
+                if attempt + 1 < max_attempts {
+                    port.sleep_ms(100);
+                }
+            }
+        }
+    }
+    let uid_rep = uid_rep.ok_or(last_uid_err)?;
+    let mut uid = [0u8; 12];
+    if uid_rep.payload.len() >= 14 {
+        // Live `023` bootloader prefixes `[dev_type=0x02, mode=0x01]` before the 12-byte UID.
+        uid.copy_from_slice(&uid_rep.payload[2..14]);
+    } else if uid_rep.payload.len() == 12 {
+        uid.copy_from_slice(&uid_rep.payload[..12]);
+    } else {
         return Err(format!(
-            "0xFD 0xA1 returned short UID ({} B, expected 12 B)",
+            "0xFD 0xA1 returned short UID ({} B, expected 12 B or 14 B [dev_type, mode, uid12])",
             uid_rep.payload.len()
         ));
     }
-    let mut uid = [0u8; 12];
-    uid.copy_from_slice(&uid_rep.payload[..12]);
 
     let mut assign_payload = Vec::with_capacity(15);
     assign_payload.extend_from_slice(&[0x00, DFU_FUNC_BOOT_ASSIGN_ADDR, dfu_addr]);
     assign_payload.extend_from_slice(&uid);
-    let _assign_rep = xfer_rs485_023(
+    // TX goes to `0xFD`, while live `023` replies from the newly assigned `dfu_addr` (e.g. `0x85`).
+    let _assign_rep = xfer_rs485_023_expect(
         port,
         DFU_ADDR_BOOT_DEFAULT,
+        dfu_addr,
         &assign_payload,
         Some(DFU_FUNC_BOOT_ASSIGN_ADDR),
-        300,
+        400,
     )?;
 
     let ver_rep = xfer_rs485_023(
@@ -566,6 +620,7 @@ pub fn probe_axis_023_ex<P: DfuPort>(
         dfu_addr,
         chip_uid_hex: format_hex(&uid),
         boot_version_hex: format_hex(&ver_rep.payload),
+        boot_version_ascii: trimmed_ascii_from_slice(&ver_rep.payload),
         sector_size_bytes: parse_sector_size_le(&sec_rep.payload, 1024),
         exited_to_app: exit_to_app,
     })
@@ -589,15 +644,20 @@ pub fn flash_axis_023<P: DfuPort>(
             allow_stock_rollback: opts.allow_stock_rollback,
         },
     )?;
-    if !(16..=64).contains(&opts.chunk_size) {
+    if !(opts.chunk_size == 0 || (16..=240).contains(&opts.chunk_size)) {
         return Err(format!(
-            "invalid 023 chunk_size {} (expected 16..=64)",
+            "invalid 023 chunk_size {} (expected 0 for auto or 16..=240)",
             opts.chunk_size
         ));
     }
     validate_023_dfu_addr(opts.dfu_addr)?;
 
-    let planned_chunks = image.len().div_ceil(opts.chunk_size);
+    let eff_dry_chunk = if opts.chunk_size == 0 {
+        128
+    } else {
+        opts.chunk_size
+    };
+    let planned_chunks = image.len().div_ceil(eff_dry_chunk);
     if opts.dry_run {
         return Ok(DfuFlashReport {
             ok: true,
@@ -606,7 +666,7 @@ pub fn flash_axis_023<P: DfuPort>(
             image: info,
             bytes_written: 0,
             chunks_sent: planned_chunks,
-            sector_size_bytes: 1024,
+            sector_size_bytes: 128,
             app_started: false,
             verified_version: None,
             verified_err_detail: None,
@@ -614,13 +674,18 @@ pub fn flash_axis_023<P: DfuPort>(
                 "dry-run validated 023 image ({} B in {} chunks <= {} B); pass --execute to flash addr 0x{:02x}",
                 image.len(),
                 planned_chunks,
-                opts.chunk_size,
+                eff_dry_chunk,
                 opts.dfu_addr
             ),
         });
     }
 
     let probe = probe_axis_023(port, opts.runtime_addr, opts.enter_boot, opts.dfu_addr)?;
+    let eff_chunk = if opts.chunk_size == 0 {
+        (probe.sector_size_bytes as usize).clamp(16, 240)
+    } else {
+        opts.chunk_size
+    };
     let upd_rep = xfer_rs485_023(
         port,
         opts.dfu_addr,
@@ -649,8 +714,8 @@ pub fn flash_axis_023<P: DfuPort>(
     check_023_iap_ack(&len_rep, false, "app_len")?;
 
     let mut chunks_sent = 0usize;
-    let total_chunks = image.len().div_ceil(opts.chunk_size);
-    for (idx, chunk) in image.chunks(opts.chunk_size).enumerate() {
+    let total_chunks = image.len().div_ceil(eff_chunk);
+    for (idx, chunk) in image.chunks(eff_chunk).enumerate() {
         let mut payload = Vec::with_capacity(2 + chunk.len());
         payload.extend_from_slice(&[0x00, DFU_FUNC_BOOT_IAP]);
         payload.extend_from_slice(chunk);
@@ -693,19 +758,34 @@ pub fn flash_axis_023<P: DfuPort>(
     let mut verified_version = None;
     let mut verified_err_detail = None;
     if opts.verify_wake {
-        port.sleep_ms(150);
+        port.sleep_ms(350);
         let wake_frame = build_frame(0xFE, &[0x00, FUNC_RS485_ADDR, 0x01])?;
-        port.reset_input()?;
-        port.write_all(&wake_frame)?;
-        port.sleep_ms(25);
-
-        let ver_rep = xfer_rs485_023(
-            port,
-            opts.runtime_addr,
-            &[0x00, FUNC_VERSION],
-            Some(FUNC_VERSION),
-            300,
-        )?;
+        let mut ver_rep = None;
+        let mut last_ver_err = String::new();
+        for attempt in 0..8 {
+            port.reset_input()?;
+            port.write_all(&wake_frame)?;
+            port.sleep_ms(40);
+            match xfer_rs485_023(
+                port,
+                opts.runtime_addr,
+                &[0x00, FUNC_VERSION],
+                Some(FUNC_VERSION),
+                250,
+            ) {
+                Ok(rep) => {
+                    ver_rep = Some(rep);
+                    break;
+                }
+                Err(e) => {
+                    last_ver_err = e;
+                    if attempt + 1 < 8 {
+                        port.sleep_ms(200);
+                    }
+                }
+            }
+        }
+        let ver_rep = ver_rep.ok_or(last_ver_err)?;
         let actual_ver = trimmed_ascii_from_slice(&ver_rep.payload);
         if actual_ver != info.version_tag {
             return Err(format!(
@@ -800,16 +880,18 @@ fn send_022_cmd_expect_ack<P: DfuPort>(
     Ok(rx)
 }
 
-/// Command `022` extruder bootloader to start its application (`0x02 0xFD`) and optionally
-/// exit `nozzle_mcu` transparent bridge (`0x05 0xFA` -> `0x02 0xFD`).
+/// Exit `nozzle_mcu` transparent bridge (`0x05 0xFA` -> `0x02 0xFD`, matching stock `mcu_update`
+/// `-n` + `-e` + `-s` so `0x02 0xFD` is never sent to `022` inside `0x04FB`), or directly start
+/// `022`'s application (`0x02 0xFD`) when `exit_transparent` is false.
 pub fn start_app_extruder_022<P: DfuPort>(
     port: &mut P,
     exit_transparent: bool,
 ) -> Result<(), String> {
-    send_022_cmd_expect_ack(port, &[0x02, 0xFD], false, 1000, "start_022_app")?;
     if exit_transparent {
         send_022_cmd_expect_ack(port, &[0x05, 0xFA], false, 1000, "exit_transparent")?;
         send_022_cmd_expect_ack(port, &[0x02, 0xFD], false, 1000, "start_nozzle_app")?;
+    } else {
+        send_022_cmd_expect_ack(port, &[0x02, 0xFD], false, 1000, "start_022_app")?;
     }
     Ok(())
 }
@@ -822,6 +904,67 @@ pub fn probe_extruder_022<P: DfuPort>(
     probe_extruder_022_ex(port, enter_transparent, 0, false)
 }
 
+fn read_burst_022<P: DfuPort>(
+    port: &mut P,
+    first_timeout_ms: u64,
+    idle_gap_ms: u64,
+) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let mut scratch = [0u8; 64];
+    let n0 = port.read_some(&mut scratch, first_timeout_ms.max(10))?;
+    if n0 == 0 {
+        return Ok(out);
+    }
+    out.extend_from_slice(&scratch[..n0]);
+    while out.len() < 256 {
+        let cap = (256 - out.len()).min(scratch.len());
+        let n = port.read_some(&mut scratch[..cap], idle_gap_ms.max(5))?;
+        if n == 0 {
+            break;
+        }
+        out.extend_from_slice(&scratch[..n]);
+    }
+    Ok(out)
+}
+
+fn decode_022_version_ascii(raw: &[u8]) -> String {
+    if raw.len() >= 2 && raw[raw.len() - 1] == ones_comp_sum(&raw[..raw.len() - 1]) {
+        trimmed_ascii_from_slice(&raw[..raw.len() - 1])
+    } else {
+        trimmed_ascii_from_slice(raw)
+    }
+}
+
+fn handshake_022_nozzle<P: DfuPort>(port: &mut P, wait_boot_ms: u64) -> Result<(), String> {
+    let start = Instant::now();
+    let max_attempts = if wait_boot_ms == 0 {
+        1usize
+    } else {
+        ((wait_boot_ms / 25).max(8)) as usize
+    };
+    let mut attempt = 0usize;
+    loop {
+        attempt += 1;
+        port.reset_input()?;
+        port.write_all(&[DFU_HEAD_ACK])?;
+        let rx = read_burst_022(port, 40, 15)?;
+        // Live `nozzle_mcu` replies with 1 byte `[0x75]` (ignoring power-on `0x00` glitch bytes).
+        if rx.contains(&DFU_HEAD_ACK) {
+            return Ok(());
+        }
+        if wait_boot_ms == 0
+            || attempt >= max_attempts
+            || start.elapsed().as_millis() as u64 >= wait_boot_ms
+        {
+            return Err(format!(
+                "022 nozzle_handshake failed waiting for 0x75 (attempts={attempt}, last_rx={})",
+                format_hex(&rx)
+            ));
+        }
+        port.sleep_ms(25);
+    }
+}
+
 /// Extended `022` extruder bootloader probe supporting a configurable `nozzle_mcu` cold-boot retry
 /// window (`wait_boot_ms`) and optional non-destructive exit back to app (`exit_to_app`).
 pub fn probe_extruder_022_ex<P: DfuPort>(
@@ -830,30 +973,71 @@ pub fn probe_extruder_022_ex<P: DfuPort>(
     wait_boot_ms: u64,
     exit_to_app: bool,
 ) -> Result<Extruder022ProbeResult, String> {
-    let start = Instant::now();
-    loop {
-        match send_022_cmd_expect_ack(port, &[DFU_HEAD_ACK], false, 150, "nozzle_handshake") {
-            Ok(_) => break,
-            Err(e) => {
-                if start.elapsed().as_millis() as u64 >= wait_boot_ms {
-                    return Err(e);
-                }
-                port.sleep_ms(25);
-            }
-        }
-    }
     if enter_transparent {
+        handshake_022_nozzle(port, wait_boot_ms)?;
         send_022_cmd_expect_ack(port, &[0x04, 0xFB], false, 500, "enter_transparent_0x04fb")?;
     }
 
-    port.reset_input()?;
-    port.write_all(&[0x00, 0xFF])?;
-    let ver_rx = read_exact_min(port, 2, 500)?;
+    let query_res = (|| -> Result<(Vec<u8>, Vec<u8>), String> {
+        let mut ver_rx = Vec::new();
+        for round in 0..6 {
+            port.reset_input()?;
+            port.write_all(&[0x00, 0xFF])?;
+            ver_rx = read_burst_022(port, 250, 25)?;
+            if ver_rx.len() >= 2 {
+                break;
+            }
+            if round + 1 < 6 {
+                // Live `022` inside `0x04FB` requires `0x75` priming after its ~1.1-1.5 s boot delay.
+                for _ in 0..10 {
+                    port.write_all(&[DFU_HEAD_ACK])?;
+                    let _ = read_burst_022(port, 35, 10)?;
+                    port.sleep_ms(10);
+                }
+            }
+        }
+        if ver_rx.len() < 2 {
+            return Err(format!(
+                "short 022 UART bootloader version reply ({} B, expected >= 2 B)",
+                ver_rx.len()
+            ));
+        }
 
-    port.reset_input()?;
-    port.write_all(&[0x03, 0xFC])?;
-    let sec_rx = read_exact_min(port, 2, 500)?;
-    let sector_size = parse_sector_size_le(&sec_rx, 1024);
+        port.reset_input()?;
+        port.write_all(&[0x03, 0xFC])?;
+        let sec_rx = read_burst_022(port, 500, 25)?;
+        if sec_rx.len() < 2 {
+            return Err(format!(
+                "short 022 UART bootloader sector-size reply ({} B, expected >= 2 B)",
+                sec_rx.len()
+            ));
+        }
+        Ok((ver_rx, sec_rx))
+    })();
+
+    let (ver_rx, sec_rx) = match query_res {
+        Ok(pair) => pair,
+        Err(e) => {
+            if enter_transparent {
+                let _ = send_022_cmd_expect_ack(
+                    port,
+                    &[0x05, 0xFA],
+                    false,
+                    500,
+                    "cleanup_exit_transparent",
+                );
+                let _ = send_022_cmd_expect_ack(
+                    port,
+                    &[0x02, 0xFD],
+                    false,
+                    500,
+                    "cleanup_start_nozzle",
+                );
+            }
+            return Err(e);
+        }
+    };
+    let sector_size = parse_sector_size_le(&sec_rx, 256);
 
     if exit_to_app {
         start_app_extruder_022(port, enter_transparent)?;
@@ -862,6 +1046,8 @@ pub fn probe_extruder_022_ex<P: DfuPort>(
     Ok(Extruder022ProbeResult {
         transparent_entered: enter_transparent,
         boot_version_hex: format_hex(&ver_rx),
+        boot_version_ascii: decode_022_version_ascii(&ver_rx),
+        sector_size_hex: format_hex(&sec_rx),
         sector_size_bytes: sector_size,
         exited_to_app: exit_to_app,
     })
@@ -880,7 +1066,7 @@ pub fn flash_extruder_022<P: DfuPort>(
             allow_stock_rollback: opts.allow_stock_rollback,
         },
     )?;
-    let planned_sectors = image.len().div_ceil(1024);
+    let planned_sectors = image.len().div_ceil(256);
     if opts.dry_run {
         return Ok(DfuFlashReport {
             ok: true,
@@ -889,12 +1075,12 @@ pub fn flash_extruder_022<P: DfuPort>(
             image: info,
             bytes_written: 0,
             chunks_sent: planned_sectors,
-            sector_size_bytes: 1024,
+            sector_size_bytes: 256,
             app_started: false,
             verified_version: None,
             verified_err_detail: None,
             detail: format!(
-                "dry-run validated 022 image ({} B in {} 1024-B sectors); pass --execute to flash",
+                "dry-run validated 022 image ({} B in {} 256-B sectors); pass --execute to flash",
                 image.len(),
                 planned_sectors
             ),
@@ -902,9 +1088,9 @@ pub fn flash_extruder_022<P: DfuPort>(
     }
 
     let probe = probe_extruder_022_ex(port, opts.enter_transparent, opts.wait_boot_ms, false)?;
-    let sector_sz = (probe.sector_size_bytes as usize).clamp(256, 2048);
+    let sector_sz = (probe.sector_size_bytes as usize).clamp(128, 2048);
 
-    send_022_cmd_expect_ack(port, &[0x01, 0xFE], false, 2000, "update_request")?;
+    send_022_cmd_expect_ack(port, &[0x01, 0xFE], false, 5000, "update_request")?;
 
     let len_le = (image.len() as u32).to_le_bytes();
     let len_pkt = [
@@ -914,7 +1100,7 @@ pub fn flash_extruder_022<P: DfuPort>(
         len_le[3],
         ones_comp_sum(&len_le),
     ];
-    send_022_cmd_expect_ack(port, &len_pkt, false, 2000, "app_len")?;
+    send_022_cmd_expect_ack(port, &len_pkt, false, 5000, "app_len")?;
 
     let total_sectors = image.len().div_ceil(sector_sz);
     let mut chunks_sent = 0usize;
@@ -923,13 +1109,32 @@ pub fn flash_extruder_022<P: DfuPort>(
         pkt.extend_from_slice(chunk);
         pkt.push(ones_comp_sum(chunk));
         let is_last = idx + 1 == total_sectors;
-        send_022_cmd_expect_ack(
+        let rx = send_022_cmd_expect_ack(
             port,
             &pkt,
             is_last,
-            2000,
+            3000,
             &format!("sector {}/{}", idx + 1, total_sectors),
         )?;
+        if is_last && rx[0] == DFU_HEAD_ACK {
+            // Matching `mcu_util @ 0x11124` ("wait for mcu update done"): if the bootloader ACKs the
+            // final chunk with `0x75 0x8A` before CRC-16 finalization, wait for trailing `0x20 0xDF`.
+            let done = if rx.len() >= 4 {
+                rx[2..4].to_vec()
+            } else if rx.len() == 3 {
+                let mut d = vec![rx[2]];
+                d.extend_from_slice(&read_exact_min(port, 1, 5000)?);
+                d
+            } else {
+                read_exact_min(port, 2, 5000)?
+            };
+            if done[0] != DFU_END_ACK || done[1] != !DFU_END_ACK {
+                return Err(format!(
+                    "022 update_done unexpected ack bytes {} (expected 0x20 0xdf)",
+                    format_hex(&done)
+                ));
+            }
+        }
         chunks_sent += 1;
     }
 
@@ -1300,6 +1505,8 @@ mod tests {
         app_started: bool,
         saw_forbidden_0x06: bool,
         inject_chunk_timeout_once: bool,
+        drop_a1_attempts: usize,
+        legacy_12b_uid: bool,
         force_nak_on_update: bool,
         wake_seen: bool,
         runtime_version_tag: String,
@@ -1332,25 +1539,41 @@ mod tests {
             }
             match (parsed.addr, parsed.func) {
                 (0x81..=0x84, DFU_FUNC_RUNTIME_ENTER_BOOT) => {
-                    self.push_reply(parsed.addr, DFU_FUNC_RUNTIME_ENTER_BOOT, &[0x00]);
+                    // Live `023` resets immediately via IWDG without replying to `0x0B 0x00`.
                 }
                 (DFU_ADDR_BOOT_DEFAULT, DFU_FUNC_BOOT_GET_UID) => {
-                    let uid = self.uid;
-                    self.push_reply(DFU_ADDR_BOOT_DEFAULT, DFU_FUNC_BOOT_GET_UID, &uid);
+                    if self.drop_a1_attempts > 0 {
+                        self.drop_a1_attempts -= 1;
+                        return Ok(());
+                    }
+                    if self.legacy_12b_uid {
+                        let uid = self.uid;
+                        self.push_reply(DFU_ADDR_BOOT_DEFAULT, DFU_FUNC_BOOT_GET_UID, &uid);
+                    } else {
+                        let mut p = Vec::with_capacity(14);
+                        p.extend_from_slice(&[0x02, 0x01]);
+                        p.extend_from_slice(&self.uid);
+                        self.push_reply(DFU_ADDR_BOOT_DEFAULT, DFU_FUNC_BOOT_GET_UID, &p);
+                    }
                 }
                 (DFU_ADDR_BOOT_DEFAULT, DFU_FUNC_BOOT_ASSIGN_ADDR) => {
                     assert_eq!(&parsed.payload[1..13], &self.uid);
                     self.assigned_dfu_addr = parsed.payload[0];
                     let a = self.assigned_dfu_addr;
-                    self.push_reply(DFU_ADDR_BOOT_DEFAULT, DFU_FUNC_BOOT_ASSIGN_ADDR, &[a]);
+                    let mut p = Vec::with_capacity(14);
+                    p.extend_from_slice(&[0x02, 0x01]);
+                    p.extend_from_slice(&self.uid);
+                    // Live `023` replies from the newly assigned `dfu_addr` (NOT `0xFD`).
+                    self.push_reply(a, DFU_FUNC_BOOT_ASSIGN_ADDR, &p);
                 }
                 (addr, DFU_FUNC_BOOT_IAP) if addr == self.assigned_dfu_addr => {
                     if self.expected_len == 0 && parsed.payload.len() == 1 {
                         match parsed.payload[0] {
-                            0x00 => self.push_reply(addr, DFU_FUNC_BOOT_IAP, &[0x01, 0x02]),
+                            0x00 => {
+                                self.push_reply(addr, DFU_FUNC_BOOT_IAP, b"mot0_023_C30-mot2_002_081")
+                            }
                             0x03 => {
-                                let sec = 1024u32.to_le_bytes();
-                                self.push_reply(addr, DFU_FUNC_BOOT_IAP, &sec);
+                                self.push_reply(addr, DFU_FUNC_BOOT_IAP, &[0xE0]);
                             }
                             0x01 => {
                                 if self.force_nak_on_update {
@@ -1435,13 +1658,17 @@ mod tests {
         received_image: Vec<u8>,
         app_started: bool,
         nozzle_restarted: bool,
+        split_final_done_ack: bool,
         rx_queue: VecDeque<u8>,
     }
 
     impl DfuPort for MockExtruder022Port {
         fn write_all(&mut self, data: &[u8]) -> Result<(), String> {
             if !self.awaiting_len && self.expected_len == 0 && data == [0x75] {
-                self.rx_queue.extend([0x75, 0x8A]);
+                if !self.transparent {
+                    // Live `nozzle_mcu` replies with 1 byte `[0x75]`.
+                    self.rx_queue.push_back(DFU_HEAD_ACK);
+                }
                 return Ok(());
             }
             if !self.transparent && data == [0x04, 0xFB] {
@@ -1450,9 +1677,11 @@ mod tests {
                 return Ok(());
             }
             if data == [0x00, 0xFF] {
-                self.rx_queue.extend([0x01, 0x05]);
+                let ver = b"mot2_022_C30-mot2_002_081";
+                self.rx_queue.extend(ver);
+                self.rx_queue.push_back(ones_comp_sum(ver));
             } else if data == [0x03, 0xFC] {
-                self.rx_queue.extend(1024u16.to_le_bytes());
+                self.rx_queue.extend([0xC0, 0x3F]);
             } else if data == [0x01, 0xFE] {
                 self.awaiting_len = true;
                 self.rx_queue.extend([0x75, 0x8A]);
@@ -1463,7 +1692,7 @@ mod tests {
                 self.awaiting_len = false;
                 self.rx_queue.extend([0x75, 0x8A]);
             } else if data == [0x02, 0xFD] && self.received_image.len() >= self.expected_len {
-                if !self.app_started {
+                if self.transparent {
                     self.app_started = true;
                 } else {
                     self.nozzle_restarted = true;
@@ -1471,13 +1700,19 @@ mod tests {
                 self.rx_queue.extend([0x75, 0x8A]);
             } else if data == [0x05, 0xFA] {
                 self.transparent = false;
+                self.app_started = true;
                 self.rx_queue.extend([0x75, 0x8A]);
             } else {
                 let (chunk, csum) = data.split_at(data.len() - 1);
                 assert_eq!(csum[0], ones_comp_sum(chunk));
                 self.received_image.extend_from_slice(chunk);
                 if self.received_image.len() >= self.expected_len {
-                    self.rx_queue.extend([DFU_END_ACK, !DFU_END_ACK]);
+                    if self.split_final_done_ack {
+                        self.rx_queue
+                            .extend([DFU_HEAD_ACK, !DFU_HEAD_ACK, DFU_END_ACK, !DFU_END_ACK]);
+                    } else {
+                        self.rx_queue.extend([DFU_END_ACK, !DFU_END_ACK]);
+                    }
                 } else {
                     self.rx_queue.extend([DFU_HEAD_ACK, !DFU_HEAD_ACK]);
                 }
@@ -1585,6 +1820,8 @@ mod tests {
         };
         let rep = flash_axis_023(&mut port023, &img023, &live_opts).unwrap();
         assert!(rep.ok && rep.app_started && !rep.dry_run);
+        assert_eq!(rep.chunks_sent, img023.len().div_ceil(128));
+        assert_eq!(rep.sector_size_bytes, 128);
         assert_eq!(port023.received_image, img023);
         assert!(!port023.saw_forbidden_0x06);
 
@@ -1640,14 +1877,16 @@ mod tests {
         )
         .unwrap();
         assert!(rep22.ok && rep22.app_started);
-        assert_eq!(rep22.chunks_sent, 3);
+        assert_eq!(rep22.sector_size_bytes, 256);
+        assert_eq!(rep22.chunks_sent, img022.len().div_ceil(256));
         assert_eq!(port022.received_image, img022);
         assert!(port022.nozzle_restarted);
         assert!(!port022.transparent);
 
-        // 022 direct (--no-enter-transparent) + bad ack checksum error branch
+        // 022 direct (--no-enter-transparent) + split trailing [0x20, 0xDF] done ack + bad ack error branch
         let mut direct_022 = MockExtruder022Port {
             transparent: true,
+            split_final_done_ack: true,
             ..MockExtruder022Port::default()
         };
         let rep22_direct = flash_extruder_022(
@@ -1664,8 +1903,14 @@ mod tests {
         let mut bad_ack_port = ShortUidPort(VecDeque::from([0x1F, 0xE0]));
         assert!(send_022_cmd_expect_ack(&mut bad_ack_port, &[0x75], false, 50, "bad").is_err());
 
+        assert_eq!(parse_sector_size_le(&[0xE0], 1024), 128);
+        assert_eq!(parse_sector_size_le(&[0xC0, 0x3F], 1024), 256);
+        assert_eq!(parse_sector_size_le(&[0x02, 0xFD], 1024), 2048);
+        assert_eq!(parse_sector_size_le(&[0x01, 0xFE], 512), 1024);
+        assert_eq!(parse_sector_size_le(&[0x01], 512), 1024);
+        assert_eq!(parse_sector_size_le(&[0x00], 512), 512);
+        assert_eq!(parse_sector_size_le(&[0x00, 0xFF], 512), 512);
         assert_eq!(parse_sector_size_le(&[0x00, 0x04], 512), 1024);
-        assert_eq!(parse_sector_size_le(&[0x01], 512), 512);
     }
 
     #[test]
@@ -1875,15 +2120,37 @@ mod tests {
 
     #[derive(Default)]
     struct Delayed022Port {
+        emit_zero_glitch: bool,
         drops_remaining: usize,
+        drop_ver_attempts: usize,
+        require_prime_0x75: bool,
+        seen_transparent_prime: bool,
         inner: MockExtruder022Port,
     }
 
     impl DfuPort for Delayed022Port {
         fn write_all(&mut self, data: &[u8]) -> Result<(), String> {
-            if data == [DFU_HEAD_ACK] && self.drops_remaining > 0 {
+            if data == [DFU_HEAD_ACK] && self.emit_zero_glitch {
+                self.emit_zero_glitch = false;
+                self.inner.rx_queue.push_back(0x00);
+                return Ok(());
+            }
+            if data == [DFU_HEAD_ACK] && !self.inner.transparent && self.drops_remaining > 0 {
                 self.drops_remaining -= 1;
                 return Ok(());
+            }
+            if data == [DFU_HEAD_ACK] && self.inner.transparent {
+                self.seen_transparent_prime = true;
+                return Ok(());
+            }
+            if data == [0x00, 0xFF] {
+                if self.require_prime_0x75 && !self.seen_transparent_prime {
+                    return Ok(());
+                }
+                if self.drop_ver_attempts > 0 {
+                    self.drop_ver_attempts -= 1;
+                    return Ok(());
+                }
             }
             self.inner.write_all(data)
         }
@@ -1944,11 +2211,22 @@ mod tests {
         )
         .is_err());
 
-        // 2. Non-destructive `probe_axis_023_ex(..., exit_to_app=true)` + `flash_axis_023` `--verify-wake`
+        // 2. Non-destructive `probe_axis_023_ex(..., exit_to_app=true)` with delayed `0xA1` retries,
+        //    14-byte `[0x02, 0x01, uid12]` payload, `0xA0` reply from `dfu_addr`, `[0xE0]` sector size,
+        //    legacy 12-byte UID compatibility, and `flash_axis_023` `--verify-wake`.
         let uid = [0xAA; 12];
         let mut p23 = MockAxis023Port::new(uid);
+        p23.drop_a1_attempts = 5;
         let probe_exit = probe_axis_023_ex(&mut p23, 0x81, true, 0x85, true).unwrap();
         assert!(probe_exit.exited_to_app && p23.app_started);
+        assert_eq!(probe_exit.sector_size_bytes, 128);
+        assert_eq!(probe_exit.boot_version_ascii, "mot0_023_C30-mot2_002_081");
+        assert_eq!(probe_exit.chip_uid_hex, "aaaaaaaaaaaaaaaaaaaaaaaa");
+
+        let mut p23_legacy = MockAxis023Port::new(uid);
+        p23_legacy.legacy_12b_uid = true;
+        let probe_legacy = probe_axis_023_ex(&mut p23_legacy, 0x81, false, 0x85, false).unwrap();
+        assert_eq!(probe_legacy.chip_uid_hex, "aaaaaaaaaaaaaaaaaaaaaaaa");
 
         p23.app_started = false;
         p23.inject_chunk_timeout_once = false;
@@ -1995,14 +2273,40 @@ mod tests {
         )
         .is_err());
 
-        // 3. `probe_extruder_022_ex` cold-boot handshake retries + `--exit-to-app`
+        // 3. `probe_extruder_022_ex` ignores stray `0x00` glitch, handles 1-byte `0x75`,
+        //    requires `0x75` priming inside `0x04FB`, retries `[0x00, 0xFF]` while `022` boots,
+        //    strips `0xED` checksum, decodes `[0xC0, 0x3F]` as `256` B, and exits via `0x05FA -> 0x02FD`.
         let mut delayed = Delayed022Port {
+            emit_zero_glitch: true,
             drops_remaining: 2,
+            drop_ver_attempts: 2,
+            require_prime_0x75: true,
+            seen_transparent_prime: false,
             inner: MockExtruder022Port::default(),
         };
         let p22 = probe_extruder_022_ex(&mut delayed, true, 1500, true).unwrap();
         assert!(p22.exited_to_app);
+        assert!(delayed.seen_transparent_prime);
+        assert_eq!(p22.boot_version_ascii, "mot2_022_C30-mot2_002_081");
+        assert_eq!(p22.sector_size_hex, "c03f");
+        assert_eq!(p22.sector_size_bytes, 256);
+        assert_eq!(
+            decode_022_version_ascii(b"mot2_022_C30-mot2_002_081\xED"),
+            "mot2_022_C30-mot2_002_081"
+        );
+        assert_eq!(decode_022_version_ascii(&[0x01, 0x05]), "\x01\x05");
         assert!(delayed.inner.app_started && delayed.inner.nozzle_restarted && !delayed.inner.transparent);
+
+        // 3b. When `[0x00, 0xFF]` fails permanently inside `0x04FB`, best-effort cleanup exits
+        //     transparent mode (`0x05 0xFA`) and restarts `nozzle_mcu` (`0x02 0xFD`).
+        let mut cleanup_port = Delayed022Port {
+            drop_ver_attempts: usize::MAX,
+            inner: MockExtruder022Port::default(),
+            ..Delayed022Port::default()
+        };
+        assert!(probe_extruder_022_ex(&mut cleanup_port, true, 1000, false).is_err());
+        assert!(!cleanup_port.inner.transparent);
+        assert!(cleanup_port.inner.app_started && cleanup_port.inner.nozzle_restarted);
 
         // 4. New CLI flags & subcommands: inspect `--allow-stock-rollback`, `start-app-023`, `start-app-022`, `--verify-wake`, `--wait-boot-ms`
         let mut dir = std::env::temp_dir();
