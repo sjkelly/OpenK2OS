@@ -792,6 +792,7 @@ impl SimCh32v303Io {
 
 impl ChipIo for SimCh32v303Io {
     fn read_u32(&self, addr: u32) -> u32 {
+        assert_eq!(addr & 3, 0, "misaligned 32-bit read at 0x{addr:08x}");
         match addr {
             a if a == RCC_BASE + RCC_CTLR_OFF => {
                 let mut ctlr =
@@ -958,6 +959,7 @@ impl ChipIo for SimCh32v303Io {
     }
 
     fn write_u32(&mut self, addr: u32, val: u32) {
+        assert_eq!(addr & 3, 0, "misaligned 32-bit write at 0x{addr:08x}");
         match addr {
             a if a == RCC_BASE + RCC_CTLR_OFF => self.rcc_ctlr = val,
             a if a == RCC_BASE + RCC_CFGR0_OFF => {
@@ -1121,6 +1123,7 @@ impl ChipIo for SimCh32v303Io {
     }
 
     fn read_u16(&self, addr: u32) -> u16 {
+        assert_eq!(addr & 1, 0, "misaligned 16-bit read at 0x{addr:08x}");
         match addr {
             BOOTLOADER_MAGIC_SRAM_ADDR => self.bootloader_magic_sram,
             a if (FACTORY_IDENTITY_FLASH_ADDR..FACTORY_IDENTITY_FLASH_ADDR + 255).contains(&a) => {
@@ -1136,6 +1139,7 @@ impl ChipIo for SimCh32v303Io {
     }
 
     fn write_u16(&mut self, addr: u32, val: u16) {
+        assert_eq!(addr & 1, 0, "misaligned 16-bit write at 0x{addr:08x}");
         if addr == BOOTLOADER_MAGIC_SRAM_ADDR {
             self.bootloader_magic_sram = val;
         }

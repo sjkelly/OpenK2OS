@@ -390,6 +390,7 @@
             version = workspaceVersion;
             src = helpers.mkRustWorkspaceSrc true;
             cargoLock.lockFile = ./Cargo.lock;
+            K2FOC_FW_DIR = "${self.packages.${pkgs.stdenv.hostPlatform.system}.k2foc-fw}/share/k2foc";
 
             nativeBuildInputs = [
               pkgs.cmake

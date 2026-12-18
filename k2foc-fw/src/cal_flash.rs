@@ -83,7 +83,12 @@ pub struct LoadedCalibration {
 
 #[inline]
 fn read_f32_le<IO: ChipIo>(io: &IO, addr: u32) -> f32 {
-    f32::from_bits(io.read_u32(addr))
+    // Factory calibration page `0x0802_2C00` is `#pragma pack(1)` (`0x02E`, `0x036`, `0x03E`,
+    // `0x042` are 2-byte aligned, NOT 4-byte aligned). Assemble from two aligned `read_u16`
+    // loads so QingKe V4F (`CH32V303`) never executes a misaligned `lw` / `flw` (`mcause = 4`).
+    let lo = io.read_u16(addr) as u32;
+    let hi = io.read_u16(addr + 2) as u32;
+    f32::from_bits(lo | (hi << 16))
 }
 
 /// Read the `8-byte` `dev_uuid` from `0x0802_2B0C` when the `0x5A5A` magic + `0x8E`-byte sum
