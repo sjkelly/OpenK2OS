@@ -75,8 +75,10 @@ _k2foc_vectors:
     .p2align 2
     .global _k2foc_reset
 _k2foc_reset:
-    /* 1. Mask interrupts and immediately force PB9 (H-bridge gate enable) LOW before RAM init */
+    /* 1. Mask interrupts (both mstatus.MIE and WCH gintenr 0x800) and immediately force PB9 LOW */
     csrci mstatus, 0x8
+    li t0, 0x6000
+    csrw 0x800, t0
     lui t0, 0x40011
     addi t0, t0, -0x400                /* 0x40010C00 = GPIOB_BASE */
     li t1, (1 << 9)
@@ -117,19 +119,28 @@ _k2foc_reset_icode:
     addi a0, a0, 4
     j 3b
 4:
-    /* 5. Configure QingKe V4F pipeline, strictly non-nested IRQs (0x804 = 0), RV32F FPU, and Mode-3 mtvec */
+    /* 5. Configure QingKe V4F pipeline, strictly non-nested IRQs (0x804 = 0), RV32F FPU,
+     * WCH gintenr (0x800 = 0x6000 masked), and Mode-3 mtvec */
     li t0, 0x1f
     csrw 0xbc0, t0
     csrw 0x804, zero
+    /* FS=Dirty(0x6000) | MPP=Machine(0x1800) | MPIE=0 | MIE=0 */
+    li t0, 0x7800
+    csrw mstatus, t0
+    /* WCH gintenr = 0x6000 (IRQs masked across boot_init) */
     li t0, 0x6000
-    csrs mstatus, t0
+    csrw 0x800, t0
     fscsr zero
     la t0, _svectors
     ori t0, t0, 0x3
     csrw mtvec, t0
 
-    /* 6. Enter variant Rust main (enables mstatus.MIE after peripheral bring-up completes) */
-    call _k2foc_rust_main
+    /* 6. Enter variant Rust main via mret (matching WCH startup_ch32v30x.S) so any residual
+     * PFIC in-service interrupt state from the factory bootloader is cleanly popped while
+     * remaining in Machine mode (MPP=11) with MIE=0 until boot_init() completes. */
+    la t0, _k2foc_rust_main
+    csrw mepc, t0
+    mret
 5:
     j 5b
 
@@ -140,6 +151,8 @@ _k2foc_default_irq:
     .p2align 2
 _k2foc_fault_trap:
     csrci mstatus, 0x8
+    li t0, 0x6000
+    csrw 0x800, t0
     lui t0, 0x40011
     addi t0, t0, -0x400                /* GPIOB_BASE */
     li t1, (1 << 9)
@@ -352,40 +365,47 @@ _k2foc_tim1_up_trampoline:
 "#
 );
 
-/// Enable global machine-mode interrupts (`mstatus.MIE = 1`) once peripheral init completes.
+/// Enable global machine-mode interrupts via WCH QingKe V4F `gintenr` (`CSR 0x800 = 0x6088`,
+/// setting `FS=Dirty | MPIE=1 | MIE=1` to match stock `mot2_022` and WCH `core_riscv.h`).
 #[inline(always)]
 pub unsafe fn enable_global_irqs() {
+    let val: usize = 0x6088;
     core::arch::asm!(
         ".option push",
         ".option arch, +zicsr",
-        "csrsi mstatus, 0x8",
+        "csrw 0x800, {0}",
         ".option pop",
+        in(reg) val,
         options(nomem, nostack)
     );
 }
 
-/// Execute a short (`< 2 µs`) critical section with `mstatus.MIE` masked so main-loop
-/// shared-state accesses never alias or tear against `TIM1_UP` / `EXTI9_5` ISRs.
+/// Execute a short (`< 2 µs`) critical section with WCH `gintenr` (`CSR 0x800`) masked (`0x6000`)
+/// so main-loop shared-state accesses never alias or tear against `TIM1_UP` / `EXTI9_5` ISRs.
 #[inline(always)]
 pub unsafe fn with_irqs_masked<R, F: FnOnce() -> R>(f: F) -> R {
-    let saved_mstatus: usize;
+    let saved_gintenr: usize;
+    let masked: usize = 0x6000;
     core::arch::asm!(
         ".option push",
         ".option arch, +zicsr",
-        "csrrci {0}, mstatus, 0x8",
+        "csrrw {0}, 0x800, {1}",
         ".option pop",
-        out(reg) saved_mstatus,
+        out(reg) saved_gintenr,
+        in(reg) masked,
         options(nomem, nostack)
     );
     compiler_fence(Ordering::SeqCst);
     let ret = f();
     compiler_fence(Ordering::SeqCst);
-    if (saved_mstatus & 0x8) != 0 {
+    if (saved_gintenr & 0x8) != 0 {
+        let enabled: usize = 0x6088;
         core::arch::asm!(
             ".option push",
             ".option arch, +zicsr",
-            "csrsi mstatus, 0x8",
+            "csrw 0x800, {0}",
             ".option pop",
+            in(reg) enabled,
             options(nomem, nostack)
         );
     }
@@ -399,11 +419,14 @@ pub unsafe fn with_irqs_masked<R, F: FnOnce() -> R>(f: F) -> R {
 #[panic_handler]
 fn panic(_info: &PanicInfo) -> ! {
     unsafe {
+        let masked: usize = 0x6000;
         core::arch::asm!(
             ".option push",
             ".option arch, +zicsr",
             "csrci mstatus, 0x8",
+            "csrw 0x800, {0}",
             ".option pop",
+            in(reg) masked,
             options(nomem, nostack)
         );
         core::ptr::write_volatile((GPIOB_BASE + GPIO_BCR_OFF) as usize as *mut u32, 1 << 9);

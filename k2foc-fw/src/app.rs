@@ -83,6 +83,9 @@ impl<IO: ChipIo> FocFirmwareNode<IO> {
             self.foc.error_bits |= ERR_BIT_SHUNT_MISMATCH;
         }
         self.hal.init_hardware(&mut self.io, self.cal.motion_dir);
+        let init_mech_rad = BoardSpec::encoder_15b_to_mech_rad(self.hal.last_encoder_15b);
+        self.foc.pos_fdb_unwrapped_rad = init_mech_rad;
+        self.foc.prev_encoder_mech_rad = init_mech_rad;
         if !self.hal.adc_offset_cal_ok {
             self.foc.error_bits |= ERR_BIT_ADC_FAULT;
         }
@@ -125,11 +128,16 @@ impl<IO: ChipIo> FocFirmwareNode<IO> {
         }
         self.isr_ticks = self.isr_ticks.wrapping_add(1);
 
+        // 0. Harvest any single-rank slow `(Temp, Vbus)` scan kicked on the prior tick and restore
+        //    fast `(Ia, Ib)` muxing, then trigger simultaneous single-rank `(Ia, Ib)` so conversion
+        //    (`2.28 us`) completes inside the `3.56 us` `MT6826S` `SPI1` read!
+        self.hal.finish_pending_slow_adc_if_any(&mut self.io);
+        self.hal.trigger_dual_injected_adc(&mut self.io);
+
         let pb5_en_low = self.hal.is_pb5_enable_low(&self.io) && self.rs485.sw_control_enabled;
-        // 1. Read `MT6826S` over `9.0 MHz` `SPI1` FIRST (`3.56 us` on silicon, hiding the
-        //    `2.28 us` `TIM1_TRGO` dual-injected `ADC1+ADC2` conversion time for free!).
+        // 1. Read `MT6826S` over `9.0 MHz` `SPI1` FIRST while ADC1+ADC2 convert in parallel.
         let enc_opt = self.hal.read_mt6826s_15b(&mut self.io);
-        // 2. Poll `JEOC` (`<= 512` cycles), clear only `JEOC`, and read current-cycle `(Ia, Ib)`.
+        // 2. Poll `JEOC` (`<= 8192` cycles), clear `JEOC`, and read current-cycle `(Ia, Ib)`.
         let adc_opt = self
             .hal
             .wait_and_read_phase_currents_ab(&mut self.io, &self.foc.spec);
@@ -142,7 +150,7 @@ impl<IO: ChipIo> FocFirmwareNode<IO> {
         };
         let (step_total, latest_edge) = self.hal.sample_tim3_steps_and_stk(&self.io);
         self.hal
-            .tick_aux_28k57(&mut self.io, self.foc.error_bits != 0);
+            .tick_aux_28k57(&mut self.io, self.foc.error_bits != 0, adc_opt.is_some());
 
         // Fast hardware kill-switch + `16..30 V` UVLO/OVLO gate inside the 28.571 kHz ISR BEFORE
         // running the one-shot startup shunt probe or asserting `PB9`!
@@ -504,6 +512,8 @@ pub mod sim_rig {
                 .clamp(0.0, 4095.0) as u32;
             let vsense_mv = 1430.0 - 4.3 * (self.plant.mcu_temp_c - 25.0);
             let raw_temp = (vsense_mv * (4096.0 / 3300.0) + 0.5).clamp(0.0, 4095.0) as u32;
+            self.node.io.adc2_idatar2 = raw_vbus;
+            self.node.io.adc1_idatar2 = raw_temp;
             self.node.io.adc2_rdatar = raw_vbus;
             self.node.io.adc1_rdatar = raw_temp;
         }
@@ -571,7 +581,7 @@ pub mod sim_rig {
             let (tx, tn) = self.node.io.take_tx_bytes();
             assert!(!self.node.io.pa0_was_high_during_tx && !self.node.io.pa0_rs485_de_high());
             if self.is_nozzle_64b_bridge {
-                assert!(tn <= 64, "nozzle_mcu RX reply {tn} B exceeds 64 B cap");
+                assert!(tn <= 55, "nozzle_mcu RX reply {tn} B exceeds 55 B cap");
             }
             (tx, tn)
         }
@@ -1204,11 +1214,35 @@ mod tests {
         let mut bad_adc_sim = SimCh32v303Io::new();
         stamp_sim_factory_flash(&mut bad_adc_sim, 223.69, true, 0.02, [3; 8]);
         bad_adc_sim.adc1_idatar1 = 0;
+        bad_adc_sim.encoder_15b = 20_687;
         let mut bad_adc_node =
             FocFirmwareNode::new_const(bad_adc_sim, BoardVariant::ExtruderPancake022, *b"k2foc_03_022");
         bad_adc_node.boot_init();
         assert_ne!(bad_adc_node.foc.error_bits & ERR_BIT_ADC_FAULT, 0);
         assert!(bad_adc_node.io.pb3_stall_pin_high());
+        // Disarmed boot still publishes live encoder position (`0x10`) and ADC diagnostic `0xF0`!
+        let enc_resp = send_req(&mut bad_adc_node, 0x81, &[0x00, FUNC_GET, 0x10]);
+        assert_eq!(i32::from_le_bytes(enc_resp[5..9].try_into().unwrap()), 20_687);
+        let diag_resp =
+            send_req(&mut bad_adc_node, 0x81, &[0x00, FUNC_SYS_PARAM, SYS_PARAM_READ, 0xF0]);
+        let diag_bits = u16::from_le_bytes([diag_resp[5], diag_resp[6]]);
+        assert_ne!(diag_bits & (1 << 2), 0, "expected avg OOB diag bit in 0xF0, got 0x{diag_bits:x}");
+        let mut ok_sim = SimCh32v303Io::new();
+        stamp_sim_factory_flash(&mut ok_sim, 223.69, true, 0.02, [5; 8]);
+        let mut ok_node =
+            FocFirmwareNode::new_const(ok_sim, BoardVariant::ExtruderPancake022, *b"k2foc_03_022");
+        ok_node.boot_init();
+        let ok_diag = send_req(&mut ok_node, 0x81, &[0x00, FUNC_SYS_PARAM, SYS_PARAM_READ, 0xF0]);
+        assert_eq!(u16::from_le_bytes([ok_diag[5], ok_diag[6]]), 0);
+        // Verify read-only `0xF2..0xF5` (`min_a`, `max_a`, `min_b`, `max_b`) cal bounds readback
+        for (pid, expected) in [(0xF2u8, 0u16), (0xF3, 0), (0xF4, 2048), (0xF5, 2048)] {
+            let r = send_req(&mut bad_adc_node, 0x81, &[0x00, FUNC_SYS_PARAM, SYS_PARAM_READ, pid]);
+            assert_eq!(u16::from_le_bytes([r[5], r[6]]), expected, "pid=0x{pid:02x}");
+        }
+        for pid in 0xF2u8..=0xF5 {
+            let r = send_req(&mut ok_node, 0x81, &[0x00, FUNC_SYS_PARAM, SYS_PARAM_READ, pid]);
+            assert_eq!(u16::from_le_bytes([r[5], r[6]]), 2048, "pid=0x{pid:02x}");
+        }
 
         // 3. Dynamic physical shunt/winding mismatch during startup probe (`022` fw + `0.02` flash on physical `023` `0.78 Ohm / 50 mOhm` plant!)
         let mut cross_plant = SimFocHardwareRig::new_from_k2plus_cal(
@@ -1412,6 +1446,7 @@ mod tests {
             RCC_CFGR0_PLLSRC_HSE | RCC_CFGR0_PLLMUL12 | RCC_CFGR0_SW_PLL);
         assert_eq!(dirty_rig.node.io.rcc_apb2prstr, 0);
         assert!(!dirty_rig.node.io.adc2_dual_trigger_violation);
+        assert_eq!(dirty_rig.node.io.pfic_ithresdr, 0);
         assert_eq!(
             dirty_rig.node.io.pfic_ienr2,
             (1u32 << (IRQN_EXTI9_5 - 32)) | (1u32 << (IRQN_TIM1_UP - 32))

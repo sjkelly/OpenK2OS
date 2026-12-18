@@ -150,11 +150,18 @@ pub const ADC_SAMPTR2_OFF: u32 = 0x10;
 pub const ADC_RSQR3_OFF: u32 = 0x34;
 pub const ADC_ISQR_OFF: u32 = 0x38;
 pub const ADC_IDATAR1_OFF: u32 = 0x3C;
+pub const ADC_IDATAR2_OFF: u32 = 0x40;
 pub const ADC_RDATAR_OFF: u32 = 0x4C;
 
 pub const ADC_STATR_EOC: u32 = 1 << 1;
 pub const ADC_STATR_JEOC: u32 = 1 << 2;
+pub const ADC_CTLR1_SCAN: u32 = 1 << 8;
 pub const ADC_CTLR1_DUALMOD_INJEC_SIMULT: u32 = 0x05 << 16;
+pub const ADC_ISQR_JL_2: u32 = 1 << 20; // 2 injected conversions: JSQ3 -> IDATAR1, JSQ4 -> IDATAR2
+pub const ADC_ISQR_JL_1_IA: u32 = 3u32 << 15; // JL=0 (1 conv, JSQ4 -> IDATAR1): ch3 PA3 (Ia)
+pub const ADC_ISQR_JL_1_IB: u32 = 2u32 << 15; // JL=0 (1 conv, JSQ4 -> IDATAR1): ch2 PA2 (Ib)
+pub const ADC_ISQR_JL_1_TEMP: u32 = 16u32 << 15; // JL=0 (1 conv, JSQ4 -> IDATAR1): ch16 IN16 (Temp)
+pub const ADC_ISQR_JL_1_VBUS: u32 = 1u32 << 15; // JL=0 (1 conv, JSQ4 -> IDATAR1): ch1 PA1 (Vbus)
 pub const ADC_CTLR2_ADON: u32 = 1 << 0;
 pub const ADC_CTLR2_CAL: u32 = 1 << 2;
 pub const ADC_CTLR2_RSTCAL: u32 = 1 << 3;
@@ -220,6 +227,7 @@ pub const IWDG_PSCR_DIV32: u32 = 3; // ~40 kHz LSI / 32 = 1.25 kHz
 pub const IWDG_RLDR_BOOT_GUARD_2S: u32 = 2500; // ~2.0 s boot/loop watchdog timeout
 
 // ---- PFIC & QingKe V4 64-bit STK ----
+pub const PFIC_ITHRESDR_OFF: u32 = 0x040;
 pub const PFIC_IENR2_OFF: u32 = 0x104;
 pub const PFIC_IRER1_OFF: u32 = 0x180;
 pub const PFIC_IRER2_OFF: u32 = 0x184;
@@ -540,12 +548,16 @@ pub struct SimCh32v303Io {
     pub adc1_statr: u32,
     pub adc1_ctlr1: u32,
     pub adc1_ctlr2: u32,
+    pub adc1_isqr: u32,
     pub adc1_idatar1: u32,
+    pub adc1_idatar2: u32,
     pub adc1_rdatar: u32,
     pub adc2_statr: u32,
     pub adc2_ctlr1: u32,
     pub adc2_ctlr2: u32,
+    pub adc2_isqr: u32,
     pub adc2_idatar1: u32,
+    pub adc2_idatar2: u32,
     pub adc2_rdatar: u32,
 
     pub spi1_ctlr1: u32,
@@ -579,6 +591,7 @@ pub struct SimCh32v303Io {
     pub iwdg_rldr: u32,
     pub iwdg_statr: u32,
     pub iwdg_reload_count: u32,
+    pub pfic_ithresdr: u32,
     pub pfic_ienr2: u32,
     pub pfic_irer: [u32; 4],
     pub pfic_iprr: [u32; 4],
@@ -648,13 +661,17 @@ impl SimCh32v303Io {
             adc1_statr: ADC_STATR_EOC | ADC_STATR_JEOC,
             adc1_ctlr1: 0,
             adc1_ctlr2: 0,
+            adc1_isqr: 0,
             adc1_idatar1: 2048,
-            adc1_rdatar: 1750, // ~35 C nominal die temp raw ADC
+            adc1_idatar2: 1750, // ~35 C nominal die temp raw ADC (IN16 injected rank 2)
+            adc1_rdatar: 1750,  // ~35 C nominal die temp raw ADC
             adc2_statr: ADC_STATR_EOC | ADC_STATR_JEOC,
             adc2_ctlr1: 0,
             adc2_ctlr2: 0,
+            adc2_isqr: 0,
             adc2_idatar1: 2048,
-            adc2_rdatar: 2728, // ~24.69 V nominal Vbus raw ADC
+            adc2_idatar2: 2728, // ~24.69 V nominal Vbus raw ADC (PA1 injected rank 2)
+            adc2_rdatar: 2728,  // ~24.69 V nominal Vbus raw ADC
             spi1_ctlr1: 0,
             encoder_15b: 0,
             encoder_timeout: false,
@@ -684,6 +701,7 @@ impl SimCh32v303Io {
             iwdg_rldr: 0,
             iwdg_statr: 0,
             iwdg_reload_count: 0,
+            pfic_ithresdr: 0,
             pfic_ienr2: 0,
             pfic_irer: [0; 4],
             pfic_iprr: [0; 4],
@@ -713,6 +731,7 @@ impl SimCh32v303Io {
             | RCC_CTLR_PLLRDY;
         s.rcc_cfgr0 = (0x04 << 18) | RCC_CFGR0_SW_PLL;
         s.rcc_enforce_pll_lock = true;
+        s.pfic_ithresdr = 0x40;
         s.pfic_ienr2 = 0xFFFF_FFFF;
         s.adc1_statr = 0;
         s.adc2_statr = 0;
@@ -875,7 +894,15 @@ impl ChipIo for SimCh32v303Io {
             a if a == ADC1_BASE + ADC_CTLR2_OFF => {
                 self.adc1_ctlr2 & !(ADC_CTLR2_CAL | ADC_CTLR2_RSTCAL)
             }
-            a if a == ADC1_BASE + ADC_IDATAR1_OFF => self.adc1_idatar1 & 0x0FFF,
+            a if a == ADC1_BASE + ADC_ISQR_OFF => self.adc1_isqr,
+            a if a == ADC1_BASE + ADC_IDATAR1_OFF => {
+                if (self.adc1_isqr & (3 << 20)) == 0 && ((self.adc1_isqr >> 15) & 0x1F) == 16 {
+                    self.adc1_idatar2 & 0x0FFF
+                } else {
+                    self.adc1_idatar1 & 0x0FFF
+                }
+            }
+            a if a == ADC1_BASE + ADC_IDATAR2_OFF => self.adc1_idatar2 & 0x0FFF,
             a if a == ADC1_BASE + ADC_RDATAR_OFF => self.adc1_rdatar & 0x0FFF,
             a if a == ADC2_BASE + ADC_STATR_OFF => {
                 let jeoc_bit = if self.adc_jeoc_timeout {
@@ -897,7 +924,15 @@ impl ChipIo for SimCh32v303Io {
             a if a == ADC2_BASE + ADC_CTLR2_OFF => {
                 self.adc2_ctlr2 & !(ADC_CTLR2_CAL | ADC_CTLR2_RSTCAL)
             }
-            a if a == ADC2_BASE + ADC_IDATAR1_OFF => self.adc2_idatar1 & 0x0FFF,
+            a if a == ADC2_BASE + ADC_ISQR_OFF => self.adc2_isqr,
+            a if a == ADC2_BASE + ADC_IDATAR1_OFF => {
+                if (self.adc2_isqr & (3 << 20)) == 0 && ((self.adc2_isqr >> 15) & 0x1F) == 1 {
+                    self.adc2_idatar2 & 0x0FFF
+                } else {
+                    self.adc2_idatar1 & 0x0FFF
+                }
+            }
+            a if a == ADC2_BASE + ADC_IDATAR2_OFF => self.adc2_idatar2 & 0x0FFF,
             a if a == ADC2_BASE + ADC_RDATAR_OFF => self.adc2_rdatar & 0x0FFF,
             a if a == SPI1_BASE + SPI_CTLR1_OFF => self.spi1_ctlr1,
             a if a == USART3_BASE + USART_STATR_OFF => self.usart3_statr,
@@ -919,6 +954,7 @@ impl ChipIo for SimCh32v303Io {
                     self.iwdg_statr
                 }
             }
+            a if a == PFIC_BASE + PFIC_ITHRESDR_OFF => self.pfic_ithresdr,
             a if a == PFIC_BASE + PFIC_IENR2_OFF => self.pfic_ienr2,
             a if a == PFIC_BASE + PFIC_IRER1_OFF => self.pfic_irer[0],
             a if a == PFIC_BASE + PFIC_IRER2_OFF => self.pfic_irer[1],
@@ -1036,8 +1072,14 @@ impl ChipIo for SimCh32v303Io {
             a if a == TIM3_BASE + TIM_ATRLR_OFF => self.tim3_atrlr = val,
             a if a == ADC1_BASE + ADC_STATR_OFF => self.adc1_statr &= val,
             a if a == ADC1_BASE + ADC_CTLR1_OFF => self.adc1_ctlr1 = val,
+            a if a == ADC1_BASE + ADC_ISQR_OFF => self.adc1_isqr = val,
             a if a == ADC1_BASE + ADC_CTLR2_OFF => {
                 self.adc1_ctlr2 = val;
+                if (val & ADC_CTLR2_CAL) != 0 {
+                    // Simulate CH32V303 hardware CAL writing calibration offset (~2055) to RDATAR + EOC
+                    self.adc1_rdatar = 2055;
+                    self.adc1_statr |= ADC_STATR_EOC;
+                }
                 if (val & ADC_CTLR2_SWSTART) != 0 {
                     if self.adc_eoc_latency > 0 {
                         self.adc1_statr &= !ADC_STATR_EOC;
@@ -1048,10 +1090,16 @@ impl ChipIo for SimCh32v303Io {
                 }
                 if (val & ADC_CTLR2_JSWSTART) != 0 {
                     self.adc1_statr |= ADC_STATR_JEOC;
+                    if (self.adc1_ctlr1 & ADC_CTLR1_DUALMOD_INJEC_SIMULT) != 0
+                        && (self.adc2_ctlr2 & ADC_CTLR2_JEXTTRIG) != 0
+                    {
+                        self.adc2_statr |= ADC_STATR_JEOC;
+                    }
                 }
             }
             a if a == ADC2_BASE + ADC_STATR_OFF => self.adc2_statr &= val,
             a if a == ADC2_BASE + ADC_CTLR1_OFF => self.adc2_ctlr1 = val,
+            a if a == ADC2_BASE + ADC_ISQR_OFF => self.adc2_isqr = val,
             a if a == ADC2_BASE + ADC_CTLR2_OFF => {
                 if (self.adc1_ctlr1 & ADC_CTLR1_DUALMOD_INJEC_SIMULT) != 0
                     && (val & ADC_CTLR2_JEXTTRIG) != 0
@@ -1060,6 +1108,11 @@ impl ChipIo for SimCh32v303Io {
                     self.adc2_dual_trigger_violation = true;
                 }
                 self.adc2_ctlr2 = val;
+                if (val & ADC_CTLR2_CAL) != 0 {
+                    // Simulate CH32V303 hardware CAL writing calibration offset (~2055) to RDATAR + EOC
+                    self.adc2_rdatar = 2055;
+                    self.adc2_statr |= ADC_STATR_EOC;
+                }
                 if (val & ADC_CTLR2_SWSTART) != 0 {
                     if self.adc_eoc_latency > 0 {
                         self.adc2_statr &= !ADC_STATR_EOC;
@@ -1098,6 +1151,7 @@ impl ChipIo for SimCh32v303Io {
                 }
             }
             a if a == IWDG_BASE + IWDG_STATR_OFF => self.iwdg_statr = val,
+            a if a == PFIC_BASE + PFIC_ITHRESDR_OFF => self.pfic_ithresdr = val,
             a if a == PFIC_BASE + PFIC_IENR2_OFF => self.pfic_ienr2 |= val,
             a if a == PFIC_BASE + PFIC_IRER1_OFF => self.pfic_irer[0] |= val,
             a if a == PFIC_BASE + PFIC_IRER2_OFF => {
@@ -1285,11 +1339,13 @@ mod tests {
             ADC1_BASE + ADC_CTLR1_OFF,
             ADC1_BASE + ADC_CTLR2_OFF,
             ADC1_BASE + ADC_IDATAR1_OFF,
+            ADC1_BASE + ADC_IDATAR2_OFF,
             ADC1_BASE + ADC_RDATAR_OFF,
             ADC2_BASE + ADC_STATR_OFF,
             ADC2_BASE + ADC_CTLR1_OFF,
             ADC2_BASE + ADC_CTLR2_OFF,
             ADC2_BASE + ADC_IDATAR1_OFF,
+            ADC2_BASE + ADC_IDATAR2_OFF,
             ADC2_BASE + ADC_RDATAR_OFF,
             SPI1_BASE + SPI_CTLR1_OFF,
             USART3_BASE + USART_STATR_OFF,
@@ -1301,6 +1357,7 @@ mod tests {
             IWDG_BASE + IWDG_CTLR_OFF,
             IWDG_BASE + IWDG_PSCR_OFF,
             IWDG_BASE + IWDG_RLDR_OFF,
+            PFIC_BASE + PFIC_ITHRESDR_OFF,
             PFIC_BASE + PFIC_IENR2_OFF,
             PFIC_BASE + PFIC_IRER1_OFF,
             PFIC_BASE + PFIC_IRER2_OFF,

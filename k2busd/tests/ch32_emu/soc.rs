@@ -149,12 +149,16 @@ pub struct Ch32v303Soc {
     pub adc1_statr: u32,
     pub adc1_ctlr1: u32,
     pub adc1_ctlr2: u32,
+    pub adc1_isqr: u32,
     pub adc1_idatar1: u32,
+    pub adc1_idatar2: u32,
     pub adc1_rdatar: u32,
     pub adc2_statr: u32,
     pub adc2_ctlr1: u32,
     pub adc2_ctlr2: u32,
+    pub adc2_isqr: u32,
     pub adc2_idatar1: u32,
+    pub adc2_idatar2: u32,
     pub adc2_rdatar: u32,
 
     // SPI1
@@ -175,6 +179,7 @@ pub struct Ch32v303Soc {
     pub dma1_ch3_maddr: u32,
 
     // PFIC / STK
+    pub pfic_ithresdr: u32,
     pub pfic_ienr: [u32; 4],
     pub pfic_iprior: [u8; 128],
     pub pending_irq39: bool,
@@ -251,13 +256,17 @@ impl Ch32v303Soc {
             adc1_statr: 0,
             adc1_ctlr1: 0,
             adc1_ctlr2: 0,
+            adc1_isqr: 0,
             adc1_idatar1: 2048,
-            adc1_rdatar: 1721, // ~35 C
+            adc1_idatar2: 1721, // ~35 C
+            adc1_rdatar: 1721,  // ~35 C
             adc2_statr: 0,
             adc2_ctlr1: 0,
             adc2_ctlr2: 0,
+            adc2_isqr: 0,
             adc2_idatar1: 2048,
-            adc2_rdatar: 2707, // ~24.5 V
+            adc2_idatar2: 2707, // ~24.5 V
+            adc2_rdatar: 2707,  // ~24.5 V
             spi1_ctlr1: 0,
             spi1_rxne: false,
             spi1_rx_byte: 0,
@@ -271,6 +280,7 @@ impl Ch32v303Soc {
             dma1_ch3_cntr: 0,
             dma1_ch3_paddr: 0,
             dma1_ch3_maddr: 0,
+            pfic_ithresdr: 0,
             pfic_ienr: [0; 4],
             pfic_iprior: [0xFF; 128],
             pending_irq39: false,
@@ -465,6 +475,8 @@ impl Ch32v303Soc {
         self.adc2_idatar1 = adc_b;
 
         let vbus_raw = ((self.plant.vbus_v / (3.3 * 11.234 / 4096.0)) + 0.5).clamp(0.0, 4095.0) as u32;
+        self.adc2_idatar2 = vbus_raw;
+        self.adc1_idatar2 = 1721; // ~35 C die temp
         self.adc2_rdatar = vbus_raw;
         self.adc1_rdatar = 1721; // ~35 C die temp
 
@@ -730,7 +742,15 @@ impl MemoryBus for Ch32v303Soc {
                 0x00 => self.adc1_statr,
                 0x04 => self.adc1_ctlr1,
                 0x08 => self.adc1_ctlr2 & !((1 << 2) | (1 << 3)),
-                0x3C => self.adc1_idatar1,
+                0x38 => self.adc1_isqr,
+                0x3C => {
+                    if (self.adc1_isqr & (3 << 20)) == 0 && ((self.adc1_isqr >> 15) & 0x1F) == 16 {
+                        self.adc1_idatar2
+                    } else {
+                        self.adc1_idatar1
+                    }
+                }
+                0x40 => self.adc1_idatar2,
                 0x4C => {
                     self.adc1_statr &= !(1 << 1);
                     self.adc1_rdatar
@@ -741,7 +761,15 @@ impl MemoryBus for Ch32v303Soc {
                 0x00 => self.adc2_statr,
                 0x04 => self.adc2_ctlr1,
                 0x08 => self.adc2_ctlr2 & !((1 << 2) | (1 << 3)),
-                0x3C => self.adc2_idatar1,
+                0x38 => self.adc2_isqr,
+                0x3C => {
+                    if (self.adc2_isqr & (3 << 20)) == 0 && ((self.adc2_isqr >> 15) & 0x1F) == 1 {
+                        self.adc2_idatar2
+                    } else {
+                        self.adc2_idatar1
+                    }
+                }
+                0x40 => self.adc2_idatar2,
                 0x4C => {
                     self.adc2_statr &= !(1 << 1);
                     self.adc2_rdatar
@@ -809,6 +837,7 @@ impl MemoryBus for Ch32v303Soc {
             a if (PFIC_BASE..PFIC_BASE + 0x500).contains(&a) => {
                 let off = a - PFIC_BASE;
                 match off {
+                    0x040 => self.pfic_ithresdr,
                     0x100..=0x10C => self.pfic_ienr[((off - 0x100) / 4) as usize],
                     _ => 0,
                 }
@@ -954,12 +983,22 @@ impl MemoryBus for Ch32v303Soc {
             a if (ADC1_BASE..ADC1_BASE + 0x60).contains(&a) => match a - ADC1_BASE {
                 0x00 => self.adc1_statr &= val, // rc_w0
                 0x04 => self.adc1_ctlr1 = val,
+                0x38 => self.adc1_isqr = val,
                 0x08 => {
                     self.adc1_ctlr2 = val & !((1 << 21) | (1 << 22));
+                    if (val & (1 << 2)) != 0 {
+                        // Simulate CH32V303 hardware CAL leaving ~2055 + EOC in RDATAR
+                        self.adc1_rdatar = 2055;
+                        self.adc1_statr |= 1 << 1;
+                    }
                     if (val & (1 << 21)) != 0 {
-                        // JSWSTART dual injected simultaneous
+                        // JSWSTART dual injected simultaneous (slave requires DUALMOD=5 + ADC2.JEXTTRIG=1)
                         self.adc1_statr |= 1 << 2;
-                        self.adc2_statr |= 1 << 2;
+                        if (self.adc1_ctlr1 & (0x05 << 16)) != 0
+                            && (self.adc2_ctlr2 & (1 << 15)) != 0
+                        {
+                            self.adc2_statr |= 1 << 2;
+                        }
                     }
                     if (val & (1 << 22)) != 0 {
                         self.adc1_statr |= 1 << 1;
@@ -970,8 +1009,14 @@ impl MemoryBus for Ch32v303Soc {
             a if (ADC2_BASE..ADC2_BASE + 0x60).contains(&a) => match a - ADC2_BASE {
                 0x00 => self.adc2_statr &= val, // rc_w0
                 0x04 => self.adc2_ctlr1 = val,
+                0x38 => self.adc2_isqr = val,
                 0x08 => {
                     self.adc2_ctlr2 = val & !((1 << 21) | (1 << 22));
+                    if (val & (1 << 2)) != 0 {
+                        // Simulate CH32V303 hardware CAL leaving ~2055 + EOC in RDATAR
+                        self.adc2_rdatar = 2055;
+                        self.adc2_statr |= 1 << 1;
+                    }
                     if (val & (1 << 21)) != 0 {
                         self.adc2_statr |= 1 << 2;
                     }
@@ -1047,6 +1092,7 @@ impl MemoryBus for Ch32v303Soc {
             a if (PFIC_BASE..PFIC_BASE + 0x500).contains(&a) => {
                 let off = a - PFIC_BASE;
                 match off {
+                    0x040 => self.pfic_ithresdr = val,
                     0x100..=0x10C => self.pfic_ienr[((off - 0x100) / 4) as usize] |= val,
                     0x180..=0x18C => self.pfic_ienr[((off - 0x180) / 4) as usize] &= !val,
                     0x280..=0x28C => {
@@ -1080,11 +1126,18 @@ impl MemoryBus for Ch32v303Soc {
 
     fn take_pending_irq(&mut self) -> Option<u32> {
         let ien1 = self.pfic_ienr[1];
-        if self.pending_irq39 && (ien1 & (1 << (39 - 32))) != 0 {
+        let thres = self.pfic_ithresdr as u8;
+        if self.pending_irq39
+            && (ien1 & (1 << (39 - 32))) != 0
+            && (thres == 0 || self.pfic_iprior[39] < thres)
+        {
             self.pending_irq39 = false;
             return Some(39);
         }
-        if self.pending_irq41 && (ien1 & (1 << (41 - 32))) != 0 {
+        if self.pending_irq41
+            && (ien1 & (1 << (41 - 32))) != 0
+            && (thres == 0 || self.pfic_iprior[41] < thres)
+        {
             self.pending_irq41 = false;
             return Some(41);
         }

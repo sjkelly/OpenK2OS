@@ -654,7 +654,7 @@ impl Rs485Server {
                         let mut p = [0u8; 8];
                         p[0] = st;
                         p[1] = FUNC_SYS_PARAM;
-                        let plen = self.encode_param_read(pid, foc, cal, &mut p[2..]);
+                        let plen = self.encode_param_read(pid, hal, foc, cal, &mut p[2..]);
                         tx_len = encode_frame_no_alloc(self.rs485_addr, &p[..2 + plen], tx_wire)
                             .unwrap_or(0);
                     }
@@ -733,7 +733,7 @@ impl Rs485Server {
                         } else {
                             0
                         };
-                        let req_cnt = data.get(3).copied().unwrap_or(6);
+                        let req_cnt = data.get(3).copied().unwrap_or(5);
                         let mut chunk_wire = [0u8; 64];
                         if let Some(n) = foc.trace_ring.encode_chunk_reply(
                             self.rs485_addr,
@@ -895,6 +895,7 @@ impl Rs485Server {
     fn encode_param_read(
         &self,
         pid: u8,
+        hal: &Ch32FocHal,
         foc: &FocController,
         cal: &LoadedCalibration,
         out: &mut [u8],
@@ -966,6 +967,18 @@ impl Rs485Server {
             0xD9 => put_u16(s.zazen_enabled as u16, out),
             0xDA => put_f32(s.zazen_trigger_time_s, out),
             0xE3 => put_f32(s.protect_cont_clear_time_s, out),
+            // Read-only ADC calibration & ISR JEOC diagnostics (never writable)
+            0xF0 => put_u16(hal.adc_fault_diag, out),
+            0xF1 => put_u16(
+                ((hal.adc_cal_span_a.min(255)) << 8) | hal.adc_cal_span_b.min(255),
+                out,
+            ),
+            0xF2 => put_u16(hal.adc_cal_min_a, out),
+            0xF3 => put_u16(hal.adc_cal_max_a, out),
+            0xF4 => put_u16(hal.adc_cal_min_b, out),
+            0xF5 => put_u16(hal.adc_cal_max_b, out),
+            0xF6 => put_u16(hal.adc_cal_peak_idx, out),
+            0xF7 => put_u16(hal.adc_cal_outlier_cnt, out),
             _ => {
                 out[0] = SYS_PARAM_UNREADABLE;
                 1
@@ -1107,7 +1120,8 @@ mod tests {
             0x00u8, 0x04, 0x05, 0x07, 0x09, 0x0A, 0x0C, 0x0D, 0x0E, 0x15, 0x19, 0x1A, 0x1C, 0x1E,
             0x29, 0x2A, 0x2B, 0x42, 0x43, 0x46, 0x56, 0x57, 0x59, 0x5E, 0x66, 0x67, 0x69, 0x6E,
             0x74, 0x76, 0x77, 0x78, 0x79, 0x7A, 0x7B, 0x7F, 0x80, 0xAD, 0xB3, 0xB4, 0xB5, 0xB6,
-            0xB7, 0xBB, 0xBC, 0xBD, 0xBE, 0xC8, 0xCC, 0xD9, 0xDA, 0xE3,
+            0xB7, 0xBB, 0xBC, 0xBD, 0xBE, 0xC8, 0xCC, 0xD9, 0xDA, 0xE3, 0xF0, 0xF1, 0xF2, 0xF3,
+            0xF4, 0xF5, 0xF6, 0xF7,
         ];
         for &pid in &all_read_ids {
             let (_, _, f, _, dlen) = send_and_parse(

@@ -249,7 +249,7 @@ impl VirtualCh32Motor {
 
         // Deliberately enter via XIP flash alias 0x0800_3000 to verify startup canonicalizes to 0x0000_3xxx!
         self.cpu = Rv32Cpu::new(0x0800_3000);
-        for _ in 0..400_000 {
+        for _ in 0..2_000_000 {
             match self.cpu.step(&mut self.soc) {
                 StepOutcome::Ok | StepOutcome::IrqTaken(_) => {}
                 StepOutcome::TrapTaken { cause, pc, tval } => {

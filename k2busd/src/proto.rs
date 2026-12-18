@@ -44,12 +44,12 @@ pub const FUNC_ERR_DETAIL: u8 = 0x13;
 pub const FUNC_CUT_DETAIL: u8 = 0x14;
 pub const FUNC_POS_DATA: u8 = 0x15;
 pub const FUNC_SPD_DATA: u8 = 0x16;
-/// Phase 2/3 `k2foc-fw` DMA-safe (`<= 58 B`) post-move `512`-sample SRAM burst trace ring.
+/// Phase 2/3 `k2foc-fw` DMA-safe (`<= 50 B`) post-move `512`-sample SRAM burst trace ring.
 pub const FUNC_TRACE_RING: u8 = 0x17;
 pub const TRACE_SUB_STATUS: u8 = 0x01;
 pub const TRACE_SUB_ARM: u8 = 0x02;
 pub const TRACE_SUB_READ_CHUNK: u8 = 0x03;
-pub const TRACE_MAX_SAMPLES_PER_CHUNK: usize = 6;
+pub const TRACE_MAX_SAMPLES_PER_CHUNK: usize = 5;
 pub const TRACE_RING_CAPACITY: usize = 512;
 
 pub const SYS_PARAM_WRITE: u8 = 0x01;

@@ -466,4 +466,85 @@ mod tests {
         assert_eq!(ext.ctrl.error_bits, 0);
         let (_enc_s, _ia_s, _ib_s) = ext.plant.sample_sensors(&ext.ctrl.spec);
     }
+
+    #[test]
+    fn extruder_022_unloaded_bare_rotor_with_encoder_latency_holds_silently() {
+        let mut ext = SilServoAxis::new(BoardSpec::EXTRUDER_PANCAKE_022, 0.55, true, 0.0);
+        let (init_enc, _, _) = ext.plant.sample_sensors(&ext.ctrl.spec);
+        // 4-tick (140 us) MT6826S encoder pipeline delay ring
+        let mut enc_pipe = [init_enc; 4];
+        let mut pipe_idx = 0usize;
+        let cycles_per_tick = (MCU_SYSCLK_HZ as f32 * INNER_LOOP_DT_S) as u32;
+        let steps_per_rad = (STEP_PULSES_PER_REV as f32) / TAU;
+        let mut accum = 0.0_f32;
+        let mut moved_rad = 0.0_f32;
+
+        let step_once = |ext: &mut SilServoAxis,
+                         enc_pipe: &mut [u16; 4],
+                         pipe_idx: &mut usize,
+                         accum: &mut f32,
+                         w_cmd: f32| {
+            let delta = w_cmd * INNER_LOOP_DT_S * steps_per_rad;
+            *accum += delta;
+            while *accum >= 1.0 {
+                *accum -= 1.0;
+                ext.step_total += 1;
+                ext.latest_edge_cycles = Some(ext.mcu_cycles_32);
+            }
+            while *accum <= -1.0 {
+                *accum += 1.0;
+                ext.step_total -= 1;
+                ext.latest_edge_cycles = Some(ext.mcu_cycles_32);
+            }
+            let (enc_now, ia_meas, ib_meas_raw, adc_sat, _, _) =
+                ext.plant.sample_sensors_with_raw(&ext.ctrl.spec);
+            let enc_delayed = enc_pipe[*pipe_idx];
+            enc_pipe[*pipe_idx] = enc_now;
+            *pipe_idx = (*pipe_idx + 1) % enc_pipe.len();
+            let duties = ext.ctrl.step_28k57_with_adc_sat(
+                true,
+                enc_delayed,
+                ia_meas,
+                ib_meas_raw,
+                adc_sat,
+                ext.plant.vbus_v,
+                ext.plant.mcu_temp_c,
+                ext.step_total,
+                ext.latest_edge_cycles,
+            );
+            ext.plant
+                .advance_pwm_period(duties, ext.ctrl.pb9_bridge_enabled);
+            ext.mcu_cycles_32 = ext.mcu_cycles_32.wrapping_add(cycles_per_tick);
+        };
+
+        // Command ~1 mm (-0.91 rad) at -4.5 rad/s (~0.202 s)
+        while moved_rad < 0.91 {
+            step_once(&mut ext, &mut enc_pipe, &mut pipe_idx, &mut accum, -4.5);
+            moved_rad += 4.5 * INNER_LOOP_DT_S;
+        }
+
+        // Hold stationary for 1.4 s (40,000 ticks) and measure peak metrics over final 0.5 s
+        let mut peak_iq = 0.0_f32;
+        let mut peak_spd = 0.0_f32;
+        let mut peak_err_um = 0.0_f32;
+        for k in 0..40_000u32 {
+            step_once(&mut ext, &mut enc_pipe, &mut pipe_idx, &mut accum, 0.0);
+            if k >= 40_000 - 14_286 {
+                peak_iq = max_f32(peak_iq, abs_f32(ext.ctrl.iq_fdb_a));
+                peak_spd = max_f32(peak_spd, abs_f32(ext.ctrl.spd_fdb_rad_s));
+                peak_err_um = max_f32(peak_err_um, abs_f32(ext.tracking_error_um()));
+            }
+        }
+        assert_eq!(ext.ctrl.error_bits, 0);
+        assert!(
+            ext.ctrl.zazen_active,
+            "expected zazen active after 1.2s hold (iq={peak_iq:.4}A spd={peak_spd:.3}rad/s err={peak_err_um:.2}um final_iq={:.4}A final_spd={:.3} final_err={:.2}um)",
+            ext.ctrl.iq_fdb_a,
+            ext.ctrl.spd_fdb_rad_s,
+            ext.tracking_error_um()
+        );
+        assert!(peak_iq < 0.10, "bare-rotor peak |iq|={peak_iq:.4}A >= 0.10A");
+        assert!(peak_spd < 1.0, "bare-rotor peak |spd|={peak_spd:.3}rad/s >= 1.0rad/s");
+        assert!(peak_err_um < 5.0, "bare-rotor peak |err|={peak_err_um:.2}um >= 5.0um");
+    }
 }

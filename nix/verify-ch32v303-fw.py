@@ -147,9 +147,9 @@ def audit_disassembly(
             errors.append(
                 f"Default IRQ handler at NMI vector 0x{nmi_vec:08x} must trap instead of mret (got {nmi_insn!r})"
             )
-        if len(mret_addrs) > 2:
+        if len(mret_addrs) > 3:
             errors.append(
-                f"Expected at most 2 mret instructions (EXTI9_5 + TIM1_UP), found {len(mret_addrs)}"
+                f"Expected at most 3 mret instructions (reset + EXTI9_5 + TIM1_UP), found {len(mret_addrs)}"
             )
 
     # Verify reset routine canonicalizes PC to 0x0000_3xxx before any `auipc` instruction

@@ -732,7 +732,7 @@ pub struct FocController {
     stall_hold_timer_s: f32,
     phase_runaway_timer_s: f32,
     last_v_cmd_v: f32,
-    prev_encoder_mech_rad: f32,
+    pub prev_encoder_mech_rad: f32,
     cmd_i_envelope_a: f32,
     encoder_mutation_streak: u8,
     hw_oc_streak: u8,
@@ -1028,11 +1028,17 @@ impl FocController {
             if !vbus_v.is_finite() || vbus_v < self.spec.min_vbus_v {
                 self.warning_bits |= WARN_BIT_UNDERVOLTAGE;
             }
+            self.pos_fdb_unwrapped_rad = mech_wrapped_rad;
+            self.prev_encoder_mech_rad = mech_wrapped_rad;
+            self.spd_fdb_rad_s = 0.0;
             return self.disarm_bridge_outputs();
         }
 
         // Hardware `~EN` (`PB5` active-LOW) rising/falling edge latch & fault disable
         if !pb5_en_low || self.error_bits != 0 {
+            self.pos_fdb_unwrapped_rad = mech_wrapped_rad;
+            self.prev_encoder_mech_rad = mech_wrapped_rad;
+            self.spd_fdb_rad_s = 0.0;
             return self.disarm_bridge_outputs();
         }
 
@@ -1734,6 +1740,10 @@ mod tests {
         assert!(!g.pb9_bridge_enabled);
         assert_eq!(g.step_28k57(true, 0, 0.0, 0.0, 34.0, 35.0, 0, None), NEUTRAL_DUTIES_4PWM);
         assert!(!g.pb9_bridge_enabled);
+        // While disarmed (PB5 high), encoder feedback angle still updates for telemetry (`0x05`/`0x10`)
+        assert_eq!(g.step_28k57(false, 20_687, 0.0, 0.0, 24.5, 35.0, 0, None), NEUTRAL_DUTIES_4PWM);
+        assert_eq!(BoardSpec::mech_rad_to_encoder_15b(g.pos_fdb_unwrapped_rad), 20_687);
+        assert_eq!(g.spd_fdb_rad_s, 0.0);
 
         // Encoder single-tick mutation (`> 0.35 rad` jump for 2 ticks) trips `ERR_BIT_ENCODER_MUTATION`
         let _ = g.step_28k57(true, 100, 0.0, 0.0, 24.5, 35.0, 0, None);

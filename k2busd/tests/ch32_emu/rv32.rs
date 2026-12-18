@@ -49,6 +49,7 @@ pub struct Rv32Cpu {
     pub csr_corecfgr: u32,
     /// QingKe V4F custom CSR `0x804` (interrupt nesting configuration).
     pub csr_intsyscr: u32,
+    pub csr_gintenr_writes: u64,
     pub insn_count: u64,
     pub trap_count: u64,
     pub irq_count: u64,
@@ -68,6 +69,7 @@ impl Rv32Cpu {
             mtval: 0,
             csr_corecfgr: 0,
             csr_intsyscr: 0,
+            csr_gintenr_writes: 0,
             insn_count: 0,
             trap_count: 0,
             irq_count: 0,
@@ -142,7 +144,8 @@ impl Rv32Cpu {
 
     pub fn step<B: MemoryBus>(&mut self, bus: &mut B) -> StepOutcome {
         // Check pending maskable interrupt before instruction fetch.
-        if (self.mstatus & 0x8) != 0 {
+        // QingKe V4F silicon gates global IRQs on both MIE (bit 3) and MPIE (bit 7) via gintenr (0x800).
+        if (self.mstatus & 0x88) == 0x88 {
             if let Some(irq) = bus.take_pending_irq() {
                 self.irq_count += 1;
                 let _ = self.dispatch_vector(bus, irq, true, 0x8000_0000 | irq);
@@ -951,6 +954,7 @@ impl Rv32Cpu {
             0x341 => Some(self.mepc),
             0x342 => Some(self.mcause),
             0x343 => Some(self.mtval),
+            0x800 => Some(self.mstatus & 0x6088),
             0x804 => Some(self.csr_intsyscr),
             0xBC0 => Some(self.csr_corecfgr),
             _ => None,
@@ -967,6 +971,10 @@ impl Rv32Cpu {
             0x341 => self.mepc = val & !1,
             0x342 => self.mcause = val,
             0x343 => self.mtval = val,
+            0x800 => {
+                self.mstatus = (self.mstatus & !0x6088) | (val & 0x6088);
+                self.csr_gintenr_writes += 1;
+            }
             0x804 => self.csr_intsyscr = val,
             0xBC0 => self.csr_corecfgr = val,
             _ => {}

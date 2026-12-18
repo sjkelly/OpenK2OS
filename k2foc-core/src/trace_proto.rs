@@ -10,9 +10,9 @@ pub const TRACE_SUB_STATUS: u8 = 0x01;
 pub const TRACE_SUB_ARM: u8 = 0x02;
 pub const TRACE_SUB_READ_CHUNK: u8 = 0x03;
 
-/// Max samples per `TRACE_SUB_READ_CHUNK` reply (`6 * 8 = 48` sample bytes + `6` header + `4` frame = `58` wire bytes,
-/// strictly `<= 64 B` `nozzle_mcu` `transparent_send` AND `<= 100 B` stock `DMA1_Channel3` peer RX buffer!).
-pub const TRACE_MAX_SAMPLES_PER_CHUNK: usize = 6;
+/// Max samples per `TRACE_SUB_READ_CHUNK` reply (`5 * 8 = 40` sample bytes + `6` header + `4` frame = `50` wire bytes,
+/// strictly `<= 55 B` `nozzle_mcu` `transparent_response` payload cap AND `<= 100 B` stock `DMA1_Channel3` peer RX buffer!).
+pub const TRACE_MAX_SAMPLES_PER_CHUNK: usize = 5;
 pub const TRACE_RING_CAPACITY: usize = 512;
 
 /// Compact CRC-8 (`poly = 0x07`, `init = 0x00`) over `frame[2..len-1]` matching `k2busd::proto::crc8`.
@@ -237,7 +237,7 @@ impl TraceRing512 {
         }
     }
 
-    /// Encode a DMA-safe (`<= 63` wire bytes) chunk reply for `start_index` (`up to 7 samples`).
+    /// Encode a DMA-safe (`<= 55` wire bytes) chunk reply for `start_index` (up to `TRACE_MAX_SAMPLES_PER_CHUNK` = 5 samples).
     pub fn encode_chunk_reply(
         &self,
         addr: u8,
@@ -270,7 +270,7 @@ impl TraceRing512 {
     }
 }
 
-/// Decode a `FUNC_TRACE_RING` chunk frame back into `(start_index, decimation, count, [TraceSample8; 7])`.
+/// Decode a `FUNC_TRACE_RING` chunk frame back into `(start_index, decimation, count, [TraceSample8; 5])`.
 pub fn decode_trace_chunk_frame(
     wire: &[u8],
 ) -> Option<(u16, u8, usize, [TraceSample8; TRACE_MAX_SAMPLES_PER_CHUNK])> {
@@ -328,14 +328,14 @@ mod tests {
                 .encode_chunk_reply(0x81, 0x00, cursor, 7, &mut wire)
                 .expect("encode chunk");
             assert!(
-                wlen <= 63,
-                "chunk wire len {wlen} must fit <= 64B nozzle_mcu transparent_send AND <= 100B DMA1_Channel3"
+                wlen <= 55,
+                "chunk wire len {wlen} must fit <= 55B nozzle_mcu transparent_response payload cap AND <= 100B DMA1_Channel3"
             );
             let (idx, decim, n, samples) =
                 decode_trace_chunk_frame(&wire[..wlen]).expect("decode chunk");
             assert_eq!(idx, cursor);
             assert_eq!(decim, 2);
-            assert!(n >= 1 && n <= 7);
+            assert!(n >= 1 && n <= 5);
             assert_eq!(samples[0].iq_ma, 420);
             recovered += n;
             cursor += n as u16;

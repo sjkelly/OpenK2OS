@@ -32,6 +32,15 @@ pub struct Ch32FocHal {
     pub adc_ia_zero_lsb: f32,
     pub adc_ib_zero_lsb: f32,
     pub adc_offset_cal_ok: bool,
+    pub adc_cal_span_a: u16,
+    pub adc_cal_span_b: u16,
+    pub adc_cal_min_a: u16,
+    pub adc_cal_max_a: u16,
+    pub adc_cal_min_b: u16,
+    pub adc_cal_max_b: u16,
+    pub adc_cal_peak_idx: u16,
+    pub adc_cal_outlier_cnt: u16,
+    pub adc_fault_diag: u16,
     pub motion_dir_inverted: bool,
     pub last_encoder_15b: u16,
     pub cached_vbus_v: f32,
@@ -41,6 +50,7 @@ pub struct Ch32FocHal {
     pub latest_step_edge_cycles: Option<u32>,
     rx_dma_read_idx: u8,
     slow_adc_div: u8,
+    slow_adc_pending: bool,
     pub shunt_probe: ShuntProbeStatus,
     shunt_probe_id_accum: f32,
     pub measured_loop_r_ohm: f32,
@@ -61,6 +71,15 @@ impl Ch32FocHal {
             adc_ia_zero_lsb: 2048.0,
             adc_ib_zero_lsb: 2048.0,
             adc_offset_cal_ok: true,
+            adc_cal_span_a: 0,
+            adc_cal_span_b: 0,
+            adc_cal_min_a: 0,
+            adc_cal_max_a: 0,
+            adc_cal_min_b: 0,
+            adc_cal_max_b: 0,
+            adc_cal_peak_idx: 0,
+            adc_cal_outlier_cnt: 0,
+            adc_fault_diag: 0,
             motion_dir_inverted: false,
             last_encoder_15b: 0,
             cached_vbus_v: 0.0,
@@ -70,6 +89,7 @@ impl Ch32FocHal {
             latest_step_edge_cycles: None,
             rx_dma_read_idx: 0,
             slow_adc_div: 0,
+            slow_adc_pending: false,
             shunt_probe: ShuntProbeStatus::Pending,
             shunt_probe_id_accum: 0.0,
             measured_loop_r_ohm: 0.0,
@@ -88,29 +108,27 @@ impl Ch32FocHal {
         self.init_clocks_144mhz(io);
         self.init_gpios_boot_safe(io);
         self.init_stk_144mhz(io);
-        self.init_dual_adc_and_calibrate_zero(io);
         self.init_spi1_9mhz_mt6826s(io);
         self.init_tim3_step_and_exti8_dir(io);
         self.init_usart3_circular_dma_rs485(io);
+        self.init_tim1_center_4pwm_neutral(io);
+        // Calibrate zero-current ADC offsets AFTER neutral 4-PWM TIM1 outputs are active
+        // (matching stock `0x800bb1c`) while keeping `PB9 = LOW` and `PFIC` disabled!
+        self.init_dual_adc_and_calibrate_zero(io);
 
-        // Wait (bounded) for the initial regular ADC1 (Temp) + ADC2 (Vbus) conversion pair BEFORE
-        // starting `TIM1` (`28.571 kHz` ISR) and `PFIC` interrupts so `cached_vbus_v` never uses a dummy seed!
-        let mut eoc_guard = 4_096u32;
-        while ((io.read_u32(ADC1_BASE + ADC_STATR_OFF) & ADC_STATR_EOC) == 0
-            || (io.read_u32(ADC2_BASE + ADC_STATR_OFF) & ADC_STATR_EOC) == 0)
-            && eoc_guard > 0
-        {
-            eoc_guard -= 1;
-        }
+        // Read initial Vbus (`ADC2->IDATAR1`) & die temp (`ADC1->IDATAR1`) from the final
+        // single-rank slow scan (without relying on `RDATAR` or `SWSTART`), restore single-rank
+        // fast `(Ia, Ib)` muxing, and clear stale `JEOC` and `TIM1` `UIF` flags before arming `PFIC`.
         self.poll_slow_adc_vbus_and_temp(io);
         if let Some(enc) = self.read_mt6826s_15b(io) {
             self.last_encoder_15b = enc;
         }
 
-        // Clear stale injected EOC flags before `TIM1_TRGO` starts firing, then start `TIM1` and wipe/re-arm PFIC.
-        io.write_u32(ADC1_BASE + ADC_STATR_OFF, !ADC_STATR_JEOC);
-        io.write_u32(ADC2_BASE + ADC_STATR_OFF, !ADC_STATR_JEOC);
-        self.init_tim1_center_4pwm_neutral(io);
+        self.select_adc_fast_currents(io);
+        self.slow_adc_pending = false;
+        io.write_u32(ADC1_BASE + ADC_STATR_OFF, 0);
+        io.write_u32(ADC2_BASE + ADC_STATR_OFF, 0);
+        io.write_u32(TIM1_BASE + TIM_INTFR_OFF, 0);
         self.init_pfic_interrupts(io);
 
         // Fail-safe boot guard: keep `0x2000_1EC0 = 0x8567` (`ENTER_DFU`) and arm hardware `IWDG`
@@ -303,132 +321,269 @@ impl Ch32FocHal {
         );
     }
 
+    #[inline(always)]
+    fn select_adc_fast_currents<IO: ChipIo>(&self, io: &mut IO) {
+        io.write_u32(ADC1_BASE + ADC_ISQR_OFF, ADC_ISQR_JL_1_IA);
+        io.write_u32(ADC2_BASE + ADC_ISQR_OFF, ADC_ISQR_JL_1_IB);
+    }
+
+    #[inline(always)]
+    fn select_adc_slow_vbus_temp<IO: ChipIo>(&self, io: &mut IO) {
+        io.write_u32(ADC1_BASE + ADC_ISQR_OFF, ADC_ISQR_JL_1_TEMP);
+        io.write_u32(ADC2_BASE + ADC_ISQR_OFF, ADC_ISQR_JL_1_VBUS);
+    }
+
+    /// Harvest a single-rank `(Temp, Vbus)` scan kicked in the idle half of the previous `TIM1_UP`
+    /// period and immediately restore single-rank fast `(Ia, Ib)` muxing before triggering.
+    #[inline]
+    pub fn finish_pending_slow_adc_if_any<IO: ChipIo>(&mut self, io: &mut IO) {
+        if !self.slow_adc_pending {
+            return;
+        }
+        if (io.read_u32(ADC1_BASE + ADC_STATR_OFF) & ADC_STATR_JEOC) != 0
+            && (io.read_u32(ADC2_BASE + ADC_STATR_OFF) & ADC_STATR_JEOC) != 0
+        {
+            let raw_vbus = (io.read_u32(ADC2_BASE + ADC_IDATAR1_OFF) & 0x0FFF) as u16;
+            let v = BoardSpec::adc_to_vbus_v(raw_vbus);
+            if v.is_finite() && (0.0..=60.0).contains(&v) {
+                self.cached_vbus_v = v;
+            }
+            let raw_temp = (io.read_u32(ADC1_BASE + ADC_IDATAR1_OFF) & 0x0FFF) as u16;
+            self.cached_mcu_temp_c = Self::convert_die_temp_c(raw_temp, io.read_u32(TS_CAL_ADDR));
+        }
+        io.write_u32(ADC1_BASE + ADC_STATR_OFF, 0);
+        io.write_u32(ADC2_BASE + ADC_STATR_OFF, 0);
+        self.select_adc_fast_currents(io);
+        self.slow_adc_pending = false;
+    }
+
+    /// Software-trigger simultaneous Dual Injected Scan on `ADC1` + `ADC2` (matching stock `mot2_022`
+    /// `0x446e`: `ADC1->CTLR2 |= JEXTTRIG | JSWSTART` with `JEXTSEL = 0b111`).
+    #[inline(always)]
+    pub fn trigger_dual_injected_adc<IO: ChipIo>(&self, io: &mut IO) {
+        io.write_u32(ADC1_BASE + ADC_STATR_OFF, 0);
+        io.write_u32(ADC2_BASE + ADC_STATR_OFF, 0);
+        io.write_u32(
+            ADC1_BASE + ADC_CTLR2_OFF,
+            ADC_CTLR2_ADON
+                | ADC_CTLR2_TSVREFE
+                | ADC_CTLR2_EXTSEL_SW
+                | ADC_CTLR2_JEXTSEL_SW
+                | ADC_CTLR2_JEXTTRIG
+                | ADC_CTLR2_JSWSTART,
+        );
+    }
+
     fn init_dual_adc_and_calibrate_zero<IO: ChipIo>(&mut self, io: &mut IO) {
-        // Sample times: IN3 (`Ia`, PA3) & IN2 (`Ib`, PA2) = 28.5 cycles (`0b011`);
-        // IN1 (`Vbus`, PA1) & IN16 (`TempSensor`) = 239.5 cycles (`0b111`).
-        io.write_u32(ADC1_BASE + ADC_SAMPTR2_OFF, 0b011 << (3 * 3));
-        io.write_u32(ADC1_BASE + ADC_SAMPTR1_OFF, 0b111 << (6 * 3)); // ch 16
-        io.write_u32(
-            ADC2_BASE + ADC_SAMPTR2_OFF,
-            (0b111 << (1 * 3)) | (0b011 << (2 * 3)),
-        );
-
-        // Injected 1-conversion sequence (`JL=0` -> `JSQ4` bits 19:15):
-        // ADC1 injected = ch 3 (`PA3` `Ia`), ADC2 injected = ch 2 (`PA2` `Ib`)
-        io.write_u32(ADC1_BASE + ADC_ISQR_OFF, 3u32 << 15);
-        io.write_u32(ADC2_BASE + ADC_ISQR_OFF, 2u32 << 15);
-
-        // Regular 1-conversion sequence (`L=0` -> `SQ1` bits 4:0):
-        // ADC1 regular = ch 16 (`TempSensor`), ADC2 regular = ch 1 (`PA1` `Vbus`)
-        io.write_u32(ADC1_BASE + ADC_RSQR3_OFF, 16);
-        io.write_u32(ADC2_BASE + ADC_RSQR3_OFF, 1);
-
-        io.write_u32(
-            ADC1_BASE + ADC_CTLR1_OFF,
-            ADC_CTLR1_DUALMOD_INJEC_SIMULT,
-        );
-        io.write_u32(ADC2_BASE + ADC_CTLR1_OFF, 0);
+        self.adc_cal_span_a = 0;
+        self.adc_cal_span_b = 0;
+        self.adc_cal_min_a = 0;
+        self.adc_cal_max_a = 0;
+        self.adc_cal_min_b = 0;
+        self.adc_cal_max_b = 0;
+        self.adc_cal_peak_idx = 0;
+        self.adc_cal_outlier_cnt = 0;
+        self.adc_fault_diag = 0;
+        self.slow_adc_pending = false;
 
         // Ensure PB9 stays forced LOW across zero-current midpoint calibration!
         io.write_u32(GPIOB_BASE + GPIO_BCR_OFF, 1 << 9);
 
-        // Power on + self-calibrate ADC1 & ADC2 while PB9 is LOW (zero phase current!)
-        for &base in &[ADC1_BASE, ADC2_BASE] {
-            let extra = if base == ADC1_BASE {
-                ADC_CTLR2_TSVREFE
-            } else {
-                0
-            };
-            io.write_u32(base + ADC_CTLR2_OFF, ADC_CTLR2_ADON | extra);
-            io.delay_cycles(720); // >= 5 us t_STAB @ 144 MHz before RSTCAL
-            io.write_u32(
-                base + ADC_CTLR2_OFF,
-                ADC_CTLR2_ADON | ADC_CTLR2_RSTCAL | extra,
-            );
-            let mut g = 8192u32;
-            while (io.read_u32(base + ADC_CTLR2_OFF) & ADC_CTLR2_RSTCAL) != 0 && g > 0 {
-                g -= 1;
-            }
-            io.write_u32(base + ADC_CTLR2_OFF, ADC_CTLR2_ADON | ADC_CTLR2_CAL | extra);
-            g = 8192;
-            while (io.read_u32(base + ADC_CTLR2_OFF) & ADC_CTLR2_CAL) != 0 && g > 0 {
-                g -= 1;
-            }
+        // Dual Injected Simultaneous single-rank mode (`JL = 0`, 1 conv -> `JSQ4` -> `IDATAR1`):
+        // - Neither `RDATAR` nor regular `SWSTART` is used (avoiding stale `ADC_CAL` `RDATAR` ~2055!).
+        // - Single-rank avoids 2-rank `IDATAR1`/`IDATAR2` contamination and finishes `(Ia, Ib)` in
+        //   `2.28 us` inside the `3.56 us` `MT6826S` SPI burst; `(Temp, Vbus)` uses single-rank
+        //   time-division in the idle half of every 64th `TIM1_UP` period.
+        io.write_u32(ADC1_BASE + ADC_SAMPTR2_OFF, 0b011 << (3 * 3));
+        io.write_u32(ADC1_BASE + ADC_SAMPTR1_OFF, 0b111 << (6 * 3)); // ch 16
+        io.write_u32(ADC1_BASE + ADC_ISQR_OFF, ADC_ISQR_JL_1_IA);
+        io.write_u32(
+            ADC1_BASE + ADC_CTLR1_OFF,
+            ADC_CTLR1_DUALMOD_INJEC_SIMULT | ADC_CTLR1_SCAN,
+        );
+        let adc1_cal_base = ADC_CTLR2_EXTSEL_SW | ADC_CTLR2_JEXTSEL_SW | ADC_CTLR2_ADON;
+        io.write_u32(ADC1_BASE + ADC_CTLR2_OFF, adc1_cal_base);
+        io.delay_cycles(720); // >= 5 us t_STAB @ 144 MHz before RSTCAL
+        io.write_u32(ADC1_BASE + ADC_CTLR2_OFF, adc1_cal_base | ADC_CTLR2_RSTCAL);
+        let mut g = 8192u32;
+        while (io.read_u32(ADC1_BASE + ADC_CTLR2_OFF) & ADC_CTLR2_RSTCAL) != 0 && g > 0 {
+            g -= 1;
+        }
+        io.write_u32(ADC1_BASE + ADC_CTLR2_OFF, adc1_cal_base | ADC_CTLR2_CAL);
+        g = 8192;
+        while (io.read_u32(ADC1_BASE + ADC_CTLR2_OFF) & ADC_CTLR2_CAL) != 0 && g > 0 {
+            g -= 1;
+        }
+        let _ = io.read_u32(ADC1_BASE + ADC_RDATAR_OFF);
+
+        // - ADC2 second: fast single-rank `ch2` (`PA2` `Ib`, 28.5 cyc) -> `IDATAR1`
+        io.write_u32(
+            ADC2_BASE + ADC_SAMPTR2_OFF,
+            (0b111 << (1 * 3)) | (0b011 << (2 * 3)),
+        );
+        io.write_u32(ADC2_BASE + ADC_ISQR_OFF, ADC_ISQR_JL_1_IB);
+        io.write_u32(
+            ADC2_BASE + ADC_CTLR1_OFF,
+            ADC_CTLR1_DUALMOD_INJEC_SIMULT | ADC_CTLR1_SCAN,
+        );
+        let adc2_cal_base = ADC_CTLR2_EXTSEL_SW | ADC_CTLR2_JEXTSEL_SW | ADC_CTLR2_ADON;
+        io.write_u32(ADC2_BASE + ADC_CTLR2_OFF, adc2_cal_base);
+        io.delay_cycles(720);
+        io.write_u32(ADC2_BASE + ADC_CTLR2_OFF, adc2_cal_base | ADC_CTLR2_RSTCAL);
+        g = 8192;
+        while (io.read_u32(ADC2_BASE + ADC_CTLR2_OFF) & ADC_CTLR2_RSTCAL) != 0 && g > 0 {
+            g -= 1;
+        }
+        io.write_u32(ADC2_BASE + ADC_CTLR2_OFF, adc2_cal_base | ADC_CTLR2_CAL);
+        g = 8192;
+        while (io.read_u32(ADC2_BASE + ADC_CTLR2_OFF) & ADC_CTLR2_CAL) != 0 && g > 0 {
+            g -= 1;
+        }
+        let _ = io.read_u32(ADC2_BASE + ADC_RDATAR_OFF);
+
+        // Arm slave ADC2 injected trigger (`JEXTTRIG=1 | JEXTSEL=0b111`, matching stock `mot2_022` `0x49c4`),
+        // then enable ADC1 `TSVREFE` AFTER `CAL` (`0x4a18`) and wait 1.0 ms for TempSensor + op-amps.
+        io.write_u32(
+            ADC2_BASE + ADC_CTLR2_OFF,
+            ADC_CTLR2_ADON | ADC_CTLR2_EXTSEL_SW | ADC_CTLR2_JEXTSEL_SW | ADC_CTLR2_JEXTTRIG,
+        );
+        io.write_u32(
+            ADC1_BASE + ADC_CTLR2_OFF,
+            ADC_CTLR2_ADON
+                | ADC_CTLR2_TSVREFE
+                | ADC_CTLR2_EXTSEL_SW
+                | ADC_CTLR2_JEXTSEL_SW
+                | ADC_CTLR2_JEXTTRIG,
+        );
+        // Wait 20.0 ms for TempSensor + current-sense op-amps to settle with neutral 4-PWM active.
+        for _ in 0..20 {
+            io.delay_cycles(144_000);
         }
 
-        // Measure 256 software-triggered injected pairs for zero-current midpoint offsets
+        self.select_adc_fast_currents(io);
+
+        // 32 warmup single-rank `(Ia, Ib)` scans at exact 28.571 kHz (35 us) cadence, with 5.0 us
+        // quiet delay (> 2.28 us SAR conversion) so APB2 never polls during SAR bit-trials.
+        for _ in 0..32 {
+            self.trigger_dual_injected_adc(io);
+            io.delay_cycles(720);
+            let mut wg = 16_384u32;
+            while ((io.read_u32(ADC1_BASE + ADC_STATR_OFF) & ADC_STATR_JEOC) == 0
+                || (io.read_u32(ADC2_BASE + ADC_STATR_OFF) & ADC_STATR_JEOC) == 0)
+                && wg > 0
+            {
+                wg -= 1;
+            }
+            io.write_u32(ADC1_BASE + ADC_STATR_OFF, 0);
+            io.write_u32(ADC2_BASE + ADC_STATR_OFF, 0);
+            let _ = io.read_u32(ADC1_BASE + ADC_IDATAR1_OFF);
+            let _ = io.read_u32(ADC2_BASE + ADC_IDATAR1_OFF);
+            io.delay_cycles(4_320);
+        }
+
+        // Measure 256 software-triggered single-rank `(Ia, Ib)` pairs at 28.571 kHz (35 us)
+        // matching `on_tim1_up_foc_isr_28k57()` timing and STATR-clear-before-IDATAR1 order.
         let mut sum_a = 0u32;
         let mut sum_b = 0u32;
         let mut min_a = 4095u32;
         let mut max_a = 0u32;
         let mut min_b = 4095u32;
         let mut max_b = 0u32;
+        let mut max_a_idx = 0u32;
+        let mut max_b_idx = 0u32;
+        let mut outliers_a = 0u32;
+        let mut outliers_b = 0u32;
         let mut cal_ok = true;
-        let sw_inj_1 = ADC_CTLR2_ADON
-            | ADC_CTLR2_TSVREFE
-            | ADC_CTLR2_JEXTTRIG
-            | ADC_CTLR2_JEXTSEL_SW
-            | ADC_CTLR2_EXTTRIG
-            | ADC_CTLR2_EXTSEL_SW;
-        io.write_u32(ADC1_BASE + ADC_CTLR2_OFF, sw_inj_1);
-        io.write_u32(
-            ADC2_BASE + ADC_CTLR2_OFF,
-            ADC_CTLR2_ADON | ADC_CTLR2_JEXTTRIG | ADC_CTLR2_JEXTSEL_SW | ADC_CTLR2_EXTTRIG | ADC_CTLR2_EXTSEL_SW,
-        );
-        for _ in 0..256 {
-            io.write_u32(ADC1_BASE + ADC_STATR_OFF, !ADC_STATR_JEOC);
-            io.write_u32(ADC2_BASE + ADC_STATR_OFF, !ADC_STATR_JEOC);
-            io.write_u32(ADC1_BASE + ADC_CTLR2_OFF, sw_inj_1 | ADC_CTLR2_JSWSTART);
-            let mut g = 1024u32;
+        for i in 0..256u32 {
+            self.trigger_dual_injected_adc(io);
+            io.delay_cycles(720);
+            let mut jg = 16_384u32;
             while ((io.read_u32(ADC1_BASE + ADC_STATR_OFF) & ADC_STATR_JEOC) == 0
                 || (io.read_u32(ADC2_BASE + ADC_STATR_OFF) & ADC_STATR_JEOC) == 0)
-                && g > 0
+                && jg > 0
             {
-                g -= 1;
+                jg -= 1;
             }
-            if g == 0 {
+            if jg == 0 {
                 cal_ok = false;
+                if (io.read_u32(ADC1_BASE + ADC_STATR_OFF) & ADC_STATR_JEOC) == 0 {
+                    self.adc_fault_diag |= 1 << 0;
+                }
+                if (io.read_u32(ADC2_BASE + ADC_STATR_OFF) & ADC_STATR_JEOC) == 0 {
+                    self.adc_fault_diag |= 1 << 1;
+                }
             }
+            io.write_u32(ADC1_BASE + ADC_STATR_OFF, 0);
+            io.write_u32(ADC2_BASE + ADC_STATR_OFF, 0);
             let ra = io.read_u32(ADC1_BASE + ADC_IDATAR1_OFF) & 0x0FFF;
             let rb = io.read_u32(ADC2_BASE + ADC_IDATAR1_OFF) & 0x0FFF;
             sum_a += ra;
             sum_b += rb;
             min_a = min_a.min(ra);
-            max_a = max_a.max(ra);
+            if ra >= max_a {
+                max_a = ra;
+                max_a_idx = i;
+            }
             min_b = min_b.min(rb);
-            max_b = max_b.max(rb);
+            if rb >= max_b {
+                max_b = rb;
+                max_b_idx = i;
+            }
+            if !(2000..=2112).contains(&ra) {
+                outliers_a += 1;
+            }
+            if !(2000..=2112).contains(&rb) {
+                outliers_b += 1;
+            }
+            io.delay_cycles(4_320);
         }
         let avg_a = (sum_a as f32) / 256.0;
         let avg_b = (sum_b as f32) / 256.0;
-        // Validate `1.65 V +- 0.12 V` (`2048 +- 148` LSB) and low ripple (`<= 96` LSB peak-to-peak);
-        // never silently clamp a broken `0` / `4095` op-amp rail into `[1800, 2300]`!
-        let bounds_ok = (1900.0..=2196.0).contains(&avg_a)
-            && (1900.0..=2196.0).contains(&avg_b)
-            && (max_a.saturating_sub(min_a) <= 96)
-            && (max_b.saturating_sub(min_b) <= 96);
-        self.adc_offset_cal_ok = cal_ok && bounds_ok;
-        self.adc_ia_zero_lsb = if bounds_ok { avg_a } else { 2048.0 };
-        self.adc_ib_zero_lsb = if bounds_ok { avg_b } else { 2048.0 };
+        let span_a = max_a.saturating_sub(min_a);
+        let span_b = max_b.saturating_sub(min_b);
+        self.adc_cal_min_a = min_a as u16;
+        self.adc_cal_max_a = max_a as u16;
+        self.adc_cal_min_b = min_b as u16;
+        self.adc_cal_max_b = max_b as u16;
+        self.adc_cal_peak_idx = ((max_a_idx as u16) << 8) | (max_b_idx as u16);
+        self.adc_cal_outlier_cnt =
+            ((outliers_a.min(255) as u16) << 8) | (outliers_b.min(255) as u16);
+        self.adc_cal_span_a = span_a.min(u16::MAX as u32) as u16;
+        self.adc_cal_span_b = span_b.min(u16::MAX as u32) as u16;
+        // Validate `1.65 V +- 0.12 V` (`2048 +- 148` LSB) and ripple (`<= 192` LSB peak-to-peak);
+        // keep true measured `(avg_a, avg_b)` for `0x13` diagnostics while faulting `ERR_BIT_ADC_FAULT`.
+        let avg_ok = (1900.0..=2196.0).contains(&avg_a) && (1900.0..=2196.0).contains(&avg_b);
+        if !avg_ok {
+            self.adc_fault_diag |= 1 << 2;
+        }
+        let span_ok = span_a <= 192 && span_b <= 192;
+        if !span_ok {
+            self.adc_fault_diag |= 1 << 3;
+        }
+        self.adc_offset_cal_ok = cal_ok && avg_ok && span_ok;
+        self.adc_ia_zero_lsb = if avg_a.is_finite() {
+            clamp_f32(avg_a, 0.0, 4095.0)
+        } else {
+            2048.0
+        };
+        self.adc_ib_zero_lsb = if avg_b.is_finite() {
+            clamp_f32(avg_b, 0.0, 4095.0)
+        } else {
+            2048.0
+        };
 
-        // Switch master ADC1 injected trigger to hardware `TIM1_TRGO` (`JEXTSEL = 000`) and keep
-        // slave ADC2 on `JEXTSEL_SW` (`JEXTTRIG=0`) so `TIM1_TRGO` never double-triggers slave `ADC2`.
-        io.write_u32(
-            ADC1_BASE + ADC_CTLR2_OFF,
-            ADC_CTLR2_ADON
-                | ADC_CTLR2_TSVREFE
-                | ADC_CTLR2_JEXTTRIG
-                | ADC_CTLR2_EXTTRIG
-                | ADC_CTLR2_EXTSEL_SW
-                | ADC_CTLR2_SWSTART,
-        );
-        io.write_u32(
-            ADC2_BASE + ADC_CTLR2_OFF,
-            ADC_CTLR2_ADON
-                | ADC_CTLR2_JEXTSEL_SW
-                | ADC_CTLR2_EXTTRIG
-                | ADC_CTLR2_EXTSEL_SW
-                | ADC_CTLR2_SWSTART,
-        );
+        // Run one single-rank `(Temp, Vbus)` scan with 16.0 us quiet delay (> 14.0 us slow conv)
+        // and leave `JEOC` set for `poll_slow_adc_vbus_and_temp()` right after calibration.
+        self.select_adc_slow_vbus_temp(io);
+        self.trigger_dual_injected_adc(io);
+        io.delay_cycles(2_304);
+        let mut sg = 16_384u32;
+        while ((io.read_u32(ADC1_BASE + ADC_STATR_OFF) & ADC_STATR_JEOC) == 0
+            || (io.read_u32(ADC2_BASE + ADC_STATR_OFF) & ADC_STATR_JEOC) == 0)
+            && sg > 0
+        {
+            sg -= 1;
+        }
     }
 
     fn init_spi1_9mhz_mt6826s<IO: ChipIo>(&self, io: &mut IO) {
@@ -493,6 +648,9 @@ impl Ch32FocHal {
         io.write_u32(PFIC_BASE + PFIC_IPRR2_OFF, u32::MAX);
         io.write_u32(PFIC_BASE + PFIC_IPRR3_OFF, u32::MAX);
         io.write_u32(PFIC_BASE + PFIC_IPRR4_OFF, u32::MAX);
+
+        // Clear PFIC priority threshold so neither EXTI9_5 (0x00) nor TIM1_UP (0x20) is masked.
+        io.write_u32(PFIC_BASE + PFIC_ITHRESDR_OFF, 0);
 
         // Give `EXTI9_5` (`DIR` edge) highest preemption priority `0x00` (`0` jitter direction flip)
         // and `TIM1_UP` (`28.571 kHz` FOC ISR) priority `0x20`.
@@ -593,18 +751,17 @@ impl Ch32FocHal {
         (self.tim3_step_total, self.latest_step_edge_cycles)
     }
 
-    /// Wait (bounded) for `TIM1_TRGO` dual-injected `ADC1+ADC2` `JEOC` (`2.28 us` conversion,
-    /// already hidden behind the `3.56 us` `MT6826S` `SPI1` read!), clear only `JEOC` (preserving
-    /// regular `EOC` for `Vbus`/`Temp`), and decode physical `(ia_a, ib_a, adc_rail_saturated)`.
+    /// Wait (bounded) for dual-injected simultaneous scan `ADC1+ADC2` `JEOC` (`16.28 us` for 2-rank
+    /// scan, overlapping `SPI1` `MT6826S` read), clear `JEOC`, and decode `(ia_a, ib_a, adc_sat)`.
     ///
     /// Note: Current feedback sign is strictly PCB-fixed (`+1.0`, never `motion_dir_sign`!).
     #[inline]
     pub fn wait_and_read_phase_currents_ab<IO: ChipIo>(
-        &self,
+        &mut self,
         io: &mut IO,
         spec: &BoardSpec,
     ) -> Option<(f32, f32, bool)> {
-        let mut guard = 512u32;
+        let mut guard = 16_384u32;
         while ((io.read_u32(ADC1_BASE + ADC_STATR_OFF) & ADC_STATR_JEOC) == 0
             || (io.read_u32(ADC2_BASE + ADC_STATR_OFF) & ADC_STATR_JEOC) == 0)
             && guard > 0
@@ -612,10 +769,16 @@ impl Ch32FocHal {
             guard -= 1;
         }
         if guard == 0 {
+            if (io.read_u32(ADC1_BASE + ADC_STATR_OFF) & ADC_STATR_JEOC) == 0 {
+                self.adc_fault_diag |= 1 << 4;
+            }
+            if (io.read_u32(ADC2_BASE + ADC_STATR_OFF) & ADC_STATR_JEOC) == 0 {
+                self.adc_fault_diag |= 1 << 5;
+            }
             return None;
         }
-        io.write_u32(ADC1_BASE + ADC_STATR_OFF, !ADC_STATR_JEOC);
-        io.write_u32(ADC2_BASE + ADC_STATR_OFF, !ADC_STATR_JEOC);
+        io.write_u32(ADC1_BASE + ADC_STATR_OFF, 0);
+        io.write_u32(ADC2_BASE + ADC_STATR_OFF, 0);
         let raw_a = (io.read_u32(ADC1_BASE + ADC_IDATAR1_OFF) & 0x0FFF) as u16;
         let raw_b = (io.read_u32(ADC2_BASE + ADC_IDATAR1_OFF) & 0x0FFF) as u16;
         let adc_sat = !(25..4072).contains(&raw_a) || !(25..4072).contains(&raw_b);
@@ -634,38 +797,32 @@ impl Ch32FocHal {
         (ia, ib)
     }
 
-    /// Non-blocking `446 Hz` background regular-channel read of `PA1` `Vbus` and `IN16` `TS_CAL` die temp.
+    /// Update cached `PA1` `Vbus` (`ADC2->IDATAR2`) and `IN16` die temp (`ADC1->IDATAR2`).
+    #[inline]
+    pub fn read_vbus_and_temp_from_idatar2<IO: ChipIo>(&mut self, io: &IO) {
+        let raw_vbus = (io.read_u32(ADC2_BASE + ADC_IDATAR2_OFF) & 0x0FFF) as u16;
+        let v = BoardSpec::adc_to_vbus_v(raw_vbus);
+        if v.is_finite() && (0.0..=60.0).contains(&v) {
+            self.cached_vbus_v = v;
+        }
+        let raw_temp = (io.read_u32(ADC1_BASE + ADC_IDATAR2_OFF) & 0x0FFF) as u16;
+        self.cached_mcu_temp_c = Self::convert_die_temp_c(raw_temp, io.read_u32(TS_CAL_ADDR));
+    }
+
+    /// Non-blocking single-rank slow-ADC read of `PA1` `Vbus` (`ADC2->IDATAR1`) and `IN16` die temp
+    /// (`ADC1->IDATAR1`), gated strictly on `JEOC` so boot UVLO stays `0.0 V` if ADC never ran.
     pub fn poll_slow_adc_vbus_and_temp<IO: ChipIo>(&mut self, io: &mut IO) {
-        if (io.read_u32(ADC2_BASE + ADC_STATR_OFF) & ADC_STATR_EOC) != 0 {
-            let raw_vbus = (io.read_u32(ADC2_BASE + ADC_RDATAR_OFF) & 0x0FFF) as u16;
+        if (io.read_u32(ADC2_BASE + ADC_STATR_OFF) & ADC_STATR_JEOC) != 0 {
+            let raw_vbus = (io.read_u32(ADC2_BASE + ADC_IDATAR1_OFF) & 0x0FFF) as u16;
             let v = BoardSpec::adc_to_vbus_v(raw_vbus);
             if v.is_finite() && (0.0..=60.0).contains(&v) {
                 self.cached_vbus_v = v;
             }
         }
-        if (io.read_u32(ADC1_BASE + ADC_STATR_OFF) & ADC_STATR_EOC) != 0 {
-            let raw_temp = (io.read_u32(ADC1_BASE + ADC_RDATAR_OFF) & 0x0FFF) as u16;
+        if (io.read_u32(ADC1_BASE + ADC_STATR_OFF) & ADC_STATR_JEOC) != 0 {
+            let raw_temp = (io.read_u32(ADC1_BASE + ADC_IDATAR1_OFF) & 0x0FFF) as u16;
             self.cached_mcu_temp_c = Self::convert_die_temp_c(raw_temp, io.read_u32(TS_CAL_ADDR));
         }
-
-        // Re-trigger next regular conversion pair without blocking
-        io.write_u32(
-            ADC1_BASE + ADC_CTLR2_OFF,
-            ADC_CTLR2_ADON
-                | ADC_CTLR2_TSVREFE
-                | ADC_CTLR2_JEXTTRIG
-                | ADC_CTLR2_EXTTRIG
-                | ADC_CTLR2_EXTSEL_SW
-                | ADC_CTLR2_SWSTART,
-        );
-        io.write_u32(
-            ADC2_BASE + ADC_CTLR2_OFF,
-            ADC_CTLR2_ADON
-                | ADC_CTLR2_JEXTSEL_SW
-                | ADC_CTLR2_EXTTRIG
-                | ADC_CTLR2_EXTSEL_SW
-                | ADC_CTLR2_SWSTART,
-        );
     }
 
     #[inline]
@@ -681,12 +838,15 @@ impl Ch32FocHal {
         clamp_f32(t0_c + (v25_mv - vsense_mv) / 4.3, -40.0, 150.0)
     }
 
-    /// Tick periodic slow-ADC + LED heartbeat inside the `28.571 kHz` ISR (`0` blocking loops).
+    /// Tick periodic slow-ADC (`Temp`, `Vbus` single-rank kick in idle half of period) + LED
+    /// heartbeat inside the `28.571 kHz` ISR (`0` blocking loops).
     #[inline]
-    pub fn tick_aux_28k57<IO: ChipIo>(&mut self, io: &mut IO, faulted: bool) {
+    pub fn tick_aux_28k57<IO: ChipIo>(&mut self, io: &mut IO, faulted: bool, adc_valid: bool) {
         self.slow_adc_div = self.slow_adc_div.wrapping_add(1);
-        if (self.slow_adc_div & 0x3F) == 0 {
-            self.poll_slow_adc_vbus_and_temp(io);
+        if (self.slow_adc_div & 0x3F) == 0 && adc_valid {
+            self.select_adc_slow_vbus_temp(io);
+            self.trigger_dual_injected_adc(io);
+            self.slow_adc_pending = true;
         }
         self.heartbeat_div = self.heartbeat_div.wrapping_add(1);
         let blink_mask = if faulted { 0x0FFF } else { 0x3FFF };
@@ -1030,11 +1190,35 @@ mod tests {
         let mut hal2 = Ch32FocHal::new();
         hal2.init_hardware(&mut io2, 1.0);
         assert!(hal2.adc_offset_cal_ok);
+        assert_eq!(io2.adc1_isqr, ADC_ISQR_JL_1_IA);
+        assert_eq!(io2.adc2_isqr, ADC_ISQR_JL_1_IB);
+        // Verify single-rank `(Temp, Vbus)` refresh across 64+ ISR ticks via `tick_aux_28k57` +
+        // `finish_pending_slow_adc_if_any`, restoring fast `(Ia, Ib)` muxing afterwards.
+        io2.adc1_idatar2 = 1600; // hotter die temp (~45 C)
+        io2.adc2_idatar2 = 2650; // ~23.98 V Vbus
+        let init_vbus = hal2.cached_vbus_v;
+        let init_temp = hal2.cached_mcu_temp_c;
+        for _ in 0..65 {
+            hal2.finish_pending_slow_adc_if_any(&mut io2);
+            hal2.tick_aux_28k57(&mut io2, false, true);
+        }
+        assert!(
+            (hal2.cached_vbus_v - init_vbus).abs() > 0.3,
+            "Vbus should refresh via single-rank slow scan: {init_vbus} -> {}",
+            hal2.cached_vbus_v
+        );
+        assert!(
+            (hal2.cached_mcu_temp_c - init_temp).abs() > 3.0,
+            "Temp should refresh via single-rank slow scan: {init_temp} -> {}",
+            hal2.cached_mcu_temp_c
+        );
+        assert_eq!(io2.adc1_isqr, ADC_ISQR_JL_1_IA);
+        assert_eq!(io2.adc2_isqr, ADC_ISQR_JL_1_IB);
         for _ in 0..33_000 {
-            hal2.tick_aux_28k57(&mut io2, false);
+            hal2.tick_aux_28k57(&mut io2, false, true);
         }
         for _ in 0..9_000 {
-            hal2.tick_aux_28k57(&mut io2, true);
+            hal2.tick_aux_28k57(&mut io2, true, true);
         }
 
         // `022` `1.00 V` probe with wrong `50 mOhm` current (`2.5x` too high -> `ERR_BIT_SHUNT_MISMATCH`)

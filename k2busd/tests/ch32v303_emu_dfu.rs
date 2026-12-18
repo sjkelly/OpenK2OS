@@ -146,25 +146,26 @@ fn rv32_core_rvc_mul_fpu_and_mode3_irq_self_test() {
     bus.write_u32(0x10E, 0xD005_7553).unwrap();
     bus.write_u32(0x112, 0x00A5_7553).unwrap();
     bus.write_u32(0x116, 0xE005_06D3).unwrap();
-    // c.li a4, 7 (0x471d) ; csrsi mstatus, 0x8 (0x30046073)
+    // c.li a4, 7 (0x471d) ; addi t0, x0, 0x88 (0x08800293) ; csrw gintenr(0x800), t0 (0x80029073)
     bus.write_u16(0x11A, 0x471D).unwrap();
-    bus.write_u32(0x11C, 0x3004_6073).unwrap();
-    // illegal instruction 0x0000 at 0x120
-    bus.write_u16(0x120, 0x0000).unwrap();
+    bus.write_u32(0x11C, 0x0880_0293).unwrap();
+    bus.write_u32(0x120, 0x8002_9073).unwrap();
+    // illegal instruction 0x0000 at 0x124
+    bus.write_u16(0x124, 0x0000).unwrap();
 
     // IRQ #41 handler at 0x400: addi a5, x0, 41 (0x02900793) ; mret (0x30200073)
     bus.write_u32(0x400, 0x0290_0793).unwrap();
     bus.write_u32(0x404, 0x3020_0073).unwrap();
 
     cpu.x[2] = 0x1000;
-    for _ in 0..9 {
+    for _ in 0..10 {
         assert_eq!(cpu.step(&mut bus), StepOutcome::Ok);
     }
     assert_eq!(cpu.x[2], 0xFF0);
     assert_eq!(cpu.x[12], u32::MAX);
     assert_eq!(f32::from_bits(cpu.x[13]), 24.0);
     assert_eq!(cpu.x[14], 7);
-    assert_ne!(cpu.mstatus & 0x8, 0);
+    assert_eq!(cpu.mstatus & 0x88, 0x88);
 
     // Take Mode-3 IRQ #41
     bus.irq = Some(41);
@@ -173,13 +174,13 @@ fn rv32_core_rvc_mul_fpu_and_mode3_irq_self_test() {
     assert_eq!(cpu.step(&mut bus), StepOutcome::Ok);
     assert_eq!(cpu.step(&mut bus), StepOutcome::Ok);
     assert_eq!(cpu.x[15], 41);
-    assert_eq!(cpu.pc, 0x120);
+    assert_eq!(cpu.pc, 0x124);
 
     // Trigger Mode-3 trap #3 on 0x0000 unimp
     match cpu.step(&mut bus) {
         StepOutcome::TrapTaken { cause, pc, .. } => {
             assert_eq!(cause, CAUSE_ILLEGAL_INSN);
-            assert_eq!(pc, 0x120);
+            assert_eq!(pc, 0x124);
             assert_eq!(cpu.pc, 0x300);
         }
         other => panic!("expected TrapTaken, got {other:?}"),
