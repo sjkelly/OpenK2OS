@@ -640,6 +640,21 @@ def run_suite(args: argparse.Namespace) -> int:
                 assert_eq("Auto-seeded webcam count", len(cams), 1)
                 assert_eq("Auto-seeded webcam name", cams[0]["name"], "K2 Chamber")
                 assert_eq("Auto-seeded webcam URL", cams[0]["stream_url"], "/webcam/")
+                # Verify native pure-Rust server.helix.* endpoints
+                assert_in("helix_print component listed", "helix_print", data.get("components", []))
+                hst_st, hst_body = wait_http(f"http://127.0.0.1:{moonraker_port}/server/helix/status", timeout=5.0)
+                assert_eq("server.helix.status HTTP 200", hst_st, 200)
+                hst = json.loads(hst_body)["result"]
+                assert_eq("helix status enabled", hst["enabled"], True)
+                assert_eq("helix status api", hst["api"], 2)
+                for feat_name in ("file_analysis", "server_edits", "storage", "event_journal"):
+                    assert_eq(f"helix feature {feat_name} available", hst["features"][feat_name]["available"], True)
+                hstor_st, hstor_body = wait_http(f"http://127.0.0.1:{moonraker_port}/server/helix/storage", timeout=5.0)
+                assert_eq("server.helix.storage HTTP 200", hstor_st, 200)
+                assert_eq("helix storage floor", json.loads(hstor_body)["result"]["floor"], 100 * 1024 * 1024)
+                hj_st, hj_body = wait_http(f"http://127.0.0.1:{moonraker_port}/server/helix/journal", timeout=5.0)
+                assert_eq("server.helix.journal HTTP 200", hj_st, 200)
+                assert_eq("helix journal enabled", json.loads(hj_body)["result"]["enabled"], True)
 
             check("k2raker Moonraker API 1.4.0 (:7126 + :4409 + :4408) + native K2 Chamber webcam", t_moonraker_api)
 
@@ -922,11 +937,16 @@ def run_suite(args: argparse.Namespace) -> int:
                     "/lib/libpthread.so.0 /lib/libstdc++.so.6 /lib/libgcc_s.so.1; do "
                     "test -r \"$f\" || exit 1; done && echo HELIX_ABI_OK && "
                     "/opt/helixscreen/bin/helix-screen --version 2>&1 | head -n 1 && "
+                    "/opt/helixscreen/bin/helix-splash --version 2>&1 | head -n 1 && "
+                    "[ \"$(stat -Lc '%d:%i' /opt/helixscreen/bin/helix-splash)\" = \"$(stat -c '%d:%i' /opt/k2-openklipper/k2bin/k2bin)\" ] && "
+                    "echo SPLASH_INODE_OK && "
                     "/usr/bin/get_sn_mac.sh model && /usr/bin/get_sn_mac.sh mac"
                 )
                 assert_eq("Helix ABI check rc", rc, 0)
                 assert_in("Helix libs present", "HELIX_ABI_OK", out)
                 assert_in("Bundled /opt/helixscreen executes on ARMv7", "helix-screen 1.1.2", out)
+                assert_in("Pure-Rust k2splash executes as helix-splash", "k2splash", out)
+                assert_in("helix-splash shares k2bin inode", "SPLASH_INODE_OK", out)
                 assert_in("get_sn_mac model", "F008", out)
                 assert_in("get_sn_mac mac", "AABBCC112233", out)
 

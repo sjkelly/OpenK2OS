@@ -276,6 +276,9 @@ pkgs.stdenvNoCC.mkDerivation {
     chmod -R u+w "$ROOT/opt/k2-openklipper"
     cp -a "${helixscreen}" "$ROOT/opt/helixscreen"
     chmod -R u+w "$ROOT/opt/helixscreen"
+    # Replace C++ helix-splash with pure-Rust k2splash applet in single-inode k2bin
+    ln -sfn /opt/k2-openklipper/k2bin/k2bin "$ROOT/opt/helixscreen/bin/helix-splash"
+    ln -sfn /opt/k2-openklipper/k2bin/k2bin "$ROOT/usr/bin/k2splash"
     # helix_print is implemented natively inside pure-Rust k2raker; drop legacy Python plugin dir.
     rm -rf "$ROOT/opt/helixscreen/moonraker-plugin"
     # Preserve epoch @1 on HelixScreen ui_xml so theme_token_scan's racy-stat guard

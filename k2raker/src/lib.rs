@@ -17,6 +17,7 @@ pub mod config;
 pub mod data_store;
 pub mod database;
 pub mod files;
+pub mod helix;
 pub mod history;
 pub mod http;
 pub mod klippy;

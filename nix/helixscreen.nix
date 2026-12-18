@@ -1,6 +1,7 @@
 { pkgs
 , hooksFile ? ../os/etc/helixscreen/hooks-k2-openklipper.sh
 , printerDbFile ? ../os/etc/helixscreen/k2_openklipper.json
+, keepLocales ? []
 }:
 
 let
@@ -54,9 +55,13 @@ let
       patchShebangs scripts lib
       substituteInPlace Makefile \
         --replace-fail "SHELL := /bin/bash" "SHELL := ${pkgs.bash}/bin/bash"
-      # Skip helix-watchdog (25 objects; s6-supervise manages lifecycle) and bluetooth-plugin
+      # Build only helix-screen (k2splash replaces helix-splash; s6 replaces helix-watchdog)
       substituteInPlace mk/rules.mk \
-        --replace-fail 'splash watchdog $(TARGET) strip $(EGL_RUNG_GOALS) $(IMPLIB_GOALS) bluetooth-plugin' 'splash $(TARGET)'
+        --replace-fail 'splash watchdog $(TARGET) strip $(EGL_RUNG_GOALS) $(IMPLIB_GOALS) bluetooth-plugin' '$(TARGET)'
+      # Firmware (k2raker) natively implements HelixPrint; suppress install.sh probe warnings
+      substituteInPlace src/system/helix_plugin_installer.cpp \
+        --replace-fail 'bool HelixPluginInstaller::firmware_owns_plugin() const {' 'bool HelixPluginInstaller::firmware_owns_plugin() const { return true;' \
+        --replace-fail 'spdlog::warn("[PluginInstaller] install.sh not found below exe dir {}", exe_dir);' 'spdlog::debug("[PluginInstaller] install.sh not found below exe dir {}", exe_dir);'
       # Fix upstream v1.1.2 !HELIX_HAS_TIMELAPSE_VIEWER stub block missing helix:: namespace & vtable slot
       substituteInPlace src/ui/ui_overlay_timelapse_videos.cpp \
         --replace-fail 'void init_global_timelapse_videos(IMoonrakerAPI* api)' 'void init_global_timelapse_videos(helix::IMoonrakerAPI* api)' \
@@ -78,7 +83,7 @@ let
 
       make -j"$JOBS" \
         NPROC="$JOBS" \
-        OPT=2 \
+        OPT=s \
         DBGLEVEL=0 \
         DEPFLAGS="" \
         "emit-compile-command=" \
@@ -111,14 +116,14 @@ let
         RANLIB="${crossPrefix}ranlib" \
         STRIP="${crossPrefix}strip" \
         LD="${crossPrefix}ld" \
-        TARGET_CFLAGS="-march=armv7-a -mtune=cortex-a7 -mfpu=neon-vfpv4 -mfloat-abi=hard -O2 -ffunction-sections -fdata-sections -fno-omit-frame-pointer -funwind-tables -fmerge-all-constants -fno-ident -Wno-psabi -w -DHELIX_RELEASE_BUILD -DHELIX_PLATFORM_K2" \
-        TARGET_LDFLAGS="-Wl,--gc-sections -Wl,-O2 -Wl,--as-needed -Wl,--dynamic-linker=/lib/ld-linux-armhf.so.3 -Wl,-rpath,/lib" \
+        TARGET_CFLAGS="-march=armv7-a -mtune=cortex-a7 -mfpu=neon-vfpv4 -mfloat-abi=hard -Os -ffunction-sections -fdata-sections -fmerge-all-constants -fno-ident -Wno-psabi -w -DHELIX_RELEASE_BUILD -DHELIX_PLATFORM_K2" \
+        TARGET_LDFLAGS="-Wl,--gc-sections -Wl,-O2 -Wl,--as-needed -Os -Wl,--dynamic-linker=/lib/ld-linux-armhf.so.3 -Wl,-rpath,/lib" \
         all
 
-      "${crossPrefix}strip" --strip-unneeded build/k2/bin/helix-screen build/k2/bin/helix-splash
+      "${crossPrefix}strip" --strip-unneeded build/k2/bin/helix-screen
 
       # Verify ARMv7 ELF32 ABI and ensure only base K2OS /lib shared libraries are required
-      python3 - build/k2/bin/helix-screen build/k2/bin/helix-splash <<'PY'
+      python3 - build/k2/bin/helix-screen <<'PY'
       import re, subprocess, sys
       allowed = {
           "libc.so.6",
@@ -149,7 +154,7 @@ let
     installPhase = ''
       runHook preInstall
       mkdir -p "$out/bin" "$out/translations"
-      for b in helix-screen helix-splash; do
+      for b in helix-screen; do
         install -Dm755 "build/k2/bin/$b" "$out/bin/$b"
       done
       if [ -d ui_xml/translations ]; then
@@ -207,7 +212,7 @@ pkgs.stdenvNoCC.mkDerivation {
     runHook preInstall
     mkdir -p "$out/bin" "$out/assets" "$out/config.ro/printer_database.d" "$out/platform"
 
-    for b in helix-screen helix-splash; do
+    for b in helix-screen; do
       install -Dm755 "${helixscreenBins}/bin/$b" "$out/bin/$b"
     done
 
@@ -219,6 +224,14 @@ pkgs.stdenvNoCC.mkDerivation {
       cp -r "${helixscreenBins}/translations/." "$out/ui_xml/translations/"
       chmod -R u+w "$out/ui_xml/translations"
     fi
+    # Prune translation packs unless explicitly listed in keepLocales (built-in English stays intact).
+    for xml_lang in "$out/ui_xml/translations"/*.xml; do
+      [ -f "$xml_lang" ] || continue
+      case " ${pkgs.lib.concatStringsSep " " keepLocales} " in
+        *" $(basename "$xml_lang" .xml) "*) ;;
+        *) rm -f "$xml_lang" ;;
+      esac
+    done
     rm -rf \
       "$out/ui_xml/glyphs_panel.xml" \
       "$out/ui_xml/micro" \
@@ -294,12 +307,6 @@ pkgs.stdenvNoCC.mkDerivation {
     ln -s /run/helixscreen/config "$out/config"
 
     install -Dm755 "${hooksFile}" "$out/platform/hooks.sh"
-    # Minimal stub for HelixPluginInstaller::bundled_plugin_version() path probe
-    # so /tmp/helixscreen.log stays 0-byte clean with zero missing-install.sh warnings.
-    mkdir -p "$out/moonraker-plugin"
-    printf '#!/bin/sh\nexit 0\n' > "$out/moonraker-plugin/install.sh"
-    chmod 755 "$out/moonraker-plugin/install.sh"
-    printf 'PLUGIN_VERSION = "%s"\n' "${version}" > "$out/moonraker-plugin/helix_print.py"
 
     printf '{"project_name":"helixscreen","project_owner":"prestonbrown","version":"v%s","asset_name":"helixscreen-k2.zip","source_built":true}\n' "${version}" \
       > "$out/release_info.json"

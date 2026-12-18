@@ -12,6 +12,7 @@ use crate::config::MoonrakerConfig;
 use crate::data_store::DataStore;
 use crate::database::Database;
 use crate::files::{FileManager, FileManagerOptions};
+use crate::helix::HelixPrintManager;
 use crate::history::{HistoryManager, JobQueueManager};
 use crate::http::{
     parse_query_pairs, percent_decode, HttpApp, HttpRestResponse, RequestAuth, UploadRequest,
@@ -53,6 +54,7 @@ pub const SERVER_COMPONENTS: &[&str] = &[
     "webcam",
     "webcams",
     "job_queue",
+    "helix_print",
 ];
 
 /// Runtime construction options for [`AppRouter`].
@@ -140,6 +142,7 @@ pub struct AppRouter {
     pub history: HistoryManager,
     pub job_queue: JobQueueManager,
     pub files: FileManager,
+    pub helix: Arc<HelixPrintManager>,
     pub webcams: WebcamManager,
     pub klippy: Arc<KlippyBridge>,
     pub machine: Arc<MachineManager>,
@@ -199,16 +202,31 @@ impl AppRouter {
         files.attach_history(&history);
         job_queue.set_file_exists_checker(files.make_file_exists_fn());
 
-        // Tee Klippy shutdown/disconnect events into `HistoryManager` before WS broadcast
+        // Tee Klippy shutdown/disconnect events into `HistoryManager` & `HelixPrintManager` before WS broadcast
+        let helix_slot: Arc<std::sync::RwLock<Option<Arc<HelixPrintManager>>>> =
+            Arc::new(std::sync::RwLock::new(None));
         let ws_notify_for_klippy = Arc::clone(&notify);
         let hist_for_klippy = history.clone();
+        let helix_for_klippy = Arc::clone(&helix_slot);
         let klippy_notify: NotifyFn = Arc::new(move |method: &str, params: Value| {
             if method == "notify_klippy_shutdown" {
                 hist_for_klippy.on_klippy_shutdown();
             } else if method == "notify_klippy_disconnected" {
                 hist_for_klippy.on_klippy_disconnect();
             }
+            if let Some(ref hx) = *helix_for_klippy.read().unwrap() {
+                hx.on_klippy_lifecycle(method);
+            }
             ws_notify_for_klippy(method, params);
+        });
+
+        let hist_ps_hook = history.make_print_stats_hook();
+        let helix_for_ps = Arc::clone(&helix_slot);
+        let combined_ps_hook: PrintStatsHook = Arc::new(move |ps: &Value| {
+            hist_ps_hook(ps);
+            if let Some(ref hx) = *helix_for_ps.read().unwrap() {
+                hx.on_print_stats_update(ps);
+            }
         });
 
         let db_for_lanes = db.clone();
@@ -245,7 +263,7 @@ impl AppRouter {
                 Arc::clone(&data_store),
                 klippy_notify,
                 client_notify,
-                Some(history.make_print_stats_hook()),
+                Some(combined_ps_hook),
                 Some(lanes_hook),
             )
         } else {
@@ -254,10 +272,19 @@ impl AppRouter {
                 Arc::clone(&data_store),
                 klippy_notify,
                 client_notify,
-                Some(history.make_print_stats_hook()),
+                Some(combined_ps_hook),
                 Some(lanes_hook),
             )
         };
+
+        let helix = HelixPrintManager::new(
+            &opts.data_path,
+            files.clone(),
+            history.clone(),
+            Arc::clone(&klippy),
+            db.clone(),
+        );
+        *helix_slot.write().unwrap() = Some(Arc::clone(&helix));
 
         // Remove per-client Klippy status subscriptions automatically on WS disconnect
         let klippy_for_disc = Arc::clone(&klippy);
@@ -339,6 +366,7 @@ impl AppRouter {
             history,
             job_queue,
             files,
+            helix,
             webcams,
             klippy,
             machine,
@@ -430,6 +458,16 @@ impl AppRouter {
             "server.logs.rollover" | "server.files.rollover_logs" => {
                 self.files.rollover_logs(params)
             }
+
+            // --- HelixPrint (`server.helix.*`) ---
+            "server.helix.status" => Ok(self.helix.status()),
+            "server.helix.3mf_conversions" => Ok(self.helix.conversions_3mf()),
+            "server.helix.analysis" => self.helix.analysis(params),
+            "server.helix.print_modified" => self.helix.print_modified(params),
+            "server.helix.print_edited" => self.helix.print_edited(params),
+            "server.helix.storage" => self.helix.storage(),
+            "server.helix.storage_cleanup" => self.helix.storage_cleanup(params),
+            "server.helix.journal" => Ok(self.helix.journal(params)),
 
             // --- Klippy / Printer ---
             "printer.info" => self.klippy.printer_info(),
@@ -935,6 +973,8 @@ impl WsDispatcher for AppRouter {
             "\"server.history.totals\"",
             "\"server.job_queue.status\"",
             "\"server.announcements.",
+            "\"server.helix.status\"",
+            "\"server.helix.journal\"",
             "\"machine.proc_stats\"",
             "\"machine.update.status\"",
             "\"machine.device_power.",
@@ -1009,6 +1049,7 @@ impl HttpApp for AppRouter {
             history: self.history.clone(),
             job_queue: self.job_queue.clone(),
             files: self.files.clone(),
+            helix: Arc::clone(&self.helix),
             webcams: self.webcams.clone(),
             klippy: Arc::clone(&self.klippy),
             machine: Arc::clone(&self.machine),
@@ -1160,6 +1201,7 @@ struct WsRouterProxy {
     history: HistoryManager,
     job_queue: JobQueueManager,
     files: FileManager,
+    helix: Arc<HelixPrintManager>,
     webcams: WebcamManager,
     klippy: Arc<KlippyBridge>,
     machine: Arc<MachineManager>,
@@ -1182,6 +1224,7 @@ impl WsRouterProxy {
             history: self.history.clone(),
             job_queue: self.job_queue.clone(),
             files: self.files.clone(),
+            helix: Arc::clone(&self.helix),
             webcams: self.webcams.clone(),
             klippy: Arc::clone(&self.klippy),
             machine: Arc::clone(&self.machine),
@@ -1296,6 +1339,16 @@ pub fn map_rest_route_to_rpc(http_method: &str, path: &str) -> RpcResult<String>
         ("GET", "/server/announcements/feeds") => "server.announcements.feeds",
         ("POST", "/server/announcements/feed") => "server.announcements.post_feed",
         ("DELETE", "/server/announcements/feed") => "server.announcements.delete_feed",
+
+        // HelixPrint
+        ("GET", "/server/helix/status") => "server.helix.status",
+        ("GET", "/server/helix/3mf_conversions") => "server.helix.3mf_conversions",
+        ("GET", "/server/helix/analysis") => "server.helix.analysis",
+        ("POST", "/server/helix/print_modified") => "server.helix.print_modified",
+        ("POST", "/server/helix/print_edited") => "server.helix.print_edited",
+        ("GET", "/server/helix/storage") => "server.helix.storage",
+        ("POST", "/server/helix/storage_cleanup") => "server.helix.storage_cleanup",
+        ("GET", "/server/helix/journal") => "server.helix.journal",
 
         // Machine
         ("GET", "/machine/system_info") => "machine.system_info",

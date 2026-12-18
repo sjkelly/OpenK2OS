@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
 use serde::{Deserialize, Serialize};
+use rustc_hash::FxHashMap;
 use serde_json::{json, Map, Value};
 
 use crate::database::Database;
@@ -227,6 +228,7 @@ struct HistoryInner {
     current_job_id: Option<u64>,
     last_stats: PrintStatsSnapshot,
     job_user: String,
+    filename_aliases: FxHashMap<String, String>,
 }
 
 /// Thread-safe `server.history.*` manager.
@@ -291,6 +293,7 @@ impl HistoryManager {
                 ..Default::default()
             },
             job_user: "No User".to_string(),
+            filename_aliases: FxHashMap::default(),
         };
 
         let mgr = Self {
@@ -334,6 +337,29 @@ impl HistoryManager {
         }
     }
 
+    pub fn register_filename_alias(&self, print_path: String, original_name: String) {
+        let key = print_path.trim_start_matches('/').to_string();
+        self.inner
+            .lock()
+            .unwrap()
+            .filename_aliases
+            .insert(key, original_name);
+    }
+
+    pub fn unregister_filename_alias(&self, print_path: &str) {
+        let key = print_path.trim_start_matches('/');
+        self.inner.lock().unwrap().filename_aliases.remove(key);
+    }
+
+    fn resolve_alias_locked(guard: &HistoryInner, raw_filename: &str) -> String {
+        let key = raw_filename.trim_start_matches('/');
+        guard
+            .filename_aliases
+            .get(key)
+            .cloned()
+            .unwrap_or_else(|| raw_filename.to_string())
+    }
+
     /// Build a `PrintStatsHook` closure suitable for `KlippyBridge::new` / `set_print_stats_hook`.
     pub fn make_print_stats_hook(&self) -> PrintStatsHook {
         let this = self.clone();
@@ -370,9 +396,11 @@ impl HistoryManager {
             let cur = guard.last_stats.clone();
 
             // Keep in-memory progress counters fresh during an active job (ZERO disk I/O).
+            let cur_display_name = Self::resolve_alias_locked(&guard, &cur.filename);
             if let Some(cur_id) = guard.current_job_id {
                 if let Some(job) = guard.jobs.get_mut(&cur_id) {
-                    if cur.filename == job.filename && cur.total_duration >= job.total_duration {
+                    if cur_display_name == job.filename && cur.total_duration >= job.total_duration
+                    {
                         job.total_duration = cur.total_duration;
                         job.print_duration = cur.print_duration;
                         job.filament_used = cur.filament_used;
@@ -386,7 +414,7 @@ impl HistoryManager {
                 && guard
                     .current_job_id
                     .and_then(|id| guard.jobs.get(&id))
-                    .is_some_and(|j| j.filename != cur.filename);
+                    .is_some_and(|j| j.filename != cur_display_name);
 
             if state_changed || file_switched_mid_print {
                 match cur.state.as_str() {
@@ -518,13 +546,14 @@ impl HistoryManager {
         let job_id = format!("{num_id:06X}");
         let now = unix_now_f64();
 
-        let metadata = self.grab_cleaned_metadata(&stats.filename);
-        self.stamp_metadata_job(&stats.filename, now, &job_id);
+        let display_name = Self::resolve_alias_locked(guard, &stats.filename);
+        let metadata = self.grab_cleaned_metadata(&display_name);
+        self.stamp_metadata_job(&display_name, now, &job_id);
 
         let job = HistoryJob {
             job_id,
             user: guard.job_user.clone(),
-            filename: stats.filename.clone(),
+            filename: display_name,
             status: "in_progress".to_string(),
             start_time: now,
             end_time: None,
@@ -554,9 +583,10 @@ impl HistoryManager {
             self.grab_cleaned_metadata(&existing_fname)
         };
 
+        let stats_display_name = Self::resolve_alias_locked(guard, &stats.filename);
         let finished_job = {
             let job = guard.jobs.get_mut(&cur_id)?;
-            if stats.filename == job.filename && stats.total_duration >= job.total_duration {
+            if stats_display_name == job.filename && stats.total_duration >= job.total_duration {
                 job.total_duration = stats.total_duration;
                 job.print_duration = stats.print_duration;
                 job.filament_used = stats.filament_used;

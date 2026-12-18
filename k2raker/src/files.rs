@@ -344,6 +344,10 @@ impl FileManager {
             .collect()
     }
 
+    pub fn root_canonical(&self, name: &str) -> Option<PathBuf> {
+        self.core.find_root(name).map(|r| r.current_canonical())
+    }
+
     pub fn check_file_exists(&self, root: &str, filename: &str, modified: Option<f64>) -> bool {
         let Ok((_, full_path, _)) = self.core.resolve_path(root, filename, false) else {
             return false;

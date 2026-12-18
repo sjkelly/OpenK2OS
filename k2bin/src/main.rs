@@ -1,3 +1,5 @@
+mod fb;
+mod splash;
 mod unified;
 
 use std::ffi::OsStr;
@@ -6,6 +8,7 @@ use std::path::Path;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const SUPPORTED_APPLETS: &[&str] = &[
+    "helix-splash",
     "k2busd",
     "k2cam",
     "k2gcode",
@@ -14,6 +17,7 @@ const SUPPORTED_APPLETS: &[&str] = &[
     "k2klippy",
     "k2pa",
     "k2raker",
+    "k2splash",
     "k2vision",
     "klippy",
     "moonraker",
@@ -52,6 +56,7 @@ APPLETS:
   k2klippy (klippy)         Pure-Rust Klipper host daemon
   k2pa                      Pressure advance & input shaper calibration math CLI
   k2raker (moonraker)       Moonraker API 1.4.0 server, Mainsail UI host & /webcam/ proxy
+  k2splash (helix-splash)   Pure-Rust early-boot /dev/fb0 splash screen
   k2vision                  Nozzle-camera capture & optical PA/Flow/Focus/Offset calibration
   preprocess-cancellation   Drop-in G-code exclude_object preprocessor alias"
     );
@@ -134,6 +139,7 @@ fn dispatch_args(mut args: Vec<String>, update_comm: bool) -> i32 {
         "k2klippy" | "klippy" => k2klippy::cli_main_args(args),
         "k2pa" => k2pa::cli_main_args(args),
         "k2raker" | "moonraker" => k2raker::cli_main_args(args),
+        "k2splash" | "helix-splash" => splash::cli_main_args(args),
         "k2vision" => k2vision::cli_main_args(args),
         other => {
             eprintln!("k2bin: unknown applet '{other}' (run `k2bin --list` for supported applets)");
@@ -190,6 +196,7 @@ mod tests {
         assert_eq!(dispatch_args(s(&["k2bin", "k2host", "--version"]), false), 0);
         assert_eq!(dispatch_args(s(&["k2bin", "k2pa", "--version"]), false), 0);
         assert_eq!(dispatch_args(s(&["k2bin", "k2raker", "--version"]), false), 0);
+        assert_eq!(dispatch_args(s(&["k2bin", "k2splash", "--version"]), false), 0);
         assert_eq!(dispatch_args(s(&["k2bin", "k2vision", "--version"]), false), 0);
 
         // Symlinked `argv[0]` invocation (including aliases)
@@ -217,6 +224,10 @@ mod tests {
         assert_eq!(dispatch_args(s(&["/usr/bin/k2pa", "--help"]), false), 0);
         assert_eq!(
             dispatch_args(s(&["/usr/bin/moonraker", "--version"]), false),
+            0
+        );
+        assert_eq!(
+            dispatch_args(s(&["/opt/helixscreen/bin/helix-splash", "--version"]), false),
             0
         );
         assert_eq!(dispatch_args(s(&["/usr/bin/k2vision", "--help"]), false), 0);
