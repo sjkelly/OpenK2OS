@@ -4,7 +4,7 @@
 
 The Creality K2 and K2 Plus pair serious mechanical hardware—closed-loop FOC servos, dual-motor Z tilt, a nozzle strain-gauge load cell, a hardware H.264 chamber camera, a toolhead microscope nozzle camera, an active PTC chamber heater, and a 4-slot CFS filament system—with a locked-down 2019 Linux `5.4` OpenWrt appliance. On stock firmware, probing (`prtouch_v3`), CFS (`box_wrapper`), closed-loop motor control, camera streaming, and the UI are proprietary binaries orchestrated by Creality's `master-server`, leaving ~30% of RAM free and blocking upstream Klipper, Moonraker, and Mainsail.
 
-**K2-OpenKlipper** replaces that entire closed stack with a **100% Zero-Python Pure-Rust firmware architecture (`k2bin`, a single `~9.0 MiB` fat-LTO static ARMv7 musl binary across 12 workspace crates — including pure-Rust `k2klippy`, `k2raker` Moonraker `API 1.4.0`, `k2init` `PID 1` supervisor, `k2cam`, `k2busd`, `k2chelper`, and `k2fast` 7-segment S-curve planner)**, **Hark Mainsail**, **HelixScreen `v1.1.2`**, and a **custom mainline Linux `6.18.64` LTS kernel** packaged into a **`29.8 MiB`** immutable A/B SquashFS OS (`k2os` — **`0` Python, `0` Bash, `0` OpenSSL, `0` `s6`/`execline`, `0` `nginx`, `0` `iproute2`, `0` `sqlite`**).
+**K2-OpenKlipper** replaces that entire closed stack with a **100% Zero-Python Pure-Rust firmware architecture (`k2bin`, a single fat-LTO static ARMv7 musl binary spanning pure-Rust `k2klippy`, `k2raker` Moonraker `API 1.4.0`, `k2init` `PID 1` supervisor, `k2screen` / `k2splash` touchscreen UI, `k2cam`, `k2busd`, `k2chelper`, and `k2fast` 7-segment S-curve planner)**, **Hark Mainsail**, and a **custom mainline Linux `6.18.64` LTS kernel** packaged into a **`~13.2 MiB`** immutable A/B SquashFS OS (`k2os` — **`0` Python, `0` Bash, `0` OpenSSL, `0` `libstdc++`, `0` `s6`/`execline`, `0` `nginx`, `0` `iproute2`, `0` `sqlite`**).
 
 - **Zero-SSH USB Stick Install:** Copy one **`42.5 MiB`** `.img` file onto a USB flash drive, plug it into a stock Creality printer, and tap **Upgrade** on the touchscreen.
 - **Brick-Proof Dual-Slot A/B Design:** Flashes strictly into the inactive eMMC slot (`bootA`/`rootfsA` or `bootB`/`rootfsB`), never touches U-Boot flash, migrates your Wi-Fi/SSH/password/timezone into an isolated overlay, and preserves your original Creality OS untouched in `boot_safe` for a one-command rollback.
@@ -21,7 +21,7 @@ All metrics below are measured on live **Creality K2 Plus (`F008` / `CR0CN240319
 | Metric | Stock Creality OS (`1.1.8.0`) | K2-OpenKlipper OS (`k2os`) | Why It Matters |
 | :--- | :--- | :--- | :--- |
 | **Linux Kernel** | Allwinner BSP `5.4.61` (2019) | **Mainline `6.18.64-k2plus` LTS** (`CONFIG_RCU_NOCB_CPU=y`, `irqaffinity=0 rcu_nocbs=1`, LZ4 `6.31 MiB`) | Offloads RCU callbacks & non-MCU IRQs off `CPU1`, plus cgroups v2, `zram` (`zstd`), ZSTD SquashFS, BBR + `fq`, WireGuard, and pure lowmem (`HIGHMEM=n`) |
-| **OS RootFS Size** | `132.5 MiB` gzip (`380.1 MiB` raw) | **`29.8 MiB` full OS incl. HelixScreen** (`~31.2 MB` `zstd -19`, `128 KiB` blocks, `76 MiB` uncompressed, **`14` `/nix/store` paths**) | Uses `<10%` of the `300 MiB` A/B partition; **`0` Python, `0` Bash, `0` OpenSSL, `0` `s6`/`execline`, `0` `nginx`, `0` `iproute2`, `0` `sqlite`** |
+| **OS RootFS Size** | `132.5 MiB` gzip (`380.1 MiB` raw) | **`~13.2 MiB` full OS incl. UI** (`zstd -19`, `128 KiB` blocks, `0` C++/LVGL/`libstdc++`) | Uses `<5%` of the `300 MiB` A/B partition; **`0` Python, `0` Bash, `0` OpenSSL, `0` `s6`/`execline`, `0` `nginx`, `0` `iproute2`, `0` `sqlite`** |
 | **USB OTA `.img` Size** | `138.9 MiB` (includes `uboot`) | **`42.5 MiB`** (`~44.6 MB`, `uboot` omitted) | `<1/3` of stock `.img`; accepted natively by stock Creality USB `swupdate`; bootloader flash is never touched |
 | **Available & Locked RAM** | `~140–180 MiB` free (unpinned) | **`~399 MiB` free / `483 MiB`** (`82.5%` free) with **`~51.8 MiB` `mlockall`-pinned** + `128 MiB` `zstd` zram (`0` swap used) | Shared single-inode `k2bin`, `mlockall(MCL_CURRENT \| MCL_FUTURE)` zero-page-fault motion/RS485 daemons, `vm.swappiness=10`, and `POSIX_FADV_DONTNEED` streaming hygiene |
 | **Real-Time Scheduling** | Best-effort `SCHED_OTHER` Python + C | **`SCHED_FIFO 80`** (`serialqueue`) · **`SCHED_FIFO 50`** (`k2klippy` `CPU1`) · **`SCHED_FIFO 40`** (`k2busd` `CPU0`) + `ASYNC_LOW_LATENCY` | Deterministic hard-real-time MCU & RS485 scheduling with zero Python GC pauses, zero CFFI overhead, and zero subprocess forks |
@@ -42,7 +42,7 @@ flowchart LR
   subgraph CPU0["Cortex-A7 Core 0 (Control Plane & I/O — Shared k2bin Inode, irqaffinity=0)"]
     INIT["k2init: s6-svscan (PID 1) + s6-svc / s6-svstat / systemctl"]
     KR["k2raker (:80 / :7126 / :4409 / :4408) Moonraker API 1.4.0 + .gz sendfile Mainsail"]
-    HX["HelixScreen v1.1.2 (/dev/fb0 + PWM5)"]
+    K2S["k2screen + k2splash (/dev/fb0 + PWM5 + /run/k2raker-ui.sock)"]
     CAM["k2cam (V4L2 H.264 -> WebRTC WHEP)"]
     BUSD["k2busd (RS485 Daemon, SCHED_FIFO 40 + mlockall)"]
     CLI["k2gcode, k2pa & k2vision (Applets & Linked Crates)"]
@@ -62,8 +62,8 @@ flowchart LR
   INIT --> KL
   INIT --> BUSD
   INIT --> CAM
-  INIT --> HX
-  HX <--> KR
+  INIT --> K2S
+  K2S <-->|"/run/k2raker-ui.sock"| KR
   KR -->|"WHEP /webcam/"| CAM
   KR <-->|"/tmp/klippy_uds"| KL
   KR --> CLI
@@ -77,7 +77,7 @@ flowchart LR
 ### 1. Hard Real-Time Asymmetric Dual-Core Isolation (`CPU1` Motion vs. `CPU0` Services)
 The Allwinner T113-i only has two ARMv7 cores. On a busy print, G-code uploads, thumbnail decoding, WebRTC streaming, or touchscreen animations would otherwise contend directly with MCU step timers.
 - **`CPU1` is hardware- and kernel-isolated exclusively for `k2klippy`** (`taskset 0x2`, kernel `CONFIG_RCU_NOCB_CPU=y` with `irqaffinity=0 rcu_nocbs=1`) and the `ASYNC_LOW_LATENCY` UART IRQ handlers for the mainboard and toolhead MCUs (`ttyS2`, `ttyS3`). All `k2klippy` pages (`~40.6 MiB`) are pinned in RAM via `mlockall(MCL_CURRENT | MCL_FUTURE)` with **`SCHED_FIFO 80`** on `mcu`/`nozzle_mcu` `serialqueue` threads and **`SCHED_FIFO 50`** on the motion/host reactor—guaranteeing **`0` Wi-Fi/MMC/USB/RCU interruptions and `0` page faults on `CPU1`**.
-- **`CPU0` runs the control plane and hardware buses** (`taskset 0x1`): `k2init` (`PID 1`), `k2raker` (Moonraker API + `.gz` `sendfile(2)` Mainsail + `/webcam/` proxy), `helixscreen`, `k2cam`, `k2busd` (`SCHED_FIFO 40` + `mlockall` + `ASYNC_LOW_LATENCY` on `ttyS5`), internal-TLS `wpa_supplicant`, Ethernet (`eth0`), and eMMC/SDIO (`sunxi-mmc`) interrupts—with `vm.swappiness=10` and `POSIX_FADV_DONTNEED` keeping **`~399 MiB` (`82.5%`) RAM free** and **`0` MCU packet retransmits**.
+- **`CPU0` runs the control plane and hardware buses** (`taskset 0x1`): `k2init` (`PID 1`), `k2raker` (Moonraker API + `.gz` `sendfile(2)` Mainsail + `/webcam/` proxy), `k2screen`, `k2cam`, `k2busd` (`SCHED_FIFO 40` + `mlockall` + `ASYNC_LOW_LATENCY` on `ttyS5`), internal-TLS `wpa_supplicant`, Ethernet (`eth0`), and eMMC/SDIO (`sunxi-mmc`) interrupts—with `vm.swappiness=10` and `POSIX_FADV_DONTNEED` keeping **`~399 MiB` (`82.5%`) RAM free** and **`0` MCU packet retransmits**.
 
 ### 2. 12-Crate Zero-Python ARMv7 Rust Workspace (`k2bin` Single `~9.0 MiB` Static Binary)
 Instead of shipping Python, Bash, OpenSSL, `s6`/`execline`, `nginx`, `iproute2`, `sqlite`, `ffmpeg`, `OpenCV`, `NCNN`, or `NumPy`, a unified 12-crate Rust workspace ([Cargo.toml](Cargo.toml), cross-compiled with fat LTO for `armv7-unknown-linux-musleabihf`) compiles the entire OS supervisor, printer host, web stack, camera server, RS485 bus, and calibration suite into **one shared SquashFS inode**:
@@ -94,7 +94,7 @@ Instead of shipping Python, Bash, OpenSSL, `s6`/`execline`, `nginx`, `iproute2`,
 ### 3. Mainline Linux `6.18` LTS Tailored to T113-i Silicon
 Stock `5.4.61` lacks cgroups, namespaces, `zram`, and ZSTD SquashFS, so modern Linux tooling cannot run on it. Our custom monolithic kernel ([kernel/](kernel), [patches/kernel/](patches/kernel), [nix/kernel-k2plus.nix](nix/kernel-k2plus.nix)) solves every T113-i hardware quirk cleanly:
 - **Real-Time Core Offload (`CONFIG_RCU_NOCB_CPU=y`):** Boots with `irqaffinity=0 rcu_nocbs=1` so RCU grace-period callbacks and all non-MCU interrupts execute strictly on `CPU0`, keeping `CPU1` interference-free for `k2klippy`.
-- **Full `480–1200 MHz` DVFS & Hardware LCD Dimming:** Adds the `cpux` PLL-bypass clock notifier and 8-channel `sun20i-pwm` driver (`PWM7` regulates `vdd-cpu` `0.80–1.15 V` across 6 OPPs with `80 °C` thermal throttling; `PWM5` drives `/sys/class/backlight/backlight` `0..255` for HelixScreen sleep/dimming).
+- **Full `480–1200 MHz` DVFS & Hardware LCD Dimming:** Adds the `cpux` PLL-bypass clock notifier and 8-channel `sun20i-pwm` driver (`PWM7` regulates `vdd-cpu` `0.80–1.15 V` across 6 OPPs with `80 °C` thermal throttling; `PWM5` drives `/sys/class/backlight/backlight` `0..255` for `k2screen` sleep/dimming).
 - **OP-TEE Physical DRAM Guard & Pure Lowmem:** Enforces `reloc_top < 0x41900000` at build time (`2,918 KiB` safety margin below stock OP-TEE) and disables `CONFIG_HIGHMEM` so all `512 MiB` DDR3L is direct-mapped with zero `kmap` indirection.
 - **Exact MCU Baud Timing:** Locks `APB1` to `100 MHz` in the device tree so `8250_dw` hits exact `230400` / `250000` baud for Klipper MCU links.
 - **5 GHz Wi-Fi 6/7 AP Compatibility & Dual-NIC Isolation:** Caps `BCM43456` (`AP6256`) 5 GHz `bw_cap` to `VHT40` (`150 Mbps`, bypassing Broadcom firmware `7.45.96.192`'s broken `80 MHz` channel-context Auth TX path), maps internal CLM regulatory codes in DT, and isolates `eth0` (policy table `100`) from `wlan0` (policy table `200`) with BusyBox `ip` + ARP-flux suppression so wired and wireless work simultaneously on the same subnet.
@@ -112,7 +112,7 @@ Stock `5.4.61` lacks cgroups, namespaces, `zram`, and ZSTD SquashFS, so modern L
 | :--- | :--- |
 | **Klipper & Moonraker** | Pure-Rust `k2klippy` (`CPU1`, `SCHED_FIFO 50/80` + `mlockall`, 7-tag/17-filter Jinja2 macro AST compiler, bounded `O(1)` 64 KiB `virtual_sdcard` streaming, `SMART_HOME_Z` warm fast-homing, in-process `k2chelper` + `k2fast` `2,048`-move 7-segment S-curve planner + `k2prtouch`) + pure-Rust `k2raker` (`API 1.4.0` on `:7126` / `:80`) |
 | **Web UI** | **Hark Mainsail** (`v2.18.2-hark.3` served directly by `k2raker` on **`:80`, `:4409`, and `:4408`** from `.gz`-only SquashFS assets via zero-copy `sendfile(2)` + transparent `flate2` gunzip fallback): CFS slot panel, external-spool card, PA/flow test launchers, control-centre dashboard |
-| **Touchscreen UI** | **HelixScreen `v1.1.2`** cross-compiled at `-O2` + NEON-VFPv4 from C++/LVGL source in `/opt/helixscreen` (`270°` landscape `/dev/fb0`, `<1.2s` early splash, `PWM5` dimming/sleep, model-aware `K2`/`K2 Pro`/`K2 Plus` config & hostname, internal-TLS `wpa_supplicant` Wi-Fi UI) |
+| **Touchscreen UI** | **Pure-Rust `k2screen` + `k2splash`** linked into `k2bin` (`270°` landscape `/dev/fb0`, 4-bit AA **Inter 4.1** font atlas, `/run/k2raker-ui.sock` binary UI IPC, `PWM5` dimming/sleep with wake-touch absorption, rear-spool material/temp presets, internal-TLS `wpa_supplicant` Wi-Fi UI) |
 | **Nozzle Load-Cell Probe** | Native in-process PRTouch v3 (`k2klippy` + `k2prtouch`): `PA15`/`PA8` optical bottom reference, strain-gauge Z home, dual-Z tilt, adaptive mesh, contamination guard ([docs/PRTOUCH.md](docs/PRTOUCH.md)) |
 | **Closed-Loop FOC Servos** | `k2busd` (`SCHED_FIFO 40` + `mlockall`) + `k2klippy`: motor wake-up, sensorless stall homing with self-healing `x` `Kp` restore, live fault & MCU temperature monitoring, RAM-only parameter tuning ([docs/MOTOR-CONTROLLER.md](docs/MOTOR-CONTROLLER.md)) |
 | **4-Slot CFS & Runout** | Load, purge, cut, unload, toolchanges, pre-loading take-up tension, automatic same-material runout failover, OrcaSlicer filament sync ([docs/CFS-PROTOCOL.md](docs/CFS-PROTOCOL.md)) |
@@ -142,7 +142,7 @@ Full step-by-step instructions (including OrcaSlicer profiles and rollback) are 
    # Produces: result/CR0CN240110C10_R_202612090000_ota_img_V1.2.0.0.img (42.5 MiB)
    ```
 2. Copy `CR0CN240110C10_R_202612090000_ota_img_V1.2.0.0.img` to the root of a **FAT32** or **exFAT** USB stick and plug it into an idle printer running Creality OS (`1.1.7.0` / `1.1.8.0`).
-3. Tap **Upgrade** on the touchscreen. In ~2 minutes the printer reboots into **K2-OpenKlipper OS** with **HelixScreen** on the display and **Hark Mainsail** at `http://<PRINTER-IP>/` (also `:4409`).
+3. Tap **Upgrade** on the touchscreen. In ~2 minutes the printer reboots into **K2-OpenKlipper OS** with **`k2screen`** on the display and **Hark Mainsail** at `http://<PRINTER-IP>/` (also `:4409`).
 
 ### Option 2 — Over SSH (`deploy-os`, With One-Shot Trial Boot)
 
@@ -163,7 +163,7 @@ nix run '.?submodules=1#deploy-os' -- --host 192.168.1.194 --persist-only
 
 ```bash
 nix flake check '.?submodules=1'   # 301 Cargo tests + 593 Python/OS/kernel/OTA reference tests + shellcheck
-nix run '.?submodules=1#qemu-test' # Boot real 29.8 MiB ARMv7 Zero-Python SquashFS + Linux 6.18.64 in QEMU (16 checks)
+nix run '.?submodules=1#qemu-test' # Boot real ARMv7 Zero-Python SquashFS + Linux 6.18.64 in QEMU (16 checks)
 ```
 
 ---
@@ -189,7 +189,7 @@ Point the printer connection at **`http://<PRINTER-IP>:7126`** (**Printer Agent:
 
 ## Repository Layout
 
-- [`flake.nix`](flake.nix) & [`nix/`](nix) — Declarative Zero-Python cross-compilation (`kernel-k2plus`, `rootfs-k2plus`, `helixscreen`, `k2-bins`, `mainsail` `.gz`-only bundle, `usb-ota-img`), `deploy-os`, and `check-printer`
+- [`flake.nix`](flake.nix) & [`nix/`](nix) — Declarative Zero-Python cross-compilation (`kernel-k2plus`, `rootfs-k2plus`, `k2-bins`, `mainsail` `.gz`-only bundle, `usb-ota-img`), `deploy-os`, and `check-printer`
 - [`os/`](os) — Stage-1 POSIX `sh` `/init`, `k2init`-managed service definitions, BusyBox `ip` dual-NIC DHCP/Wi-Fi helpers, and default configs
 - [`kernel/`](kernel) & [`patches/kernel/`](patches/kernel) — Mainline Linux `6.18.64-k2plus` (`CONFIG_RCU_NOCB_CPU=y`) device tree (`sun8i-t113i-creality-k2plus.dts`), Kconfig fragment, patches, and Android `bootimg` v2 packer
 - [`k2bin/`](k2bin), [`k2init/`](k2init), [`k2klippy/`](k2klippy), [`k2raker/`](k2raker), [`k2cam/`](k2cam), [`k2busd/`](k2busd), [`k2gcode/`](k2gcode), [`k2pa/`](k2pa), [`k2vision/`](k2vision), [`k2chelper/`](k2chelper), [`k2fast/`](k2fast), [`k2prtouch/`](k2prtouch), [`k2foc-core/`](k2foc-core), [`k2foc-fw/`](k2foc-fw) — 14-crate pure-Rust workspace compiled into the single `~9.0 MiB` fat-LTO static ARMv7 musl `k2bin` binary and CH32V303 RISC-V FOC servo firmware (`k2klippy/src/orca_filament_ids.json` embeds the OrcaSlicer filament preset catalog)

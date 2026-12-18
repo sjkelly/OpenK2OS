@@ -54,7 +54,6 @@ pub const ALLOWED_S6_SERVICES: &[&str] = &[
     "webcamd",
     "k2cam",
     "KlipperScreen",
-    "helixscreen",
     "k2screen",
     "nginx",
     "dropbear",
@@ -85,7 +84,7 @@ pub fn map_s6_service_name(raw_svc: &str) -> Option<&'static str> {
         "moonraker" => Some("moonraker"),
         "klipper-k2busd" | "k2busd" => Some("k2busd"),
         "webcamd" | "k2cam" => Some("k2cam"),
-        "KlipperScreen" | "helixscreen" | "k2screen" => Some("k2screen"),
+        "KlipperScreen" | "k2screen" => Some("k2screen"),
         "nginx" => Some("nginx"),
         "dropbear" => Some("dropbear"),
         "net-eth0" => Some("net-eth0"),
@@ -142,13 +141,6 @@ pub fn parse_s6_svstatus(buf: &[u8]) -> Option<S6SvStatus> {
 
 fn path_to_cstring(path: &Path) -> Option<CString> {
     CString::new(path.as_os_str().as_bytes()).ok()
-}
-
-fn is_executable_file(path: &Path) -> bool {
-    let Some(c_path) = path_to_cstring(path) else {
-        return false;
-    };
-    unsafe { libc::access(c_path.as_ptr(), libc::X_OK) == 0 }
 }
 
 /// Zero-fork `s6` service health check on `<service_dir>`:
@@ -853,9 +845,6 @@ impl MachineManager {
         if dir.is_dir() {
             return check_s6_dir_up(&dir);
         }
-        if s6_name == "k2screen" && root.join("helixscreen").is_dir() {
-            return check_s6_dir_up(&root.join("helixscreen"));
-        }
         if (s6_name == "k2busd" && Path::new("/var/run/k2busd.sock").exists())
             || s6_name == "klipper"
             || s6_name == "moonraker"
@@ -906,12 +895,6 @@ impl MachineManager {
         }
         if root.join("k2screen").is_dir() {
             svcs.push("k2screen".to_string());
-        } else if root.join("helixscreen").is_dir()
-            && (is_executable_file(Path::new("/opt/helixscreen/bin/helix-screen"))
-                || is_executable_file(Path::new("/mnt/UDISK/helixscreen/bin/helix-screen"))
-                || root.join("helixscreen/supervise").is_dir())
-        {
-            svcs.push("KlipperScreen".to_string());
         }
         for extra in &self.extra_allowed_services {
             if let Some(s6_name) = map_s6_service_name(extra) {
@@ -1097,11 +1080,6 @@ impl MachineManager {
         let svc_dir = if (svc == "moonraker" || svc == "klipper") && s6_root.join("k2host").is_dir()
         {
             s6_root.join("k2host")
-        } else if s6_name == "k2screen"
-            && !s6_root.join("k2screen").is_dir()
-            && s6_root.join("helixscreen").is_dir()
-        {
-            s6_root.join("helixscreen")
         } else {
             s6_root.join(s6_name)
         };

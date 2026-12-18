@@ -20,7 +20,7 @@ This repository builds, cross-compiles, tests, and deploys K2-OpenKlipper OS (`k
   - `k2busd/` — RS485 motor/CFS bus daemon owning `/dev/ttyS5` (`SCHED_FIFO 40` + `mlockall`, CRC-8 framing, TX safety guardrails) over `/var/run/k2busd.sock`
   - `k2pa/` & `k2vision/` — load-cell pressure-advance + radix-2 FFT Welch PSD input-shaper solver and Cortex-A7 NEON `vld3.8` nozzle-camera optical calibration engine
 - `kernel/` (`sun8i-t113i-creality-k2plus.dts`, `k2plus.config`, `mkbootimg.py`), `patches/kernel/` (`cpux` PLL bypass, `pwm-sun20i`, and `brcmfmac` BCM43456 VHT40 cap), & `nix/kernel-k2plus.nix` — cross-compiled monolithic mainline Linux `6.18.64-k2plus` LTS kernel (`CONFIG_RCU_NOCB_CPU=y`, `irqaffinity=0 rcu_nocbs=1`, LZ4, `1200 MHz` DVFS, PWM5 backlight, `RTL8201F` warm-reboot reset timing, `sun8i-ce` crypto, dual-NIC policy routing, BBR + `fq`, WireGuard) compiled once and packaged into both `boot-slotA.img` (`root=/dev/mmcblk0p6`) and `boot-slotB.img` (`root=/dev/mmcblk0p7`)
-- `os/` (`init`, `bin/`, `etc/`, `s6/services/`), `nix/helixscreen.nix`, & `nix/rootfs-k2plus.nix` — **`29.8 MiB`** declarative Zero-Python ARMv7 `zstd -19` SquashFS OS (`14` `/nix/store` paths: BusyBox + `k2bin` (`k2init`/`k2klippy`/`k2raker`/`k2cam`/`k2busd`/CLI applets) + Dropbear + `.gz`-only Hark Mainsail + HelixScreen `v1.1.2` + internal-TLS `wpa_supplicant` + isolated `/overlay/k2os/upper`)
+- `os/` (`init`, `bin/`, `etc/`, `s6/services/`) & `nix/rootfs-k2plus.nix` — **`~13.2 MiB`** declarative Zero-Python ARMv7 `zstd -19` SquashFS OS (BusyBox + `k2bin` (`k2init`/`k2klippy`/`k2raker`/`k2screen`/`k2splash`/`k2cam`/`k2busd`/CLI applets) + Dropbear + `.gz`-only Hark Mainsail + internal-TLS `wpa_supplicant` + isolated `/overlay/k2os/upper`)
 - `nix/usb-ota-img.nix` & `nix/mk-usb-ota.py` — Creality USB-stick `swupdate` `.img` builder (`CR0CN240110C10_R_*_ota_img_V1.2.0.0.img`, **`42.5 MiB`**, default flake package) for zero-SSH installation directly from the stock Creality touchscreen
 - `nix/deploy-os.py`, `nix/check-printer.py`, & `tests/test_phase3_qemu.py` — atomic inactive-slot A/B OS deployer (`deploy-os`), read-only printer auditor (`check-printer`), and automated **16-check** ARMv7 QEMU Zero-Python integration suite (`qemu-test`)
 - `config/k2plus-overrides.cfg` — commissioned K2 Plus (`F008`, `CR0CN240319C13`) overrides (stock extruder, no CFS, calibrated Z endstop, belt tensioned shaper, PID tunes)
@@ -36,8 +36,7 @@ nix run '.?submodules=1#qemu-test'
 
 # Build artifacts locally
 nix build '.?submodules=1#usb-ota-img'     # Creality USB-stick swupdate .img (42.5 MiB, default package)
-nix build '.?submodules=1#rootfs-k2plus'   # 29.8 MiB Zero-Python ARMv7 zstd SquashFS OS (incl. HelixScreen v1.1.2)
-nix build '.?submodules=1#helixscreen'     # Cross-compiled ARMv7 NEON-VFPv4 HelixScreen v1.1.2 package
+nix build '.?submodules=1#rootfs-k2plus'   # ~13.2 MiB Zero-Python Pure-Rust ARMv7 zstd SquashFS OS
 nix build '.?submodules=1#kernel-k2plus'   # Mainline 6.18.64-k2plus kernel (boot-slotA.img + boot-slotB.img + zImage + DTBs)
 nix build '.?submodules=1#k2-bins'         # Single ~9.0 MiB static ARMv7 Cortex-A7 NEON musl k2bin + libk2chelper.so
 nix build '.?submodules=1#c-helper'        # Reference Klipper CFFI ABI verification wrapper around libk2chelper.so

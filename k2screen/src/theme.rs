@@ -1,6 +1,6 @@
 //! Dark/light color themes, reverse-order touch hit-map, and reusable 2D widgets.
 
-use crate::fb::{Canvas, Rect, TextAlign};
+use crate::fb::{Canvas, FontSize, Rect, TextAlign};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Theme {
@@ -161,7 +161,12 @@ pub fn draw_button(
 pub fn draw_badge(c: &mut Canvas, rect: Rect, label: &str, bg: u32, fg: u32) {
     let r = (rect.h / 2).clamp(4, 12) as u32;
     c.fill_rounded_rect(rect, r, bg);
-    c.draw_text_ellipsis(rect, 1, fg, TextAlign::Center, label);
+    let sz = if rect.h <= 28 {
+        FontSize::Sm
+    } else {
+        FontSize::Md
+    };
+    c.draw_text_ellipsis_sized(rect, sz, fg, TextAlign::Center, label);
 }
 
 pub fn draw_toggle(c: &mut Canvas, rect: Rect, on: bool, theme: &Theme) {
@@ -209,14 +214,72 @@ pub fn draw_temp_gauge(
         c.draw_ring_arc(cx, cy, r as f32, inner, 0.0, sweep, color);
     }
     let val_txt = format!("{temp_c:.0}°");
-    let (tw, th) = Canvas::measure_text(&val_txt, 1);
-    c.draw_text(
+    let (tw, th) = Canvas::measure_text_sized(&val_txt, FontSize::Sm);
+    c.draw_text_sized(
         cx - (tw as i32) / 2,
         cy - (th as i32) / 2,
-        1,
+        FontSize::Sm,
         theme.text,
         &val_txt,
     );
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NavIcon {
+    Home,
+    Temps,
+    Control,
+    Files,
+    Spool,
+    Setup,
+}
+
+/// Crisp geometric anti-aliased navigation icons centered at `(cx, cy)`.
+pub fn draw_nav_icon(c: &mut Canvas, cx: i32, cy: i32, icon: NavIcon, argb: u32) {
+    match icon {
+        NavIcon::Home => {
+            // Simple house / printer frame silhouette
+            for row in 0..8i32 {
+                c.fill_rect(
+                    (cx - row).max(0) as u32,
+                    (cy - 8 + row).max(0) as u32,
+                    (row as u32) * 2 + 1,
+                    1,
+                    argb,
+                );
+            }
+            c.fill_rounded_rect(Rect::new(cx - 6, cy, 13, 8), 2, argb);
+            c.fill_rect((cx - 2).max(0) as u32, (cy + 3).max(0) as u32, 5, 5, 0x3300_0000);
+        }
+        NavIcon::Temps => {
+            // Thermometer bulb + vertical stem
+            c.draw_circle_filled(cx, cy + 5, 4, argb);
+            c.fill_rounded_rect(Rect::new(cx - 2, cy - 8, 5, 13), 2, argb);
+        }
+        NavIcon::Control => {
+            // 4-way axis crosshair + center pip
+            c.fill_rounded_rect(Rect::new(cx - 8, cy - 2, 17, 4), 2, argb);
+            c.fill_rounded_rect(Rect::new(cx - 2, cy - 8, 4, 17), 2, argb);
+        }
+        NavIcon::Files => {
+            // Folder outline
+            c.fill_rounded_rect(Rect::new(cx - 8, cy - 7, 7, 4), 1, argb);
+            c.fill_rounded_rect(Rect::new(cx - 8, cy - 4, 17, 12), 2, argb);
+        }
+        NavIcon::Spool => {
+            // Filament spool ring + inner hub
+            c.draw_ring_arc(cx, cy, 8.0, 4.5, 0.0, 360.0, argb);
+            c.draw_circle_filled(cx, cy, 2, argb);
+        }
+        NavIcon::Setup => {
+            // Precision sliders (3 horizontal tracks + thumbs)
+            for (i, tx) in [-4i32, 3, -1].into_iter().enumerate() {
+                let ry = cy - 5 + (i as i32) * 5;
+                c.fill_rounded_rect(Rect::new(cx - 8, ry - 1, 17, 2), 1, argb);
+                c.draw_circle_filled(cx + tx, ry, 2, argb);
+            }
+        }
+    }
 }
 
 pub fn draw_signal_bars(
@@ -236,7 +299,7 @@ pub fn draw_signal_bars(
         } else {
             inactive_argb
         };
-        c.fill_rect(bx.max(0) as u32, by.max(0) as u32, 4, h as u32, col);
+        c.fill_rounded_rect(Rect::new(bx, by, 4, h), 1, col);
     }
 }
 
@@ -280,6 +343,19 @@ mod tests {
         draw_toggle(&mut c, Rect::new(100, 70, 50, 24), false, &light);
         draw_temp_gauge(&mut c, 45, 78, 28, 6, 215.0, 220.0, 320.0, dark.warning, &dark);
         draw_signal_bars(&mut c, 10, 110, 3, dark.success, dark.text_muted);
+        for (idx, icon) in [
+            NavIcon::Home,
+            NavIcon::Temps,
+            NavIcon::Control,
+            NavIcon::Files,
+            NavIcon::Spool,
+            NavIcon::Setup,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            draw_nav_icon(&mut c, 20 + (idx as i32) * 24, 24, icon, dark.text);
+        }
 
         assert_eq!(format_duration(45), "45s");
         assert_eq!(format_duration(125), "2m 05s");

@@ -11,6 +11,38 @@ use std::ptr;
 use serde::{Deserialize, Serialize};
 use zune_jpeg::JpegDecoder;
 
+use crate::font_atlas::{FontFace, ATLAS_DATA, FACE_LG, FACE_MD, FACE_SM, FACE_XL};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FontSize {
+    Sm,
+    Md,
+    Lg,
+    Xl,
+}
+
+impl FontSize {
+    #[inline]
+    pub const fn from_scale(scale: u32) -> Self {
+        match scale {
+            0 => Self::Sm,
+            1 => Self::Md,
+            2 => Self::Lg,
+            _ => Self::Xl,
+        }
+    }
+
+    #[inline]
+    pub fn face(self) -> &'static FontFace {
+        match self {
+            Self::Sm => &FACE_SM,
+            Self::Md => &FACE_MD,
+            Self::Lg => &FACE_LG,
+            Self::Xl => &FACE_XL,
+        }
+    }
+}
+
 pub const DEFAULT_FB_PATH: &str = "/dev/fb0";
 
 const FBIOGET_VSCREENINFO: libc::c_ulong = 0x4600;
@@ -1118,78 +1150,88 @@ impl Canvas {
     }
 
     pub fn measure_text(text: &str, scale: u32) -> (u32, u32) {
-        let s = scale.max(1);
-        let chars = text.chars().count() as u32;
-        (chars * 8 * s, if chars == 0 { 0 } else { 16 * s })
+        Self::measure_text_sized(text, FontSize::from_scale(scale.max(1)))
+    }
+
+    pub fn measure_text_sized(text: &str, size: FontSize) -> (u32, u32) {
+        if text.is_empty() {
+            return (0, 0);
+        }
+        let face = size.face();
+        let fallback = face.glyph('?');
+        let mut w = 0u32;
+        for ch in text.chars() {
+            if let Some(g) = face.glyph(ch).or(fallback) {
+                w += u32::from(g.advance);
+            }
+        }
+        (w, u32::from(face.line_height))
     }
 
     pub fn draw_text(&mut self, x: i32, y: i32, scale: u32, argb: u32, text: &str) {
-        let s = scale.max(1);
-        let char_w = (8 * s) as i32;
-        let char_h = (16 * s) as i32;
+        self.draw_text_sized(x, y, FontSize::from_scale(scale.max(1)), argb, text);
+    }
+
+    pub fn draw_text_sized(&mut self, x: i32, y: i32, size: FontSize, argb: u32, text: &str) {
         let a_base = (argb >> 24) & 0xff;
-        if a_base == 0 {
+        if a_base == 0 || text.is_empty() {
             return;
         }
+        let face = size.face();
+        let fallback = face.glyph('?');
+        let baseline_y = y + i32::from(face.ascent);
         let stride = self.width as usize;
-        let y_in_bounds = y >= 0 && y + char_h <= self.height as i32;
-        for (ci, ch) in text.chars().enumerate() {
-            let gx = x + (ci as i32) * char_w;
-            if gx + char_w <= 0 || gx >= self.width as i32 {
+        let cw = self.width as i32;
+        let ch_lim = self.height as i32;
+        let mut pen_x = x;
+
+        for ch in text.chars() {
+            let Some(g) = face.glyph(ch).or(fallback) else {
                 continue;
-            }
-            let bitmap = glyph_8x16_char(ch);
-            if a_base == 255 && y_in_bounds && gx >= 0 && gx + char_w <= self.width as i32 {
-                let base_x = gx as usize;
-                let base_y = y as usize;
-                let su = s as usize;
-                if su == 1 {
-                    for (row, &bits) in bitmap.iter().enumerate() {
-                        if bits == 0 {
-                            continue;
-                        }
-                        let row_off = (base_y + row) * stride + base_x;
-                        for col in 0..8usize {
-                            if (bits & (0x80 >> col)) != 0 {
-                                self.pixels[row_off + col] = argb;
+            };
+            let gw = i32::from(g.width);
+            let gh = i32::from(g.height);
+            if gw > 0 && gh > 0 {
+                let gx0 = pen_x + i32::from(g.x_off);
+                let gy0 = baseline_y + i32::from(g.y_off);
+                let gx1 = gx0 + gw;
+                let gy1 = gy0 + gh;
+                if gx1 > 0 && gy1 > 0 && gx0 < cw && gy0 < ch_lim {
+                    let off = g.offset as usize;
+                    let row_start = (0 - gy0).max(0);
+                    let row_end = (ch_lim - gy0).min(gh);
+                    let col_start = (0 - gx0).max(0);
+                    let col_end = (cw - gx0).min(gw);
+                    for r in row_start..row_end {
+                        let py = (gy0 + r) as usize;
+                        let dst_row = py * stride;
+                        let src_row_pix = (r as usize) * (gw as usize);
+                        for c in col_start..col_end {
+                            let pidx = src_row_pix + (c as usize);
+                            let byte = ATLAS_DATA[off + (pidx >> 1)];
+                            let cov = if (pidx & 1) == 0 { byte >> 4 } else { byte & 0x0f };
+                            if cov == 0 {
+                                continue;
+                            }
+                            let eff_a = if cov == 15 {
+                                a_base
+                            } else {
+                                (a_base * u32::from(cov) * 17 + 127) / 255
+                            };
+                            if eff_a == 0 {
+                                continue;
+                            }
+                            let idx = dst_row + ((gx0 + c) as usize);
+                            if eff_a == 255 {
+                                self.pixels[idx] = argb;
+                            } else {
+                                self.pixels[idx] = alpha_blend(self.pixels[idx], argb, eff_a);
                             }
                         }
                     }
-                } else {
-                    for (row, &bits) in bitmap.iter().enumerate() {
-                        if bits == 0 {
-                            continue;
-                        }
-                        let py0 = base_y + row * su;
-                        for col in 0..8usize {
-                            if (bits & (0x80 >> col)) != 0 {
-                                let px0 = base_x + col * su;
-                                for sy in 0..su {
-                                    let row_off = (py0 + sy) * stride;
-                                    self.pixels[row_off + px0..row_off + px0 + su].fill(argb);
-                                }
-                            }
-                        }
-                    }
-                }
-                continue;
-            }
-            for (row, &bits) in bitmap.iter().enumerate() {
-                if bits == 0 {
-                    continue;
-                }
-                for col in 0..8u32 {
-                    if (bits & (0x80 >> col)) != 0 {
-                        self.fill_rect_alpha(
-                            gx + (col * s) as i32,
-                            y + (row as u32 * s) as i32,
-                            s as i32,
-                            s as i32,
-                            argb,
-                        );
-                    }
                 }
             }
+            pen_x += i32::from(g.advance);
         }
     }
 
@@ -1201,8 +1243,19 @@ impl Canvas {
         align: TextAlign,
         text: &str,
     ) {
+        self.draw_text_ellipsis_sized(rect, FontSize::from_scale(scale.max(1)), argb, align, text);
+    }
+
+    pub fn draw_text_ellipsis_sized(
+        &mut self,
+        rect: Rect,
+        size: FontSize,
+        argb: u32,
+        align: TextAlign,
+        text: &str,
+    ) {
         let padded = Rect::new(rect.x + 2, rect.y, (rect.w - 4).max(0), rect.h);
-        self.draw_text_clipped(padded, scale, argb, align, text);
+        self.draw_text_clipped_sized(padded, size, argb, align, text);
     }
 
     /// Aspect-preserving bilinear scale and center of `src` inside `dst`.
@@ -1275,34 +1328,65 @@ impl Canvas {
         align: TextAlign,
         text: &str,
     ) {
-        if rect.is_empty() {
+        self.draw_text_clipped_sized(rect, FontSize::from_scale(scale.max(1)), argb, align, text);
+    }
+
+    pub fn draw_text_clipped_sized(
+        &mut self,
+        rect: Rect,
+        size: FontSize,
+        argb: u32,
+        align: TextAlign,
+        text: &str,
+    ) {
+        if rect.is_empty() || text.is_empty() {
             return;
         }
-        let s = scale.max(1);
-        let char_w = (8 * s) as i32;
-        let char_h = (16 * s) as i32;
-        let max_chars = (rect.w / char_w).max(0) as usize;
-        if max_chars == 0 {
+        let max_w = rect.w.max(0) as u32;
+        if max_w == 0 {
             return;
         }
-        let all_chars: Vec<char> = text.chars().collect();
-        let display: String = if all_chars.len() <= max_chars {
+        let line_h = i32::from(size.face().line_height);
+        let (full_w, _) = Self::measure_text_sized(text, size);
+        let display: String = if full_w <= max_w {
             text.to_string()
-        } else if max_chars <= 3 {
-            ".".repeat(max_chars)
         } else {
-            let mut s_out: String = all_chars[..max_chars - 3].iter().collect();
-            s_out.push_str("...");
-            s_out
+            let (ell_w, _) = Self::measure_text_sized("...", size);
+            if ell_w > max_w {
+                let mut dots = String::new();
+                for _ in 0..3 {
+                    dots.push('.');
+                    if Self::measure_text_sized(&dots, size).0 > max_w {
+                        dots.pop();
+                        break;
+                    }
+                }
+                dots
+            } else {
+                let budget = max_w - ell_w;
+                let mut prefix = String::new();
+                for ch in text.chars() {
+                    prefix.push(ch);
+                    if Self::measure_text_sized(&prefix, size).0 > budget {
+                        prefix.pop();
+                        break;
+                    }
+                }
+                prefix.push_str("...");
+                prefix
+            }
         };
-        let (tw, _) = Self::measure_text(&display, s);
+        if display.is_empty() {
+            return;
+        }
+        let (tw, _) = Self::measure_text_sized(&display, size);
         let x = match align {
             TextAlign::Left => rect.x,
             TextAlign::Center => rect.x + (rect.w - tw as i32) / 2,
             TextAlign::Right => rect.x + rect.w - tw as i32,
         };
-        let y = rect.y + (rect.h - char_h) / 2;
-        self.draw_text(x, y, s, argb, &display);
+        let y = rect.y + (rect.h - line_h) / 2;
+        self.draw_text_sized(x, y, size, argb, &display);
     }
 
     pub fn draw_text_wrapped(
@@ -1314,19 +1398,35 @@ impl Canvas {
         max_lines: usize,
         text: &str,
     ) {
+        self.draw_text_wrapped_sized(
+            rect,
+            FontSize::from_scale(scale.max(1)),
+            argb,
+            align,
+            max_lines,
+            text,
+        );
+    }
+
+    pub fn draw_text_wrapped_sized(
+        &mut self,
+        rect: Rect,
+        size: FontSize,
+        argb: u32,
+        align: TextAlign,
+        max_lines: usize,
+        text: &str,
+    ) {
         if rect.is_empty() || max_lines == 0 {
             return;
         }
-        let s = scale.max(1);
-        let char_w = (8 * s) as i32;
-        let char_h = (16 * s) as i32;
-        let line_step = char_h + (2 * s) as i32;
-        let inner_w = (rect.w - 4).max(0);
-        let max_chars = (inner_w / char_w).max(0) as usize;
-        if max_chars == 0 {
+        let lh = i32::from(size.face().line_height);
+        let line_step = lh + 2;
+        let inner_w = (rect.w - 4).max(0) as u32;
+        if inner_w < 8 {
             return;
         }
-        let max_fit_lines = ((rect.h + (2 * s) as i32) / line_step).max(1) as usize;
+        let max_fit_lines = ((rect.h + 2) / line_step).max(1) as usize;
         let limit = max_lines.min(max_fit_lines);
 
         let mut lines: Vec<String> = Vec::new();
@@ -1342,58 +1442,43 @@ impl Canvas {
             }
             let mut cur = String::new();
             for word in para.split_whitespace() {
-                let wlen = word.chars().count();
-                let clen = cur.chars().count();
-                if clen == 0 {
-                    if wlen <= max_chars {
-                        cur.push_str(word);
-                    } else {
-                        let chars: Vec<char> = word.chars().collect();
-                        let mut pos = 0usize;
-                        while pos < chars.len() {
-                            let take = (chars.len() - pos).min(max_chars);
-                            let piece: String = chars[pos..pos + take].iter().collect();
-                            if take == max_chars && pos + take < chars.len() {
-                                if lines.len() >= limit {
-                                    truncated = true;
-                                    break 'outer;
-                                }
-                                lines.push(piece);
-                            } else {
-                                cur = piece;
-                            }
-                            pos += take;
-                        }
-                    }
-                } else if clen + 1 + wlen <= max_chars {
-                    cur.push(' ');
-                    cur.push_str(word);
+                let candidate = if cur.is_empty() {
+                    word.to_string()
                 } else {
+                    format!("{cur} {word}")
+                };
+                if Self::measure_text_sized(&candidate, size).0 <= inner_w {
+                    cur = candidate;
+                    continue;
+                }
+                if !cur.is_empty() {
                     if lines.len() >= limit {
                         truncated = true;
                         break 'outer;
                     }
                     lines.push(std::mem::take(&mut cur));
-                    if wlen <= max_chars {
-                        cur.push_str(word);
-                    } else {
-                        let chars: Vec<char> = word.chars().collect();
-                        let mut pos = 0usize;
-                        while pos < chars.len() {
-                            let take = (chars.len() - pos).min(max_chars);
-                            let piece: String = chars[pos..pos + take].iter().collect();
-                            if take == max_chars && pos + take < chars.len() {
+                }
+                if Self::measure_text_sized(word, size).0 <= inner_w {
+                    cur.push_str(word);
+                } else {
+                    let mut chunk = String::new();
+                    for ch in word.chars() {
+                        chunk.push(ch);
+                        if Self::measure_text_sized(&chunk, size).0 > inner_w {
+                            chunk.pop();
+                            if chunk.is_empty() {
+                                chunk.push(ch);
+                            } else {
                                 if lines.len() >= limit {
                                     truncated = true;
                                     break 'outer;
                                 }
-                                lines.push(piece);
-                            } else {
-                                cur = piece;
+                                lines.push(std::mem::take(&mut chunk));
+                                chunk.push(ch);
                             }
-                            pos += take;
                         }
                     }
+                    cur = chunk;
                 }
             }
             if !cur.is_empty() {
@@ -1410,35 +1495,30 @@ impl Canvas {
         }
         if truncated {
             if let Some(last) = lines.last_mut() {
-                let mut ch: Vec<char> = last.chars().collect();
-                if max_chars <= 3 {
-                    *last = ".".repeat(max_chars);
-                } else {
-                    if ch.len() > max_chars - 3 {
-                        ch.truncate(max_chars - 3);
-                    }
-                    let mut out: String = ch.into_iter().collect();
-                    out.push_str("...");
-                    *last = out;
+                let (ell_w, _) = Self::measure_text_sized("...", size);
+                let budget = inner_w.saturating_sub(ell_w);
+                while !last.is_empty() && Self::measure_text_sized(last, size).0 > budget {
+                    last.pop();
                 }
+                last.push_str("...");
             }
         }
 
-        let total_h = (lines.len() as i32 - 1) * line_step + char_h;
+        let total_h = (lines.len() as i32 - 1) * line_step + lh;
         let start_y = rect.y + ((rect.h - total_h) / 2).max(0);
         for (li, line) in lines.iter().enumerate() {
-            let (tw, _) = Self::measure_text(line, s);
+            let (tw, _) = Self::measure_text_sized(line, size);
             let x = match align {
                 TextAlign::Left => rect.x + 2,
                 TextAlign::Center => rect.x + (rect.w - tw as i32) / 2,
                 TextAlign::Right => rect.x + rect.w - 2 - tw as i32,
             };
             let y = start_y + (li as i32) * line_step;
-            self.draw_text(x, y, s, argb, line);
+            self.draw_text_sized(x, y, size, argb, line);
         }
     }
 
-    /// Draw centered 8×16 bitmap text with integer scaling (`scale >= 1`) and optional pill background.
+    /// Draw horizontally centered anti-aliased text with optional pill background.
     pub fn draw_text_centered(
         &mut self,
         center_y: u32,
@@ -1447,28 +1527,41 @@ impl Canvas {
         bg_argb: Option<u32>,
         text: &str,
     ) {
-        let scale = scale.max(1);
-        let char_w = 8 * scale;
-        let char_h = 16 * scale;
-        let char_count = text.chars().count() as u32;
-        if char_count == 0 {
+        self.draw_text_centered_sized(
+            center_y,
+            FontSize::from_scale(scale.max(1)),
+            fg_argb,
+            bg_argb,
+            text,
+        );
+    }
+
+    pub fn draw_text_centered_sized(
+        &mut self,
+        center_y: u32,
+        size: FontSize,
+        fg_argb: u32,
+        bg_argb: Option<u32>,
+        text: &str,
+    ) {
+        if text.is_empty() {
             return;
         }
-        let text_w = char_count * char_w;
+        let (text_w, line_h) = Self::measure_text_sized(text, size);
         let start_x = self.width.saturating_sub(text_w) / 2;
-        let start_y = center_y.saturating_sub(char_h / 2);
+        let start_y = center_y.saturating_sub(line_h / 2);
 
         if let Some(bg) = bg_argb {
-            let pad_x = 12 * scale;
-            let pad_y = 4 * scale;
+            let pad_x = 12;
+            let pad_y = 5;
             let rx = start_x.saturating_sub(pad_x);
             let ry = start_y.saturating_sub(pad_y);
             let rw = text_w + pad_x * 2;
-            let rh = char_h + pad_y * 2;
-            self.fill_rect(rx, ry, rw, rh, bg);
+            let rh = line_h + pad_y * 2;
+            self.fill_rounded_rect(Rect::new(rx as i32, ry as i32, rw as i32, rh as i32), 8, bg);
         }
 
-        self.draw_text(start_x as i32, start_y as i32, scale, fg_argb, text);
+        self.draw_text_sized(start_x as i32, start_y as i32, size, fg_argb, text);
     }
 
     /// Encode this logical `Canvas` as an 8-bit RGBA PNG byte buffer.
@@ -1912,14 +2005,6 @@ pub fn lz4_decompress_block(src: &[u8], expected_len: usize) -> Result<Vec<u8>, 
         ));
     }
     Ok(dst)
-}
-
-fn glyph_8x16_char(ch: char) -> [u8; 16] {
-    if ch == '°' {
-        return [0, 0, 0x38, 0x6c, 0x6c, 0x38, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-    }
-    let b = if ch.is_ascii() { ch as u8 } else { b'?' };
-    glyph_8x16(b)
 }
 
 /// Compact 8×16 bitmap font for printable ASCII `0x20..=0x7E` (rows top-to-bottom, MSB left).
@@ -2389,5 +2474,29 @@ mod tests {
         );
         wrap_c.draw_text_wrapped(Rect::new(4, 4, 172, 64), 1, 0xffff_ffff, TextAlign::Left, 2, "");
         wrap_c.draw_text_wrapped(Rect::new(0, 0, 0, 0), 1, 0xffff_ffff, TextAlign::Left, 2, "x");
+
+        // Anti-aliased Inter 4.1 font atlas invariants:
+        // tabular numerals at every optical size, proportional letter widths, degree & fallback lookup
+        for sz in [FontSize::Sm, FontSize::Md, FontSize::Lg, FontSize::Xl] {
+            let w_ones = Canvas::measure_text_sized("1111", sz).0;
+            let w_eights = Canvas::measure_text_sized("8888", sz).0;
+            assert_eq!(w_ones, w_eights, "tabular digits must share advance for {sz:?}");
+            assert!(
+                Canvas::measure_text_sized("iii", sz).0 < Canvas::measure_text_sized("WWW", sz).0
+            );
+            assert!(sz.face().glyph('°').is_some());
+            assert!(sz.face().glyph('·').is_some());
+            assert!(sz.face().glyph('\u{1F600}').is_none());
+        }
+        assert_eq!(Canvas::measure_text_sized("", FontSize::Md), (0, 0));
+        assert!(glyph_8x16(b'A').iter().any(|&r| r != 0));
+        assert_ne!(
+            Canvas::new_filled(40, 24, 0xff00_0000).pixels,
+            {
+                let mut tmp_c = Canvas::new_filled(40, 24, 0xff00_0000);
+                tmp_c.draw_text_sized(2, 2, FontSize::Sm, 0xffff_ffff, "18.0°C ±");
+                tmp_c.pixels
+            }
+        );
     }
 }

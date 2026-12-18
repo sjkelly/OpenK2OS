@@ -14,6 +14,26 @@ pub const DEFAULT_SETTINGS_PATH: &str =
 pub const DEFAULT_HELIX_SETTINGS_PATH: &str =
     "/mnt/UDISK/printer_data_mainline/config/helixscreen/settings.json";
 
+pub const SPOOL_MATERIALS: &[(&str, u16, u32)] = &[
+    ("PLA", 220, 0xff38_bdf8),
+    ("PETG", 240, 0xfff5_9e0b),
+    ("ABS", 260, 0xffef_4444),
+    ("TPU", 220, 0xffa8_55f7),
+];
+
+pub fn spool_material_spec(name: &str) -> (&'static str, u16, u32) {
+    let up = name.trim().to_ascii_uppercase();
+    SPOOL_MATERIALS
+        .iter()
+        .copied()
+        .find(|(m, _, _)| *m == up)
+        .unwrap_or(SPOOL_MATERIALS[0])
+}
+
+fn default_spool_material() -> String {
+    "PLA".to_string()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ScreenSettings {
@@ -25,6 +45,8 @@ pub struct ScreenSettings {
     pub sleep_while_printing: bool,
     pub estop_confirm: bool,
     pub rotation_deg: u16,
+    #[serde(default = "default_spool_material")]
+    pub spool_material: String,
 }
 
 impl Default for ScreenSettings {
@@ -38,6 +60,7 @@ impl Default for ScreenSettings {
             sleep_while_printing: true,
             estop_confirm: true,
             rotation_deg: 270,
+            spool_material: default_spool_material(),
         }
     }
 }
@@ -74,6 +97,7 @@ impl ScreenSettings {
             180 => 180,
             _ => 270,
         };
+        self.spool_material = spool_material_spec(&self.spool_material).0.to_string();
         self
     }
 
@@ -204,10 +228,13 @@ mod tests {
         let mut updated = migrated.clone();
         updated.dark_mode = true;
         updated.brightness_pct = 95;
+        updated.spool_material = "petg".into();
         updated.save_atomic(&k2_path).unwrap();
         let reloaded = ScreenSettings::load_or_migrate(&k2_path, &hx_path);
         assert_eq!(reloaded.brightness_pct, 95);
         assert!(reloaded.dark_mode);
+        assert_eq!(reloaded.spool_material, "PETG");
+        assert_eq!(spool_material_spec("unknown").0, "PLA");
 
         let mut policy = BacklightPolicy::new(0);
         reloaded.apply_to_backlight_policy(&mut policy);

@@ -1,8 +1,8 @@
-//! Pure-Rust early-boot framebuffer splash applet (`k2splash` / `helix-splash`).
+//! Pure-Rust early-boot framebuffer splash applet (`k2splash`).
 //!
-//! Preserves exact `SIGUSR1` handoff, `/tmp/helix-splash-status` heartbeat,
+//! Provides `SIGUSR1` handoff, `/tmp/k2splash-status` heartbeat,
 //! OOM safety floor, and 30s/180s lifetime semantics expected by `os/init` and
-//! `os/s6/services/helixscreen/run` (and future `k2screen`).
+//! `os/s6/services/k2screen/run`.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -66,18 +66,13 @@ fn env_or_pair(primary: &str, legacy: &str, default: &str) -> String {
 }
 
 fn read_dark_mode() -> bool {
-    for p in [
-        "/mnt/UDISK/printer_data_mainline/config/k2screen/settings.json",
-        "/run/helixscreen/config/settings.json",
-        "/mnt/UDISK/printer_data_mainline/config/helixscreen/settings.json",
-    ] {
-        if let Ok(raw) = fs::read_to_string(p) {
-            if raw.contains("\"dark_mode\": false") || raw.contains("\"dark_mode\":false") {
-                return false;
-            }
-            if raw.contains("\"dark_mode\": true") || raw.contains("\"dark_mode\":true") {
-                return true;
-            }
+    let p = "/mnt/UDISK/printer_data_mainline/config/k2screen/settings.json";
+    if let Ok(raw) = fs::read_to_string(p) {
+        if raw.contains("\"dark_mode\": false") || raw.contains("\"dark_mode\":false") {
+            return false;
+        }
+        if raw.contains("\"dark_mode\": true") || raw.contains("\"dark_mode\":true") {
+            return true;
         }
     }
     true
@@ -223,7 +218,7 @@ pub fn cli_main_args(args: Vec<String>) -> i32 {
     while i < args.len() {
         match args[i].as_str() {
             "-V" | "--version" => {
-                println!("k2splash {VERSION} (helix-splash compatible)");
+                println!("k2splash {VERSION}");
                 return 0;
             }
             "-w" if i + 1 < args.len() => {

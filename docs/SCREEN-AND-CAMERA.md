@@ -1,13 +1,14 @@
-# Touchscreen (HelixScreen) and Cameras (`k2cam` & `k2vision`)
+# Touchscreen (`k2screen`) and Cameras (`k2cam` & `k2vision`)
 
-K2-OpenKlipper OS bundles **HelixScreen `v1.1.2`** directly inside SquashFS (`/opt/helixscreen`), paired with the native Rust **`k2cam`** WebRTC chamber-camera daemon and **`k2vision`** nozzle-camera optical calibration CLI.
+K2-OpenKlipper OS runs a pure-Rust touchscreen UI (**`k2screen`** + **`k2splash`**, linked into `/opt/k2-openklipper/k2bin/k2bin`) over the zero-JSON binary UDS IPC socket `/run/k2raker-ui.sock`, paired with the native Rust **`k2cam`** WebRTC chamber-camera daemon and **`k2vision`** nozzle-camera optical calibration CLI.
 
-## Touchscreen (`HelixScreen`)
+## Touchscreen (`k2screen` & `k2splash`)
 
-- **Bundled out of the box:** Packaged declaratively via [nix/helixscreen.nix](../nix/helixscreen.nix) into `/opt/helixscreen` (`helix-screen`, `helix-splash`, `helix-watchdog`, LVGL assets, and K2-OpenKlipper platform hooks). Both USB `.img` installs and `deploy-os` upgrades ship the complete touchscreen UI with zero external downloads.
-- **Display & backlight integration:** Renders directly to `/dev/fb0` (`480×800` rotated `270°` landscape) with hardware `PWM5` backlight dimming and sleep via `/sys/class/backlight/backlight` (`0..255`, defaulting to **`120 s` dim to `20%` and `300 s` backlight off** for low idle power) and Goodix `GT911` capacitive touch (`/dev/input/event0`).
-- **Zero idle eMMC wear:** `/opt/helixscreen/config` points to RAM-backed `/run/helixscreen/config` (`event_journal.json`, `.helix-screen.lock`, `.crash_restart_count`, and `/tmp/helixscreen.log` stay in tmpfs), while persistent user preferences (`settings.json`, `helixscreen.env`, `themes/`, `custom_images/`, `printer_database.d/`) symlink to `/mnt/UDISK/printer_data_mainline/config/helixscreen/`.
-- **CPU isolation:** Supervised by `s6` ([os/s6/services/helixscreen/run](../os/s6/services/helixscreen/run)) and pinned to `CPU0` (`taskset 0x1`, `nice 10`) so `CPU1` stays dedicated to real-time Klipper MCU scheduling.
+- **Pure-Rust single-inode UI:** Built directly into `k2bin` (`k2screen/` crate) using a 4-bit anti-aliased **Inter 4.1** proportional font atlas with tabular numerals, direct ARGB8888 framebuffer dirty-rect blitting, and hardware-accelerated rotated touch hit-testing — zero C++/LVGL, zero `libstdc++`, zero Chromium/GTK, and `<6 MiB` RSS.
+- **Zero-JSON binary IPC:** Communicates directly with `k2raker` (`k2host` `CPU0`) over `/run/k2raker-ui.sock` (`ws=0` WebSocket connections, `0` JSON telemetry serialization on `CPU1`), with full simulator (`k2screen sim`), hardware probe (`k2screen probe`), and framebuffer capture (`k2screen fb-snap`) CLIs.
+- **Display & backlight integration:** Renders directly to `/dev/fb0` (`480×800` rotated `270°` landscape) with hardware `PWM5` backlight dimming and sleep via `/sys/class/backlight/backlight` (`0..255`, defaulting to **`120 s` dim to `20%` and `300 s` backlight off** with wake-touch absorption) and Goodix capacitive touch (`/dev/input/event0`).
+- **CFS & Rear-Spool control:** Supports both CFS slot loading (`CFS_LOAD_SLOT` / `CFS_UNLOAD_ACTIVE`) and rear-spool material/temp presets (`PLA`, `PETG`, `ABS`, `TPU` persisted in `/mnt/UDISK/printer_data_mainline/config/k2screen/settings.json`), plus offline `.thumbs/` preview cards and pre-print step toggles.
+- **CPU isolation:** Supervised by `s6` ([os/s6/services/k2screen/run](../os/s6/services/k2screen/run)) and pinned to `CPU0` (`taskset 0x1`, `nice 10`) so `CPU1` stays dedicated to real-time Klipper MCU scheduling.
 - **Wi-Fi management:** Connects directly to `wpa_supplicant` via `/etc/wifi/wpa_supplicant/sockets/wlan0` and `/run/wpa_supplicant/client`.
 
 ## Chamber Camera (`k2cam`)

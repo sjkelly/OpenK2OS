@@ -68,7 +68,7 @@ Send the output.
 
     K2_PASSWORD='<root-password>' nix run '.?submodules=1#deploy-os' -- --host PRINTER-IP
 
-It flashes the inactive A/B slot, reboots into K2-OpenKlipper OS, starts `k2busd`, Klipper, Moonraker, and HelixScreen, and verifies health. Open Mainsail at
+It flashes the inactive A/B slot, reboots into K2-OpenKlipper OS, starts `k2busd`, Klipper, Moonraker, and `k2screen`, and verifies health. Open Mainsail at
 `http://PRINTER-IP:4409/`.
 
 In the Mainsail console run, and send the replies:
@@ -253,7 +253,7 @@ not run on a real K2 Plus yet: stay by the printer and send the output.
       timeout: 600
 
   By default, the chamber LED turns off 5 minutes (`300 s`) after activity (and
-  turns back on automatically on `START_PRINT`), HelixScreen dims at `120 s`
+  turns back on automatically on `START_PRINT`), `k2screen` dims at `120 s`
   and sleeps the backlight at `300 s`, and after 10 minutes (`600 s`) idle all
   fans, chamber LED, nozzle-camera power, background loops, heaters, and motors
   shut down while the T113-i CPU governor switches to `schedutil`. Run

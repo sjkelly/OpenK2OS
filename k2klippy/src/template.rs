@@ -4095,7 +4095,6 @@ mod tests {
     use super::*;
     use crate::config::KlipperConfig;
     use serde_json::json;
-    use std::fs;
     use std::path::PathBuf;
 
     fn repo_root() -> PathBuf {
@@ -4152,34 +4151,6 @@ mod tests {
                 .unwrap_or_else(|e| panic!("load {}: {}", path.display(), e));
             let count = compile_all_templates_in_cfg(&cfg, rel);
             total_templates += count;
-        }
-
-        // Also scan os/etc/helixscreen/ for any .cfg files and default_macros G-code snippets.
-        let helix_dir = root.join("os/etc/helixscreen");
-        if let Ok(entries) = fs::read_dir(&helix_dir) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if p.extension().and_then(|e| e.to_str()) == Some("cfg") {
-                    let cfg = KlipperConfig::load(&p).unwrap();
-                    total_templates += compile_all_templates_in_cfg(&cfg, "os/etc/helixscreen");
-                } else if p.file_name().and_then(|n| n.to_str()) == Some("settings.json.example") {
-                    let raw_json = fs::read_to_string(&p).unwrap();
-                    let parsed: JsonValue = serde_json::from_str(&raw_json).unwrap();
-                    if let Some(macros) = parsed
-                        .pointer("/printers/default/default_macros")
-                        .and_then(|v| v.as_object())
-                    {
-                        for (_name, val) in macros {
-                            let snippet = val
-                                .as_str()
-                                .or_else(|| val.get("gcode").and_then(|g| g.as_str()))
-                                .unwrap_or("");
-                            CompiledTemplate::compile(snippet).unwrap();
-                            total_templates += 1;
-                        }
-                    }
-                }
-            }
         }
 
         assert!(

@@ -6,11 +6,11 @@
 
 use k2raker::ui_ipc::{CfsSlotInfo, PrintState, UiCommand, UiFileEntry, UiReply, UiSnapshot};
 
-use crate::fb::{Canvas, Rect, TextAlign};
-use crate::settings::ScreenSettings;
+use crate::fb::{Canvas, FontSize, Rect, TextAlign};
+use crate::settings::{spool_material_spec, ScreenSettings, SPOOL_MATERIALS};
 use crate::theme::{
-    draw_badge, draw_button, draw_card, draw_signal_bars, draw_temp_gauge, draw_toggle,
-    format_duration, HitMap, Theme,
+    draw_badge, draw_button, draw_card, draw_nav_icon, draw_signal_bars, draw_temp_gauge,
+    draw_toggle, format_duration, HitMap, NavIcon, Theme,
 };
 use crate::thumbs::ThumbCache;
 use crate::touch::{SwipeDir, TouchGesture};
@@ -62,6 +62,8 @@ pub enum UiAction {
         slot: Option<String>,
     },
     UnloadFilament,
+    SetSpoolMaterial(&'static str),
+    CycleSpoolMaterial,
     JogAxis {
         axis: char,
         sign: f32,
@@ -495,7 +497,30 @@ impl UiApp {
             }
             UiAction::SetStepMm(mm) => self.jog_step_mm = mm,
             UiAction::SetExtrudeMm(mm) => self.extrude_mm = mm,
+            UiAction::SetSpoolMaterial(mat) => {
+                let (canon, temp, _) = spool_material_spec(mat);
+                self.settings.spool_material = canon.to_string();
+                effects.push(UiEffect::SaveSettings(self.settings.clone()));
+                self.show_toast(format!("Rear spool: {canon} ({temp}°C)"), false, now_ms);
+            }
+            UiAction::CycleSpoolMaterial => {
+                let cur = spool_material_spec(&self.settings.spool_material).0;
+                let idx = SPOOL_MATERIALS
+                    .iter()
+                    .position(|(m, _, _)| *m == cur)
+                    .unwrap_or(0);
+                let (next_mat, next_temp, _) =
+                    SPOOL_MATERIALS[(idx + 1) % SPOOL_MATERIALS.len()];
+                self.settings.spool_material = next_mat.to_string();
+                effects.push(UiEffect::SaveSettings(self.settings.clone()));
+                self.show_toast(
+                    format!("Rear spool: {next_mat} ({next_temp}°C)"),
+                    false,
+                    now_ms,
+                );
+            }
             UiAction::LoadFilament { slot } => {
+                let (mat, mat_temp, _) = spool_material_spec(&self.settings.spool_material);
                 if self.snap.print_state == PrintState::Printing {
                     self.show_toast(
                         "Pause the active print before loading filament",
@@ -506,9 +531,13 @@ impl UiApp {
                     let s_up = s.to_ascii_uppercase();
                     if s_up == "E" {
                         effects.push(UiEffect::SendCommand(UiCommand::RunGcode {
-                            script: "LOAD_FILAMENT SLOT=E".to_string(),
+                            script: format!("LOAD_FILAMENT SLOT=E TEMP={mat_temp} MATERIAL={mat}"),
                         }));
-                        self.show_toast("Loading rear spool (Slot E)...", false, now_ms);
+                        self.show_toast(
+                            format!("Loading rear spool ({mat} {mat_temp}°C)..."),
+                            false,
+                            now_ms,
+                        );
                     } else if !self.snap.cfs_connected {
                         self.show_toast(
                             "No CFS connected — use Slot E (Rear Spool) to load filament",
@@ -525,9 +554,13 @@ impl UiApp {
                     || self.snap.active_slot.eq_ignore_ascii_case("E")
                 {
                     effects.push(UiEffect::SendCommand(UiCommand::RunGcode {
-                        script: "LOAD_FILAMENT SLOT=E".to_string(),
+                        script: format!("LOAD_FILAMENT SLOT=E TEMP={mat_temp} MATERIAL={mat}"),
                     }));
-                    self.show_toast("Loading rear spool (Slot E)...", false, now_ms);
+                    self.show_toast(
+                        format!("Loading rear spool ({mat} {mat_temp}°C)..."),
+                        false,
+                        now_ms,
+                    );
                 } else {
                     let act_up = self.snap.active_slot.to_ascii_uppercase();
                     if matches!(act_up.as_str(), "A" | "B" | "C" | "D") {
@@ -553,10 +586,15 @@ impl UiApp {
                         now_ms,
                     );
                 } else if self.is_rear_spool_unload() {
+                    let (mat, mat_temp, _) = spool_material_spec(&self.settings.spool_material);
                     effects.push(UiEffect::SendCommand(UiCommand::RunGcode {
-                        script: "UNLOAD_FILAMENT SLOT=E".to_string(),
+                        script: format!("UNLOAD_FILAMENT SLOT=E TEMP={mat_temp}"),
                     }));
-                    self.show_toast("Unloading rear spool...", false, now_ms);
+                    self.show_toast(
+                        format!("Unloading rear spool ({mat} {mat_temp}°C)..."),
+                        false,
+                        now_ms,
+                    );
                 } else {
                     effects.push(UiEffect::SendCommand(UiCommand::RunGcode {
                         script: "CFS_UNLOAD_ACTIVE".to_string(),
@@ -1075,28 +1113,51 @@ impl UiApp {
         c.fill_rect(0, 49, 90, LOGICAL_H - 49, t.nav_bg);
         c.draw_vline(90, 49, (LOGICAL_H - 49) as i32, t.border);
 
+        let hw_lbl = if self.snap.cfs_connected { "CFS" } else { "Spool" };
         let items = [
-            (Screen::Home, "Home", matches!(self.screen, Screen::Home | Screen::Tune)),
-            (Screen::Temps, "Temps", self.screen == Screen::Temps),
-            (Screen::Control, "Ctrl", self.screen == Screen::Control),
+            (
+                Screen::Home,
+                "Home",
+                NavIcon::Home,
+                matches!(self.screen, Screen::Home | Screen::Tune),
+            ),
+            (
+                Screen::Temps,
+                "Temps",
+                NavIcon::Temps,
+                self.screen == Screen::Temps,
+            ),
+            (
+                Screen::Control,
+                "Ctrl",
+                NavIcon::Control,
+                self.screen == Screen::Control,
+            ),
             (
                 Screen::Files,
                 "Files",
+                NavIcon::Files,
                 matches!(self.screen, Screen::Files | Screen::PrintPreview(_)),
             ),
-            (Screen::Hardware, "CFS", self.screen == Screen::Hardware),
+            (
+                Screen::Hardware,
+                hw_lbl,
+                NavIcon::Spool,
+                self.screen == Screen::Hardware,
+            ),
             (
                 Screen::Settings,
                 "Setup",
+                NavIcon::Setup,
                 matches!(self.screen, Screen::Settings | Screen::Wifi),
             ),
         ];
 
-        for (i, (target, label, active)) in items.iter().enumerate() {
+        for (i, (target, label, icon, active)) in items.iter().enumerate() {
             let r = Rect::new(5, 56 + (i as i32) * 70, 80, 62);
             let bg = if *active { t.btn_active } else { t.btn_bg };
             let fg = if *active { 0xffff_ffff } else { t.text };
-            draw_button(c, r, label, 1, bg, fg, Some(t.border));
+            draw_card(c, r, 8, bg, t.border);
             if *active {
                 c.fill_rect(
                     r.x.max(0) as u32,
@@ -1106,6 +1167,14 @@ impl UiApp {
                     t.accent,
                 );
             }
+            draw_nav_icon(c, r.x + 41, r.y + 21, *icon, fg);
+            c.draw_text_ellipsis_sized(
+                Rect::new(r.x + 4, r.y + 37, r.w - 8, 20),
+                FontSize::Sm,
+                fg,
+                TextAlign::Center,
+                label,
+            );
             self.hit_map.push(r, UiAction::OpenScreen(*target));
         }
     }
@@ -1227,9 +1296,9 @@ impl UiApp {
                 t.accent,
                 &format!("{pct}%"),
             );
-            c.draw_text_ellipsis(
+            c.draw_text_ellipsis_sized(
                 Rect::new(info_x, left_r.y + 78, info_w, 20),
-                1,
+                FontSize::Sm,
                 t.text_muted,
                 TextAlign::Left,
                 &format!(
@@ -1244,9 +1313,9 @@ impl UiApp {
             } else {
                 0
             };
-            c.draw_text_ellipsis(
+            c.draw_text_ellipsis_sized(
                 Rect::new(info_x, left_r.y + 104, info_w, 20),
-                1,
+                FontSize::Sm,
                 t.text_muted,
                 TextAlign::Left,
                 &format!(
@@ -1903,49 +1972,76 @@ impl UiApp {
             );
         }
 
-        let fil_label = if !self.snap.cfs_connected {
-            if self.snap.filament_detected {
-                "Rear Spool (E): OK".to_string()
-            } else {
-                "Rear Spool (E): Empty".to_string()
-            }
-        } else if self.snap.active_slot.is_empty() {
-            if self.snap.filament_detected {
-                "CFS: Sensor OK".to_string()
-            } else {
-                "CFS: Unloaded".to_string()
+        let (cur_mat, cur_temp, _) = spool_material_spec(&self.settings.spool_material);
+        if !self.snap.cfs_connected {
+            for (mi, &(m_name, _, _)) in SPOOL_MATERIALS.iter().enumerate() {
+                let mr = Rect::new(right_r.x + 12 + (mi as i32) * 62, right_r.y + 274, 58, 30);
+                let sel = m_name == cur_mat;
+                draw_card(
+                    c,
+                    mr,
+                    6,
+                    if sel { t.btn_active } else { t.btn_bg },
+                    t.border,
+                );
+                c.draw_text_ellipsis_sized(
+                    mr,
+                    FontSize::Sm,
+                    if sel { 0xffff_ffff } else { t.text },
+                    TextAlign::Center,
+                    m_name,
+                );
+                self.hit_map.push(mr, UiAction::SetSpoolMaterial(m_name));
             }
         } else {
-            format!(
-                "CFS Slot {}: {}",
-                self.snap.active_slot,
-                if self.snap.filament_detected { "OK" } else { "Empty" }
-            )
-        };
-        draw_badge(
-            c,
-            Rect::new(right_r.x + 12, right_r.y + 276, right_r.w - 24, 28),
-            &fil_label,
-            if self.snap.filament_detected { t.card_alt_bg } else { t.warning },
-            if self.snap.filament_detected { t.text } else { 0xff0f_172a },
-        );
+            let fil_label = if self.snap.active_slot.is_empty() {
+                if self.snap.filament_detected {
+                    format!("Rear Spool: {cur_mat} {cur_temp}°C (OK)")
+                } else {
+                    format!("CFS Unloaded · E: {cur_mat} {cur_temp}°C")
+                }
+            } else {
+                format!(
+                    "CFS Slot {}: {}",
+                    self.snap.active_slot,
+                    if self.snap.filament_detected { "OK" } else { "Empty" }
+                )
+            };
+            let b_r = Rect::new(right_r.x + 12, right_r.y + 274, right_r.w - 24, 30);
+            draw_badge(
+                c,
+                b_r,
+                &fil_label,
+                if self.snap.filament_detected { t.card_alt_bg } else { t.warning },
+                if self.snap.filament_detected { t.text } else { 0xff0f_172a },
+            );
+            self.hit_map.push(b_r, UiAction::CycleSpoolMaterial);
+        }
+
         let stage_box = Rect::new(right_r.x + 12, right_r.y + 312, right_r.w - 24, 44);
         draw_card(c, stage_box, 8, t.card_alt_bg, t.border);
-        let stage_txt = if self.snap.display_message.is_empty() {
-            "Status: Idle"
+        let sens = if self.snap.filament_detected {
+            "Sensor: OK"
         } else {
-            self.snap.display_message.as_str()
+            "Sensor: Empty"
         };
-        c.draw_text_ellipsis(
+        let stage_txt = if self.snap.display_message.is_empty() {
+            format!("{sens} · {cur_mat} {cur_temp}°C")
+        } else {
+            format!("{sens} · {}", self.snap.display_message)
+        };
+        c.draw_text_ellipsis_sized(
             Rect::new(stage_box.x + 8, stage_box.y, stage_box.w - 16, stage_box.h),
-            1,
-            if self.snap.display_message.is_empty() {
-                t.text_muted
-            } else {
+            FontSize::Sm,
+            if !self.snap.display_message.is_empty() {
                 t.accent
+            } else if !self.snap.filament_detected {
+                t.warning
+            } else {
+                t.text_muted
             },
             TextAlign::Left,
-            stage_txt,
+            &stage_txt,
         );
     }
 
@@ -2039,9 +2135,9 @@ impl UiApp {
                 f.first_layer_extruder_temp,
                 f.first_layer_bed_temp
             );
-            c.draw_text_ellipsis(
+            c.draw_text_ellipsis_sized(
                 Rect::new(cr.x + 8, cr.y + 144, cw - 16, 22),
-                1,
+                FontSize::Sm,
                 t.text_muted,
                 TextAlign::Left,
                 &meta_line,
@@ -2090,9 +2186,9 @@ impl UiApp {
             ),
         ];
         for (li, line) in lines.iter().enumerate() {
-            c.draw_text_ellipsis(
+            c.draw_text_ellipsis_sized(
                 Rect::new(left_r.x + 12, left_r.y + 280 + (li as i32) * 30, 258, 24),
-                1,
+                FontSize::Sm,
                 t.text_muted,
                 TextAlign::Left,
                 line,
@@ -2327,22 +2423,39 @@ impl UiApp {
         let cfs_box = Rect::new(area.x, area.y, area.w, 200);
         draw_card(c, cfs_box, 12, t.card_bg, t.border);
         let rear_unload = self.is_rear_spool_unload();
-        let cfs_title = if self.snap.cfs_connected {
-            format!(
+        let (mat_name, mat_temp, mat_color) = spool_material_spec(&self.settings.spool_material);
+        if self.snap.cfs_connected {
+            let cfs_title = format!(
                 "CFS Filament (Online)  Active: {}",
                 if self.snap.active_slot.is_empty() {
                     "None"
                 } else {
                     &self.snap.active_slot
                 }
-            )
+            );
+            c.draw_text(cfs_box.x + 12, cfs_box.y + 12, 1, t.text, &cfs_title);
         } else {
-            format!(
-                "Rear Spool (No CFS)  Sensor: {}",
-                if self.snap.filament_detected { "OK" } else { "Empty" }
-            )
-        };
-        c.draw_text(cfs_box.x + 12, cfs_box.y + 12, 1, t.text, &cfs_title);
+            c.draw_text(cfs_box.x + 12, cfs_box.y + 12, 1, t.text, "Rear Spool (No CFS)");
+            for (mi, &(m_lbl, _, _)) in SPOOL_MATERIALS.iter().enumerate() {
+                let pr = Rect::new(cfs_box.x + 196 + (mi as i32) * 66, cfs_box.y + 7, 60, 30);
+                let sel = m_lbl == mat_name;
+                draw_card(
+                    c,
+                    pr,
+                    6,
+                    if sel { t.btn_active } else { t.btn_bg },
+                    t.border,
+                );
+                c.draw_text_ellipsis_sized(
+                    pr,
+                    FontSize::Sm,
+                    if sel { 0xffff_ffff } else { t.text },
+                    TextAlign::Center,
+                    m_lbl,
+                );
+                self.hit_map.push(pr, UiAction::SetSpoolMaterial(m_lbl));
+            }
+        }
         let unload_r = Rect::new(cfs_box.x + cfs_box.w - 142, cfs_box.y + 6, 130, 34);
         draw_button(
             c,
@@ -2382,10 +2495,15 @@ impl UiApp {
                 t.card_alt_bg,
                 if highlight { t.success } else { t.border },
             );
+            let swatch = if is_external && slot.color_rgb == 0 {
+                mat_color
+            } else {
+                0xff00_0000 | slot.color_rgb
+            };
             c.fill_rounded_rect(
                 Rect::new(slot_r.x + 8, slot_r.y + 8, 38, 18),
                 4,
-                0xff00_0000 | slot.color_rgb,
+                swatch,
             );
             c.draw_text(
                 slot_r.x + 54,
@@ -2394,14 +2512,21 @@ impl UiApp {
                 t.text,
                 &format!("Slot {}", slot.name),
             );
-            let mat_lbl = if slot.material.is_empty() {
-                if is_external { "Rear Spool" } else { "Empty" }
+            let ext_mat_txt = format!("{mat_name} · {mat_temp}°C");
+            let mat_lbl = if is_external {
+                if !self.snap.cfs_connected || slot.material.is_empty() {
+                    ext_mat_txt.as_str()
+                } else {
+                    slot.material.as_str()
+                }
+            } else if slot.material.is_empty() {
+                "Empty"
             } else {
                 slot.material.as_str()
             };
-            c.draw_text_ellipsis(
+            c.draw_text_ellipsis_sized(
                 Rect::new(slot_r.x + 8, slot_r.y + 34, 113, 20),
-                1,
+                if is_external { FontSize::Sm } else { FontSize::Md },
                 if slot.material.is_empty() && !is_external {
                     t.text_muted
                 } else {
@@ -2410,6 +2535,12 @@ impl UiApp {
                 TextAlign::Left,
                 mat_lbl,
             );
+            if is_external {
+                self.hit_map.push(
+                    Rect::new(slot_r.x + 4, slot_r.y + 30, 121, 52),
+                    UiAction::CycleSpoolMaterial,
+                );
+            }
             let sub_line = if is_external {
                 if self.snap.filament_detected {
                     "Sensor: OK".to_string()
@@ -2421,9 +2552,9 @@ impl UiApp {
             } else {
                 "No CFS Hub".to_string()
             };
-            c.draw_text_ellipsis(
+            c.draw_text_ellipsis_sized(
                 Rect::new(slot_r.x + 8, slot_r.y + 56, 113, 20),
-                1,
+                FontSize::Sm,
                 if is_external {
                     if self.snap.filament_detected { t.success } else { t.warning }
                 } else {
@@ -2519,26 +2650,26 @@ impl UiApp {
                     if m.online { t.success } else { t.danger },
                     0xffff_ffff,
                 );
-                c.draw_text_ellipsis(
+                c.draw_text_ellipsis_sized(
                     Rect::new(mr.x + 8, mr.y + 34, 113, 20),
-                    1,
+                    FontSize::Sm,
                     t.text,
                     TextAlign::Left,
                     &format!("T: {:.1}°C", m.temp_c),
                 );
-                c.draw_text_ellipsis(
+                c.draw_text_ellipsis_sized(
                     Rect::new(mr.x + 8, mr.y + 58, 113, 20),
-                    1,
+                    FontSize::Sm,
                     t.text_muted,
                     TextAlign::Left,
-                    &format!("Iq:{}mA", m.iq_ma),
+                    &format!("Iq: {}mA", m.iq_ma),
                 );
-                c.draw_text_ellipsis(
+                c.draw_text_ellipsis_sized(
                     Rect::new(mr.x + 8, mr.y + 82, 113, 20),
-                    1,
+                    FontSize::Sm,
                     t.text_muted,
                     TextAlign::Left,
-                    &format!("Id:{}mA", m.id_ma),
+                    &format!("Id: {}mA", m.id_ma),
                 );
                 draw_badge(
                     c,
@@ -2559,9 +2690,10 @@ impl UiApp {
             self.snap.mem_used_kb / 1024,
             self.snap.mem_total_kb / 1024
         );
-        c.draw_text_ellipsis(
-            Rect::new(mot_box.x + 12, mot_box.y + 178, mot_box.w - 24, 24),
-            1,
+        let mot_sys_r = Rect::new(mot_box.x + 12, mot_box.y + 178, mot_box.w - 24, 24);
+        c.draw_text_ellipsis_sized(
+            mot_sys_r,
+            FontSize::Sm,
             t.text_muted,
             TextAlign::Left,
             &sys_txt,
@@ -3076,16 +3208,16 @@ fn draw_home_thermal_card(
     }
     let tx = if show_gauge { rect.x + 84 } else { rect.x + 12 };
     let tw = (rect.x + rect.w - 10) - tx;
-    c.draw_text_ellipsis(
+    c.draw_text_ellipsis_sized(
         Rect::new(tx, rect.y + 8, tw, 22),
-        1,
+        FontSize::Sm,
         t.text_muted,
         TextAlign::Left,
         label,
     );
-    c.draw_text_ellipsis(
+    c.draw_text_ellipsis_sized(
         Rect::new(tx, rect.y + 32, tw, 34),
-        2,
+        FontSize::Lg,
         t.text,
         TextAlign::Left,
         &format!("{temp_c:.1}°"),
@@ -3095,9 +3227,9 @@ fn draw_home_thermal_card(
     } else {
         "Off".to_string()
     };
-    c.draw_text_ellipsis(
+    c.draw_text_ellipsis_sized(
         Rect::new(tx, rect.y + 68, tw, 20),
-        1,
+        FontSize::Sm,
         if target_c > 0.5 { accent } else { t.text_muted },
         TextAlign::Left,
         &tgt_txt,
@@ -3579,7 +3711,7 @@ mod tests {
         assert_eq!(
             load_e,
             vec![UiEffect::SendCommand(UiCommand::RunGcode {
-                script: "LOAD_FILAMENT SLOT=E".into(),
+                script: "LOAD_FILAMENT SLOT=E TEMP=220 MATERIAL=PLA".into(),
             })]
         );
         for eff in load_e {
@@ -3679,7 +3811,7 @@ mod tests {
         assert_eq!(
             unload_hw,
             vec![UiEffect::SendCommand(UiCommand::RunGcode {
-                script: "UNLOAD_FILAMENT SLOT=E".into(),
+                script: "UNLOAD_FILAMENT SLOT=E TEMP=220".into(),
             })]
         );
         for eff in unload_hw {
@@ -3692,7 +3824,19 @@ mod tests {
         app.on_snapshot(sim.snap.clone());
         assert!(!app.snap.filament_detected);
 
-        // Control screen Load & Unload also emit SLOT=E on rear-spool printer
+        // Select PETG preset on Hardware -> emits SaveSettings + updates LOAD/UNLOAD TEMP=240 MATERIAL=PETG
+        let petg_hw = tap_action(
+            &mut app,
+            &mut canvas,
+            &mut thumbs,
+            |a| matches!(a, UiAction::SetSpoolMaterial("PETG")),
+            20_500,
+        );
+        assert!(petg_hw
+            .iter()
+            .any(|e| matches!(e, UiEffect::SaveSettings(s) if s.spool_material == "PETG")));
+
+        // Control screen Load & Unload also emit SLOT=E with active preset on rear-spool printer
         sim.snap.filament_detected = true;
         app.on_snapshot(sim.snap.clone());
         tap_action(
@@ -3712,7 +3856,7 @@ mod tests {
         assert_eq!(
             load_ctl,
             vec![UiEffect::SendCommand(UiCommand::RunGcode {
-                script: "LOAD_FILAMENT SLOT=E".into(),
+                script: "LOAD_FILAMENT SLOT=E TEMP=240 MATERIAL=PETG".into(),
             })]
         );
         let unload_ctl = tap_action(
@@ -3725,7 +3869,32 @@ mod tests {
         assert_eq!(
             unload_ctl,
             vec![UiEffect::SendCommand(UiCommand::RunGcode {
-                script: "UNLOAD_FILAMENT SLOT=E".into(),
+                script: "UNLOAD_FILAMENT SLOT=E TEMP=240".into(),
+            })]
+        );
+
+        // Switch preset on Control to TPU -> emits SaveSettings + LOAD uses TEMP=220 MATERIAL=TPU
+        let tpu_ctl = tap_action(
+            &mut app,
+            &mut canvas,
+            &mut thumbs,
+            |a| matches!(a, UiAction::SetSpoolMaterial("TPU")),
+            21_300,
+        );
+        assert!(tpu_ctl
+            .iter()
+            .any(|e| matches!(e, UiEffect::SaveSettings(s) if s.spool_material == "TPU")));
+        let load_tpu = tap_action(
+            &mut app,
+            &mut canvas,
+            &mut thumbs,
+            |a| matches!(a, UiAction::LoadFilament { slot: None }),
+            21_400,
+        );
+        assert_eq!(
+            load_tpu,
+            vec![UiEffect::SendCommand(UiCommand::RunGcode {
+                script: "LOAD_FILAMENT SLOT=E TEMP=220 MATERIAL=TPU".into(),
             })]
         );
 
@@ -3743,7 +3912,7 @@ mod tests {
         assert_eq!(
             paused_unload,
             vec![UiEffect::SendCommand(UiCommand::RunGcode {
-                script: "UNLOAD_FILAMENT SLOT=E".into(),
+                script: "UNLOAD_FILAMENT SLOT=E TEMP=220".into(),
             })]
         );
     }
@@ -3856,7 +4025,7 @@ mod tests {
         assert_eq!(
             unload_rear,
             vec![UiEffect::SendCommand(UiCommand::RunGcode {
-                script: "UNLOAD_FILAMENT SLOT=E".into(),
+                script: "UNLOAD_FILAMENT SLOT=E TEMP=220".into(),
             })]
         );
         tap_action(
@@ -3865,6 +4034,13 @@ mod tests {
             &mut thumbs,
             |a| matches!(a, UiAction::OpenScreen(Screen::Hardware)),
             300,
+        );
+        tap_action(
+            &mut app,
+            &mut canvas,
+            &mut thumbs,
+            |a| matches!(a, UiAction::CycleSpoolMaterial),
+            310,
         );
         let load_ext_on_cfs = tap_action(
             &mut app,
@@ -3876,7 +4052,7 @@ mod tests {
         assert_eq!(
             load_ext_on_cfs,
             vec![UiEffect::SendCommand(UiCommand::RunGcode {
-                script: "LOAD_FILAMENT SLOT=E".into(),
+                script: "LOAD_FILAMENT SLOT=E TEMP=240 MATERIAL=PETG".into(),
             })]
         );
     }

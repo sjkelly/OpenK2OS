@@ -790,6 +790,10 @@ impl SimUiClient {
                         self.snap.display_message = "Unloading CFS".to_string();
                     } else if up == "LOAD_FILAMENT" || up.starts_with("LOAD_FILAMENT ") {
                         let slot = parse_gcode_kv(&up, "SLOT");
+                        let temp = parse_gcode_kv(&up, "TEMP")
+                            .and_then(|v| v.parse::<f32>().ok())
+                            .unwrap_or(220.0);
+                        let material = parse_gcode_kv(&up, "MATERIAL");
                         if self.snap.cfs_connected && slot.is_none() {
                             return UiReply::Err {
                                 code: 400,
@@ -804,8 +808,14 @@ impl SimUiClient {
                                     message: "Push the filament in from the rear spool holder until it stops at the extruder, then run LOAD_FILAMENT again".into(),
                                 };
                             }
-                            self.snap.extruder_target = 240.0;
+                            self.snap.extruder_target = temp;
                             self.snap.active_slot = "E".to_string();
+                            if let Some(mat) = material {
+                                if let Some(c) = self.snap.cfs_slots.iter_mut().find(|c| c.name == "E") {
+                                    c.material = mat;
+                                    c.loaded = true;
+                                }
+                            }
                             self.snap.display_message = "Loading the external spool".to_string();
                         } else if let Some(s) = slot {
                             self.snap.active_slot = s.clone();
@@ -817,9 +827,12 @@ impl SimUiClient {
                         }
                     } else if up == "UNLOAD_FILAMENT" || up.starts_with("UNLOAD_FILAMENT ") {
                         let slot = parse_gcode_kv(&up, "SLOT");
+                        let temp = parse_gcode_kv(&up, "TEMP")
+                            .and_then(|v| v.parse::<f32>().ok())
+                            .unwrap_or(220.0);
                         let rear = slot.as_deref() == Some("E") || !self.snap.cfs_connected;
                         if rear {
-                            self.snap.extruder_target = 240.0;
+                            self.snap.extruder_target = temp;
                             self.snap.filament_detected = false;
                             if self.snap.cfs_connected {
                                 self.snap.active_slot.clear();

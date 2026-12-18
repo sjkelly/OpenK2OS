@@ -17,13 +17,12 @@ source via `buildNpmPackage` from the `upstream/mainsail` submodule
 <https://github.com/mainsail-crew/mainsail>). Version metadata is kept in
 `os/etc/mainsail-meta/release_info.json`.
 
-## HelixScreen
+## Inter Font (`k2screen`)
 
-HelixScreen `v1.1.2` is fetched from source and cross-compiled declaratively for
-ARMv7 (`Allwinner T113-i`) via `nix/helixscreen.nix` from
-<https://github.com/prestonbrown/helixscreen> (GNU GPLv3), with cloud SSL/self-update
-and telemetry upload subsystems compiled out (`ENABLE_SSL=no`,
-`ENABLE_DIAGNOSTIC_UPLOADS=no`).
+The **Inter** font family (`v4.1`, SIL Open Font License 1.1,
+<https://rsms.me/inter/>) is pre-rasterized offline (`tools/gen_font_atlas.py`)
+into `k2screen/src/font_atlas.rs` as a 4-bit anti-aliased proportional font
+atlas with tabular numerals.
 
 ## Linux Kernel
 

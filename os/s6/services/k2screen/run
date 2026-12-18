@@ -27,15 +27,13 @@ fi
 
 # Adopt early /init splash PID if running, otherwise start k2splash on service restart
 EARLY_SPLASH_PID=""
-for pid_file in /run/k2splash.pid /run/helix-splash.pid; do
-    if [ -r "$pid_file" ]; then
-        _sp=$(cat "$pid_file" 2>/dev/null || true)
-        if [ -n "$_sp" ] && kill -0 "$_sp" 2>/dev/null; then
-            EARLY_SPLASH_PID=$_sp
-        fi
-        rm -f "$pid_file" 2>/dev/null || true
+if [ -r /run/k2splash.pid ]; then
+    _sp=$(cat /run/k2splash.pid 2>/dev/null || true)
+    if [ -n "$_sp" ] && kill -0 "$_sp" 2>/dev/null; then
+        EARLY_SPLASH_PID=$_sp
     fi
-done
+    rm -f /run/k2splash.pid 2>/dev/null || true
+fi
 if [ -z "$EARLY_SPLASH_PID" ] && [ -x /usr/bin/k2splash ] && [ "${K2_NO_SPLASH:-0}" != "1" ]; then
     printf 'Starting k2screen...\n' > "$SPLASH_STATUS" 2>/dev/null || true
     K2_FB_DEVICE="${K2_FB_DEVICE:-/dev/fb0}" \

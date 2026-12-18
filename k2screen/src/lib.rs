@@ -10,6 +10,7 @@ use crate::sim::{render_test_card, run_probe, run_sim_scenarios, serve_mock_ipc,
 pub mod backlight;
 pub mod client;
 pub mod fb;
+pub mod font_atlas;
 pub mod runtime;
 pub mod settings;
 pub mod sim;

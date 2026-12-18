@@ -1,6 +1,6 @@
 # Installing K2-OpenKlipper OS (step by step)
 
-K2-OpenKlipper OS (`k2os`) replaces Creality's closed control stack with a declarative **`29.8 MiB` Zero-Python Pure-Rust** ARMv7 Linux `6.18` LTS + SquashFS operating system running pure-Rust `k2klippy` + `k2raker` (Moonraker `API 1.4.0`), Hark Mainsail (`:80` / `:4409` / `:4408`), **HelixScreen `v1.1.2`** on the touchscreen, native Rust closed-loop RS485 motor-bus (`k2busd`) and WebRTC camera (`k2cam`) daemons, and open strain-gauge PRTouch + CFS drivers.
+K2-OpenKlipper OS (`k2os`) replaces Creality's closed control stack with a declarative **`~13.2 MiB` Zero-Python Pure-Rust** ARMv7 Linux `6.18` LTS + SquashFS operating system running pure-Rust `k2klippy` + `k2raker` (Moonraker `API 1.4.0`), Hark Mainsail (`:80` / `:4409` / `:4408`), pure-Rust **`k2screen` / `k2splash`** on the touchscreen, native Rust closed-loop RS485 motor-bus (`k2busd`) and WebRTC camera (`k2cam`) daemons, and open strain-gauge PRTouch + CFS drivers.
 
 It flashes **strictly into the inactive A/B eMMC slot** (`bootB`/`rootfsB` or `bootA`/`rootfsA`):
 - Your existing Creality OS slot is **never overwritten** and remains intact as U-Boot `boot_safe` for a one-command rollback.
@@ -22,9 +22,9 @@ It flashes **strictly into the inactive A/B eMMC slot** (`bootB`/`rootfsB` or `b
    Format a USB stick as **FAT32** or **exFAT** and copy `CR0CN240110C10_R_202612090000_ota_img_V1.2.0.0.img` to the root directory of the USB stick.
 3. **Upgrade on the printer:**
    Plug the USB stick into the printer while idle on stock Creality OS (`1.1.7.0` or `1.1.8.0`). Tap **Upgrade** when the firmware dialog appears on the touchscreen.
-   - Stock `swupdate` writes the mainline `6.18.64-k2plus` kernel and K2OS SquashFS (including HelixScreen) into the inactive A/B slot, harvests the printer's factory Broadcom Wi-Fi firmware and board identity, migrates your Wi-Fi/SSH/password/timezone into `/overlay/k2os/upper` (leaving stock `/overlay/upper` untouched), sets `boot_safe` to your untouched stock slot, and reboots.
+   - Stock `swupdate` writes the mainline `6.18.64-k2plus` kernel and K2OS SquashFS into the inactive A/B slot, harvests the printer's factory Broadcom Wi-Fi firmware and board identity, migrates your Wi-Fi/SSH/password/timezone into `/overlay/k2os/upper` (leaving stock `/overlay/upper` untouched), sets `boot_safe` to your untouched stock slot, and reboots.
 4. **Open Mainsail:**
-   After reboot (~10–15 seconds), **HelixScreen** appears on the touchscreen and **Hark Mainsail** is live directly at:
+   After reboot (~10–15 seconds), **`k2screen`** appears on the touchscreen and **Hark Mainsail** is live directly at:
    ```
    http://PRINTER-IP/
    ```
@@ -127,7 +127,7 @@ CFS_TOOL_MAP RESET=1            ; reset to A-D
 
 ### Printers Without a CFS
 
-Nothing needs configuring (`cfs_fitted: auto` in `[k2_cfs]`): when no CFS responds on RS485 at startup, K2-OpenKlipper automatically switches to external rear-spool mode (`SLOT=E`). Use `LOAD_FILAMENT` and `UNLOAD_FILAMENT` from Mainsail or HelixScreen to load/unload filament.
+Nothing needs configuring (`cfs_fitted: auto` in `[k2_cfs]`): when no CFS responds on RS485 at startup, K2-OpenKlipper automatically switches to external rear-spool mode (`SLOT=E`). Use `LOAD_FILAMENT` and `UNLOAD_FILAMENT` from Mainsail or `k2screen` (`Ctrl` / `Spool`) to load/unload filament.
 
 ---
 

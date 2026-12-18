@@ -40,7 +40,6 @@ struct ReleaseInfoJson {
 #[derive(Debug, Clone)]
 pub struct UpdateManagerStub {
     pub bundle_root: PathBuf,
-    pub helix_root: PathBuf,
     pub channel: String,
 }
 
@@ -48,7 +47,6 @@ impl Default for UpdateManagerStub {
     fn default() -> Self {
         Self {
             bundle_root: PathBuf::from("/opt/k2-openklipper"),
-            helix_root: PathBuf::from("/opt/helixscreen"),
             channel: "dev".to_string(),
         }
     }
@@ -67,15 +65,10 @@ impl UpdateManagerStub {
         }
     }
 
-    pub fn with_roots(
-        bundle_root: PathBuf,
-        helix_root: PathBuf,
-        channel: impl Into<String>,
-    ) -> Self {
+    pub fn with_root(bundle_root: PathBuf, channel: impl Into<String>) -> Self {
         let ch = channel.into();
         Self {
             bundle_root,
-            helix_root,
             channel: if ch.is_empty() {
                 "dev".to_string()
             } else {
@@ -181,14 +174,6 @@ impl UpdateManagerStub {
             vinfo.insert(
                 "mainsail".to_string(),
                 self.build_app_entry("mainsail", "grant0013", "mainsail", &ver, "web"),
-            );
-        }
-
-        let helix_rinfo = self.helix_root.join("release_info.json");
-        if let Some((owner, repo, ver)) = Self::read_release_info(&helix_rinfo) {
-            vinfo.insert(
-                "helixscreen".to_string(),
-                self.build_app_entry("helixscreen", &owner, &repo, &ver, "zip"),
             );
         }
 
@@ -689,13 +674,11 @@ mod tests {
     }
 
     #[test]
-    fn test_offline_update_manager_reads_bundle_and_helix_versions() {
+    fn test_offline_update_manager_reads_bundle_versions() {
         let td = TempDir::new("upd");
         let bundle = td.path.join("k2-openklipper");
-        let helix = td.path.join("helixscreen");
         fs::create_dir_all(bundle.join("klippy")).unwrap();
         fs::create_dir_all(bundle.join("mainsail")).unwrap();
-        fs::create_dir_all(&helix).unwrap();
 
         fs::write(bundle.join("VERSION"), "0.4.25-alpha.1\n").unwrap();
         fs::write(bundle.join("klippy/.version"), "d7cea5b\n").unwrap();
@@ -704,13 +687,8 @@ mod tests {
             r#"{"project_name":"mainsail","project_owner":"grant0013","version":"v2.18.2-hark.3"}"#,
         )
         .unwrap();
-        fs::write(
-            helix.join("release_info.json"),
-            r#"{"project_name":"helixscreen","project_owner":"prestonbrown","version":"v1.1.2"}"#,
-        )
-        .unwrap();
 
-        let um = UpdateManagerStub::with_roots(bundle, helix, "dev");
+        let um = UpdateManagerStub::with_root(bundle, "dev");
         let st = um.status();
         assert_eq!(st["busy"], false);
         assert!(st["github_rate_limit"].is_null());
@@ -724,7 +702,7 @@ mod tests {
             st["version_info"]["mainsail"]["remote_version"],
             "v2.18.2-hark.3"
         );
-        assert_eq!(st["version_info"]["helixscreen"]["version"], "v1.1.2");
+        assert!(st["version_info"].get("helixscreen").is_none());
         assert!(um.reject_update("klipper").is_err());
     }
 

@@ -13,7 +13,7 @@ K2-OpenKlipper replaces Creality's closed appliance stack on the **K2 (`F021`)**
 - [NOZZLE-CAM-VISION.md](NOZZLE-CAM-VISION.md) — Pure-Rust `1600×1200` (`20.6 µm/px`) coaxial-LED toolhead microscope engine (`k2vision`), 2-stage load-cell + optical fusion (`SMART_PRIME_CAL`), and `END_PRINT` `POST_PRINT_SURFACE_AUDIT`
 - [PRTOUCH.md](PRTOUCH.md) — Strain-gauge load-cell Z probing (`k2prtouch`), fail-closed `PC7` arming, bed-mesh contact-plane checks, and `PRTOUCH_SCRUB`
 - [START-SEQUENCE.md](START-SEQUENCE.md) — Single-heat-cycle `START_PRINT`, `SMART_HOME_Z` (`~9.8–15.0 s` warm fast-home), `SMART_PRIME_CAL`, adaptive mesh, and idle power saving (`POWER_SAVE`)
-- [SCREEN-AND-CAMERA.md](SCREEN-AND-CAMERA.md) — Bundled HelixScreen `v1.1.2` LVGL touchscreen UI (`PWM5` dimming/sleep) and `k2cam` 720p15 V4L2 H.264 WebRTC chamber camera
+- [SCREEN-AND-CAMERA.md](SCREEN-AND-CAMERA.md) — Pure-Rust `k2screen` / `k2splash` touchscreen UI (`PWM5` dimming/sleep, binary `/run/k2raker-ui.sock` UI IPC) and `k2cam` 720p15 V4L2 H.264 WebRTC chamber camera
 
 ## Hardware Bus Protocols
 - [MOTOR-CONTROLLER.md](MOTOR-CONTROLLER.md) — RS485 closed-loop FOC servo protocol (`k2busd`), 19 opcodes & 19 `0x08` telemetry channels (`Vbus`, `ia`/`ib`, `id`/`iq`, encoder), wake addressing, RAM-only parameter table (`0x46` `Kp`, LESO/ADRC), `FOC_SERVO_AUTOTUNE`, and `FAL` safety rules

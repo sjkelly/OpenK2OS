@@ -6,7 +6,6 @@ use std::path::Path;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const SUPPORTED_APPLETS: &[&str] = &[
-    "helix-splash",
     "k2busd",
     "k2cam",
     "k2gcode",
@@ -56,7 +55,7 @@ APPLETS:
   k2pa                      Pressure advance & input shaper calibration math CLI
   k2raker (moonraker)       Moonraker API 1.4.0 server, Mainsail UI host & /webcam/ proxy
   k2screen                  Pure-Rust touchscreen runtime, hardware probe & simulator
-  k2splash (helix-splash)   Pure-Rust early-boot /dev/fb0 splash screen
+  k2splash                  Pure-Rust early-boot /dev/fb0 splash screen
   k2vision                  Nozzle-camera capture & optical PA/Flow/Focus/Offset calibration
   preprocess-cancellation   Drop-in G-code exclude_object preprocessor alias"
     );
@@ -140,7 +139,7 @@ fn dispatch_args(mut args: Vec<String>, update_comm: bool) -> i32 {
         "k2pa" => k2pa::cli_main_args(args),
         "k2raker" | "moonraker" => k2raker::cli_main_args(args),
         "k2screen" => k2screen::cli_main_args(args),
-        "k2splash" | "helix-splash" => k2screen::splash::cli_main_args(args),
+        "k2splash" => k2screen::splash::cli_main_args(args),
         "k2vision" => k2vision::cli_main_args(args),
         other => {
             eprintln!("k2bin: unknown applet '{other}' (run `k2bin --list` for supported applets)");
@@ -229,7 +228,7 @@ mod tests {
             0
         );
         assert_eq!(
-            dispatch_args(s(&["/opt/helixscreen/bin/helix-splash", "--version"]), false),
+            dispatch_args(s(&["/usr/bin/k2splash", "--version"]), false),
             0
         );
         assert_eq!(dispatch_args(s(&["/usr/bin/k2screen", "--help"]), false), 0);

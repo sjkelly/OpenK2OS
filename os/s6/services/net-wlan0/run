@@ -85,7 +85,7 @@ if [ -x /usr/bin/get_sn_mac.sh ] && [ -r "/sys/class/net/$IFACE/address" ]; then
     esac
 fi
 
-# /run/wpa_supplicant/client is required by nixpkgs wpa_cli & HelixScreen client sockets
+# /run/wpa_supplicant/client is required by nixpkgs wpa_cli & k2screen Wi-Fi controls
 mkdir -p "$WPA_SOCK" /run/wpa_supplicant/client
 ip link set dev "$IFACE" up 2>/dev/null || ifconfig "$IFACE" up 2>/dev/null || true
 if command -v iw >/dev/null 2>&1; then

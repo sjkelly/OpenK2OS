@@ -3,22 +3,20 @@
 Status at `v0.4.25-alpha.1+` (originally developed on K2 `F021`, live-verified on
 K2 Plus `F008` / `CR0CN240319C13` running the **100% Zero-Python Pure-Rust
 K2-OpenKlipper OS**: mainline Linux `6.18.64-k2plus` (`CONFIG_RCU_NOCB_CPU=y`,
-`irqaffinity=0 rcu_nocbs=1`, `vm.swappiness=10`) + **`30.15 MiB`** `zstd -19` SquashFS
-(`14` `/nix/store` paths, `<11%` of the `300 MiB` A/B partition — **`0` Python,
-`0` Bash, `0` OpenSSL, `0` `s6`/`execline`, `0` `nginx`, `0` `iproute2`,
-`0` `sqlite`**) and **`~42.8 MiB`** USB OTA `.img`, powered by HelixScreen `v1.1.2`,
-internal-TLS `wpa_supplicant`, and a single **`~9.1 MiB`** fat-LTO static ARMv7
-musl multi-call binary **`k2bin`** (`-mcpu=cortex_a7 -mfpu=neon-vfpv4`) across
-**12 workspace crates**).
+`irqaffinity=0 rcu_nocbs=1`, `vm.swappiness=10`) + **`~13.2 MiB`** `zstd -19` SquashFS
+(`0` Python, `0` Bash, `0` OpenSSL, `0` `libstdc++`, `0` `s6`/`execline`,
+`0` `nginx`, `0` `iproute2`, `0` `sqlite`), powered by pure-Rust **`k2screen` / `k2splash`**,
+internal-TLS `wpa_supplicant`, and the single fat-LTO static ARMv7
+musl multi-call binary **`k2bin`** (`-mcpu=cortex_a7 -mfpu=neon-vfpv4`).
 
 At runtime, **`k2host`** unifies `k2klippy` + `k2chelper` + `k2fast` + `k2prtouch`
 on isolated `CPU1` (`SCHED_FIFO 50/80` + `mlockall`, **`2–8%` `CPU1` load** during
 active printing, **`0` `serde_json` allocations and `0` UDS syscalls on `CPU1`**)
 with `k2raker` (Moonraker `API 1.4.0` + `.gz`-only zero-copy `sendfile(2)` Hark
-Mainsail on `:80`, `:4409`, `:4408`, and `:7126`) and `k2busd` (`SCHED_FIFO 40`)
-in-process on `CPU0` via wait-free hazard-pointer `ArcSwap` telemetry snapshots,
-while preserving `/tmp/klippy_uds` and `/var/run/k2busd.sock` on `CPU0` for
-HelixScreen and CLI tools.
+Mainsail on `:80`, `:4409`, `:4408`, and `:7126` + `/run/k2raker-ui.sock` binary UI IPC)
+and `k2busd` (`SCHED_FIFO 40`) in-process on `CPU0` via wait-free hazard-pointer
+`ArcSwap` telemetry snapshots, while preserving `/tmp/klippy_uds` and
+`/var/run/k2busd.sock` on `CPU0` for CLI tools.
 
 - Historical stock-parity completion is tracked in [PARITY-MASTER-PLAN.md](PARITY-MASTER-PLAN.md).
 - Next-generation motion, viscoelastic rheology, spatial shaping, $G^2$ spline blending, FOC ADRC, and optical metrology projects are tracked in [NEXT-PROJECTS.md](NEXT-PROJECTS.md).
@@ -36,7 +34,7 @@ HelixScreen and CLI tools.
 | Z reference & warm fast-home | `PA15` / `PA8` optical bottom switches (`KZ_ALIGN_BOTTOM`) + cumulative `Z_TILT_ADJUST` (`hark_z_tilt.json`) on cold start (`~100.4 s`), then `SMART_HOME_Z` single load-cell tap (`~9.8–15.0 s`, `<1 µm` repeatability) across warm prints |
 | Adaptive mesh | Bicubic/Lagrange mesh with unhomed-Z travel guard, prime-tower coverage, and `K2MeshGuard` contamination check |
 | CFS & external spool | 4-slot load, purge, cut, unload, mid-print toolchange, ERR8 retry, runout failover, and automatic rear-spool (`SLOT=E`) detection |
-| Touchscreen & cameras | Bundled HelixScreen `v1.1.2` (`120 s` dim / `300 s` sleep via `PWM5`), `k2cam` 720p15 V4L2 H.264 WebRTC (`/webcam/` + zero-eviction `/webcam/snapshot.h264`), and `PF2`-gated `k2vision` toolhead microscope |
+| Touchscreen & cameras | Pure-Rust `k2screen` / `k2splash` (`120 s` dim / `300 s` sleep via `PWM5`, binary `/run/k2raker-ui.sock` UI IPC), `k2cam` 720p15 V4L2 H.264 WebRTC (`/webcam/` + zero-eviction `/webcam/snapshot.h264`), and `PF2`-gated `k2vision` toolhead microscope |
 | Idle power saving | Dynamic `schedutil` (idle) / `performance` (active) T113-i CPU governor scaling (`SET_CPU_GOVERNOR`), `300 s` chamber LED auto-off, `600 s` `idle_timeout` shutting down all fans/LED/nozzle-cam/background timers/motors, `300 s` cooldown fan cap, and `POWER_SAVE` standby macro |
 
 ## Known limitations
