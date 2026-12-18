@@ -988,4 +988,297 @@ mod tests {
         }
         let _ = fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn unified_k2screen_to_k2raker_to_k2klippy_filament_and_print_e2e() {
+        use k2screen::backlight::{SimBacklight, K2_PWM5_FLOOR_PCT};
+        use k2screen::client::UdsUiClient;
+        use k2screen::fb::{Canvas, Rotation, SimDisplay};
+        use k2screen::runtime::{RuntimeSession, SyncWifiRunner};
+        use k2screen::settings::ScreenSettings;
+        use k2screen::touch::SimTouch;
+        use k2screen::ui::{Screen, UiAction, LOGICAL_H, LOGICAL_W};
+        use k2screen::wifi::SimWifi;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "k2host_screen_e2e_{}_{}",
+            std::process::id(),
+            k2klippy::reactor::monotonic_ns()
+        ));
+        let real_gcodes = tmp.join("real_gcodes");
+        let data_dir = tmp.join("printer_data");
+        let conf_dir = data_dir.join("config");
+        let gcodes_dir = data_dir.join("gcodes");
+        fs::create_dir_all(real_gcodes.join(".thumbs")).unwrap();
+        fs::create_dir_all(&conf_dir).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real_gcodes, &gcodes_dir).unwrap();
+
+        let (pty_master_fd, pty_slave_path) = unsafe {
+            let mfd = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
+            assert!(mfd >= 0);
+            assert_eq!(libc::grantpt(mfd), 0);
+            assert_eq!(libc::unlockpt(mfd), 0);
+            let ptr = libc::ptsname(mfd);
+            assert!(!ptr.is_null());
+            (mfd, CStr::from_ptr(ptr).to_string_lossy().into_owned())
+        };
+
+        let bus_sock = tmp.join("k2busd.sock");
+        let klippy_uds = tmp.join("klippy_uds.sock");
+        let ui_ipc_sock = tmp.join("k2raker-ui.sock");
+        let mut bus_handle = spawn_embedded_daemon(EmbeddedBusdOptions {
+            serial: pty_slave_path,
+            baud: 230400,
+            socket_path: bus_sock,
+            pin_cpu: None,
+            verbose: false,
+        })
+        .unwrap();
+
+        let printer_cfg = conf_dir.join("printer.cfg");
+        fs::write(
+            &printer_cfg,
+            format!(
+                r#"[mcu]
+serial: /dev/null
+
+[printer]
+kinematics: none
+max_velocity: 500
+max_accel: 10000
+
+[virtual_sdcard]
+path: {}
+
+[pause_resume]
+[display_status]
+[respond]
+
+[gcode_macro BED_MESH_CALIBRATE]
+variable_count: 0
+gcode:
+    SET_GCODE_VARIABLE MACRO=BED_MESH_CALIBRATE VARIABLE=count VALUE={{printer["gcode_macro BED_MESH_CALIBRATE"].count|int + 1}}
+    M117 Mesh Ran
+
+[gcode_macro _TEST_FIL]
+variable_present: 0
+gcode:
+    M117 Test Fil
+
+[gcode_macro LOAD_FILAMENT]
+gcode:
+    {{% set present = printer["gcode_macro _TEST_FIL"].present|int %}}
+    {{% if present == 0 %}}
+        {{ action_raise_error("Push the filament in from the rear spool holder until it stops at the extruder, then run LOAD_FILAMENT again") }}
+    {{% endif %}}
+    M117 Loading the external spool
+
+[gcode_macro UNLOAD_FILAMENT]
+gcode:
+    SET_GCODE_VARIABLE MACRO=_TEST_FIL VARIABLE=present VALUE=0
+    M117 Unloading the external spool
+"#,
+                gcodes_dir.display()
+            ),
+        )
+        .unwrap();
+
+        let mut thumb = Canvas::new_filled(40, 40, 0xff25_63eb);
+        thumb.fill_rect(10, 10, 20, 20, 0xffff_ffff);
+        thumb
+            .save_png(real_gcodes.join(".thumbs/bench_e2e-300x300.png"))
+            .unwrap();
+
+        let mut gcode = String::from("; estimated printing time (normal mode) = 30s\n; total layer number: 10\nG90\nBED_MESH_CALIBRATE\n");
+        for i in 0..400 {
+            let x = 5.0 + (i as f64) * 0.2;
+            gcode.push_str(&format!("G1 X{x:.2} Y10.0 F12000\n"));
+        }
+        gcode.push_str("M117 E2E Print Done\n");
+        fs::write(real_gcodes.join("bench_e2e.gcode"), &gcode).unwrap();
+
+        let klippy_handle = spawn_klippy_unified(UnifiedKlippyOptions {
+            cli: KlippyCliOptions {
+                config_path: printer_cfg,
+                api_server_uds: Some(klippy_uds),
+                logfile: None,
+                input_tty: None,
+                verbose: false,
+                realtime: false,
+            },
+            pin_cpu1: false,
+            inprocess_bus: Some(Arc::clone(bus_handle.bus())),
+            pre_start_hook: None,
+        })
+        .unwrap();
+
+        let mut app_opts = AppOptions::for_test(data_dir, MoonrakerConfig::default());
+        app_opts.ui_ipc_socket = Some(ui_ipc_sock.clone());
+        app_opts.direct_klippy = Some(Arc::new(KlippyDirectAdapter(Arc::clone(&klippy_handle))));
+        let router = AppRouter::new(app_opts).unwrap();
+        let hs_deadline = Instant::now() + Duration::from_secs(3);
+        while router.klippy.klippy_state() != k2raker::klippy::KlippyState::Ready
+            && router.klippy.klippy_state() != k2raker::klippy::KlippyState::Error
+            && Instant::now() < hs_deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            router.klippy.klippy_state(),
+            k2raker::klippy::KlippyState::Ready,
+            "klippy error: {}",
+            router.klippy.state_message()
+        );
+
+        let mut sess = RuntimeSession::new(
+            SimDisplay::new(LOGICAL_W, LOGICAL_H, Rotation::Deg270),
+            SimTouch::default_k2_sim(),
+            SimBacklight::new(80, K2_PWM5_FLOOR_PCT),
+            SyncWifiRunner::new(SimWifi::default()),
+            UdsUiClient::new(&ui_ipc_sock, 10),
+            ScreenSettings::default(),
+            None,
+            gcodes_dir,
+            None,
+        );
+
+        let mut now_ms = 10_000u64;
+        let wait_until = |s: &mut RuntimeSession<
+            SimDisplay,
+            SimTouch,
+            SimBacklight,
+            SyncWifiRunner<SimWifi>,
+            UdsUiClient,
+        >,
+                          clock: &mut u64,
+                          cond: &dyn Fn(&RuntimeSession<SimDisplay, SimTouch, SimBacklight, SyncWifiRunner<SimWifi>, UdsUiClient>) -> bool| {
+            let dl = Instant::now() + Duration::from_secs(4);
+            while Instant::now() < dl {
+                s.step(*clock);
+                if cond(s) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+                *clock += 10;
+            }
+            s.step(*clock);
+            assert!(cond(s), "condition timed out against live k2raker/k2klippy");
+        };
+
+        let tap_live = |s: &mut RuntimeSession<
+            SimDisplay,
+            SimTouch,
+            SimBacklight,
+            SyncWifiRunner<SimWifi>,
+            UdsUiClient,
+        >,
+                        clock: &mut u64,
+                        label: &str,
+                        pred: &dyn Fn(&UiAction) -> bool| {
+            let r = s
+                .app
+                .hit_map
+                .find_rect(pred)
+                .unwrap_or_else(|| panic!("{label}: target not in HitMap (screen={:?}, bl={:?}, toast={:?})", s.app.screen, s.policy.state(), s.app.toast));
+            let (cx, cy) = r.center();
+            s.input.push_tap(cx, cy);
+            *clock += 20;
+            s.step(*clock);
+        };
+
+        // 1. Wait for UDS ready snapshot + initial ListFiles
+        wait_until(&mut sess, &mut now_ms, &|s| {
+            s.app.connected && s.app.snap.klippy_state == "ready" && s.app.files.len() == 1
+        });
+        assert!(sess
+            .thumbs
+            .get_or_load(&sess.app.files[0].thumb_rel_path, 64, 64)
+            .is_some());
+
+        // 2. Control -> Load with empty filament sensor -> live Jinja2 action_raise_error guidance toast!
+        tap_live(&mut sess, &mut now_ms, "nav_control", &|a| matches!(a, UiAction::OpenScreen(Screen::Control)));
+        tap_live(&mut sess, &mut now_ms, "ctl_load_err", &|a| matches!(a, UiAction::LoadFilament { slot: None }));
+        wait_until(&mut sess, &mut now_ms, &|s| {
+            s.app
+                .toast
+                .as_ref()
+                .map(|t| t.is_error && t.message.contains("rear spool holder"))
+                .unwrap_or(false)
+        });
+        tap_live(&mut sess, &mut now_ms, "dismiss_err", &|a| matches!(a, UiAction::DismissToast));
+        assert!(sess.app.toast.is_none());
+
+        // 3. Insert filament -> Load succeeds & sets M117 "Loading the external spool" pushed via UDS!
+        router
+            .klippy
+            .gcode_script("SET_GCODE_VARIABLE MACRO=_TEST_FIL VARIABLE=present VALUE=1")
+            .unwrap();
+        tap_live(&mut sess, &mut now_ms, "ctl_load_ok", &|a| matches!(a, UiAction::LoadFilament { slot: None }));
+        wait_until(&mut sess, &mut now_ms, &|s| {
+            s.app.snap.display_message == "Loading the external spool"
+        });
+
+        // 4. Unload -> sets M117 "Unloading the external spool" pushed via UDS!
+        tap_live(&mut sess, &mut now_ms, "ctl_unload", &|a| matches!(a, UiAction::UnloadFilament));
+        wait_until(&mut sess, &mut now_ms, &|s| {
+            s.app.snap.display_message == "Unloading the external spool"
+        });
+
+        // 5. Files -> SelectFile -> Skip Bed Mesh -> Start Print (PrintEdited) -> Complete with 0 CPU1 JSON rebuilds!
+        tap_live(&mut sess, &mut now_ms, "nav_files_1", &|a| matches!(a, UiAction::OpenScreen(Screen::Files)));
+        tap_live(&mut sess, &mut now_ms, "select_file_1", &|a| matches!(a, UiAction::SelectFile(0)));
+        tap_live(&mut sess, &mut now_ms, "toggle_mesh", &|a| matches!(a, UiAction::TogglePreviewFlag(0)));
+        let rebuilds_before = klippy_handle.cpu1_json_rebuild_count().unwrap();
+        tap_live(&mut sess, &mut now_ms, "start_edited", &|a| matches!(a, UiAction::StartPreviewPrint(0)));
+        assert_eq!(sess.app.screen, Screen::Home);
+        wait_until(&mut sess, &mut now_ms, &|s| {
+            s.app.snap.print_state == k2raker::ui_ipc::PrintState::Complete
+                && s.app.snap.display_message == "E2E Print Done"
+        });
+        let rebuilds_after = klippy_handle.cpu1_json_rebuild_count().unwrap();
+        assert!(
+            rebuilds_after <= rebuilds_before + 1,
+            "CPU1 performed {} unexpected JSON rebuilds during touchscreen-started print (before={rebuilds_before} after={rebuilds_after})",
+            rebuilds_after.saturating_sub(rebuilds_before)
+        );
+        let q_mesh_skipped = router
+            .klippy
+            .objects_query_json(&Map::from_iter([(
+                "gcode_macro BED_MESH_CALIBRATE".to_string(),
+                Value::Null,
+            )]))
+            .unwrap();
+        assert_eq!(
+            q_mesh_skipped["status"]["gcode_macro BED_MESH_CALIBRATE"]["count"],
+            0,
+            "Skip Bed Mesh toggle must comment out BED_MESH_CALIBRATE on edited print"
+        );
+
+        // 6. Direct Start Print (no skip flags) runs BED_MESH_CALIBRATE and finishes cleanly
+        tap_live(&mut sess, &mut now_ms, "nav_files_2", &|a| matches!(a, UiAction::OpenScreen(Screen::Files)));
+        tap_live(&mut sess, &mut now_ms, "select_file_2", &|a| matches!(a, UiAction::SelectFile(0)));
+        tap_live(&mut sess, &mut now_ms, "start_direct", &|a| matches!(a, UiAction::StartPreviewPrint(_)));
+        wait_until(&mut sess, &mut now_ms, &|s| {
+            s.app.snap.print_state == k2raker::ui_ipc::PrintState::Complete
+                && router
+                    .klippy
+                    .objects_query_json(&Map::from_iter([(
+                        "gcode_macro BED_MESH_CALIBRATE".to_string(),
+                        Value::Null,
+                    )]))
+                    .ok()
+                    .and_then(|v| v["status"]["gcode_macro BED_MESH_CALIBRATE"]["count"].as_i64())
+                    == Some(1)
+        });
+
+        drop(sess);
+        router.shutdown();
+        klippy_handle.shutdown();
+        bus_handle.shutdown();
+        unsafe {
+            libc::close(pty_master_fd);
+        }
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

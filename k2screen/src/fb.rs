@@ -1305,6 +1305,139 @@ impl Canvas {
         self.draw_text(x, y, s, argb, &display);
     }
 
+    pub fn draw_text_wrapped(
+        &mut self,
+        rect: Rect,
+        scale: u32,
+        argb: u32,
+        align: TextAlign,
+        max_lines: usize,
+        text: &str,
+    ) {
+        if rect.is_empty() || max_lines == 0 {
+            return;
+        }
+        let s = scale.max(1);
+        let char_w = (8 * s) as i32;
+        let char_h = (16 * s) as i32;
+        let line_step = char_h + (2 * s) as i32;
+        let inner_w = (rect.w - 4).max(0);
+        let max_chars = (inner_w / char_w).max(0) as usize;
+        if max_chars == 0 {
+            return;
+        }
+        let max_fit_lines = ((rect.h + (2 * s) as i32) / line_step).max(1) as usize;
+        let limit = max_lines.min(max_fit_lines);
+
+        let mut lines: Vec<String> = Vec::new();
+        let mut truncated = false;
+        'outer: for para in text.split('\n') {
+            if para.trim().is_empty() {
+                if lines.len() >= limit {
+                    truncated = true;
+                    break;
+                }
+                lines.push(String::new());
+                continue;
+            }
+            let mut cur = String::new();
+            for word in para.split_whitespace() {
+                let wlen = word.chars().count();
+                let clen = cur.chars().count();
+                if clen == 0 {
+                    if wlen <= max_chars {
+                        cur.push_str(word);
+                    } else {
+                        let chars: Vec<char> = word.chars().collect();
+                        let mut pos = 0usize;
+                        while pos < chars.len() {
+                            let take = (chars.len() - pos).min(max_chars);
+                            let piece: String = chars[pos..pos + take].iter().collect();
+                            if take == max_chars && pos + take < chars.len() {
+                                if lines.len() >= limit {
+                                    truncated = true;
+                                    break 'outer;
+                                }
+                                lines.push(piece);
+                            } else {
+                                cur = piece;
+                            }
+                            pos += take;
+                        }
+                    }
+                } else if clen + 1 + wlen <= max_chars {
+                    cur.push(' ');
+                    cur.push_str(word);
+                } else {
+                    if lines.len() >= limit {
+                        truncated = true;
+                        break 'outer;
+                    }
+                    lines.push(std::mem::take(&mut cur));
+                    if wlen <= max_chars {
+                        cur.push_str(word);
+                    } else {
+                        let chars: Vec<char> = word.chars().collect();
+                        let mut pos = 0usize;
+                        while pos < chars.len() {
+                            let take = (chars.len() - pos).min(max_chars);
+                            let piece: String = chars[pos..pos + take].iter().collect();
+                            if take == max_chars && pos + take < chars.len() {
+                                if lines.len() >= limit {
+                                    truncated = true;
+                                    break 'outer;
+                                }
+                                lines.push(piece);
+                            } else {
+                                cur = piece;
+                            }
+                            pos += take;
+                        }
+                    }
+                }
+            }
+            if !cur.is_empty() {
+                if lines.len() >= limit {
+                    truncated = true;
+                    break;
+                }
+                lines.push(cur);
+            }
+        }
+
+        if lines.is_empty() {
+            return;
+        }
+        if truncated {
+            if let Some(last) = lines.last_mut() {
+                let mut ch: Vec<char> = last.chars().collect();
+                if max_chars <= 3 {
+                    *last = ".".repeat(max_chars);
+                } else {
+                    if ch.len() > max_chars - 3 {
+                        ch.truncate(max_chars - 3);
+                    }
+                    let mut out: String = ch.into_iter().collect();
+                    out.push_str("...");
+                    *last = out;
+                }
+            }
+        }
+
+        let total_h = (lines.len() as i32 - 1) * line_step + char_h;
+        let start_y = rect.y + ((rect.h - total_h) / 2).max(0);
+        for (li, line) in lines.iter().enumerate() {
+            let (tw, _) = Self::measure_text(line, s);
+            let x = match align {
+                TextAlign::Left => rect.x + 2,
+                TextAlign::Center => rect.x + (rect.w - tw as i32) / 2,
+                TextAlign::Right => rect.x + rect.w - 2 - tw as i32,
+            };
+            let y = start_y + (li as i32) * line_step;
+            self.draw_text(x, y, s, argb, line);
+        }
+    }
+
     /// Draw centered 8×16 bitmap text with integer scaling (`scale >= 1`) and optional pill background.
     pub fn draw_text_centered(
         &mut self,
@@ -2233,5 +2366,28 @@ mod tests {
         c.draw_ring_arc(50, 36, 10.0, 6.0, 0.0, 90.0, 0xff38_bdf8);
         assert_ne!(c.get_pixel(58, 36), Some(0xff00_0000)); // 3 o'clock is inside 0..90deg sweep
         assert_eq!(c.get_pixel(42, 36), Some(0xff00_0000)); // 9 o'clock is outside 0..90deg sweep
+
+        // Word-wrapped text across multiple lines + hard-split long token + empty guard
+        let mut wrap_c = Canvas::new_filled(180, 72, 0xff00_0000);
+        wrap_c.draw_text_wrapped(
+            Rect::new(4, 4, 172, 64),
+            1,
+            0xffff_ffff,
+            TextAlign::Left,
+            3,
+            "Push the filament in from the rear spool holder until it stops at the extruder, then run LOAD_FILAMENT again",
+        );
+        let lit_pixels = wrap_c.pixels.iter().filter(|&&p| p != 0xff00_0000).count();
+        assert!(lit_pixels > 50);
+        wrap_c.draw_text_wrapped(
+            Rect::new(4, 4, 172, 64),
+            1,
+            0xffff_ffff,
+            TextAlign::Center,
+            2,
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA BBBB",
+        );
+        wrap_c.draw_text_wrapped(Rect::new(4, 4, 172, 64), 1, 0xffff_ffff, TextAlign::Left, 2, "");
+        wrap_c.draw_text_wrapped(Rect::new(0, 0, 0, 0), 1, 0xffff_ffff, TextAlign::Left, 2, "x");
     }
 }

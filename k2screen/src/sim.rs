@@ -689,7 +689,39 @@ fn run_screens_journey(out_dir: Option<&Path>) -> io::Result<SimScenarioResult> 
     tap(&mut sess, &|a| matches!(a, UiAction::OpenScreen(Screen::Home)), &mut now);
     save_frame("ui_light_theme", &sess.display)?;
 
-    // 11. Built-in pure-Rust boot splash dark & light renders
+    // 11. Rear-spool (cfs_fitted: false) screens + wrapped error banner + no-filament preview
+    let mut rear_ui = SimUiClient::new_rear_spool();
+    rear_ui.snap.ip_addresses = vec!["192.168.1.146".to_string()];
+    let mut rear_sess = RuntimeSession::new(
+        SimDisplay::new(LOGICAL_W, LOGICAL_H, Rotation::Deg270),
+        SimTouch::default_k2_sim(),
+        SimBacklight::new(80, K2_PWM5_FLOOR_PCT),
+        SyncWifiRunner::new(SimWifi::default()),
+        rear_ui,
+        ScreenSettings::default(),
+        None,
+        PathBuf::from("/nonexistent"),
+        None,
+    );
+    rear_sess.thumbs.insert_synthetic(
+        ".thumbs/3DBenchy_PLA_34m-300x300.png",
+        make_sample_thumb(0xff38_bdf8),
+    );
+    let mut rnow = 100u64;
+    rear_sess.step(rnow);
+    tap(&mut rear_sess, &|a| matches!(a, UiAction::OpenScreen(Screen::Hardware)), &mut rnow);
+    save_frame("ui_hardware_rear_spool", &rear_sess.display)?;
+
+    tap(&mut rear_sess, &|a| matches!(a, UiAction::OpenScreen(Screen::Control)), &mut rnow);
+    tap(&mut rear_sess, &|a| matches!(a, UiAction::LoadFilament { slot: None }), &mut rnow);
+    save_frame("ui_control_error_banner", &rear_sess.display)?;
+    tap(&mut rear_sess, &|a| matches!(a, UiAction::DismissToast), &mut rnow);
+
+    tap(&mut rear_sess, &|a| matches!(a, UiAction::OpenScreen(Screen::Files)), &mut rnow);
+    tap(&mut rear_sess, &|a| matches!(a, UiAction::SelectFile(0)), &mut rnow);
+    save_frame("ui_print_preview_nofil", &rear_sess.display)?;
+
+    // 12. Built-in pure-Rust boot splash dark & light renders
     if let Some(dir) = out_dir {
         fs::create_dir_all(dir)?;
         let (dark_splash, _) =
@@ -704,7 +736,7 @@ fn run_screens_journey(out_dir: Option<&Path>) -> io::Result<SimScenarioResult> 
         name: "screens".to_string(),
         passed: !sess.app.settings.dark_mode && sess.rendered_frames >= 10,
         frame_hash: format!("{:016x}", sess.display.frame_hash()),
-        details: format!("rendered_frames={} screens=16", sess.rendered_frames),
+        details: format!("rendered_frames={} screens=19", sess.rendered_frames),
     })
 }
 
@@ -775,6 +807,9 @@ mod tests {
             "ui_estop_modal.png",
             "ui_plr_home.png",
             "ui_light_theme.png",
+            "ui_hardware_rear_spool.png",
+            "ui_control_error_banner.png",
+            "ui_print_preview_nofil.png",
             "ui_splash_dark.png",
             "ui_splash_light.png",
         ] {

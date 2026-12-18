@@ -58,6 +58,10 @@ pub enum UiAction {
     },
     SetStepMm(f32),
     SetExtrudeMm(f32),
+    LoadFilament {
+        slot: Option<String>,
+    },
+    UnloadFilament,
     JogAxis {
         axis: char,
         sign: f32,
@@ -263,6 +267,10 @@ impl UiApp {
     }
 
     pub fn on_files(&mut self, mut files: Vec<UiFileEntry>) {
+        let prev_selected_path = match self.screen {
+            Screen::PrintPreview(idx) => self.files.get(idx).map(|f| f.path.clone()),
+            _ => None,
+        };
         match self.file_sort {
             FileSort::Recent => files.sort_by(|a, b| {
                 b.modified_ts
@@ -272,6 +280,13 @@ impl UiApp {
             FileSort::Name => files.sort_by(|a, b| a.path.to_lowercase().cmp(&b.path.to_lowercase())),
         }
         self.files = files;
+        if let Some(prev_path) = prev_selected_path {
+            if let Some(new_idx) = self.files.iter().position(|f| f.path == prev_path) {
+                self.screen = Screen::PrintPreview(new_idx);
+            } else {
+                self.screen = Screen::Files;
+            }
+        }
         let max_page = self.files.len().saturating_sub(1) / 6;
         if self.file_page > max_page {
             self.file_page = max_page;
@@ -328,12 +343,20 @@ impl UiApp {
     }
 
     pub fn show_toast(&mut self, message: impl Into<String>, is_error: bool, now_ms: u64) {
+        let ttl_ms = if is_error { 8500 } else { 3200 };
         self.toast = Some(Toast {
             message: message.into(),
             is_error,
-            expires_ms: now_ms.saturating_add(3200),
+            expires_ms: now_ms.saturating_add(ttl_ms),
         });
         self.dirty = true;
+    }
+
+    #[inline]
+    fn is_rear_spool_unload(&self) -> bool {
+        !self.snap.cfs_connected
+            || self.snap.active_slot.eq_ignore_ascii_case("E")
+            || (self.snap.active_slot.is_empty() && self.snap.filament_detected)
     }
 
     pub fn tick(&mut self, now_ms: u64) {
@@ -472,6 +495,75 @@ impl UiApp {
             }
             UiAction::SetStepMm(mm) => self.jog_step_mm = mm,
             UiAction::SetExtrudeMm(mm) => self.extrude_mm = mm,
+            UiAction::LoadFilament { slot } => {
+                if self.snap.print_state == PrintState::Printing {
+                    self.show_toast(
+                        "Pause the active print before loading filament",
+                        true,
+                        now_ms,
+                    );
+                } else if let Some(s) = slot {
+                    let s_up = s.to_ascii_uppercase();
+                    if s_up == "E" {
+                        effects.push(UiEffect::SendCommand(UiCommand::RunGcode {
+                            script: "LOAD_FILAMENT SLOT=E".to_string(),
+                        }));
+                        self.show_toast("Loading rear spool (Slot E)...", false, now_ms);
+                    } else if !self.snap.cfs_connected {
+                        self.show_toast(
+                            "No CFS connected — use Slot E (Rear Spool) to load filament",
+                            true,
+                            now_ms,
+                        );
+                    } else {
+                        effects.push(UiEffect::SendCommand(UiCommand::RunGcode {
+                            script: format!("CFS_LOAD_SLOT SLOT={s_up}"),
+                        }));
+                        self.show_toast(format!("Loading CFS Slot {s_up}..."), false, now_ms);
+                    }
+                } else if !self.snap.cfs_connected
+                    || self.snap.active_slot.eq_ignore_ascii_case("E")
+                {
+                    effects.push(UiEffect::SendCommand(UiCommand::RunGcode {
+                        script: "LOAD_FILAMENT SLOT=E".to_string(),
+                    }));
+                    self.show_toast("Loading rear spool (Slot E)...", false, now_ms);
+                } else {
+                    let act_up = self.snap.active_slot.to_ascii_uppercase();
+                    if matches!(act_up.as_str(), "A" | "B" | "C" | "D") {
+                        effects.push(UiEffect::SendCommand(UiCommand::RunGcode {
+                            script: format!("CFS_LOAD_SLOT SLOT={act_up}"),
+                        }));
+                        self.show_toast(format!("Loading CFS Slot {act_up}..."), false, now_ms);
+                    } else {
+                        self.screen = Screen::Hardware;
+                        self.show_toast(
+                            "Select CFS slot A-D or Slot E to load",
+                            false,
+                            now_ms,
+                        );
+                    }
+                }
+            }
+            UiAction::UnloadFilament => {
+                if self.snap.print_state == PrintState::Printing {
+                    self.show_toast(
+                        "Pause the active print before unloading filament",
+                        true,
+                        now_ms,
+                    );
+                } else if self.is_rear_spool_unload() {
+                    effects.push(UiEffect::SendCommand(UiCommand::RunGcode {
+                        script: "UNLOAD_FILAMENT SLOT=E".to_string(),
+                    }));
+                    self.show_toast("Unloading rear spool...", false, now_ms);
+                } else {
+                    effects.push(UiEffect::SendCommand(UiCommand::RunGcode {
+                        script: "CFS_UNLOAD_ACTIVE".to_string(),
+                    }));
+                    self.show_toast("Unloading CFS...", false, now_ms);
+                }
+            }
             UiAction::JogAxis { axis, sign } => {
                 let d = self.jog_step_mm * sign;
                 let feed = if axis == 'Z' { 900 } else { 4800 };
@@ -529,7 +621,16 @@ impl UiApp {
                 _ => {}
             },
             UiAction::StartPreviewPrint(idx) => {
-                if let Some(f) = self.files.get(idx) {
+                if matches!(
+                    self.snap.print_state,
+                    PrintState::Printing | PrintState::Paused
+                ) {
+                    self.show_toast(
+                        "A print is already active — cancel it before starting another",
+                        true,
+                        now_ms,
+                    );
+                } else if let Some(f) = self.files.get(idx) {
                     let cmd = if self.preview_flags.any_set() {
                         UiCommand::PrintEdited {
                             filename: f.path.clone(),
@@ -845,13 +946,40 @@ impl UiApp {
         }
 
         if let Some(ref toast) = self.toast {
-            let toast_rect = Rect::new(288, 6, 370, 36);
-            let bg = if toast.is_error { t.danger } else { t.card_alt_bg };
-            let border = if toast.is_error { t.danger } else { t.accent };
-            draw_card(canvas, toast_rect, 8, bg, border);
-            let fg = if toast.is_error { 0xffff_ffff } else { t.text };
-            canvas.draw_text_ellipsis(toast_rect, 1, fg, TextAlign::Center, &toast.message);
-            self.hit_map.push(toast_rect, UiAction::DismissToast);
+            if toast.is_error {
+                let banner = Rect::new(104, 396, 680, 72);
+                draw_card(canvas, banner, 10, t.danger, 0xffff_ffff);
+                canvas.draw_text_wrapped(
+                    Rect::new(banner.x + 12, banner.y + 6, 574, 60),
+                    1,
+                    0xffff_ffff,
+                    TextAlign::Left,
+                    3,
+                    &toast.message,
+                );
+                let dis_r = Rect::new(banner.x + 594, banner.y + 18, 76, 36);
+                draw_button(
+                    canvas,
+                    dis_r,
+                    "Dismiss",
+                    1,
+                    0xff7f_1d1d,
+                    0xffff_ffff,
+                    Some(0xffff_ffff),
+                );
+                self.hit_map.push(banner, UiAction::DismissToast);
+            } else {
+                let toast_rect = Rect::new(288, 6, 370, 36);
+                draw_card(canvas, toast_rect, 8, t.card_alt_bg, t.accent);
+                canvas.draw_text_ellipsis(
+                    toast_rect,
+                    1,
+                    t.text,
+                    TextAlign::Center,
+                    &toast.message,
+                );
+                self.hit_map.push(toast_rect, UiAction::DismissToast);
+            }
         }
 
         self.rendered_snap = Some(self.snap.clone());
@@ -1193,7 +1321,12 @@ impl UiApp {
                 _ => "Printer Ready".to_string(),
             };
             c.draw_text_ellipsis(
-                Rect::new(status_r.x + 14, status_r.y + 12, status_r.w - 28, 32),
+                Rect::new(
+                    status_r.x + 14,
+                    status_r.y + if show_banner { 8 } else { 10 },
+                    status_r.w - 28,
+                    if show_banner { 26 } else { 32 },
+                ),
                 2,
                 t.text,
                 TextAlign::Left,
@@ -1205,7 +1338,9 @@ impl UiApp {
             } else {
                 format!("Homed: {}", self.snap.homed_axes.to_ascii_uppercase())
             };
-            let slot_str = if self.snap.active_slot.is_empty() {
+            let slot_str = if !self.snap.cfs_connected {
+                "Spool: Rear (E)".to_string()
+            } else if self.snap.active_slot.is_empty() {
                 "CFS: Unloaded".to_string()
             } else {
                 format!("CFS: Slot {}", self.snap.active_slot)
@@ -1218,34 +1353,65 @@ impl UiApp {
             let z_str = format!("Z-Off: {:+.3}mm", self.snap.z_offset);
 
             let bw = (status_r.w - 36) / 2;
-            let bh = 32;
+            let bh = if show_banner { 26 } else { 30 };
+            let r1_y = status_r.y + if show_banner { 38 } else { 48 };
+            let r2_y = r1_y + bh + if show_banner { 4 } else { 8 };
             draw_badge(
                 c,
-                Rect::new(status_r.x + 12, status_r.y + 58, bw, bh),
+                Rect::new(status_r.x + 12, r1_y, bw, bh),
                 &homed_str,
                 if self.snap.homed_axes.len() >= 3 { t.success } else { t.card_alt_bg },
                 if self.snap.homed_axes.len() >= 3 { 0xffff_ffff } else { t.text },
             );
             draw_badge(
                 c,
-                Rect::new(status_r.x + 24 + bw, status_r.y + 58, bw, bh),
+                Rect::new(status_r.x + 24 + bw, r1_y, bw, bh),
                 &z_str,
                 t.card_alt_bg,
                 t.text,
             );
             draw_badge(
                 c,
-                Rect::new(status_r.x + 12, status_r.y + 98, bw, bh),
+                Rect::new(status_r.x + 12, r2_y, bw, bh),
                 &slot_str,
                 t.card_alt_bg,
                 t.text,
             );
             draw_badge(
                 c,
-                Rect::new(status_r.x + 24 + bw, status_r.y + 98, bw, bh),
+                Rect::new(status_r.x + 24 + bw, r2_y, bw, bh),
                 fil_str,
                 if self.snap.filament_detected { t.card_alt_bg } else { t.warning },
                 if self.snap.filament_detected { t.text } else { 0xff0f_172a },
+            );
+
+            let st_msg = if !self.snap.display_message.is_empty() {
+                self.snap.display_message.as_str()
+            } else if self.snap.print_state == PrintState::Error
+                && !self.snap.print_message.is_empty()
+            {
+                self.snap.print_message.as_str()
+            } else {
+                ""
+            };
+            let strip_y = r2_y + bh + if show_banner { 5 } else { 10 };
+            let strip_h = (status_r.y + status_r.h - strip_y - 8).max(24);
+            let strip_r = Rect::new(status_r.x + 12, strip_y, status_r.w - 24, strip_h);
+            draw_card(c, strip_r, 8, t.card_alt_bg, t.border);
+            c.draw_text_ellipsis(
+                Rect::new(strip_r.x + 8, strip_r.y, strip_r.w - 16, strip_r.h),
+                1,
+                if st_msg.is_empty() {
+                    t.text_muted
+                } else {
+                    t.accent
+                },
+                TextAlign::Left,
+                if st_msg.is_empty() {
+                    "Status: Ready for filament / print"
+                } else {
+                    st_msg
+                },
             );
 
             // 6 Quick Action buttons (3 cols x 2 rows)
@@ -1674,7 +1840,7 @@ impl UiApp {
         let hot_ok = self.snap.extruder_temp >= 170.0;
         draw_badge(
             c,
-            Rect::new(right_r.x + 12, right_r.y + 12, right_r.w - 24, 30),
+            Rect::new(right_r.x + 12, right_r.y + 10, right_r.w - 24, 26),
             &if hot_ok {
                 format!("Nozzle {:.0}°C (Ready)", self.snap.extruder_temp)
             } else {
@@ -1685,7 +1851,7 @@ impl UiApp {
         );
 
         for (ei, mm) in [10.0f32, 25.0, 50.0].into_iter().enumerate() {
-            let er = Rect::new(right_r.x + 12 + (ei as i32) * 82, right_r.y + 52, 78, 40);
+            let er = Rect::new(right_r.x + 12 + (ei as i32) * 82, right_r.y + 42, 78, 34);
             let active = (self.extrude_mm - mm).abs() < 0.1;
             draw_button(
                 c,
@@ -1699,29 +1865,19 @@ impl UiApp {
             self.hit_map.push(er, UiAction::SetExtrudeMm(mm));
         }
 
-        let ret_r = Rect::new(right_r.x + 12, right_r.y + 102, 118, 46);
-        let ext_r = Rect::new(right_r.x + 138, right_r.y + 102, 118, 46);
+        let ret_r = Rect::new(right_r.x + 12, right_r.y + 82, 118, 40);
+        let ext_r = Rect::new(right_r.x + 138, right_r.y + 82, 118, 40);
         draw_button(c, ret_r, "Retract", 1, t.btn_bg, t.text, Some(t.border));
         draw_button(c, ext_r, "Extrude", 1, t.btn_bg, t.text, Some(t.border));
         self.hit_map.push(ret_r, UiAction::ExtrudeMove { sign: -1.0 });
         self.hit_map.push(ext_r, UiAction::ExtrudeMove { sign: 1.0 });
 
-        let ld_r = Rect::new(right_r.x + 12, right_r.y + 156, 118, 46);
-        let un_r = Rect::new(right_r.x + 138, right_r.y + 156, 118, 46);
+        let ld_r = Rect::new(right_r.x + 12, right_r.y + 128, 118, 40);
+        let un_r = Rect::new(right_r.x + 138, right_r.y + 128, 118, 40);
         draw_button(c, ld_r, "Load", 1, t.btn_bg, t.text, Some(t.border));
         draw_button(c, un_r, "Unload", 1, t.btn_bg, t.text, Some(t.border));
-        self.hit_map.push(
-            ld_r,
-            UiAction::SendCommand(UiCommand::RunGcode {
-                script: "LOAD_FILAMENT".to_string(),
-            }),
-        );
-        self.hit_map.push(
-            un_r,
-            UiAction::SendCommand(UiCommand::RunGcode {
-                script: "UNLOAD_FILAMENT".to_string(),
-            }),
-        );
+        self.hit_map.push(ld_r, UiAction::LoadFilament { slot: None });
+        self.hit_map.push(un_r, UiAction::UnloadFilament);
 
         let cals = [
             ("Noz Clean", "NOZZLE_CLEAR"),
@@ -1734,9 +1890,9 @@ impl UiApp {
             let row = (ci / 2) as i32;
             let cr = Rect::new(
                 right_r.x + 12 + col * 126,
-                right_r.y + 218 + row * 56,
+                right_r.y + 178 + row * 46,
                 118,
-                48,
+                40,
             );
             draw_button(c, cr, lbl, 1, t.card_alt_bg, t.text, Some(t.border));
             self.hit_map.push(
@@ -1746,6 +1902,51 @@ impl UiApp {
                 }),
             );
         }
+
+        let fil_label = if !self.snap.cfs_connected {
+            if self.snap.filament_detected {
+                "Rear Spool (E): OK".to_string()
+            } else {
+                "Rear Spool (E): Empty".to_string()
+            }
+        } else if self.snap.active_slot.is_empty() {
+            if self.snap.filament_detected {
+                "CFS: Sensor OK".to_string()
+            } else {
+                "CFS: Unloaded".to_string()
+            }
+        } else {
+            format!(
+                "CFS Slot {}: {}",
+                self.snap.active_slot,
+                if self.snap.filament_detected { "OK" } else { "Empty" }
+            )
+        };
+        draw_badge(
+            c,
+            Rect::new(right_r.x + 12, right_r.y + 276, right_r.w - 24, 28),
+            &fil_label,
+            if self.snap.filament_detected { t.card_alt_bg } else { t.warning },
+            if self.snap.filament_detected { t.text } else { 0xff0f_172a },
+        );
+        let stage_box = Rect::new(right_r.x + 12, right_r.y + 312, right_r.w - 24, 44);
+        draw_card(c, stage_box, 8, t.card_alt_bg, t.border);
+        let stage_txt = if self.snap.display_message.is_empty() {
+            "Status: Idle"
+        } else {
+            self.snap.display_message.as_str()
+        };
+        c.draw_text_ellipsis(
+            Rect::new(stage_box.x + 8, stage_box.y, stage_box.w - 16, stage_box.h),
+            1,
+            if self.snap.display_message.is_empty() {
+                t.text_muted
+            } else {
+                t.accent
+            },
+            TextAlign::Left,
+            stage_txt,
+        );
     }
 
     fn render_files(&mut self, c: &mut Canvas, area: Rect, t: &Theme, thumbs: &mut ThumbCache) {
@@ -1932,12 +2133,42 @@ impl UiApp {
             self.hit_map.push(tr, UiAction::TogglePreviewFlag(ti));
         }
 
+        let print_busy = matches!(
+            self.snap.print_state,
+            PrintState::Printing | PrintState::Paused
+        );
+        if print_busy {
+            draw_badge(
+                c,
+                Rect::new(right_r.x + 12, right_r.y + 278, 376, 36),
+                "Active print running — cancel before starting",
+                t.warning,
+                0xff0f_172a,
+            );
+        } else if !self.snap.cfs_connected && !self.snap.filament_detected {
+            draw_badge(
+                c,
+                Rect::new(right_r.x + 12, right_r.y + 278, 376, 36),
+                "No filament detected at sensor",
+                t.warning,
+                0xff0f_172a,
+            );
+        }
+
         let back_r = Rect::new(right_r.x + 12, right_r.y + 346, 110, 58);
         let del_r = Rect::new(right_r.x + 130, right_r.y + 346, 108, 58);
         let start_r = Rect::new(right_r.x + 246, right_r.y + 346, 142, 58);
         draw_button(c, back_r, "Back", 1, t.btn_bg, t.text, Some(t.border));
         draw_button(c, del_r, "Delete", 1, t.danger, 0xffff_ffff, None);
-        draw_button(c, start_r, "Start Print", 1, t.success, 0xffff_ffff, None);
+        draw_button(
+            c,
+            start_r,
+            if print_busy { "Print Busy" } else { "Start Print" },
+            1,
+            if print_busy { t.card_alt_bg } else { t.success },
+            if print_busy { t.text_muted } else { 0xffff_ffff },
+            if print_busy { Some(t.border) } else { None },
+        );
         self.hit_map.push(back_r, UiAction::OpenScreen(Screen::Files));
         self.hit_map.push(del_r, UiAction::RequestDeleteFile(idx));
         self.hit_map.push(start_r, UiAction::StartPreviewPrint(idx));
@@ -2092,35 +2323,37 @@ impl UiApp {
     }
 
     fn render_hardware(&mut self, c: &mut Canvas, area: Rect, t: &Theme) {
-        // Top CFS box
+        // Top CFS / Rear Spool box
         let cfs_box = Rect::new(area.x, area.y, area.w, 200);
         draw_card(c, cfs_box, 12, t.card_bg, t.border);
-        let cfs_title = format!(
-            "CFS Filament ({})  Active: {}",
-            if self.snap.cfs_connected { "Online" } else { "Standby" },
-            if self.snap.active_slot.is_empty() {
-                "None"
-            } else {
-                &self.snap.active_slot
-            }
-        );
+        let rear_unload = self.is_rear_spool_unload();
+        let cfs_title = if self.snap.cfs_connected {
+            format!(
+                "CFS Filament (Online)  Active: {}",
+                if self.snap.active_slot.is_empty() {
+                    "None"
+                } else {
+                    &self.snap.active_slot
+                }
+            )
+        } else {
+            format!(
+                "Rear Spool (No CFS)  Sensor: {}",
+                if self.snap.filament_detected { "OK" } else { "Empty" }
+            )
+        };
         c.draw_text(cfs_box.x + 12, cfs_box.y + 12, 1, t.text, &cfs_title);
         let unload_r = Rect::new(cfs_box.x + cfs_box.w - 142, cfs_box.y + 6, 130, 34);
         draw_button(
             c,
             unload_r,
-            "Unload CFS",
+            if rear_unload { "Unload Spool" } else { "Unload CFS" },
             1,
             t.btn_bg,
             t.text,
             Some(t.border),
         );
-        self.hit_map.push(
-            unload_r,
-            UiAction::SendCommand(UiCommand::RunGcode {
-                script: "CFS_UNLOAD_ACTIVE".to_string(),
-            }),
-        );
+        self.hit_map.push(unload_r, UiAction::UnloadFilament);
 
         let default_slots = ["A", "B", "C", "D", "E"];
         for idx in 0..5usize {
@@ -2136,12 +2369,18 @@ impl UiApp {
             });
             let active = !self.snap.active_slot.is_empty()
                 && self.snap.active_slot.eq_ignore_ascii_case(&slot.name);
+            let is_external = slot.name == "E";
+            let highlight = if is_external {
+                active || (!self.snap.cfs_connected && self.snap.filament_detected)
+            } else {
+                self.snap.cfs_connected && active
+            };
             draw_card(
                 c,
                 slot_r,
                 8,
                 t.card_alt_bg,
-                if active { t.success } else { t.border },
+                if highlight { t.success } else { t.border },
             );
             c.fill_rounded_rect(
                 Rect::new(slot_r.x + 8, slot_r.y + 8, 38, 18),
@@ -2156,48 +2395,98 @@ impl UiApp {
                 &format!("Slot {}", slot.name),
             );
             let mat_lbl = if slot.material.is_empty() {
-                "Empty"
+                if is_external { "Rear Spool" } else { "Empty" }
             } else {
                 slot.material.as_str()
             };
             c.draw_text_ellipsis(
                 Rect::new(slot_r.x + 8, slot_r.y + 34, 113, 20),
                 1,
-                if slot.material.is_empty() { t.text_muted } else { t.text },
+                if slot.material.is_empty() && !is_external {
+                    t.text_muted
+                } else {
+                    t.text
+                },
                 TextAlign::Left,
                 mat_lbl,
             );
+            let sub_line = if is_external {
+                if self.snap.filament_detected {
+                    "Sensor: OK".to_string()
+                } else {
+                    "Sensor: Empty".to_string()
+                }
+            } else if self.snap.cfs_connected {
+                format!("{:.0}°C  {}%", slot.temp_c, slot.humidity_pct)
+            } else {
+                "No CFS Hub".to_string()
+            };
             c.draw_text_ellipsis(
                 Rect::new(slot_r.x + 8, slot_r.y + 56, 113, 20),
                 1,
-                t.text_muted,
+                if is_external {
+                    if self.snap.filament_detected { t.success } else { t.warning }
+                } else {
+                    t.text_muted
+                },
                 TextAlign::Left,
-                &format!("{:.0}°C  {}%", slot.temp_c, slot.humidity_pct),
+                &sub_line,
             );
-            if slot.name != "E" {
-                let l_r = Rect::new(slot_r.x + 8, slot_r.y + 94, 113, 40);
+            let l_r = Rect::new(slot_r.x + 8, slot_r.y + 94, 113, 40);
+            if !is_external {
+                if self.snap.cfs_connected {
+                    draw_button(
+                        c,
+                        l_r,
+                        if active { "Active" } else { "Load" },
+                        1,
+                        if active { t.success } else { t.btn_bg },
+                        if active { 0xffff_ffff } else { t.text },
+                        Some(t.border),
+                    );
+                    self.hit_map.push(
+                        l_r,
+                        UiAction::LoadFilament {
+                            slot: Some(slot.name.clone()),
+                        },
+                    );
+                } else {
+                    draw_badge(
+                        c,
+                        Rect::new(slot_r.x + 8, slot_r.y + 98, 113, 30),
+                        "No CFS",
+                        t.card_bg,
+                        t.text_muted,
+                    );
+                }
+            } else {
+                let loaded_ext = self.snap.filament_detected && (!self.snap.cfs_connected || active);
+                let btn_bg = if loaded_ext {
+                    t.success
+                } else if !self.snap.cfs_connected {
+                    t.btn_active
+                } else {
+                    t.btn_bg
+                };
+                let btn_fg = if loaded_ext || !self.snap.cfs_connected {
+                    0xffff_ffff
+                } else {
+                    t.text
+                };
                 draw_button(
                     c,
                     l_r,
-                    if active { "Active" } else { "Load" },
+                    "Load Spool",
                     1,
-                    if active { t.success } else { t.btn_bg },
-                    if active { 0xffff_ffff } else { t.text },
+                    btn_bg,
+                    btn_fg,
                     Some(t.border),
                 );
                 self.hit_map.push(
                     l_r,
-                    UiAction::SendCommand(UiCommand::RunGcode {
-                        script: format!("CFS_LOAD_SLOT SLOT={}", slot.name),
-                    }),
-                );
-            } else {
-                draw_badge(
-                    c,
-                    Rect::new(slot_r.x + 8, slot_r.y + 98, 113, 30),
-                    if active { "Active" } else { "External" },
-                    if active { t.success } else { t.card_bg },
-                    if active { 0xffff_ffff } else { t.text_muted },
+                    UiAction::LoadFilament {
+                        slot: Some("E".to_string()),
+                    },
                 );
             }
         }
@@ -3242,6 +3531,515 @@ mod tests {
         app.on_snapshot(hot_step);
         assert!(app.dirty);
     }
+
+    #[test]
+    fn rear_spool_filament_load_unload_from_control_and_hardware() {
+        let mut sim = SimUiClient::new_rear_spool();
+        let mut app = UiApp::new(ScreenSettings::default());
+        let mut canvas = Canvas::new_filled(LOGICAL_W, LOGICAL_H, 0);
+        let mut thumbs = ThumbCache::new("/nonexistent", 4);
+
+        app.on_snapshot(sim.snap.clone());
+        app.on_files(sim.files.clone());
+        app.render(&mut canvas, &mut thumbs);
+
+        // Navigate to Hardware (Rear Spool) and check slot A..D do NOT register CFS_LOAD_SLOT
+        tap_action(
+            &mut app,
+            &mut canvas,
+            &mut thumbs,
+            |a| matches!(a, UiAction::OpenScreen(Screen::Hardware)),
+            100,
+        );
+        app.render(&mut canvas, &mut thumbs);
+        assert!(
+            app.hit_map
+                .find_rect(|a| matches!(a, UiAction::LoadFilament { slot: Some(s) } if s != "E"))
+                .is_none(),
+            "rear-spool Hardware must not expose CFS A-D load buttons"
+        );
+        // Guard direct invocation of slot A when cfs_connected=false
+        let guard_eff = app.apply_action(
+            UiAction::LoadFilament {
+                slot: Some("A".to_string()),
+            },
+            105,
+        );
+        assert!(guard_eff.is_empty());
+        assert!(app.toast.as_ref().unwrap().is_error);
+
+        // Tap Load Spool (Slot E) -> sends LOAD_FILAMENT SLOT=E -> fails cleanly with 107-char guidance toast
+        let load_e = tap_action(
+            &mut app,
+            &mut canvas,
+            &mut thumbs,
+            |a| matches!(a, UiAction::LoadFilament { slot: Some(s) } if s == "E"),
+            5000,
+        );
+        assert_eq!(
+            load_e,
+            vec![UiEffect::SendCommand(UiCommand::RunGcode {
+                script: "LOAD_FILAMENT SLOT=E".into(),
+            })]
+        );
+        for eff in load_e {
+            if let UiEffect::SendCommand(cmd) = eff {
+                let rep = sim.send_command(cmd).unwrap();
+                app.on_reply(rep, 5020);
+            }
+        }
+        assert!(app.toast.as_ref().unwrap().is_error);
+        assert!(app
+            .toast
+            .as_ref()
+            .unwrap()
+            .message
+            .contains("Push the filament in from the rear spool holder"));
+
+        // Error toast must remain visible past 3.2s (normal toast TTL) and expire at 8.5s (13520ms)
+        app.tick(9000);
+        assert!(app.toast.is_some());
+        app.render(&mut canvas, &mut thumbs);
+        // Tapping the rendered bottom error banner dismisses it cleanly
+        tap_action(
+            &mut app,
+            &mut canvas,
+            &mut thumbs,
+            |a| matches!(a, UiAction::DismissToast),
+            9100,
+        );
+        assert!(app.toast.is_none());
+
+        // Trigger error again and verify expiry at +8500ms
+        app.on_reply(
+            UiReply::Err {
+                code: 400,
+                message: "Error persistence check".into(),
+            },
+            10_000,
+        );
+        app.tick(18_499);
+        assert!(app.toast.is_some());
+        app.tick(18_500);
+        assert!(app.toast.is_none());
+
+        // Insert rear-spool filament -> Load Spool succeeds & standby display_message triggers redraw
+        sim.snap.filament_detected = true;
+        app.on_snapshot(sim.snap.clone());
+        let load_ok = tap_action(
+            &mut app,
+            &mut canvas,
+            &mut thumbs,
+            |a| matches!(a, UiAction::LoadFilament { slot: Some(s) } if s == "E"),
+            20_000,
+        );
+        for eff in load_ok {
+            if let UiEffect::SendCommand(cmd) = eff {
+                let rep = sim.send_command(cmd).unwrap();
+                assert!(matches!(rep, UiReply::Ok { .. }));
+                app.on_reply(rep, 20_020);
+            }
+        }
+        app.render(&mut canvas, &mut thumbs);
+        assert!(!app.dirty);
+        sim.snap.display_message = "Loading the external spool".into();
+        app.on_snapshot(sim.snap.clone());
+        assert!(app.dirty, "standby display_message change must mark Hardware dirty");
+
+        // Home standby view must also redraw on standby display_message updates
+        tap_action(
+            &mut app,
+            &mut canvas,
+            &mut thumbs,
+            |a| matches!(a, UiAction::OpenScreen(Screen::Home)),
+            20_100,
+        );
+        app.render(&mut canvas, &mut thumbs);
+        assert!(!app.dirty);
+        let mut next_home = app.snap.clone();
+        next_home.display_message = "Unloading the external spool".into();
+        app.on_snapshot(next_home);
+        assert!(app.dirty, "standby display_message change must mark Home dirty");
+
+        // Hardware Unload Spool button sends UNLOAD_FILAMENT SLOT=E (never CFS_UNLOAD_ACTIVE)
+        tap_action(
+            &mut app,
+            &mut canvas,
+            &mut thumbs,
+            |a| matches!(a, UiAction::OpenScreen(Screen::Hardware)),
+            20_200,
+        );
+        let unload_hw = tap_action(
+            &mut app,
+            &mut canvas,
+            &mut thumbs,
+            |a| matches!(a, UiAction::UnloadFilament),
+            20_300,
+        );
+        assert_eq!(
+            unload_hw,
+            vec![UiEffect::SendCommand(UiCommand::RunGcode {
+                script: "UNLOAD_FILAMENT SLOT=E".into(),
+            })]
+        );
+        for eff in unload_hw {
+            if let UiEffect::SendCommand(cmd) = eff {
+                let rep = sim.send_command(cmd).unwrap();
+                assert!(matches!(rep, UiReply::Ok { .. }));
+                app.on_reply(rep, 20_320);
+            }
+        }
+        app.on_snapshot(sim.snap.clone());
+        assert!(!app.snap.filament_detected);
+
+        // Control screen Load & Unload also emit SLOT=E on rear-spool printer
+        sim.snap.filament_detected = true;
+        app.on_snapshot(sim.snap.clone());
+        tap_action(
+            &mut app,
+            &mut canvas,
+            &mut thumbs,
+            |a| matches!(a, UiAction::OpenScreen(Screen::Control)),
+            21_000,
+        );
+        let load_ctl = tap_action(
+            &mut app,
+            &mut canvas,
+            &mut thumbs,
+            |a| matches!(a, UiAction::LoadFilament { slot: None }),
+            21_100,
+        );
+        assert_eq!(
+            load_ctl,
+            vec![UiEffect::SendCommand(UiCommand::RunGcode {
+                script: "LOAD_FILAMENT SLOT=E".into(),
+            })]
+        );
+        let unload_ctl = tap_action(
+            &mut app,
+            &mut canvas,
+            &mut thumbs,
+            |a| matches!(a, UiAction::UnloadFilament),
+            21_200,
+        );
+        assert_eq!(
+            unload_ctl,
+            vec![UiEffect::SendCommand(UiCommand::RunGcode {
+                script: "UNLOAD_FILAMENT SLOT=E".into(),
+            })]
+        );
+
+        // Active Printing blocks Load/Unload, whereas Paused allows mid-print filament swap
+        app.snap.print_state = PrintState::Printing;
+        let blocked_load = app.apply_action(UiAction::LoadFilament { slot: None }, 22_000);
+        assert!(blocked_load.is_empty());
+        assert!(app.toast.as_ref().unwrap().is_error);
+        let blocked_unload = app.apply_action(UiAction::UnloadFilament, 22_050);
+        assert!(blocked_unload.is_empty());
+        assert!(app.toast.as_ref().unwrap().is_error);
+
+        app.snap.print_state = PrintState::Paused;
+        let paused_unload = app.apply_action(UiAction::UnloadFilament, 22_100);
+        assert_eq!(
+            paused_unload,
+            vec![UiEffect::SendCommand(UiCommand::RunGcode {
+                script: "UNLOAD_FILAMENT SLOT=E".into(),
+            })]
+        );
+    }
+
+    #[test]
+    fn cfs_fitted_filament_load_unload_and_slot_picker() {
+        let mut sim = SimUiClient::new();
+        let mut app = UiApp::new(ScreenSettings::default());
+        let mut canvas = Canvas::new_filled(LOGICAL_W, LOGICAL_H, 0);
+        let mut thumbs = ThumbCache::new("/nonexistent", 4);
+
+        // Unloaded CFS (cfs_connected=true, active_slot="") -> Control Load opens Hardware slot picker
+        sim.snap.active_slot.clear();
+        sim.snap.filament_detected = false;
+        app.on_snapshot(sim.snap.clone());
+        tap_action(
+            &mut app,
+            &mut canvas,
+            &mut thumbs,
+            |a| matches!(a, UiAction::OpenScreen(Screen::Control)),
+            100,
+        );
+        let picker_eff = tap_action(
+            &mut app,
+            &mut canvas,
+            &mut thumbs,
+            |a| matches!(a, UiAction::LoadFilament { slot: None }),
+            120,
+        );
+        assert!(picker_eff.is_empty());
+        assert_eq!(app.screen, Screen::Hardware);
+        assert!(!app.toast.as_ref().unwrap().is_error);
+
+        // Tapping Slot B on Hardware sends CFS_LOAD_SLOT SLOT=B
+        let load_b = tap_action(
+            &mut app,
+            &mut canvas,
+            &mut thumbs,
+            |a| matches!(a, UiAction::LoadFilament { slot: Some(s) } if s == "B"),
+            150,
+        );
+        assert_eq!(
+            load_b,
+            vec![UiEffect::SendCommand(UiCommand::RunGcode {
+                script: "CFS_LOAD_SLOT SLOT=B".into(),
+            })]
+        );
+        for eff in load_b {
+            if let UiEffect::SendCommand(c) = eff {
+                let rep = sim.send_command(c).unwrap();
+                assert!(matches!(rep, UiReply::Ok { .. }));
+                app.on_reply(rep, 170);
+            }
+        }
+        app.on_snapshot(sim.snap.clone());
+        assert_eq!(app.snap.active_slot, "B");
+
+        // Control Load with active_slot=B reloads CFS Slot B; Hardware/Control Unload calls CFS_UNLOAD_ACTIVE
+        tap_action(
+            &mut app,
+            &mut canvas,
+            &mut thumbs,
+            |a| matches!(a, UiAction::OpenScreen(Screen::Control)),
+            200,
+        );
+        let reload_b = tap_action(
+            &mut app,
+            &mut canvas,
+            &mut thumbs,
+            |a| matches!(a, UiAction::LoadFilament { slot: None }),
+            220,
+        );
+        assert_eq!(
+            reload_b,
+            vec![UiEffect::SendCommand(UiCommand::RunGcode {
+                script: "CFS_LOAD_SLOT SLOT=B".into(),
+            })]
+        );
+        let unload_cfs = tap_action(
+            &mut app,
+            &mut canvas,
+            &mut thumbs,
+            |a| matches!(a, UiAction::UnloadFilament),
+            240,
+        );
+        assert_eq!(
+            unload_cfs,
+            vec![UiEffect::SendCommand(UiCommand::RunGcode {
+                script: "CFS_UNLOAD_ACTIVE".into(),
+            })]
+        );
+        for eff in unload_cfs {
+            if let UiEffect::SendCommand(c) = eff {
+                sim.send_command(c).unwrap();
+            }
+        }
+
+        // Rear spool loaded on a CFS-fitted printer (active_slot="", filament_detected=true):
+        // Unload sends UNLOAD_FILAMENT SLOT=E and Hardware Slot E Load Spool sends LOAD_FILAMENT SLOT=E
+        sim.snap.filament_detected = true;
+        sim.snap.active_slot.clear();
+        app.on_snapshot(sim.snap.clone());
+        let unload_rear = tap_action(
+            &mut app,
+            &mut canvas,
+            &mut thumbs,
+            |a| matches!(a, UiAction::UnloadFilament),
+            280,
+        );
+        assert_eq!(
+            unload_rear,
+            vec![UiEffect::SendCommand(UiCommand::RunGcode {
+                script: "UNLOAD_FILAMENT SLOT=E".into(),
+            })]
+        );
+        tap_action(
+            &mut app,
+            &mut canvas,
+            &mut thumbs,
+            |a| matches!(a, UiAction::OpenScreen(Screen::Hardware)),
+            300,
+        );
+        let load_ext_on_cfs = tap_action(
+            &mut app,
+            &mut canvas,
+            &mut thumbs,
+            |a| matches!(a, UiAction::LoadFilament { slot: Some(s) } if s == "E"),
+            320,
+        );
+        assert_eq!(
+            load_ext_on_cfs,
+            vec![UiEffect::SendCommand(UiCommand::RunGcode {
+                script: "LOAD_FILAMENT SLOT=E".into(),
+            })]
+        );
+    }
+
+    #[test]
+    fn print_start_preview_guards_flags_and_lifecycle() {
+        let mut sim = SimUiClient::new_rear_spool();
+        let mut app = UiApp::new(ScreenSettings::default());
+        let mut canvas = Canvas::new_filled(LOGICAL_W, LOGICAL_H, 0);
+        let mut thumbs = ThumbCache::new("/nonexistent", 4);
+
+        app.on_snapshot(sim.snap.clone());
+        app.on_files(sim.files.clone());
+
+        // Select file 0 -> toggle flag -> Back -> Select file 1 -> preview_flags must be reset
+        tap_action(
+            &mut app,
+            &mut canvas,
+            &mut thumbs,
+            |a| matches!(a, UiAction::OpenScreen(Screen::Files)),
+            100,
+        );
+        tap_action(
+            &mut app,
+            &mut canvas,
+            &mut thumbs,
+            |a| matches!(a, UiAction::SelectFile(0)),
+            120,
+        );
+        tap_action(
+            &mut app,
+            &mut canvas,
+            &mut thumbs,
+            |a| matches!(a, UiAction::TogglePreviewFlag(3)),
+            140,
+        );
+        assert!(app.preview_flags.disable_nozzle_clean);
+        tap_action(
+            &mut app,
+            &mut canvas,
+            &mut thumbs,
+            |a| matches!(a, UiAction::OpenScreen(Screen::Files)),
+            160,
+        );
+        tap_action(
+            &mut app,
+            &mut canvas,
+            &mut thumbs,
+            |a| matches!(a, UiAction::SelectFile(1)),
+            180,
+        );
+        assert!(!app.preview_flags.disable_nozzle_clean);
+
+        // Background file list reorder must preserve selected file path index
+        let selected_name = app.files[1].path.clone();
+        let reversed = vec![sim.files[1].clone(), sim.files[0].clone()];
+        app.on_files(reversed);
+        match app.screen {
+            Screen::PrintPreview(idx) => assert_eq!(app.files[idx].path, selected_name),
+            other => panic!("expected PrintPreview remapped, got {other:?}"),
+        }
+
+        // Direct Start Print without flags emits PrintStart & moves to Home Printing
+        let start_eff = tap_action(
+            &mut app,
+            &mut canvas,
+            &mut thumbs,
+            |a| matches!(a, UiAction::StartPreviewPrint(_)),
+            200,
+        );
+        assert_eq!(
+            start_eff,
+            vec![UiEffect::SendCommand(UiCommand::PrintStart {
+                filename: selected_name.clone(),
+            })]
+        );
+        for eff in start_eff {
+            if let UiEffect::SendCommand(c) = eff {
+                let rep = sim.send_command(c).unwrap();
+                app.on_reply(rep, 210);
+            }
+        }
+        app.on_snapshot(sim.snap.clone());
+        assert_eq!(app.screen, Screen::Home);
+        assert_eq!(app.snap.print_state, PrintState::Printing);
+
+        // Attempting to start a second print while Printing/Paused must block with error toast
+        tap_action(
+            &mut app,
+            &mut canvas,
+            &mut thumbs,
+            |a| matches!(a, UiAction::OpenScreen(Screen::Files)),
+            250,
+        );
+        tap_action(
+            &mut app,
+            &mut canvas,
+            &mut thumbs,
+            |a| matches!(a, UiAction::SelectFile(0)),
+            260,
+        );
+        let blocked = tap_action(
+            &mut app,
+            &mut canvas,
+            &mut thumbs,
+            |a| matches!(a, UiAction::StartPreviewPrint(0)),
+            270,
+        );
+        assert!(blocked.is_empty());
+        assert!(app.toast.as_ref().unwrap().is_error);
+        app.apply_action(UiAction::DismissToast, 280);
+
+        // Pause -> Resume -> Cancel confirm lifecycle on Home
+        tap_action(
+            &mut app,
+            &mut canvas,
+            &mut thumbs,
+            |a| matches!(a, UiAction::OpenScreen(Screen::Home)),
+            300,
+        );
+        let pause_eff = tap_action(
+            &mut app,
+            &mut canvas,
+            &mut thumbs,
+            |a| matches!(a, UiAction::SendCommand(UiCommand::PrintPause)),
+            310,
+        );
+        assert_eq!(pause_eff, vec![UiEffect::SendCommand(UiCommand::PrintPause)]);
+        sim.send_command(UiCommand::PrintPause).unwrap();
+        app.on_snapshot(sim.snap.clone());
+        assert_eq!(app.snap.print_state, PrintState::Paused);
+
+        let resume_eff = tap_action(
+            &mut app,
+            &mut canvas,
+            &mut thumbs,
+            |a| matches!(a, UiAction::SendCommand(UiCommand::PrintResume)),
+            330,
+        );
+        assert_eq!(resume_eff, vec![UiEffect::SendCommand(UiCommand::PrintResume)]);
+        sim.send_command(UiCommand::PrintResume).unwrap();
+        app.on_snapshot(sim.snap.clone());
+        assert_eq!(app.snap.print_state, PrintState::Printing);
+
+        tap_action(
+            &mut app,
+            &mut canvas,
+            &mut thumbs,
+            |a| matches!(a, UiAction::RequestConfirm(PendingConfirm::PrintCancel)),
+            350,
+        );
+        let cancel_eff = tap_action(
+            &mut app,
+            &mut canvas,
+            &mut thumbs,
+            |a| matches!(a, UiAction::ConfirmYes),
+            360,
+        );
+        assert_eq!(cancel_eff, vec![UiEffect::SendCommand(UiCommand::PrintCancel)]);
+        sim.send_command(UiCommand::PrintCancel).unwrap();
+        app.on_snapshot(sim.snap.clone());
+        assert_eq!(app.snap.print_state, PrintState::Cancelled);
+    }
 }
 
 #[inline]
@@ -3314,8 +4112,11 @@ pub fn snapshot_visibly_equal(a: &UiSnapshot, b: &UiSnapshot, screen: Screen) ->
             } else {
                 a.homed_axes == b.homed_axes
                     && q1000(a.z_offset) == q1000(b.z_offset)
+                    && a.cfs_connected == b.cfs_connected
                     && a.active_slot == b.active_slot
                     && a.filament_detected == b.filament_detected
+                    && a.display_message == b.display_message
+                    && a.print_message == b.print_message
             }
         }
         Screen::Temps => {
@@ -3337,6 +4138,10 @@ pub fn snapshot_visibly_equal(a: &UiSnapshot, b: &UiSnapshot, screen: Screen) ->
                 && q100(a.position[2]) == q100(b.position[2])
                 && (a.extruder_temp as i32) == (b.extruder_temp as i32)
                 && (a.extruder_temp >= 170.0) == (b.extruder_temp >= 170.0)
+                && a.cfs_connected == b.cfs_connected
+                && a.active_slot == b.active_slot
+                && a.filament_detected == b.filament_detected
+                && a.display_message == b.display_message
         }
         Screen::Tune => {
             q1000(a.z_offset) == q1000(b.z_offset)
@@ -3352,6 +4157,8 @@ pub fn snapshot_visibly_equal(a: &UiSnapshot, b: &UiSnapshot, screen: Screen) ->
         Screen::Hardware => {
             a.cfs_connected == b.cfs_connected
                 && a.active_slot == b.active_slot
+                && a.filament_detected == b.filament_detected
+                && a.display_message == b.display_message
                 && a.cfs_slots == b.cfs_slots
                 && a.motors == b.motors
                 && a.hostname == b.hostname
@@ -3359,7 +4166,12 @@ pub fn snapshot_visibly_equal(a: &UiSnapshot, b: &UiSnapshot, screen: Screen) ->
                 && (a.mem_used_kb / 1024) == (b.mem_used_kb / 1024)
                 && a.mem_total_kb == b.mem_total_kb
         }
+        Screen::PrintPreview(_) => {
+            a.print_state == b.print_state
+                && a.cfs_connected == b.cfs_connected
+                && a.filament_detected == b.filament_detected
+        }
         Screen::Settings => a.services == b.services,
-        Screen::Files | Screen::PrintPreview(_) | Screen::Wifi => true,
+        Screen::Files | Screen::Wifi => true,
     }
 }

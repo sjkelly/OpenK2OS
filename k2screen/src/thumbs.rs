@@ -202,4 +202,37 @@ mod tests {
 
         let _ = fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn thumb_cache_loads_png_through_symlinked_gcodes_dir() {
+        let seed = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!(
+            "k2screen-thumbs-sym-{}-{seed}",
+            std::process::id()
+        ));
+        let real_gcodes = tmp.join("printer_data/gcodes");
+        let mainline_dir = tmp.join("printer_data_mainline");
+        let symlink_gcodes = mainline_dir.join("gcodes");
+        fs::create_dir_all(real_gcodes.join(".thumbs")).unwrap();
+        fs::create_dir_all(&mainline_dir).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("../printer_data/gcodes", &symlink_gcodes).unwrap();
+
+        let mut png = Canvas::new_filled(24, 24, 0xff11_aa44);
+        png.fill_rect(6, 6, 12, 12, 0xffff_ff00);
+        png.save_png(real_gcodes.join(".thumbs/benchy-300x300.png"))
+            .unwrap();
+
+        let mut cache = ThumbCache::new(&symlink_gcodes, 4);
+        let img = cache
+            .get_or_load(".thumbs/benchy-300x300.png", 64, 64)
+            .expect("thumbnail should load through symlinked gcodes dir");
+        assert_eq!((img.width, img.height), (64, 64));
+        assert!(cache.get_or_load("../etc/passwd", 64, 64).is_none());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

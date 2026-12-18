@@ -416,7 +416,7 @@ where
                     if !self.absorb_until_up {
                         if let Some(g) = self.gesture.on_event(ev, now_ms) {
                             let eff = self.app.handle_gesture(g, now_ms);
-                            self.apply_effects(eff);
+                            self.apply_effects(eff, now_ms);
                         }
                     }
                 }
@@ -426,7 +426,7 @@ where
                     }
                     if let Some(g) = self.gesture.on_event(ev, now_ms) {
                         let eff = self.app.handle_gesture(g, now_ms);
-                        self.apply_effects(eff);
+                        self.apply_effects(eff, now_ms);
                     }
                 }
                 TouchEvent::Up { .. } => {
@@ -436,7 +436,7 @@ where
                     }
                     if let Some(g) = self.gesture.on_event(ev, now_ms) {
                         let eff = self.app.handle_gesture(g, now_ms);
-                        self.apply_effects(eff);
+                        self.apply_effects(eff, now_ms);
                     }
                 }
             }
@@ -444,7 +444,7 @@ where
         if !self.absorb_until_up {
             if let Some(g) = self.gesture.tick(now_ms) {
                 let eff = self.app.handle_gesture(g, now_ms);
-                self.apply_effects(eff);
+                self.apply_effects(eff, now_ms);
             }
         }
 
@@ -565,12 +565,12 @@ where
         }
     }
 
-    fn apply_effects(&mut self, effects: Vec<UiEffect>) {
+    fn apply_effects(&mut self, effects: Vec<UiEffect>, now_ms: u64) {
         for eff in effects {
             match eff {
                 UiEffect::SendCommand(cmd) => {
                     if let Err(e) = self.client.submit_command(cmd) {
-                        self.app.show_toast(format!("IPC error: {e}"), true, 0);
+                        self.app.show_toast(format!("IPC error: {e}"), true, now_ms);
                     }
                 }
                 UiEffect::SetBacklightPct(pct) => {
@@ -924,7 +924,7 @@ mod tests {
                 psk: Some("correct-pass".into()),
             },
             UiEffect::WifiDisconnect,
-        ]);
+        ], 2750);
         sess.step(2800);
         assert!(settings_file.is_file());
 
@@ -1011,6 +1011,164 @@ mod tests {
         s2.input.push_tap(45, 155); // Tap "Temps" nav button
         s2.step(2750);
         assert!(s2.rendered_frames > frames0);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn runtime_session_ipc_error_toast_uses_current_time_and_end_to_end_rear_spool_and_print() {
+        use crate::client::UiClient;
+        use k2raker::ui_ipc::{UiReply, UiReplyEnvelope, UiSnapshot};
+
+        // 1. Failing UiClient verifies IPC error toast uses current `now_ms` (never hardcoded 0)
+        struct FailingClient;
+        impl UiClient for FailingClient {
+            fn is_connected(&self) -> bool {
+                false
+            }
+            fn poll_snapshot(&mut self) -> std::io::Result<Option<UiSnapshot>> {
+                Ok(None)
+            }
+            fn latest_snapshot(&self) -> Option<&UiSnapshot> {
+                None
+            }
+            fn send_command(&mut self, _cmd: UiCommand) -> std::io::Result<UiReply> {
+                Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "pipe down"))
+            }
+            fn submit_command(&mut self, _cmd: UiCommand) -> std::io::Result<u32> {
+                Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "pipe down"))
+            }
+            fn drain_replies(&mut self) -> Vec<UiReplyEnvelope> {
+                Vec::new()
+            }
+        }
+
+        let seed = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!("k2screen-e2e-{}-{seed}", std::process::id()));
+        std::fs::create_dir_all(tmp.join(".thumbs")).unwrap();
+        let mut thumb = Canvas::new_filled(32, 32, 0xff1d_4ed8);
+        thumb.fill_rect(8, 8, 16, 16, 0xfff8_fafc);
+        thumb
+            .save_png(tmp.join(".thumbs/3DBenchy_PLA_34m-300x300.png"))
+            .unwrap();
+
+        let mut fail_sess = RuntimeSession::new(
+            SimDisplay::new(LOGICAL_W, LOGICAL_H, Rotation::Deg270),
+            SimTouch::default_k2_sim(),
+            SimBacklight::new(80, K2_PWM5_FLOOR_PCT),
+            SyncWifiRunner::new(SimWifi::default()),
+            FailingClient,
+            ScreenSettings::default(),
+            None,
+            tmp.clone(),
+            None,
+        );
+        fail_sess.apply_effects(
+            vec![UiEffect::SendCommand(UiCommand::RunGcode {
+                script: "G28".into(),
+            })],
+            60_000,
+        );
+        let t = fail_sess.app.toast.as_ref().expect("IPC error toast set");
+        assert!(t.is_error);
+        assert!(t.message.contains("pipe down"));
+        assert_eq!(t.expires_ms, 68_500);
+        fail_sess.step(60_100);
+        assert!(fail_sess.app.toast.is_some());
+        fail_sess.step(68_500);
+        assert!(fail_sess.app.toast.is_none());
+
+        // 2. Full touch-coordinate rear-spool filament & print journey on RuntimeSession
+        let mut sess = RuntimeSession::new(
+            SimDisplay::new(LOGICAL_W, LOGICAL_H, Rotation::Deg270),
+            SimTouch::default_k2_sim(),
+            SimBacklight::new(80, K2_PWM5_FLOOR_PCT),
+            SyncWifiRunner::new(SimWifi::default()),
+            SimUiClient::new_rear_spool(),
+            ScreenSettings::default(),
+            None,
+            tmp.clone(),
+            None,
+        );
+        let mut now = 10_000u64;
+        sess.step(now);
+
+        let tap_rt = |s: &mut RuntimeSession<
+            SimDisplay,
+            SimTouch,
+            SimBacklight,
+            SyncWifiRunner<SimWifi>,
+            SimUiClient,
+        >,
+                      pred: &dyn Fn(&crate::ui::UiAction) -> bool,
+                      clock: &mut u64| {
+            let r = s
+                .app
+                .hit_map
+                .find_rect(pred)
+                .expect("expected target in HitMap");
+            let (cx, cy) = r.center();
+            s.input.push_tap(cx, cy);
+            *clock += 50;
+            s.step(*clock);
+        };
+
+        // Hardware -> Load Spool with empty sensor -> readable long error banner
+        tap_rt(&mut sess, &|a| matches!(a, crate::ui::UiAction::OpenScreen(Screen::Hardware)), &mut now);
+        tap_rt(
+            &mut sess,
+            &|a| matches!(a, crate::ui::UiAction::LoadFilament { slot: Some(s) } if s == "E"),
+            &mut now,
+        );
+        assert!(sess.app.toast.as_ref().unwrap().is_error);
+        assert!(sess
+            .app
+            .toast
+            .as_ref()
+            .unwrap()
+            .message
+            .contains("rear spool holder"));
+
+        // Tap banner to dismiss, insert filament, Load Spool + Unload Spool succeed
+        tap_rt(&mut sess, &|a| matches!(a, crate::ui::UiAction::DismissToast), &mut now);
+        assert!(sess.app.toast.is_none());
+        sess.client.snap.filament_detected = true;
+        now += 50;
+        sess.step(now);
+        tap_rt(
+            &mut sess,
+            &|a| matches!(a, crate::ui::UiAction::LoadFilament { slot: Some(s) } if s == "E"),
+            &mut now,
+        );
+        assert_eq!(sess.client.snap.display_message, "Loading the external spool");
+        tap_rt(&mut sess, &|a| matches!(a, crate::ui::UiAction::UnloadFilament), &mut now);
+        assert!(!sess.client.snap.filament_detected);
+
+        // Files -> SelectFile -> StartPreviewPrint -> advance to Complete + zero idle redraws
+        tap_rt(&mut sess, &|a| matches!(a, crate::ui::UiAction::OpenScreen(Screen::Files)), &mut now);
+        tap_rt(&mut sess, &|a| matches!(a, crate::ui::UiAction::SelectFile(0)), &mut now);
+        tap_rt(&mut sess, &|a| matches!(a, crate::ui::UiAction::StartPreviewPrint(0)), &mut now);
+        assert_eq!(sess.app.screen, Screen::Home);
+        assert_eq!(sess.client.snap.print_state, k2raker::ui_ipc::PrintState::Printing);
+        sess.client.advance_time(2500.0);
+        now += 100;
+        sess.step(now);
+        assert_eq!(
+            sess.app.snap.print_state,
+            k2raker::ui_ipc::PrintState::Complete
+        );
+        // Advance past any active transient toast TTL, then verify 0 redraws while idle
+        now += 4000;
+        sess.step(now);
+        assert!(sess.app.toast.is_none());
+        let frames_settled = sess.rendered_frames;
+        for step_i in 1..=5 {
+            sess.step(now + step_i * 1000);
+        }
+        assert_eq!(sess.rendered_frames, frames_settled);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

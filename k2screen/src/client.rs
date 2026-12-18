@@ -497,6 +497,29 @@ impl SimUiClient {
         }
     }
 
+    /// Rear-spool (no CFS) K2 Plus simulator configuration matching `cfs_fitted: false`.
+    pub fn new_rear_spool() -> Self {
+        let mut s = Self::new();
+        s.snap.cfs_connected = false;
+        s.snap.active_slot = "E".to_string();
+        s.snap.filament_detected = false;
+        for c in &mut s.snap.cfs_slots {
+            if c.name == "E" {
+                c.material = String::new();
+                c.loaded = false;
+                c.remaining_pct = 0;
+            } else {
+                c.material = String::new();
+                c.color_rgb = 0;
+                c.loaded = false;
+                c.remaining_pct = 0;
+                c.temp_c = 0.0;
+                c.humidity_pct = 0;
+            }
+        }
+        s
+    }
+
     pub fn advance_time(&mut self, dt_s: f32) {
         if dt_s <= 0.0 {
             return;
@@ -738,21 +761,89 @@ impl SimUiClient {
                             }
                         }
                     } else if up.starts_with("CFS_LOAD_SLOT") {
-                        if let Some(slot) = up
-                            .split("SLOT=")
-                            .nth(1)
-                            .and_then(|s| s.split_whitespace().next())
-                        {
-                            self.snap.cfs_connected = true;
-                            self.snap.active_slot = slot.to_string();
+                        if !self.snap.cfs_connected {
+                            return UiReply::Err {
+                                code: 400,
+                                message: "This printer has no CFS: use LOAD_FILAMENT / UNLOAD_FILAMENT".into(),
+                            };
+                        }
+                        if let Some(slot) = parse_gcode_kv(&up, "SLOT") {
+                            self.snap.active_slot = slot.clone();
+                            self.snap.filament_detected = true;
                             for c in &mut self.snap.cfs_slots {
-                                c.loaded = c.name.eq_ignore_ascii_case(slot);
+                                c.loaded = c.name.eq_ignore_ascii_case(&slot);
                             }
+                            self.snap.display_message = format!("Loading slot {slot} and purging");
                         }
                     } else if up.starts_with("CFS_UNLOAD_ACTIVE") {
+                        if !self.snap.cfs_connected {
+                            return UiReply::Err {
+                                code: 400,
+                                message: "This printer has no CFS: use LOAD_FILAMENT / UNLOAD_FILAMENT".into(),
+                            };
+                        }
                         self.snap.active_slot.clear();
+                        self.snap.filament_detected = false;
                         for c in &mut self.snap.cfs_slots {
                             c.loaded = false;
+                        }
+                        self.snap.display_message = "Unloading CFS".to_string();
+                    } else if up == "LOAD_FILAMENT" || up.starts_with("LOAD_FILAMENT ") {
+                        let slot = parse_gcode_kv(&up, "SLOT");
+                        if self.snap.cfs_connected && slot.is_none() {
+                            return UiReply::Err {
+                                code: 400,
+                                message: "This printer loads from the CFS: LOAD_FILAMENT SLOT=A-D (SLOT=E for the rear spool), or use the CFS panel".into(),
+                            };
+                        }
+                        let rear = slot.as_deref() == Some("E") || !self.snap.cfs_connected;
+                        if rear {
+                            if !self.snap.filament_detected {
+                                return UiReply::Err {
+                                    code: 400,
+                                    message: "Push the filament in from the rear spool holder until it stops at the extruder, then run LOAD_FILAMENT again".into(),
+                                };
+                            }
+                            self.snap.extruder_target = 240.0;
+                            self.snap.active_slot = "E".to_string();
+                            self.snap.display_message = "Loading the external spool".to_string();
+                        } else if let Some(s) = slot {
+                            self.snap.active_slot = s.clone();
+                            self.snap.filament_detected = true;
+                            for c in &mut self.snap.cfs_slots {
+                                c.loaded = c.name.eq_ignore_ascii_case(&s);
+                            }
+                            self.snap.display_message = format!("Loading slot {s} and purging");
+                        }
+                    } else if up == "UNLOAD_FILAMENT" || up.starts_with("UNLOAD_FILAMENT ") {
+                        let slot = parse_gcode_kv(&up, "SLOT");
+                        let rear = slot.as_deref() == Some("E") || !self.snap.cfs_connected;
+                        if rear {
+                            self.snap.extruder_target = 240.0;
+                            self.snap.filament_detected = false;
+                            if self.snap.cfs_connected {
+                                self.snap.active_slot.clear();
+                            } else {
+                                self.snap.active_slot = "E".to_string();
+                            }
+                            for c in &mut self.snap.cfs_slots {
+                                if c.name == "E" {
+                                    c.loaded = false;
+                                }
+                            }
+                            self.snap.display_message = "Unloading the external spool".to_string();
+                        } else if self.snap.active_slot.is_empty() && self.snap.filament_detected {
+                            return UiReply::Err {
+                                code: 400,
+                                message: "No CFS slot is active, but filament is in the extruder. Use UNLOAD_FILAMENT SLOT=E for the rear spool.".into(),
+                            };
+                        } else {
+                            self.snap.active_slot.clear();
+                            self.snap.filament_detected = false;
+                            for c in &mut self.snap.cfs_slots {
+                                c.loaded = false;
+                            }
+                            self.snap.display_message = "Unloading CFS".to_string();
                         }
                     } else if up.starts_with("PLR_RESUME") {
                         let fname = self.snap.plr_filename.clone();
@@ -1094,5 +1185,76 @@ mod tests {
         assert_eq!(sim.drain_replies().len(), 4);
         assert!((sim.snap.extrude_factor - 0.95).abs() < 0.01);
         assert!(sim.snap.homed_axes.is_empty());
+
+        // Verify rear-spool and CFS filament macro errors + successes match K2 Plus config
+        let mut rear = SimUiClient::new_rear_spool();
+        assert!(!rear.snap.cfs_connected);
+        assert_eq!(rear.snap.active_slot, "E");
+        assert!(matches!(
+            rear.send_command(UiCommand::RunGcode {
+                script: "CFS_LOAD_SLOT SLOT=A".into(),
+            })
+            .unwrap(),
+            UiReply::Err { .. }
+        ));
+        assert!(matches!(
+            rear.send_command(UiCommand::RunGcode {
+                script: "CFS_UNLOAD_ACTIVE".into(),
+            })
+            .unwrap(),
+            UiReply::Err { .. }
+        ));
+        assert!(matches!(
+            rear.send_command(UiCommand::RunGcode {
+                script: "LOAD_FILAMENT SLOT=E".into(),
+            })
+            .unwrap(),
+            UiReply::Err { ref message, .. } if message.contains("rear spool holder")
+        ));
+        rear.snap.filament_detected = true;
+        assert!(matches!(
+            rear.send_command(UiCommand::RunGcode {
+                script: "LOAD_FILAMENT SLOT=E".into(),
+            })
+            .unwrap(),
+            UiReply::Ok { .. }
+        ));
+        assert_eq!(rear.snap.display_message, "Loading the external spool");
+        assert!(matches!(
+            rear.send_command(UiCommand::RunGcode {
+                script: "UNLOAD_FILAMENT SLOT=E".into(),
+            })
+            .unwrap(),
+            UiReply::Ok { .. }
+        ));
+        assert!(!rear.snap.filament_detected);
+
+        let mut cfs = SimUiClient::new();
+        assert!(matches!(
+            cfs.send_command(UiCommand::RunGcode {
+                script: "LOAD_FILAMENT".into(),
+            })
+            .unwrap(),
+            UiReply::Err { ref message, .. } if message.contains("CFS panel")
+        ));
+        cfs.snap.active_slot.clear();
+        cfs.snap.filament_detected = true;
+        assert!(matches!(
+            cfs.send_command(UiCommand::RunGcode {
+                script: "UNLOAD_FILAMENT".into(),
+            })
+            .unwrap(),
+            UiReply::Err { ref message, .. } if message.contains("UNLOAD_FILAMENT SLOT=E")
+        ));
     }
+}
+
+fn parse_gcode_kv(upper_line: &str, key: &str) -> Option<String> {
+    let prefix = format!("{key}=");
+    upper_line
+        .split_whitespace()
+        .find_map(|tok| tok.strip_prefix(&prefix))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
 }

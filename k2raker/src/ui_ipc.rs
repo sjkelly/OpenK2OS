@@ -2192,7 +2192,7 @@ fn build_ui_file_list(router: &AppRouter, root: &str) -> UiReply {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
-        if path.is_empty() {
+        if path.is_empty() || path.split('/').any(|seg| seg.starts_with('.')) {
             continue;
         }
         let mut entry = UiFileEntry {
@@ -2294,7 +2294,9 @@ fn pick_best_thumbnail_rel(thumbs_val: Option<&Value>, file_rel_path: &str) -> S
 }
 
 fn populate_cfs_fields(status: &Map<String, Value>, snap: &mut UiSnapshot) {
-    if let Some(k2_cfs) = status.get("k2_cfs").and_then(Value::as_object) {
+    let k2_cfs = status.get("k2_cfs").and_then(Value::as_object);
+    let has_k2_cfs = k2_cfs.is_some();
+    if let Some(k2_cfs) = k2_cfs {
         let fitted = k2_cfs
             .get("fitted")
             .and_then(Value::as_bool)
@@ -2304,10 +2306,17 @@ fn populate_cfs_fields(status: &Map<String, Value>, snap: &mut UiSnapshot) {
             .and_then(Value::as_bool)
             .unwrap_or(false);
         snap.cfs_connected = fitted || online;
-        if let Some(fs) = k2_cfs.get("feed_slot").and_then(Value::as_str) {
-            snap.active_slot = fs.to_string();
-        } else if let Some(ls) = k2_cfs.get("last_loaded_slot").and_then(Value::as_str) {
-            snap.active_slot = ls.to_string();
+        if let Some(slot) = ["active_slot", "feed_slot", "last_loaded_slot"]
+            .into_iter()
+            .find_map(|k| {
+                k2_cfs
+                    .get(k)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+        {
+            snap.active_slot = slot.to_string();
         }
     }
 
@@ -2361,7 +2370,7 @@ fn populate_cfs_fields(status: &Map<String, Value>, snap: &mut UiSnapshot) {
                 });
             }
         }
-        if snap.active_slot.is_empty() {
+        if snap.active_slot.is_empty() && (!has_k2_cfs || !snap.cfs_connected) {
             if let Some(t0) = hark
                 .get("tool_map")
                 .and_then(Value::as_object)
@@ -3372,6 +3381,266 @@ mod tests {
 
         drop(cli);
         srv.stop();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn populate_cfs_fields_handles_rear_spool_and_cfs_active_slot() {
+        // (a) Rear spool (cfs_fitted: false, online: false, active_slot: "") + tool_map.T0 = "E"
+        let mut status = Map::new();
+        status.insert(
+            "k2_cfs".into(),
+            json!({ "fitted": false, "online": false, "active_slot": "" }),
+        );
+        status.insert(
+            "hark_cfs_slots".into(),
+            json!({
+                "slots": {
+                    "A": { "loaded": false },
+                    "E": { "loaded": true, "type": "PLA", "color": "FFFFFF" }
+                },
+                "tool_map": { "T0": "E" }
+            }),
+        );
+        let mut snap = UiSnapshot::default();
+        populate_cfs_fields(&status, &mut snap);
+        assert!(!snap.cfs_connected);
+        assert_eq!(snap.active_slot, "E");
+
+        // (b) CFS-fitted with active_slot = "B"
+        let mut status = Map::new();
+        status.insert(
+            "k2_cfs".into(),
+            json!({ "fitted": true, "online": true, "active_slot": "B" }),
+        );
+        status.insert(
+            "hark_cfs_slots".into(),
+            json!({ "slots": {}, "tool_map": { "T0": "A" } }),
+        );
+        let mut snap = UiSnapshot::default();
+        populate_cfs_fields(&status, &mut snap);
+        assert!(snap.cfs_connected);
+        assert_eq!(snap.active_slot, "B");
+
+        // (c) CFS-fitted with unloaded CFS (active_slot == "", feed_slot == "") must stay ""
+        // instead of falsely claiming tool_map.T0 = "A"
+        let mut status = Map::new();
+        status.insert(
+            "k2_cfs".into(),
+            json!({ "fitted": true, "online": true, "active_slot": "", "feed_slot": "" }),
+        );
+        status.insert(
+            "hark_cfs_slots".into(),
+            json!({ "slots": {}, "tool_map": { "T0": "A" } }),
+        );
+        let mut snap = UiSnapshot::default();
+        populate_cfs_fields(&status, &mut snap);
+        assert!(snap.cfs_connected);
+        assert_eq!(snap.active_slot, "");
+
+        // (d) feed_slot / last_loaded_slot fallback when active_slot is empty or absent
+        let mut status_feed = Map::new();
+        status_feed.insert(
+            "k2_cfs".into(),
+            json!({ "fitted": true, "online": false, "active_slot": "", "feed_slot": "C", "last_loaded_slot": "D" }),
+        );
+        let mut snap_feed = UiSnapshot::default();
+        populate_cfs_fields(&status_feed, &mut snap_feed);
+        assert!(snap_feed.cfs_connected);
+        assert_eq!(snap_feed.active_slot, "C");
+
+        let mut status_last = Map::new();
+        status_last.insert(
+            "k2_cfs".into(),
+            json!({ "fitted": true, "online": true, "active_slot": "", "feed_slot": "", "last_loaded_slot": "D" }),
+        );
+        let mut snap_last = UiSnapshot::default();
+        populate_cfs_fields(&status_last, &mut snap_last);
+        assert_eq!(snap_last.active_slot, "D");
+
+        // (e) hark_cfs_slots only (no k2_cfs) uses tool_map.T0
+        let mut status_only_hark = Map::new();
+        status_only_hark.insert(
+            "hark_cfs_slots".into(),
+            json!({ "slots": {}, "tool_map": { "T0": "E" } }),
+        );
+        let mut snap_hark = UiSnapshot::default();
+        populate_cfs_fields(&status_only_hark, &mut snap_hark);
+        assert_eq!(snap_hark.active_slot, "E");
+    }
+
+    #[test]
+    fn ui_backend_filament_error_and_print_lifecycle() {
+        struct ErroringDirectKlippy {
+            inner: FakeDirectKlippy,
+            paused: AtomicBool,
+            cancelled: AtomicBool,
+        }
+        impl DirectKlippyBackend for ErroringDirectKlippy {
+            fn is_connected(&self) -> bool {
+                self.inner.is_connected()
+            }
+            fn telemetry_seq(&self) -> Option<(u64, u64, f64)> {
+                self.inner.telemetry_seq()
+            }
+            fn register_wakeup(&self) -> std::sync::mpsc::Receiver<()> {
+                self.inner.register_wakeup()
+            }
+            fn drain_events(&self) -> Vec<DirectBackendEvent> {
+                self.inner.drain_events()
+            }
+            fn host_info(&self) -> RpcResult<Value> {
+                self.inner.host_info()
+            }
+            fn list_objects(&self) -> RpcResult<Vec<String>> {
+                self.inner.list_objects()
+            }
+            fn gcode_help(&self) -> RpcResult<Value> {
+                self.inner.gcode_help()
+            }
+            fn list_endpoints(&self) -> RpcResult<Vec<String>> {
+                self.inner.list_endpoints()
+            }
+            fn query_objects(&self, req: &SubscriptionMap) -> RpcResult<(f64, Map<String, Value>)> {
+                self.inner.query_objects(req)
+            }
+            fn emergency_stop(&self) -> RpcResult<Value> {
+                self.inner.emergency_stop()
+            }
+            fn restart(&self) -> RpcResult<Value> {
+                self.inner.restart()
+            }
+            fn firmware_restart(&self) -> RpcResult<Value> {
+                self.inner.firmware_restart()
+            }
+            fn gcode_script(&self, script: &str) -> RpcResult<Value> {
+                if script == "LOAD_FILAMENT SLOT=E" {
+                    return Err(RpcError::new(
+                        400,
+                        400,
+                        "Push the filament in from the rear spool holder until it stops at the extruder, then run LOAD_FILAMENT again",
+                    ));
+                }
+                self.inner.gcode_script(script)
+            }
+            fn pause(&self) -> RpcResult<Value> {
+                self.paused.store(true, Ordering::SeqCst);
+                Ok(json!("ok"))
+            }
+            fn resume(&self) -> RpcResult<Value> {
+                self.paused.store(false, Ordering::SeqCst);
+                Ok(json!("ok"))
+            }
+            fn cancel(&self) -> RpcResult<Value> {
+                self.cancelled.store(true, Ordering::SeqCst);
+                Ok(json!("ok"))
+            }
+            fn call_endpoint(&self, method: &str, params: Value) -> RpcResult<Value> {
+                self.inner.call_endpoint(method, params)
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "k2raker-ui-lifecycle-{}-{}",
+            std::process::id(),
+            fastrand::u64(..)
+        ));
+        let shim_dir = tmp.join("shim");
+        let gcodes_dir = tmp.join("gcodes");
+        fs::create_dir_all(&shim_dir).unwrap();
+        fs::create_dir_all(&gcodes_dir).unwrap();
+        fs::write(shim_dir.join("klipper.running"), b"").unwrap();
+        fs::write(shim_dir.join("moonraker.running"), b"").unwrap();
+        fs::write(gcodes_dir.join("Bench Test 1.gcode"), b"G28\n").unwrap();
+
+        let klippy = Arc::new(ErroringDirectKlippy {
+            inner: FakeDirectKlippy::new(),
+            paused: AtomicBool::new(false),
+            cancelled: AtomicBool::new(false),
+        });
+        let sock_path = tmp.join("k2raker-ui.sock");
+        let mut cfg = MoonrakerConfig::default();
+        cfg.server.klippy_uds_address = tmp.join("unused.sock");
+        let mut opts = AppOptions::for_test(tmp.clone(), cfg);
+        opts.shim_state_dir = Some(shim_dir);
+        opts.direct_klippy = Some(klippy.clone());
+        opts.ui_ipc_socket = Some(sock_path.clone());
+
+        let router = AppRouter::new(opts).unwrap();
+        let ready_deadline = Instant::now() + Duration::from_secs(3);
+        while router.klippy.klippy_state() != KlippyState::Ready && Instant::now() < ready_deadline
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        let mut cli = UnixStream::connect(&sock_path).unwrap();
+        cli.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        assert_eq!(wire::read_frame(&mut cli).unwrap().0, wire::MSG_SERVER_HELLO);
+
+        let send_cmd = |cli: &mut UnixStream, req_id: u32, cmd: UiCommand| -> UiReply {
+            let env = UiCommandEnvelope { req_id, cmd };
+            wire::write_frame(cli, wire::MSG_COMMAND, &env.to_bytes()).unwrap();
+            loop {
+                let (mt, pl) = wire::read_frame(cli).unwrap();
+                if mt == wire::MSG_COMMAND_REPLY {
+                    let rep = UiReplyEnvelope::from_bytes(&pl).unwrap();
+                    assert_eq!(rep.req_id, req_id);
+                    return rep.reply;
+                }
+            }
+        };
+
+        // Long Klipper error guidance message arrives verbatim over binary UDS
+        match send_cmd(
+            &mut cli,
+            1,
+            UiCommand::RunGcode {
+                script: "LOAD_FILAMENT SLOT=E".into(),
+            },
+        ) {
+            UiReply::Err { message, .. } => {
+                assert!(message.contains("Push the filament in from the rear spool holder"));
+                assert!(message.contains("run LOAD_FILAMENT again"));
+            }
+            other => panic!("expected Err, got {other:?}"),
+        }
+
+        // PrintStart with spaces, Pause, Resume, Cancel, DeleteFile
+        assert!(matches!(
+            send_cmd(
+                &mut cli,
+                2,
+                UiCommand::PrintStart {
+                    filename: "Bench Test 1.gcode".into(),
+                }
+            ),
+            UiReply::Ok { .. }
+        ));
+        assert!(matches!(send_cmd(&mut cli, 3, UiCommand::PrintPause), UiReply::Ok { .. }));
+        assert!(klippy.paused.load(Ordering::SeqCst));
+        assert!(matches!(send_cmd(&mut cli, 4, UiCommand::PrintResume), UiReply::Ok { .. }));
+        assert!(!klippy.paused.load(Ordering::SeqCst));
+        assert!(matches!(send_cmd(&mut cli, 5, UiCommand::PrintCancel), UiReply::Ok { .. }));
+        assert!(klippy.cancelled.load(Ordering::SeqCst));
+        assert!(matches!(
+            send_cmd(
+                &mut cli,
+                6,
+                UiCommand::DeleteFile {
+                    path: "gcodes/Bench Test 1.gcode".into(),
+                }
+            ),
+            UiReply::Ok { .. }
+        ));
+        assert!(!gcodes_dir.join("Bench Test 1.gcode").exists());
+
+        let scripts: Vec<String> = klippy.inner.scripts.lock().unwrap().iter().cloned().collect();
+        assert!(scripts
+            .iter()
+            .any(|s| s == "SDCARD_PRINT_FILE FILENAME=\"Bench Test 1.gcode\""));
+
+        drop(cli);
+        router.shutdown();
         let _ = fs::remove_dir_all(&tmp);
     }
 }
