@@ -4617,8 +4617,8 @@ fn test_e2e_k2klippy_motor_bus_and_stepcompress_into_5x_k2foc_fw_nodes() {
     };
     use k2foc_fw::sim_rig::SimFocHardwareRig;
     use k2klippy::k2_cfs_hark::{
-        BusXferOutcome, FanReading, HostAdapter, K2MotorBus, K2MotorBusConfig, MotorBusTransport,
-        ParamOverrideSpec, PrintStateSnapshot, ToolheadSnapshot, WakePinSpec,
+        BusXferOutcome, FanReading, GcodeParams, HostAdapter, K2MotorBus, K2MotorBusConfig,
+        MotorBusTransport, ParamOverrideSpec, PrintStateSnapshot, ToolheadSnapshot, WakePinSpec,
     };
 
     struct Sim5MotorHost {
@@ -5032,4 +5032,30 @@ fn test_e2e_k2klippy_motor_bus_and_stepcompress_into_5x_k2foc_fw_nodes() {
     let (st_e, rep_e) = bus.read_foc_trace_ring(&mut transport, "e", 64, 6.9).unwrap();
     assert!(st_x.captured > 10 && !rep_x.samples.is_empty());
     assert!(st_e.captured > 10 && !rep_e.samples.is_empty());
+
+    // 6. Query extended `0x13` diagnostic (`MOTOR_ERR_DETAIL`) across all 5 real `k2foc-fw` nodes
+    host.infos.clear();
+    bus.cmd_motor_err_detail(
+        &mut host,
+        &mut transport,
+        &GcodeParams::parse_line("MOTOR_ERR_DETAIL"),
+    )
+    .unwrap();
+    let detail_msg = host.infos.last().expect("MOTOR_ERR_DETAIL output");
+    for label in labels {
+        let (_, dec_opt) = bus
+            .query_err_detail(&mut transport, label)
+            .unwrap()
+            .unwrap_or_else(|| panic!("missing 0x13 reply from {label}"));
+        let det = dec_opt.unwrap_or_else(|| panic!("failed decoding 24 B 0x13 on {label}"));
+        assert!(det.flash_key_ok && det.flash_csum_ok);
+        assert_eq!(det.shunt_probe, "passed");
+        assert!(det.boot_confirmed);
+        assert!(det.vbus_v > 23.0);
+        assert!(det.measured_loop_r_ohm > 0.5);
+        assert!(
+            detail_msg.contains(&format!("{}: status=0x00 err=0x00000000", label.to_ascii_uppercase())),
+            "missing line for {label} in {detail_msg}"
+        );
+    }
 }

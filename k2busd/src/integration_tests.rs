@@ -536,7 +536,7 @@ fn serial_port_configures_raw_termios_and_exclusive_lock() {
 
 #[test]
 fn daemon_blocks_unsafe_writes_and_serves_ctl_param_faults_temps() {
-    use crate::client::{ctl_faults, ctl_param_read, ctl_param_write, ctl_temps};
+    use crate::client::{ctl_err_detail, ctl_faults, ctl_param_read, ctl_param_write, ctl_temps};
     use crate::proto::ParamType;
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
@@ -568,6 +568,29 @@ fn daemon_blocks_unsafe_writes_and_serves_ctl_param_faults_temps() {
                 let rep = match (func, payload.first().copied()) {
                     (0x0C, Some(0x0B)) => {
                         proto::build_frame(addr, &[0x00, 0x0C, 0, 0, 0, 0, 0, 0, 0, 0]).unwrap()
+                    }
+                    (0x13, _) => {
+                        if addr == 0x81 {
+                            let mut p = vec![0x00u8, proto::FUNC_ERR_DETAIL];
+                            p.extend_from_slice(&0u32.to_le_bytes());
+                            p.extend_from_slice(&0.25_f32.to_le_bytes());
+                            p.extend_from_slice(&0x024Bu16.to_le_bytes());
+                            p.extend_from_slice(&0x9999u16.to_le_bytes());
+                            p.extend_from_slice(&0x9999u16.to_le_bytes());
+                            p.extend_from_slice(&2048u16.to_le_bytes());
+                            p.extend_from_slice(&2048u16.to_le_bytes());
+                            p.extend_from_slice(&1020u16.to_le_bytes());
+                            p.extend_from_slice(&24500u16.to_le_bytes());
+                            p.push(2); // passed
+                            p.push(1); // boot_confirmed
+                            proto::build_frame(addr, &p).unwrap()
+                        } else if addr == 0x82 {
+                            // Short stock reply
+                            proto::build_frame(addr, &[0x00, proto::FUNC_ERR_DETAIL, 0x01, 0x02])
+                                .unwrap()
+                        } else {
+                            continue;
+                        }
                     }
                     (0x08, Some(0x11)) => {
                         let mut p = vec![0x00, 0x08];
@@ -636,10 +659,22 @@ fn daemon_blocks_unsafe_writes_and_serves_ctl_param_faults_temps() {
         "blocked frames must never hit the serial bus"
     );
 
-    // 2. ctl_faults & ctl_temps
+    // 2. ctl_faults, ctl_err_detail & ctl_temps
     let faults = ctl_faults(&sock, &[0x81], 300, false).unwrap();
     assert_eq!(faults["ok"], true);
     assert_eq!(faults["motors"]["x"]["has_error"], false);
+
+    let ed = ctl_err_detail(&sock, &[0x81, 0x82, 0x83], 200, false).unwrap();
+    assert_eq!(ed["ok"], true);
+    assert_eq!(ed["motors"]["x"]["ok"], true);
+    assert_eq!(ed["motors"]["x"]["k2foc"], true);
+    assert_eq!(ed["motors"]["x"]["detail"]["flash_key_ok"], true);
+    assert_eq!(ed["motors"]["x"]["detail"]["shunt_probe"], "passed");
+    assert_eq!(ed["motors"]["x"]["detail"]["boot_confirmed"], true);
+    assert_eq!(ed["motors"]["y"]["ok"], true);
+    assert_eq!(ed["motors"]["y"]["k2foc"], false);
+    assert_eq!(ed["motors"]["y"]["raw_payload_hex"], "0102");
+    assert_eq!(ed["motors"]["z"]["ok"], false);
 
     let temps = ctl_temps(&sock, &[0x81], 300, false).unwrap();
     assert_eq!(temps["ok"], true);

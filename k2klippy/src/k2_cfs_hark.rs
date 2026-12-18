@@ -2752,6 +2752,22 @@ impl K2MotorBus {
         Ok(Some(rec))
     }
 
+    /// Query extended `0x13` (`FUNC_ERR_DETAIL`) diagnostic payload from a motor, decoding
+    /// `k2foc-fw`'s 24-byte extended layout when present while tolerating shorter stock replies.
+    pub fn query_err_detail(
+        &mut self,
+        transport: &mut dyn MotorBusTransport,
+        name: &str,
+    ) -> Result<Option<(ParsedFrame, Option<bus_proto::K2FocErrDetail>)>, String> {
+        let (frame_opt, _) =
+            self.motor_request(transport, name, &[0x00, bus_proto::FUNC_ERR_DETAIL], None, 0.25)?;
+        let Some(frame) = frame_opt else {
+            return Ok(None);
+        };
+        let parsed = bus_proto::decode_k2foc_err_detail(&frame).ok();
+        Ok(Some((frame, parsed)))
+    }
+
     pub fn clear_faults(
         &mut self,
         transport: &mut dyn MotorBusTransport,
@@ -3958,11 +3974,88 @@ impl K2MotorBus {
                     } else {
                         String::new()
                     };
-                    lines.push(format!("{}: {desc}{codes}", name.to_ascii_uppercase()));
+                    let detail_suffix = if rec.detail.has_error {
+                        if let Ok(Some((_, Some(ed)))) = self.query_err_detail(transport, &name) {
+                            format!(
+                                " detail[probe={} r_loop={:.3}ohm vbus={:.2}V cal_key=0x{:04x} csum=0x{:04x}/0x{:04x} boot={}]",
+                                ed.shunt_probe,
+                                ed.measured_loop_r_ohm,
+                                ed.vbus_v,
+                                ed.raw_flash_key,
+                                ed.actual_csum,
+                                ed.expected_csum,
+                                ed.boot_confirmed
+                            )
+                        } else {
+                            String::new()
+                        }
+                    } else {
+                        String::new()
+                    };
+                    lines.push(format!(
+                        "{}: {desc}{codes}{detail_suffix}",
+                        name.to_ascii_uppercase()
+                    ));
                 }
             }
         }
         host.respond_info(&format!("Motor protection\n{}", lines.join("\n")));
+        Ok(())
+    }
+
+    pub fn cmd_motor_err_detail(
+        &mut self,
+        host: &mut dyn HostAdapter,
+        transport: &mut dyn MotorBusTransport,
+        gcmd: &GcodeParams,
+    ) -> Result<(), String> {
+        let targets = self.resolve_trace_target_motors(gcmd, transport.has_e_bridge(), "all")?;
+        let mut lines = Vec::new();
+        for name in targets {
+            match self.query_err_detail(transport, &name)? {
+                None => lines.push(format!("{}: no valid reply", name.to_ascii_uppercase())),
+                Some((frame, Some(ed))) => {
+                    let err_note = if ed.errors.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" ({})", ed.errors.join(", "))
+                    };
+                    lines.push(format!(
+                        "{}: status=0x{:02x} err=0x{:08x}{} probe={} r_loop={:.3}ohm vbus={:.2}V cal_key=0x{:04x} csum=0x{:04x}/0x{:04x} adc_zero=({},{}) iq={:.3}A boot_confirmed={}",
+                        name.to_ascii_uppercase(),
+                        ed.status,
+                        ed.error_code,
+                        err_note,
+                        ed.shunt_probe,
+                        ed.measured_loop_r_ohm,
+                        ed.vbus_v,
+                        ed.raw_flash_key,
+                        ed.actual_csum,
+                        ed.expected_csum,
+                        ed.adc_ia_zero_lsb,
+                        ed.adc_ib_zero_lsb,
+                        ed.iq_fdb_a,
+                        ed.boot_confirmed,
+                    ));
+                    if self.cfg.console_frames {
+                        lines.push(format!(
+                            "  raw_0x13={}",
+                            bus_proto::encode_hex(&frame.payload)
+                        ));
+                    }
+                }
+                Some((frame, None)) => {
+                    lines.push(format!(
+                        "{}: status=0x{:02x} raw_len={} (non-k2foc/stock reply: {})",
+                        name.to_ascii_uppercase(),
+                        frame.status,
+                        frame.payload.len(),
+                        bus_proto::encode_hex(&frame.payload)
+                    ));
+                }
+            }
+        }
+        host.respond_info(&format!("Motor extended detail\n{}", lines.join("\n")));
         Ok(())
     }
 
@@ -16471,6 +16564,9 @@ impl K2CfsHarkSuite {
             "MOTOR_FAULTS" | "MOTOR_FAULT_CHECK" => {
                 self.motor_bus.cmd_motor_fault_check(host, transport)?
             }
+            "MOTOR_ERR_DETAIL" => {
+                self.motor_bus.cmd_motor_err_detail(host, transport, &gcmd)?
+            }
             "MOTOR_CLEAR_FAULTS" => {
                 self.motor_bus.cmd_motor_clear_faults(host, transport, &gcmd)?
             }
@@ -16929,6 +17025,7 @@ mod tests {
         trace_armed: bool,
         trace_decimation: u8,
         trace_samples: Vec<[u8; 8]>,
+        err_detail_payload: Option<Vec<u8>>,
     }
 
     impl Default for SimMotorState {
@@ -16956,6 +17053,7 @@ mod tests {
                 trace_armed: false,
                 trace_decimation: 1,
                 trace_samples: Vec::new(),
+                err_detail_payload: None,
             }
         }
     }
@@ -17232,6 +17330,15 @@ mod tests {
                     }
                     _ => Vec::new(),
                 },
+                bus_proto::FUNC_ERR_DETAIL => {
+                    if let Some(ref p) = m.err_detail_payload {
+                        let mut frame_p = vec![m.protection[0], bus_proto::FUNC_ERR_DETAIL];
+                        frame_p.extend_from_slice(p);
+                        bus_proto::build_frame(addr, &frame_p).unwrap()
+                    } else {
+                        Vec::new()
+                    }
+                }
                 _ => Vec::new(),
             }
         }
@@ -19721,5 +19828,39 @@ mod tests {
         assert_eq!(saved_json.as_array().unwrap().len(), 2);
         assert_eq!(saved_json[0]["samples"].as_array().unwrap().len(), 15);
         let _ = std::fs::remove_file(&out_path);
+
+        // `MOTOR_ERR_DETAIL` (`0x13`) across k2foc-fw 24 B payload, short stock reply, & fault append
+        let mut p13_x = Vec::new();
+        p13_x.extend_from_slice(&(1u32 << 12).to_le_bytes()); // shunt mismatch
+        p13_x.extend_from_slice(&0.5_f32.to_le_bytes());
+        p13_x.extend_from_slice(&0x024Bu16.to_le_bytes());
+        p13_x.extend_from_slice(&0x1111u16.to_le_bytes());
+        p13_x.extend_from_slice(&0x1111u16.to_le_bytes());
+        p13_x.extend_from_slice(&2048u16.to_le_bytes());
+        p13_x.extend_from_slice(&2048u16.to_le_bytes());
+        p13_x.extend_from_slice(&1950u16.to_le_bytes());
+        p13_x.extend_from_slice(&24520u16.to_le_bytes());
+        p13_x.push(3); // faulted
+        p13_x.push(1); // boot_confirmed
+        {
+            let mx = tr.motors.get_mut(&0x81).unwrap();
+            mx.err_detail_payload = Some(p13_x);
+            mx.protection = [0x02, 0x00, 0x10, 0x00, 0x00]; // bit 12
+        }
+        tr.motors.get_mut(&0x82).unwrap().err_detail_payload = Some(vec![0x01, 0x02]);
+
+        host.infos.clear();
+        bus.cmd_motor_err_detail(&mut host, &mut tr, &GcodeParams::parse_line("MOTOR_ERR_DETAIL"))
+            .unwrap();
+        let det_out = host.infos.last().expect("MOTOR_ERR_DETAIL output");
+        assert!(det_out.contains("X: status=0x02 err=0x00001000"), "{det_out}");
+        assert!(det_out.contains("probe=faulted r_loop=1.950ohm vbus=24.52V"), "{det_out}");
+        assert!(det_out.contains("Y: status=0x00 raw_len=2 (non-k2foc/stock reply: 0102)"), "{det_out}");
+        assert!(det_out.contains("Z: no valid reply"), "{det_out}");
+
+        host.infos.clear();
+        bus.cmd_motor_fault_check(&mut host, &mut tr).unwrap();
+        let fault_out = host.infos.last().expect("MOTOR_FAULTS output");
+        assert!(fault_out.contains("detail[probe=faulted r_loop=1.950ohm vbus=24.52V cal_key=0x024b csum=0x1111/0x1111 boot=true]"), "{fault_out}");
     }
 }

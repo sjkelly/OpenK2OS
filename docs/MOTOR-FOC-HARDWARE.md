@@ -144,7 +144,7 @@ The `CH32V303` physical flash (`0x0800_0000`, zero-wait I-Code aliased at `0x000
 | Flash Address (I-Code Alias) | Size | Contents & Porting Rules |
 | :--- | :--- | :--- |
 | `0x0800_0000 .. 0x0800_2FFF` (`0x0000..0x2FFF`) | **`12 KiB`** | **Factory Bootloader** — on `021/023` axis boards (`mcu_util_485`, `230,400` 8N1), listens at `0xFD` (`0xA1` UID read → `0xA0` DFU addr assign) and speaks `opcode 0xF0` IAP (`[0x00]` version, `[0x03]` sector size, `[0x01]` update req, raw `u32` len, raw chunks → `0x75`/`0x20`, `[0x02]` start app; `0x06` private flash erase is CFS-only and never sent to motors); on `022` extruder boards (`mcu_util`, `115,200` 8N1 via `nozzle_mcu` `0x04FB` bootloader transparent bridge), streams `1,024 B` sectors + `~sum`. **Preserve untouched** so stock `mot*_C30-*.bin` can always be restored. |
-| `0x0800_3000 .. 0x0802_27FF` (`0x3000..0x227FF`) | **`126 KiB` ceiling** (`k2foc-fw` caps at `120 KiB` = `0x0802_0FFF`) | **Application Firmware** (stock `mot2_002_081` is `113.7 KiB`; pure-Rust `k2foc-fw` is **`36.98 KiB`**, ending at `0x0800_C3F0` with a **`90.02 KiB` guard band** below `0x0802_2C00`). Entry `+0x000` is `.option norvc` `jal x0, _reset` + `12 × nop` + `ebreak`; `+0x038` (`0x3038`) is the `114`-entry Mode-3 `mtvec` table; `+0x200` (`0x3200`) holds the `18`-byte `#pragma pack(1)` image header (**no cryptographic signature**). |
+| `0x0800_3000 .. 0x0802_27FF` (`0x3000..0x227FF`) | **`126 KiB` ceiling** (`k2foc-fw` caps at `120 KiB` = `0x0802_0FFF`) | **Application Firmware** (stock `mot2_002_081` is `113.7 KiB`; pure-Rust `k2foc-fw` is **`42.11 KiB`** (`43,120 B`), ending at `0x0800_D870` with an **`84.64 KiB` (`86,672 B`) guard band** below `0x0802_2B00` and **`86,928 B`** below `0x0802_2C00`). Entry `+0x000` is `.option norvc` `jal x0, _reset` + `12 × nop` + `ebreak`; `+0x038` (`0x3038`) is the `114`-entry Mode-3 `mtvec` table; `+0x200` (`0x3200`) holds the `18`-byte `#pragma pack(1)` image header (**no cryptographic signature**). |
 | `0x0802_2B00 .. 0x0802_2BFF` (`0x22B00..0x22BFF`) | **`256 B`** *(top quarter of `1 KiB` erase page `0x0802_2800`)* | **Factory Production Identity Block** — `+0x00` `u16` magic `0x5A5A`, `+0x0C..+0x14` `8-byte` `dev_uuid` (returned by `opcode 0x12`), `+0x8E` `u16` byte-sum over `[0x00..0x8E)`. **Never extend application images past `0x0802_2800`**; on fresh bench chips without `0x5A5A`, `k2foc-fw` deterministically folds the `96-bit` silicon `U_ID` at `0x1FFF_F7E8..0x1FFF_F7F3`. |
 | `0x0802_2C00 .. 0x0802_2FFF` (`0x22C00..0x22FFF`) | **`1 KiB`** (`262 B` across `77` packed params) | **Factory Calibration & Persisted Parameters Page** (`flash_param_version = 0x024B`). Read-only in `k2foc-fw` (`opcode 0x07` rejected; zero Flash unlock/erase/write instructions compiled in). |
 
@@ -185,18 +185,24 @@ Stock `mot2_002_081` polls hardware `PB5` (`~EN`), `zazen` idle current foldback
 # Cross-compile, stamp +0x200 headers, and verify ELF/binary invariants for both 023 (50 mOhm) & 022 (20 mOhm):
 nix build '.?submodules=1#k2foc-fw'
 ls -lh result/share/k2foc/
-# -> k2foc-023-axis.bin (36.98 KiB, tag=k2foc_03_023) + k2foc_023_axis.elf
-# -> k2foc-022-extruder.bin (36.98 KiB, tag=k2foc_03_022) + k2foc_022_extruder.elf
+# -> k2foc-023-axis.bin (42.11 KiB / 43,120 B, CRC-16=0x9610, tag=k2foc_03_023) + k2foc_023_axis.elf
+# -> k2foc-022-extruder.bin (42.11 KiB / 43,120 B, CRC-16=0x561c, tag=k2foc_03_022) + k2foc_022_extruder.elf
 
 # Inspect header CRC-16, Mode-3 vector handlers, variant tag, and guard band below 0x0802_2B00 / 0x0802_2C00:
 python3 tools/motor/k2foc_image.py inspect result/share/k2foc/k2foc-023-axis.bin --expected-variant 023 --require-stamped
 python3 tools/motor/k2foc_image.py inspect result/share/k2foc/k2foc-022-extruder.bin --expected-variant 022 --require-stamped
+k2busd dfu inspect result/share/k2foc/k2foc-023-axis.bin --expected-variant 023
+k2busd dfu inspect mot0_023_C30-mot2_002_081.bin --expected-variant 023 --allow-stock-rollback
 
-# Generate a dry-run RS485 0xF7 / nozzle_mcu 0x04FB DFU plan:
-python3 tools/motor/k2foc_image.py bench-dfu-plan result/share/k2foc/k2foc-023-axis.bin --addr 0x81 --expected-variant 023
+# Guarded host DFU CLI (dry-run by default; requires --execute for writes; stop k2host first):
+k2busd dfu probe-023 --addr 0x81 --enter-boot --exit-to-app
+k2busd dfu flash-023 result/share/k2foc/k2foc-023-axis.bin --addr 0x81 --enter-boot --verify-wake --dry-run
+k2busd dfu probe-022 --wait-boot-ms 3000 --exit-to-app
+k2busd dfu flash-022 result/share/k2foc/k2foc-022-extruder.bin --wait-boot-ms 3000 --dry-run
+k2busd ctl err-detail x y z z1
 ```
 
 ### Bench & No-Bench In-Printer Bring-Up Safety Checklist
-1. **Choose `Stage 3A` (Detached Bench) or `Stage 3B` (No-Bench In-Printer Gate) in [MOTOR-FOC-COMMISSIONING.md](MOTOR-FOC-COMMISSIONING.md):** When a spare detached motor + `0.50 A` `24 V` bench PSU + `WCH-LinkE` (`3V3`, `GND`, `PA13/SWDIO`, `PA14/SWCLK`) are available, validate on the bench first (`Stage 3A`). When deploying directly inside an assembled K2 Plus (`Stage 3B`), pass the `>= 98%`-coverage `SimFocHardwareRig` SIL suite and `verify-ch32v303-fw.py` gate, prepare host `PE12` (`GPIO 140`) `< 1 ms` `24 V` power kill, and follow the two-phase **passive `PB5 = HIGH` `0x0B 0x00` DFU rollback proof → `<= 4.5 V` probation-clamped enable** sequence starting on the unloaded extruder `E` (`Stage 4`).
+1. **Choose `Stage 3A` (Detached Bench) or `Stage 3B` (No-Bench In-Printer Gate) in [MOTOR-FOC-COMMISSIONING.md](MOTOR-FOC-COMMISSIONING.md):** When a spare detached motor + `0.50 A` `24 V` bench PSU + `WCH-LinkE` (`3V3`, `GND`, `PA13/SWDIO`, `PA14/SWCLK`) are available, validate on the bench first (`Stage 3A`). When deploying directly inside an assembled K2 Plus (`Stage 3B`), pass the `>= 99%`-coverage `SimFocHardwareRig` SIL suite and `verify-ch32v303-fw.py` disassembly audit, prepare host `PE12` (`GPIO 140`) `< 1 ms` `24 V` power kill, and follow the two-phase **passive `PB5 = HIGH` `0x0B 0x00` DFU rollback proof → `<= 4.5 V` probation-clamped enable** sequence starting on the unloaded extruder `E` (`Stage 4`).
 2. **Archive factory calibration (`0x09` `MT6826S` counts `0..655.36`, `0x0a`, `0x15`, `0x19`, `0x1c`, `0x1e`, `0x12` `dev_uuid`) and stock `.bin` images before any DFU:** If using SWD on a detached bench board (`wlink dump`), note that unlocking Readout Protection (`RDP`) mass-erases `0x0800_0000` and `0x0802_2C00` (whereas the `MT6826S`/`MT6835` encoder's internal EEPROM LUT survives untouched)—always record RS485 parameters first and prefer the non-destructive `0x0B 0x00` factory bootloader DFU path.
-3. **Verify `R_shunt` (`50 mΩ` `k2foc-023-axis.bin` on NEMA17 vs. `20 mΩ` `k2foc-022-extruder.bin` on pancake extruder)**, confirm `ERR_BIT_CAL_INVALID`, `ERR_BIT_ADC_FAULT`, and `ERR_BIT_SHUNT_MISMATCH` stay `0`, confirm `PB9` drops within `<= 35 µs` whenever `PB5` (`~EN`) goes high (`M84`), and capture a `512`-sample `opcode 0x17` trace (`FOC_TRACE_ARM` / `FOC_TRACE_READ`) on each commissioned axis.
+3. **Verify `R_shunt` (`50 mΩ` `k2foc-023-axis.bin` on NEMA17 vs. `20 mΩ` `k2foc-022-extruder.bin` on pancake extruder)**, confirm `ERR_BIT_CAL_INVALID`, `ERR_BIT_ADC_FAULT`, and `ERR_BIT_SHUNT_MISMATCH` stay `0` (`MOTOR_ERR_DETAIL` / `k2busd ctl err-detail`), confirm `PB9` drops within `<= 35 µs` whenever `PB5` (`~EN`) goes high (`M84`), and capture a `512`-sample `opcode 0x17` trace (`FOC_TRACE_ARM` / `FOC_TRACE_READ`) on each commissioned axis.

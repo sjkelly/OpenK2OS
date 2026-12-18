@@ -16,9 +16,9 @@ use std::sync::Arc;
 
 use crate::bus::{BusController, CheckMode, VERSION};
 use crate::client::{
-    ctl_close, ctl_configure_monitor, ctl_faults, ctl_monitor, ctl_param_read, ctl_param_write,
-    ctl_ping, ctl_quiet, ctl_stats, ctl_temps, ctl_xfer, parse_addr, parse_bool_word, parse_mode,
-    parse_u8_id, CtlXferArgs,
+    ctl_close, ctl_configure_monitor, ctl_err_detail, ctl_faults, ctl_monitor, ctl_param_read,
+    ctl_param_write, ctl_ping, ctl_quiet, ctl_stats, ctl_temps, ctl_xfer, parse_addr,
+    parse_bool_word, parse_mode, parse_u8_id, CtlXferArgs,
 };
 use crate::proto::{default_param_type, parse_param_type, ParamType};
 use crate::serial::LazySerial;
@@ -168,14 +168,17 @@ USAGE:
   k2busd ctl [--socket /var/run/k2busd.sock] quiet <on|off> [--ttl-ms MS]
   k2busd ctl [--socket /var/run/k2busd.sock] xfer <addr> <hex> [OPTIONS]
   k2busd ctl [--socket /var/run/k2busd.sock] faults [x|y|z|z1|addr...]
+  k2busd ctl [--socket /var/run/k2busd.sock] err-detail [x|y|z|z1|addr...]
   k2busd ctl [--socket /var/run/k2busd.sock] temps [x|y|z|z1|addr...]
   k2busd ctl [--socket /var/run/k2busd.sock] param read <motor|addr> <id> [--type TYPE]
   k2busd ctl [--socket /var/run/k2busd.sock] param write <motor|addr> <id> <val> [--type TYPE]
-  k2busd dfu inspect <bin> [--expected-variant 023|022]
-  k2busd dfu probe-023 [--serial /dev/ttyS5] [--baud 230400] [--addr 0x81] [--dfu-addr 0x85] [--enter-boot]
-  k2busd dfu flash-023 <bin> [--serial /dev/ttyS5] [--addr 0x81] [--dfu-addr 0x85] [--chunk-size 48] [--enter-boot] [--dry-run | --execute]
-  k2busd dfu probe-022 [--serial /dev/ttyS3] [--baud 115200] [--no-enter-transparent]
-  k2busd dfu flash-022 <bin> [--serial /dev/ttyS3] [--baud 115200] [--no-enter-transparent] [--dry-run | --execute]
+  k2busd dfu inspect <bin> [--expected-variant 023|022] [--allow-stock-rollback]
+  k2busd dfu probe-023 [--serial /dev/ttyS5] [--baud 230400] [--addr 0x81] [--dfu-addr 0x85] [--enter-boot] [--exit-to-app]
+  k2busd dfu start-app-023 [--serial /dev/ttyS5] [--baud 230400] [--dfu-addr 0x85]
+  k2busd dfu flash-023 <bin> [--serial /dev/ttyS5] [--addr 0x81] [--dfu-addr 0x85] [--chunk-size 48] [--enter-boot] [--allow-stock-rollback] [--verify-wake] [--dry-run | --execute]
+  k2busd dfu probe-022 [--serial /dev/ttyS3] [--baud 115200] [--no-enter-transparent] [--wait-boot-ms 3000] [--exit-to-app]
+  k2busd dfu start-app-022 [--serial /dev/ttyS3] [--baud 115200] [--no-exit-transparent]
+  k2busd dfu flash-022 <bin> [--serial /dev/ttyS3] [--baud 115200] [--no-enter-transparent] [--wait-boot-ms 3000] [--allow-stock-rollback] [--dry-run | --execute]
 
 XFER OPTIONS:
   --read-len N       Maximum reply frame length (default: 64)
@@ -433,6 +436,17 @@ fn run_ctl(args: &[String]) -> Result<(), String> {
                 vec![0x81, 0x82, 0x83, 0x84]
             };
             ctl_faults(&socket, &addrs, timeout_ms, force)?
+        }
+        "err-detail" => {
+            let addrs: Vec<u8> = if positional.len() > 1 {
+                positional[1..]
+                    .iter()
+                    .map(|a| parse_addr(a))
+                    .collect::<Result<Vec<_>, _>>()?
+            } else {
+                vec![0x81, 0x82, 0x83, 0x84]
+            };
+            ctl_err_detail(&socket, &addrs, timeout_ms, force)?
         }
         "temps" => {
             let addrs: Vec<u8> = if positional.len() > 1 {

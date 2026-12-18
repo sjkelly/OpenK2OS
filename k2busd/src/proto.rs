@@ -453,6 +453,82 @@ pub fn decode_protection(frame: &ParsedFrame) -> ProtectionDetail {
     }
 }
 
+/// Extended `26`-byte (`24`-byte payload) `k2foc-fw` diagnostic response for `FUNC_ERR_DETAIL` (`0x13`).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct K2FocErrDetail {
+    pub status: u8,
+    pub error_code: u32,
+    pub errors: Vec<String>,
+    pub iq_fdb_a: f32,
+    pub raw_flash_key: u16,
+    pub flash_key_ok: bool,
+    pub expected_csum: u16,
+    pub actual_csum: u16,
+    pub flash_csum_ok: bool,
+    pub adc_ia_zero_lsb: u16,
+    pub adc_ib_zero_lsb: u16,
+    pub measured_loop_r_ohm: f32,
+    pub vbus_v: f32,
+    pub shunt_probe_code: u8,
+    pub shunt_probe: String,
+    pub boot_confirmed: bool,
+}
+
+/// Decode the extended `24`-byte payload emitted by `k2foc-fw` for `FUNC_ERR_DETAIL` (`0x13`).
+pub fn decode_k2foc_err_detail(frame: &ParsedFrame) -> Result<K2FocErrDetail, String> {
+    if frame.func != FUNC_ERR_DETAIL {
+        return Err(format!(
+            "unexpected func 0x{:02x} for FUNC_ERR_DETAIL (0x13)",
+            frame.func
+        ));
+    }
+    if frame.payload.len() < 24 {
+        return Err(format!(
+            "short 0x13 payload ({} B < 24 B k2foc-fw layout; stock mot2_002_081 reply?)",
+            frame.payload.len()
+        ));
+    }
+    let p = &frame.payload;
+    let error_code = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
+    let iq_fdb_a = f32::from_le_bytes([p[4], p[5], p[6], p[7]]);
+    let raw_flash_key = u16::from_le_bytes([p[8], p[9]]);
+    let expected_csum = u16::from_le_bytes([p[10], p[11]]);
+    let actual_csum = u16::from_le_bytes([p[12], p[13]]);
+    let adc_ia_zero_lsb = u16::from_le_bytes([p[14], p[15]]);
+    let adc_ib_zero_lsb = u16::from_le_bytes([p[16], p[17]]);
+    let r_mohm = u16::from_le_bytes([p[18], p[19]]);
+    let vbus_mv = u16::from_le_bytes([p[20], p[21]]);
+    let shunt_probe_code = p[22];
+    let shunt_probe = match shunt_probe_code {
+        0 => "pending",
+        1 => "running",
+        2 => "passed",
+        3 => "faulted",
+        _ => "unknown",
+    }
+    .to_string();
+    let boot_confirmed = p[23] != 0;
+
+    Ok(K2FocErrDetail {
+        status: frame.status,
+        error_code,
+        errors: decode_bits(error_code, &ERROR_CODE_LABELS),
+        iq_fdb_a,
+        raw_flash_key,
+        flash_key_ok: raw_flash_key == 0x024B,
+        expected_csum,
+        actual_csum,
+        flash_csum_ok: expected_csum == actual_csum,
+        adc_ia_zero_lsb,
+        adc_ib_zero_lsb,
+        measured_loop_r_ohm: (r_mohm as f32) / 1000.0,
+        vbus_v: (vbus_mv as f32) / 1000.0,
+        shunt_probe_code,
+        shunt_probe,
+        boot_confirmed,
+    })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ParamType {
@@ -1506,5 +1582,46 @@ mod tests {
         let empty_rep = summarize_trace_samples("e", 1, 0.0, Vec::new());
         assert_eq!(empty_rep.captured, 0);
         assert!(empty_rep.rms_err_um.is_none());
+
+        // Extended 26 B (24 B payload) `k2foc-fw` `FUNC_ERR_DETAIL` (`0x13`) decoder
+        assert!(decode_k2foc_err_detail(&parsed).is_err());
+        let short_13 = parse_frame(&build_frame(0x81, &[0x00, FUNC_ERR_DETAIL, 1, 2]).unwrap()).unwrap();
+        assert!(decode_k2foc_err_detail(&short_13).is_err());
+        for (code, expected_label, boot_flag, key, c_exp, c_act) in [
+            (0u8, "pending", 0u8, 0x024Bu16, 0x1234u16, 0x1234u16),
+            (1u8, "running", 0u8, 0x024Bu16, 0x1234u16, 0x1234u16),
+            (2u8, "passed", 1u8, 0x024Bu16, 0xABCDu16, 0xABCDu16),
+            (3u8, "faulted", 1u8, 0xFFFFu16, 0x1111u16, 0x2222u16),
+            (9u8, "unknown", 1u8, 0x024Bu16, 0x5555u16, 0x5555u16),
+        ] {
+            let mut p = vec![0x02u8, FUNC_ERR_DETAIL];
+            p.extend_from_slice(&(1u32 << 12).to_le_bytes()); // ERR_BIT_SHUNT_MISMATCH
+            p.extend_from_slice(&(-1.25_f32).to_le_bytes());
+            p.extend_from_slice(&key.to_le_bytes());
+            p.extend_from_slice(&c_exp.to_le_bytes());
+            p.extend_from_slice(&c_act.to_le_bytes());
+            p.extend_from_slice(&2031u16.to_le_bytes());
+            p.extend_from_slice(&2064u16.to_le_bytes());
+            p.extend_from_slice(&1030u16.to_le_bytes()); // 1.030 ohm
+            p.extend_from_slice(&24550u16.to_le_bytes()); // 24.550 V
+            p.push(code);
+            p.push(boot_flag);
+            let f = parse_frame(&build_frame(0x83, &p).unwrap()).unwrap();
+            let ed = decode_k2foc_err_detail(&f).unwrap();
+            assert_eq!(ed.status, 0x02);
+            assert_eq!(ed.error_code, 1u32 << 12);
+            assert_eq!(ed.errors, vec!["motor phase resistance mismatch"]);
+            assert!((ed.iq_fdb_a - (-1.25)).abs() < 1e-6);
+            assert_eq!(ed.raw_flash_key, key);
+            assert_eq!(ed.flash_key_ok, key == 0x024B);
+            assert_eq!(ed.flash_csum_ok, c_exp == c_act);
+            assert_eq!(ed.adc_ia_zero_lsb, 2031);
+            assert_eq!(ed.adc_ib_zero_lsb, 2064);
+            assert!((ed.measured_loop_r_ohm - 1.03).abs() < 1e-4);
+            assert!((ed.vbus_v - 24.55).abs() < 1e-4);
+            assert_eq!(ed.shunt_probe_code, code);
+            assert_eq!(ed.shunt_probe, expected_label);
+            assert_eq!(ed.boot_confirmed, boot_flag != 0);
+        }
     }
 }

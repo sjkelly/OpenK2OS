@@ -236,6 +236,61 @@ pub fn ctl_faults(
     Ok(json!({"ok": true, "motors": motors}))
 }
 
+pub fn ctl_err_detail(
+    socket_path: &Path,
+    addrs: &[u8],
+    timeout_ms: u64,
+    force: bool,
+) -> Result<Value, String> {
+    let mut motors = serde_json::Map::new();
+    for &addr in addrs {
+        let label = motor_label(addr);
+        match xfer_checked(
+            socket_path,
+            addr,
+            &[0x00, proto::FUNC_ERR_DETAIL],
+            timeout_ms,
+            force,
+        ) {
+            Ok(frame) => match proto::decode_k2foc_err_detail(&frame) {
+                Ok(det) => {
+                    motors.insert(
+                        label,
+                        json!({
+                            "addr": format!("0x{addr:02x}"),
+                            "ok": true,
+                            "k2foc": true,
+                            "detail": det,
+                        }),
+                    );
+                }
+                Err(_) => {
+                    motors.insert(
+                        label,
+                        json!({
+                            "addr": format!("0x{addr:02x}"),
+                            "ok": true,
+                            "k2foc": false,
+                            "raw_payload_hex": proto::encode_hex(&frame.payload),
+                        }),
+                    );
+                }
+            },
+            Err(e) => {
+                motors.insert(
+                    label,
+                    json!({
+                        "addr": format!("0x{addr:02x}"),
+                        "ok": false,
+                        "error": e,
+                    }),
+                );
+            }
+        }
+    }
+    Ok(json!({"ok": true, "motors": motors}))
+}
+
 pub fn ctl_temps(
     socket_path: &Path,
     addrs: &[u8],

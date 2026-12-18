@@ -10,7 +10,10 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
-use crate::proto::{build_frame, find_reply, is_motor_addr, parse_frame, ParsedFrame};
+use crate::proto::{
+    build_frame, decode_k2foc_err_detail, find_reply, is_motor_addr, parse_frame, K2FocErrDetail,
+    ParsedFrame, FUNC_ERR_DETAIL, FUNC_RS485_ADDR, FUNC_VERSION,
+};
 use crate::serial::{PollRead, SerialPort};
 
 pub const DFU_HEAD_ACK: u8 = 0x75;
@@ -55,6 +58,14 @@ pub struct DfuImageInfo {
     pub embedded_len: u32,
     pub vector_base_hex: String,
     pub variant: Option<DfuVariant>,
+    pub strict_entry_nops: bool,
+    pub is_stock_rollback: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct InspectOpts {
+    pub expected_variant: Option<DfuVariant>,
+    pub allow_stock_rollback: bool,
 }
 
 /// MSB-first CRC-16/BUYPASS (`poly=0x8005`, `init=0x0000`, non-reflected, `xorout=0x0000`).
@@ -93,6 +104,21 @@ pub fn inspect_dfu_image(
     data: &[u8],
     expected_variant: Option<DfuVariant>,
 ) -> Result<DfuImageInfo, String> {
+    inspect_dfu_image_with_opts(
+        data,
+        InspectOpts {
+            expected_variant,
+            allow_stock_rollback: false,
+        },
+    )
+}
+
+/// Validate a CH32V303 `.bin` image with explicit rollback policy:
+/// - Always checks size bounds, `+0x000` JAL, Mode-3 vector bounds, printable tag, zero tail,
+///   embedded length, and CRC-16/BUYPASS, and NEVER permits cross-variant (`022` <-> `023`) images.
+/// - Allows non-`12xNOP+EBREAK` preambles and stock tags (e.g. `mot2_002_081`) only when
+///   `opts.allow_stock_rollback` is explicitly enabled.
+pub fn inspect_dfu_image_with_opts(data: &[u8], opts: InspectOpts) -> Result<DfuImageInfo, String> {
     if !(MIN_IMAGE_BYTES..=MAX_APP_BYTES).contains(&data.len()) {
         return Err(format!(
             "image size {} B outside allowed [{}..={}] B",
@@ -106,20 +132,13 @@ pub fn inspect_dfu_image(
     if (w0 & 0x7F) != 0x6F {
         return Err(format!("+0x000 is not a RISC-V JAL opcode (got 0x{w0:08x})"));
     }
-    for i in 0..12usize {
-        let nop = read_u32_le(data, 0x004 + i * 4);
-        if nop != 0x0000_0013 {
-            return Err(format!(
-                "+0x{:03x} expected RISC-V NOP 0x00000013, got 0x{nop:08x}",
-                0x004 + i * 4
-            ));
-        }
-    }
-    let ebrk = read_u32_le(data, 0x034);
-    if ebrk != 0x0010_0073 {
-        return Err(format!(
-            "+0x034 expected RISC-V EBREAK 0x00100073, got 0x{ebrk:08x}"
-        ));
+    let strict_entry_nops = (0..12usize).all(|i| read_u32_le(data, 0x004 + i * 4) == 0x0000_0013)
+        && read_u32_le(data, 0x034) == 0x0010_0073;
+    if !strict_entry_nops && !opts.allow_stock_rollback {
+        return Err(
+            "+0x004..+0x038 missing 12xNOP+EBREAK entry guard (pass --allow-stock-rollback for stock Creality .bin)"
+                .to_string(),
+        );
     }
 
     let mut vector_base: Option<u32> = None;
@@ -190,12 +209,26 @@ pub fn inspect_dfu_image(
         None
     };
 
-    if let Some(exp) = expected_variant {
-        if variant != Some(exp) {
-            return Err(format!(
-                "refusing cross-variant DFU: image tag {version_tag:?} does not match expected {exp:?}"
-            ));
+    let mut is_stock_rollback = false;
+    if let Some(exp) = opts.expected_variant {
+        match variant {
+            Some(v) if v == exp => {}
+            Some(_) => {
+                return Err(format!(
+                    "refusing cross-variant DFU: image tag {version_tag:?} does not match expected {exp:?}"
+                ));
+            }
+            None if opts.allow_stock_rollback => {
+                is_stock_rollback = true;
+            }
+            None => {
+                return Err(format!(
+                    "refusing unverified/stock tag {version_tag:?} for {exp:?} without --allow-stock-rollback"
+                ));
+            }
         }
+    } else if opts.allow_stock_rollback && (variant.is_none() || !strict_entry_nops) {
+        is_stock_rollback = true;
     }
 
     Ok(DfuImageInfo {
@@ -205,6 +238,8 @@ pub fn inspect_dfu_image(
         embedded_len,
         vector_base_hex: format!("0x{:08x}", vector_base.unwrap_or(APP_ICODE_BASE)),
         variant,
+        strict_entry_nops,
+        is_stock_rollback,
     })
 }
 
@@ -261,6 +296,7 @@ pub struct Axis023ProbeResult {
     pub chip_uid_hex: String,
     pub boot_version_hex: String,
     pub sector_size_bytes: u32,
+    pub exited_to_app: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -268,6 +304,7 @@ pub struct Extruder022ProbeResult {
     pub transparent_entered: bool,
     pub boot_version_hex: String,
     pub sector_size_bytes: u32,
+    pub exited_to_app: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -276,6 +313,8 @@ pub struct Axis023FlashOpts {
     pub dfu_addr: u8,
     pub enter_boot: bool,
     pub chunk_size: usize,
+    pub allow_stock_rollback: bool,
+    pub verify_wake: bool,
     pub dry_run: bool,
 }
 
@@ -286,6 +325,8 @@ impl Default for Axis023FlashOpts {
             dfu_addr: DFU_ADDR_ASSIGNED_DEFAULT,
             enter_boot: true,
             chunk_size: 48,
+            allow_stock_rollback: false,
+            verify_wake: false,
             dry_run: true,
         }
     }
@@ -294,6 +335,8 @@ impl Default for Axis023FlashOpts {
 #[derive(Debug, Clone)]
 pub struct Extruder022FlashOpts {
     pub enter_transparent: bool,
+    pub wait_boot_ms: u64,
+    pub allow_stock_rollback: bool,
     pub dry_run: bool,
 }
 
@@ -301,12 +344,14 @@ impl Default for Extruder022FlashOpts {
     fn default() -> Self {
         Self {
             enter_transparent: true,
+            wait_boot_ms: 0,
+            allow_stock_rollback: false,
             dry_run: true,
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct DfuFlashReport {
     pub ok: bool,
     pub dry_run: bool,
@@ -316,6 +361,8 @@ pub struct DfuFlashReport {
     pub chunks_sent: usize,
     pub sector_size_bytes: u32,
     pub app_started: bool,
+    pub verified_version: Option<String>,
+    pub verified_err_detail: Option<K2FocErrDetail>,
     pub detail: String,
 }
 
@@ -412,6 +459,19 @@ fn check_023_iap_ack(frame: &ParsedFrame, allow_end_ack: bool, step: &str) -> Re
     Ok(())
 }
 
+/// Command an already-addressed `023` axis bootloader (`dfu_addr`) to jump back into its app (`0xF0 0x02`).
+pub fn start_app_axis_023<P: DfuPort>(port: &mut P, dfu_addr: u8) -> Result<(), String> {
+    validate_023_dfu_addr(dfu_addr)?;
+    let start_rep = xfer_rs485_023(
+        port,
+        dfu_addr,
+        &[0x00, DFU_FUNC_BOOT_IAP, 0x02],
+        Some(DFU_FUNC_BOOT_IAP),
+        1000,
+    )?;
+    check_023_iap_ack(&start_rep, false, "start_app")
+}
+
 /// Probe a K2/K2 Plus `023` axis bootloader over `230,400` RS485 (`0x0B` optional -> `0xFD 0xA1` ->
 /// `0xFD 0xA0` -> `0xF0` version/sector size). Preserves `0x0802_2B00`/`0x0802_2C00` factory pages.
 pub fn probe_axis_023<P: DfuPort>(
@@ -419,6 +479,18 @@ pub fn probe_axis_023<P: DfuPort>(
     runtime_addr: u8,
     enter_boot: bool,
     dfu_addr: u8,
+) -> Result<Axis023ProbeResult, String> {
+    probe_axis_023_ex(port, runtime_addr, enter_boot, dfu_addr, false)
+}
+
+/// Extended `023` axis bootloader probe that optionally exits back to the application (`0xF0 0x02`)
+/// without writing or erasing flash, enabling safe read-only pre-flash bootloader handshakes.
+pub fn probe_axis_023_ex<P: DfuPort>(
+    port: &mut P,
+    runtime_addr: u8,
+    enter_boot: bool,
+    dfu_addr: u8,
+    exit_to_app: bool,
 ) -> Result<Axis023ProbeResult, String> {
     validate_023_dfu_addr(dfu_addr)?;
     if enter_boot {
@@ -485,13 +557,23 @@ pub fn probe_axis_023<P: DfuPort>(
         300,
     )?;
 
+    if exit_to_app {
+        start_app_axis_023(port, dfu_addr)?;
+    }
+
     Ok(Axis023ProbeResult {
         runtime_addr,
         dfu_addr,
         chip_uid_hex: format_hex(&uid),
         boot_version_hex: format_hex(&ver_rep.payload),
         sector_size_bytes: parse_sector_size_le(&sec_rep.payload, 1024),
+        exited_to_app: exit_to_app,
     })
+}
+
+fn trimmed_ascii_from_slice(raw: &[u8]) -> String {
+    let len = raw.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
+    String::from_utf8_lossy(&raw[..len]).into_owned()
 }
 
 /// Flash a validated `k2foc-023-axis.bin` (or stock `023` `.bin`) via `230,400` RS485 `0xFD`/`0xF0`.
@@ -500,7 +582,13 @@ pub fn flash_axis_023<P: DfuPort>(
     image: &[u8],
     opts: &Axis023FlashOpts,
 ) -> Result<DfuFlashReport, String> {
-    let info = inspect_dfu_image(image, Some(DfuVariant::Axis023))?;
+    let info = inspect_dfu_image_with_opts(
+        image,
+        InspectOpts {
+            expected_variant: Some(DfuVariant::Axis023),
+            allow_stock_rollback: opts.allow_stock_rollback,
+        },
+    )?;
     if !(16..=64).contains(&opts.chunk_size) {
         return Err(format!(
             "invalid 023 chunk_size {} (expected 16..=64)",
@@ -520,6 +608,8 @@ pub fn flash_axis_023<P: DfuPort>(
             chunks_sent: planned_chunks,
             sector_size_bytes: 1024,
             app_started: false,
+            verified_version: None,
+            verified_err_detail: None,
             detail: format!(
                 "dry-run validated 023 image ({} B in {} chunks <= {} B); pass --execute to flash addr 0x{:02x}",
                 image.len(),
@@ -598,14 +688,42 @@ pub fn flash_axis_023<P: DfuPort>(
         chunks_sent += 1;
     }
 
-    let start_rep = xfer_rs485_023(
-        port,
-        opts.dfu_addr,
-        &[0x00, DFU_FUNC_BOOT_IAP, 0x02],
-        Some(DFU_FUNC_BOOT_IAP),
-        1000,
-    )?;
-    check_023_iap_ack(&start_rep, false, "start_app")?;
+    start_app_axis_023(port, opts.dfu_addr)?;
+
+    let mut verified_version = None;
+    let mut verified_err_detail = None;
+    if opts.verify_wake {
+        port.sleep_ms(150);
+        let wake_frame = build_frame(0xFE, &[0x00, FUNC_RS485_ADDR, 0x01])?;
+        port.reset_input()?;
+        port.write_all(&wake_frame)?;
+        port.sleep_ms(25);
+
+        let ver_rep = xfer_rs485_023(
+            port,
+            opts.runtime_addr,
+            &[0x00, FUNC_VERSION],
+            Some(FUNC_VERSION),
+            300,
+        )?;
+        let actual_ver = trimmed_ascii_from_slice(&ver_rep.payload);
+        if actual_ver != info.version_tag {
+            return Err(format!(
+                "post-flash 0x0F version mismatch on addr 0x{:02x}: got {:?}, expected {:?}",
+                opts.runtime_addr, actual_ver, info.version_tag
+            ));
+        }
+        verified_version = Some(actual_ver);
+        verified_err_detail = xfer_rs485_023(
+            port,
+            opts.runtime_addr,
+            &[0x00, FUNC_ERR_DETAIL],
+            Some(FUNC_ERR_DETAIL),
+            200,
+        )
+        .ok()
+        .and_then(|r| decode_k2foc_err_detail(&r).ok());
+    }
 
     Ok(DfuFlashReport {
         ok: true,
@@ -616,6 +734,8 @@ pub fn flash_axis_023<P: DfuPort>(
         chunks_sent,
         sector_size_bytes: probe.sector_size_bytes,
         app_started: true,
+        verified_version,
+        verified_err_detail,
         detail: format!(
             "flashed {} B to 023 motor UID {} via dfu_addr 0x{:02x}",
             image.len(),
@@ -680,12 +800,48 @@ fn send_022_cmd_expect_ack<P: DfuPort>(
     Ok(rx)
 }
 
+/// Command `022` extruder bootloader to start its application (`0x02 0xFD`) and optionally
+/// exit `nozzle_mcu` transparent bridge (`0x05 0xFA` -> `0x02 0xFD`).
+pub fn start_app_extruder_022<P: DfuPort>(
+    port: &mut P,
+    exit_transparent: bool,
+) -> Result<(), String> {
+    send_022_cmd_expect_ack(port, &[0x02, 0xFD], false, 1000, "start_022_app")?;
+    if exit_transparent {
+        send_022_cmd_expect_ack(port, &[0x05, 0xFA], false, 1000, "exit_transparent")?;
+        send_022_cmd_expect_ack(port, &[0x02, 0xFD], false, 1000, "start_nozzle_app")?;
+    }
+    Ok(())
+}
+
 /// Probe `022` extruder bootloader at `115,200` 8N1 (`nozzle_mcu` `0x04FB` transparent mode).
 pub fn probe_extruder_022<P: DfuPort>(
     port: &mut P,
     enter_transparent: bool,
 ) -> Result<Extruder022ProbeResult, String> {
-    send_022_cmd_expect_ack(port, &[DFU_HEAD_ACK], false, 500, "nozzle_handshake")?;
+    probe_extruder_022_ex(port, enter_transparent, 0, false)
+}
+
+/// Extended `022` extruder bootloader probe supporting a configurable `nozzle_mcu` cold-boot retry
+/// window (`wait_boot_ms`) and optional non-destructive exit back to app (`exit_to_app`).
+pub fn probe_extruder_022_ex<P: DfuPort>(
+    port: &mut P,
+    enter_transparent: bool,
+    wait_boot_ms: u64,
+    exit_to_app: bool,
+) -> Result<Extruder022ProbeResult, String> {
+    let start = Instant::now();
+    loop {
+        match send_022_cmd_expect_ack(port, &[DFU_HEAD_ACK], false, 150, "nozzle_handshake") {
+            Ok(_) => break,
+            Err(e) => {
+                if start.elapsed().as_millis() as u64 >= wait_boot_ms {
+                    return Err(e);
+                }
+                port.sleep_ms(25);
+            }
+        }
+    }
     if enter_transparent {
         send_022_cmd_expect_ack(port, &[0x04, 0xFB], false, 500, "enter_transparent_0x04fb")?;
     }
@@ -699,10 +855,15 @@ pub fn probe_extruder_022<P: DfuPort>(
     let sec_rx = read_exact_min(port, 2, 500)?;
     let sector_size = parse_sector_size_le(&sec_rx, 1024);
 
+    if exit_to_app {
+        start_app_extruder_022(port, enter_transparent)?;
+    }
+
     Ok(Extruder022ProbeResult {
         transparent_entered: enter_transparent,
         boot_version_hex: format_hex(&ver_rx),
         sector_size_bytes: sector_size,
+        exited_to_app: exit_to_app,
     })
 }
 
@@ -712,7 +873,13 @@ pub fn flash_extruder_022<P: DfuPort>(
     image: &[u8],
     opts: &Extruder022FlashOpts,
 ) -> Result<DfuFlashReport, String> {
-    let info = inspect_dfu_image(image, Some(DfuVariant::Extruder022))?;
+    let info = inspect_dfu_image_with_opts(
+        image,
+        InspectOpts {
+            expected_variant: Some(DfuVariant::Extruder022),
+            allow_stock_rollback: opts.allow_stock_rollback,
+        },
+    )?;
     let planned_sectors = image.len().div_ceil(1024);
     if opts.dry_run {
         return Ok(DfuFlashReport {
@@ -724,6 +891,8 @@ pub fn flash_extruder_022<P: DfuPort>(
             chunks_sent: planned_sectors,
             sector_size_bytes: 1024,
             app_started: false,
+            verified_version: None,
+            verified_err_detail: None,
             detail: format!(
                 "dry-run validated 022 image ({} B in {} 1024-B sectors); pass --execute to flash",
                 image.len(),
@@ -732,7 +901,7 @@ pub fn flash_extruder_022<P: DfuPort>(
         });
     }
 
-    let probe = probe_extruder_022(port, opts.enter_transparent)?;
+    let probe = probe_extruder_022_ex(port, opts.enter_transparent, opts.wait_boot_ms, false)?;
     let sector_sz = (probe.sector_size_bytes as usize).clamp(256, 2048);
 
     send_022_cmd_expect_ack(port, &[0x01, 0xFE], false, 2000, "update_request")?;
@@ -764,11 +933,7 @@ pub fn flash_extruder_022<P: DfuPort>(
         chunks_sent += 1;
     }
 
-    send_022_cmd_expect_ack(port, &[0x02, 0xFD], false, 1000, "start_022_app")?;
-    if opts.enter_transparent {
-        send_022_cmd_expect_ack(port, &[0x05, 0xFA], false, 1000, "exit_transparent")?;
-        send_022_cmd_expect_ack(port, &[0x02, 0xFD], false, 1000, "start_nozzle_app")?;
-    }
+    start_app_extruder_022(port, opts.enter_transparent)?;
 
     Ok(DfuFlashReport {
         ok: true,
@@ -779,6 +944,8 @@ pub fn flash_extruder_022<P: DfuPort>(
         chunks_sent,
         sector_size_bytes: sector_sz as u32,
         app_started: true,
+        verified_version: None,
+        verified_err_detail: None,
         detail: format!(
             "flashed {} B to 022 extruder ({} sectors @ {} B)",
             image.len(),
@@ -804,24 +971,39 @@ fn parse_u8_radix(raw: &str) -> Result<u8, String> {
     }
 }
 
+fn parse_u32_flag(args: &[String], i: &mut usize, flag: &str) -> Result<u32, String> {
+    let s = next_dfu_arg(args, i, flag)?;
+    s.parse::<u32>().map_err(|_| format!("invalid {flag} {s:?}"))
+}
+
+fn parse_u64_flag(args: &[String], i: &mut usize, flag: &str) -> Result<u64, String> {
+    let s = next_dfu_arg(args, i, flag)?;
+    s.parse::<u64>().map_err(|_| format!("invalid {flag} {s:?}"))
+}
+
 /// CLI entrypoint for `k2busd dfu ...`. Returns JSON value for stdout printing.
 pub fn run_dfu_cli(args: &[String]) -> Result<serde_json::Value, String> {
-    let sub = args
-        .first()
-        .map(|s| s.as_str())
-        .ok_or_else(|| "usage: k2busd dfu <inspect|probe-023|flash-023|probe-022|flash-022> ...".to_string())?;
+    let sub = args.first().map(|s| s.as_str()).ok_or_else(|| {
+        "usage: k2busd dfu <inspect|probe-023|start-app-023|flash-023|probe-022|start-app-022|flash-022> ..."
+            .to_string()
+    })?;
     let rest = &args[1..];
 
     match sub {
         "inspect" => {
             let mut bin_path: Option<String> = None;
-            let mut expected: Option<DfuVariant> = None;
+            let mut opts = InspectOpts::default();
             let mut i = 0;
             while i < rest.len() {
                 match rest[i].as_str() {
                     "--expected-variant" => {
-                        expected = Some(DfuVariant::parse(next_dfu_arg(rest, &mut i, "--expected-variant")?)?);
+                        opts.expected_variant = Some(DfuVariant::parse(next_dfu_arg(
+                            rest,
+                            &mut i,
+                            "--expected-variant",
+                        )?)?);
                     }
+                    "--allow-stock-rollback" => opts.allow_stock_rollback = true,
                     other if other.starts_with('-') => {
                         return Err(format!("unknown dfu inspect option {other:?}"));
                     }
@@ -834,9 +1016,12 @@ pub fn run_dfu_cli(args: &[String]) -> Result<serde_json::Value, String> {
                 }
                 i += 1;
             }
-            let path = bin_path.ok_or_else(|| "usage: k2busd dfu inspect <bin> [--expected-variant 023|022]".to_string())?;
+            let path = bin_path.ok_or_else(|| {
+                "usage: k2busd dfu inspect <bin> [--expected-variant 023|022] [--allow-stock-rollback]"
+                    .to_string()
+            })?;
             let data = fs::read(&path).map_err(|e| format!("failed to read {path}: {e}"))?;
-            let info = inspect_dfu_image(&data, expected)?;
+            let info = inspect_dfu_image_with_opts(&data, opts)?;
             Ok(serde_json::json!({ "ok": true, "image": info }))
         }
         "probe-023" => {
@@ -845,24 +1030,50 @@ pub fn run_dfu_cli(args: &[String]) -> Result<serde_json::Value, String> {
             let mut addr = 0x81u8;
             let mut dfu_addr = DFU_ADDR_ASSIGNED_DEFAULT;
             let mut enter_boot = false;
+            let mut exit_to_app = false;
             let mut i = 0;
             while i < rest.len() {
                 match rest[i].as_str() {
                     "--serial" => serial = next_dfu_arg(rest, &mut i, "--serial")?.to_string(),
-                    "--baud" => {
-                        let s = next_dfu_arg(rest, &mut i, "--baud")?;
-                        baud = s.parse::<u32>().map_err(|_| format!("invalid --baud {s:?}"))?;
-                    }
+                    "--baud" => baud = parse_u32_flag(rest, &mut i, "--baud")?,
                     "--addr" => addr = parse_u8_radix(next_dfu_arg(rest, &mut i, "--addr")?)?,
-                    "--dfu-addr" => dfu_addr = parse_u8_radix(next_dfu_arg(rest, &mut i, "--dfu-addr")?)?,
+                    "--dfu-addr" => {
+                        dfu_addr = parse_u8_radix(next_dfu_arg(rest, &mut i, "--dfu-addr")?)?
+                    }
                     "--enter-boot" => enter_boot = true,
+                    "--exit-to-app" => exit_to_app = true,
                     other => return Err(format!("unknown dfu probe-023 option {other:?}")),
                 }
                 i += 1;
             }
             let mut port = LinuxDfuPort::open(&serial, baud)?;
-            let probe = probe_axis_023(&mut port, addr, enter_boot, dfu_addr)?;
+            let probe = probe_axis_023_ex(&mut port, addr, enter_boot, dfu_addr, exit_to_app)?;
             Ok(serde_json::json!({ "ok": true, "probe": probe }))
+        }
+        "start-app-023" => {
+            let mut serial = "/dev/ttyS5".to_string();
+            let mut baud = 230_400u32;
+            let mut dfu_addr = DFU_ADDR_ASSIGNED_DEFAULT;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--serial" => serial = next_dfu_arg(rest, &mut i, "--serial")?.to_string(),
+                    "--baud" => baud = parse_u32_flag(rest, &mut i, "--baud")?,
+                    "--dfu-addr" => {
+                        dfu_addr = parse_u8_radix(next_dfu_arg(rest, &mut i, "--dfu-addr")?)?
+                    }
+                    other => return Err(format!("unknown dfu start-app-023 option {other:?}")),
+                }
+                i += 1;
+            }
+            let mut port = LinuxDfuPort::open(&serial, baud)?;
+            start_app_axis_023(&mut port, dfu_addr)?;
+            Ok(serde_json::json!({
+                "ok": true,
+                "variant": DfuVariant::Axis023,
+                "dfu_addr": format!("0x{dfu_addr:02x}"),
+                "app_started": true,
+            }))
         }
         "flash-023" => {
             let mut bin_path: Option<String> = None;
@@ -878,17 +1089,22 @@ pub fn run_dfu_cli(args: &[String]) -> Result<serde_json::Value, String> {
             while i < rest.len() {
                 match rest[i].as_str() {
                     "--serial" => serial = next_dfu_arg(rest, &mut i, "--serial")?.to_string(),
-                    "--baud" => {
-                        let s = next_dfu_arg(rest, &mut i, "--baud")?;
-                        baud = s.parse::<u32>().map_err(|_| format!("invalid --baud {s:?}"))?;
+                    "--baud" => baud = parse_u32_flag(rest, &mut i, "--baud")?,
+                    "--addr" => {
+                        opts.runtime_addr = parse_u8_radix(next_dfu_arg(rest, &mut i, "--addr")?)?
                     }
-                    "--addr" => opts.runtime_addr = parse_u8_radix(next_dfu_arg(rest, &mut i, "--addr")?)?,
-                    "--dfu-addr" => opts.dfu_addr = parse_u8_radix(next_dfu_arg(rest, &mut i, "--dfu-addr")?)?,
+                    "--dfu-addr" => {
+                        opts.dfu_addr = parse_u8_radix(next_dfu_arg(rest, &mut i, "--dfu-addr")?)?
+                    }
                     "--chunk-size" => {
                         let s = next_dfu_arg(rest, &mut i, "--chunk-size")?;
-                        opts.chunk_size = s.parse::<usize>().map_err(|_| format!("invalid --chunk-size {s:?}"))?;
+                        opts.chunk_size = s
+                            .parse::<usize>()
+                            .map_err(|_| format!("invalid --chunk-size {s:?}"))?;
                     }
                     "--enter-boot" => opts.enter_boot = true,
+                    "--allow-stock-rollback" => opts.allow_stock_rollback = true,
+                    "--verify-wake" => opts.verify_wake = true,
                     "--dry-run" => explicit_dry_run = true,
                     "--execute" => explicit_execute = true,
                     other if other.starts_with('-') => {
@@ -923,39 +1139,68 @@ pub fn run_dfu_cli(args: &[String]) -> Result<serde_json::Value, String> {
             let mut serial = "/dev/ttyS3".to_string();
             let mut baud = 115_200u32;
             let mut enter_transparent = true;
+            let mut wait_boot_ms = 3_000u64;
+            let mut exit_to_app = false;
             let mut i = 0;
             while i < rest.len() {
                 match rest[i].as_str() {
                     "--serial" => serial = next_dfu_arg(rest, &mut i, "--serial")?.to_string(),
-                    "--baud" => {
-                        let s = next_dfu_arg(rest, &mut i, "--baud")?;
-                        baud = s.parse::<u32>().map_err(|_| format!("invalid --baud {s:?}"))?;
-                    }
+                    "--baud" => baud = parse_u32_flag(rest, &mut i, "--baud")?,
                     "--no-enter-transparent" => enter_transparent = false,
+                    "--wait-boot-ms" => wait_boot_ms = parse_u64_flag(rest, &mut i, "--wait-boot-ms")?,
+                    "--exit-to-app" => exit_to_app = true,
                     other => return Err(format!("unknown dfu probe-022 option {other:?}")),
                 }
                 i += 1;
             }
             let mut port = LinuxDfuPort::open(&serial, baud)?;
-            let probe = probe_extruder_022(&mut port, enter_transparent)?;
+            let probe =
+                probe_extruder_022_ex(&mut port, enter_transparent, wait_boot_ms, exit_to_app)?;
             Ok(serde_json::json!({ "ok": true, "probe": probe }))
+        }
+        "start-app-022" => {
+            let mut serial = "/dev/ttyS3".to_string();
+            let mut baud = 115_200u32;
+            let mut exit_transparent = true;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--serial" => serial = next_dfu_arg(rest, &mut i, "--serial")?.to_string(),
+                    "--baud" => baud = parse_u32_flag(rest, &mut i, "--baud")?,
+                    "--no-exit-transparent" => exit_transparent = false,
+                    other => return Err(format!("unknown dfu start-app-022 option {other:?}")),
+                }
+                i += 1;
+            }
+            let mut port = LinuxDfuPort::open(&serial, baud)?;
+            start_app_extruder_022(&mut port, exit_transparent)?;
+            Ok(serde_json::json!({
+                "ok": true,
+                "variant": DfuVariant::Extruder022,
+                "exit_transparent": exit_transparent,
+                "app_started": true,
+            }))
         }
         "flash-022" => {
             let mut bin_path: Option<String> = None;
             let mut serial = "/dev/ttyS3".to_string();
             let mut baud = 115_200u32;
-            let mut opts = Extruder022FlashOpts::default();
+            let mut opts = Extruder022FlashOpts {
+                wait_boot_ms: 3_000,
+                ..Extruder022FlashOpts::default()
+            };
             let mut explicit_dry_run = false;
             let mut explicit_execute = false;
             let mut i = 0;
             while i < rest.len() {
                 match rest[i].as_str() {
                     "--serial" => serial = next_dfu_arg(rest, &mut i, "--serial")?.to_string(),
-                    "--baud" => {
-                        let s = next_dfu_arg(rest, &mut i, "--baud")?;
-                        baud = s.parse::<u32>().map_err(|_| format!("invalid --baud {s:?}"))?;
-                    }
+                    "--baud" => baud = parse_u32_flag(rest, &mut i, "--baud")?,
                     "--no-enter-transparent" => opts.enter_transparent = false,
+                    "--wait-boot-ms" => {
+                        opts.wait_boot_ms = parse_u64_flag(rest, &mut i, "--wait-boot-ms")?
+                    }
+                    "--allow-stock-rollback" => opts.allow_stock_rollback = true,
                     "--dry-run" => explicit_dry_run = true,
                     "--execute" => explicit_execute = true,
                     other if other.starts_with('-') => {
@@ -1056,6 +1301,9 @@ mod tests {
         saw_forbidden_0x06: bool,
         inject_chunk_timeout_once: bool,
         force_nak_on_update: bool,
+        wake_seen: bool,
+        runtime_version_tag: String,
+        err_detail_payload: Option<Vec<u8>>,
         rx_queue: VecDeque<u8>,
         uid: [u8; 12],
     }
@@ -1065,6 +1313,7 @@ mod tests {
             Self {
                 uid,
                 inject_chunk_timeout_once: true,
+                runtime_version_tag: "k2foc_03_023".to_string(),
                 ..Self::default()
             }
         }
@@ -1136,6 +1385,21 @@ mod tests {
                             DFU_HEAD_ACK
                         };
                         self.push_reply(addr, DFU_FUNC_BOOT_IAP, &[ack]);
+                    }
+                }
+                (0xFE, FUNC_RS485_ADDR) if parsed.payload == [0x01] => {
+                    self.wake_seen = true;
+                }
+                (0x81..=0x84, FUNC_VERSION) => {
+                    let mut p = [0u8; 12];
+                    let bytes = self.runtime_version_tag.as_bytes();
+                    let n = bytes.len().min(12);
+                    p[..n].copy_from_slice(&bytes[..n]);
+                    self.push_reply(parsed.addr, FUNC_VERSION, &p);
+                }
+                (0x81..=0x84, FUNC_ERR_DETAIL) => {
+                    if let Some(p) = self.err_detail_payload.clone() {
+                        self.push_reply(parsed.addr, FUNC_ERR_DETAIL, &p);
                     }
                 }
                 other => panic!("unexpected 023 frame {:?}", other),
@@ -1371,6 +1635,7 @@ mod tests {
             &Extruder022FlashOpts {
                 enter_transparent: true,
                 dry_run: false,
+                ..Extruder022FlashOpts::default()
             },
         )
         .unwrap();
@@ -1391,6 +1656,7 @@ mod tests {
             &Extruder022FlashOpts {
                 enter_transparent: false,
                 dry_run: false,
+                ..Extruder022FlashOpts::default()
             },
         )
         .unwrap();
@@ -1603,6 +1869,230 @@ mod tests {
             crate::cli_main_args(vec!["k2busd".into(), "dfu".into(), "bogus".into()]),
             1
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[derive(Default)]
+    struct Delayed022Port {
+        drops_remaining: usize,
+        inner: MockExtruder022Port,
+    }
+
+    impl DfuPort for Delayed022Port {
+        fn write_all(&mut self, data: &[u8]) -> Result<(), String> {
+            if data == [DFU_HEAD_ACK] && self.drops_remaining > 0 {
+                self.drops_remaining -= 1;
+                return Ok(());
+            }
+            self.inner.write_all(data)
+        }
+        fn read_some(&mut self, buf: &mut [u8], timeout_ms: u64) -> Result<usize, String> {
+            self.inner.read_some(buf, timeout_ms)
+        }
+        fn reset_input(&mut self) -> Result<(), String> {
+            self.inner.reset_input()
+        }
+        fn sleep_ms(&mut self, ms: u64) {
+            self.inner.sleep_ms(ms)
+        }
+    }
+
+    #[test]
+    fn stock_rollback_start_app_boot_retry_and_verify_wake_work() {
+        // 1. Construct a synthetic stock `mot2_002_081` image WITHOUT `12xNOP+EBREAK` preamble
+        //    on `0x0800_3000` vector base: blocked without `--allow-stock-rollback`, accepted with it,
+        //    while cross-variant `k2foc_03_022` on Axis023 is STILL blocked even with `--allow-stock-rollback`!
+        let mut stock_bin = make_valid_bin("mot2_002_081", 1200, true);
+        stock_bin[0x004..0x008].copy_from_slice(&0x0000_0513u32.to_le_bytes()); // non-NOP opcode
+        stock_bin[0x034..0x038].copy_from_slice(&0x0000_0513u32.to_le_bytes()); // non-EBREAK
+        let mut masked = stock_bin.clone();
+        masked[0x20C..0x212].fill(0);
+        let crc = crc16_buypass(&masked);
+        stock_bin[0x20C..0x20E].copy_from_slice(&crc.to_le_bytes());
+
+        assert!(inspect_dfu_image(&stock_bin, None).is_err());
+        assert!(inspect_dfu_image_with_opts(
+            &stock_bin,
+            InspectOpts {
+                expected_variant: None,
+                allow_stock_rollback: true,
+            }
+        )
+        .unwrap()
+        .is_stock_rollback);
+
+        let stock_nop_tag = make_valid_bin("mot2_002_081", 1200, true);
+        assert!(inspect_dfu_image(&stock_nop_tag, Some(DfuVariant::Axis023)).is_err());
+        let roll_23 = inspect_dfu_image_with_opts(
+            &stock_bin,
+            InspectOpts {
+                expected_variant: Some(DfuVariant::Axis023),
+                allow_stock_rollback: true,
+            },
+        )
+        .unwrap();
+        assert!(roll_23.is_stock_rollback && !roll_23.strict_entry_nops);
+
+        let bin_022 = make_valid_bin("k2foc_03_022", 1024, false);
+        assert!(inspect_dfu_image_with_opts(
+            &bin_022,
+            InspectOpts {
+                expected_variant: Some(DfuVariant::Axis023),
+                allow_stock_rollback: true,
+            },
+        )
+        .is_err());
+
+        // 2. Non-destructive `probe_axis_023_ex(..., exit_to_app=true)` + `flash_axis_023` `--verify-wake`
+        let uid = [0xAA; 12];
+        let mut p23 = MockAxis023Port::new(uid);
+        let probe_exit = probe_axis_023_ex(&mut p23, 0x81, true, 0x85, true).unwrap();
+        assert!(probe_exit.exited_to_app && p23.app_started);
+
+        p23.app_started = false;
+        p23.inject_chunk_timeout_once = false;
+        let mut ed_p = Vec::new();
+        ed_p.extend_from_slice(&0u32.to_le_bytes());
+        ed_p.extend_from_slice(&0.0_f32.to_le_bytes());
+        ed_p.extend_from_slice(&0x024Bu16.to_le_bytes());
+        ed_p.extend_from_slice(&0x1234u16.to_le_bytes());
+        ed_p.extend_from_slice(&0x1234u16.to_le_bytes());
+        ed_p.extend_from_slice(&2048u16.to_le_bytes());
+        ed_p.extend_from_slice(&2048u16.to_le_bytes());
+        ed_p.extend_from_slice(&1020u16.to_le_bytes());
+        ed_p.extend_from_slice(&24500u16.to_le_bytes());
+        ed_p.push(2);
+        ed_p.push(1);
+        p23.err_detail_payload = Some(ed_p);
+
+        let bin_023 = make_valid_bin("k2foc_03_023", 1200, false);
+        let wake_rep = flash_axis_023(
+            &mut p23,
+            &bin_023,
+            &Axis023FlashOpts {
+                verify_wake: true,
+                dry_run: false,
+                ..Axis023FlashOpts::default()
+            },
+        )
+        .unwrap();
+        assert!(p23.wake_seen);
+        assert_eq!(wake_rep.verified_version.as_deref(), Some("k2foc_03_023"));
+        assert!(wake_rep.verified_err_detail.unwrap().boot_confirmed);
+
+        // Version mismatch after wake must return an explicit error
+        let mut bad_ver = MockAxis023Port::new(uid);
+        bad_ver.runtime_version_tag = "wrong_tag".to_string();
+        assert!(flash_axis_023(
+            &mut bad_ver,
+            &bin_023,
+            &Axis023FlashOpts {
+                verify_wake: true,
+                dry_run: false,
+                ..Axis023FlashOpts::default()
+            },
+        )
+        .is_err());
+
+        // 3. `probe_extruder_022_ex` cold-boot handshake retries + `--exit-to-app`
+        let mut delayed = Delayed022Port {
+            drops_remaining: 2,
+            inner: MockExtruder022Port::default(),
+        };
+        let p22 = probe_extruder_022_ex(&mut delayed, true, 1500, true).unwrap();
+        assert!(p22.exited_to_app);
+        assert!(delayed.inner.app_started && delayed.inner.nozzle_restarted && !delayed.inner.transparent);
+
+        // 4. New CLI flags & subcommands: inspect `--allow-stock-rollback`, `start-app-023`, `start-app-022`, `--verify-wake`, `--wait-boot-ms`
+        let mut dir = std::env::temp_dir();
+        dir.push(format!("k2busd_dfu_roll_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let stock_path = dir.join("mot0_023_stock.bin");
+        fs::write(&stock_path, &stock_bin).unwrap();
+        let to_vec = |s: &[&str]| -> Vec<String> { s.iter().map(|x| (*x).to_string()).collect() };
+
+        assert!(run_dfu_cli(&to_vec(&[
+            "inspect",
+            stock_path.to_str().unwrap(),
+            "--expected-variant",
+            "023",
+        ]))
+        .is_err());
+        let ok_stock = run_dfu_cli(&to_vec(&[
+            "inspect",
+            stock_path.to_str().unwrap(),
+            "--expected-variant",
+            "023",
+            "--allow-stock-rollback",
+        ]))
+        .unwrap();
+        assert_eq!(ok_stock["image"]["is_stock_rollback"], serde_json::json!(true));
+
+        let dry_roll23 = run_dfu_cli(&to_vec(&[
+            "flash-023",
+            stock_path.to_str().unwrap(),
+            "--allow-stock-rollback",
+            "--verify-wake",
+            "--dry-run",
+        ]))
+        .unwrap();
+        assert_eq!(dry_roll23["dry_run"], serde_json::json!(true));
+
+        let dry_roll22 = run_dfu_cli(&to_vec(&[
+            "flash-022",
+            stock_path.to_str().unwrap(),
+            "--wait-boot-ms",
+            "2500",
+            "--allow-stock-rollback",
+            "--dry-run",
+        ]))
+        .unwrap();
+        assert_eq!(dry_roll22["dry_run"], serde_json::json!(true));
+
+        assert!(run_dfu_cli(&to_vec(&[
+            "start-app-023",
+            "--serial",
+            "/dev/definitely_missing_k2foc_tty_99",
+            "--baud",
+            "230400",
+            "--dfu-addr",
+            "0x85",
+        ]))
+        .is_err());
+        assert!(run_dfu_cli(&to_vec(&[
+            "start-app-022",
+            "--serial",
+            "/dev/definitely_missing_k2foc_tty_99",
+            "--baud",
+            "115200",
+            "--no-exit-transparent",
+        ]))
+        .is_err());
+        assert!(run_dfu_cli(&to_vec(&[
+            "probe-022",
+            "--serial",
+            "/dev/definitely_missing_k2foc_tty_99",
+            "--wait-boot-ms",
+            "not_a_num",
+        ]))
+        .is_err());
+        assert!(run_dfu_cli(&to_vec(&[
+            "probe-023",
+            "--serial",
+            "/dev/definitely_missing_k2foc_tty_99",
+            "--exit-to-app",
+        ]))
+        .is_err());
+        assert!(run_dfu_cli(&to_vec(&[
+            "probe-022",
+            "--serial",
+            "/dev/definitely_missing_k2foc_tty_99",
+            "--wait-boot-ms",
+            "100",
+            "--exit-to-app",
+        ]))
+        .is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }
