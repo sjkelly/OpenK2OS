@@ -23,6 +23,7 @@ pub trait MemoryBus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StepOutcome {
     Ok,
+    WfiSleep,
     IrqTaken(u32),
     TrapTaken { cause: u32, pc: u32, tval: u32 },
     BusFault(BusFault),
@@ -51,6 +52,8 @@ pub struct Rv32Cpu {
     pub csr_intsyscr: u32,
     pub csr_gintenr_writes: u64,
     pub insn_count: u64,
+    pub wfi_count: u64,
+    pub waiting_for_irq: bool,
     pub trap_count: u64,
     pub irq_count: u64,
 }
@@ -71,6 +74,8 @@ impl Rv32Cpu {
             csr_intsyscr: 0,
             csr_gintenr_writes: 0,
             insn_count: 0,
+            wfi_count: 0,
+            waiting_for_irq: false,
             trap_count: 0,
             irq_count: 0,
         }
@@ -147,10 +152,15 @@ impl Rv32Cpu {
         // QingKe V4F silicon gates global IRQs on both MIE (bit 3) and MPIE (bit 7) via gintenr (0x800).
         if (self.mstatus & 0x88) == 0x88 {
             if let Some(irq) = bus.take_pending_irq() {
+                self.waiting_for_irq = false;
                 self.irq_count += 1;
                 let _ = self.dispatch_vector(bus, irq, true, 0x8000_0000 | irq);
                 return StepOutcome::IrqTaken(irq);
             }
+        }
+
+        if self.waiting_for_irq {
+            return StepOutcome::WfiSleep;
         }
 
         if (self.pc & 0x1) != 0 {
@@ -914,9 +924,11 @@ impl Rv32Cpu {
                     StepOutcome::Ok
                 }
                 0x1050_0073 => {
-                    // WFI: advance cleanly
+                    // WFI: halt instruction fetch until next enabled interrupt wakes the core
+                    self.wfi_count += 1;
+                    self.waiting_for_irq = true;
                     self.pc = next_pc;
-                    StepOutcome::Ok
+                    StepOutcome::WfiSleep
                 }
                 _ => self.trigger_trap(bus, CAUSE_ILLEGAL_INSN, insn),
             };

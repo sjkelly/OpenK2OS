@@ -111,6 +111,10 @@ struct EmulatedMotor {
     protection_fault: u8,
     inject_fault_on_kp: Option<f64>,
     inject_fault_on_move: bool,
+    enable_foc_trace: bool,
+    trace_decim: u8,
+    trace_arms: u32,
+    trace_reads: u32,
 }
 
 impl EmulatedMotor {
@@ -146,6 +150,10 @@ impl EmulatedMotor {
             protection_fault: 0,
             inject_fault_on_kp: None,
             inject_fault_on_move: false,
+            enable_foc_trace: false,
+            trace_decim: 1,
+            trace_arms: 0,
+            trace_reads: 0,
         }
     }
 
@@ -192,6 +200,56 @@ impl EmulatedMotor {
                 self.stall_mode = mode;
                 bus_proto::build_frame(addr, &[0x00, FUNC_STALL_MODE, mode]).unwrap()
             }
+            bus_proto::FUNC_TRACE_RING if self.enable_foc_trace => match payload.get(2).copied() {
+                Some(bus_proto::TRACE_SUB_ARM) => {
+                    self.trace_decim = payload.get(3).copied().unwrap_or(1).clamp(1, 32);
+                    self.trace_arms += 1;
+                    bus_proto::build_frame(
+                        addr,
+                        &[0x00, bus_proto::FUNC_TRACE_RING, 0x00, self.trace_decim],
+                    )
+                    .unwrap()
+                }
+                Some(bus_proto::TRACE_SUB_STATUS) => {
+                    let cap = 24u16.to_le_bytes();
+                    bus_proto::build_frame(
+                        addr,
+                        &[0x00, bus_proto::FUNC_TRACE_RING, cap[0], cap[1], 0x06],
+                    )
+                    .unwrap()
+                }
+                Some(bus_proto::TRACE_SUB_READ_CHUNK) if payload.len() >= 6 => {
+                    let start = u16::from_le_bytes([payload[3], payload[4]]) as usize;
+                    let req = (payload[5] as usize).clamp(1, bus_proto::TRACE_MAX_SAMPLES_PER_CHUNK);
+                    let n = 24usize.saturating_sub(start).min(req);
+                    if start == 0 {
+                        self.trace_reads += 1;
+                    }
+                    let kp = self.params.get(&0x46).copied().unwrap_or(300.0).max(25.0);
+                    // Realistic `1/Kp` synchronized on-chip error: `~10.9 µm` @ `Kp=100` vs `~3.6 µm` @ `Kp=300`
+                    let err_q = ((0.55 / kp) * 10_000.0).round().clamp(-32767.0, 32767.0) as i16;
+                    let iq_q = (0.21 * 1000.0) as i16;
+                    let z3_q = 40i16;
+                    let idx_le = (start as u16).to_le_bytes();
+                    let mut p = vec![
+                        0x00,
+                        bus_proto::FUNC_TRACE_RING,
+                        idx_le[0],
+                        idx_le[1],
+                        n as u8,
+                        self.trace_decim,
+                    ];
+                    for _ in 0..n {
+                        p.extend_from_slice(&err_q.to_le_bytes());
+                        p.extend_from_slice(&iq_q.to_le_bytes());
+                        p.extend_from_slice(&z3_q.to_le_bytes());
+                        p.push(18);
+                        p.push(0);
+                    }
+                    bus_proto::build_frame(addr, &p).unwrap()
+                }
+                _ => Vec::new(),
+            },
             FUNC_GET => {
                 let ch = payload.get(2).copied().unwrap_or(0xFF);
                 let kp = self.params.get(&0x46).copied().unwrap_or(300.0).max(25.0);
@@ -4423,8 +4481,14 @@ fn k2plus_foc_servo_autotune_synced_pa_time_offset_and_fault_rollback() {
         mx.protection_fault = 0;
     }
 
-    // 4. Full successful `FOC_SERVO_AUTOTUNE` across `KP_CANDIDATES=100,220,300` with `[lis2dw_k2]` SPI stream,
-    //    `zazen` idle soak, `Synced PA` `time_offset` alignment, and `printer-overrides.cfg` + `SAVE_CONFIG` persistence!
+    // 4. Full successful `FOC_SERVO_AUTOTUNE` across `KP_CANDIDATES=100,220,300` with synchronized
+    //    `0x17` on-chip traces, `[lis2dw_k2]` SPI stream, `zazen` idle soak, `Synced PA` `time_offset`
+    //    alignment, and `printer-overrides.cfg` + `SAVE_CONFIG` persistence!
+    {
+        let mut gm = mock_busd.motors.lock().unwrap();
+        gm.get_mut(&0x81).unwrap().enable_foc_trace = true;
+        gm.get_mut(&0x82).unwrap().enable_foc_trace = true;
+    }
     let (tune_resp, _) = client.call(
         "gcode/script",
         json!({
@@ -4438,11 +4502,15 @@ fn k2plus_foc_servo_autotune_synced_pa_time_offset_and_fault_rollback() {
         "FOC_SERVO_AUTOTUNE failed: {tune_resp}"
     );
 
-    // Both X (`0x81`) and Y (`0x82`) RAM `0x46` are now symmetrically matched at `300.0`!
+    // Both X (`0x81`) and Y (`0x82`) used synchronized `0x17` on-chip traces and converged on `Kp = 300.0`!
     {
         let gm = mock_busd.motors.lock().unwrap();
-        assert_eq!(gm.get(&0x81).unwrap().params.get(&0x46), Some(&300.0));
-        assert_eq!(gm.get(&0x82).unwrap().params.get(&0x46), Some(&300.0));
+        let mx = gm.get(&0x81).unwrap();
+        let my = gm.get(&0x82).unwrap();
+        assert_eq!(mx.params.get(&0x46), Some(&300.0));
+        assert_eq!(my.params.get(&0x46), Some(&300.0));
+        assert!(mx.trace_arms >= 3 && mx.trace_reads >= 3, "X must arm & read 0x17 traces");
+        assert!(my.trace_arms >= 3 && my.trace_reads >= 3, "Y must arm & read 0x17 traces");
     }
 
     // `foc_autotune` status & `extruder.time_offset` (`tau_E(Kp=150) - tau_XY(Kp=300) ~= +0.0017 s`)
@@ -4488,6 +4556,22 @@ fn k2plus_foc_servo_autotune_synced_pa_time_offset_and_fault_rollback() {
     assert!(
         saved_overrides.contains("time_offset: 0.0017"),
         "overrides:\n{saved_overrides}"
+    );
+
+    // 5. Verify automatic `0x08` bracket fallback on stock motors without `0x17` trace support:
+    {
+        let mut gm = mock_busd.motors.lock().unwrap();
+        gm.get_mut(&0x81).unwrap().enable_foc_trace = false;
+        gm.get_mut(&0x82).unwrap().enable_foc_trace = false;
+    }
+    let (fb_resp, _) = client.call(
+        "gcode/script",
+        json!({"script": "FOC_SERVO_AUTOTUNE KP_CANDIDATES=200,300 TUNE_LESO=0 SOAK_S=1 FORCE_SHORT_SOAK=1 APPLY=1"}),
+    );
+    assert_eq!(
+        fb_resp["result"],
+        json!({}),
+        "FOC_SERVO_AUTOTUNE 0x08 fallback failed: {fb_resp}"
     );
 
     drop(client);

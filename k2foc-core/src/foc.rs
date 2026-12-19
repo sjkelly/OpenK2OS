@@ -780,6 +780,9 @@ pub struct FocController {
     pub mcu_temp_c: f32,
     pub v_utilization: f32,
     pub zazen_active: bool,
+    /// True while `zazen` sub-deadtime standstill deadband parks all 4 PWM legs at static `[2520; 4]`
+    /// (zero `28.571 kHz` MOSFET switching edges when stationary, unloaded, and `|vd|, |vq| < 0.12 V`).
+    pub zazen_pwm_parked: bool,
     pub pb3_stall_asserted: bool,
     pub pb9_bridge_enabled: bool,
     pub error_bits: u32,
@@ -874,6 +877,7 @@ impl FocController {
             mcu_temp_c: 35.0,
             v_utilization: 0.0,
             zazen_active: false,
+            zazen_pwm_parked: false,
             pb3_stall_asserted: false,
             pb9_bridge_enabled: false,
             error_bits: 0,
@@ -947,6 +951,7 @@ impl FocController {
             mcu_temp_c: 35.0,
             v_utilization: 0.0,
             zazen_active: false,
+            zazen_pwm_parked: false,
             pb3_stall_asserted: false,
             pb9_bridge_enabled: false,
             error_bits: 0,
@@ -1029,6 +1034,7 @@ impl FocController {
         self.pb9_bridge_enabled = false;
         self.was_hw_enabled = false;
         self.zazen_active = false;
+        self.zazen_pwm_parked = false;
         self.still_timer_s = 0.0;
         self.pending_step_anchor = None;
         self.spd_i_a = 0.0;
@@ -1460,6 +1466,24 @@ impl FocController {
             self.cur_d_i_v = clamp_f32(self.cur_d_i_v + aw_gain * (vd - vd_raw), -vmax, vmax);
             self.cur_q_i_v = clamp_f32(self.cur_q_i_v + aw_gain * (vq - vq_raw), -vmax, vmax);
         }
+        // Zero-switching standstill deadband during `zazen`: when the axis is truly unloaded
+        // and inside the H-bridge sub-deadtime voltage floor (`|vd|, |vq| < 0.12 V`, already
+        // blanked by `194..525 ns` shoot-through deadtime), snap all 4 PWM legs statically to
+        // `[ARR; 4]` (`0` switching transitions) with zero torque discontinuity! Any cogging,
+        // gravity load, or step pulse immediately drives `|vq| >= 0.12 V` or `|iq_ref| >= 0.02 A`.
+        let sub_deadtime_park = self.zazen_active
+            && !self.probation_active
+            && abs_f32(self.iq_ref_a) < 0.020
+            && abs_f32(self.id_ref_a) < 0.015
+            && abs_f32(vd) < 0.12
+            && abs_f32(vq) < 0.12;
+        self.zazen_pwm_parked = sub_deadtime_park;
+        if sub_deadtime_park {
+            self.v_utilization = 0.0;
+            self.last_v_cmd_v = 0.0;
+            return NEUTRAL_DUTIES_4PWM;
+        }
+
         self.v_utilization = v_util;
         self.last_v_cmd_v = hypot_f32(vd, vq);
 
@@ -1939,5 +1963,26 @@ mod tests {
         assert_ne!(prob.error_bits & ERR_BIT_PHASE_RUNAWAY, 0);
         prob.clear_faults();
         assert_eq!(prob.probation_work_a_rad, 0.0);
+
+        // 8. `zazen` sub-deadtime zero-switching standstill deadband: parks PWM at `[2520; 4]`
+        //    with zero switching transitions when unloaded & `|vd|, |vq| < 0.12 V`, and exits
+        //    immediately (`< 35 µs`) on any step pulse or load!
+        let mut zp = FocController::new(BoardSpec::NEMA17_AXIS_023, 0.0, false);
+        zp.spec.zazen_trigger_s = 0.005;
+        let mut last_ccr = NEUTRAL_DUTIES_4PWM;
+        for _ in 0..400 {
+            last_ccr = zp.step_28k57(true, 1000, 0.001, -0.001, 24.5, 35.0, 0, None);
+        }
+        assert!(zp.zazen_active, "expected zazen active after standstill");
+        assert!(zp.zazen_pwm_parked, "expected zazen_pwm_parked while unloaded & sub-deadtime");
+        assert_eq!(last_ccr, NEUTRAL_DUTIES_4PWM);
+        assert_eq!(zp.v_utilization, 0.0);
+        // Any step motion immediately exits zazen_pwm_parked and energizes windings!
+        let mut active_ccr = NEUTRAL_DUTIES_4PWM;
+        for s in 1..=20 {
+            active_ccr = zp.step_28k57(true, 1000, 0.0, 0.0, 24.5, 35.0, s, None);
+        }
+        assert!(!zp.zazen_pwm_parked, "motion must immediately exit zazen_pwm_parked");
+        assert_ne!(active_ccr, NEUTRAL_DUTIES_4PWM);
     }
 }

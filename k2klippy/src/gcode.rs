@@ -14600,6 +14600,40 @@ impl GCodeHost {
         br.map(|s| (s.err_um.abs(), s.lag_ms, iq.map(f64::abs), vb))
     }
 
+    fn foc_bus_arm_trace(&mut self, motor: &str, decimation: u8, trigger_on_motion: bool) -> bool {
+        let (Some(mut suite), Some(mut transport)) = (self.suite.take(), self.bus_transport.take())
+        else {
+            return false;
+        };
+        let ok = suite
+            .motor_bus
+            .arm_foc_trace_ring(&mut *transport, motor, decimation, trigger_on_motion)
+            .is_ok();
+        self.suite = Some(suite);
+        self.bus_transport = Some(transport);
+        ok
+    }
+
+    fn foc_bus_read_trace(
+        &mut self,
+        motor: &str,
+        max_samples: usize,
+        mm_per_rev: f64,
+    ) -> Option<k2busd::proto::TraceSummaryReport> {
+        let (Some(mut suite), Some(mut transport)) = (self.suite.take(), self.bus_transport.take())
+        else {
+            return None;
+        };
+        let rep = suite
+            .motor_bus
+            .read_foc_trace_ring(&mut *transport, motor, max_samples, mm_per_rev)
+            .ok()
+            .map(|(_, r)| r);
+        self.suite = Some(suite);
+        self.bus_transport = Some(transport);
+        rep
+    }
+
     fn restore_foc_ram_snapshot(&mut self, snap: &[(String, u8, f64)]) -> Vec<String> {
         let mut errs = Vec::new();
         for (m, pid, val) in snap {
@@ -14833,6 +14867,7 @@ impl GCodeHost {
 
             let mut baseline_hum: Option<f64> = None;
             let xy_axes = vec!["x".to_string(), "y".to_string()];
+            let mut trace_scored_count = 0usize;
 
             for (idx, &(kpx, kpy, wp, ws)) in grid.iter().enumerate() {
                 let apply_res = (|| -> Result<(), String> {
@@ -14862,6 +14897,13 @@ impl GCodeHost {
                 let x_hi = cx + 24.0;
                 let feed = speed_mm_s * 60.0;
                 let _ = self.run_script(&format!("G90\nG1 X{x_lo:.2} Y{cy:.2} F15000\nM400"));
+
+                // Arm synchronized on-chip `opcode 0x17` SRAM trace rings on BOTH CoreXY motors
+                // (`DECIM=2` -> `3.571 kHz`, `TRIGGER=1` first-microstep sync) so X and Y capture
+                // the exact same acceleration + cruise window with zero RS-485 polling skew.
+                // Automatically falls back to `0x08` brackets on stock Creality firmware.
+                let trace_armed = self.foc_bus_arm_trace("x", 2, true)
+                    && self.foc_bus_arm_trace("y", 2, true);
 
                 let mut lis_taken = self.hw.as_mut().and_then(|hw| hw.lis2dw.take());
                 let lis_started = if let Some(ref mut lis) = lis_taken {
@@ -14919,6 +14961,30 @@ impl GCodeHost {
                 }
                 let wait_res = self.wait_moves();
 
+                let trace_max_samples = if simulated { 18 } else { 384 };
+                let trace_min_samples = if simulated { 12 } else { 64 };
+                let trace_pair = if trace_armed && move_res.is_ok() && wait_res.is_ok() {
+                    match (
+                        self.foc_bus_read_trace("x", trace_max_samples, 40.0),
+                        self.foc_bus_read_trace("y", trace_max_samples, 40.0),
+                    ) {
+                        (Some(tx), Some(ty))
+                            if tx.captured >= trace_min_samples
+                                && ty.captured >= trace_min_samples =>
+                        {
+                            match (tx.rms_err_um, ty.rms_err_um) {
+                                (Some(rx), Some(ry)) => {
+                                    Some((rx, ry, tx.peak_iq_a.max(ty.peak_iq_a)))
+                                }
+                                _ => None,
+                            }
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+
                 let vib_metrics = if let Some(mut lis) = lis_taken.take() {
                     let samples_opt = if lis_started {
                         let mut backend = LiveLis2dwBackend::new(self);
@@ -14973,16 +15039,30 @@ impl GCodeHost {
                     }
                 };
                 let clean_vbus = if min_vbus < 90.0 { min_vbus } else { 24.5 };
+                let (eval_err_x, eval_err_y, eval_lag_x, eval_lag_y, eval_peak_iq) =
+                    if let Some((rx, ry, trace_iq)) = trace_pair {
+                        trace_scored_count += 1;
+                        let v_ref = speed_mm_s.max(20.0);
+                        (rx, ry, rx / v_ref, ry / v_ref, peak_iq.max(trace_iq))
+                    } else {
+                        (
+                            rms_vec(&errs_x),
+                            rms_vec(&errs_y),
+                            mean_vec(&lags_x),
+                            mean_vec(&lags_y),
+                            peak_iq,
+                        )
+                    };
                 let ev = evaluate_corexy_foc_candidate(
                     kpx,
                     kpy,
                     wp,
                     ws,
-                    rms_vec(&errs_x),
-                    rms_vec(&errs_y),
-                    mean_vec(&lags_x),
-                    mean_vec(&lags_y),
-                    peak_iq,
+                    eval_err_x,
+                    eval_err_y,
+                    eval_lag_x,
+                    eval_lag_y,
+                    eval_peak_iq,
                     clean_vbus,
                     vib_metrics,
                     baseline_hum,
@@ -14990,6 +15070,12 @@ impl GCodeHost {
                     faulted,
                 );
                 evaluations.push(ev);
+            }
+            if trace_scored_count > 0 {
+                self.respond_info(&format!(
+                    "FOC_SERVO_AUTOTUNE: scored {trace_scored_count}/{} XY candidates via synchronized 0x17 on-chip traces",
+                    evaluations.len()
+                ));
             }
 
             let _ = self.run_script(&format!(

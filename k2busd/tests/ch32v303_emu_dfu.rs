@@ -653,3 +653,172 @@ fn virtual_corrupted_mid_flash_transfer_stays_in_dfu_and_recovers() {
     assert!(rep.ok && rep.app_started);
     assert_eq!(rep.verified_version.as_deref(), Some("k2foc_03_023"));
 }
+
+#[test]
+fn virtual_real_rv32_standby_sleep_wfi_2p5s_iwdg_safe_rs485_and_exti5_wake() {
+    // 1. Test real cross-compiled `k2foc-023-axis.bin`
+    let fw_023 = load_k2foc_bin(Variant::Axis023).expect("load k2foc-023-axis");
+    let uuid = [0x4B, 0x32, 0x50, 0x81, 0xAA, 0xBB, 0xCC, 0xDD];
+    let (id_page, cal_page) = build_factory_flash_pages(Variant::Axis023, 296.36, uuid);
+    let mut motor = VirtualCh32Motor::new(
+        Variant::Axis023,
+        PlantConfig::axis_023(296.36),
+        [0x2233_0001, 0x2233_0002, 0x2233_0003],
+        id_page,
+        cal_page,
+        0x81,
+    );
+
+    let report = flash_axis_023(
+        &mut motor,
+        &fw_023,
+        &Axis023FlashOpts {
+            runtime_addr: 0x81,
+            dfu_addr: 0x85,
+            chunk_size: 128,
+            enter_boot: false,
+            verify_wake: true,
+            allow_stock_rollback: false,
+            dry_run: false,
+        },
+    )
+    .expect("flash 023");
+    assert!(report.ok && report.verified_err_detail.as_ref().unwrap().boot_confirmed);
+    assert_eq!(
+        motor.soc.pfic_sctlr,
+        1 << 3,
+        "PFIC_SCTLR must be WFITOWFE (SLEEPDEEP=0, SEVONPEND=0, WFITOWFE=1)"
+    );
+    assert_eq!(motor.soc.afio_exticr2 & 0x00F0, 0x0010, "PB5 must route to EXTI5");
+    assert_eq!(motor.soc.afio_exticr3 & 0xF000, 0x1000, "PB11 must route to EXTI11");
+    assert_ne!(motor.soc.exti_evenr & (1 << 11), 0, "PB11 EXTI11 Event must wake WFE on UART start bit");
+
+    // Let 30 ms RS-485 keepalive expire (~1,100 ticks = 38.5 ms), then soak 2.45 s (> 2.0 s IWDG!)
+    assert!(!motor.step_app_ticks(1_200, 1_500));
+    assert_eq!(motor.soc.tim1_rptcr, 63, "standby must set TIM1->RPTCR = 63 (892.9 Hz)");
+    assert_eq!(motor.soc.tim1_bdtr, 0, "standby must clear TIM1->BDTR.MOE");
+    assert!(!motor.soc.pb9_bridge_enabled());
+
+    let wfi_0 = motor.cpu.wfi_count;
+    let insn_0 = motor.cpu.insn_count;
+    let irq41_0 = motor.soc.tim1_up_irq_count;
+    let spi_0 = motor.soc.spi1_tx_bytes;
+    let adc_0 = motor.soc.adc_jswstart_count;
+
+    // 70,000 x 35 us = 2.45 seconds simulated wall clock (> 2.0 s IWDG timeout!)
+    assert!(
+        !motor.step_app_ticks(70_000, 1_500),
+        "IWDG must NEVER reset during 2.45 s WFI standby!"
+    );
+    assert_eq!(motor.mode, McuMode::AppRunning);
+
+    let d_wfi = motor.cpu.wfi_count - wfi_0;
+    let d_insn = motor.cpu.insn_count - insn_0;
+    let d_irq41 = motor.soc.tim1_up_irq_count - irq41_0;
+    let d_spi = motor.soc.spi1_tx_bytes - spi_0;
+    let d_adc = motor.soc.adc_jswstart_count - adc_0;
+
+    assert!(
+        d_wfi >= 2_000,
+        "expected >= 2,000 real RV32 WFI sleep entries in 2.45 s standby, got {d_wfi}"
+    );
+    assert!(
+        (2_000..=2_350).contains(&d_irq41),
+        "expected ~2,188 TIM1_UP IRQs (32x decimated vs 70,000), got {d_irq41}"
+    );
+    assert!(
+        d_spi <= 180 && d_spi >= 100,
+        "expected ~136 SPI1 bytes (~34 encoder reads at 13.95 Hz vs 280,000 active!), got {d_spi}"
+    );
+    assert!(
+        d_adc <= 45 && d_adc >= 25,
+        "expected ~34 ADC scans (vs 70,000 active!), got {d_adc}"
+    );
+    assert!(
+        d_insn < 3_000_000,
+        "expected < 1% CPU active instructions over 2.45 s standby (352M cycles available), got {d_insn}"
+    );
+    assert_eq!(motor.soc.tim1_bdtr, 0);
+    assert!(!motor.soc.pb9_bridge_enabled());
+
+    // RS-485 0x08 Vbus + 0x13 err_detail respond cleanly while waking from deep WFI standby!
+    let vbus_rep = host_xfer_0x08_wait(&mut motor, 0x81, &[0x00, FUNC_GET, 0x12], Some(FUNC_GET))
+        .expect("0x08 Vbus during WFI standby");
+    let vbus = f32::from_le_bytes(vbus_rep.payload[..4].try_into().unwrap());
+    assert!((23.5..=25.5).contains(&vbus), "unexpected standby Vbus {vbus}");
+
+    // Assert PB5 falling edge -> EXTI5 wakes out of WFI & RPTCR=63 in < 1 tick!
+    motor.soc.set_pb5_enable_low(true);
+    assert!(!motor.step_app_ticks(2, 1_500));
+    assert_eq!(
+        motor.soc.tim1_rptcr, 1,
+        "PB5 EXTI5 wake must immediately restore TIM1->RPTCR = 1 (28.571 kHz)"
+    );
+    assert_ne!(motor.soc.adc1_ctlr2 & 1, 0, "ADC1 ADON must be ON after EXTI5 wake");
+    assert_ne!(motor.soc.adc2_ctlr2 & 1, 0, "ADC2 ADON must be ON after EXTI5 wake");
+
+    // Startup shunt probe + closed-loop motion after wake
+    assert!(!motor.step_app_ticks(420, 1_500));
+    assert!(motor.soc.pb9_bridge_enabled(), "PB9 must energize after wake + shunt probe");
+    assert_ne!(motor.soc.tim1_bdtr & (1 << 15), 0, "TIM1->BDTR.MOE must re-enable");
+    motor.soc.set_pb8_dir(true);
+    motor.step_app_ticks(4, 1_500);
+    motor.soc.inject_step_pulses(128);
+    assert!(!motor.step_app_ticks(600, 1_500));
+
+    let d_active = decode_k2foc_err_detail(
+        &host_xfer_0x08_wait(&mut motor, 0x81, &[0x00, FUNC_ERR_DETAIL], Some(FUNC_ERR_DETAIL))
+            .expect("0x13 after wake + motion"),
+    )
+    .unwrap();
+    assert_eq!(d_active.shunt_probe, "passed");
+    assert_eq!(d_active.error_code, 0, "unexpected fault after standby wake: {d_active:?}");
+
+    // M84 (PB5 = HIGH) drops PB9 + MOE immediately and re-enters standby sleep!
+    motor.soc.set_pb5_enable_low(false);
+    assert!(!motor.step_app_ticks(2, 1_500));
+    assert!(!motor.soc.pb9_bridge_enabled());
+    assert_eq!(motor.soc.tim1_bdtr, 0);
+    assert_eq!(motor.soc.tim1_rptcr, 63);
+    assert_eq!(motor.soc.adc1_ctlr2 & 1, 0);
+
+    // 2. Also verify real cross-compiled `k2foc-022-extruder.bin` survives 2.3 s WFI standby + EXTI5 wake!
+    let fw_022 = load_k2foc_bin(Variant::Extruder022).expect("load k2foc-022-extruder");
+    let (id_22, cal_22) = build_factory_flash_pages(Variant::Extruder022, 223.69, [0x22; 8]);
+    let mut ext = VirtualCh32Motor::new(
+        Variant::Extruder022,
+        PlantConfig::extruder_022(223.69),
+        [0x5555_0001, 0x5555_0002, 0x5555_0003],
+        id_22,
+        cal_22,
+        0x81,
+    );
+    flash_extruder_022(
+        &mut ext,
+        &fw_022,
+        &Extruder022FlashOpts {
+            enter_transparent: true,
+            wait_boot_ms: 500,
+            allow_stock_rollback: false,
+            dry_run: false,
+        },
+    )
+    .expect("flash 022");
+    ext.step_app_ticks(260, 1_500);
+    let ver = host_xfer_0x08_wait(&mut ext, 0x81, &[0x00, FUNC_VERSION], Some(FUNC_VERSION))
+        .expect("022 confirm boot");
+    assert_eq!(trimmed_ascii(&ver.payload), "k2foc_03_022");
+    assert!(!ext.step_app_ticks(1_200, 1_500));
+    let wfi_22 = ext.cpu.wfi_count;
+    assert!(
+        !ext.step_app_ticks(66_000, 1_500),
+        "022 extruder must survive 2.31 s WFI standby without IWDG reset"
+    );
+    assert!(ext.cpu.wfi_count - wfi_22 >= 1_900);
+    assert_eq!(ext.soc.tim1_rptcr, 63);
+    assert_eq!(ext.soc.tim1_bdtr, 0);
+    ext.soc.set_pb5_enable_low(true);
+    assert!(!ext.step_app_ticks(420, 1_500));
+    assert_eq!(ext.soc.tim1_rptcr, 1);
+    assert!(ext.soc.pb9_bridge_enabled());
+}

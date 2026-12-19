@@ -65,6 +65,8 @@ pub const RCC_CFGR0_PLLSRC_HSE: u32 = 1 << 16;
 pub const RCC_CFGR0_PLLMUL12: u32 = 0x0A << 18; // 12 MHz * 12 = 144 MHz (0x0028_0000)
 
 pub const RCC_AHB_DMA1EN: u32 = 1 << 0;
+pub const RCC_AHB_SRAMEN: u32 = 1 << 2;
+pub const RCC_AHB_FLITFEN: u32 = 1 << 4;
 pub const RCC_APB2_AFIOEN: u32 = 1 << 0;
 pub const RCC_APB2_IOPAEN: u32 = 1 << 2;
 pub const RCC_APB2_IOPBEN: u32 = 1 << 3;
@@ -87,15 +89,19 @@ pub const FLASH_ACTLR_LATENCY_2_PRFTBE: u32 = 0x12;
 
 // ---- AFIO & EXTI ----
 pub const AFIO_PCFR1_OFF: u32 = 0x04;
+pub const AFIO_EXTICR2_OFF: u32 = 0x0C;
 pub const AFIO_EXTICR3_OFF: u32 = 0x10;
 pub const AFIO_PCFR1_TIM3_PARTIAL_REMAP: u32 = 0x02 << 10; // PB4 = TIM3_CH1, PB5 = TIM3_CH2
 pub const AFIO_PCFR1_TIM3_REMAP_MASK: u32 = 0x03 << 10;
 
 pub const EXTI_INTENR_OFF: u32 = 0x00;
+pub const EXTI_EVENR_OFF: u32 = 0x04;
 pub const EXTI_RTENR_OFF: u32 = 0x08;
 pub const EXTI_FTENR_OFF: u32 = 0x0C;
 pub const EXTI_INTFR_OFF: u32 = 0x14;
+pub const EXTI_LINE5_PB5_EN: u32 = 1 << 5;
 pub const EXTI_LINE8_PB8_DIR: u32 = 1 << 8;
+pub const EXTI_LINE11_PB11_RX: u32 = 1 << 11;
 
 // ---- GPIO ----
 pub const GPIO_CFGLR_OFF: u32 = 0x00;
@@ -238,6 +244,9 @@ pub const PFIC_IPRR2_OFF: u32 = 0x284;
 pub const PFIC_IPRR3_OFF: u32 = 0x288;
 pub const PFIC_IPRR4_OFF: u32 = 0x28C;
 pub const PFIC_IPRIOR_OFF: u32 = 0x400;
+/// QingKe V4 System Control Register (`0xE000_ED10`: `SLEEPDEEP = bit 2`, `WFITOWFE = bit 3`).
+pub const PFIC_SCTLR_OFF: u32 = 0xD10;
+pub const PFIC_SCTLR_WFITOWFE: u32 = 1 << 3;
 pub const IRQN_EXTI9_5: usize = 39; // IENR2 bit 7
 pub const IRQN_TIM1_UP: usize = 41; // IENR2 bit 9
 
@@ -508,8 +517,10 @@ pub struct SimCh32v303Io {
     pub rcc_apb1pcenr: u32,
     pub flash_actlr: u32,
     pub afio_pcfr1: u32,
+    pub afio_exticr2: u32,
     pub afio_exticr3: u32,
     pub exti_intenr: u32,
+    pub exti_evenr: u32,
     pub exti_rtenr: u32,
     pub exti_ftenr: u32,
     pub exti_intfr: u32,
@@ -534,6 +545,8 @@ pub struct SimCh32v303Io {
     pub tim1_ccer: u32,
     pub tim1_psc: u32,
     pub tim1_atrlr: u32,
+    pub tim1_rptcr: u32,
+    pub tim1_swevgr_ug_count: u32,
     pub tim1_ccr: [u32; 4],
     pub tim1_bdtr: u32,
 
@@ -561,6 +574,8 @@ pub struct SimCh32v303Io {
     pub adc2_rdatar: u32,
 
     pub spi1_ctlr1: u32,
+    pub spi1_transfer_count: u32,
+    pub adc_trigger_count: u32,
     pub encoder_15b: u16,
     pub encoder_timeout: bool,
 
@@ -596,6 +611,7 @@ pub struct SimCh32v303Io {
     pub pfic_irer: [u32; 4],
     pub pfic_iprr: [u32; 4],
     pub pfic_iprior: [u8; 64],
+    pub pfic_sctlr: u32,
     pub stk_ctlr: u32,
     pub stk_sr: u32,
     pub stk_cycles: u64,
@@ -625,8 +641,10 @@ impl SimCh32v303Io {
             rcc_apb1pcenr: 0,
             flash_actlr: 0,
             afio_pcfr1: 0,
+            afio_exticr2: 0,
             afio_exticr3: 0,
             exti_intenr: 0,
+            exti_evenr: 0,
             exti_rtenr: 0,
             exti_ftenr: 0,
             exti_intfr: 0,
@@ -649,6 +667,8 @@ impl SimCh32v303Io {
             tim1_ccer: 0,
             tim1_psc: 0,
             tim1_atrlr: 0,
+            tim1_rptcr: 0,
+            tim1_swevgr_ug_count: 0,
             tim1_ccr: [0; 4],
             tim1_bdtr: 0,
             tim3_ctlr1: 0,
@@ -673,6 +693,8 @@ impl SimCh32v303Io {
             adc2_idatar2: 2728, // ~24.69 V nominal Vbus raw ADC (PA1 injected rank 2)
             adc2_rdatar: 2728,  // ~24.69 V nominal Vbus raw ADC
             spi1_ctlr1: 0,
+            spi1_transfer_count: 0,
+            adc_trigger_count: 0,
             encoder_15b: 0,
             encoder_timeout: false,
             usart3_statr: USART_STATR_TXE | USART_STATR_TC,
@@ -706,6 +728,7 @@ impl SimCh32v303Io {
             pfic_irer: [0; 4],
             pfic_iprr: [0; 4],
             pfic_iprior: [0u8; 64],
+            pfic_sctlr: 0,
             stk_ctlr: 0,
             stk_sr: 0,
             stk_cycles: 0,
@@ -772,8 +795,15 @@ impl SimCh32v303Io {
 
     #[inline]
     pub fn set_pb5_enable_active_low(&mut self, enabled: bool) {
+        let was_high = (self.gpiob_indr & (1 << 5)) != 0;
         if enabled {
             self.gpiob_indr &= !(1 << 5);
+            if was_high
+                && (self.exti_intenr & EXTI_LINE5_PB5_EN) != 0
+                && (self.exti_ftenr & EXTI_LINE5_PB5_EN) != 0
+            {
+                self.exti_intfr |= EXTI_LINE5_PB5_EN;
+            }
         } else {
             self.gpiob_indr |= 1 << 5;
         }
@@ -781,6 +811,7 @@ impl SimCh32v303Io {
 
     #[inline]
     pub fn set_step_dir_pins(&mut self, step_pb4_high: bool, dir_pb8_high: bool) {
+        let was_dir_high = (self.gpiob_indr & (1 << 8)) != 0;
         if step_pb4_high {
             self.gpiob_indr |= 1 << 4;
         } else {
@@ -790,6 +821,16 @@ impl SimCh32v303Io {
             self.gpiob_indr |= 1 << 8;
         } else {
             self.gpiob_indr &= !(1 << 8);
+        }
+        if dir_pb8_high != was_dir_high && (self.exti_intenr & EXTI_LINE8_PB8_DIR) != 0 {
+            let trig = if dir_pb8_high {
+                self.exti_rtenr
+            } else {
+                self.exti_ftenr
+            };
+            if (trig & EXTI_LINE8_PB8_DIR) != 0 {
+                self.exti_intfr |= EXTI_LINE8_PB8_DIR;
+            }
         }
     }
 
@@ -838,8 +879,10 @@ impl ChipIo for SimCh32v303Io {
             a if a == RCC_BASE + RCC_APB1PCENR_OFF => self.rcc_apb1pcenr,
             a if a == FLASH_R_BASE + FLASH_ACTLR_OFF => self.flash_actlr,
             a if a == AFIO_BASE + AFIO_PCFR1_OFF => self.afio_pcfr1,
+            a if a == AFIO_BASE + AFIO_EXTICR2_OFF => self.afio_exticr2,
             a if a == AFIO_BASE + AFIO_EXTICR3_OFF => self.afio_exticr3,
             a if a == EXTI_BASE + EXTI_INTENR_OFF => self.exti_intenr,
+            a if a == EXTI_BASE + EXTI_EVENR_OFF => self.exti_evenr,
             a if a == EXTI_BASE + EXTI_RTENR_OFF => self.exti_rtenr,
             a if a == EXTI_BASE + EXTI_FTENR_OFF => self.exti_ftenr,
             a if a == EXTI_BASE + EXTI_INTFR_OFF => self.exti_intfr,
@@ -862,6 +905,7 @@ impl ChipIo for SimCh32v303Io {
             a if a == TIM1_BASE + TIM_CCER_OFF => self.tim1_ccer,
             a if a == TIM1_BASE + TIM_PSC_OFF => self.tim1_psc,
             a if a == TIM1_BASE + TIM_ATRLR_OFF => self.tim1_atrlr,
+            a if a == TIM1_BASE + TIM_RPTCR_OFF => self.tim1_rptcr,
             a if a == TIM1_BASE + TIM_CH1CVR_OFF => self.tim1_ccr[0],
             a if a == TIM1_BASE + TIM_CH2CVR_OFF => self.tim1_ccr[1],
             a if a == TIM1_BASE + TIM_CH3CVR_OFF => self.tim1_ccr[2],
@@ -964,6 +1008,7 @@ impl ChipIo for SimCh32v303Io {
             a if a == PFIC_BASE + PFIC_IPRR2_OFF => self.pfic_iprr[1],
             a if a == PFIC_BASE + PFIC_IPRR3_OFF => self.pfic_iprr[2],
             a if a == PFIC_BASE + PFIC_IPRR4_OFF => self.pfic_iprr[3],
+            a if a == PFIC_BASE + PFIC_SCTLR_OFF => self.pfic_sctlr,
             a if a == STK_BASE + STK_CTLR_OFF => self.stk_ctlr,
             a if a == STK_BASE + STK_SR_OFF => self.stk_sr,
             a if a == STK_BASE + STK_CNTL_OFF => self.stk_cycles as u32,
@@ -1013,8 +1058,10 @@ impl ChipIo for SimCh32v303Io {
             a if a == RCC_BASE + RCC_APB1PCENR_OFF => self.rcc_apb1pcenr = val,
             a if a == FLASH_R_BASE + FLASH_ACTLR_OFF => self.flash_actlr = val,
             a if a == AFIO_BASE + AFIO_PCFR1_OFF => self.afio_pcfr1 = val,
+            a if a == AFIO_BASE + AFIO_EXTICR2_OFF => self.afio_exticr2 = val,
             a if a == AFIO_BASE + AFIO_EXTICR3_OFF => self.afio_exticr3 = val,
             a if a == EXTI_BASE + EXTI_INTENR_OFF => self.exti_intenr = val,
+            a if a == EXTI_BASE + EXTI_EVENR_OFF => self.exti_evenr = val,
             a if a == EXTI_BASE + EXTI_RTENR_OFF => self.exti_rtenr = val,
             a if a == EXTI_BASE + EXTI_FTENR_OFF => self.exti_ftenr = val,
             a if a == EXTI_BASE + EXTI_INTFR_OFF => self.exti_intfr &= !val,
@@ -1053,11 +1100,18 @@ impl ChipIo for SimCh32v303Io {
             a if a == TIM1_BASE + TIM_CTLR2_OFF => self.tim1_ctlr2 = val,
             a if a == TIM1_BASE + TIM_DMAINTENR_OFF => self.tim1_dmaintenr = val,
             a if a == TIM1_BASE + TIM_INTFR_OFF => self.tim1_intfr = val,
+            a if a == TIM1_BASE + TIM_SWEVGR_OFF => {
+                if (val & TIM_SWEVGR_UG) != 0 {
+                    self.tim1_swevgr_ug_count = self.tim1_swevgr_ug_count.wrapping_add(1);
+                    self.tim1_intfr |= TIM_INTFR_UIF;
+                }
+            }
             a if a == TIM1_BASE + TIM_CHCTLR1_OFF => self.tim1_chctlr1 = val,
             a if a == TIM1_BASE + TIM_CHCTLR2_OFF => self.tim1_chctlr2 = val,
             a if a == TIM1_BASE + TIM_CCER_OFF => self.tim1_ccer = val,
             a if a == TIM1_BASE + TIM_PSC_OFF => self.tim1_psc = val,
             a if a == TIM1_BASE + TIM_ATRLR_OFF => self.tim1_atrlr = val,
+            a if a == TIM1_BASE + TIM_RPTCR_OFF => self.tim1_rptcr = val,
             a if a == TIM1_BASE + TIM_CH1CVR_OFF => self.tim1_ccr[0] = val,
             a if a == TIM1_BASE + TIM_CH2CVR_OFF => self.tim1_ccr[1] = val,
             a if a == TIM1_BASE + TIM_CH3CVR_OFF => self.tim1_ccr[2] = val,
@@ -1089,6 +1143,7 @@ impl ChipIo for SimCh32v303Io {
                     }
                 }
                 if (val & ADC_CTLR2_JSWSTART) != 0 {
+                    self.adc_trigger_count = self.adc_trigger_count.wrapping_add(1);
                     self.adc1_statr |= ADC_STATR_JEOC;
                     if (self.adc1_ctlr1 & ADC_CTLR1_DUALMOD_INJEC_SIMULT) != 0
                         && (self.adc2_ctlr2 & ADC_CTLR2_JEXTTRIG) != 0
@@ -1164,6 +1219,7 @@ impl ChipIo for SimCh32v303Io {
             a if a == PFIC_BASE + PFIC_IPRR2_OFF => self.pfic_iprr[1] |= val,
             a if a == PFIC_BASE + PFIC_IPRR3_OFF => self.pfic_iprr[2] |= val,
             a if a == PFIC_BASE + PFIC_IPRR4_OFF => self.pfic_iprr[3] |= val,
+            a if a == PFIC_BASE + PFIC_SCTLR_OFF => self.pfic_sctlr = val,
             a if a == STK_BASE + STK_CTLR_OFF => self.stk_ctlr = val,
             a if a == STK_BASE + STK_SR_OFF => self.stk_sr = val,
             a if a == STK_BASE + STK_CNTL_OFF => {
@@ -1230,6 +1286,7 @@ impl ChipIo for SimCh32v303Io {
     }
 
     fn spi1_transfer4(&mut self, tx: [u8; 4]) -> Option<[u8; 4]> {
+        self.spi1_transfer_count = self.spi1_transfer_count.wrapping_add(1);
         if self.encoder_timeout {
             return None;
         }

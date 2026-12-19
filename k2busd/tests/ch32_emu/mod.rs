@@ -28,6 +28,8 @@ fn ensure_rv32_binaries_built() -> Result<(), String> {
             let root = workspace_root();
             let out = Command::new("cargo")
                 .current_dir(&root)
+                .env_remove("RUSTFLAGS")
+                .env_remove("CARGO_ENCODED_RUSTFLAGS")
                 .args([
                     "build",
                     "--release",

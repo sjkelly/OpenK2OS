@@ -251,7 +251,7 @@ impl VirtualCh32Motor {
         self.cpu = Rv32Cpu::new(0x0800_3000);
         for _ in 0..2_000_000 {
             match self.cpu.step(&mut self.soc) {
-                StepOutcome::Ok | StepOutcome::IrqTaken(_) => {}
+                StepOutcome::Ok | StepOutcome::WfiSleep | StepOutcome::IrqTaken(_) => {}
                 StepOutcome::TrapTaken { cause, pc, tval } => {
                     return Err(format!(
                         "unexpected trap during k2foc boot_init: cause={cause} pc=0x{pc:08x} tval=0x{tval:08x}"
@@ -298,6 +298,10 @@ impl VirtualCh32Motor {
                         "CPU BusFault during execution: {outcome:?} at pc=0x{:08x}",
                         self.cpu.pc
                     );
+                }
+                if outcome == StepOutcome::WfiSleep {
+                    // Core halted in WFI sleep until next enabled IRQ — skip busy polling this tick!
+                    break;
                 }
                 if self.soc.iwdg_reset_fired {
                     self.handle_iwdg_reset();
@@ -373,8 +377,24 @@ impl VirtualCh32Motor {
                     return;
                 }
 
-                self.soc.push_rs485_rx_bytes(bytes);
-                let mut reset = self.step_app_ticks_with_idle_limit(32, 10_000, 2_500);
+                // Faithful CH32V303 silicon guard: during `WFI`/`WFE` Sleep mode, `DMA1` stalls on
+                // QingKe V4F unless an event/IRQ wakes the core BEFORE bytes overrun `USART3`!
+                // Require `PFIC_SCTLR.WFITOWFE=1`, `PB11->EXTI11`, `EXTI_EVENR[11]=1`,
+                // `EXTI_FTENR[11]=1`, and `RCC_AHBPCENR.SRAMEN=1` to wake `WFE` on the start bit!
+                let can_wake_on_start_bit = (self.soc.pfic_sctlr & (1 << 3)) != 0
+                    && (self.soc.afio_exticr3 & 0xF000) == 0x1000
+                    && (self.soc.exti_evenr & (1 << 11)) != 0
+                    && (self.soc.exti_ftenr & (1 << 11)) != 0
+                    && (self.soc.rcc_ahbpcenr & (1 << 2)) != 0;
+                if !self.cpu.waiting_for_irq {
+                    self.soc.push_rs485_rx_bytes(bytes);
+                } else if can_wake_on_start_bit {
+                    self.cpu.waiting_for_irq = false; // EXTI11 start-bit Event wakes WFE in <100 ns!
+                    self.soc.push_rs485_rx_bytes(bytes);
+                } else {
+                    self.soc.usart3_statr |= 1 << 3; // ORE overrun during stalled DMA1!
+                }
+                let mut reset = self.step_app_ticks_with_idle_limit(36, 10_000, 2_500);
                 if !reset
                     && self.soc.bootloader_magic_u16() == 0x8567
                     && self.soc.iwdg_enabled

@@ -412,6 +412,14 @@ pub unsafe fn with_irqs_masked<R, F: FnOnce() -> R>(f: F) -> R {
     ret
 }
 
+/// Enter QingKe V4 standard Sleep mode (`PFIC_SCTLR.SLEEPDEEP = 0`, `MIE = 1`) until the next
+/// enabled PFIC interrupt (`TIM1_UP` or `EXTI9_5` `PB5` falling edge). Halts the 144 MHz core
+/// clock while keeping SRAM, `DMA1_CH3` (`USART3_RX`), `TIM1`, `EXTI`, and `IWDG` active.
+#[inline(always)]
+pub unsafe fn wait_for_interrupt() {
+    core::arch::asm!("wfi", options(nomem, nostack));
+}
+
 /// Fail-safe panic handler: immediately masks interrupts, drives `PB9 = LOW` (disabling H-bridge
 /// gate drivers), clears `TIM1` `MOE`/`UIE`, sets neutral PWM duties on `TIM1_CH1..4`, stamps
 /// `0x8567` at `0x2000_1EC0`, waits for `IWDG_STATR` `PVU|RVU == 0`, and triggers an immediate

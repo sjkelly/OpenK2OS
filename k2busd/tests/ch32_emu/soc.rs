@@ -111,8 +111,10 @@ pub struct Ch32v303Soc {
 
     // AFIO / EXTI / GPIO
     pub afio_pcfr1: u32,
+    pub afio_exticr2: u32,
     pub afio_exticr3: u32,
     pub exti_intenr: u32,
+    pub exti_evenr: u32,
     pub exti_rtenr: u32,
     pub exti_ftenr: u32,
     pub exti_intfr: u32,
@@ -133,8 +135,10 @@ pub struct Ch32v303Soc {
     pub tim1_psc: u32,
     pub tim1_atrlr: u32,
     pub tim1_rptcr: u32,
+    pub tim1_rptcr_rem: u32,
     pub tim1_ccr: [u32; 4],
     pub tim1_bdtr: u32,
+    pub tim1_up_irq_count: u64,
 
     // TIM3
     pub tim3_ctlr1: u32,
@@ -166,6 +170,8 @@ pub struct Ch32v303Soc {
     pub spi1_rxne: bool,
     pub spi1_rx_byte: u8,
     pub spi1_pos: usize,
+    pub spi1_tx_bytes: u64,
+    pub adc_jswstart_count: u64,
 
     // USART3 + DMA1_CH3
     pub usart3_statr: u32,
@@ -180,6 +186,7 @@ pub struct Ch32v303Soc {
 
     // PFIC / STK
     pub pfic_ithresdr: u32,
+    pub pfic_sctlr: u32,
     pub pfic_ienr: [u32; 4],
     pub pfic_iprior: [u8; 128],
     pub pending_irq39: bool,
@@ -224,8 +231,10 @@ impl Ch32v303Soc {
             rcc_apb1pcenr: 0,
             flash_actlr: 0x12,
             afio_pcfr1: 0,
+            afio_exticr2: 0,
             afio_exticr3: 0,
             exti_intenr: 0,
+            exti_evenr: 0,
             exti_rtenr: 0,
             exti_ftenr: 0,
             exti_intfr: 0,
@@ -244,8 +253,10 @@ impl Ch32v303Soc {
             tim1_psc: 0,
             tim1_atrlr: 0,
             tim1_rptcr: 0,
+            tim1_rptcr_rem: 0,
             tim1_ccr: [2520; 4],
             tim1_bdtr: 0,
+            tim1_up_irq_count: 0,
             tim3_ctlr1: 0,
             tim3_smcfgr: 0,
             tim3_chctlr1: 0,
@@ -271,6 +282,8 @@ impl Ch32v303Soc {
             spi1_rxne: false,
             spi1_rx_byte: 0,
             spi1_pos: 0,
+            spi1_tx_bytes: 0,
+            adc_jswstart_count: 0,
             usart3_statr: 0xC0, // TXE | TC
             usart3_brr: 0,
             usart3_ctlr1: 0,
@@ -281,6 +294,7 @@ impl Ch32v303Soc {
             dma1_ch3_paddr: 0,
             dma1_ch3_maddr: 0,
             pfic_ithresdr: 0,
+            pfic_sctlr: 0x0000_000C, // Dirty boot reset value to verify firmware clears SCTLR = 0
             pfic_ienr: [0; 4],
             pfic_iprior: [0xFF; 128],
             pending_irq39: false,
@@ -309,8 +323,10 @@ impl Ch32v303Soc {
         self.rcc_apb2pcenr = 0;
         self.rcc_apb1pcenr = 0;
         self.afio_pcfr1 = 0;
+        self.afio_exticr2 = 0;
         self.afio_exticr3 = 0;
         self.exti_intenr = 0;
+        self.exti_evenr = 0;
         self.exti_rtenr = 0;
         self.exti_ftenr = 0;
         self.exti_intfr = 0;
@@ -321,8 +337,14 @@ impl Ch32v303Soc {
         self.tim1_ctlr1 = 0;
         self.tim1_dmaintenr = 0;
         self.tim1_intfr = 0;
+        self.tim1_rptcr = 0;
+        self.tim1_rptcr_rem = 0;
         self.tim1_bdtr = 0;
         self.tim1_ccr = [2520; 4];
+        self.tim1_up_irq_count = 0;
+        self.spi1_tx_bytes = 0;
+        self.adc_jswstart_count = 0;
+        self.pfic_sctlr = 0x0000_000C;
         self.tim3_ctlr1 = 0;
         self.tim3_cnt = 0;
         self.adc1_statr = 0;
@@ -363,6 +385,15 @@ impl Ch32v303Soc {
         self.pb8_dir_high = high;
         if changed && (self.exti_intenr & (1 << 8)) != 0 {
             self.exti_intfr |= 1 << 8;
+            self.pending_irq39 = true;
+        }
+    }
+
+    pub fn set_pb5_enable_low(&mut self, enable_low: bool) {
+        let falling_edge = !self.pb5_enable_low && enable_low;
+        self.pb5_enable_low = enable_low;
+        if falling_edge && (self.exti_intenr & (1 << 5)) != 0 && (self.exti_ftenr & (1 << 5)) != 0 {
+            self.exti_intfr |= 1 << 5;
             self.pending_irq39 = true;
         }
     }
@@ -543,12 +574,17 @@ impl Ch32v303Soc {
             self.theta_mech_rad += self.omega_mech_rad_s * dt;
             self.refresh_adc_and_encoder_from_plant();
 
-            // Hardware TIM1_TRGO triggers simultaneous ADC1+ADC2 injected conversions
-            self.adc1_statr |= 1 << 2; // JEOC
-            self.adc2_statr |= 1 << 2; // JEOC
-            self.tim1_intfr |= 1 << 0; // UIF
-            if (self.tim1_dmaintenr & 1) != 0 {
-                self.pending_irq41 = true;
+            // Center-aligned Mode 1 `RPTCR` decimation: `UIF` fires every `(RPTCR + 1) / 2`
+            // `35 µs` periods (`1` when `RPTCR=1` @ `28.571 kHz`, `32` when `RPTCR=63` @ `892.9 Hz`)!
+            if self.tim1_rptcr_rem > 0 {
+                self.tim1_rptcr_rem -= 1;
+            } else {
+                self.tim1_rptcr_rem = self.tim1_rptcr / 2;
+                self.tim1_intfr |= 1 << 0; // UIF
+                if (self.tim1_dmaintenr & 1) != 0 {
+                    self.pending_irq41 = true;
+                    self.tim1_up_irq_count += 1;
+                }
             }
         }
     }
@@ -686,8 +722,10 @@ impl MemoryBus for Ch32v303Soc {
 
             // AFIO / EXTI / GPIO
             a if a == AFIO_BASE + 0x04 => self.afio_pcfr1,
+            a if a == AFIO_BASE + 0x0C => self.afio_exticr2,
             a if a == AFIO_BASE + 0x10 => self.afio_exticr3,
             a if a == EXTI_BASE => self.exti_intenr,
+            a if a == EXTI_BASE + 0x04 => self.exti_evenr,
             a if a == EXTI_BASE + 0x08 => self.exti_rtenr,
             a if a == EXTI_BASE + 0x0C => self.exti_ftenr,
             a if a == EXTI_BASE + 0x14 => self.exti_intfr,
@@ -834,6 +872,7 @@ impl MemoryBus for Ch32v303Soc {
             },
 
             // PFIC / STK
+            a if a == PFIC_BASE + 0xD10 => self.pfic_sctlr,
             a if (PFIC_BASE..PFIC_BASE + 0x500).contains(&a) => {
                 let off = a - PFIC_BASE;
                 match off {
@@ -924,8 +963,10 @@ impl MemoryBus for Ch32v303Soc {
 
             // AFIO / EXTI / GPIO
             a if a == AFIO_BASE + 0x04 => self.afio_pcfr1 = val,
+            a if a == AFIO_BASE + 0x0C => self.afio_exticr2 = val,
             a if a == AFIO_BASE + 0x10 => self.afio_exticr3 = val,
             a if a == EXTI_BASE => self.exti_intenr = val,
+            a if a == EXTI_BASE + 0x04 => self.exti_evenr = val,
             a if a == EXTI_BASE + 0x08 => self.exti_rtenr = val,
             a if a == EXTI_BASE + 0x0C => self.exti_ftenr = val,
             a if a == EXTI_BASE + 0x14 => self.exti_intfr &= !val,
@@ -952,6 +993,16 @@ impl MemoryBus for Ch32v303Soc {
                 0x04 => self.tim1_ctlr2 = val,
                 0x0C => self.tim1_dmaintenr = val,
                 0x10 => self.tim1_intfr &= val, // rc_w0
+                0x14 => {
+                    if (val & 1) != 0 {
+                        // SWEVGR.UG: reload shadow RPTCR immediately and assert UIF (+ IRQ41 if UIE)
+                        self.tim1_rptcr_rem = self.tim1_rptcr / 2;
+                        self.tim1_intfr |= 1;
+                        if (self.tim1_dmaintenr & 1) != 0 {
+                            self.pending_irq41 = true;
+                        }
+                    }
+                }
                 0x18 => self.tim1_chctlr1 = val,
                 0x1C => self.tim1_chctlr2 = val,
                 0x20 => self.tim1_ccer = val,
@@ -991,10 +1042,12 @@ impl MemoryBus for Ch32v303Soc {
                         self.adc1_rdatar = 2055;
                         self.adc1_statr |= 1 << 1;
                     }
-                    if (val & (1 << 21)) != 0 {
-                        // JSWSTART dual injected simultaneous (slave requires DUALMOD=5 + ADC2.JEXTTRIG=1)
+                    if (val & (1 << 21)) != 0 && (self.adc1_ctlr2 & 1) != 0 {
+                        // JSWSTART dual injected simultaneous (slave requires DUALMOD=5 + ADC2.ADON=1 + ADC2.JEXTTRIG=1)
+                        self.adc_jswstart_count += 1;
                         self.adc1_statr |= 1 << 2;
                         if (self.adc1_ctlr1 & (0x05 << 16)) != 0
+                            && (self.adc2_ctlr2 & 1) != 0
                             && (self.adc2_ctlr2 & (1 << 15)) != 0
                         {
                             self.adc2_statr |= 1 << 2;
@@ -1031,6 +1084,7 @@ impl MemoryBus for Ch32v303Soc {
             a if (SPI1_BASE..SPI1_BASE + 0x20).contains(&a) => match a - SPI1_BASE {
                 0x00 => self.spi1_ctlr1 = val,
                 0x0C => {
+                    self.spi1_tx_bytes += 1;
                     let raw16 = (self.enc_15b & 0x7FFF) << 1;
                     let reply = [0u8, 0u8, (raw16 >> 8) as u8, (raw16 & 0xFF) as u8];
                     self.spi1_rx_byte = reply[self.spi1_pos & 3];
@@ -1089,6 +1143,7 @@ impl MemoryBus for Ch32v303Soc {
             },
 
             // PFIC / STK
+            a if a == PFIC_BASE + 0xD10 => self.pfic_sctlr = val,
             a if (PFIC_BASE..PFIC_BASE + 0x500).contains(&a) => {
                 let off = a - PFIC_BASE;
                 match off {

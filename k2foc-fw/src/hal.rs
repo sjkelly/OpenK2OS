@@ -23,6 +23,15 @@ const SHUNT_PROBE_AVG_TICKS: u16 = 64;
 const SHUNT_PROBE_STAGE_TICKS: u16 = SHUNT_PROBE_SETTLE_TICKS + SHUNT_PROBE_AVG_TICKS;
 const SHUNT_PROBE_TOTAL_TICKS: u16 = SHUNT_PROBE_STAGE_TICKS * 2;
 
+/// `TIM1->RPTCR` repetition count for active `28.571 kHz` (`35 µs`) FOC control (`RPTCR + 1 = 2` UEVs).
+pub const TIM1_RPTCR_ACTIVE: u32 = 1;
+/// `TIM1->RPTCR` repetition count for disabled standby (`RPTCR + 1 = 64` UEVs = `32 × 35 µs` = `1.12 ms` / `892.9 Hz`).
+pub const TIM1_RPTCR_STANDBY: u32 = 63;
+/// Number of `35 µs` active-rate tick equivalents elapsed per standby `TIM1_UP` wakeup (`(63 + 1) / (1 + 1)`).
+pub const STANDBY_TICK_EQUIV: u32 = 32;
+/// `35 µs` ticks to let `ADC1/ADC2` stabilize after waking from `ADON = 0 -> 1` (`70 µs` > `35x t_STAB`).
+pub const ADC_WAKE_WARMUP_TICKS: u8 = 2;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShuntProbeStatus {
     Pending,
@@ -51,9 +60,14 @@ pub struct Ch32FocHal {
     last_tim3_cnt_u16: u16,
     pub tim3_step_total: i64,
     pub latest_step_edge_cycles: Option<u32>,
-    rx_dma_read_idx: u8,
+    pub rx_dma_read_idx: u8,
     slow_adc_div: u8,
     slow_adc_pending: bool,
+    /// True while disabled standby sleep is active (`MOE = 0`, `RPTCR = 63`, `ADC` power-cycled at `14 Hz`, `WFI`).
+    pub standby_sleep_active: bool,
+    standby_poll_div: u8,
+    /// Remaining `35 µs` ticks to settle `ADC1/ADC2` after waking from standby `ADON = 0 -> 1`.
+    pub adc_warmup_ticks: u8,
     pub shunt_probe: ShuntProbeStatus,
     shunt_probe_id_accum: f32,
     shunt_probe_ia_accum: f32,
@@ -101,6 +115,9 @@ impl Ch32FocHal {
             rx_dma_read_idx: 0,
             slow_adc_div: 0,
             slow_adc_pending: false,
+            standby_sleep_active: false,
+            standby_poll_div: 0,
+            adc_warmup_ticks: 0,
             shunt_probe: ShuntProbeStatus::Pending,
             shunt_probe_id_accum: 0.0,
             shunt_probe_ia_accum: 0.0,
@@ -145,6 +162,9 @@ impl Ch32FocHal {
 
         self.select_adc_fast_currents(io);
         self.slow_adc_pending = false;
+        self.standby_sleep_active = false;
+        self.standby_poll_div = 0;
+        self.adc_warmup_ticks = 0;
         io.write_u32(ADC1_BASE + ADC_STATR_OFF, 0);
         io.write_u32(ADC2_BASE + ADC_STATR_OFF, 0);
         io.write_u32(TIM1_BASE + TIM_INTFR_OFF, 0);
@@ -219,8 +239,13 @@ impl Ch32FocHal {
             guard -= 1;
         }
 
-        // 3. Enable peripheral clocks and pulse reset ONLY on non-GPIO peripherals (never reset IOPA/IOPB!)
-        io.write_u32(RCC_BASE + RCC_AHBPCENR_OFF, RCC_AHB_DMA1EN);
+        // 3. Enable peripheral clocks and pulse reset ONLY on non-GPIO peripherals (never reset IOPA/IOPB!).
+        //    Preserve `SRAMEN | FLITFEN` (`0x14`) so `DMA1_Channel3` keeps writing incoming
+        //    `USART3` RS-485 bytes into SRAM while the core sleeps in `WFI`!
+        io.write_u32(
+            RCC_BASE + RCC_AHBPCENR_OFF,
+            RCC_AHB_DMA1EN | RCC_AHB_SRAMEN | RCC_AHB_FLITFEN,
+        );
         io.write_u32(
             RCC_BASE + RCC_APB2PCENR_OFF,
             RCC_APB2_AFIOEN
@@ -615,8 +640,12 @@ impl Ch32FocHal {
         self.last_tim3_cnt_u16 = 0;
         self.tim3_step_total = 0;
 
-        // Route PB8 -> EXTI8 (both edges) and sync initial `TIM3->CTLR1.DIR`
-        let exticr3 = (io.read_u32(AFIO_BASE + AFIO_EXTICR3_OFF) & !0x000F) | 0x0001;
+        // Route PB8 -> EXTI8 (both edges), PB5 -> EXTI5 (falling edge `< 1 µs` enable wake),
+        // and PB11 (`USART3_RX`) -> EXTI11 (falling-edge hardware Event ONLY, zero ISR, waking
+        // `WFE` `< 100 ns` into the UART start bit so `DMA1_Channel3` never stalls/overruns!).
+        let exticr2 = (io.read_u32(AFIO_BASE + AFIO_EXTICR2_OFF) & !0x00F0) | 0x0010;
+        io.write_u32(AFIO_BASE + AFIO_EXTICR2_OFF, exticr2);
+        let exticr3 = (io.read_u32(AFIO_BASE + AFIO_EXTICR3_OFF) & !0xF00F) | 0x1001;
         io.write_u32(AFIO_BASE + AFIO_EXTICR3_OFF, exticr3);
         io.write_u32(
             EXTI_BASE + EXTI_RTENR_OFF,
@@ -624,12 +653,22 @@ impl Ch32FocHal {
         );
         io.write_u32(
             EXTI_BASE + EXTI_FTENR_OFF,
-            io.read_u32(EXTI_BASE + EXTI_FTENR_OFF) | EXTI_LINE8_PB8_DIR,
+            io.read_u32(EXTI_BASE + EXTI_FTENR_OFF)
+                | EXTI_LINE8_PB8_DIR
+                | EXTI_LINE5_PB5_EN
+                | EXTI_LINE11_PB11_RX,
         );
-        io.write_u32(EXTI_BASE + EXTI_INTFR_OFF, EXTI_LINE8_PB8_DIR);
+        io.write_u32(
+            EXTI_BASE + EXTI_EVENR_OFF,
+            io.read_u32(EXTI_BASE + EXTI_EVENR_OFF) | EXTI_LINE11_PB11_RX,
+        );
+        io.write_u32(
+            EXTI_BASE + EXTI_INTFR_OFF,
+            EXTI_LINE8_PB8_DIR | EXTI_LINE5_PB5_EN | EXTI_LINE11_PB11_RX,
+        );
         io.write_u32(
             EXTI_BASE + EXTI_INTENR_OFF,
-            io.read_u32(EXTI_BASE + EXTI_INTENR_OFF) | EXTI_LINE8_PB8_DIR,
+            io.read_u32(EXTI_BASE + EXTI_INTENR_OFF) | EXTI_LINE8_PB8_DIR | EXTI_LINE5_PB5_EN,
         );
 
         self.sync_tim3_dir_from_pb8(io, true);
@@ -660,8 +699,11 @@ impl Ch32FocHal {
         io.write_u32(PFIC_BASE + PFIC_IPRR3_OFF, u32::MAX);
         io.write_u32(PFIC_BASE + PFIC_IPRR4_OFF, u32::MAX);
 
-        // Clear PFIC priority threshold so neither EXTI9_5 (0x00) nor TIM1_UP (0x20) is masked.
+        // Clear PFIC priority threshold and configure SCTLR (`SLEEPDEEP = 0`, `SEVONPEND = 0`,
+        // `WFITOWFE = 1`): `wfi` executes as standard Sleep `WFE`, waking on enabled IRQs
+        // (`TIM1_UP`, `EXTI9_5`) AND on `EXTI11` (`PB11` `USART3_RX` start-bit hardware Event)!
         io.write_u32(PFIC_BASE + PFIC_ITHRESDR_OFF, 0);
+        io.write_u32(PFIC_BASE + PFIC_SCTLR_OFF, PFIC_SCTLR_WFITOWFE);
 
         // Give `EXTI9_5` (`DIR` edge) highest preemption priority `0x00` (`0` jitter direction flip)
         // and `TIM1_UP` (`28.571 kHz` FOC ISR) priority `0x20`.
@@ -688,11 +730,18 @@ impl Ch32FocHal {
         io.write_u32(TIM3_BASE + TIM_CTLR1_OFF, ctlr1);
     }
 
-    /// `EXTI9_5_IRQHandler` (`mtvec[39]`): `PB8` `DIR` edge ISR.
+    /// `EXTI9_5_IRQHandler` (`mtvec[39]`): services `PB8` (`DIR`) direction edges and `PB5` (`~EN`)
+    /// falling-edge `< 1 µs` hardware wakeup out of disabled standby sleep.
     #[inline]
-    pub fn on_exti8_dir_irq<IO: ChipIo>(&self, io: &mut IO) {
-        io.write_u32(EXTI_BASE + EXTI_INTFR_OFF, EXTI_LINE8_PB8_DIR);
+    pub fn on_exti8_dir_irq<IO: ChipIo>(&mut self, io: &mut IO) {
+        let intfr = io.read_u32(EXTI_BASE + EXTI_INTFR_OFF);
+        let en_fall = (intfr & EXTI_LINE5_PB5_EN) != 0;
+        let clear_mask = EXTI_LINE8_PB8_DIR | if en_fall { EXTI_LINE5_PB5_EN } else { 0 };
+        io.write_u32(EXTI_BASE + EXTI_INTFR_OFF, clear_mask);
         self.sync_tim3_dir_from_pb8(io, true);
+        if en_fall && self.standby_sleep_active {
+            self.exit_standby_sleep_fast(io);
+        }
     }
 
     /// Read `15-bit` (`0..32,767`) mechanical angle from MagnTek `MT6826S` / `MT6835` over `SPI1`.
@@ -718,6 +767,7 @@ impl Ch32FocHal {
     #[inline(always)]
     pub fn force_bridge_off_and_neutral_pwm<IO: ChipIo>(&self, io: &mut IO) {
         io.write_u32(GPIOB_BASE + GPIO_BCR_OFF, 1 << 9);
+        io.write_u32(TIM1_BASE + TIM_BDTR_OFF, 0);
         let neutral = NEUTRAL_DUTIES_4PWM[0] as u32;
         io.write_u32(TIM1_BASE + TIM_CH1CVR_OFF, neutral);
         io.write_u32(TIM1_BASE + TIM_CH2CVR_OFF, neutral);
@@ -732,9 +782,115 @@ impl Ch32FocHal {
         io.write_u32(TIM1_BASE + TIM_CH3CVR_OFF, ccr[2] as u32);
         io.write_u32(TIM1_BASE + TIM_CH4CVR_OFF, ccr[3] as u32);
         if bridge_en {
+            io.write_u32(TIM1_BASE + TIM_BDTR_OFF, TIM_BDTR_MOE);
             io.write_u32(GPIOB_BASE + GPIO_BSHR_OFF, 1 << 9);
         } else {
             io.write_u32(GPIOB_BASE + GPIO_BCR_OFF, 1 << 9);
+            io.write_u32(TIM1_BASE + TIM_BDTR_OFF, 0);
+        }
+    }
+
+    /// Power down `ADC1/ADC2` analog front-ends (`ADON = 0`, `TSVREFE = 0`) while keeping digital
+    /// registers and factory `ADC_CAL` calibration retained in silicon.
+    #[inline(always)]
+    pub fn adc_power_down<IO: ChipIo>(&self, io: &mut IO) {
+        io.write_u32(ADC1_BASE + ADC_CTLR2_OFF, 0);
+        io.write_u32(ADC2_BASE + ADC_CTLR2_OFF, 0);
+        io.write_u32(ADC1_BASE + ADC_STATR_OFF, 0);
+        io.write_u32(ADC2_BASE + ADC_STATR_OFF, 0);
+    }
+
+    /// Power on `ADC1/ADC2` (`ADON = 1`, `TSVREFE = 1`) ready for injected software-triggered scans.
+    #[inline(always)]
+    pub fn adc_power_on<IO: ChipIo>(&self, io: &mut IO) {
+        io.write_u32(
+            ADC2_BASE + ADC_CTLR2_OFF,
+            ADC_CTLR2_ADON | ADC_CTLR2_EXTSEL_SW | ADC_CTLR2_JEXTSEL_SW | ADC_CTLR2_JEXTTRIG,
+        );
+        io.write_u32(
+            ADC1_BASE + ADC_CTLR2_OFF,
+            ADC_CTLR2_ADON
+                | ADC_CTLR2_TSVREFE
+                | ADC_CTLR2_EXTSEL_SW
+                | ADC_CTLR2_JEXTSEL_SW
+                | ADC_CTLR2_JEXTTRIG,
+        );
+    }
+
+    /// Enter low-power disabled standby (`MOE = 0`, `PB9 = LOW`, `ADC` powered down, `TIM1->RPTCR = 63`
+    /// -> `892.9 Hz` / `1.12 ms` wakeup cadence so the main loop spends `> 99%` of time in `WFI`).
+    pub fn enter_standby_sleep<IO: ChipIo>(&mut self, io: &mut IO) {
+        self.standby_sleep_active = true;
+        self.standby_poll_div = 0;
+        self.slow_adc_pending = false;
+        self.adc_warmup_ticks = 0;
+        self.adc_power_down(io);
+        io.write_u32(TIM1_BASE + TIM_RPTCR_OFF, TIM1_RPTCR_STANDBY);
+        io.write_u32(TIM1_BASE + TIM_SWEVGR_OFF, TIM_SWEVGR_UG);
+        io.write_u32(TIM1_BASE + TIM_INTFR_OFF, 0);
+        io.write_u32(PFIC_BASE + PFIC_IPRR2_OFF, 1u32 << (IRQN_TIM1_UP - 32));
+    }
+
+    /// Exit disabled standby immediately (`< 1 µs` from `EXTI5` `PB5` falling edge or `TIM1_UP`):
+    /// restores `TIM1->RPTCR = 1` (`28.571 kHz`), powers `ADC1/ADC2` back on with a `70 µs` (`2`-tick)
+    /// `t_STAB` warmup guard, and fires `TIM1->SWEVGR = UG` so `TIM1_UP` executes right away.
+    pub fn exit_standby_sleep_fast<IO: ChipIo>(&mut self, io: &mut IO) {
+        self.standby_sleep_active = false;
+        self.slow_adc_pending = false;
+        self.adc_warmup_ticks = ADC_WAKE_WARMUP_TICKS;
+        self.adc_power_on(io);
+        self.select_adc_fast_currents(io);
+        io.write_u32(TIM1_BASE + TIM_RPTCR_OFF, TIM1_RPTCR_ACTIVE);
+        io.write_u32(TIM1_BASE + TIM_SWEVGR_OFF, TIM_SWEVGR_UG);
+    }
+
+    /// Re-select fast `(Ia, Ib)` ADC muxing and clear `STATR` at the end of the `70 µs` (`2`-tick)
+    /// `ADON` wakeup guard so any slow standby scan interrupted mid-flight cannot contaminate `Ia/Ib`.
+    #[inline(always)]
+    pub fn finish_adc_wakeup_warmup<IO: ChipIo>(&self, io: &mut IO) {
+        io.write_u32(ADC1_BASE + ADC_STATR_OFF, 0);
+        io.write_u32(ADC2_BASE + ADC_STATR_OFF, 0);
+        self.select_adc_fast_currents(io);
+    }
+
+    /// Decimated (`13.95 Hz` / `71.7 ms`) standby telemetry & heartbeat service called at `892.9 Hz`
+    /// (`1.12 ms`): powers `ADC1/2` on for 2 ticks (off `95.3%` of the time) and clocks `SPI1` once
+    /// every 64 standby ticks (`2,048x` less `SPI1` traffic than `28.571 kHz`), returning `true` when
+    /// fresh `(Vbus, Temp, Encoder)` telemetry was captured.
+    pub fn service_standby_slow_telemetry<IO: ChipIo>(&mut self, io: &mut IO, faulted: bool) -> bool {
+        let phase = self.standby_poll_div;
+        self.standby_poll_div = phase.wrapping_add(1) & 63;
+
+        // Keep heartbeat LED blinking at the same wall-clock cadence (`~1 Hz` normal, `~4 Hz` faulted)
+        self.heartbeat_div = self.heartbeat_div.wrapping_add(STANDBY_TICK_EQUIV as u16);
+        let blink_mask = if faulted { 0x0FFF } else { 0x3FFF };
+        if (self.heartbeat_div & blink_mask) < (STANDBY_TICK_EQUIV as u16) {
+            if (io.read_u32(GPIOC_BASE + GPIO_OUTDR_OFF) & (1 << 13)) != 0 {
+                io.write_u32(GPIOC_BASE + GPIO_BCR_OFF, 1 << 13);
+            } else {
+                io.write_u32(GPIOC_BASE + GPIO_BSHR_OFF, 1 << 13);
+            }
+        }
+
+        match phase {
+            0 => {
+                self.adc_power_on(io);
+                self.select_adc_slow_vbus_temp(io);
+                false
+            }
+            1 => {
+                self.trigger_dual_injected_adc(io);
+                false
+            }
+            2 => {
+                self.poll_slow_adc_vbus_and_temp(io);
+                self.adc_power_down(io);
+                if let Some(enc) = self.read_mt6826s_15b(io) {
+                    self.last_encoder_15b = enc;
+                }
+                true
+            }
+            _ => false,
         }
     }
 

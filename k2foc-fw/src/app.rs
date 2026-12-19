@@ -8,7 +8,7 @@ use k2foc_core::{
 };
 
 use crate::cal_flash::{load_factory_calibration, LoadedCalibration};
-use crate::hal::Ch32FocHal;
+use crate::hal::{Ch32FocHal, STANDBY_TICK_EQUIV};
 use crate::pac::{ChipIo, TIM1_BASE, TIM_INTFR_OFF};
 use crate::protocol::Rs485Server;
 
@@ -19,6 +19,15 @@ use crate::protocol::Rs485Server;
 /// DFU bootloader so a mute build can never brick an in-printer board without SWD.
 pub const BOOT_COMMS_DEADMAN_TICKS: u32 = 1_285_714;
 
+/// Keep main loop out of `WFE` for `30.0 ms` (`857` `35 µs` ticks) after any RS-485 RX byte so
+/// multi-frame bursts (`0x08` telemetry, `0x17` trace downloads, `0x0B` DFU) incur zero wake lag.
+pub const RS485_STAY_AWAKE_TICKS: u32 = 857;
+
+/// Short `2.24 ms` (`64` `35 µs` ticks > `50` byte times @ `230,400 baud`) awake window armed when
+/// `EXTI11` (`PB11` `USART3_RX` falling start-bit Event) wakes `WFE` before byte 0 finishes, so
+/// `DMA1_Channel3` runs at full `144 MHz` with zero `ORE` overrun!
+pub const RS485_STARTBIT_WAKE_TICKS: u32 = 64;
+
 pub struct FocFirmwareNode<IO: ChipIo> {
     pub io: IO,
     pub hal: Ch32FocHal,
@@ -27,6 +36,7 @@ pub struct FocFirmwareNode<IO: ChipIo> {
     pub rs485: Rs485Server,
     pub isr_ticks: u32,
     pub boot_confirmed: bool,
+    pub rs485_stay_awake_ticks: u32,
     last_iwdg_isr_ticks: u32,
 }
 
@@ -57,6 +67,7 @@ impl<IO: ChipIo> FocFirmwareNode<IO> {
             rs485: Rs485Server::new_const(0x81, version_tag, &spec),
             isr_ticks: 0,
             boot_confirmed: false,
+            rs485_stay_awake_ticks: 0,
             last_iwdg_isr_ticks: 0,
         }
     }
@@ -99,6 +110,7 @@ impl<IO: ChipIo> FocFirmwareNode<IO> {
             self.hal.set_pb3_stall_pin(&mut self.io, true);
         }
         self.boot_confirmed = false;
+        self.rs485_stay_awake_ticks = 0;
         self.last_iwdg_isr_ticks = 0;
         // Multi-drop `023` axes boot at `0xFE` (matching stock `0x0802_2C04`) so 4 unstrapped
         // motors never collide on `0x81` before `0xFE 0x0E 0x01` wake strapping; point-to-point
@@ -115,6 +127,18 @@ impl<IO: ChipIo> FocFirmwareNode<IO> {
         self.hal.on_exti8_dir_irq(&mut self.io);
     }
 
+    /// Returns `true` when the node is in confirmed disabled standby with quiet RS-485 bus so the
+    /// bare-metal main loop can execute `wfi` (`mstatus.MIE == 1`) until the next `TIM1_UP`
+    /// (`1.12 ms`) or `EXTI5` (`PB5` `< 1 µs`) interrupt.
+    #[inline]
+    pub fn should_enter_wfi(&self, rs485_idle: bool) -> bool {
+        self.boot_confirmed
+            && self.hal.standby_sleep_active
+            && !self.hal.dfu_reset_pending
+            && rs485_idle
+            && self.rs485_stay_awake_ticks == 0
+    }
+
     /// `TIM1_UP_IRQHandler` (`28.571 kHz`, `35.0 µs` hard real-time FOC ISR):
     ///
     /// Safety invariant #1: checks hardware `PB5` (`~EN`, active-LOW), software control enable,
@@ -127,7 +151,72 @@ impl<IO: ChipIo> FocFirmwareNode<IO> {
             self.hal.force_bridge_off_and_neutral_pwm(&mut self.io);
             return NEUTRAL_DUTIES_4PWM;
         }
+
+        let pb5_en_low = self.hal.is_pb5_enable_low(&self.io) && self.rs485.sw_control_enabled;
+
+        // Low-power disabled standby (`M84` / latched fault once `boot_confirmed == true`):
+        // gate `PB9 = LOW` + `TIM1_BDTR.MOE = 0`, power down `ADC1/ADC2` (`95.3%` off), decimate
+        // `TIM1_UP` to `892.9 Hz` (`RPTCR = 63`, `1.12 ms`), and refresh `(Vbus, Temp, Encoder)`
+        // at `13.95 Hz` (`2,048x` less `SPI1` traffic) so the main loop stays in `WFI` `> 99%`.
+        if self.boot_confirmed && (!pb5_en_low || self.foc.error_bits != 0) {
+            self.hal.reset_running_shunt_probe();
+            self.foc.clear_pre_enable_step_anchor();
+            self.hal.force_bridge_off_and_neutral_pwm(&mut self.io);
+            let just_entered = !self.hal.standby_sleep_active;
+            if just_entered {
+                self.isr_ticks = self.isr_ticks.wrapping_add(1);
+                self.rs485_stay_awake_ticks = self.rs485_stay_awake_ticks.saturating_sub(1);
+                self.hal.enter_standby_sleep(&mut self.io);
+            } else {
+                self.isr_ticks = self.isr_ticks.wrapping_add(STANDBY_TICK_EQUIV);
+                self.rs485_stay_awake_ticks = self
+                    .rs485_stay_awake_ticks
+                    .saturating_sub(STANDBY_TICK_EQUIV);
+            }
+            let telem_updated = !just_entered
+                && self
+                    .hal
+                    .service_standby_slow_telemetry(&mut self.io, self.foc.error_bits != 0);
+            if just_entered || telem_updated {
+                let (step_total, _) = self.hal.sample_tim3_steps_and_stk(&self.io);
+                let _ = self.foc.step_28k57_with_adc_sat(
+                    false,
+                    self.hal.last_encoder_15b,
+                    0.0,
+                    0.0,
+                    false,
+                    self.hal.cached_vbus_v,
+                    self.hal.cached_mcu_temp_c,
+                    step_total,
+                    None,
+                );
+                self.hal
+                    .set_pb3_stall_pin(&mut self.io, self.foc.pb3_stall_asserted);
+            }
+            return NEUTRAL_DUTIES_4PWM;
+        }
+
+        // Software re-enable fallback (e.g. `0x05` sw_control_enabled or `0x04` clear_faults
+        // while `PB5` is already LOW without a new falling edge on `EXTI5`)
+        if self.hal.standby_sleep_active {
+            self.hal.exit_standby_sleep_fast(&mut self.io);
+        }
+
         self.isr_ticks = self.isr_ticks.wrapping_add(1);
+        self.rs485_stay_awake_ticks = self.rs485_stay_awake_ticks.saturating_sub(1);
+
+        // `70 µs` (`2`-tick) `ADC1/ADC2` `t_STAB` warmup guard after exiting standby sleep;
+        // preserve any early `TIM3` step pulses via `pending_step_anchor` for zero missed steps.
+        if self.hal.adc_warmup_ticks > 0 {
+            let (step_total, _) = self.hal.sample_tim3_steps_and_stk(&self.io);
+            self.foc.latch_pre_enable_step_anchor(step_total);
+            self.hal.adc_warmup_ticks -= 1;
+            if self.hal.adc_warmup_ticks == 0 {
+                self.hal.finish_adc_wakeup_warmup(&mut self.io);
+            }
+            self.hal.force_bridge_off_and_neutral_pwm(&mut self.io);
+            return NEUTRAL_DUTIES_4PWM;
+        }
 
         // 0. Harvest any single-rank slow `(Temp, Vbus)` scan kicked on the prior tick and restore
         //    fast `(Ia, Ib)` muxing, then trigger simultaneous single-rank `(Ia, Ib)` so conversion
@@ -135,7 +224,6 @@ impl<IO: ChipIo> FocFirmwareNode<IO> {
         self.hal.finish_pending_slow_adc_if_any(&mut self.io);
         self.hal.trigger_dual_injected_adc(&mut self.io);
 
-        let pb5_en_low = self.hal.is_pb5_enable_low(&self.io) && self.rs485.sw_control_enabled;
         // 1. Read `MT6826S` over `9.0 MHz` `SPI1` FIRST while ADC1+ADC2 convert in parallel.
         let enc_opt = self.hal.read_mt6826s_15b(&mut self.io);
         // 2. Poll `JEOC` (`<= 8192` cycles), clear `JEOC`, and read current-cycle `(Ia, Ib)`.
@@ -290,6 +378,8 @@ impl<IO: ChipIo> FocFirmwareNode<IO> {
     /// and brick-proof `IWDG` + `0x2000_1EC0` + `45.0 s` Comms-Deadman supervisor.
     #[inline]
     pub fn poll_background_rs485(&mut self) {
+        let prev_idx = self.hal.rx_dma_read_idx;
+        let prev_rx = self.rs485.rx_frames_ok;
         self.rs485.poll_at_tick(
             &mut self.io,
             &mut self.hal,
@@ -297,6 +387,9 @@ impl<IO: ChipIo> FocFirmwareNode<IO> {
             &self.cal,
             self.isr_ticks,
         );
+        if self.hal.rx_dma_read_idx != prev_idx || self.rs485.rx_frames_ok != prev_rx {
+            self.rs485_stay_awake_ticks = RS485_STAY_AWAKE_TICKS;
+        }
         self.supervise_watchdog_and_boot_deadman();
     }
 }
@@ -308,27 +401,36 @@ impl FocFirmwareNode<crate::pac::RealCh32v303Io> {
     ///   `noalias` hoisting and ISR/main-loop torn-struct races (`i64` steps, `LESO` gains, faults).
     /// - Performs multi-millisecond `230,400`-baud `USART3` TX with `MIE == 1` via volatile MMIO
     ///   so `28.571 kHz` `TIM1_UP` FOC interrupts run with `< 1.5 us` max jitter!
+    /// - Executes `wfi` (standard Sleep, `PFIC_SCTLR == 0`, `mstatus.MIE == 1`) when in confirmed
+    ///   disabled standby with quiet RS-485 bus (`> 99%` CPU sleep between `1.12 ms` `TIM1_UP` ticks).
     pub unsafe fn poll_background_from_raw_ptr(node_ptr: *mut Self) {
         let mut tx_wire = [0u8; 100];
-        let (tx_len, enter_dfu) = crate::riscv_rt::with_irqs_masked(|| {
+        let (tx_len, enter_dfu, saw_rx) = crate::riscv_rt::with_irqs_masked(|| {
             let node = &mut *node_ptr;
             let ticks = node.isr_ticks;
-            if let Some((frame_buf, total_len)) = node.rs485.drain_and_pop_next_frame(
+            let prev_idx = node.hal.rx_dma_read_idx;
+            let frame = node.rs485.drain_and_pop_next_frame(
                 &mut node.io,
                 &mut node.hal,
                 &mut node.foc,
                 ticks,
-            ) {
-                node.rs485.prepare_frame_response(
+            );
+            let saw_rx = node.hal.rx_dma_read_idx != prev_idx || frame.is_some();
+            if saw_rx {
+                node.rs485_stay_awake_ticks = RS485_STAY_AWAKE_TICKS;
+            }
+            if let Some((frame_buf, total_len)) = frame {
+                let (len, dfu) = node.rs485.prepare_frame_response(
                     &mut node.io,
                     &mut node.hal,
                     &mut node.foc,
                     &node.cal,
                     &frame_buf[..total_len],
                     &mut tx_wire,
-                )
+                );
+                (len, dfu, true)
             } else {
-                (0, false)
+                (0, false, saw_rx)
             }
         });
 
@@ -338,7 +440,7 @@ impl FocFirmwareNode<crate::pac::RealCh32v303Io> {
             false
         };
 
-        crate::riscv_rt::with_irqs_masked(|| {
+        let (can_wfi, ticks_before_wfi) = crate::riscv_rt::with_irqs_masked(|| {
             let node = &mut *node_ptr;
             if tx_ok {
                 node.hal.tx_frames_ok = node.hal.tx_frames_ok.wrapping_add(1);
@@ -347,7 +449,24 @@ impl FocFirmwareNode<crate::pac::RealCh32v303Io> {
                 node.hal.enter_factory_rs485_bootloader(&mut node.io);
             }
             node.supervise_watchdog_and_boot_deadman();
+            (
+                node.should_enter_wfi(!saw_rx && tx_len == 0 && !enter_dfu),
+                node.isr_ticks,
+            )
         });
+
+        if can_wfi {
+            crate::riscv_rt::wait_for_interrupt();
+            // If `WFE` woke without `TIM1_UP` advancing `isr_ticks`, `EXTI11` (`PB11` RS-485 start
+            // bit) woke the core `< 100 ns` into byte 0: keep `DMA1_Channel3` awake for `2.24 ms`
+            // so the full frame arrives with zero `USART3` `ORE` overrun!
+            crate::riscv_rt::with_irqs_masked(|| {
+                let node = &mut *node_ptr;
+                if node.isr_ticks == ticks_before_wfi && node.hal.standby_sleep_active {
+                    node.rs485_stay_awake_ticks = RS485_STARTBIT_WAKE_TICKS;
+                }
+            });
+        }
     }
 }
 
@@ -1690,5 +1809,225 @@ mod tests {
             jam_rig.plant.theta_mech_rad,
             jam_rig.plant.omega_mech_rad_s
         );
+    }
+
+    #[test]
+    fn standby_sleep_wfi_exti5_wake_sw_reenable_and_zazen_pwm_park_work() {
+        let mut rig = SimFocHardwareRig::new_from_k2plus_cal(
+            BoardVariant::Nema17Axis023,
+            *b"k2foc_03_023",
+            180.0,
+            false,
+            0.05,
+            1.0,
+            [0x55; 8],
+            BoardSpec::NEMA17_AXIS_023,
+            180.0,
+            false,
+            1.2e-5,
+            false,
+        );
+        // PB5 -> EXTI5, PB11 -> EXTI11 Event, PFIC_SCTLR == WFITOWFE (Sleep WFE), SRAMEN|FLITFEN preserved
+        assert_eq!(rig.node.io.afio_exticr2 & 0x00F0, 0x0010);
+        assert_eq!(rig.node.io.afio_exticr3 & 0xF00F, 0x1001);
+        assert_eq!(rig.node.io.pfic_sctlr, PFIC_SCTLR_WFITOWFE);
+        assert_eq!(
+            rig.node.io.rcc_ahbpcenr & (RCC_AHB_DMA1EN | RCC_AHB_SRAMEN | RCC_AHB_FLITFEN),
+            RCC_AHB_DMA1EN | RCC_AHB_SRAMEN | RCC_AHB_FLITFEN
+        );
+        assert_ne!(rig.node.io.exti_ftenr & EXTI_LINE5_PB5_EN, 0);
+        assert_ne!(rig.node.io.exti_intenr & EXTI_LINE5_PB5_EN, 0);
+        assert_ne!(rig.node.io.exti_ftenr & EXTI_LINE11_PB11_RX, 0);
+        assert_ne!(rig.node.io.exti_evenr & EXTI_LINE11_PB11_RX, 0);
+        assert_eq!(rig.node.io.exti_intenr & EXTI_LINE11_PB11_RX, 0);
+
+        // 1. Before boot_confirmed: stays awake at RPTCR=1 so 45 s boot comms-deadman is untouched
+        for _ in 0..270 {
+            rig.step_35us_no_speed_gen();
+        }
+        assert!(!rig.node.boot_confirmed);
+        assert!(!rig.node.hal.standby_sleep_active);
+        assert!(!rig.node.should_enter_wfi(true));
+        assert_eq!(rig.node.io.tim1_rptcr, crate::hal::TIM1_RPTCR_ACTIVE);
+
+        // 2. Confirm boot via wake + unicast 0x0F version query, then release DIR back to idle HIGH
+        rig.node.io.set_step_dir_pins(false, false);
+        let _ = rig.transact_rs485(0xFE, &[0x00, FUNC_RS485_ADDR, 0x01]);
+        rig.node.io.set_step_dir_pins(false, true);
+        let ver = rig.transact_rs485(0x81, &[0x00, FUNC_VERSION]);
+        assert_eq!(decode_frame_no_alloc(&ver).unwrap().3, b"k2foc_03_023");
+        assert!(rig.node.boot_confirmed);
+        assert_eq!(rig.node.rs485_stay_awake_ticks, RS485_STAY_AWAKE_TICKS);
+        assert!(!rig.node.should_enter_wfi(true)); // 30 ms RS-485 burst keepalive active!
+
+        // 3. First disabled tick after boot_confirmed enters standby immediately:
+        //    MOE=0, PB9=LOW, ADON=0, RPTCR=63 (892.9 Hz / 1.12 ms)
+        rig.step_35us_no_speed_gen();
+        assert!(rig.node.hal.standby_sleep_active);
+        assert_eq!(rig.node.io.tim1_rptcr, crate::hal::TIM1_RPTCR_STANDBY);
+        assert_eq!(rig.node.io.tim1_bdtr, 0);
+        assert!(!rig.node.io.pb9_bridge_gate_high());
+        assert_eq!(rig.node.io.adc1_ctlr2 & ADC_CTLR2_ADON, 0);
+        assert_eq!(rig.node.io.adc2_ctlr2 & ADC_CTLR2_ADON, 0);
+
+        // Mutate bus voltage, die temp, and rotor angle; run 600 standby ticks (~672 ms wall clock)
+        rig.plant.vbus_v = 25.2;
+        rig.plant.mcu_temp_c = 28.0;
+        rig.plant.theta_mech_rad = 1.25;
+        let spi_before = rig.node.io.spi1_transfer_count;
+        let adc_before = rig.node.io.adc_trigger_count;
+        let iwdg_before = rig.node.io.iwdg_reload_count;
+        let mut adc_off_ticks = 0u32;
+        let mut led_toggles = 0u32;
+        let mut last_led = (rig.node.io.gpioc_outdr & (1 << 13)) != 0;
+        for _ in 0..600 {
+            rig.sync_analog_and_encoder_mmio();
+            let ccr = rig.node.on_tim1_up_foc_isr_28k57();
+            assert_eq!(ccr, NEUTRAL_DUTIES_4PWM);
+            if (rig.node.io.adc1_ctlr2 & ADC_CTLR2_ADON) == 0 {
+                adc_off_ticks += 1;
+            }
+            let led_now = (rig.node.io.gpioc_outdr & (1 << 13)) != 0;
+            if led_now != last_led {
+                led_toggles += 1;
+                last_led = led_now;
+            }
+            rig.node.poll_background_rs485();
+        }
+        assert!(rig.node.should_enter_wfi(true));
+        assert!(!rig.node.should_enter_wfi(false));
+        let spi_delta = rig.node.io.spi1_transfer_count - spi_before;
+        let adc_delta = rig.node.io.adc_trigger_count - adc_before;
+        let iwdg_delta = rig.node.io.iwdg_reload_count - iwdg_before;
+        assert!(
+            spi_delta <= 12 && spi_delta >= 8,
+            "expected ~9.4 SPI reads over 600 standby ticks (13.95 Hz), got {spi_delta}"
+        );
+        assert!(
+            adc_delta <= 12 && adc_delta >= 8,
+            "expected ~9.4 ADC scans over 600 standby ticks, got {adc_delta}"
+        );
+        assert!(
+            adc_off_ticks >= 570,
+            "expected ADC ADON=0 on >=95% of standby ticks, got {adc_off_ticks}/600"
+        );
+        assert!(
+            iwdg_delta >= 30,
+            "expected IWDG petted every ~18 ms during 672 ms standby, got {iwdg_delta}"
+        );
+        assert!(led_toggles >= 1, "expected PC13 heartbeat toggle during standby");
+        assert!((rig.node.foc.vbus_v - 25.2).abs() < 0.25);
+        assert!((rig.node.foc.mcu_temp_c - 28.0).abs() < 1.5);
+        assert!((rig.node.foc.pos_fdb_unwrapped_rad - 1.25).abs() < 0.01);
+
+        // RS-485 0x08 telemetry query works during standby and re-arms 30 ms stay-awake window
+        let telem = rig.transact_rs485(0x81, &[0x00, FUNC_GET, 0x01, 0x02]);
+        assert!(decode_frame_no_alloc(&telem).is_some());
+        assert_eq!(rig.node.rs485_stay_awake_ticks, RS485_STAY_AWAKE_TICKS);
+        assert!(!rig.node.should_enter_wfi(true));
+
+        // 4. Hardware PB5 falling edge wakes via EXTI5 (< 1 µs), restores RPTCR=1 & ADON=1,
+        //    runs 2-tick (70 µs) ADC warmup while preserving early TIM3 steps!
+        let th_wake_start = rig.plant.theta_mech_rad;
+        rig.node.io.set_pb5_enable_active_low(true);
+        assert_ne!(rig.node.io.exti_intfr & EXTI_LINE5_PB5_EN, 0);
+        rig.node.on_dir_exti8_irq();
+        assert_eq!(rig.node.io.exti_intfr & EXTI_LINE5_PB5_EN, 0);
+        assert!(!rig.node.hal.standby_sleep_active);
+        assert_eq!(rig.node.io.tim1_rptcr, crate::hal::TIM1_RPTCR_ACTIVE);
+        assert_ne!(rig.node.io.adc1_ctlr2 & ADC_CTLR2_ADON, 0);
+        assert_ne!(rig.node.io.adc2_ctlr2 & ADC_CTLR2_ADON, 0);
+        assert_eq!(rig.node.hal.adc_warmup_ticks, crate::hal::ADC_WAKE_WARMUP_TICKS);
+
+        // First 2 ticks: warmup guard (no bridge power yet, early steps preserved via anchor!)
+        rig.step_35us_no_speed_gen();
+        assert_eq!(rig.node.hal.adc_warmup_ticks, 1);
+        assert!(!rig.node.io.pb9_bridge_gate_high());
+        for _ in 0..8 {
+            rig.inject_explicit_step_pulse(true);
+        }
+        rig.step_35us_no_speed_gen();
+        assert_eq!(rig.node.hal.adc_warmup_ticks, 0);
+        assert!(!rig.node.io.pb9_bridge_gate_high());
+
+        // Shunt probe + closed-loop settle: all 8 early steps arrive cleanly with zero fault!
+        for _ in 0..3_000 {
+            rig.step_35us_no_speed_gen();
+        }
+        assert_eq!(rig.node.hal.shunt_probe, crate::hal::ShuntProbeStatus::Passed);
+        assert_eq!(rig.node.foc.error_bits, 0);
+        assert_ne!(rig.node.io.tim1_bdtr & TIM_BDTR_MOE, 0);
+        assert!(rig.node.io.pb9_bridge_gate_high());
+        let exp_disp = 8.0 * (core::f32::consts::TAU / (k2foc_core::STEP_PULSES_PER_REV as f32));
+        let act_disp = rig.plant.theta_mech_rad - th_wake_start;
+        assert!(
+            (act_disp - exp_disp).abs() < 0.006,
+            "early steps during EXTI5 wakeup warmup lost: {act_disp} vs {exp_disp}"
+        );
+
+        // Graduate probation via a smooth move, then settle at an unloaded detent standstill
+        // (> 1.0 s) and verify `zazen_pwm_parked` parks sub-deadtime PWM at `[2520; 4]`!
+        for _ in 0..3_000 {
+            rig.step_35us_at_cmd_speed(15.0);
+        }
+        for k in (0..400u16).rev() {
+            rig.step_35us_at_cmd_speed(15.0 * (k as f32) / 400.0);
+        }
+        assert!(!rig.node.foc.probation_active);
+        rig.plant.spec.cogging_torque_nm = 0.0;
+        rig.plant.deadtime_counts = 0; // Remove artificial deadtime dither to test exact equilibrium park
+        let mut parked_ticks = 0u32;
+        for _ in 0..40_000u32 {
+            rig.step_35us_at_cmd_speed(0.0);
+            if rig.node.foc.zazen_pwm_parked {
+                parked_ticks += 1;
+            }
+        }
+        assert!(rig.node.foc.zazen_active);
+        assert!(
+            rig.node.foc.zazen_pwm_parked && parked_ticks > 1_000,
+            "unloaded equilibrium standstill must engage zazen_pwm_parked (parked_ticks={parked_ticks}, iq={:.4})",
+            rig.node.foc.iq_ref_a
+        );
+        assert_eq!(
+            [
+                rig.node.io.tim1_ccr[0] as u16,
+                rig.node.io.tim1_ccr[1] as u16,
+                rig.node.io.tim1_ccr[2] as u16,
+                rig.node.io.tim1_ccr[3] as u16,
+            ],
+            NEUTRAL_DUTIES_4PWM
+        );
+        // Resume motion from zazen_pwm_parked with zero fault!
+        for _ in 0..1_000 {
+            rig.step_35us_at_cmd_speed(-12.0);
+        }
+        assert!(!rig.node.foc.zazen_pwm_parked);
+        assert_eq!(rig.node.foc.error_bits, 0);
+
+        // Under external gravity load (like Z/Z1), `zazen_pwm_parked` must STAY disengaged!
+        rig.plant.external_load_torque_nm = 0.06;
+        for _ in 0..40_000 {
+            rig.step_35us_at_cmd_speed(0.0);
+        }
+        assert!(rig.node.foc.zazen_active);
+        assert!(!rig.node.foc.zazen_pwm_parked);
+        assert_eq!(rig.node.foc.error_bits, 0);
+        rig.plant.external_load_torque_nm = 0.0;
+
+        // 5. Software 0x05 disable (`0x01`) -> standby -> 0x05 re-enable (`0x02`) fallback (without a new PB5 edge!)
+        let _ = rig.transact_rs485(0x81, &[0x00, FUNC_CONTROL, 0x01]);
+        rig.step_35us_no_speed_gen();
+        assert!(rig.node.hal.standby_sleep_active);
+        assert_eq!(rig.node.io.tim1_bdtr, 0);
+        let _ = rig.transact_rs485(0x81, &[0x00, FUNC_CONTROL, 0x02]);
+        rig.step_35us_no_speed_gen(); // hits fallback exit_standby_sleep_fast + 1st warmup tick
+        assert!(!rig.node.hal.standby_sleep_active);
+        assert_eq!(rig.node.io.tim1_rptcr, crate::hal::TIM1_RPTCR_ACTIVE);
+        for _ in 0..500 {
+            rig.step_35us_no_speed_gen();
+        }
+        assert!(rig.node.io.pb9_bridge_gate_high());
+        assert_eq!(rig.node.foc.error_bits, 0);
     }
 }
