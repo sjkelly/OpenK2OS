@@ -740,8 +740,12 @@ pub struct FocController {
     step_zero_anchor_turns: i32,
     step_zero_anchor_rad: f32,
     pending_step_anchor: Option<i64>,
-    /// First-enable low-power probation clamp (`vmax <= 4.5 V`, `|iq| <= 0.85 A`) until
-    /// closed-loop motion verifies positive mechanical work (`> +0.015 A*rad`).
+    /// Effective series phase + MOSFET + cable loop resistance (`Ω`) used by `R * i` feedforward
+    /// and probation voltage clamping; defaults to `spec.effective_loop_r_ohm()` and updates from
+    /// the startup differential shunt probe so `~3.35 Ω` `Z`/`Z1` motors get accurate feedforward.
+    pub r_loop_eff_ohm: f32,
+    /// First-enable low-power probation clamp (`vmax <= probation_vmax_v()`, `|iq| <= 1.35 A / 0.85 A`)
+    /// until closed-loop motion verifies positive mechanical work (`> +0.015 A*rad`).
     pub probation_active: bool,
     pub probation_work_a_rad: f32,
 
@@ -825,6 +829,7 @@ impl FocController {
             step_zero_anchor_turns: 0,
             step_zero_anchor_rad: 0.0,
             pending_step_anchor: None,
+            r_loop_eff_ohm: spec.r_phase_ohm + 2.0 * spec.mos_ron_ohm,
             probation_active: false,
             probation_work_a_rad: 0.0,
             trace_ring: TraceRing512::new(),
@@ -896,10 +901,26 @@ impl FocController {
             step_zero_anchor_turns: 0,
             step_zero_anchor_rad: 0.0,
             pending_step_anchor: None,
+            r_loop_eff_ohm: spec.effective_loop_r_ohm(),
             probation_active: false,
             probation_work_a_rad: 0.0,
             trace_ring: TraceRing512::new(),
         }
+    }
+
+    /// Update effective loop resistance (`Ω`) from the passed startup differential shunt probe,
+    /// clamped safely inside `spec.shunt_probe_r_bounds_ohm()`.
+    #[inline]
+    pub fn set_measured_loop_r_ohm(&mut self, r_ohm: f32) {
+        if r_ohm.is_finite() {
+            let (r_min, r_max) = self.spec.shunt_probe_r_bounds_ohm();
+            self.r_loop_eff_ohm = clamp_f32(r_ohm, r_min, r_max);
+        }
+    }
+
+    #[inline(always)]
+    fn probation_vmax_v(&self) -> f32 {
+        clamp_f32(1.8 * self.r_loop_eff_ohm + 1.2, 4.5, 8.0)
     }
 
     /// Record the step counter observed at the start of the `9 ms` startup shunt probe so any
@@ -940,6 +961,8 @@ impl FocController {
     fn disarm_bridge_outputs(&mut self) -> [u16; 4] {
         self.pb9_bridge_enabled = false;
         self.was_hw_enabled = false;
+        self.zazen_active = false;
+        self.still_timer_s = 0.0;
         self.pending_step_anchor = None;
         self.spd_i_a = 0.0;
         self.cur_d_i_v = 0.0;
@@ -1323,7 +1346,7 @@ impl FocController {
                 self.spd_fdb_rad_s
             };
             let we = (STEPPER_POLE_PAIRS as f32) * wm_ff;
-            let r = self.spec.effective_loop_r_ohm();
+            let r = self.r_loop_eff_ohm;
             let l = self.spec.l_phase_h;
             vd_ff = r * self.id_ref_a - we * l * self.iq_ref_a;
             vq_ff = r * self.iq_ref_a + we * l * self.id_ref_a + self.spec.ke_v_s_rad * wm_ff;
@@ -1331,7 +1354,7 @@ impl FocController {
 
         let raw_vmax = max_f32(vbus_v * 0.96, 1.0);
         let vmax = if self.probation_active {
-            min_f32(raw_vmax, 4.5)
+            min_f32(raw_vmax, self.probation_vmax_v())
         } else {
             raw_vmax
         };
@@ -1355,13 +1378,14 @@ impl FocController {
 
         let (va, vb_rot) = inv_park_2phase(vd, vq, sin_e, cos_e);
         let vb = vb_rot * phase_sign;
-        // Smooth linear-knee (~83 mV) H-bridge deadtime compensation (~180 ns = 0.52% of 35 us):
-        // eliminates the +-0.13 V standstill & zero-crossing deadband without zero-voltage chatter!
+        // Smooth linear-knee (~250 mV) H-bridge deadtime compensation (~400 ns = 1.15% of 35 us):
+        // closes the real C30 H-bridge deadband (~0.37 V) while keeping a gentle 0 V slope (4.0/V)
+        // so zero-deadtime SIL bare-rotor tests stay completely silent!
         let (va_out, vb_out) = if self.en_ffd_uduq {
-            let v_dt = 0.0052 * vbus_v;
+            let v_dt = 0.0115 * vbus_v;
             (
-                va + v_dt * clamp_f32(va * 12.0, -1.0, 1.0),
-                vb + v_dt * clamp_f32(vb * 12.0, -1.0, 1.0),
+                va + v_dt * clamp_f32(va * 4.0, -1.0, 1.0),
+                vb + v_dt * clamp_f32(vb * 4.0, -1.0, 1.0),
             )
         } else {
             (va, vb)
@@ -1426,7 +1450,7 @@ impl FocController {
             }
         } else if self.probation_active
             && self.stall_mode == StallPinMode::PrintProtection
-            && (self.last_v_cmd_v >= 4.4
+            && (self.last_v_cmd_v >= self.probation_vmax_v() - 0.1
                 || (abs_f32(pos_err) > 0.025
                     && abs_f32(self.iq_ref_a)
                         >= match self.spec.variant {
@@ -1741,7 +1765,11 @@ mod tests {
         assert_eq!(g.step_28k57(true, 0, 0.0, 0.0, 34.0, 35.0, 0, None), NEUTRAL_DUTIES_4PWM);
         assert!(!g.pb9_bridge_enabled);
         // While disarmed (PB5 high), encoder feedback angle still updates for telemetry (`0x05`/`0x10`)
+        // and any latched `zazen` hold state / timer clears so re-enable begins at `1.0x` stiffness.
+        g.zazen_active = true;
+        g.still_timer_s = 2.0;
         assert_eq!(g.step_28k57(false, 20_687, 0.0, 0.0, 24.5, 35.0, 0, None), NEUTRAL_DUTIES_4PWM);
+        assert!(!g.zazen_active && g.still_timer_s == 0.0);
         assert_eq!(BoardSpec::mech_rad_to_encoder_15b(g.pos_fdb_unwrapped_rad), 20_687);
         assert_eq!(g.spd_fdb_rad_s, 0.0);
 

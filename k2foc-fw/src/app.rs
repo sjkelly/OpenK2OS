@@ -178,6 +178,7 @@ impl<IO: ChipIo> FocFirmwareNode<IO> {
         }
 
         // One-time startup low-voltage d-axis shunt & winding resistance verification gate
+        let was_probing = !matches!(self.hal.shunt_probe, crate::hal::ShuntProbeStatus::Passed);
         if matches!(self.hal.shunt_probe, crate::hal::ShuntProbeStatus::Pending) {
             self.foc.latch_pre_enable_step_anchor(step_total);
         }
@@ -212,6 +213,10 @@ impl<IO: ChipIo> FocFirmwareNode<IO> {
                     ccr
                 }
             };
+        }
+        if was_probing && matches!(self.hal.shunt_probe, crate::hal::ShuntProbeStatus::Passed) {
+            self.foc
+                .set_measured_loop_r_ohm(self.hal.measured_loop_r_ohm);
         }
 
         let Some(enc_15b) = enc_opt else {
@@ -733,9 +738,9 @@ mod tests {
         let mut plant = StepperPlantTwin::new(spec, 163.84 * ELEC_RAD_PER_ENCODER_COUNT, false, 0.0);
         node.io.set_pb5_enable_active_low(true);
 
-        // Run through the 256-tick (8.96 ms) startup shunt probe + 100 closed-loop ticks
+        // Run through the 384-tick (13.44 ms) startup shunt probe + closed-loop ticks
         let mut ccr = NEUTRAL_DUTIES_4PWM;
-        for _ in 0..360 {
+        for _ in 0..440 {
             plant.advance_pwm_period(ccr, node.io.pb9_bridge_gate_high());
             node.io.encoder_15b = BoardSpec::mech_rad_to_encoder_15b(plant.theta_mech_rad);
             node.io.adc1_idatar1 = spec.current_a_to_adc(plant.ia_true_a, 2048.0, 1.0) as u32;
@@ -846,8 +851,8 @@ mod tests {
         let mut ccr = NEUTRAL_DUTIES_4PWM;
         for tick in 0..2600u32 {
             node.io.stk_cycles += (MCU_SYSCLK_HZ / 28_571) as u64;
-            // After startup shunt probe finishes (tick >= 260), feed hardware TIM3 step pulses
-            if tick >= 270 && (tick % 3 == 0) {
+            // After startup shunt probe finishes (tick >= 400), feed hardware TIM3 step pulses
+            if tick >= 400 && (tick % 3 == 0) {
                 node.io.tim3_cnt = node.io.tim3_cnt.wrapping_add(1) & 0xFFFF;
             }
             plant.advance_pwm_period(ccr, node.io.pb9_bridge_gate_high());
@@ -1050,9 +1055,9 @@ mod tests {
         assert!(ext.node.foc.probation_active);
         let _ = ext.transact_rs485(0x81, &[0x00, FUNC_TRACE_RING, TRACE_SUB_ARM, 1, 1]);
 
-        // Assert `PB5 = LOW` (`~EN`): runs `256`-tick `0.06 V` d-axis shunt probe (`R_meas ~= 2.40 Ohm`)
+        // Assert `PB5 = LOW` (`~EN`): runs `384`-tick differential d-axis shunt probe (`R_meas ~= 2.40 Ohm`)
         ext.node.io.set_pb5_enable_active_low(true);
-        for _ in 0..300 {
+        for _ in 0..420 {
             ext.step_35us_at_cmd_speed(0.0);
         }
         assert_eq!(ext.node.foc.error_bits, 0);
@@ -1143,7 +1148,7 @@ mod tests {
 
         rig_a.node.io.set_pb5_enable_active_low(true);
         rig_b.node.io.set_pb5_enable_active_low(true);
-        for _ in 0..320 {
+        for _ in 0..420 {
             rig_a.step_35us_at_cmd_speed(0.0);
             rig_b.step_35us_at_cmd_speed(0.0);
         }
@@ -1260,7 +1265,7 @@ mod tests {
             true,
         );
         cross_plant.node.io.set_pb5_enable_active_low(true);
-        for _ in 0..270 {
+        for _ in 0..420 {
             cross_plant.step_35us_at_cmd_speed(0.0);
         }
         assert_ne!(cross_plant.node.foc.error_bits & ERR_BIT_SHUNT_MISMATCH, 0);
@@ -1395,7 +1400,7 @@ mod tests {
             0.8e-5,
             true,
         );
-        uv_rig.plant.deadtime_counts = 24; // 333 ns heavy H-bridge deadtime!
+        uv_rig.plant.deadtime_counts = 38; // 528 ns live C30 H-bridge deadtime!
         uv_rig.plant.vbus_v = 12.0; // Brownout / ramping 24 V PSU
         uv_rig.node.hal.cached_vbus_v = 12.0;
         uv_rig.node.io.set_pb5_enable_active_low(true);
@@ -1407,7 +1412,7 @@ mod tests {
         assert_eq!(uv_rig.node.foc.error_bits, 0);
 
         uv_rig.plant.vbus_v = 24.55;
-        for _ in 0..320 {
+        for _ in 0..420 {
             uv_rig.step_35us_at_cmd_speed(0.0);
         }
         assert_eq!(uv_rig.node.hal.shunt_probe, crate::hal::ShuntProbeStatus::Passed);
@@ -1467,7 +1472,7 @@ mod tests {
 
         // 2. 200,000,000-step (`1.2e9` print ticks) f32 mantissa soak: forward + reverse 6,400 steps!
         dirty_rig.node.io.set_pb5_enable_active_low(true);
-        for _ in 0..265 {
+        for _ in 0..420 {
             dirty_rig.step_35us_at_cmd_speed(0.0);
         }
         dirty_rig.node.foc.step_28k57(false, dirty_rig.node.io.encoder_15b, 0.0, 0.0, 24.5, 35.0, 200_000_000, None);
@@ -1503,11 +1508,27 @@ mod tests {
             1.5e-5,
             false,
         );
-        z_rig.plant.external_load_torque_nm = -0.06; // Gravity assists downward motion
+        z_rig.plant.spec.r_phase_ohm = 2.95; // Live Z/Z1 leadscrew loop R ~= 3.35 Ohm
+        z_rig.plant.deadtime_counts = 38; // 528 ns live C30 H-bridge deadtime
+        z_rig.node.foc.pos_kp = 100.0;
+        z_rig.node.foc.spd_kp = 0.035;
+        z_rig.node.foc.spd_ki = 2.0;
         z_rig.node.io.set_pb5_enable_active_low(true);
-        for _ in 0..270 {
+        for _ in 0..420 {
             z_rig.step_35us_at_cmd_speed(0.0);
         }
+        assert!(
+            (z_rig.node.foc.r_loop_eff_ohm - 3.35).abs() < 0.25,
+            "expected measured Z r_loop_eff_ohm ~3.35 Ohm, got {} (probe={:?} err={:#x} meas={} fc={} id1={} id2={})",
+            z_rig.node.foc.r_loop_eff_ohm,
+            z_rig.node.hal.shunt_probe,
+            z_rig.node.foc.error_bits,
+            z_rig.node.hal.measured_loop_r_ohm,
+            z_rig.node.hal.shunt_probe_fault_code,
+            z_rig.node.hal.shunt_probe_avg_id1_ma,
+            z_rig.node.hal.shunt_probe_avg_id_ma
+        );
+        z_rig.plant.external_load_torque_nm = -0.06; // Gravity assists downward motion once moving
         for _ in 0..6_000 {
             z_rig.step_35us_at_cmd_speed(15.0);
         }
@@ -1554,7 +1575,7 @@ mod tests {
         );
         let th_start = early_rig.plant.theta_mech_rad;
         early_rig.node.io.set_pb5_enable_active_low(true);
-        for k in 0..256u16 {
+        for k in 0..384u16 {
             if k >= 20 && k < 260 && (k % 10) == 0 {
                 early_rig.inject_explicit_step_pulse(true); // 24 early positive steps!
             }
@@ -1591,7 +1612,7 @@ mod tests {
         glitch_rig.step_35us_no_speed_gen();
         assert_eq!(glitch_rig.node.hal.shunt_probe, crate::hal::ShuntProbeStatus::Pending);
         glitch_rig.node.io.set_pb5_enable_active_low(true);
-        for _ in 0..270 {
+        for _ in 0..420 {
             glitch_rig.step_35us_no_speed_gen();
         }
         assert_eq!(glitch_rig.node.hal.shunt_probe, crate::hal::ShuntProbeStatus::Passed);
@@ -1635,7 +1656,7 @@ mod tests {
             false,
         );
         jam_rig.node.io.set_pb5_enable_active_low(true);
-        for _ in 0..270 {
+        for _ in 0..420 {
             jam_rig.step_35us_at_cmd_speed(0.0);
         }
         for _ in 0..3_000 {

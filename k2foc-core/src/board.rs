@@ -223,38 +223,72 @@ impl BoardSpec {
         self.r_phase_ohm + 2.0 * self.mos_ron_ohm
     }
 
-    /// Startup hardware safety gate: before asserting full closed-loop torque, a gentle low-voltage
-    /// $d$-axis alignment pulse (`ud_probe` = `0.75 V` on `023` or `1.00 V` on `022`, well above the
-    /// `~0.18 V` `24 V` H-bridge deadtime threshold) measures signed steady $i_d$. If a `50 mΩ`
-    /// firmware build is accidentally booted on a `20 mΩ` extruder PCB (or vice versa), apparent
-    /// $R_{\text{app}} = u_d / i_d$ differs from nominal by **`> 5.0×`**!
-    /// Rejects any mismatch outside `[0.45×, 2.35×]` of expected loop resistance.
+    /// Variant-aware differential loop-resistance pass band (`\Omega`) for the startup two-point
+    /// $d$-axis shunt probe:
+    /// - `023` (`50 mΩ` shunts): accepts both CoreXY `X`/`Y` (`~1.0–1.5 Ω`) and higher-resistance
+    ///   leadscrew `Z`/`Z1` (`~3.35 Ω` cold, `~4.20 Ω` hot), while rejecting `023`-on-`022` `20 mΩ`
+    ///   swaps (`5.0–6.0 Ω`) and shorted windings (`< 0.55 Ω`).
+    /// - `022` (`20 mΩ` shunts): accepts extruder `E` (`~2.0–3.5 Ω`), while rejecting `022`-on-`023`
+    ///   `50 mΩ` swaps on both `X`/`Y` (`~0.47 Ω`) and `Z`/`Z1` (`~1.34 Ω`).
+    #[inline(always)]
+    pub const fn shunt_probe_r_bounds_ohm(&self) -> (f32, f32) {
+        match self.variant {
+            BoardVariant::Nema17Axis023 => (0.55, 4.50),
+            BoardVariant::ExtruderPancake022 => (1.30, 5.20),
+        }
+    }
+
+    /// Startup hardware safety gate: before asserting full closed-loop torque, a two-point
+    /// low-voltage $d$-axis alignment probe (`ud1 -> ud2`, computing `R_diff = (ud2 - ud1) / (id2 - id1)`)
+    /// cancels H-bridge shoot-through deadtime voltage drop while measuring signed incremental
+    /// winding + MOSFET loop resistance. If a `50 mΩ` firmware build is accidentally booted on a
+    /// `20 mΩ` extruder PCB (or vice versa), `R_diff` falls well outside `shunt_probe_r_bounds_ohm()`.
+    pub fn verify_shunt_and_winding_resistance_diff(
+        &self,
+        ud1_v: f32,
+        id1_a: f32,
+        ud2_v: f32,
+        id2_a: f32,
+    ) -> Result<f32, ShuntCheckFault> {
+        if !ud1_v.is_finite()
+            || !id1_a.is_finite()
+            || !ud2_v.is_finite()
+            || !id2_a.is_finite()
+            || ud1_v < 0.0
+            || ud2_v <= ud1_v
+        {
+            return Err(ShuntCheckFault::ResistanceTooHighOrShuntMismatch);
+        }
+        if abs_f32(id1_a) < 0.015 && abs_f32(id2_a) < 0.015 {
+            return Err(ShuntCheckFault::PhaseOpenCircuit);
+        }
+        let did = id2_a - id1_a;
+        // Signed checks: `+ud2_v > ud1_v >= 0` along `theta_e` MUST produce positive `id2_a` and
+        // positive incremental slope `did = id2_a - id1_a`!
+        if id2_a < 0.015 || did <= -0.015 {
+            return Err(ShuntCheckFault::CurrentPolarityOrCommutationInverted);
+        }
+        if did < 0.015 {
+            return Err(ShuntCheckFault::ResistanceTooHighOrShuntMismatch);
+        }
+        let r_meas = (ud2_v - ud1_v) / did;
+        let (r_min, r_max) = self.shunt_probe_r_bounds_ohm();
+        if r_meas < r_min {
+            return Err(ShuntCheckFault::ResistanceTooLowOrShuntMismatch);
+        }
+        if r_meas > r_max {
+            return Err(ShuntCheckFault::ResistanceTooHighOrShuntMismatch);
+        }
+        Ok(r_meas)
+    }
+
+    /// Single-point compatibility wrapper delegating to `verify_shunt_and_winding_resistance_diff`.
     pub fn verify_shunt_and_winding_resistance(
         &self,
         ud_probe_v: f32,
         measured_id_a: f32,
     ) -> Result<f32, ShuntCheckFault> {
-        if !ud_probe_v.is_finite() || !measured_id_a.is_finite() || ud_probe_v <= 0.0 {
-            return Err(ShuntCheckFault::ResistanceTooHighOrShuntMismatch);
-        }
-        if abs_f32(measured_id_a) < 0.015 {
-            return Err(ShuntCheckFault::PhaseOpenCircuit);
-        }
-        // Signed check: `+ud_probe_v > 0` along `theta_e` MUST produce positive `+measured_id_a > 0`!
-        // Negative `measured_id_a` catches inverted current-sense polarity or `> 90 deg` `elec_offset` error
-        // BEFORE closed-loop PI can experience positive-feedback runaway on `24 V`!
-        if measured_id_a < 0.015 {
-            return Err(ShuntCheckFault::CurrentPolarityOrCommutationInverted);
-        }
-        let r_meas = ud_probe_v / measured_id_a;
-        let r_exp = self.effective_loop_r_ohm();
-        if r_meas < 0.45 * r_exp {
-            return Err(ShuntCheckFault::ResistanceTooLowOrShuntMismatch);
-        }
-        if r_meas > 2.35 * r_exp {
-            return Err(ShuntCheckFault::ResistanceTooHighOrShuntMismatch);
-        }
-        Ok(r_meas)
+        self.verify_shunt_and_winding_resistance_diff(0.0, 0.0, ud_probe_v, measured_id_a)
     }
 }
 
@@ -327,6 +361,66 @@ mod tests {
         assert_eq!(
             ext.verify_shunt_and_winding_resistance(1.00, f32::NAN),
             Err(ShuntCheckFault::ResistanceTooHighOrShuntMismatch)
+        );
+
+        // Two-point differential probe cancels `0.35 V` deadtime drop across both `023` X/Y (`1.18 Ω`)
+        // and leadscrew Z/Z1 (`2.40 Ω`) while rejecting cross-variant swaps, stuck ADC, and bad slope.
+        let v_dead = 0.35_f32;
+        let r_xy_diff = axis
+            .verify_shunt_and_winding_resistance_diff(
+                0.60,
+                (0.60 - v_dead) / 1.18,
+                1.15,
+                (1.15 - v_dead) / 1.18,
+            )
+            .expect("023 X/Y diff pass");
+        assert!((r_xy_diff - 1.18).abs() < 1.0e-4);
+
+        let r_z_diff = axis
+            .verify_shunt_and_winding_resistance_diff(
+                0.60,
+                (0.60 - v_dead) / 2.40,
+                1.15,
+                (1.15 - v_dead) / 2.40,
+            )
+            .expect("023 Z/Z1 diff pass");
+        assert!((r_z_diff - 2.40).abs() < 1.0e-4);
+
+        let r_z_hot = axis
+            .verify_shunt_and_winding_resistance_diff(
+                0.60,
+                (0.60 - v_dead) / 4.20,
+                1.15,
+                (1.15 - v_dead) / 4.20,
+            )
+            .expect("023 hot Z/Z1 4.20 Ohm diff pass");
+        assert!((r_z_hot - 4.20).abs() < 1.0e-4);
+
+        assert_eq!(
+            axis.verify_shunt_and_winding_resistance_diff(
+                0.60,
+                ((0.60 - v_dead) / ext.effective_loop_r_ohm()) * (ext.r_shunt_ohm / axis.r_shunt_ohm),
+                1.15,
+                ((1.15 - v_dead) / ext.effective_loop_r_ohm()) * (ext.r_shunt_ohm / axis.r_shunt_ohm),
+            ),
+            Err(ShuntCheckFault::ResistanceTooHighOrShuntMismatch)
+        );
+        assert_eq!(
+            ext.verify_shunt_and_winding_resistance_diff(
+                0.80,
+                ((0.80 - v_dead) / 2.40) * (axis.r_shunt_ohm / ext.r_shunt_ohm),
+                1.50,
+                ((1.50 - v_dead) / 2.40) * (axis.r_shunt_ohm / ext.r_shunt_ohm),
+            ),
+            Err(ShuntCheckFault::ResistanceTooLowOrShuntMismatch)
+        );
+        assert_eq!(
+            axis.verify_shunt_and_winding_resistance_diff(0.60, 0.50, 1.15, 0.50),
+            Err(ShuntCheckFault::ResistanceTooHighOrShuntMismatch)
+        );
+        assert_eq!(
+            axis.verify_shunt_and_winding_resistance_diff(0.60, 0.30, 1.15, 0.10),
+            Err(ShuntCheckFault::CurrentPolarityOrCommutationInverted)
         );
 
         // FactoryCalibration::validate checks key, finite offset, and +-15 deg alignment bound

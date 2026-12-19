@@ -196,7 +196,8 @@ k2busd dfu inspect mot0_023_C30-mot2_002_081.bin --expected-variant 023 --allow-
 
 # Guarded host DFU CLI (dry-run by default; requires --execute for writes; stop k2host first):
 k2busd dfu probe-023 --addr 0x81 --enter-boot --exit-to-app
-k2busd dfu flash-023 result/share/k2foc/k2foc-023-axis.bin --addr 0x81 --enter-boot --verify-wake --dry-run
+# Note: omit --verify-wake on live multi-drop /dev/ttyS5 (--verify-wake is for single-motor bench use with static address straps only)
+k2busd dfu flash-023 result/share/k2foc/k2foc-023-axis.bin --addr 0x81 --enter-boot --dry-run
 k2busd dfu probe-022 --wait-boot-ms 3000 --exit-to-app
 k2busd dfu flash-022 result/share/k2foc/k2foc-022-extruder.bin --wait-boot-ms 3000 --dry-run
 k2busd ctl err-detail x y z z1

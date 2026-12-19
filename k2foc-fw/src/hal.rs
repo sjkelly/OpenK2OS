@@ -9,16 +9,19 @@
 //! - Brick-proof `2.0 s` hardware `IWDG` + `0x2000_1EC0 = 0x8567` auto-DFU boot guard
 
 use k2foc_core::{
-    clamp_f32, inv_park_2phase, modulate_4pwm_duties, park_2phase, sin_cos_f32, BoardSpec,
+    abs_f32, clamp_f32, inv_park_2phase, modulate_4pwm_duties, park_2phase, sin_cos_f32, BoardSpec,
     BoardVariant, ShuntCheckFault, ERR_BIT_ENCODER_READ, ERR_BIT_PHASE_OPEN,
     ERR_BIT_SHUNT_MISMATCH, NEUTRAL_DUTIES_4PWM, STEPPER_POLE_PAIRS, TIM1_PWM_ARR,
 };
 
 use crate::pac::*;
 
-/// Startup non-invasive $d$-axis shunt/winding resistance probe (`256` ISR ticks = `8.96 ms`).
-const SHUNT_PROBE_TOTAL_TICKS: u16 = 256;
+/// Startup non-invasive two-point differential $d$-axis shunt/winding resistance probe:
+/// 2 stages × (`128` settle + `64` average) = `384` ISR ticks (`13.44 ms`).
 const SHUNT_PROBE_SETTLE_TICKS: u16 = 128;
+const SHUNT_PROBE_AVG_TICKS: u16 = 64;
+const SHUNT_PROBE_STAGE_TICKS: u16 = SHUNT_PROBE_SETTLE_TICKS + SHUNT_PROBE_AVG_TICKS;
+const SHUNT_PROBE_TOTAL_TICKS: u16 = SHUNT_PROBE_STAGE_TICKS * 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShuntProbeStatus {
@@ -53,6 +56,14 @@ pub struct Ch32FocHal {
     slow_adc_pending: bool,
     pub shunt_probe: ShuntProbeStatus,
     shunt_probe_id_accum: f32,
+    shunt_probe_ia_accum: f32,
+    shunt_probe_ib_accum: f32,
+    shunt_probe_stage1_id_a: f32,
+    pub shunt_probe_avg_id1_ma: i16,
+    pub shunt_probe_avg_id_ma: i16,
+    pub shunt_probe_fault_code: u16,
+    pub shunt_probe_avg_ia_ma: i16,
+    pub shunt_probe_avg_ib_ma: i16,
     pub measured_loop_r_ohm: f32,
     heartbeat_div: u16,
     pub tx_frames_ok: u32,
@@ -92,6 +103,14 @@ impl Ch32FocHal {
             slow_adc_pending: false,
             shunt_probe: ShuntProbeStatus::Pending,
             shunt_probe_id_accum: 0.0,
+            shunt_probe_ia_accum: 0.0,
+            shunt_probe_ib_accum: 0.0,
+            shunt_probe_stage1_id_a: 0.0,
+            shunt_probe_avg_id1_ma: 0,
+            shunt_probe_avg_id_ma: 0,
+            shunt_probe_fault_code: 0,
+            shunt_probe_avg_ia_ma: 0,
+            shunt_probe_avg_ib_ma: 0,
             measured_loop_r_ohm: 0.0,
             heartbeat_div: 0,
             tx_frames_ok: 0,
@@ -881,6 +900,9 @@ impl Ch32FocHal {
             ShuntProbeStatus::Pending => {
                 self.shunt_probe = ShuntProbeStatus::Running { tick: 0 };
                 self.shunt_probe_id_accum = 0.0;
+                self.shunt_probe_ia_accum = 0.0;
+                self.shunt_probe_ib_accum = 0.0;
+                self.shunt_probe_stage1_id_a = 0.0;
                 self.step_startup_shunt_probe(
                     io,
                     spec,
@@ -894,16 +916,17 @@ impl Ch32FocHal {
             ShuntProbeStatus::Running { tick } => {
                 let enc_opt = pre_sampled_enc.or_else(|| self.read_mt6826s_15b(io));
                 let Some(enc_15b) = enc_opt else {
+                    self.shunt_probe_fault_code = 5;
                     self.shunt_probe = ShuntProbeStatus::Faulted(ERR_BIT_ENCODER_READ);
                     self.force_bridge_off_and_neutral_pwm(io);
                     return Some(Err(ERR_BIT_ENCODER_READ));
                 };
-                // Command >= 0.75 V (`023`, ~760 ns pulse @ 45 deg) / 1.00 V (`022`, ~1014 ns pulse @ 45 deg)
-                // so PWM on-time comfortably exceeds `24 V` H-bridge deadtime (`~150-250 ns` = `~0.18 V`)
-                // while dissipating `< 4 mJ` total over the 9.0 ms probe!
-                let ud_probe_v = match spec.variant {
-                    BoardVariant::Nema17Axis023 => 0.75,
-                    BoardVariant::ExtruderPancake022 => 1.00,
+                // Two-point differential $d$-axis probe (`ud1 -> ud2`):
+                // cancels `24 V` H-bridge deadtime drop (`~0.37 V` / `525 ns` in stock `022`/`023`)
+                // while keeping `023` peak phase current `<= 1.52 A` below the `±1.63 A` ADC ceiling!
+                let (ud1_v, ud2_v) = match spec.variant {
+                    BoardVariant::Nema17Axis023 => (0.60, 1.15),
+                    BoardVariant::ExtruderPancake022 => (0.80, 1.50),
                 };
                 let mech_rad = BoardSpec::encoder_15b_to_mech_rad(enc_15b);
                 let elec_rad = (STEPPER_POLE_PAIRS as f32) * mech_rad - elec_offset_rad;
@@ -915,44 +938,99 @@ impl Ch32FocHal {
                 };
                 let (id_meas, _iq_meas) = park_2phase(ia_a, ib_a, sin_e, cos_e);
 
-                if tick >= SHUNT_PROBE_SETTLE_TICKS {
-                    self.shunt_probe_id_accum += id_meas;
-                }
-
                 let next_tick = tick + 1;
-                if next_tick >= SHUNT_PROBE_TOTAL_TICKS {
-                    let samples = (SHUNT_PROBE_TOTAL_TICKS - SHUNT_PROBE_SETTLE_TICKS) as f32;
-                    let avg_id = self.shunt_probe_id_accum / samples;
-                    match spec.verify_shunt_and_winding_resistance(ud_probe_v, avg_id) {
-                        Ok(r_meas) => {
-                            self.measured_loop_r_ohm = r_meas;
-                            self.shunt_probe = ShuntProbeStatus::Passed;
-                            return None;
+                if tick < SHUNT_PROBE_STAGE_TICKS {
+                    if tick >= SHUNT_PROBE_SETTLE_TICKS {
+                        self.shunt_probe_id_accum += id_meas;
+                    }
+                    if next_tick == SHUNT_PROBE_STAGE_TICKS {
+                        let avg_id1 = self.shunt_probe_id_accum / (SHUNT_PROBE_AVG_TICKS as f32);
+                        self.shunt_probe_stage1_id_a = avg_id1;
+                        self.shunt_probe_avg_id1_ma =
+                            clamp_f32(avg_id1 * 1000.0, -32768.0, 32767.0) as i16;
+                        self.shunt_probe_id_accum = 0.0;
+                        self.shunt_probe_ia_accum = 0.0;
+                        self.shunt_probe_ib_accum = 0.0;
+                    }
+                } else {
+                    if tick >= SHUNT_PROBE_STAGE_TICKS + SHUNT_PROBE_SETTLE_TICKS {
+                        self.shunt_probe_id_accum += id_meas;
+                        self.shunt_probe_ia_accum += ia_a;
+                        self.shunt_probe_ib_accum += ib_a_raw;
+                    }
+                    if next_tick >= SHUNT_PROBE_TOTAL_TICKS {
+                        let samples = SHUNT_PROBE_AVG_TICKS as f32;
+                        let avg_id2 = self.shunt_probe_id_accum / samples;
+                        let avg_ia2 = self.shunt_probe_ia_accum / samples;
+                        let avg_ib2 = self.shunt_probe_ib_accum / samples;
+                        self.shunt_probe_avg_id_ma =
+                            clamp_f32(avg_id2 * 1000.0, -32768.0, 32767.0) as i16;
+                        self.shunt_probe_avg_ia_ma =
+                            clamp_f32(avg_ia2 * 1000.0, -32768.0, 32767.0) as i16;
+                        self.shunt_probe_avg_ib_ma =
+                            clamp_f32(avg_ib2 * 1000.0, -32768.0, 32767.0) as i16;
+                        let did = avg_id2 - self.shunt_probe_stage1_id_a;
+                        if abs_f32(did) >= 0.005 {
+                            self.measured_loop_r_ohm = (ud2_v - ud1_v) / abs_f32(did);
                         }
-                        Err(ShuntCheckFault::PhaseOpenCircuit) => {
-                            self.shunt_probe = ShuntProbeStatus::Faulted(ERR_BIT_PHASE_OPEN);
-                            self.force_bridge_off_and_neutral_pwm(io);
-                            return Some(Err(ERR_BIT_PHASE_OPEN));
-                        }
-                        Err(_) => {
-                            self.shunt_probe = ShuntProbeStatus::Faulted(ERR_BIT_SHUNT_MISMATCH);
-                            self.force_bridge_off_and_neutral_pwm(io);
-                            return Some(Err(ERR_BIT_SHUNT_MISMATCH));
+                        match spec.verify_shunt_and_winding_resistance_diff(
+                            ud1_v,
+                            self.shunt_probe_stage1_id_a,
+                            ud2_v,
+                            avg_id2,
+                        ) {
+                            Ok(r_meas) => {
+                                self.shunt_probe_fault_code = 0;
+                                self.measured_loop_r_ohm = r_meas;
+                                self.shunt_probe = ShuntProbeStatus::Passed;
+                                return None;
+                            }
+                            Err(ShuntCheckFault::PhaseOpenCircuit) => {
+                                self.shunt_probe_fault_code = 1;
+                                self.shunt_probe = ShuntProbeStatus::Faulted(ERR_BIT_PHASE_OPEN);
+                                self.force_bridge_off_and_neutral_pwm(io);
+                                return Some(Err(ERR_BIT_PHASE_OPEN));
+                            }
+                            Err(ShuntCheckFault::CurrentPolarityOrCommutationInverted) => {
+                                self.shunt_probe_fault_code = 2;
+                                self.shunt_probe =
+                                    ShuntProbeStatus::Faulted(ERR_BIT_SHUNT_MISMATCH);
+                                self.force_bridge_off_and_neutral_pwm(io);
+                                return Some(Err(ERR_BIT_SHUNT_MISMATCH));
+                            }
+                            Err(ShuntCheckFault::ResistanceTooLowOrShuntMismatch) => {
+                                self.shunt_probe_fault_code = 3;
+                                self.shunt_probe =
+                                    ShuntProbeStatus::Faulted(ERR_BIT_SHUNT_MISMATCH);
+                                self.force_bridge_off_and_neutral_pwm(io);
+                                return Some(Err(ERR_BIT_SHUNT_MISMATCH));
+                            }
+                            Err(ShuntCheckFault::ResistanceTooHighOrShuntMismatch) => {
+                                self.shunt_probe_fault_code = 4;
+                                self.shunt_probe =
+                                    ShuntProbeStatus::Faulted(ERR_BIT_SHUNT_MISMATCH);
+                                self.force_bridge_off_and_neutral_pwm(io);
+                                return Some(Err(ERR_BIT_SHUNT_MISMATCH));
+                            }
                         }
                     }
                 }
 
                 self.shunt_probe = ShuntProbeStatus::Running { tick: next_tick };
-                let (va, vb_rot) = inv_park_2phase(ud_probe_v, 0.0, sin_e, cos_e);
+                let ud_cmd_v = if next_tick < SHUNT_PROBE_STAGE_TICKS {
+                    ud1_v
+                } else {
+                    ud2_v
+                };
+                let (va, vb_rot) = inv_park_2phase(ud_cmd_v, 0.0, sin_e, cos_e);
                 let vb_phys = if phase_order_invert { -vb_rot } else { vb_rot };
-                // Pre-compensate nominal ~200 ns (`14` counts @ 144 MHz ~= 0.136 V @ 24.5 V) H-bridge
-                // deadtime drop on active legs so `R_meas = ud_probe_v / i_d` stays centered within
-                // +-12% across 0..350 ns real driver deadtimes!
+                // Pre-compensate ~0.30 V deadtime drop on active legs to center [0 ns, 650 ns]
+                // driver deadtimes so both stages conduct linearly across 0..90 deg.
                 let comp = |v: f32| -> f32 {
                     if v > 0.03 {
-                        v + 0.136
+                        v + 0.30
                     } else if v < -0.03 {
-                        v - 0.136
+                        v - 0.30
                     } else {
                         v
                     }
@@ -972,6 +1050,9 @@ impl Ch32FocHal {
         if matches!(self.shunt_probe, ShuntProbeStatus::Running { .. }) {
             self.shunt_probe = ShuntProbeStatus::Pending;
             self.shunt_probe_id_accum = 0.0;
+            self.shunt_probe_ia_accum = 0.0;
+            self.shunt_probe_ib_accum = 0.0;
+            self.shunt_probe_stage1_id_a = 0.0;
         }
     }
 
@@ -1221,13 +1302,23 @@ mod tests {
             hal2.tick_aux_28k57(&mut io2, true, true);
         }
 
-        // `022` `1.00 V` probe with wrong `50 mOhm` current (`2.5x` too high -> `ERR_BIT_SHUNT_MISMATCH`)
+        // `022` `0.80 -> 1.50 V` differential probe with wrong `50 mOhm` current
+        // (`R_diff = 0.70 / (2.65 - 1.05) = 0.4375 Ω < 1.30 Ω` -> `ERR_BIT_SHUNT_MISMATCH`)
         let spec_022 = BoardSpec::EXTRUDER_PANCAKE_022;
         let mut mismatch_res = None;
-        for _ in 0..SHUNT_PROBE_TOTAL_TICKS {
-            mismatch_res = hal2.step_startup_shunt_probe(&mut io2, &spec_022, 0.0, false, Some(0), 2.12, 0.0);
+        for t in 0..SHUNT_PROBE_TOTAL_TICKS {
+            let ia_sample = if t < SHUNT_PROBE_STAGE_TICKS {
+                1.05
+            } else {
+                2.65
+            };
+            mismatch_res =
+                hal2.step_startup_shunt_probe(&mut io2, &spec_022, 0.0, false, Some(0), ia_sample, 0.0);
         }
         assert_eq!(mismatch_res, Some(Err(ERR_BIT_SHUNT_MISMATCH)));
+        assert_eq!(hal2.shunt_probe_fault_code, 3);
+        assert!(hal2.shunt_probe_avg_id1_ma > 1000);
+        assert!(hal2.shunt_probe_avg_id_ma > 2600);
 
         // `USART3_STATR_ORE` clear path + TX byte / TC failure branches
         io2.usart3_statr |= USART_STATR_ORE | USART_STATR_RXNE;

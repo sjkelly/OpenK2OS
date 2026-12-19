@@ -3120,6 +3120,12 @@ impl K2MotorBus {
                 idx_le[1],
                 want,
             ];
+            if idx > 0 && !lower.eq_ignore_ascii_case("e") {
+                // Shared /dev/ttyS5 hosts CH32V003 belt tensioners (0x21/0x22) with a ~4.5 ms
+                // UART idle end-of-frame timer; leave a 10 ms gap between 50 B 0x17 chunks so
+                // their RX parsers reset instead of overflowing into a bus flood.
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
             let (chunk_opt, _) = self.motor_request(transport, &lower, &chunk_req, None, 0.2)?;
             let Some(chunk_frame) = chunk_opt else {
                 return Err(format!(

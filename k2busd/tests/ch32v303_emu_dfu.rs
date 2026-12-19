@@ -350,11 +350,11 @@ fn virtual_022_extruder_pty_flash_boot_shunt_probe_probation_and_rollback() {
     assert!(d0.boot_confirmed);
     assert!(!guard.mcu.lock().unwrap().soc.pb9_bridge_enabled());
 
-    // 4. Enable PB5 = LOW -> real RV32 9.0 ms (256-tick) signed shunt probe passes against coupled RL model
+    // 4. Enable PB5 = LOW -> real RV32 13.4 ms (384-tick) differential shunt probe passes against coupled RL model
     {
         let mut m = guard.mcu.lock().unwrap();
         m.soc.pb5_enable_low = true;
-        m.step_app_ticks(320, 1_500);
+        m.step_app_ticks(420, 1_500);
         // Inject forward microsteps (`TIM3->CNT` + `EXTI9_5`) to graduate <=4.5V/<=0.85A probation
         m.soc.set_pb8_dir(true);
         m.step_app_ticks(10, 1_500);
@@ -493,7 +493,7 @@ fn virtual_hardfault_trap_cuts_pb9_and_recovers_into_dfu() {
     .expect("flash 023");
 
     motor.soc.pb5_enable_low = true;
-    motor.step_app_ticks(320, 1_500);
+    motor.step_app_ticks(420, 1_500);
     assert!(
         motor.soc.pb9_bridge_enabled(),
         "PB9 should be energized once shunt probe passes"
