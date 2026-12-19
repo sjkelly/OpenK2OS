@@ -7,7 +7,7 @@ Because K2-OpenKlipper runs a unified single-process Zero-Python Pure-Rust contr
 3. **20.6 µm/px (`48.5 px/mm`, `1600×1200`) coaxial-LED down-facing nozzle microscope** (`PF2`-gated `32e6:9221` via `k2vision`),
 4. **5× closed-loop FOC servo controllers** on RS485 (`k2busd`, exposing live `id/iq` torque current, encoder position/speed, MCU temperature, and a 49-register RAM control table including ADRC/LESO observers).
 
-This document tracks the **5 flagship control and metrology projects** built on that foundation—starting with **Project 1 (completed & live-verified)** and detailing the **4 next projects** in recommended execution order.
+This document tracks the **6 flagship control, efficiency, and metrology projects** built on that foundation—starting with **Project 1 (completed & live-verified)** and detailing the remaining projects in recommended execution order.
 
 ---
 
@@ -19,7 +19,8 @@ This document tracks the **5 flagship control and metrology projects** built on 
 | **2 (Next — Project 5)** | [`20.6 µm/px` In-Situ Optical CMM Metrology & Closed-Loop Print-to-Print Slot Learning](#project-2-next--206-µmpx-in-situ-optical-cmm-metrology--closed-loop-slot-learning) | `k2vision`, `k2fast`, `k2klippy` | **Planned** |
 | **3 (Project 2)** | [2D Position-Dependent Spatial Input Shaping & Cross-Axis Modal Decoupling](#project-3--2d-position-dependent-spatial-input-shaping--cross-axis-modal-decoupling) | `k2chelper`, `k2pa`, `k2klippy` | **Planned** |
 | **4 (Project 3)** | [Error-Bounded $G^2$ Spline Corner Blending, Curve Reconstruction & CoreXY Diamond Kinematics](#project-4--error-bounded-g2-spline-corner-blending--corexy-diamond-kinematics) | `k2fast`, `k2klippy` | **Planned** |
-| **5 (Project 4)** | [Closed-Loop FOC Servo ADRC/Feedforward Autotuning & Predictive Voxel Cooling](#project-5--closed-loop-foc-servo-adrc-autotuning--predictive-2d-voxel-cooling) | `k2busd`, `k2chelper`, `k2klippy`, `k2fast` | **Phase 1 Landed (`FOC_SERVO_AUTOTUNE` + `Synced PA` `time_offset`); Phase 2 Voxel Cooling Planned** |
+| **5 (Project 4)** | [Closed-Loop FOC Servo ADRC/Feedforward Autotuning & Predictive Voxel Cooling](#project-5--closed-loop-foc-servo-adrc-autotuning--predictive-2d-voxel-cooling) | `k2busd`, `k2chelper`, `k2klippy`, `k2fast` | **Phase 1 Landed (`FOC_SERVO_AUTOTUNE` + `0x17` traces + `Synced PA` `time_offset`); Phase 2 Voxel Cooling Planned** |
+| **6** | [Deep FOC Drive Idle Power Scaling (`144 MHz PLL → 12 MHz HSE` Standby)](#project-6--deep-foc-drive-idle-power-scaling-144-mhz-pll--12-mhz-hse-standby) | `k2foc-fw`, `k2busd` | **Phase 1 Landed (`WFE`/`EXTI11`, `458d291`); Phase 2 Deep Clock Scaling Planned** |
 
 ---
 
@@ -130,3 +131,36 @@ Across the K2 Plus's `350 × 350 mm` CoreXY gantry, free belt span lengths chang
 2. **Predictive Lookahead Part-Fan Lead (`fan_lead_time`) & 2D Voxel Thermal Observer:**
    - Because `k2fast` + `TrapQ` already buffer `~2.5–3.5 s` of upcoming motion lookahead, pre-advance `M106` fan speed increases by the measured tach spin-up time (`~0.95 s`, accompanied by our existing synchronized `fan_feedforward_gain` heater pre-boost so nozzle temperature stays locked within `±0.3 °C`!).
    - Maintain a lightweight `128 × 128` (`~2.7 mm` cell, `64 KiB` RAM) 2D thermal-decay grid of the previous layer's local deposition timestamp and heat load so small hot spires/chimneys receive targeted local fan boost and feedrate pacing without slowing down cool full-plate regions.
+
+---
+
+## Project 6 — Deep FOC Drive Idle Power Scaling (`144 MHz PLL → 12 MHz HSE` Standby)
+
+**Target Files:** `k2foc-fw/src/{pac,hal,app}.rs`, `k2busd/tests/ch32_emu/{soc,bootloader}.rs`, `k2busd/tests/ch32v303_emu_dfu.rs`
+
+### Motivation & Phase 1 Baseline (`458d291`)
+Phase 1 (`458d291`) added zero-ISR `WFE` Sleep (`PFIC_SCTLR = WFITOWFE`, `RCC_AHB_SRAMEN | FLITFEN`, `EXTI11` `PB11` start-bit event wake in `< 100 ns`, `EXTI5` `PB5` enable wake in `< 1 µs`, `TIM1->RPTCR = 63` / `892.9 Hz`, `TIM1->BDTR.MOE = 0`, `ADC` `ADON = 0` `95.3%` of the time, and `13.95 Hz` `SPI1` polling). Live on all 5 K2 Plus drives at `18 °C` chamber ambient, Phase 1 cut steady-state `state=off` die temperatures by **`-3.0 °C` to `-5.4 °C`** (`X: 46.6 → 42.1 °C`, `Y: 49.3 → 44.8 °C`, `Z: 43.3 → 38.6 °C`, `Z1: 39.7 → 34.3 °C`, `E: 34.2 → 31.2 °C`, `~2.0–2.5 W` total continuous standby savings) with **`0` RS-485 errors / `0` retries** over `3,066` frames.
+
+Because the 5 motor boards sit inside sealed plastic endcaps fed from the `24 V` rail (linear-regulated down to `3.3 V`, so every `10 mA` at `3.3 V` dissipates `~0.24 W` on the tiny board), the remaining `~14–27 °C` idle rise above ambient comes from two sources:
+1. **`144 MHz` PLL + `72/144 MHz` AHB/APB peripheral clock trees** staying energized continuously during `WFE` Sleep (`~15–20 mA` @ `3.3 V` ≈ `~0.35–0.50 W` per drive),
+2. **External C30 PCB quiescent current** (`MT6826S` magnetic encoder, dual current-sense op-amps + `1.65 V` ref, RS-485 RX, gate-driver IC, and regulator quiescent draw).
+
+### Technical Plan (Phase 2 — Deep Clock-Scaled Standby)
+1. **Crystal-Accurate `144 MHz PLL → 12 MHz HSE` Downclock on Standby Entry (`k2foc-fw`):**
+   - After `boot_confirmed == true` and sustained `PB5 = HIGH` (`M84` / disabled) + quiet RS-485 bus (`> 250 ms` idle so active polling bursts stay at `144 MHz`):
+     - Switch `SYSCLK` cleanly from `PLL (144 MHz)` directly to **`HSE (12 MHz)`** (`RCC_CFGR0.SW = HSE`, `HPRE = DIV1`, `PPRE1 = DIV1`, `PPRE2 = DIV1`), wait `SWS == HSE`, then power down the PLL (`RCC_CTLR.PLLON = 0`) and reduce Flash wait states (`FLASH_ACTLR = 0`).
+     - **Why `12 MHz HSE` instead of `8 MHz HSI`:** `12 MHz` crystal gives `12,000,000 / 230,400 = 52.083` (`USART3->BRR = 0x0034`, **`0.16%` baud error** with crystal stability—vs `2.1%` + thermal RC drift on `8 MHz HSI`), AND keeps `HSE` oscillating so wake only needs `PLL` relock (`~100–200 µs`) instead of `2 ms` crystal startup!
+     - Re-scale `USART3->BRR = 0x0034` (`PCLK1 = 12 MHz`), `TIM1->PSC = 0` + `RPTCR` / `ATRLR` for `~1–4 ms` standby wakeup cadence, and gate unused `SPI1`/`ADC1`/`ADC2` APB2 peripheral clocks (`RCC_APB2PCENR`) except during the `13.95 Hz` telemetry burst.
+2. **Fast `~200 µs` Wakeup & Zero Missed Steps:**
+   - **On `PB5` falling edge (`EXTI5`):** immediately latch `TIM3->CNT` (`pending_step_anchor`), re-enable `RCC_CTLR.PLLON = 1`, wait `PLLRDY` (`~100–200 µs`—only `0–2` microsteps even at `200 mm/s`, fully captured by hardware `TIM3`!), restore `FLASH_ACTLR`, switch `SW = PLL (144 MHz)` + `PPRE1 = DIV2`, restore `USART3->BRR = 0x0139`, re-enable `ADC1`/`ADC2`/`SPI1` clocks + `ADON = 1` with `70 µs` warmup guard, and resume `28.571 kHz` FOC cleanly.
+   - **On RS-485 start bit (`EXTI11` `WFE` Event):** service single `0x08` / `0x0C` / `0x0F` / `0x13` queries directly at `12 MHz HSE` (no PLL relock needed!) so idle `k2busd` telemetry polls never wake the `144 MHz` PLL; only relock `144 MHz` on `PB5` enable or `0x05` / `0x0B` transitions.
+3. **Optional `STOP` Mode / Host-Coordinated Deep Sleep (Future):**
+   - For multi-hour unattended idle (`idle_timeout`), optionally coordinate via an RS-485 deep-sleep opcode or longer `k2busd` quiet interval to gate even more peripherals when no live telemetry is needed.
+
+### Expected Payoff & Safety Invariants
+- **Expected savings:** an additional **`~5–8 °C`** die-temperature drop (`~0.35–0.50 W` per drive, bringing total standby savings to `~4–5 W` across all 5 motors and `X`/`Y` idle temps into the mid-`30s °C`).
+- **Safety invariants:**
+  - Never downclock before `boot_confirmed == true` (45 s `BOOT_COMMS_DEADMAN_TICKS` auto-DFU stays exact).
+  - Never lose `USART3` framing during `144 MHz ↔ 12 MHz` clock switching (only switch when `USART3_STATR.TC == 1`, `RXNE == 0`, and `PB11 == HIGH` idle).
+  - Keep `IWDG` (independent `40 kHz` LSI domain) petted every `~18–50 ms` (`> 40×` margin below `2.0 s` timeout).
+  - Add full `RCC_CFGR0` `SWS` / `PLLON` / `USART3_BRR` baud-validation enforcement to `k2busd/tests/ch32_emu` so real compiled `023`/`022` binaries are verified end-to-end before flashing.
