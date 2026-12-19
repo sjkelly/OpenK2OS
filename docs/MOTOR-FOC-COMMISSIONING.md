@@ -304,8 +304,11 @@ When commissioning `k2foc-fw` directly inside an assembled K2 Plus without a cur
    # Cycle gpio140 (1 -> 4s -> 0 -> 1s) again while X/Y are still on stock firmware.
    ```
    Restart `k2host` within `45 s`, execute `MOTOR_INIT` / `MOTOR_ERR_DETAIL MOTOR=zz1` with `PB5 = HIGH` (verifying `0x0F`, `0x12`, `0x0C`, `0x13` `boot_confirmed=true`, `0x1e == 0.05 Ω`), and prove passive `0x0B 0x00` -> `k2busd dfu probe-023 --addr 0x83 --dfu-addr 0x85 --enter-boot --exit-to-app` before energizing.
-3. **Phase 2 Probation-Clamped Enable (`<= 4.5 V / <= 1.35 A`):** Run `MOTOR_INIT`, verify `MOTOR_FAULTS` = `ok`, `MOTOR_ERR_DETAIL MOTOR=zz1`, and `MOTOR_TELEMETRY MOTOR=zz1`, then jog `+2 mm` / `-2 mm` slowly (`F300` — checking that gravity-assisted downward Z move graduates probation cleanly with `error_code == 0`) while keeping a hand on emergency stop (`M112` / `PE12`), and confirm `probe=passed` in `MOTOR_ERR_DETAIL MOTOR=zz1`.
-4. Execute `G28 Z` (`PRTOUCH_HOME_Z`) and `Z_TILT_ADJUST`, verifying probe tap repeatability `< 2.5 µm` std-dev and `0` tracking faults.
+3. **Phase 2 Probation-Clamped Enable (`<= probation_vmax_v() / <= 1.35 A`):** Run `MOTOR_INIT`, verify `MOTOR_FAULTS` = `ok`, `MOTOR_ERR_DETAIL MOTOR=zz1`, and `MOTOR_TELEMETRY MOTOR=zz1`.
+   > [!WARNING]
+   > **Post-`M84` / Post-`gpio140` `-Z`-First Rule:** Cutting `PB5` (`M84`) or cycling `gpio140` lets the heavy K2 Plus bed passively back-drive down onto the bottom mechanical hard stop (`Z ≈ 350 mm`). Because `+Z` moves **downward** and `-Z` moves **upward**, **always jog `-Z` (up) first** (e.g., `G91` → `G1 Z-2 F300` → `G1 Z-20 F900`) or run `G28` after any power cut — never `+Z` first!
+   Jog `-2 mm` / `+2 mm` slowly (`F300`) while keeping emergency stop (`M112` / `PE12`) ready, confirm `probe=passed` in `MOTOR_ERR_DETAIL MOTOR=zz1`, `0xED == 0` (probation graduated), `0xEE >= 15` (`mA·rad`), and silent `zazen=on` settling (`< 1 µm`).
+4. Execute `G28` (`PRTOUCH_HOME_Z`) and `Z_TILT_ADJUST`, verifying probe tap repeatability `< 2.5 µm` std-dev, tilt span `< 0.015 mm`, and `0` tracking faults.
 
 ### Step 5.2 — Atomic CoreXY Pair (`X` `0x81` + `Y` `0x82` — `k2foc-023-axis.bin`)
 > [!WARNING]
@@ -330,6 +333,8 @@ When commissioning `k2foc-fw` directly inside an assembled K2 Plus without a cur
    M400
    FOC_TRACE_READ MOTOR=xy SAMPLES=512 OUT=foc_trace_xy_diag800.json
    ```
+   - **CoreXY `b0k` Inertia Feedforward Tuning (`0x74`):** Writing `controller_leso_param_b0k` (`0x74`) updates both `LESO` `b0 = (Ke / J_rotor) * b0k` and inertial acceleration feedforward `ffd_total_inertia_kg_m2 = J_rotor / b0k` in lockstep (e.g., `b0k ≈ 0.36` for `J_total ≈ 18.8e-6 kg·m²` reflected CoreXY gantry inertia).
+   - **Read-Only Bring-Up Diagnostics (`0xEC..0xFC`):** Use `k2busd ctl param read <motor> <id> --type uint16_t|int16_t` on `0xEC` (`flash_e0_off`: `0x00FE` for `0x024B`, `0x0112` for `0x0249`), `0xED` (`probation_active | (trip_reason << 8)`), `0xEE` (`probation_work_mA_rad`), `0xEF` (`r_loop_eff_mohm`), `0xF0..0xF7` (ADC cal), and `0xF8..0xFC` (shunt probe).
    - **Gates:**
      - `200–300 mm/s` printing moves: `rms_err_um < 10 µm` on both `X` and `Y`, A/B difference `< 1.5 µm`.
      - `800 mm/s` `45°` diagonal FWC travel: `fwc_samples > 0`, `peak_v_util_pct < 98%`, `rms_err_um < 85 µm`, `0` latched protection bits.

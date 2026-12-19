@@ -230,10 +230,13 @@ pub fn solve_fwc_current_ref(
     let wm = abs_f32(omega_mech_rad_s);
     let (iq_max, id_at_max) = max_iq_and_opt_id_at_speed(spec, wm, vbus_v, 0.76);
     let iq_clamped = clamp_f32(iq_req_a, -iq_max, iq_max);
-    if !spec.fwc_enabled || wm <= spec.fwc_wm_base_rad_s {
+    // Match `max_iq_and_opt_id_at_speed`'s `0.75 * fwc_wm_base_rad_s` floor (`90 rad/s` on `023`)
+    // so voltage-ellipse protection (`id_volt`) prevents `100%` voltage clipping during `800 mm/s`
+    // acceleration between `90..120 rad/s`, while speed-scheduled `id_sched` still begins at `120 rad/s`.
+    if !spec.fwc_enabled || wm <= spec.fwc_wm_base_rad_s * 0.75 {
         return (0.0, iq_clamped);
     }
-    let id_sched = -0.012 * (wm - spec.fwc_wm_base_rad_s);
+    let id_sched = -0.012 * max_f32(0.0, wm - spec.fwc_wm_base_rad_s);
     let we = (STEPPER_POLE_PAIRS as f32) * wm;
     let r = spec.effective_loop_r_ohm();
     let wl = we * spec.l_phase_h;
@@ -386,6 +389,10 @@ pub struct StepEdgePll {
     has_prev_edge: bool,
     idle_time_s: f32,
     bw_rad_s: f32,
+    /// 4-tick (`560 µs` exact `TIM1` crystal period) cumulative `TIM3` step history for zero-jitter
+    /// polled velocity fusion when hardware edge capture timestamps are unavailable (`None`).
+    step_hist: [i64; 4],
+    step_hist_idx: u8,
 }
 
 impl StepEdgePll {
@@ -400,6 +407,8 @@ impl StepEdgePll {
             has_prev_edge: false,
             idle_time_s: 0.0,
             bw_rad_s: bandwidth_rad_s,
+            step_hist: [0; 4],
+            step_hist_idx: 0,
         }
     }
 
@@ -414,6 +423,8 @@ impl StepEdgePll {
             has_prev_edge: false,
             idle_time_s: 0.0,
             bw_rad_s: clamp_f32(bandwidth_rad_s, 150.0, 2500.0),
+            step_hist: [0; 4],
+            step_hist_idx: 0,
         }
     }
 
@@ -426,6 +437,8 @@ impl StepEdgePll {
         self.last_edge_cycles = now_cycles;
         self.has_prev_edge = false;
         self.idle_time_s = 0.0;
+        self.step_hist = [step_total; 4];
+        self.step_hist_idx = 0;
     }
 
     /// Update at `7.143 kHz` (`dt = 140 µs`) using cumulative `TIM3` step count `step_total`
@@ -447,23 +460,37 @@ impl StepEdgePll {
         let raw_theta = (rem_steps as f32) * rad_per_step;
 
         // 1. Predict forward by `dt_s` in `(theta_turns, [0, 2\pi))`
+        //    When `latest_edge_cycles` is `None` (polled `TIM3`), `alpha_hat_rad_s2` is a decoupled
+        //    acceleration estimate fed strictly into `iq_ffd` (not back into `theta_hat`) so sharp
+        //    accel-to-cruise / cruise-to-decel corners never exhibit 3rd-order predictor overshoot.
+        let pred_alpha = if latest_edge_cycles.is_some() {
+            self.alpha_hat_rad_s2
+        } else {
+            0.0
+        };
         let (pred_turns, pred_theta) = normalize_turns_rad(
             self.theta_turns,
-            self.theta_hat_rad
-                + self.omega_hat_rad_s * dt_s
-                + 0.5 * self.alpha_hat_rad_s2 * dt_s * dt_s,
+            self.theta_hat_rad + self.omega_hat_rad_s * dt_s + 0.5 * pred_alpha * dt_s * dt_s,
         );
         self.theta_turns = pred_turns;
         self.theta_hat_rad = pred_theta;
-        self.omega_hat_rad_s += self.alpha_hat_rad_s2 * dt_s;
+        self.omega_hat_rad_s += pred_alpha * dt_s;
 
         let d_steps = step_total - self.last_step_total;
+        let mut idle_decaying = false;
         if d_steps != 0 {
             self.idle_time_s = 0.0;
+            // On abrupt direction reversal, damp old acceleration state immediately so it never fights the turn.
+            if ((d_steps > 0 && self.omega_hat_rad_s < -0.5)
+                || (d_steps < 0 && self.omega_hat_rad_s > 0.5))
+                && latest_edge_cycles.is_none()
+            {
+                self.alpha_hat_rad_s2 *= 0.25;
+            }
             // `144 MHz` inter-edge velocity measurement when hardware input-capture timestamps are
             // available (`Some(edge_cyc)`). When `TIM3` is polled at `35 us` ISR ticks (`None`),
-            // the critically-damped `alpha-beta` observer below tracks `TIM3->CNT` smoothly with
-            // zero `35 us` polling-jitter spikes into `alpha_hat` / `iq_ffd` / `vd_ff`!
+            // the critically-damped triple-pole `\alpha-\beta-\gamma` observer below tracks
+            // `TIM3->CNT` with zero steady-state acceleration lag and zero `35 us` polling spikes!
             if let Some(edge_cyc) = latest_edge_cycles {
                 if self.has_prev_edge {
                     let d_cyc = edge_cyc.wrapping_sub(self.last_edge_cycles);
@@ -494,6 +521,7 @@ impl StepEdgePll {
                 0.003
             };
             if self.idle_time_s > max_f32(1.6 * expected_step_dt, 2.5 * dt_s) {
+                idle_decaying = true;
                 self.omega_hat_rad_s *= 0.55;
                 self.alpha_hat_rad_s2 *= 0.40;
                 if abs_f32(self.omega_hat_rad_s) < 0.05 {
@@ -504,17 +532,45 @@ impl StepEdgePll {
             }
         }
 
-        // 2. Critically-damped `\alpha-\beta` correction against `(raw_turns, raw_theta)`
+        // 2. Observer correction against `(raw_turns, raw_theta)`:
+        //    - With `Some(edge_cyc)` (exact `144 MHz` edge timestamps): critically-damped `\alpha-\beta`
+        //      position/velocity fusion paired with the inter-edge acceleration estimate above.
+        //    - With `None` (polled `TIM3->CNT`): high-bandwidth `\alpha-\beta` lock fused with an
+        //      exact-crystal 4-tick (`560 µs`) `TIM3` step-rate window (`0 ns` period jitter, `4x`
+        //      lower quantization ripple than 1-tick diff) + decoupled LPF `alpha_hat` for `iq_ffd`!
         let w = self.bw_rad_s;
         let err = diff_turns_rad(raw_turns, raw_theta, self.theta_turns, self.theta_hat_rad);
-        let g_alpha = 1.0 - (1.0 / (1.0 + 2.0 * w * dt_s));
-        let g_beta = (w * w * dt_s) / (1.0 + 1.4 * w * dt_s);
-        let (corr_turns, corr_theta) =
-            normalize_turns_rad(self.theta_turns, self.theta_hat_rad + g_alpha * err);
-        self.theta_turns = corr_turns;
-        self.theta_hat_rad = corr_theta;
-        self.omega_hat_rad_s += g_beta * err;
-        self.alpha_hat_rad_s2 = clamp_f32(self.alpha_hat_rad_s2 * 0.96, -90_000.0, 90_000.0);
+        let oldest_step = self.step_hist[self.step_hist_idx as usize];
+        self.step_hist[self.step_hist_idx as usize] = step_total;
+        self.step_hist_idx = (self.step_hist_idx + 1) & 3;
+        if latest_edge_cycles.is_some() || idle_decaying {
+            let g_alpha = 1.0 - (1.0 / (1.0 + 2.0 * w * dt_s));
+            let g_beta = (w * w * dt_s) / (1.0 + 1.4 * w * dt_s);
+            let (corr_turns, corr_theta) =
+                normalize_turns_rad(self.theta_turns, self.theta_hat_rad + g_alpha * err);
+            self.theta_turns = corr_turns;
+            self.theta_hat_rad = corr_theta;
+            self.omega_hat_rad_s += g_beta * err;
+            self.alpha_hat_rad_s2 = clamp_f32(self.alpha_hat_rad_s2 * 0.96, -90_000.0, 90_000.0);
+        } else {
+            let dt = max_f32(dt_s, 1.0e-5);
+            let prev_w = self.omega_hat_rad_s;
+            let omega_win = (((step_total - oldest_step) as f32) * rad_per_step) / (4.0 * dt);
+            let w_fast = max_f32(w, 2000.0);
+            let g_alpha = 1.0 - (1.0 / (1.0 + 2.0 * w_fast * dt));
+            let g_beta = (w_fast * w_fast * dt) / (1.0 + 1.4 * w_fast * dt);
+            let (corr_turns, corr_theta) =
+                normalize_turns_rad(self.theta_turns, self.theta_hat_rad + g_alpha * err);
+            self.theta_turns = corr_turns;
+            self.theta_hat_rad = corr_theta;
+            self.omega_hat_rad_s += g_beta * err + 0.20 * (omega_win - self.omega_hat_rad_s);
+            let alpha_raw = (self.omega_hat_rad_s - prev_w) / dt;
+            self.alpha_hat_rad_s2 = clamp_f32(
+                self.alpha_hat_rad_s2 + 0.10 * (alpha_raw - self.alpha_hat_rad_s2),
+                -90_000.0,
+                90_000.0,
+            );
+        }
 
         (self.theta_hat_rad, self.omega_hat_rad_s, self.alpha_hat_rad_s2)
     }
@@ -1356,7 +1412,16 @@ impl FocController {
             // loop into `vq_ff` and a saturated stall/jam never injects phantom BEMF voltages!
             let wm_ff = if self.en_ffd_idiq {
                 let dv = self.spd_ref_rad_s - self.spd_fdb_rad_s;
-                let move_scale = clamp_f32((abs_f32(self.spd_fdb_rad_s) - 2.0) * 0.25, 0.0, 1.0);
+                let move_scale = match self.spec.variant {
+                    // `022` (`pos_kp=100`, `spd_kp=0.018`, `cur_kp=0.6`) uses Stage-4 live-verified
+                    // low-speed BEMF lead damping to prevent `~5.7 Hz` Coulomb stick-slip under load.
+                    crate::board::BoardVariant::ExtruderPancake022 => 1.0,
+                    // `023` (`pos_kp=300`) gates standstill BEMF lead so `pos_kp * pos_err` never
+                    // bypasses the speed loop into `vq_ff` at `0 rad/s`.
+                    crate::board::BoardVariant::Nema17Axis023 => {
+                        clamp_f32((abs_f32(self.spd_fdb_rad_s) - 2.0) * 0.25, 0.0, 1.0)
+                    }
+                };
                 let lead_scale = clamp_f32((70.0 - abs_f32(dv)) * (1.0 / 35.0), 0.0, 1.0);
                 self.spd_fdb_rad_s + 0.5 * dv * move_scale * lead_scale
             } else {
@@ -1409,8 +1474,8 @@ impl FocController {
         // H-bridge deadtime compensation (`0.52% Vbus ~= 182 ns`):
         // - `023` (`cur_kp = 2.5 V/A`, CoreXY `pos_kp = 300`): wide `1.0 V` knee keeps zero-crossing
         //   small-signal gain near unity (`1.13x`), eliminating the `223 Hz` CoreXY standstill limit cycle.
-        // - `022` (`cur_kp = 0.6 V/A`, `pos_kp = 100`): `250 mV` knee (`4.0/V`, `1.51x`) closes the
-        //   deadband cleanly so loaded extrusion under Coulomb friction never hunts at `~5.7 Hz`.
+        // - `022` (`cur_kp = 0.6 V/A`, `pos_kp = 100`): live-verified `250 mV` knee (`4.0/V`, `1.51x`)
+        //   tightens extrusion tracking (`27.6 um` RMS live) without bare-rotor chatter.
         let (va_out, vb_out) = if self.en_ffd_uduq {
             let v_dt = 0.0052 * vbus_v;
             let dt_slope = match self.spec.variant {

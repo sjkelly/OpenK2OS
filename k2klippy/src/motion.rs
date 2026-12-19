@@ -26,7 +26,8 @@ use k2chelper::{
     itersolve_is_active_axis, itersolve_set_position, itersolve_set_trapq, stepcompress_extract_old,
     stepcompress_fill, stepcompress_find_past_position, stepcompress_reset,
     stepcompress_set_invert_sdir, stepcompress_set_last_position, steppersync_alloc_syncemitter,
-    steppersync_set_time, steppersync_setup_movequeue, steppersyncmgr_alloc,
+    steppersync_get_command_queue, steppersync_set_time, steppersync_setup_movequeue,
+    steppersyncmgr_alloc,
     steppersyncmgr_alloc_steppersync, steppersyncmgr_free, steppersyncmgr_gen_steps,
     syncemitter_get_stepcompress, syncemitter_queue_msg, syncemitter_set_stepper_kinematics,
     trapq_alloc, trapq_append, trapq_append_segs, trapq_finalize_moves, trapq_free,
@@ -394,6 +395,7 @@ pub struct McuStepper {
     pub kin_spec: StepperKinSpec,
     pub mcu_position_offset: f64,
     syncemitter: *mut SyncEmitter,
+    steppersync: *mut StepperSync,
     stepcompress: *mut StepCompress,
     base_sk: *mut StepperKinematics,
     shaper_sk: *mut StepperKinematics,
@@ -552,6 +554,7 @@ impl McuStepper {
             kin_spec,
             mcu_position_offset: 0.0,
             syncemitter: se,
+            steppersync: ss,
             stepcompress: sc,
             base_sk,
             shaper_sk,
@@ -787,10 +790,13 @@ impl McuStepper {
             return Ok(self.get_mcu_position());
         }
         let cmd = format!("stepper_get_position oid={}", self.oid);
-        let resp = self.mcu.serial.send_with_response(
+        let ss_cq = unsafe { steppersync_get_command_queue(self.steppersync) };
+        let cq = if ss_cq.is_null() { None } else { Some(ss_cq) };
+        let resp = self.mcu.serial.send_with_response_cq(
             &cmd,
             "stepper_position",
             Some(self.oid),
+            cq,
             self.mcu.command_timeout,
         )?;
         let mut last_pos = resp.msg.get_i32("pos").unwrap_or(0) as i64;
@@ -2635,6 +2641,31 @@ impl Toolhead {
         }
         self.need_flush_time = self.last_flush_time;
         self.need_step_gen_time = self.last_step_gen_time;
+    }
+
+    /// Clear any latched `SF_NEED_RESET`, reset `stepcompress` clock/dir state, and serialize
+    /// `stepper_get_position` on `StepperSync`'s `CommandQueue` for every Z stepper right after
+    /// `query_z_align` finishes driving Z GPIO pins directly outside `stepper.c`.
+    pub fn resync_z_steppers_after_z_align(&mut self) -> Result<(), McuError> {
+        let mut any_z = false;
+        for st in &mut self.steppers {
+            if st.is_active_axis(b'z') {
+                st.reset_step_clock_after_homing()?;
+                any_z = true;
+            }
+        }
+        if !any_z {
+            return Ok(());
+        }
+        let flush_t = self.last_flush_time;
+        let sg_t = self.last_step_gen_time;
+        self.advance_flush_time(flush_t, sg_t)?;
+        for st in &mut self.steppers {
+            if st.is_active_axis(b'z') {
+                let _ = st.query_and_sync_mcu_position()?;
+            }
+        }
+        Ok(())
     }
 
     /// Execute `G10` / `G11` firmware retraction directly on the active extruder.

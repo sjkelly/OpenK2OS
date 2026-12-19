@@ -3759,6 +3759,40 @@ fn wave5_large_gcode_bounded_streaming_and_smart_warm_z_homing() {
         "expected drift fallback warning in {drift_msgs:?}"
     );
 
+    // 5) Injected warm-tap `No trigger` miss (e.g. post-idle bed sag > 4 mm) -> must automatically
+    //    fall back to `KZ_ALIGN_BOTTOM` (with Z-stepper resync), cold `PRTOUCH_HOME_Z`,
+    //    `Z_TILT_ADJUST`, and final `PRTOUCH_HOME_Z` without wedging `stepper_z` / `stepper_z1`!
+    {
+        let mut seq = fake_mcu.telemetry.endstop_trigger_steps_seq.lock().unwrap();
+        // Warm tap exceeds the 4 mm warm search window (`100_000` steps >> `1_600` steps) -> `No trigger`,
+        // then fallback runs cold tap (`800`), Z_TILT_ADJUST (`800, 800`), and final tap (`800`).
+        seq.extend([100_000, 800, 800, 800, 800]);
+    }
+    let (miss_resp, miss_msgs) = client.call(
+        "gcode/script",
+        json!({"script": "SMART_HOME_Z PROBE_SPEED=25 LIFT_SPEED=50"}),
+    );
+    assert_eq!(
+        miss_resp["result"],
+        json!({}),
+        "warm-tap-miss fallback SMART_HOME_Z failed: {miss_resp}"
+    );
+    assert_eq!(
+        fake_mcu
+            .telemetry
+            .query_z_align_count
+            .load(Ordering::Acquire),
+        3,
+        "warm tap miss must trigger automatic KZ_ALIGN_BOTTOM + Z_TILT_ADJUST fallback"
+    );
+    assert!(
+        miss_msgs
+            .iter()
+            .any(|m| m.to_string().contains("warm tap missed")
+                && m.to_string().contains("falling back")),
+        "expected warm-tap-miss fallback warning in {miss_msgs:?}"
+    );
+
     // =========================================================================
     // Part B: Bounded-Memory `O(1)` Streaming of Large G-Code Files (`> 2.2 MiB` / 30,000+ lines)
     // =========================================================================

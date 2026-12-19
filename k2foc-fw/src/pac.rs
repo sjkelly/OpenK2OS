@@ -1455,7 +1455,18 @@ mod tests {
         io.usart3_tc_fail = true;
         assert!(!io.usart3_wait_tc());
         assert_eq!(io.read_u32(FACTORY_IDENTITY_FLASH_ADDR), u32::MAX);
+        assert_eq!(io.read_u32(FACTORY_PARAM_FLASH_ADDR), u32::MAX);
         assert_eq!(io.read_u16(BOOTLOADER_MAGIC_SRAM_ADDR), 0x5B25);
         assert_eq!(io.read_u8(FACTORY_PARAM_FLASH_ADDR), 0xFF);
+        // Exercise regular SWSTART (`EOC`) on ADC1/ADC2 and direct ADC2 `JSWSTART` (`JEOC`)
+        io.adc_jeoc_timeout = false;
+        io.write_u32(ADC1_BASE + ADC_CTLR2_OFF, ADC_CTLR2_ADON | ADC_CTLR2_SWSTART);
+        assert_ne!(io.read_u32(ADC1_BASE + ADC_STATR_OFF) & ADC_STATR_EOC, 0);
+        io.write_u32(
+            ADC2_BASE + ADC_CTLR2_OFF,
+            ADC_CTLR2_ADON | ADC_CTLR2_SWSTART | ADC_CTLR2_JSWSTART,
+        );
+        assert_ne!(io.read_u32(ADC2_BASE + ADC_STATR_OFF) & ADC_STATR_EOC, 0);
+        assert_ne!(io.read_u32(ADC2_BASE + ADC_STATR_OFF) & ADC_STATR_JEOC, 0);
     }
 }

@@ -8,7 +8,9 @@ use crate::board::{
     BoardSpec, INNER_LOOP_DT_S, MCU_SYSCLK_HZ, STEPPER_POLE_PAIRS, STEP_PULSES_PER_REV,
     TIM1_PWM_ARR,
 };
-use crate::foc::{duties_4pwm_to_phase_voltages_with_deadtime, FocController};
+use crate::foc::{
+    duties_4pwm_to_phase_voltages_with_deadtime, FocController, NEUTRAL_DUTIES_4PWM,
+};
 use crate::math::{clamp_f32, sin_cos_f32};
 
 /// Physical 2-phase `50`-pole-pair hybrid stepper + dual H-bridge + `12-bit` dual-ADC + `15-bit`
@@ -188,13 +190,16 @@ impl StepperPlantTwin {
 }
 
 /// Deterministic `STEP`/`DIR` hardware pulse generator (`144 MHz` edge timestamps -> `TIM3` counter)
-/// driving a paired `(FocController, StepperPlantTwin)` closed-loop servo node at `28.571 kHz`.
+/// driving a paired `(FocController, StepperPlantTwin)` closed-loop servo node at `28.571 kHz`,
+/// including `TIM1` 1-tick `OCxPE` shadow-register preload latency matching real `CH32V303` silicon.
 pub struct SilServoAxis {
     pub ctrl: FocController,
     pub plant: StepperPlantTwin,
     pub step_total: i64,
     pub latest_edge_cycles: Option<u32>,
     pub mcu_cycles_32: u32,
+    pub latched_ccr_duties: [u16; 4],
+    pub latched_bridge_enabled: bool,
     substep_accum: f32,
 }
 
@@ -218,6 +223,8 @@ impl SilServoAxis {
             step_total: 0,
             latest_edge_cycles: None,
             mcu_cycles_32: 1_000,
+            latched_ccr_duties: NEUTRAL_DUTIES_4PWM,
+            latched_bridge_enabled: false,
             substep_accum: 0.0,
         }
     }
@@ -255,10 +262,16 @@ impl SilServoAxis {
 
     /// Execute one `35.0 µs` (`28.571 kHz`) tick when `self.step_total` and `self.latest_edge_cycles`
     /// have already been driven externally (e.g. directly from `k2chelper` `stepcompress` `queue_step` pulses!).
+    ///
+    /// Applies the previously latched `TIM1` shadow-register CCR duties across the current `35 µs`
+    /// period *before* sampling sensors and latching the next tick's duties (modeling `TIM1` `OCxPE = 1`
+    /// `1.5 * INNER_LOOP_DT_S` hardware PWM latency identically to `SimFocHardwareRig` and `CH32V303`).
     pub fn tick_28k57_explicit_steps(&mut self, pb5_en_low: bool) {
+        self.plant
+            .advance_pwm_period(self.latched_ccr_duties, self.latched_bridge_enabled);
         let (enc_15b, ia_meas, ib_meas_raw, adc_sat, _, _) =
             self.plant.sample_sensors_with_raw(&self.ctrl.spec);
-        let duties = self.ctrl.step_28k57_with_adc_sat(
+        let next_duties = self.ctrl.step_28k57_with_adc_sat(
             pb5_en_low,
             enc_15b,
             ia_meas,
@@ -269,8 +282,8 @@ impl SilServoAxis {
             self.step_total,
             self.latest_edge_cycles,
         );
-        self.plant
-            .advance_pwm_period(duties, self.ctrl.pb9_bridge_enabled);
+        self.latched_ccr_duties = next_duties;
+        self.latched_bridge_enabled = self.ctrl.pb9_bridge_enabled;
     }
 
     /// True mechanical tracking error (`\theta_{ideal\_cmd} - \theta_{plant}`) in micrometres on pulley.
@@ -698,5 +711,112 @@ mod tests {
         assert!(x.ctrl.zazen_active, "CoreXY X failed to settle into zazen (spd={peak_spd_post:.3} err={peak_err_um:.2}um)");
         assert!(peak_spd_post < 1.0, "CoreXY X standstill oscillation spd={peak_spd_post:.3} rad/s");
         assert!(peak_err_um < 5.0, "CoreXY X standstill error={peak_err_um:.2} um");
+    }
+
+    #[test]
+    fn polled_tim3_window_observer_and_b0k_inertia_tighten_250_and_800_sprints() {
+        // Exercises the exact CH32V303 hardware path (`latest_edge_cycles = None`, `TIM1` 1-tick
+        // `OCxPE` preload, `b0k`-matched CoreXY gantry inertia `J_total = 18.8e-6 kg*m^2`) across
+        // both `250 mm/s @ 10k` printing (plus worst-case non-integer step-beat cruise ripple) and
+        // `800 mm/s` (`1,131 mm/s` belt) FWC diagonal sprints!
+        let run_polled_sprint = |v_rad_s: f32, a_rad_s2: f32, cruise_s: f32| -> (f32, f32, usize, u32) {
+            let load_j = 12.0e-6;
+            let mut ax = SilServoAxis::new(BoardSpec::NEMA17_AXIS_023, 1.12, false, load_j);
+            let b0k = ax.ctrl.spec.rotor_inertia_kg_m2 / (ax.ctrl.spec.rotor_inertia_kg_m2 + load_j);
+            ax.ctrl.leso.b0_rad_s2_per_a *= b0k;
+            ax.ctrl.ffd_total_inertia_kg_m2 = ax.ctrl.spec.rotor_inertia_kg_m2 / b0k;
+
+            for _ in 0..150 {
+                ax.latest_edge_cycles = None;
+                ax.tick_28k57_explicit_steps(true);
+            }
+            let t_ramp = v_rad_s / a_rad_s2;
+            let total_s = 2.0 * t_ramp + cruise_s + 0.040;
+            let total_ticks = (total_s / INNER_LOOP_DT_S) as usize;
+            let steps_per_rad = (STEP_PULSES_PER_REV as f32) / TAU;
+            let mut accum = 0.0_f32;
+            let mut sq_sum = 0.0_f64;
+            let mut peak_um = 0.0_f32;
+            let mut fwc_ticks = 0usize;
+            for k in 0..total_ticks {
+                let t = (k as f32) * INNER_LOOP_DT_S;
+                let w_cmd = if t < t_ramp {
+                    a_rad_s2 * t
+                } else if t < t_ramp + cruise_s {
+                    v_rad_s
+                } else if t < 2.0 * t_ramp + cruise_s {
+                    v_rad_s - a_rad_s2 * (t - t_ramp - cruise_s)
+                } else {
+                    0.0
+                };
+                accum += w_cmd * INNER_LOOP_DT_S * steps_per_rad;
+                while accum >= 1.0 {
+                    accum -= 1.0;
+                    ax.step_total += 1;
+                }
+                while accum <= -1.0 {
+                    accum += 1.0;
+                    ax.step_total -= 1;
+                }
+                ax.latest_edge_cycles = None;
+                ax.tick_28k57_explicit_steps(true);
+                let e_um = ax.tracking_error_um();
+                sq_sum += (e_um as f64) * (e_um as f64);
+                peak_um = max_f32(peak_um, abs_f32(e_um));
+                if ax.ctrl.id_ref_a < -0.02 {
+                    fwc_ticks += 1;
+                }
+            }
+            let rms_um = (sq_sum / (total_ticks as f64)).sqrt() as f32;
+            (rms_um, peak_um, fwc_ticks, ax.ctrl.error_bits)
+        };
+
+        // 1. `250 mm/s @ 10,000 mm/s^2` (`39.27 rad/s @ 1,571 rad/s^2`): `< 32 µm` RMS!
+        let (rms_250, peak_250, _, err_250) = run_polled_sprint(39.27, 1571.0, 0.045);
+        assert_eq!(err_250, 0);
+        assert!(
+            rms_250 < 32.0 && peak_250 < 95.0,
+            "250 mm/s polled 4-tick window + b0k inertia tracking regressed: rms={rms_250:.2}um peak={peak_250:.2}um"
+        );
+
+        // 2. `800 mm/s` `45°` diagonal (`1,131 mm/s` belt = `177.7 rad/s`, `3,500 rad/s^2`): `< 95 µm` RMS + FWC active!
+        let (rms_800, peak_800, fwc_800, err_800) = run_polled_sprint(177.7, 3500.0, 0.055);
+        assert_eq!(err_800, 0);
+        assert!(fwc_800 > 500, "expected active negative-id FWC at 177.7 rad/s, got {fwc_800}");
+        assert!(
+            rms_800 < 95.0 && peak_800 < 210.0,
+            "800 mm/s diagonal polled 4-tick window + FWC tracking regressed: rms={rms_800:.2}um peak={peak_800:.2}um"
+        );
+
+        // 3. Guard against `1,428.6 Hz` quantization hammer at `250 mm/s` (`2.80 steps/tick`)
+        let load_j = 12.0e-6;
+        let mut ax = SilServoAxis::new(BoardSpec::NEMA17_AXIS_023, 1.12, false, load_j);
+        let b0k = ax.ctrl.spec.rotor_inertia_kg_m2 / (ax.ctrl.spec.rotor_inertia_kg_m2 + load_j);
+        ax.ctrl.leso.b0_rad_s2_per_a *= b0k;
+        ax.ctrl.ffd_total_inertia_kg_m2 = ax.ctrl.spec.rotor_inertia_kg_m2 / b0k;
+        for _ in 0..150 {
+            ax.latest_edge_cycles = None;
+            ax.tick_28k57_explicit_steps(true);
+        }
+        let spr = (STEP_PULSES_PER_REV as f32) / TAU;
+        let mut acc = 0.0_f32;
+        let (mut vmin, mut vmax) = (1.0_f32, 0.0_f32);
+        for k in 0..2500 {
+            let t = (k as f32) * INNER_LOOP_DT_S;
+            let wc = if t < 0.025 { 1571.0 * t } else { 39.27 };
+            acc += wc * INNER_LOOP_DT_S * spr;
+            while acc >= 1.0 {
+                acc -= 1.0;
+                ax.step_total += 1;
+            }
+            ax.latest_edge_cycles = None;
+            ax.tick_28k57_explicit_steps(true);
+            if k >= 1600 {
+                vmin = vmin.min(ax.ctrl.v_utilization);
+                vmax = vmax.max(ax.ctrl.v_utilization);
+            }
+        }
+        let dv_pct = (vmax - vmin) * 100.0;
+        assert!(dv_pct < 6.0, "250 mm/s cruise voltage ripple too high: {dv_pct:.2}%");
     }
 }

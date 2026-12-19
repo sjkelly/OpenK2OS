@@ -1993,9 +1993,24 @@ impl K2MotorBus {
         payload: &[u8],
         timeout_ms: u32,
     ) -> Result<(Vec<u8>, Vec<u8>), String> {
+        self.e_xfer_opts(transport, addr, payload, timeout_ms, true)
+    }
+
+    /// Transfer a single `0xF7` frame across `nozzle_mcu`'s `transparent_send` bridge, optionally
+    /// skipping the `2 ms` pre-drain RPC for fast in-print single-frame telemetry/fault reads.
+    fn e_xfer_opts(
+        &mut self,
+        transport: &mut dyn MotorBusTransport,
+        addr: u8,
+        payload: &[u8],
+        timeout_ms: u32,
+        pre_drain: bool,
+    ) -> Result<(Vec<u8>, Vec<u8>), String> {
         bus_proto::validate_motor_tx_safety(addr, payload)?;
         let frame = bus_proto::build_frame(addr, payload)?;
-        let _ = transport.e_transparent_send(&[], 2);
+        if pre_drain {
+            let _ = transport.e_transparent_send(&[], 2);
+        }
         let mut data = transport.e_transparent_send(&frame, timeout_ms)?;
         let expected_func = bus_proto::request_func(addr, payload);
         if bus_proto::find_reply(&data, addr, expected_func, None)
@@ -2031,17 +2046,22 @@ impl K2MotorBus {
             if !transport.has_e_bridge() {
                 return Ok((None, Vec::new()));
             }
-            let attempts = if bus_proto::is_read_request(addr, payload) {
-                2
-            } else {
-                1
-            };
-            // Match `k2_motor_bus.py:1050,1515`: `e_xfer` always uses a 50ms timeout.
-            let timeout_ms: u32 = 50;
+            let is_read = bus_proto::is_read_request(addr, payload);
+            let is_fast_poll = is_read && matches!(func, Some(FUNC_GET) | Some(0x0C));
+            let attempts = if is_read { 2 } else { 1 };
             let mut last_raw = Vec::new();
             let mut found = None;
-            for _ in 0..attempts {
-                let (_, r) = self.e_xfer(transport, addr, payload, timeout_ms)?;
+            for attempt in 0..attempts {
+                // Fast in-print telemetry/fault reads (`0x08`/`0x0C`) use a 12 ms window on
+                // attempt 1 (< 25 ms `nozzle_mcu` serial RTO, vs ~0.65-3 ms motor turnaround)
+                // without an extra pre-drain RPC so `nozzle_mcu` never stalls into `Stepper too
+                // far in past`; retries and wake/write commands use the full 50 ms window.
+                let (timeout_ms, pre_drain) = if is_fast_poll && attempt == 0 {
+                    (12u32, false)
+                } else {
+                    (50u32, true)
+                };
+                let (_, r) = self.e_xfer_opts(transport, addr, payload, timeout_ms, pre_drain)?;
                 let (f, _, _) = bus_proto::find_reply(&r, addr, func, None);
                 last_raw = r;
                 if f.is_some() {
@@ -17069,6 +17089,8 @@ mod tests {
         e_addr: u8,
         has_e: bool,
         last_e_timeout_ms: Option<u32>,
+        e_calls: Vec<(usize, u32)>,
+        drop_e_replies_remaining: usize,
         monitor_configs: Vec<Value>,
         monitor_snapshot: Option<Value>,
         wake_pins: FxHashMap<(String, String), u8>,
@@ -17119,6 +17141,8 @@ mod tests {
                 e_addr: 0x85,
                 has_e: true,
                 last_e_timeout_ms: None,
+                e_calls: Vec::new(),
+                drop_e_replies_remaining: 0,
                 monitor_configs: Vec::new(),
                 monitor_snapshot: None,
                 wake_pins,
@@ -17503,8 +17527,13 @@ mod tests {
             write: &[u8],
             timeout_ms: u32,
         ) -> Result<Vec<u8>, String> {
+            self.e_calls.push((write.len(), timeout_ms));
             if !write.is_empty() {
                 self.last_e_timeout_ms = Some(timeout_ms);
+            }
+            if self.drop_e_replies_remaining > 0 {
+                self.drop_e_replies_remaining -= 1;
+                return Ok(Vec::new());
             }
             if write.is_empty() {
                 let addr = self.e_addr;
@@ -19062,6 +19091,52 @@ mod tests {
             .infos
             .iter()
             .any(|i| i.contains("0x85 (as expected)")));
+    }
+
+    #[test]
+    fn extruder_fast_poll_uses_12ms_without_predrain_and_falls_back_to_50ms() {
+        let mut tr = MockTransport::new();
+        let mut bus = K2MotorBus::new(K2MotorBusConfig::default());
+
+        // 1. Fast `FUNC_GET` telemetry read on `"e"` uses a single 12 ms RPC with no pre-drain.
+        tr.e_calls.clear();
+        let iq = bus.read_value(&mut tr, "e", GET_IQ).unwrap();
+        assert!(iq.is_some());
+        assert_eq!(tr.e_calls.len(), 1, "fast GET must not issue pre-drain RPC");
+        assert!(tr.e_calls[0].0 > 0);
+        assert_eq!(tr.e_calls[0].1, 12);
+
+        // 2. Fast `0x0C 0x0B` protection fault poll on `"e"` also uses 12 ms with no pre-drain.
+        tr.e_calls.clear();
+        let (frame, _) = bus
+            .motor_request(&mut tr, "e", &STATUS_PAYLOAD, None, 0.2)
+            .unwrap();
+        assert!(frame.is_some());
+        assert_eq!(tr.e_calls.len(), 1);
+        assert!(tr.e_calls[0].0 > 0);
+        assert_eq!(tr.e_calls[0].1, 12);
+
+        // 3. When attempt 1 drops its reply (send + follow-up read empty), attempt 2 retries with
+        //    the 2 ms pre-drain + 50 ms window and succeeds.
+        tr.e_calls.clear();
+        tr.drop_e_replies_remaining = 2;
+        let iq_retry = bus.read_value(&mut tr, "e", GET_IQ).unwrap();
+        assert!(iq_retry.is_some());
+        assert_eq!(tr.e_calls.len(), 4, "calls={:?}", tr.e_calls);
+        assert_eq!(tr.e_calls[0].1, 12);
+        assert_eq!(tr.e_calls[1], (0, 12));
+        assert_eq!(tr.e_calls[2], (0, 2)); // retry pre-drain
+        assert!(tr.e_calls[3].0 > 0 && tr.e_calls[3].1 == 50);
+
+        // 4. Non-fast `FUNC_SYS_PARAM` read still uses pre-drain + 50 ms on attempt 1.
+        tr.e_calls.clear();
+        let (param_frame, _) = bus
+            .motor_request(&mut tr, "e", &build_sys_param_read(0x46), None, 0.2)
+            .unwrap();
+        assert!(param_frame.is_some());
+        assert_eq!(tr.e_calls.len(), 2);
+        assert_eq!(tr.e_calls[0], (0, 2));
+        assert!(tr.e_calls[1].0 > 0 && tr.e_calls[1].1 == 50);
     }
 
     #[test]

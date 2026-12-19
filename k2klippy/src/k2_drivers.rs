@@ -6172,7 +6172,12 @@ impl ExtrusionHealthMonitor {
                 let ef0 = (self.force_k_counts * q_pow).max(3.0 * self.noise_counts);
                 let prev_rem = self.layer_squeeze_adapt_remaining;
                 self.layer_squeeze_adapt_remaining -= 1;
-                let motor_ok = foc_iq_opt.map_or(true, |iq| iq.abs() < 0.60);
+                // `0.8 mm` nozzles on solid bottom layers normally draw ~0.60-0.75 A; keep the
+                // squeeze-adapt gate below genuine partial-clog / tangle currents (>= 0.90 A) and
+                // never adapt away an already-escalating clog (`clog_streak > 0` or derated).
+                let motor_ok = self.clog_streak == 0
+                    && !self.derated_this_print
+                    && foc_iq_opt.map_or(true, |iq| iq.abs() < 0.90);
                 if nf > 2.2 * ef0 && motor_ok && q_pow > 0.5 {
                     let obs_k = nf / q_pow;
                     self.force_k_counts = if prev_rem == 4 {
@@ -9298,8 +9303,8 @@ mod tests {
         mon.seed_from_stage1(&s1, Some((0.044, 19.2, -0.36)));
         mon.on_print_state(true);
 
-        // In-print 0.32mm layer squeeze-film force is ~13,500 * Q^0.78 (~70,000 counts at Q=8.2)
-        // while extruder FOC motor current remains normal (`|iq| = 0.38 A < 0.60 A`).
+        // In-print 0.32mm / 0.8mm nozzle layer squeeze-film force is ~13,500 * Q^0.78 while
+        // healthy extruder FOC current on solid bottom layers can reach ~0.68 A (< 0.90 A).
         let q = 8.2_f64;
         let k_layer = 13_500.0_f64;
         let f_layer = k_layer * q.powf(0.78);
@@ -9309,7 +9314,7 @@ mod tests {
                 q,
                 q,
                 Some(-3_170_618.0 - f_layer),
-                Some(-0.38),
+                Some(-0.68),
             );
             assert_eq!(dec, ExtrusionHealthDecision::Healthy, "unexpected trip at t={t}: {dec:?}");
         }
@@ -9317,13 +9322,37 @@ mod tests {
         assert!(!mon.derated_this_print);
         assert!((mon.force_k_counts - k_layer).abs() / k_layer < 0.12);
 
-        // Once adapted, a genuine in-print partial clog (`2.0x` layer baseline + elevated `iq = 0.72 A`) still auto-derates!
-        let _ = mon.evaluate_observation(22.0, q, q, Some(-3_170_618.0 - 2.0 * f_layer), Some(-0.72));
+        // Once adapted, a genuine in-print partial clog (`2.0x` layer baseline + elevated `iq = 0.95 A`) still auto-derates!
+        let _ = mon.evaluate_observation(22.0, q, q, Some(-3_170_618.0 - 2.0 * f_layer), Some(-0.95));
         let d_clog =
-            mon.evaluate_observation(24.0, q, q, Some(-3_170_618.0 - 2.0 * f_layer), Some(-0.74));
+            mon.evaluate_observation(24.0, q, q, Some(-3_170_618.0 - 2.0 * f_layer), Some(-0.98));
         assert!(
             matches!(d_clog, ExtrusionHealthDecision::DerateMaxFlow { .. }),
             "expected DerateMaxFlow on genuine in-print clog after layer-squeeze adaptation, got {d_clog:?}"
+        );
+
+        // Conversely, if a genuine clog (`|iq| = 0.96 A >= 0.90 A`) hits during the initial
+        // squeeze-adapt window itself, `motor_ok` stays false so it refuses to adapt away the clog.
+        let mut mon_clog = ExtrusionHealthMonitor::new(ExtrusionHealthConfig::default());
+        mon_clog.seed_from_stage1(&s1, Some((0.044, 19.2, -0.36)));
+        mon_clog.on_print_state(true);
+        let _ = mon_clog.evaluate_observation(
+            10.0,
+            q,
+            q,
+            Some(-3_170_618.0 - f_layer),
+            Some(-0.96),
+        );
+        let d_early = mon_clog.evaluate_observation(
+            12.0,
+            q,
+            q,
+            Some(-3_170_618.0 - f_layer),
+            Some(-0.98),
+        );
+        assert!(
+            matches!(d_early, ExtrusionHealthDecision::DerateMaxFlow { .. }),
+            "expected high-current (>=0.90A) clog during squeeze-adapt window to derate, got {d_early:?}"
         );
     }
 

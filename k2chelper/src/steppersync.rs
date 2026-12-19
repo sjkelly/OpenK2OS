@@ -324,6 +324,17 @@ pub unsafe extern "C" fn steppersync_setup_movequeue(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn steppersync_get_command_queue(
+    ss: *mut StepperSync,
+) -> *mut CommandQueue {
+    if ss.is_null() {
+        core::ptr::null_mut()
+    } else {
+        (*ss).cq
+    }
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn steppersync_set_time(
     ss: *mut StepperSync,
     time_offset: f64,
@@ -481,7 +492,10 @@ mod tests {
 
             let ssm = steppersyncmgr_alloc();
             let ss = steppersyncmgr_alloc_steppersync(ssm);
+            assert!(steppersync_get_command_queue(core::ptr::null_mut()).is_null());
+            assert!(steppersync_get_command_queue(ss).is_null());
             steppersync_setup_movequeue(ss, sq, 3);
+            assert!(!steppersync_get_command_queue(ss).is_null());
 
             let se_x =
                 steppersync_alloc_syncemitter(ss, b"stepper_x\0".as_ptr() as *const c_char, 1);

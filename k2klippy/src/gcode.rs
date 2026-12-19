@@ -7613,6 +7613,27 @@ impl GCodeHost {
                 return 0.05;
             }
         }
+        // Never stack `suite.tick()` (`SafetyWatch` `nozzle_mcu` `0x0C`/temp poll) and
+        // `tick_extrusion_health()` Phase-2 harvest (`read_prtouch_pres` + `E` `GET_IQ`) in the
+        // exact same reactor tick during active printing: stagger them so `nozzle_mcu` always gets
+        // clean step-flush ticks in between.
+        let eh_harvest_due = self.print_stats.state == "printing"
+            && self
+                .hw
+                .as_ref()
+                .and_then(|hw| hw.extrusion_health.armed_at_monotonic)
+                .is_some_and(|t_arm| now - t_arm >= 0.055);
+        if eh_harvest_due {
+            if let Some(ref mut hw) = self.hw {
+                if let Some(ref mut th) = hw.toolhead {
+                    let _ = th.advance_active_streaming_steps();
+                }
+            }
+            let eh_delay = self.tick_extrusion_health(now);
+            self.refresh_telemetry_snapshot(now, false);
+            return eh_delay.unwrap_or(0.25).clamp(0.055, 0.25);
+        }
+
         let (Some(mut suite), Some(mut transport)) =
             (self.suite.take(), self.bus_transport.take())
         else {
@@ -7631,6 +7652,13 @@ impl GCodeHost {
             self.refresh_cached_suite_statuses();
             if tripped_changed || cfs_fitted {
                 self.slow_telemetry_dirty.store(true, Ordering::Release);
+            }
+        }
+        if self.sdcard.is_active {
+            if let Some(ref mut hw) = self.hw {
+                if let Some(ref mut th) = hw.toolhead {
+                    let _ = th.advance_active_streaming_steps();
+                }
             }
         }
         let eh_delay = self.tick_extrusion_health(now);
@@ -13643,8 +13671,9 @@ impl GCodeHost {
             let est_pt = th.primary_mcu.estimated_print_time(k2chelper::get_monotonic());
             let ahead = th.buffered_ahead_time(est_pt);
             // Skip below Z = 1.0 mm (first 2-3 layers) where upward PEI bed-squish reaction
-            // force opposes downward internal melt-drag force on the nozzle strain gauge.
-            let shallow = th.is_homing_active() || th.position()[2] < 1.0 || ahead < 0.85;
+            // force opposes downward internal melt-drag force on the nozzle strain gauge, and
+            // require >= 1.25 s of buffered lookahead before polling `nozzle_mcu`.
+            let shallow = th.is_homing_active() || th.position()[2] < 1.0 || ahead < 1.25;
             (
                 hw.extrusion_health.cfg.enabled && !hw.extrusion_health.tripped_this_print,
                 hw.extrusion_health.armed_at_monotonic,
@@ -13694,6 +13723,9 @@ impl GCodeHost {
                 hw.prtouch = Some(prtouch);
                 hw.extrusion_health.armed_at_monotonic = None;
                 hw.extrusion_health.last_poll_monotonic = Some(now);
+                if let Some(ref mut th) = hw.toolhead {
+                    let _ = th.advance_active_streaming_steps();
+                }
             }
 
             if vals.len() < 4 {
@@ -13716,7 +13748,10 @@ impl GCodeHost {
             } else {
                 None
             };
-            let speed_e = if flow_q >= min_flow {
+            // Optional `GET_SPEED` is only logged for offline model fitting (not real-time fault
+            // evaluation); stagger it to every 4th harvest (`% 4 == 2`, offset from CoreXY `iq`
+            // on `% 4 == 0`) with generous lookahead so `nozzle_mcu` never sees stacked UART polls.
+            let speed_e = if flow_q >= min_flow && buf_ahead >= 1.75 && (next_poll_idx % 4) == 2 {
                 self.read_motor_reg_value("e", crate::k2_cfs_hark::GET_SPEED)
             } else {
                 None
@@ -15496,9 +15531,16 @@ impl<'a> PrtouchBackend for LivePrtouchBackend<'a> {
             "start_prtouch_pres oid={} cfg_regs={} acq_tick={} ned_tftr={} ned_hftr={} ned_lftr={} min_hold={} max_hold={} add_hold={} lmt_dead={}",
             p.oid, p.cfg_regs, p.acq_tick, p.ned_tftr, p.ned_hftr, p.ned_lftr, p.min_hold, p.max_hold, p.add_hold, p.lmt_dead
         );
+        // Cap HX711 RPC wait during active printing so a dropped packet can never stall `CPU1`
+        // long enough to drain the 1.0 s step buffer (`Stepper too far in past`).
+        let rpc_timeout = if self.host.print_stats.state == "printing" {
+            mcu.command_timeout.min(Duration::from_millis(250))
+        } else {
+            mcu.command_timeout
+        };
         let resp = mcu
             .serial
-            .send_with_response(&cmd, "ack_prtouch", Some(p.oid as u32), mcu.command_timeout)
+            .send_with_response(&cmd, "ack_prtouch", Some(p.oid as u32), rpc_timeout)
             .map_err(|e| e.to_string())?;
         Ok(PrtouchAck {
             oid: p.oid,
@@ -15564,13 +15606,18 @@ impl<'a> PrtouchBackend for LivePrtouchBackend<'a> {
             "read_prtouch_pres oid={} is_src={} ch={} idx={} len={}",
             oid, is_src, ch, idx, len
         );
+        let rpc_timeout = if self.host.print_stats.state == "printing" {
+            mcu.command_timeout.min(Duration::from_millis(250))
+        } else {
+            mcu.command_timeout
+        };
         let resp = mcu
             .serial
             .send_with_response(
                 &cmd,
                 "resault_prtouch_pres",
                 Some(oid as u32),
-                mcu.command_timeout,
+                rpc_timeout,
             )
             .map_err(|e| e.to_string())?;
         Ok(PrtouchPresPacket {
@@ -15893,6 +15940,13 @@ impl<'a> ZAlignBackend for LiveZAlignBackend<'a> {
         if !mcu.is_shutdown() {
             for (chip, pin, lvl) in &saved_z_gpios {
                 let _ = self.host.write_wake_pin_gpio(chip, pin, *lvl);
+            }
+            if matches!(outcome, Ok(ZAlignQueryOutcome::Status { flag: 1, .. })) {
+                if let Some(ref mut hw) = self.host.hw {
+                    if let Some(ref mut th) = hw.toolhead {
+                        let _ = th.resync_z_steppers_after_z_align();
+                    }
+                }
             }
         }
         outcome

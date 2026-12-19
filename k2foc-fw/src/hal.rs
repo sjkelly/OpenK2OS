@@ -580,16 +580,8 @@ impl Ch32FocHal {
             self.adc_fault_diag |= 1 << 3;
         }
         self.adc_offset_cal_ok = cal_ok && avg_ok && span_ok;
-        self.adc_ia_zero_lsb = if avg_a.is_finite() {
-            clamp_f32(avg_a, 0.0, 4095.0)
-        } else {
-            2048.0
-        };
-        self.adc_ib_zero_lsb = if avg_b.is_finite() {
-            clamp_f32(avg_b, 0.0, 4095.0)
-        } else {
-            2048.0
-        };
+        self.adc_ia_zero_lsb = clamp_f32(avg_a, 0.0, 4095.0);
+        self.adc_ib_zero_lsb = clamp_f32(avg_b, 0.0, 4095.0);
 
         // Run one single-rank `(Temp, Vbus)` scan with 16.0 us quiet delay (> 14.0 us slow conv)
         // and leave `JEOC` set for `poll_slow_adc_vbus_and_temp()` right after calibration.
@@ -816,18 +808,6 @@ impl Ch32FocHal {
         (ia, ib)
     }
 
-    /// Update cached `PA1` `Vbus` (`ADC2->IDATAR2`) and `IN16` die temp (`ADC1->IDATAR2`).
-    #[inline]
-    pub fn read_vbus_and_temp_from_idatar2<IO: ChipIo>(&mut self, io: &IO) {
-        let raw_vbus = (io.read_u32(ADC2_BASE + ADC_IDATAR2_OFF) & 0x0FFF) as u16;
-        let v = BoardSpec::adc_to_vbus_v(raw_vbus);
-        if v.is_finite() && (0.0..=60.0).contains(&v) {
-            self.cached_vbus_v = v;
-        }
-        let raw_temp = (io.read_u32(ADC1_BASE + ADC_IDATAR2_OFF) & 0x0FFF) as u16;
-        self.cached_mcu_temp_c = Self::convert_die_temp_c(raw_temp, io.read_u32(TS_CAL_ADDR));
-    }
-
     /// Non-blocking single-rank slow-ADC read of `PA1` `Vbus` (`ADC2->IDATAR1`) and `IN16` die temp
     /// (`ADC1->IDATAR1`), gated strictly on `JEOC` so boot UVLO stays `0.0 V` if ADC never ran.
     pub fn poll_slow_adc_vbus_and_temp<IO: ChipIo>(&mut self, io: &mut IO) {
@@ -923,9 +903,9 @@ impl Ch32FocHal {
                 };
                 // Two-point differential $d$-axis probe (`ud1 -> ud2`):
                 // cancels `24 V` H-bridge deadtime drop (`~0.37 V` / `525 ns` in stock `022`/`023`)
-                // while keeping `023` peak phase current `<= 1.52 A` below the `±1.63 A` ADC ceiling!
+                // while keeping `023` peak phase current `<= 1.35 A` below the `±1.63 A` ADC ceiling!
                 let (ud1_v, ud2_v) = match spec.variant {
-                    BoardVariant::Nema17Axis023 => (0.60, 1.15),
+                    BoardVariant::Nema17Axis023 => (0.70, 1.25),
                     BoardVariant::ExtruderPancake022 => (0.80, 1.50),
                 };
                 let mech_rad = BoardSpec::encoder_15b_to_mech_rad(enc_15b);
@@ -1024,19 +1004,28 @@ impl Ch32FocHal {
                 };
                 let (va, vb_rot) = inv_park_2phase(ud_cmd_v, 0.0, sin_e, cos_e);
                 let vb_phys = if phase_order_invert { -vb_rot } else { vb_rot };
-                // Pre-compensate ~0.30 V deadtime drop on active legs to center [0 ns, 650 ns]
-                // driver deadtimes so both stages conduct linearly across 0..90 deg.
-                let comp = |v: f32| -> f32 {
-                    if v > 0.03 {
-                        v + 0.30
-                    } else if v < -0.03 {
-                        v - 0.30
+                // Angle-locked `Vbus`-proportional deadtime pre-comp (`0.014 * Vbus ~= 0.345 V`
+                // @ `24.6 V`, matching stock `0.015 * Vbus` = `525 ns` deadtime): gating active
+                // legs strictly off `(cos_e, sin_e)` rather than per-stage `|v|` guarantees both
+                // `ud1` and `ud2` share the exact same leg compensation mask across all `0..360 deg`!
+                let v_pre = clamp_f32(0.014 * self.cached_vbus_v, 0.25, 0.40);
+                let comp_leg = |v: f32, axis_proj: f32| -> f32 {
+                    if abs_f32(axis_proj) > 0.15 {
+                        if v >= 0.0 {
+                            v + v_pre
+                        } else {
+                            v - v_pre
+                        }
                     } else {
                         v
                     }
                 };
-                let ccr =
-                    modulate_4pwm_duties(comp(va), comp(vb_phys), self.cached_vbus_v, TIM1_PWM_ARR);
+                let ccr = modulate_4pwm_duties(
+                    comp_leg(va, cos_e),
+                    comp_leg(vb_phys, sin_e),
+                    self.cached_vbus_v,
+                    TIM1_PWM_ARR,
+                );
                 self.write_pwm_and_bridge_en(io, ccr, true);
                 Some(Ok(ccr))
             }
@@ -1059,17 +1048,18 @@ impl Ch32FocHal {
     /// Drain newly received bytes from the `256`-byte hardware circular `DMA1_Channel3` (`USART3_RX`)
     /// ring without EVER disabling or reloading `DMA1_Channel3`.
     ///
-    /// Returns `(bytes_drained, had_uart_error)`. Clears `ORE` or sticky `FE`/`NE`/`PE` (when
-    /// `RXNE == 0`) via `io.usart3_clear_error_flags()`, so the CPU never steals an active `RXNE`
-    /// byte out from under `DMA1_CH3`.
+    /// Returns `(bytes_drained, uart_err_flags)` where `uart_err_flags` is `STATR & USART_STATR_ERR_MASK`
+    /// (`PE | FE | NE | ORE`). Clears `ORE` or sticky `FE`/`NE`/`PE` (when `RXNE == 0`) via
+    /// `io.usart3_clear_error_flags()`, so the CPU never steals an active `RXNE` byte out from under
+    /// `DMA1_CH3`.
     pub fn drain_rs485_circular_rx<IO: ChipIo, F: FnMut(u8)>(
         &mut self,
         io: &mut IO,
         mut on_byte: F,
-    ) -> (usize, bool) {
+    ) -> (usize, u32) {
         let statr = io.read_u32(USART3_BASE + USART_STATR_OFF);
-        let had_err = (statr & USART_STATR_ERR_MASK) != 0;
-        if had_err {
+        let err_flags = statr & USART_STATR_ERR_MASK;
+        if err_flags != 0 {
             io.usart3_clear_error_flags();
         }
         let cntr = io.read_u32(DMA1_CH3_BASE + DMA_CNTR_OFF);
@@ -1081,7 +1071,7 @@ impl Ch32FocHal {
             on_byte(b);
             drained += 1;
         }
-        (drained, had_err)
+        (drained, err_flags)
     }
 
     /// Transmit a `0xF7` reply frame over `USART3` (`PB10`):
@@ -1323,9 +1313,9 @@ mod tests {
         // `USART3_STATR_ORE` clear path + TX byte / TC failure branches
         io2.usart3_statr |= USART_STATR_ORE | USART_STATR_RXNE;
         io2.push_rs485_rx_bytes(&[0xF7]);
-        let (drained, had_err) = hal2.drain_rs485_circular_rx(&mut io2, |_| {});
+        let (drained, err_flags) = hal2.drain_rs485_circular_rx(&mut io2, |_| {});
         assert_eq!(drained, 1);
-        assert!(had_err);
+        assert_ne!(err_flags & USART_STATR_ORE, 0);
         io2.usart3_tx_fail = true;
         assert!(!hal2.transmit_rs485_frame(&mut io2, &[0xF7, 0x81]));
         io2.usart3_tx_fail = false;
@@ -1434,5 +1424,151 @@ mod tests {
 
         th.enter_factory_rs485_bootloader(&mut tio);
         assert!(th.dfu_reset_pending);
+    }
+
+    #[test]
+    fn hal_shunt_probe_multi_angle_deadtime_accuracy_and_fault_codes_2_4_plus_adc_diags() {
+        use core::f32::consts::TAU;
+        use k2foc_core::{
+            duties_4pwm_to_phase_voltages_with_deadtime, STEPPER_POLE_PAIRS,
+        };
+
+        // 1. Multi-angle (`0..90 deg`) differential shunt probe accuracy on a real `3.40 Ohm`
+        //    `023` motor with stock `525 ns` (`38`-count, `0.37 V`) H-bridge deadtime:
+        //    angle-locked Vbus pre-comp must hold `r_meas` within `+-3%` across every angle!
+        let spec_023 = BoardSpec::NEMA17_AXIS_023;
+        let true_r_ohm = 3.40_f32;
+        let vbus_v = 24.68_f32;
+        let deadtime_525ns_counts = 38u16; // 38 / 2520 * 24.68 V = 0.372 V per active leg
+        let mut r_min = f32::MAX;
+        let mut r_max = 0.0_f32;
+        for &deg in &[0.0_f32, 5.0, 13.0, 30.0, 45.0, 60.0, 85.0, 90.0] {
+            let mut io = SimCh32v303Io::new();
+            let mut hal = Ch32FocHal::new();
+            hal.init_hardware(&mut io, 1.0);
+            hal.cached_vbus_v = vbus_v;
+            let elec_rad = deg * (TAU / 360.0);
+            let mech_rad = elec_rad / (STEPPER_POLE_PAIRS as f32);
+            let enc = BoardSpec::mech_rad_to_encoder_15b(mech_rad);
+            let mut ccr = NEUTRAL_DUTIES_4PWM;
+            let mut passed = false;
+            for _ in 0..=SHUNT_PROBE_TOTAL_TICKS {
+                let (va_term, vb_term) = duties_4pwm_to_phase_voltages_with_deadtime(
+                    ccr,
+                    vbus_v,
+                    TIM1_PWM_ARR,
+                    deadtime_525ns_counts,
+                );
+                let ia = va_term / true_r_ohm;
+                let ib = vb_term / true_r_ohm;
+                let res =
+                    hal.step_startup_shunt_probe(&mut io, &spec_023, 0.0, false, Some(enc), ia, ib);
+                if let Some(Ok(next_ccr)) = res {
+                    ccr = next_ccr;
+                } else {
+                    assert!(res.is_none(), "unexpected probe fault at {deg} deg: {res:?}");
+                    passed = true;
+                    break;
+                }
+            }
+            assert!(passed, "probe did not finish at {deg} deg");
+            let r_err_pct = ((hal.measured_loop_r_ohm - true_r_ohm) / true_r_ohm).abs() * 100.0;
+            assert!(
+                r_err_pct < 3.0,
+                "angle {deg} deg r_meas={:.4} Ohm vs true {true_r_ohm:.2} Ohm ({r_err_pct:.2}%)",
+                hal.measured_loop_r_ohm
+            );
+            r_min = r_min.min(hal.measured_loop_r_ohm);
+            r_max = r_max.max(hal.measured_loop_r_ohm);
+        }
+        assert!(
+            (r_max - r_min) / true_r_ohm < 0.04,
+            "angle spread too wide: {r_min:.4}..{r_max:.4} Ohm"
+        );
+
+        // 2. Cover shunt probe fault codes 2 (inverted polarity) & 4 (resistance too high)
+        let mut io = SimCh32v303Io::new();
+        let mut hal_inv = Ch32FocHal::new();
+        hal_inv.init_hardware(&mut io, 1.0);
+        let mut res_inv = None;
+        for t in 0..SHUNT_PROBE_TOTAL_TICKS {
+            let ia = if t < SHUNT_PROBE_STAGE_TICKS { -0.25 } else { -0.55 };
+            res_inv = hal_inv.step_startup_shunt_probe(&mut io, &spec_023, 0.0, false, Some(0), ia, 0.0);
+        }
+        assert_eq!(res_inv, Some(Err(ERR_BIT_SHUNT_MISMATCH)));
+        assert_eq!(hal_inv.shunt_probe_fault_code, 2);
+
+        let mut hal_hi = Ch32FocHal::new();
+        hal_hi.init_hardware(&mut io, 1.0);
+        let mut res_hi = None;
+        for t in 0..SHUNT_PROBE_TOTAL_TICKS {
+            let ia = if t < SHUNT_PROBE_STAGE_TICKS { 0.05 } else { 0.12 }; // 0.55 / 0.07 = 7.86 Ohm > 4.50
+            res_hi = hal_hi.step_startup_shunt_probe(&mut io, &spec_023, 0.0, false, Some(0), ia, 0.0);
+        }
+        assert_eq!(res_hi, Some(Err(ERR_BIT_SHUNT_MISMATCH)));
+        assert_eq!(hal_hi.shunt_probe_fault_code, 4);
+
+        // 3. Cover ADC calibration span > 192 (adc_fault_diag bit 3), outliers_b, and PLLRDY wait loop
+        use core::cell::Cell;
+        struct RippleAndPllIo {
+            inner: SimCh32v303Io,
+            pll_polls: Cell<u32>,
+            adc_reads: Cell<u32>,
+        }
+        impl ChipIo for RippleAndPllIo {
+            fn read_u32(&self, addr: u32) -> u32 {
+                if addr == RCC_BASE + RCC_CTLR_OFF {
+                    let n = self.pll_polls.get();
+                    self.pll_polls.set(n + 1);
+                    let mut v = self.inner.read_u32(addr);
+                    if n == 7 {
+                        v &= !RCC_CTLR_PLLRDY; // Force one loop iteration waiting for PLLRDY
+                    }
+                    return v;
+                }
+                if addr == ADC2_BASE + ADC_IDATAR1_OFF {
+                    let k = self.adc_reads.get();
+                    self.adc_reads.set(k + 1);
+                    // Alternate 1900 / 2196 -> average 2048 (avg_ok=true), span 296 (> 192 -> bit 3!)
+                    return if (k & 1) == 0 { 1900 } else { 2196 };
+                }
+                self.inner.read_u32(addr)
+            }
+            fn write_u32(&mut self, addr: u32, val: u32) { self.inner.write_u32(addr, val); }
+            fn read_u16(&self, addr: u32) -> u16 { self.inner.read_u16(addr) }
+            fn write_u16(&mut self, addr: u32, val: u16) { self.inner.write_u16(addr, val); }
+            fn read_u8(&self, addr: u32) -> u8 { self.inner.read_u8(addr) }
+            fn write_u8(&mut self, addr: u32, val: u8) { self.inner.write_u8(addr, val); }
+            fn read_rx_dma_byte(&self, idx: u8) -> u8 { self.inner.read_rx_dma_byte(idx) }
+            fn bind_rx_dma_ring(&mut self) { self.inner.bind_rx_dma_ring(); }
+            fn spi1_transfer4(&mut self, tx: [u8; 4]) -> Option<[u8; 4]> { self.inner.spi1_transfer4(tx) }
+            fn usart3_tx_byte(&mut self, byte: u8) -> bool { self.inner.usart3_tx_byte(byte) }
+            fn usart3_wait_tc(&self) -> bool { self.inner.usart3_wait_tc() }
+            fn delay_cycles(&mut self, cycles: u32) { self.inner.delay_cycles(cycles); }
+            fn usart3_clear_error_flags(&mut self) { self.inner.usart3_clear_error_flags(); }
+        }
+        let mut rio = RippleAndPllIo {
+            inner: SimCh32v303Io::new(),
+            pll_polls: Cell::new(0),
+            adc_reads: Cell::new(0),
+        };
+        let mut rhal = Ch32FocHal::new();
+        rhal.init_hardware(&mut rio, 1.0);
+        assert!(!rhal.adc_offset_cal_ok);
+        assert_ne!(rhal.adc_fault_diag & (1 << 3), 0);
+        assert!(rhal.adc_cal_span_b > 192);
+        assert!((rhal.adc_cal_outlier_cnt & 0xFF) > 0);
+        // Also cover wait_and_read_phase_currents_ab timeout bits 4 & 5 directly
+        rio.inner.adc_jeoc_timeout = true;
+        rio.inner.adc1_statr = 0;
+        rio.inner.adc2_statr = 0;
+        assert!(rhal.wait_and_read_phase_currents_ab(&mut rio, &spec_023).is_none());
+        assert_ne!(rhal.adc_fault_diag & (1 << 4), 0);
+        assert_ne!(rhal.adc_fault_diag & (1 << 5), 0);
+        let _ = rio.read_u16(BOOTLOADER_MAGIC_SRAM_ADDR);
+        let _ = rio.read_u8(FACTORY_IDENTITY_FLASH_ADDR);
+        let _ = rio.read_rx_dma_byte(0);
+        let _ = rio.usart3_tx_byte(0xF7);
+        let _ = rio.usart3_wait_tc();
     }
 }

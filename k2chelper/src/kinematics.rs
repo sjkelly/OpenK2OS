@@ -32,6 +32,37 @@ const KIN_FLAGS: [i32; 3] = [AF_X, AF_Y, AF_Z];
 pub const DUMMY_T: f64 = 500.0;
 pub const MAX_SHAPER_PULSES: usize = 10;
 pub const INLINE_PA_CAP: usize = 16;
+const SYNCED_VE_CACHE_LEN: usize = 1024;
+const SYNCED_VE_CACHE_MASK: usize = SYNCED_VE_CACHE_LEN - 1;
+
+/// Per-`MoveSeg` L1/L2 cache entry for `SyncedVe` (`shaper_sync` + 2-state viscoelastic +
+/// nonlinear Carreau-Yasuda PA). Indexed by `TrapQ` ring slot (`slot & 511`) and validated by
+/// `(pa_gen, print_time, move_t, start_pos.x)` so `resolve_pa_seg_chord` (`2x fast_pow_pos`)
+/// and full-segment `[0, move_t]` antiderivatives are computed ONCE per `MoveSeg` instead of
+/// thousands of times across shaper pulses and Brent step-solver iterations.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct SyncedVeSegCacheEntry {
+    pt_bits: u64,
+    mt_bits: u64,
+    pa_gen: u32,
+    _pad: u32,
+    move_t: f64,
+    half_mt2: f64,
+    nom_tot0: f64,
+    nom_x0: f64,
+    nom_y0: f64,
+    wx: f64,
+    k_sec: f64,
+    de0: f64,
+    c1: f64,
+    c2: f64,
+    c3: f64,
+    i_nom_rel: f64,
+    w_nom_rel: f64,
+    i_pa: f64,
+    w_pa: f64,
+}
 
 #[cfg(not(target_env = "musl"))]
 #[link(name = "m")]
@@ -344,6 +375,8 @@ pub struct ExtruderData {
     pub heap_pa: *mut PaParams,
     pub pa_len: usize,
     pub heap_cap: usize,
+    pub seg_cache: *mut SyncedVeSegCacheEntry,
+    pub pa_gen: u32,
 }
 
 impl ExtruderData {
@@ -1533,6 +1566,179 @@ fn eval_component_smooth_cold(
 }
 
 #[inline(always)]
+fn eval_poly_from_zero(
+    base: f64,
+    start_v: f64,
+    half_accel: f64,
+    c3: f64,
+    t: f64,
+) -> (f64, f64) {
+    let half_v = 0.5 * start_v;
+    let sixth_a = (1.0 / 3.0) * half_accel;
+    let half_b = 0.5 * base;
+    let third_v = (1.0 / 3.0) * start_v;
+    let eighth_a = 0.25 * half_accel;
+    if c3 == 0.0 {
+        let i = t * (base + t * (half_v + t * sixth_a));
+        let w = t * t * (half_b + t * (third_v + t * eighth_a));
+        (i, w)
+    } else {
+        let i = t * (base + t * (half_v + t * (sixth_a + t * (0.25 * c3))));
+        let w = t * t * (half_b + t * (third_v + t * (eighth_a + t * (0.2 * c3))));
+        (i, w)
+    }
+}
+
+#[inline(always)]
+fn get_or_fill_seg_cache<'a>(
+    es: &'a ExtruderData,
+    pa_slice: &[PaParams],
+    seg: &MoveSeg,
+    ring_slot: usize,
+) -> &'a SyncedVeSegCacheEntry {
+    let entry = unsafe { &mut *es.seg_cache.add(ring_slot & SYNCED_VE_CACHE_MASK) };
+    let pt_bits = seg.print_time.to_bits();
+    let mt_bits = seg.move_t.to_bits();
+    if entry.pa_gen == es.pa_gen
+        && entry.pt_bits == pt_bits
+        && entry.mt_bits == mt_bits
+        && entry.nom_tot0.to_bits() == seg.start_pos.x.to_bits()
+    {
+        return entry;
+    }
+    let (k_sec, de0) = if seg.axes_r.y != 0.0 && !pa_slice.is_empty() {
+        let mut idx = pa_slice.len() - 1;
+        while idx > 0 && pa_slice[idx].active_print_time > seg.print_time {
+            idx -= 1;
+        }
+        resolve_pa_seg_chord::<true>(seg, pa_slice[idx])
+    } else {
+        (0.0, 0.0)
+    };
+    let mt = seg.move_t;
+    let (i_nom_rel, w_nom_rel) = eval_poly_from_zero(0.0, seg.c1, seg.c2, seg.c3, mt);
+    let (i_pa, w_pa) = if k_sec == 0.0 && de0 == 0.0 {
+        (0.0, 0.0)
+    } else {
+        eval_poly_from_zero(
+            de0 + k_sec * seg.c1,
+            2.0 * k_sec * seg.c2,
+            3.0 * k_sec * seg.c3,
+            0.0,
+            mt,
+        )
+    };
+    *entry = SyncedVeSegCacheEntry {
+        pt_bits,
+        mt_bits,
+        pa_gen: es.pa_gen,
+        _pad: 0,
+        move_t: mt,
+        half_mt2: 0.5 * mt * mt,
+        nom_tot0: seg.start_pos.x,
+        nom_x0: seg.start_pos.z,
+        nom_y0: seg.start_pos.x - seg.start_pos.z,
+        wx: seg.axes_r.z,
+        k_sec,
+        de0,
+        c1: seg.c1,
+        c2: seg.c2,
+        c3: seg.c3,
+        i_nom_rel,
+        w_nom_rel,
+        i_pa,
+        w_pa,
+    };
+    entry
+}
+
+#[inline(always)]
+fn seg_cache_full_iw(
+    e: &SyncedVeSegCacheEntry,
+    anchor_nom0: f64,
+    kind: ExtruderSmoothKind,
+) -> (f64, f64) {
+    match kind {
+        ExtruderSmoothKind::PaOnly => (e.i_pa, e.w_pa),
+        ExtruderSmoothKind::Total { pa_scale } => {
+            let d_nom = e.nom_tot0 - anchor_nom0;
+            (
+                d_nom * e.move_t + e.i_nom_rel + pa_scale * e.i_pa,
+                d_nom * e.half_mt2 + e.w_nom_rel + pa_scale * e.w_pa,
+            )
+        }
+        ExtruderSmoothKind::AxisX { pa_scale } => {
+            let d_nom = e.nom_x0 - anchor_nom0;
+            (
+                d_nom * e.move_t + e.wx * (e.i_nom_rel + pa_scale * e.i_pa),
+                d_nom * e.half_mt2 + e.wx * (e.w_nom_rel + pa_scale * e.w_pa),
+            )
+        }
+        ExtruderSmoothKind::AxisY { pa_scale } => {
+            let d_nom = e.nom_y0 - anchor_nom0;
+            let wy = 1.0 - e.wx;
+            (
+                d_nom * e.move_t + wy * (e.i_nom_rel + pa_scale * e.i_pa),
+                d_nom * e.half_mt2 + wy * (e.w_nom_rel + pa_scale * e.w_pa),
+            )
+        }
+    }
+}
+
+#[inline(always)]
+fn seg_cache_poly(
+    e: &SyncedVeSegCacheEntry,
+    anchor_nom0: f64,
+    kind: ExtruderSmoothKind,
+) -> (f64, f64, f64, f64) {
+    let k_sec = e.k_sec;
+    let de0 = e.de0;
+    match kind {
+        ExtruderSmoothKind::PaOnly => (
+            de0 + k_sec * e.c1,
+            2.0 * k_sec * e.c2,
+            3.0 * k_sec * e.c3,
+            0.0,
+        ),
+        ExtruderSmoothKind::Total { pa_scale } => {
+            let pa_eff = pa_scale * k_sec;
+            let base = (e.nom_tot0 - anchor_nom0) + pa_scale * de0 + pa_eff * e.c1;
+            let sv = e.c1 + pa_eff * 2.0 * e.c2;
+            let ha = if e.c3 == 0.0 {
+                e.c2
+            } else {
+                e.c2 + pa_eff * 3.0 * e.c3
+            };
+            (base, sv, ha, e.c3)
+        }
+        ExtruderSmoothKind::AxisX { pa_scale } => {
+            let w = e.wx;
+            let pa_eff = pa_scale * k_sec;
+            let base = (e.nom_x0 - anchor_nom0) + w * (pa_scale * de0 + pa_eff * e.c1);
+            let sv = w * (e.c1 + pa_eff * 2.0 * e.c2);
+            let ha = w * (if e.c3 == 0.0 {
+                e.c2
+            } else {
+                e.c2 + pa_eff * 3.0 * e.c3
+            });
+            (base, sv, ha, w * e.c3)
+        }
+        ExtruderSmoothKind::AxisY { pa_scale } => {
+            let w = 1.0 - e.wx;
+            let pa_eff = pa_scale * k_sec;
+            let base = (e.nom_y0 - anchor_nom0) + w * (pa_scale * de0 + pa_eff * e.c1);
+            let sv = w * (e.c1 + pa_eff * 2.0 * e.c2);
+            let ha = w * (if e.c3 == 0.0 {
+                e.c2
+            } else {
+                e.c2 + pa_eff * 3.0 * e.c3
+            });
+            (base, sv, ha, w * e.c3)
+        }
+    }
+}
+
+#[inline(always)]
 fn eval_component_smooth(
     es: &ExtruderData,
     cursor: MoveCursor<'_>,
@@ -1542,20 +1748,22 @@ fn eval_component_smooth(
     kind: ExtruderSmoothKind,
 ) -> f64 {
     let (tq, pos_init) = match cursor.tq {
-        Some(pair) => pair,
-        None => return eval_component_smooth_cold(es, cursor, eval_time, hst, inv_hst2, kind),
+        Some(pair) if !es.seg_cache.is_null() => pair,
+        _ => return eval_component_smooth_cold(es, cursor, eval_time, hst, inv_hst2, kind),
     };
 
     let (buf_ptr, head, mask, moves_len) = tq.moves_raw_ring();
     let max_pos = moves_len - 1;
     let mut center_pos = pos_init;
+    let mut center_slot = (head.wrapping_add(center_pos)) & mask;
     let mut center_seg = cursor.m;
     let mut lt = eval_time;
 
     while lt < 0.0 {
         if center_pos > 1 {
             center_pos -= 1;
-            center_seg = unsafe { &*buf_ptr.add((head.wrapping_add(center_pos)) & mask) };
+            center_slot = (head.wrapping_add(center_pos)) & mask;
+            center_seg = unsafe { &*buf_ptr.add(center_slot) };
             lt += center_seg.move_t;
         } else {
             return eval_component_smooth_cold(es, cursor, eval_time, hst, inv_hst2, kind);
@@ -1565,70 +1773,112 @@ fn eval_component_smooth(
         if center_pos < max_pos {
             lt -= center_seg.move_t;
             center_pos += 1;
-            center_seg = unsafe { &*buf_ptr.add((head.wrapping_add(center_pos)) & mask) };
+            center_slot = (head.wrapping_add(center_pos)) & mask;
+            center_seg = unsafe { &*buf_ptr.add(center_slot) };
         } else {
             return eval_component_smooth_cold(es, cursor, eval_time, hst, inv_hst2, kind);
         }
     }
 
     let pa_slice = es.pa_slice();
-    let anchor_nom0 = seg_nom0(center_seg, kind);
+    let e0 = get_or_fill_seg_cache(es, pa_slice, center_seg, center_slot);
+    let anchor_nom0 = match kind {
+        ExtruderSmoothKind::Total { .. } => e0.nom_tot0,
+        ExtruderSmoothKind::AxisX { .. } => e0.nom_x0,
+        ExtruderSmoothKind::AxisY { .. } => e0.nom_y0,
+        ExtruderSmoothKind::PaOnly => 0.0,
+    };
     let mut start = lt - hst;
     let mut end = lt + hst;
 
-    let (base0, sv0, ha0, c3_0) = seg_component_poly(center_seg, pa_slice, anchor_nom0, kind);
-    let s1 = if start < 0.0 { 0.0 } else { start };
-    let e2 = if end > center_seg.move_t {
-        center_seg.move_t
+    let (base0, sv0, ha0, c3_0) = seg_cache_poly(e0, anchor_nom0, kind);
+    let (i_lt, w_lt) = eval_poly_from_zero(base0, sv0, ha0, c3_0, lt);
+    let mut res = if start <= 0.0 {
+        w_lt - start * i_lt
     } else {
-        end
+        let (i_s1, w_s1) = eval_poly_from_zero(base0, sv0, ha0, c3_0, start);
+        (w_lt - w_s1) - start * (i_lt - i_s1)
     };
-    let mut res = 0.0;
-    if lt > s1 {
-        let i1 = extruder_integrate(base0, sv0, ha0, c3_0, s1, lt);
-        let w1 = extruder_integrate_time(base0, sv0, ha0, c3_0, s1, lt);
-        res += w1 - start * i1;
-    }
-    if e2 > lt {
-        let i2 = extruder_integrate(base0, sv0, ha0, c3_0, lt, e2);
-        let w2 = extruder_integrate_time(base0, sv0, ha0, c3_0, lt, e2);
-        res -= w2 - end * i2;
+    if end >= e0.move_t {
+        let (i0_full, w0_full) = seg_cache_full_iw(e0, anchor_nom0, kind);
+        res -= (w0_full - w_lt) - end * (i0_full - i_lt);
+    } else {
+        let (i_e2, w_e2) = eval_poly_from_zero(base0, sv0, ha0, c3_0, end);
+        res -= (w_e2 - w_lt) - end * (i_e2 - i_lt);
     }
 
     let mut back_pos = center_pos;
+    let mut back_seg_ref = center_seg;
+    let mut owned_back = MoveSeg::default();
+    let mut use_owned_back = false;
+    let mut hist_cursor: Option<HistoryBackCursor<'_>> = None;
     while start < 0.0 {
-        if back_pos > 1 {
+        let eb = if !use_owned_back && back_pos > 1 {
             back_pos -= 1;
-            let back_ref = unsafe { &*buf_ptr.add((head.wrapping_add(back_pos)) & mask) };
-            start += back_ref.move_t;
-            let s_lo = if start < 0.0 { 0.0 } else { start };
-            let (bb, svb, hab, c3b) = seg_component_poly(back_ref, pa_slice, anchor_nom0, kind);
-            let ib = extruder_integrate(bb, svb, hab, c3b, s_lo, back_ref.move_t);
-            let wb = extruder_integrate_time(bb, svb, hab, c3b, s_lo, back_ref.move_t);
-            res += wb - start * ib;
+            let slot = (head.wrapping_add(back_pos)) & mask;
+            back_seg_ref = unsafe { &*buf_ptr.add(slot) };
+            get_or_fill_seg_cache(es, pa_slice, back_seg_ref, slot)
         } else {
-            return eval_component_smooth_cold(es, cursor, eval_time, hst, inv_hst2, kind);
+            let hc = hist_cursor.get_or_insert_with(|| {
+                let earliest = if use_owned_back { &owned_back } else { back_seg_ref };
+                HistoryBackCursor::new(Some(tq), earliest)
+            });
+            owned_back = hc.prev_seg(start);
+            use_owned_back = true;
+            let hslot = (owned_back
+                .print_time
+                .to_bits()
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                >> 54) as usize;
+            get_or_fill_seg_cache(es, pa_slice, &owned_back, hslot)
+        };
+        start += eb.move_t;
+        let (ib_full, wb_full) = seg_cache_full_iw(eb, anchor_nom0, kind);
+        if start <= 0.0 {
+            res += wb_full - start * ib_full;
+        } else {
+            let (bb, svb, hab, c3b) = seg_cache_poly(eb, anchor_nom0, kind);
+            let (ib_s, wb_s) = eval_poly_from_zero(bb, svb, hab, c3b, start);
+            res += (wb_full - wb_s) - start * (ib_full - ib_s);
+            break;
         }
     }
 
-    let mut fwd_ref = center_seg;
+    let mut fwd_mt = e0.move_t;
     let mut fwd_pos = center_pos;
-    while end > fwd_ref.move_t {
+    let mut fwd_seg_ref = center_seg;
+    while end > fwd_mt {
         if fwd_pos < max_pos {
-            end -= fwd_ref.move_t;
+            end -= fwd_mt;
             fwd_pos += 1;
-            fwd_ref = unsafe { &*buf_ptr.add((head.wrapping_add(fwd_pos)) & mask) };
-            let e_hi = if end > fwd_ref.move_t {
-                fwd_ref.move_t
+            let slot = (head.wrapping_add(fwd_pos)) & mask;
+            fwd_seg_ref = unsafe { &*buf_ptr.add(slot) };
+            let ef = get_or_fill_seg_cache(es, pa_slice, fwd_seg_ref, slot);
+            fwd_mt = ef.move_t;
+            if end >= fwd_mt {
+                let (inf, wf) = seg_cache_full_iw(ef, anchor_nom0, kind);
+                res -= wf - end * inf;
             } else {
-                end
-            };
-            let (bf, svf, haf, c3f) = seg_component_poly(fwd_ref, pa_slice, anchor_nom0, kind);
-            let inf = extruder_integrate(bf, svf, haf, c3f, 0.0, e_hi);
-            let wf = extruder_integrate_time(bf, svf, haf, c3f, 0.0, e_hi);
-            res -= wf - end * inf;
+                let (bf, svf, haf, c3f) = seg_cache_poly(ef, anchor_nom0, kind);
+                let (inf, wf) = eval_poly_from_zero(bf, svf, haf, c3f, end);
+                res -= wf - end * inf;
+                break;
+            }
         } else {
-            return eval_component_smooth_cold(es, cursor, eval_time, hst, inv_hst2, kind);
+            // Stationary tail clamp (`c1 = c2 = c3 = 0, PA = 0`, constant end position):
+            // `int_0^end (t - end) * d_end dt = -0.5 * d_end * end^2`, so `res -= (...)` adds `+0.5 * d_end * end^2`.
+            end -= fwd_mt;
+            if !matches!(kind, ExtruderSmoothKind::PaOnly) && end > 0.0 {
+                let end_c = fwd_seg_ref.get_coord(fwd_mt);
+                let end_nom = match kind {
+                    ExtruderSmoothKind::Total { .. } => end_c.x,
+                    ExtruderSmoothKind::AxisX { .. } => end_c.z,
+                    ExtruderSmoothKind::AxisY { .. } => end_c.x - end_c.z,
+                    ExtruderSmoothKind::PaOnly => 0.0,
+                };
+                res += 0.5 * (end_nom - anchor_nom0) * end * end;
+            }
+            break;
         }
     }
 
@@ -3030,6 +3280,10 @@ pub unsafe extern "C" fn input_shaper_set_shaper_params(
 pub unsafe extern "C" fn extruder_stepper_alloc() -> *mut StepperKinematics {
     let mut inline_pa = [PaParams::default(); INLINE_PA_CAP];
     inline_pa[0] = PaParams::default();
+    let seg_cache = calloc(
+        SYNCED_VE_CACHE_LEN,
+        core::mem::size_of::<SyncedVeSegCacheEntry>(),
+    ) as *mut SyncedVeSegCacheEntry;
     alloc_sk(
         KinKind::Extruder(ExtruderData {
             half_smooth_time: 0.0,
@@ -3049,6 +3303,8 @@ pub unsafe extern "C" fn extruder_stepper_alloc() -> *mut StepperKinematics {
             heap_pa: ptr::null_mut(),
             pa_len: 1,
             heap_cap: 0,
+            seg_cache,
+            pa_gen: 1,
         }),
         AF_X,
         false,
@@ -3170,6 +3426,10 @@ pub unsafe extern "C" fn extruder_stepper_free(sk: *mut StepperKinematics) {
             es.heap_pa = ptr::null_mut();
             es.heap_cap = 0;
         }
+        if !es.seg_cache.is_null() {
+            free(es.seg_cache as *mut c_void);
+            es.seg_cache = ptr::null_mut();
+        }
     }
     free(sk as *mut c_void);
 }
@@ -3247,6 +3507,10 @@ pub unsafe extern "C" fn extruder_set_pressure_advance_nl(
                     pa_exponent: norm_exp,
                     pa_ref_vel: norm_vc,
                 });
+                es.pa_gen = es.pa_gen.wrapping_add(1);
+                if es.pa_gen == 0 {
+                    es.pa_gen = 1;
+                }
             }
         }
     }
@@ -3261,7 +3525,10 @@ mod tests {
         itersolve_get_gen_steps_pre_active, itersolve_is_active_axis, itersolve_set_position,
         itersolve_set_trapq,
     };
-    use crate::trapq::{trapq_alloc, trapq_append, trapq_check_sentinels, trapq_finalize_moves, trapq_free, trapq_set_position};
+    use crate::trapq::{
+        trapq_alloc, trapq_append, trapq_append_segs, trapq_check_sentinels, trapq_finalize_moves,
+        trapq_free, trapq_set_position,
+    };
 
     #[test]
     fn test_all_11_non_extruder_kinematics_libc_free_and_exact_math() {
@@ -3935,6 +4202,117 @@ mod tests {
             extruder_stepper_free(sk_zero);
             extruder_stepper_free(sk_lead);
             extruder_stepper_free(sk_lag);
+            trapq_free(tq);
+        }
+    }
+
+    #[test]
+    fn test_synced_ve_seg_cache_exact_parity_history_tail_and_pa_gen_invalidation() {
+        unsafe {
+            let tq = trapq_alloc();
+            // Build 40 short contiguous cubic (`c3 != 0`) segments spanning 0.36 s so
+            // `eval_component_smooth` exercises in-ring interior segments, clipped endpoints,
+            // `HistoryBackCursor` history segments, and stationary tail clamping.
+            let mut t = 0.05;
+            let mut e_pos = 0.0;
+            let mut ex_pos = 0.0;
+            for i in 0..40usize {
+                let mt = 0.009;
+                let c1 = 2.0 + ((i % 7) as f64) * 1.1;
+                let c2 = if (i & 1) == 0 { 15.0 } else { -12.0 };
+                let c3 = if (i % 3) == 0 { 220.0 } else { -180.0 };
+                let wx = 0.25 + ((i % 4) as f64) * 0.2;
+                let seg = MoveSeg {
+                    print_time: t,
+                    move_t: mt,
+                    c1,
+                    c2,
+                    c3,
+                    start_pos: Coord::new(e_pos, 0.0, ex_pos),
+                    axes_r: Coord::new(1.0, 1.0, wx),
+                };
+                let d = (c1 + (c2 + c3 * mt) * mt) * mt;
+                trapq_append_segs(tq, &seg, 1);
+                e_pos += d;
+                ex_pos += wx * d;
+                t += mt;
+            }
+            trapq_check_sentinels(tq);
+            // Finalize the earliest 0.14 s into `tq.history` so backward scans cross `back_pos <= 1`
+            // into `HistoryBackCursor` while forward scans near the end hit stationary tail clamping.
+            trapq_finalize_moves(tq, 0.14, 0.0);
+
+            let a_x = [0.18, 0.32, 0.32, 0.18];
+            let t_x = [0.0, 0.005, 0.010, 0.015];
+            let a_y = [0.5, 0.5];
+            let t_y = [0.0, 0.0124];
+
+            let sk = extruder_stepper_alloc();
+            itersolve_set_trapq(sk, tq, 0.002);
+            extruder_set_pressure_advance_nl(sk, 0.0, 0.0289, 0.060, 0.688, 1.996);
+            assert_eq!(
+                extruder_set_shaper_params(sk, b'x' as c_char, 4, a_x.as_ptr(), t_x.as_ptr()),
+                0
+            );
+            assert_eq!(
+                extruder_set_shaper_params(sk, b'y' as c_char, 2, a_y.as_ptr(), t_y.as_ptr()),
+                0
+            );
+            extruder_set_viscoelastic_params(sk, 1, 0.0, 0.160, 0.314, 0.004);
+            extruder_set_time_offset(sk, 0.0015);
+
+            let tq_ref = &*tq;
+            let n_moves = tq_ref.moves_len();
+            assert!(n_moves >= 12);
+
+            // 1. Compare cached `eval_component_smooth` against uncached `eval_component_smooth_cold`
+            //    across Total, AxisX, AxisY, and PaOnly at front (history), middle, and tail segments!
+            let kinds = [
+                ExtruderSmoothKind::Total { pa_scale: 0.686 },
+                ExtruderSmoothKind::AxisX { pa_scale: 0.686 },
+                ExtruderSmoothKind::AxisY { pa_scale: 0.686 },
+                ExtruderSmoothKind::PaOnly,
+            ];
+            let sample_segs = [1usize, 2, n_moves / 2, n_moves - 2, n_moves - 1];
+            if let KinKind::Extruder(ref es) = (*sk).kind {
+                for &seg_idx in &sample_segs {
+                    let cur = MoveCursor::from_trapq(tq_ref, seg_idx);
+                    for frac in [0.0, 0.35, 0.85, 1.0] {
+                        let mt = frac * cur.m.move_t;
+                        for &kind in &kinds {
+                            let fast_small = eval_component_smooth(es, cur, mt, 0.003, 1.0 / (0.003 * 0.003), kind);
+                            let cold_small = eval_component_smooth_cold(es, cur, mt, 0.003, 1.0 / (0.003 * 0.003), kind);
+                            assert!(
+                                (fast_small - cold_small).abs() < 1.0e-11,
+                                "small-hst mismatch seg={seg_idx} frac={frac}: fast={fast_small} cold={cold_small}"
+                            );
+                            let fast_big = eval_component_smooth(es, cur, mt, 0.080, 1.0 / (0.080 * 0.080), kind);
+                            let cold_big = eval_component_smooth_cold(es, cur, mt, 0.080, 1.0 / (0.080 * 0.080), kind);
+                            assert!(
+                                (fast_big - cold_big).abs() < 1.0e-11,
+                                "big-hst mismatch seg={seg_idx} frac={frac}: fast={fast_big} cold={cold_big}"
+                            );
+                        }
+                    }
+                }
+            }
+
+            // 2. Live PA change mid-stream must bump `pa_gen` and invalidate cached `(k_sec, de0)`!
+            let mid_cur = MoveCursor::from_trapq(tq_ref, n_moves / 2);
+            let before = (*sk).calc_position(mid_cur, 0.5 * mid_cur.m.move_t);
+            extruder_set_pressure_advance_nl(sk, 0.0, 0.065, 0.060, 0.55, 1.5);
+            let after = (*sk).calc_position(mid_cur, 0.5 * mid_cur.m.move_t);
+            assert!(
+                (after - before).abs() > 1.0e-3,
+                "pa_gen must invalidate cached PA chord on parameter update: before={before} after={after}"
+            );
+            if let KinKind::Extruder(ref es) = (*sk).kind {
+                let fast_after = eval_component_smooth(es, mid_cur, 0.5 * mid_cur.m.move_t, 0.080, 1.0 / (0.080 * 0.080), ExtruderSmoothKind::PaOnly);
+                let cold_after = eval_component_smooth_cold(es, mid_cur, 0.5 * mid_cur.m.move_t, 0.080, 1.0 / (0.080 * 0.080), ExtruderSmoothKind::PaOnly);
+                assert!((fast_after - cold_after).abs() < 1.0e-11);
+            }
+
+            extruder_stepper_free(sk);
             trapq_free(tq);
         }
     }

@@ -185,6 +185,10 @@ impl StagedRamParams {
         let b0k = clamp_f32(self.leso_b0k, 0.20, 5.0);
         self.leso_b0k = b0k;
         foc.leso.b0_rad_s2_per_a = b0_base * b0k;
+        // Keep inertial torque feedforward (`J_total = J_rotor / b0k`) physically consistent with
+        // `LESO` `b0 = Ke / J_total` so tuning `0x74` (`leso_b0k`, e.g. `0.36` for CoreXY gantry)
+        // improves both `iq_ffd` acceleration feedforward and `z3` disturbance estimation together.
+        foc.ffd_total_inertia_kg_m2 = foc.spec.rotor_inertia_kg_m2 / b0k;
         foc.leso.wp_rad_s = clamp_f32(self.leso_wp, 50.0, 9000.0);
         self.leso_wp = foc.leso.wp_rad_s;
         foc.leso.ws_rad_s = clamp_f32(self.leso_ws, 200.0, 9000.0);
@@ -416,10 +420,13 @@ impl Rs485Server {
         }
 
         let prev_crc_rej = self.parser.crc_rejections;
-        let (drained, had_uart_err) = hal.drain_rs485_circular_rx(io, |b| {
+        let (drained, uart_err_flags) = hal.drain_rs485_circular_rx(io, |b| {
             self.parser.ingest_byte(b);
         });
-        if had_uart_err {
+        // Only latch `WARN_BIT_COMM_ERROR` on true RX overrun (`ORE`), CRC rejection, or an
+        // incomplete frame timeout; ignore bare half-duplex RS485 DE bus-release `FE`/`NE`/`PE`
+        // glitches when all `0xF7` frames arrive with valid CRC.
+        if (uart_err_flags & crate::pac::USART_STATR_ORE) != 0 {
             foc.warning_bits |= WARN_BIT_COMM_ERROR;
         }
         if drained > 0 {
@@ -433,7 +440,7 @@ impl Rs485Server {
         }
 
         let matched = self.pop_next_matching_from_parser();
-        if self.parser.crc_rejections != prev_crc_rej && had_uart_err {
+        if self.parser.crc_rejections != prev_crc_rej {
             foc.warning_bits |= WARN_BIT_COMM_ERROR;
         }
         matched.map(|f| {
@@ -1269,6 +1276,11 @@ mod tests {
         )
         .unwrap();
         assert!((foc.pos_kp - 260.0).abs() < 1.0e-4);
+        assert!(
+            (foc.ffd_total_inertia_kg_m2 - foc.spec.rotor_inertia_kg_m2 / srv.staged.leso_b0k)
+                .abs()
+                < 1.0e-9
+        );
         let (_, st_fl, _, d_fl, _) = send_and_parse(
             &mut srv,
             &mut io,
@@ -1535,6 +1547,19 @@ mod tests {
         io.push_rs485_rx_bytes(&[0x12, 0x34]);
         srv_022.poll_at_tick(&mut io, &mut hal, &mut foc_022, &cal_022, 210);
         let _ = io.take_tx_bytes();
+
+        // Bare half-duplex bus-release `FE`/`NE` glitch with a valid frame must NOT latch `WARN_BIT_COMM_ERROR`
+        foc_022.warning_bits = 0;
+        io.usart3_statr |= crate::pac::USART_STATR_FE | crate::pac::USART_STATR_NE;
+        io.push_rs485_rx_bytes(&f1[..n1]);
+        srv_022.poll_at_tick(&mut io, &mut hal, &mut foc_022, &cal_022, 215);
+        let _ = io.take_tx_bytes();
+        assert_eq!(foc_022.warning_bits & WARN_BIT_COMM_ERROR, 0);
+
+        // True hardware RX overrun (`ORE`) sets `WARN_BIT_COMM_ERROR`
+        io.usart3_statr |= crate::pac::USART_STATR_ORE;
+        srv_022.poll_at_tick(&mut io, &mut hal, &mut foc_022, &cal_022, 218);
+        assert_ne!(foc_022.warning_bits & WARN_BIT_COMM_ERROR, 0);
 
         // UART framing error + bad CRC frame sets `WARN_BIT_COMM_ERROR`
         foc_022.warning_bits = 0;
