@@ -55,12 +55,16 @@ pub const RCC_CTLR_PLLRDY: u32 = 1 << 25;
 
 pub const RCC_CFGR0_SW_MASK: u32 = 0x03;
 pub const RCC_CFGR0_SW_HSI: u32 = 0x00;
+pub const RCC_CFGR0_SW_HSE: u32 = 0x01;
 pub const RCC_CFGR0_SW_PLL: u32 = 0x02;
 pub const RCC_CFGR0_SWS_MASK: u32 = 0x0C;
 pub const RCC_CFGR0_SWS_HSI: u32 = 0x00;
+pub const RCC_CFGR0_SWS_HSE: u32 = 0x04;
 pub const RCC_CFGR0_SWS_PLL: u32 = 0x08;
-pub const RCC_CFGR0_PPRE1_DIV2: u32 = 0x04 << 8; // APB1 = 72 MHz
-pub const RCC_CFGR0_ADCPRE_DIV8: u32 = 0x03 << 14; // ADCCLK = 18 MHz
+pub const RCC_CFGR0_PPRE1_MASK: u32 = 0x07 << 8;
+pub const RCC_CFGR0_PPRE1_DIV2: u32 = 0x04 << 8; // APB1 = 72 MHz at 144 MHz HCLK
+pub const RCC_CFGR0_ADCPRE_MASK: u32 = 0x03 << 14;
+pub const RCC_CFGR0_ADCPRE_DIV8: u32 = 0x03 << 14; // ADCCLK = 18 MHz at 144 MHz PCLK2
 pub const RCC_CFGR0_PLLSRC_HSE: u32 = 1 << 16;
 pub const RCC_CFGR0_PLLMUL12: u32 = 0x0A << 18; // 12 MHz * 12 = 144 MHz (0x0028_0000)
 
@@ -79,6 +83,8 @@ pub const RCC_APB2_SPI1EN: u32 = 1 << 12;
 /// Non-GPIO APB2 peripheral reset mask (never reset IOPA/IOPB/IOPC/IOPD so PB9 never glitches).
 pub const RCC_APB2_NON_GPIO_RESET_MASK: u32 =
     RCC_APB2_AFIOEN | RCC_APB2_ADC1EN | RCC_APB2_ADC2EN | RCC_APB2_TIM1EN | RCC_APB2_SPI1EN;
+/// APB2 peripheral clocks gated off between decimated `9.3 Hz` polls during `12 MHz HSE` standby.
+pub const RCC_APB2_STANDBY_GATE_MASK: u32 = RCC_APB2_ADC1EN | RCC_APB2_ADC2EN | RCC_APB2_SPI1EN;
 pub const RCC_APB1_TIM3EN: u32 = 1 << 1;
 pub const RCC_APB1_USART3EN: u32 = 1 << 18;
 pub const RCC_APB1_PERIPH_RESET_MASK: u32 = RCC_APB1_TIM3EN | RCC_APB1_USART3EN;
@@ -209,8 +215,10 @@ pub const USART_CTLR1_RE: u32 = 1 << 2;
 pub const USART_CTLR1_TE: u32 = 1 << 3;
 pub const USART_CTLR1_UE: u32 = 1 << 13;
 pub const USART_CTLR3_DMAR: u32 = 1 << 6;
-/// `PCLK1 = 72 MHz` / `230,400` baud = `312.5` -> `0x0139` (`+0.16%` baud error).
+/// `PCLK1 = 72 MHz` / `230,400` baud = `312.5` -> `0x0139` (`-0.16%` baud error).
 pub const USART3_BRR_230400_AT_72MHZ: u32 = 313;
+/// `PCLK1 = 12 MHz` (HSE, `PPRE1 = /1`) / `230,400` baud = `52.083` -> `0x0034` (`+0.16%` baud error).
+pub const USART3_BRR_230400_AT_12MHZ: u32 = 52;
 
 pub const DMA1_CH3_BASE: u32 = DMA1_BASE + 0x08 + 2 * 20; // USART3_RX
 pub const DMA_CFGR_OFF: u32 = 0x00;
@@ -336,7 +344,10 @@ impl RealCh32v303Io {
         if wire.is_empty() {
             return false;
         }
-        Self::delay_stk_cycles_mmio(8_640);
+        let is_12mhz = (core::ptr::read_volatile((RCC_BASE + RCC_CFGR0_OFF) as usize as *const u32)
+            & RCC_CFGR0_SWS_MASK)
+            == RCC_CFGR0_SWS_HSE;
+        Self::delay_stk_cycles_mmio(if is_12mhz { 720 } else { 8_640 });
         core::ptr::write_volatile((GPIOA_BASE + GPIO_BCR_OFF) as usize as *mut u32, 1 << 0);
         let ctlr1_ptr = (USART3_BASE + USART_CTLR1_OFF) as usize as *mut u32;
         let statr_ptr = (USART3_BASE + USART_STATR_OFF) as usize as *const u32;
@@ -371,7 +382,10 @@ impl RealCh32v303Io {
                 }
             }
         }
-        Self::delay_stk_cycles_mmio(3_600);
+        let is_12mhz_post = (core::ptr::read_volatile((RCC_BASE + RCC_CFGR0_OFF) as usize as *const u32)
+            & RCC_CFGR0_SWS_MASK)
+            == RCC_CFGR0_SWS_HSE;
+        Self::delay_stk_cycles_mmio(if is_12mhz_post { 300 } else { 3_600 });
         let post_statr = core::ptr::read_volatile(statr_ptr);
         if (post_statr & (USART_STATR_RXNE | USART_STATR_ERR_MASK)) != 0 {
             let _ = core::ptr::read_volatile(datar_ptr as *const u32);
@@ -593,6 +607,9 @@ pub struct SimCh32v303Io {
     pub usart3_tc_fail: bool,
     pub adc_jeoc_timeout: bool,
     pub rcc_enforce_pll_lock: bool,
+    pub apb1_overclock_violation: bool,
+    pub usart3_baud_mismatch_during_tx: bool,
+    pub gated_periph_access_violation: bool,
     pub adc2_dual_trigger_violation: bool,
     pub adc_eoc_latency: u8,
     adc1_eoc_cnt: core::cell::Cell<u8>,
@@ -654,7 +671,7 @@ impl SimCh32v303Io {
             gpioa_outdr: 0,
             gpiob_cfglr: 0x4444_4444,
             gpiob_cfghr: 0x4444_4444,
-            gpiob_indr: 1 << 5, // PB5 (~EN) defaults HIGH (disabled) at boot
+            gpiob_indr: (1 << 5) | (1 << 11), // PB5 (~EN) & PB11 (USART3_RX) default HIGH idle at boot
             gpiob_outdr: 0,
             gpioc_cfghr: 0x4444_4444,
             gpioc_outdr: 0,
@@ -711,6 +728,9 @@ impl SimCh32v303Io {
             usart3_tc_fail: false,
             adc_jeoc_timeout: false,
             rcc_enforce_pll_lock: false,
+            apb1_overclock_violation: false,
+            usart3_baud_mismatch_during_tx: false,
+            gated_periph_access_violation: false,
             adc2_dual_trigger_violation: false,
             adc_eoc_latency: 0,
             adc1_eoc_cnt: core::cell::Cell::new(0),
@@ -831,6 +851,33 @@ impl SimCh32v303Io {
             if (trig & EXTI_LINE8_PB8_DIR) != 0 {
                 self.exti_intfr |= EXTI_LINE8_PB8_DIR;
             }
+        }
+    }
+
+    #[inline]
+    pub fn set_pb11_rx_idle_high(&mut self, idle_high: bool) {
+        if idle_high {
+            self.gpiob_indr |= 1 << 11;
+        } else {
+            self.gpiob_indr &= !(1 << 11);
+        }
+    }
+
+    #[inline]
+    pub fn pclk1_hz(&self) -> u32 {
+        let sysclk = match self.rcc_cfgr0 & RCC_CFGR0_SW_MASK {
+            RCC_CFGR0_SW_HSI => 8_000_000,
+            RCC_CFGR0_SW_HSE => 12_000_000,
+            RCC_CFGR0_SW_PLL => 144_000_000,
+            _ => 8_000_000,
+        };
+        let ppre1 = (self.rcc_cfgr0 >> 8) & 0x07;
+        match ppre1 {
+            0..=3 => sysclk,
+            4 => sysclk / 2,
+            5 => sysclk / 4,
+            6 => sysclk / 8,
+            _ => sysclk / 16,
         }
     }
 
@@ -1050,6 +1097,9 @@ impl ChipIo for SimCh32v303Io {
                 } else {
                     self.rcc_cfgr0 = val;
                 }
+                if self.pclk1_hz() > 72_000_000 {
+                    self.apb1_overclock_violation = true;
+                }
             }
             a if a == RCC_BASE + RCC_APB2PRSTR_OFF => self.rcc_apb2prstr = val,
             a if a == RCC_BASE + RCC_APB1PRSTR_OFF => self.rcc_apb1prstr = val,
@@ -1128,6 +1178,9 @@ impl ChipIo for SimCh32v303Io {
             a if a == ADC1_BASE + ADC_CTLR1_OFF => self.adc1_ctlr1 = val,
             a if a == ADC1_BASE + ADC_ISQR_OFF => self.adc1_isqr = val,
             a if a == ADC1_BASE + ADC_CTLR2_OFF => {
+                if self.rcc_apb2pcenr != 0 && (self.rcc_apb2pcenr & RCC_APB2_ADC1EN) == 0 {
+                    self.gated_periph_access_violation = true;
+                }
                 self.adc1_ctlr2 = val;
                 if (val & ADC_CTLR2_CAL) != 0 {
                     // Simulate CH32V303 hardware CAL writing calibration offset (~2055) to RDATAR + EOC
@@ -1156,6 +1209,9 @@ impl ChipIo for SimCh32v303Io {
             a if a == ADC2_BASE + ADC_CTLR1_OFF => self.adc2_ctlr1 = val,
             a if a == ADC2_BASE + ADC_ISQR_OFF => self.adc2_isqr = val,
             a if a == ADC2_BASE + ADC_CTLR2_OFF => {
+                if self.rcc_apb2pcenr != 0 && (self.rcc_apb2pcenr & RCC_APB2_ADC2EN) == 0 {
+                    self.gated_periph_access_violation = true;
+                }
                 if (self.adc1_ctlr1 & ADC_CTLR1_DUALMOD_INJEC_SIMULT) != 0
                     && (val & ADC_CTLR2_JEXTTRIG) != 0
                     && (val & ADC_CTLR2_JEXTSEL_SW) == 0
@@ -1182,7 +1238,13 @@ impl ChipIo for SimCh32v303Io {
             }
             a if a == SPI1_BASE + SPI_CTLR1_OFF => self.spi1_ctlr1 = val,
             a if a == USART3_BASE + USART_STATR_OFF => self.usart3_statr = val,
-            a if a == USART3_BASE + USART_BRR_OFF => self.usart3_brr = val,
+            a if a == USART3_BASE + USART_BRR_OFF => {
+                if (self.usart3_ctlr1 & USART_CTLR1_UE) != 0 {
+                    self.usart3_baud_mismatch_during_tx = true;
+                } else {
+                    self.usart3_brr = val;
+                }
+            }
             a if a == USART3_BASE + USART_CTLR1_OFF => self.usart3_ctlr1 = val,
             a if a == USART3_BASE + USART_CTLR3_OFF => self.usart3_ctlr3 = val,
             a if a == DMA1_CH3_BASE + DMA_CFGR_OFF => self.dma1_ch3_cfgr = val,
@@ -1286,6 +1348,9 @@ impl ChipIo for SimCh32v303Io {
     }
 
     fn spi1_transfer4(&mut self, tx: [u8; 4]) -> Option<[u8; 4]> {
+        if self.rcc_apb2pcenr != 0 && (self.rcc_apb2pcenr & RCC_APB2_SPI1EN) == 0 {
+            self.gated_periph_access_violation = true;
+        }
         self.spi1_transfer_count = self.spi1_transfer_count.wrapping_add(1);
         if self.encoder_timeout {
             return None;
@@ -1302,6 +1367,12 @@ impl ChipIo for SimCh32v303Io {
     fn usart3_tx_byte(&mut self, byte: u8) -> bool {
         if self.usart3_tx_fail {
             return false;
+        }
+        if self.usart3_brr != 0 {
+            let baud = self.pclk1_hz() / self.usart3_brr;
+            if !(224_640..=236_160).contains(&baud) {
+                self.usart3_baud_mismatch_during_tx = true;
+            }
         }
         if self.pa0_rs485_de_high() {
             self.pa0_was_high_during_tx = true;
@@ -1525,5 +1596,35 @@ mod tests {
         );
         assert_ne!(io.read_u32(ADC2_BASE + ADC_STATR_OFF) & ADC_STATR_EOC, 0);
         assert_ne!(io.read_u32(ADC2_BASE + ADC_STATR_OFF) & ADC_STATR_JEOC, 0);
+
+        // Exercise SimCh32v303Io PCLK1 overclock, baud mismatch, and gated-peripheral violation detectors
+        let mut v_io = SimCh32v303Io::new();
+        v_io.set_pb11_rx_idle_high(false);
+        assert_eq!(v_io.gpiob_indr & (1 << 11), 0);
+        v_io.set_pb11_rx_idle_high(true);
+        assert_ne!(v_io.gpiob_indr & (1 << 11), 0);
+        v_io.write_u32(RCC_BASE + RCC_CFGR0_OFF, RCC_CFGR0_SW_PLL); // PPRE1=/1 at 144 MHz -> 144 MHz > 72 MHz!
+        assert!(v_io.apb1_overclock_violation);
+        assert_eq!(v_io.pclk1_hz(), 144_000_000);
+        v_io.write_u32(RCC_BASE + RCC_CFGR0_OFF, RCC_CFGR0_SW_HSE | (5 << 8)); // 12 MHz / 4
+        assert_eq!(v_io.pclk1_hz(), 3_000_000);
+        v_io.write_u32(RCC_BASE + RCC_CFGR0_OFF, RCC_CFGR0_SW_HSE | (6 << 8)); // 12 MHz / 8
+        assert_eq!(v_io.pclk1_hz(), 1_500_000);
+        v_io.write_u32(RCC_BASE + RCC_CFGR0_OFF, RCC_CFGR0_SW_HSE | (7 << 8)); // 12 MHz / 16
+        assert_eq!(v_io.pclk1_hz(), 750_000);
+        v_io.write_u32(RCC_BASE + RCC_CFGR0_OFF, 0x03); // reserved SW -> 8 MHz fallback
+        assert_eq!(v_io.pclk1_hz(), 8_000_000);
+        v_io.write_u32(USART3_BASE + USART_BRR_OFF, USART3_BRR_230400_AT_72MHZ);
+        let _ = v_io.usart3_tx_byte(0xAA);
+        assert!(v_io.usart3_baud_mismatch_during_tx);
+        v_io.usart3_baud_mismatch_during_tx = false;
+        v_io.write_u32(USART3_BASE + USART_CTLR1_OFF, USART_CTLR1_UE);
+        v_io.write_u32(USART3_BASE + USART_BRR_OFF, USART3_BRR_230400_AT_12MHZ);
+        assert!(v_io.usart3_baud_mismatch_during_tx);
+        v_io.write_u32(RCC_BASE + RCC_APB2PCENR_OFF, RCC_APB2_TIM1EN);
+        v_io.write_u32(ADC1_BASE + ADC_CTLR2_OFF, ADC_CTLR2_ADON);
+        v_io.write_u32(ADC2_BASE + ADC_CTLR2_OFF, ADC_CTLR2_ADON);
+        let _ = v_io.spi1_transfer4([0x30, 0x03, 0, 0]);
+        assert!(v_io.gated_periph_access_violation);
     }
 }

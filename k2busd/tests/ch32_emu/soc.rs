@@ -94,14 +94,22 @@ pub struct Ch32v303Soc {
     pub pb4_step_high: bool,
     pub pb5_enable_low: bool,
     pub pb8_dir_high: bool,
+    pub pb11_rx_low: bool,
 
     // Fault/audit instrumentation
     pub flash_ctrl_write_violation: bool,
     pub iwdg_reset_fired: bool,
+    pub apb1_overclock_violation: bool,
+    pub usart3_baud_violation: bool,
+    pub periph_clock_gate_violation: bool,
+    pub usart3_ue_glitch_count: u32,
+    pub pll_off_ticks: u64,
+    pub clock_12mhz_ticks: u64,
 
     // RCC / FLASH
     pub rcc_ctlr: u32,
     pub rcc_cfgr0: u32,
+    pub pll_lock_polls: u32,
     pub rcc_apb2prstr: u32,
     pub rcc_apb1prstr: u32,
     pub rcc_ahbpcenr: u32,
@@ -136,6 +144,7 @@ pub struct Ch32v303Soc {
     pub tim1_atrlr: u32,
     pub tim1_rptcr: u32,
     pub tim1_rptcr_rem: u32,
+    pub tim1_sub_ticks: u32,
     pub tim1_ccr: [u32; 4],
     pub tim1_bdtr: u32,
     pub tim1_up_irq_count: u64,
@@ -220,10 +229,18 @@ impl Ch32v303Soc {
             pb4_step_high: false,
             pb5_enable_low: false,
             pb8_dir_high: false,
+            pb11_rx_low: false,
             flash_ctrl_write_violation: false,
             iwdg_reset_fired: false,
+            apb1_overclock_violation: false,
+            usart3_baud_violation: false,
+            periph_clock_gate_violation: false,
+            usart3_ue_glitch_count: 0,
+            pll_off_ticks: 0,
+            clock_12mhz_ticks: 0,
             rcc_ctlr: 0x03, // HSI ready
             rcc_cfgr0: 0,
+            pll_lock_polls: 0,
             rcc_apb2prstr: 0,
             rcc_apb1prstr: 0,
             rcc_ahbpcenr: 0,
@@ -254,6 +271,7 @@ impl Ch32v303Soc {
             tim1_atrlr: 0,
             tim1_rptcr: 0,
             tim1_rptcr_rem: 0,
+            tim1_sub_ticks: 0,
             tim1_ccr: [2520; 4],
             tim1_bdtr: 0,
             tim1_up_irq_count: 0,
@@ -315,8 +333,15 @@ impl Ch32v303Soc {
 
     pub fn reset_peripherals_preserve_sram_and_flash(&mut self) {
         self.iwdg_reset_fired = false;
+        self.apb1_overclock_violation = false;
+        self.usart3_baud_violation = false;
+        self.periph_clock_gate_violation = false;
+        self.usart3_ue_glitch_count = 0;
+        self.pll_off_ticks = 0;
+        self.clock_12mhz_ticks = 0;
         self.rcc_ctlr = 0x03;
         self.rcc_cfgr0 = 0;
+        self.pll_lock_polls = 0;
         self.rcc_apb2prstr = 0;
         self.rcc_apb1prstr = 0;
         self.rcc_ahbpcenr = 0;
@@ -339,6 +364,7 @@ impl Ch32v303Soc {
         self.tim1_intfr = 0;
         self.tim1_rptcr = 0;
         self.tim1_rptcr_rem = 0;
+        self.tim1_sub_ticks = 0;
         self.tim1_bdtr = 0;
         self.tim1_ccr = [2520; 4];
         self.tim1_up_irq_count = 0;
@@ -429,11 +455,66 @@ impl Ch32v303Soc {
         ])
     }
 
+    #[inline]
+    pub fn sysclk_hz(&self) -> u32 {
+        match self.rcc_cfgr0 & 0x3 {
+            0 => 8_000_000,
+            1 => 12_000_000,
+            2 => {
+                let pll_src_hse = (self.rcc_cfgr0 & (1 << 16)) != 0;
+                let base = if pll_src_hse { 12_000_000 } else { 4_000_000 };
+                let mul_bits = (self.rcc_cfgr0 >> 18) & 0x0F;
+                let mul = if mul_bits == 0x0A { 12 } else { (mul_bits + 2).min(18) };
+                base * mul
+            }
+            _ => 8_000_000,
+        }
+    }
+
+    #[inline]
+    pub fn pclk1_hz(&self) -> u32 {
+        let sys = self.sysclk_hz();
+        match (self.rcc_cfgr0 >> 8) & 0x7 {
+            0..=3 => sys,
+            4 => sys / 2,
+            5 => sys / 4,
+            6 => sys / 8,
+            _ => sys / 16,
+        }
+    }
+
+    #[inline]
+    pub fn pclk2_hz(&self) -> u32 {
+        let sys = self.sysclk_hz();
+        match (self.rcc_cfgr0 >> 11) & 0x7 {
+            0..=3 => sys,
+            4 => sys / 2,
+            5 => sys / 4,
+            6 => sys / 8,
+            _ => sys / 16,
+        }
+    }
+
+    #[inline]
+    pub fn usart3_baud_ok(&self) -> bool {
+        if self.usart3_brr == 0 {
+            return false;
+        }
+        let baud = self.pclk1_hz() / self.usart3_brr;
+        (224_640..=236_160).contains(&baud)
+    }
+
     pub fn push_rs485_rx_bytes(&mut self, bytes: &[u8]) {
         let dma_en = (self.dma1_ch3_cfgr & 1) != 0;
         let rx_en = (self.usart3_ctlr1 & (1 << 2)) != 0;
+        let ue = (self.usart3_ctlr1 & (1 << 13)) != 0;
         let dmar = (self.usart3_ctlr3 & (1 << 6)) != 0;
-        if !dma_en || !rx_en || !dmar {
+        if !dma_en || !rx_en || !ue || !dmar {
+            return;
+        }
+        if !self.usart3_baud_ok() {
+            self.usart3_baud_violation = true;
+            self.usart3_statr |= 1 << 1; // FE framing error on baud mismatch!
             return;
         }
         let maddr = self.dma1_ch3_maddr;
@@ -490,6 +571,9 @@ impl Ch32v303Soc {
         } else {
             indr &= !(1 << 4);
         }
+        if self.pb11_rx_low {
+            indr &= !(1 << 11);
+        }
         indr
     }
 
@@ -516,10 +600,18 @@ impl Ch32v303Soc {
         self.enc_15b = (cnt & 0x7FFF) as u16;
     }
 
-    /// Advance physical plant + STK + IWDG by one `35 µs` (`28.571 kHz`) `TIM1_UP` period.
+    /// Advance physical plant + STK + IWDG by one `35 µs` wall-clock interval, scaling `STK` and
+    /// `TIM1` rates accurately to live `SYSCLK` / `PCLK2` (`144 MHz` vs `12 MHz HSE`)!
     pub fn tick_35us(&mut self) {
+        let sysclk_mhz_div12 = (self.sysclk_hz() / 12_000_000).max(1) as u64;
         if (self.stk_ctlr & 1) != 0 {
-            self.stk_cycles = self.stk_cycles.wrapping_add(5040);
+            self.stk_cycles = self.stk_cycles.wrapping_add(420 * sysclk_mhz_div12);
+        }
+        if (self.rcc_ctlr & (1 << 24)) == 0 {
+            self.pll_off_ticks += 1;
+        }
+        if self.sysclk_hz() == 12_000_000 {
+            self.clock_12mhz_ticks += 1;
         }
         self.advance_iwdg_ticks(1);
 
@@ -574,16 +666,22 @@ impl Ch32v303Soc {
             self.theta_mech_rad += self.omega_mech_rad_s * dt;
             self.refresh_adc_and_encoder_from_plant();
 
-            // Center-aligned Mode 1 `RPTCR` decimation: `UIF` fires every `(RPTCR + 1) / 2`
-            // `35 µs` periods (`1` when `RPTCR=1` @ `28.571 kHz`, `32` when `RPTCR=63` @ `892.9 Hz`)!
-            if self.tim1_rptcr_rem > 0 {
-                self.tim1_rptcr_rem -= 1;
-            } else {
-                self.tim1_rptcr_rem = self.tim1_rptcr / 2;
-                self.tim1_intfr |= 1 << 0; // UIF
-                if (self.tim1_dmaintenr & 1) != 0 {
-                    self.pending_irq41 = true;
-                    self.tim1_up_irq_count += 1;
+            // Clock-accurate Center-Aligned Mode 1 `RPTCR` decimation:
+            // At `144 MHz` `pclk2_scale=12` (1 carrier period / `35 us`), at `12 MHz` `pclk2_scale=1`
+            // (1 carrier period / `420 us` -> `RPTCR=15` fires `UIF` every `8 * 420 us = 3.36 ms`)!
+            let pclk2_scale = (self.pclk2_hz() / 12_000_000).max(1);
+            self.tim1_sub_ticks += pclk2_scale;
+            while self.tim1_sub_ticks >= 12 {
+                self.tim1_sub_ticks -= 12;
+                if self.tim1_rptcr_rem > 0 {
+                    self.tim1_rptcr_rem -= 1;
+                } else {
+                    self.tim1_rptcr_rem = self.tim1_rptcr / 2;
+                    self.tim1_intfr |= 1 << 0; // UIF
+                    if (self.tim1_dmaintenr & 1) != 0 {
+                        self.pending_irq41 = true;
+                        self.tim1_up_irq_count += 1;
+                    }
                 }
             }
         }
@@ -703,7 +801,11 @@ impl MemoryBus for Ch32v303Soc {
                         c |= 1 << 17;
                     }
                     if (c & (1 << 24)) != 0 {
-                        c |= 1 << 25;
+                        if self.pll_lock_polls > 0 {
+                            self.pll_lock_polls -= 1;
+                        } else {
+                            c |= 1 << 25;
+                        }
                     }
                     c
                 }
@@ -951,8 +1053,26 @@ impl MemoryBus for Ch32v303Soc {
 
             // RCC
             a if (RCC_BASE..RCC_BASE + 0x40).contains(&a) => match a - RCC_BASE {
-                0x00 => self.rcc_ctlr = val,
-                0x04 => self.rcc_cfgr0 = val,
+                0x00 => {
+                    let was_pllon = (self.rcc_ctlr & (1 << 24)) != 0;
+                    let now_pllon = (val & (1 << 24)) != 0;
+                    if !was_pllon && now_pllon {
+                        self.pll_lock_polls = 4; // Model realistic PLL lock spin!
+                    }
+                    self.rcc_ctlr = val;
+                }
+                0x04 => {
+                    // Hardware ignores PLLSRC/PLLMUL writes while PLLON == 1
+                    if (self.rcc_ctlr & (1 << 24)) != 0 {
+                        const PLL_LOCK_MASK: u32 = 0x003F_0000;
+                        self.rcc_cfgr0 = (self.rcc_cfgr0 & PLL_LOCK_MASK) | (val & !PLL_LOCK_MASK);
+                    } else {
+                        self.rcc_cfgr0 = val;
+                    }
+                    if self.pclk1_hz() > 72_000_000 {
+                        self.apb1_overclock_violation = true;
+                    }
+                }
                 0x0C => self.rcc_apb2prstr = val,
                 0x10 => self.rcc_apb1prstr = val,
                 0x14 => self.rcc_ahbpcenr = val,
@@ -996,6 +1116,7 @@ impl MemoryBus for Ch32v303Soc {
                 0x14 => {
                     if (val & 1) != 0 {
                         // SWEVGR.UG: reload shadow RPTCR immediately and assert UIF (+ IRQ41 if UIE)
+                        self.tim1_sub_ticks = 0;
                         self.tim1_rptcr_rem = self.tim1_rptcr / 2;
                         self.tim1_intfr |= 1;
                         if (self.tim1_dmaintenr & 1) != 0 {
@@ -1031,74 +1152,117 @@ impl MemoryBus for Ch32v303Soc {
             },
 
             // ADC1 / ADC2
-            a if (ADC1_BASE..ADC1_BASE + 0x60).contains(&a) => match a - ADC1_BASE {
-                0x00 => self.adc1_statr &= val, // rc_w0
-                0x04 => self.adc1_ctlr1 = val,
-                0x38 => self.adc1_isqr = val,
-                0x08 => {
-                    self.adc1_ctlr2 = val & !((1 << 21) | (1 << 22));
-                    if (val & (1 << 2)) != 0 {
-                        // Simulate CH32V303 hardware CAL leaving ~2055 + EOC in RDATAR
-                        self.adc1_rdatar = 2055;
-                        self.adc1_statr |= 1 << 1;
-                    }
-                    if (val & (1 << 21)) != 0 && (self.adc1_ctlr2 & 1) != 0 {
-                        // JSWSTART dual injected simultaneous (slave requires DUALMOD=5 + ADC2.ADON=1 + ADC2.JEXTTRIG=1)
-                        self.adc_jswstart_count += 1;
-                        self.adc1_statr |= 1 << 2;
-                        if (self.adc1_ctlr1 & (0x05 << 16)) != 0
-                            && (self.adc2_ctlr2 & 1) != 0
-                            && (self.adc2_ctlr2 & (1 << 15)) != 0
-                        {
-                            self.adc2_statr |= 1 << 2;
+            a if (ADC1_BASE..ADC1_BASE + 0x60).contains(&a) => {
+                if self.rcc_apb2pcenr != 0 && (self.rcc_apb2pcenr & (1 << 9)) == 0 {
+                    self.periph_clock_gate_violation = true;
+                } else {
+                    match a - ADC1_BASE {
+                        0x00 => self.adc1_statr &= val, // rc_w0
+                        0x04 => self.adc1_ctlr1 = val,
+                        0x38 => self.adc1_isqr = val,
+                        0x08 => {
+                            self.adc1_ctlr2 = val & !((1 << 21) | (1 << 22));
+                            if (val & (1 << 2)) != 0 {
+                                // Simulate CH32V303 hardware CAL leaving ~2055 + EOC in RDATAR
+                                self.adc1_rdatar = 2055;
+                                self.adc1_statr |= 1 << 1;
+                            }
+                            if (val & (1 << 21)) != 0 && (self.adc1_ctlr2 & 1) != 0 {
+                                // JSWSTART dual injected simultaneous (slave requires DUALMOD=5 + ADC2.ADON=1 + ADC2.JEXTTRIG=1)
+                                self.adc_jswstart_count += 1;
+                                self.adc1_statr |= 1 << 2;
+                                if (self.adc1_ctlr1 & (0x05 << 16)) != 0
+                                    && (self.adc2_ctlr2 & 1) != 0
+                                    && (self.adc2_ctlr2 & (1 << 15)) != 0
+                                {
+                                    self.adc2_statr |= 1 << 2;
+                                }
+                            }
+                            if (val & (1 << 22)) != 0 {
+                                self.adc1_statr |= 1 << 1;
+                            }
                         }
-                    }
-                    if (val & (1 << 22)) != 0 {
-                        self.adc1_statr |= 1 << 1;
+                        _ => {}
                     }
                 }
-                _ => {}
-            },
-            a if (ADC2_BASE..ADC2_BASE + 0x60).contains(&a) => match a - ADC2_BASE {
-                0x00 => self.adc2_statr &= val, // rc_w0
-                0x04 => self.adc2_ctlr1 = val,
-                0x38 => self.adc2_isqr = val,
-                0x08 => {
-                    self.adc2_ctlr2 = val & !((1 << 21) | (1 << 22));
-                    if (val & (1 << 2)) != 0 {
-                        // Simulate CH32V303 hardware CAL leaving ~2055 + EOC in RDATAR
-                        self.adc2_rdatar = 2055;
-                        self.adc2_statr |= 1 << 1;
-                    }
-                    if (val & (1 << 21)) != 0 {
-                        self.adc2_statr |= 1 << 2;
-                    }
-                    if (val & (1 << 22)) != 0 {
-                        self.adc2_statr |= 1 << 1;
+            }
+            a if (ADC2_BASE..ADC2_BASE + 0x60).contains(&a) => {
+                if self.rcc_apb2pcenr != 0 && (self.rcc_apb2pcenr & (1 << 10)) == 0 {
+                    self.periph_clock_gate_violation = true;
+                } else {
+                    match a - ADC2_BASE {
+                        0x00 => self.adc2_statr &= val, // rc_w0
+                        0x04 => self.adc2_ctlr1 = val,
+                        0x38 => self.adc2_isqr = val,
+                        0x08 => {
+                            self.adc2_ctlr2 = val & !((1 << 21) | (1 << 22));
+                            if (val & (1 << 2)) != 0 {
+                                // Simulate CH32V303 hardware CAL leaving ~2055 + EOC in RDATAR
+                                self.adc2_rdatar = 2055;
+                                self.adc2_statr |= 1 << 1;
+                            }
+                            if (val & (1 << 21)) != 0 {
+                                self.adc2_statr |= 1 << 2;
+                            }
+                            if (val & (1 << 22)) != 0 {
+                                self.adc2_statr |= 1 << 1;
+                            }
+                        }
+                        _ => {}
                     }
                 }
-                _ => {}
-            },
+            }
 
             // SPI1
-            a if (SPI1_BASE..SPI1_BASE + 0x20).contains(&a) => match a - SPI1_BASE {
-                0x00 => self.spi1_ctlr1 = val,
-                0x0C => {
-                    self.spi1_tx_bytes += 1;
-                    let raw16 = (self.enc_15b & 0x7FFF) << 1;
-                    let reply = [0u8, 0u8, (raw16 >> 8) as u8, (raw16 & 0xFF) as u8];
-                    self.spi1_rx_byte = reply[self.spi1_pos & 3];
-                    self.spi1_pos = (self.spi1_pos + 1) & 3;
-                    self.spi1_rxne = true;
+            a if (SPI1_BASE..SPI1_BASE + 0x20).contains(&a) => {
+                if self.rcc_apb2pcenr != 0 && (self.rcc_apb2pcenr & (1 << 12)) == 0 {
+                    self.periph_clock_gate_violation = true;
+                } else {
+                    match a - SPI1_BASE {
+                        0x00 => self.spi1_ctlr1 = val,
+                        0x0C => {
+                            self.spi1_tx_bytes += 1;
+                            let raw16 = (self.enc_15b & 0x7FFF) << 1;
+                            let reply = [0u8, 0u8, (raw16 >> 8) as u8, (raw16 & 0xFF) as u8];
+                            self.spi1_rx_byte = reply[self.spi1_pos & 3];
+                            self.spi1_pos = (self.spi1_pos + 1) & 3;
+                            self.spi1_rxne = true;
+                        }
+                        _ => {}
+                    }
                 }
-                _ => {}
-            },
+            }
 
             // USART3 + DMA1_CH3
             a if (USART3_BASE..USART3_BASE + 0x20).contains(&a) => match a - USART3_BASE {
-                0x04 => self.usart3_tx_fifo.push_back((val & 0xFF) as u8),
-                0x08 => self.usart3_brr = val,
-                0x0C => self.usart3_ctlr1 = val,
+                0x04 => {
+                    if !self.usart3_baud_ok() {
+                        self.usart3_baud_violation = true;
+                    } else {
+                        self.usart3_tx_fifo.push_back((val & 0xFF) as u8);
+                    }
+                }
+                0x08 => {
+                    // Faithful CH32V303 silicon rule: writing BRR while UE=1 corrupts baud divider!
+                    if (self.usart3_ctlr1 & (1 << 13)) != 0 {
+                        self.usart3_baud_violation = true;
+                    } else {
+                        self.usart3_brr = val;
+                    }
+                }
+                0x0C => {
+                    // Faithful RS-485 bus glitch rule: clearing UE while PB10 is still AF_PP
+                    // (instead of OUT_PP latched HIGH) glitches PB10 LOW on shared /dev/ttyS5!
+                    let pb10_mode = (self.gpiob[1] >> 8) & 0xF;
+                    let pb10_held_high = pb10_mode == 0b0011 && (self.gpiob[3] & (1 << 10)) != 0;
+                    if (self.usart3_ctlr1 & (1 << 13)) != 0
+                        && (val & (1 << 13)) == 0
+                        && !pb10_held_high
+                    {
+                        self.usart3_ue_glitch_count += 1;
+                    }
+                    self.usart3_ctlr1 = val;
+                }
                 0x14 => self.usart3_ctlr3 = val,
                 _ => {}
             },

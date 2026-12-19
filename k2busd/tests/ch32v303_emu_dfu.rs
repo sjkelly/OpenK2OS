@@ -15,7 +15,8 @@ use k2busd::dfu::{
 };
 use k2busd::proto::{
     build_frame, decode_k2foc_err_detail, find_reply, parse_frame, ParsedFrame,
-    FUNC_ERR_DETAIL, FUNC_PROTECTION, FUNC_RS485_ADDR, FUNC_VERSION, FUNC_DEV_UUID, FUNC_GET,
+    FUNC_ERR_DETAIL, FUNC_PROTECTION, FUNC_RS485_ADDR, FUNC_SYS_PARAM, FUNC_VERSION,
+    FUNC_DEV_UUID, FUNC_GET,
 };
 
 fn trimmed_ascii(b: &[u8]) -> String {
@@ -693,22 +694,39 @@ fn virtual_real_rv32_standby_sleep_wfi_2p5s_iwdg_safe_rs485_and_exti5_wake() {
     assert_eq!(motor.soc.afio_exticr3 & 0xF000, 0x1000, "PB11 must route to EXTI11");
     assert_ne!(motor.soc.exti_evenr & (1 << 11), 0, "PB11 EXTI11 Event must wake WFE on UART start bit");
 
-    // Let 30 ms RS-485 keepalive expire (~1,100 ticks = 38.5 ms), then soak 2.45 s (> 2.0 s IWDG!)
+    // 1a. Phase-1 144 MHz WFE standby during initial 250 ms quiet dwell (~38.5 ms -> RPTCR=63, 144 MHz)
     assert!(!motor.step_app_ticks(1_200, 1_500));
-    assert_eq!(motor.soc.tim1_rptcr, 63, "standby must set TIM1->RPTCR = 63 (892.9 Hz)");
+    assert_eq!(motor.soc.tim1_rptcr, 63, "Phase-1 standby must set TIM1->RPTCR = 63 (892.9 Hz)");
+    assert_eq!(motor.soc.sysclk_hz(), 144_000_000);
+    assert_eq!(motor.soc.usart3_brr, 313);
     assert_eq!(motor.soc.tim1_bdtr, 0, "standby must clear TIM1->BDTR.MOE");
     assert!(!motor.soc.pb9_bridge_enabled());
+
+    // 1b. Let 250 ms quiet dwell elapse (~8,000 x 35 us = 280 ms) -> Phase-2 12 MHz HSE deep standby!
+    assert!(!motor.step_app_ticks(8_000, 1_500));
+    assert_eq!(motor.soc.sysclk_hz(), 12_000_000, "deep standby must switch SYSCLK -> 12 MHz HSE");
+    assert_eq!(motor.soc.pclk1_hz(), 12_000_000, "deep standby must set PPRE1=/1 (12 MHz USART3)");
+    assert_eq!(motor.soc.rcc_ctlr & (1 << 24), 0, "deep standby must power down PLL (PLLON=0)");
+    assert_eq!(motor.soc.usart3_brr, 52, "deep standby must set USART3->BRR = 52 (0x34, 230,769 baud)");
+    assert_eq!(motor.soc.tim1_rptcr, 15, "deep standby must set TIM1->RPTCR = 15 (3.36 ms @ 12 MHz)");
+    assert_eq!(
+        motor.soc.rcc_apb2pcenr & ((1 << 9) | (1 << 10) | (1 << 12)),
+        0,
+        "deep standby must gate ADC1/ADC2/SPI1 APB2 clocks off"
+    );
 
     let wfi_0 = motor.cpu.wfi_count;
     let insn_0 = motor.cpu.insn_count;
     let irq41_0 = motor.soc.tim1_up_irq_count;
     let spi_0 = motor.soc.spi1_tx_bytes;
     let adc_0 = motor.soc.adc_jswstart_count;
+    let pll_off_0 = motor.soc.pll_off_ticks;
+    let clk12_0 = motor.soc.clock_12mhz_ticks;
 
-    // 70,000 x 35 us = 2.45 seconds simulated wall clock (> 2.0 s IWDG timeout!)
+    // 70,000 x 35 us = 2.45 seconds simulated wall clock (> 2.0 s IWDG timeout!) at 12 MHz HSE!
     assert!(
         !motor.step_app_ticks(70_000, 1_500),
-        "IWDG must NEVER reset during 2.45 s WFI standby!"
+        "IWDG must NEVER reset during 2.45 s 12 MHz HSE WFE standby!"
     );
     assert_eq!(motor.mode, McuMode::AppRunning);
 
@@ -717,39 +735,88 @@ fn virtual_real_rv32_standby_sleep_wfi_2p5s_iwdg_safe_rs485_and_exti5_wake() {
     let d_irq41 = motor.soc.tim1_up_irq_count - irq41_0;
     let d_spi = motor.soc.spi1_tx_bytes - spi_0;
     let d_adc = motor.soc.adc_jswstart_count - adc_0;
+    let d_pll_off = motor.soc.pll_off_ticks - pll_off_0;
+    let d_clk12 = motor.soc.clock_12mhz_ticks - clk12_0;
 
+    assert_eq!(d_pll_off, 70_000, "PLL must remain 100% OFF throughout 2.45 s soak");
+    assert_eq!(d_clk12, 70_000, "SYSCLK must remain 100% at 12 MHz HSE throughout 2.45 s soak");
     assert!(
-        d_wfi >= 2_000,
-        "expected >= 2,000 real RV32 WFI sleep entries in 2.45 s standby, got {d_wfi}"
+        d_wfi >= 700,
+        "expected >= 700 real RV32 WFE sleep entries at 3.36 ms cadence in 2.45 s, got {d_wfi}"
     );
     assert!(
-        (2_000..=2_350).contains(&d_irq41),
-        "expected ~2,188 TIM1_UP IRQs (32x decimated vs 70,000), got {d_irq41}"
+        (700..=780).contains(&d_irq41),
+        "expected ~729 TIM1_UP IRQs (96x decimated vs 70,000), got {d_irq41}"
     );
     assert!(
-        d_spi <= 180 && d_spi >= 100,
-        "expected ~136 SPI1 bytes (~34 encoder reads at 13.95 Hz vs 280,000 active!), got {d_spi}"
+        (70..=115).contains(&d_spi),
+        "expected ~91 SPI1 bytes (~23 encoder reads at 9.30 Hz vs 280,000 active!), got {d_spi}"
     );
     assert!(
-        d_adc <= 45 && d_adc >= 25,
-        "expected ~34 ADC scans (vs 70,000 active!), got {d_adc}"
+        (18..=28).contains(&d_adc),
+        "expected ~23 ADC scans (vs 70,000 active!), got {d_adc}"
     );
     assert!(
-        d_insn < 3_000_000,
-        "expected < 1% CPU active instructions over 2.45 s standby (352M cycles available), got {d_insn}"
+        d_insn < 1_000_000,
+        "expected < 1M instructions over 2.45 s at 12 MHz HSE, got {d_insn}"
     );
     assert_eq!(motor.soc.tim1_bdtr, 0);
     assert!(!motor.soc.pb9_bridge_enabled());
+    assert!(!motor.soc.apb1_overclock_violation);
+    assert!(!motor.soc.usart3_baud_violation);
+    assert!(!motor.soc.periph_clock_gate_violation);
+    assert_eq!(motor.soc.usart3_ue_glitch_count, 0);
 
-    // RS-485 0x08 Vbus + 0x13 err_detail respond cleanly while waking from deep WFI standby!
-    let vbus_rep = host_xfer_0x08_wait(&mut motor, 0x81, &[0x00, FUNC_GET, 0x12], Some(FUNC_GET))
-        .expect("0x08 Vbus during WFI standby");
-    let vbus = f32::from_le_bytes(vbus_rep.payload[..4].try_into().unwrap());
+    // RS-485 19-channel 82-byte 0x08 telemetry, 0x0C faults, 0x06 param write+apply, AND 0x06 0xFD
+    // live clock diag ALL respond cleanly AT 12 MHz HSE without waking the 144 MHz PLL!
+    let mut get19 = vec![0x00, FUNC_GET];
+    get19.extend(0x00u8..=0x12u8);
+    let get19_rep = host_xfer_0x08_wait(&mut motor, 0x81, &get19, Some(FUNC_GET))
+        .expect("19-ch 82 B 0x08 telemetry during 12 MHz HSE WFE standby");
+    assert_eq!(get19_rep.payload.len(), 19 * 4);
+    let vbus = f32::from_le_bytes(get19_rep.payload[18 * 4..19 * 4].try_into().unwrap());
     assert!((23.5..=25.5).contains(&vbus), "unexpected standby Vbus {vbus}");
 
-    // Assert PB5 falling edge -> EXTI5 wakes out of WFI & RPTCR=63 in < 1 tick!
+    let prot_rep = host_xfer_0x08_wait(&mut motor, 0x81, &[0x00, FUNC_PROTECTION, 0x0B], Some(FUNC_PROTECTION))
+        .expect("0x0C fault poll during 12 MHz HSE standby");
+    assert_eq!(prot_rep.status, 0);
+    assert_eq!(&prot_rep.payload[..8], &[0u8; 8]);
+
+    let mut wr_kp = vec![0x00, FUNC_SYS_PARAM, 0x01, 0x46];
+    wr_kp.extend_from_slice(&300.0_f32.to_le_bytes());
+    let _ = host_xfer_0x08_wait(&mut motor, 0x81, &wr_kp, Some(FUNC_SYS_PARAM))
+        .expect("0x06 param write during 12 MHz HSE standby");
+    let _ = host_xfer_0x08_wait(&mut motor, 0x81, &[0x00, FUNC_SYS_PARAM, 0x03], Some(FUNC_SYS_PARAM))
+        .expect("0x06 param apply during 12 MHz HSE standby");
+
+    let fd_rep = host_xfer_0x08_wait(
+        &mut motor,
+        0x81,
+        &[0x00, FUNC_SYS_PARAM, 0x02, 0xFD],
+        Some(FUNC_SYS_PARAM),
+    )
+    .expect("0x06 0xFD live clock diag during 12 MHz HSE standby");
+    let fd_val = u16::from_le_bytes([fd_rep.payload[0], fd_rep.payload[1]]);
+    assert_eq!(
+        fd_val & 0x007B,
+        0x007B,
+        "real RV32 0xFD diag must report standby+12MHz+SWS_HSE+PLLOFF+BRR52+APB2_GATED, got 0x{fd_val:04x}"
+    );
+    assert_eq!(fd_val >> 8, 1);
+    assert_eq!(motor.soc.sysclk_hz(), 12_000_000, "RS-485 polls must keep PLL OFF!");
+    assert_eq!(motor.soc.rcc_ctlr & (1 << 24), 0, "PLLON must stay 0 after RS-485 polls!");
+
+    // Assert PB5 falling edge -> EXTI5 wakes directly out of 12 MHz HSE into 144 MHz PLL!
     motor.soc.set_pb5_enable_low(true);
     assert!(!motor.step_app_ticks(2, 1_500));
+    assert_eq!(motor.soc.sysclk_hz(), 144_000_000, "PB5 EXTI5 wake must restore 144 MHz PLL");
+    assert_eq!(motor.soc.pclk1_hz(), 72_000_000);
+    assert_eq!(motor.soc.usart3_brr, 313);
+    assert_eq!(
+        motor.soc.rcc_apb2pcenr & ((1 << 9) | (1 << 10) | (1 << 12)),
+        (1 << 9) | (1 << 10) | (1 << 12),
+        "PB5 EXTI5 wake must ungate ADC1/ADC2/SPI1 clocks"
+    );
     assert_eq!(
         motor.soc.tim1_rptcr, 1,
         "PB5 EXTI5 wake must immediately restore TIM1->RPTCR = 1 (28.571 kHz)"
@@ -757,7 +824,7 @@ fn virtual_real_rv32_standby_sleep_wfi_2p5s_iwdg_safe_rs485_and_exti5_wake() {
     assert_ne!(motor.soc.adc1_ctlr2 & 1, 0, "ADC1 ADON must be ON after EXTI5 wake");
     assert_ne!(motor.soc.adc2_ctlr2 & 1, 0, "ADC2 ADON must be ON after EXTI5 wake");
 
-    // Startup shunt probe + closed-loop motion after wake
+    // Startup shunt probe + closed-loop motion after 12 MHz -> 144 MHz wake
     assert!(!motor.step_app_ticks(420, 1_500));
     assert!(motor.soc.pb9_bridge_enabled(), "PB9 must energize after wake + shunt probe");
     assert_ne!(motor.soc.tim1_bdtr & (1 << 15), 0, "TIM1->BDTR.MOE must re-enable");
@@ -774,15 +841,33 @@ fn virtual_real_rv32_standby_sleep_wfi_2p5s_iwdg_safe_rs485_and_exti5_wake() {
     assert_eq!(d_active.shunt_probe, "passed");
     assert_eq!(d_active.error_code, 0, "unexpected fault after standby wake: {d_active:?}");
 
-    // M84 (PB5 = HIGH) drops PB9 + MOE immediately and re-enters standby sleep!
+    // M84 (PB5 = HIGH) drops PB9 + MOE immediately (Phase 1 RPTCR=63), then re-enters 12 MHz HSE after 250 ms!
     motor.soc.set_pb5_enable_low(false);
     assert!(!motor.step_app_ticks(2, 1_500));
     assert!(!motor.soc.pb9_bridge_enabled());
     assert_eq!(motor.soc.tim1_bdtr, 0);
     assert_eq!(motor.soc.tim1_rptcr, 63);
     assert_eq!(motor.soc.adc1_ctlr2 & 1, 0);
+    assert!(!motor.step_app_ticks(8_500, 1_500));
+    assert_eq!(motor.soc.sysclk_hz(), 12_000_000);
+    assert_eq!(motor.soc.tim1_rptcr, 15);
+    assert!(!motor.soc.apb1_overclock_violation);
+    assert!(!motor.soc.usart3_baud_violation);
+    assert!(!motor.soc.periph_clock_gate_violation);
+    assert_eq!(motor.soc.usart3_ue_glitch_count, 0);
 
-    // 2. Also verify real cross-compiled `k2foc-022-extruder.bin` survives 2.3 s WFI standby + EXTI5 wake!
+    // 1c. Verify reversible `0x0B 0x00` DFU bootloader re-entry directly FROM 12 MHz HSE standby!
+    let _ = motor.write_all(&build_frame(0x81, &[0x00, 0x0B, 0x00]).unwrap());
+    assert_eq!(
+        motor.mode,
+        McuMode::Bootloader,
+        "0x0B 0x00 DFU re-entry must work cleanly directly from 12 MHz HSE standby!"
+    );
+    probe_axis_023_ex(&mut motor, 0x81, false, 0x85, false)
+        .expect("bootloader reachable after 0x0B 0x00 from 12 MHz HSE standby");
+
+    // 2. Also verify real cross-compiled `k2foc-022-extruder.bin` enters 12 MHz HSE, survives 2.3 s
+    //    IWDG soak, replies at 12 MHz, and wakes cleanly via EXTI5!
     let fw_022 = load_k2foc_bin(Variant::Extruder022).expect("load k2foc-022-extruder");
     let (id_22, cal_22) = build_factory_flash_pages(Variant::Extruder022, 223.69, [0x22; 8]);
     let mut ext = VirtualCh32Motor::new(
@@ -808,17 +893,40 @@ fn virtual_real_rv32_standby_sleep_wfi_2p5s_iwdg_safe_rs485_and_exti5_wake() {
     let ver = host_xfer_0x08_wait(&mut ext, 0x81, &[0x00, FUNC_VERSION], Some(FUNC_VERSION))
         .expect("022 confirm boot");
     assert_eq!(trimmed_ascii(&ver.payload), "k2foc_03_022");
-    assert!(!ext.step_app_ticks(1_200, 1_500));
+    assert!(!ext.step_app_ticks(9_200, 1_500));
+    assert_eq!(ext.soc.sysclk_hz(), 12_000_000, "022 extruder must enter 12 MHz HSE deep standby");
+    assert_eq!(ext.soc.rcc_ctlr & (1 << 24), 0);
+    assert_eq!(ext.soc.tim1_rptcr, 15);
+    assert_eq!(ext.soc.usart3_brr, 52);
+
     let wfi_22 = ext.cpu.wfi_count;
     assert!(
         !ext.step_app_ticks(66_000, 1_500),
-        "022 extruder must survive 2.31 s WFI standby without IWDG reset"
+        "022 extruder must survive 2.31 s 12 MHz HSE WFE standby without IWDG reset"
     );
-    assert!(ext.cpu.wfi_count - wfi_22 >= 1_900);
-    assert_eq!(ext.soc.tim1_rptcr, 63);
+    assert!(ext.cpu.wfi_count - wfi_22 >= 650);
+    assert_eq!(ext.soc.sysclk_hz(), 12_000_000);
+    assert_eq!(ext.soc.tim1_rptcr, 15);
     assert_eq!(ext.soc.tim1_bdtr, 0);
+    let fd_22 = host_xfer_0x08_wait(
+        &mut ext,
+        0x81,
+        &[0x00, FUNC_SYS_PARAM, 0x02, 0xFD],
+        Some(FUNC_SYS_PARAM),
+    )
+    .expect("022 0xFD diag at 12 MHz HSE");
+    let fd_22_val = u16::from_le_bytes([fd_22.payload[0], fd_22.payload[1]]);
+    assert_eq!(fd_22_val & 0x007B, 0x007B);
+    assert_eq!(ext.soc.sysclk_hz(), 12_000_000);
+
     ext.soc.set_pb5_enable_low(true);
     assert!(!ext.step_app_ticks(420, 1_500));
+    assert_eq!(ext.soc.sysclk_hz(), 144_000_000);
+    assert_eq!(ext.soc.usart3_brr, 313);
     assert_eq!(ext.soc.tim1_rptcr, 1);
     assert!(ext.soc.pb9_bridge_enabled());
+    assert!(!ext.soc.apb1_overclock_violation);
+    assert!(!ext.soc.usart3_baud_violation);
+    assert!(!ext.soc.periph_clock_gate_violation);
+    assert_eq!(ext.soc.usart3_ue_glitch_count, 0);
 }

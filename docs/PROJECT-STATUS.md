@@ -35,7 +35,7 @@ and `k2busd` (`SCHED_FIFO 40`) in-process on `CPU0` via wait-free hazard-pointer
 | Adaptive mesh | Bicubic/Lagrange mesh with unhomed-Z travel guard, prime-tower coverage, and `K2MeshGuard` contamination check |
 | CFS & external spool | 4-slot load, purge, cut, unload, mid-print toolchange, ERR8 retry, runout failover, and automatic rear-spool (`SLOT=E`) detection |
 | Touchscreen & cameras | Pure-Rust `k2screen` / `k2splash` (`120 s` dim / `300 s` sleep via `PWM5`, binary `/run/k2raker-ui.sock` UI IPC), `k2cam` 720p15 V4L2 H.264 WebRTC (`/webcam/` + zero-eviction `/webcam/snapshot.h264`), and `PF2`-gated `k2vision` toolhead microscope |
-| Idle power saving | Dynamic `schedutil` (idle) / `performance` (active) T113-i CPU governor scaling (`SET_CPU_GOVERNOR`), `k2foc-fw` `WFE`/`EXTI11` motor-MCU standby sleep (`-3.0` to `-5.4 °C` die drop) + sub-deadtime `zazen_pwm_parked` hold, `300 s` chamber LED auto-off, `600 s` `idle_timeout` shutting down all fans/LED/nozzle-cam/background timers/motors, `300 s` cooldown fan cap, and `POWER_SAVE` standby macro |
+| Idle power saving | Dynamic `schedutil` (idle) / `performance` (active) T113-i CPU governor scaling (`SET_CPU_GOVERNOR`), `k2foc-fw` `WFE`/`EXTI11` + `12 MHz HSE` (`PLLON=0`, `ADC1/2+SPI1` clock-gated) motor-MCU standby (`-12.5` to `-12.7 °C` total die-rise drop / `40–58%` cooler on `X/Y/Z/Z1`) + sub-deadtime `zazen_pwm_parked` hold, `300 s` chamber LED auto-off, `600 s` `idle_timeout` shutting down all fans/LED/nozzle-cam/background timers/motors, `300 s` cooldown fan cap, and `POWER_SAVE` standby macro |
 
 ## Known limitations
 

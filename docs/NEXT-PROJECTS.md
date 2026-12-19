@@ -20,7 +20,7 @@ This document tracks the **6 flagship control, efficiency, and metrology project
 | **3 (Project 2)** | [2D Position-Dependent Spatial Input Shaping & Cross-Axis Modal Decoupling](#project-3--2d-position-dependent-spatial-input-shaping--cross-axis-modal-decoupling) | `k2chelper`, `k2pa`, `k2klippy` | **Planned** |
 | **4 (Project 3)** | [Error-Bounded $G^2$ Spline Corner Blending, Curve Reconstruction & CoreXY Diamond Kinematics](#project-4--error-bounded-g2-spline-corner-blending--corexy-diamond-kinematics) | `k2fast`, `k2klippy` | **Planned** |
 | **5 (Project 4)** | [Closed-Loop FOC Servo ADRC/Feedforward Autotuning & Predictive Voxel Cooling](#project-5--closed-loop-foc-servo-adrc-autotuning--predictive-2d-voxel-cooling) | `k2busd`, `k2chelper`, `k2klippy`, `k2fast` | **Phase 1 Landed (`FOC_SERVO_AUTOTUNE` + `0x17` traces + `Synced PA` `time_offset`); Phase 2 Voxel Cooling Planned** |
-| **6** | [Deep FOC Drive Idle Power Scaling (`144 MHz PLL → 12 MHz HSE` Standby)](#project-6--deep-foc-drive-idle-power-scaling-144-mhz-pll--12-mhz-hse-standby) | `k2foc-fw`, `k2busd` | **Phase 1 Landed (`WFE`/`EXTI11`, `458d291`); Phase 2 Deep Clock Scaling Planned** |
+| **6** | [Deep FOC Drive Idle Power Scaling (`144 MHz PLL → 12 MHz HSE` Standby)](#project-6--deep-foc-drive-idle-power-scaling-144-mhz-pll--12-mhz-hse-standby) | `k2foc-fw`, `k2busd` | **Completed & Live-Verified (Phase 1 `WFE`/`EXTI11` + Phase 2 `12 MHz HSE` `PLLON=0`)** |
 
 ---
 
@@ -145,22 +145,16 @@ Because the 5 motor boards sit inside sealed plastic endcaps fed from the `24 V`
 1. **`144 MHz` PLL + `72/144 MHz` AHB/APB peripheral clock trees** staying energized continuously during `WFE` Sleep (`~15–20 mA` @ `3.3 V` ≈ `~0.35–0.50 W` per drive),
 2. **External C30 PCB quiescent current** (`MT6826S` magnetic encoder, dual current-sense op-amps + `1.65 V` ref, RS-485 RX, gate-driver IC, and regulator quiescent draw).
 
-### Technical Plan (Phase 2 — Deep Clock-Scaled Standby)
-1. **Crystal-Accurate `144 MHz PLL → 12 MHz HSE` Downclock on Standby Entry (`k2foc-fw`):**
-   - After `boot_confirmed == true` and sustained `PB5 = HIGH` (`M84` / disabled) + quiet RS-485 bus (`> 250 ms` idle so active polling bursts stay at `144 MHz`):
-     - Switch `SYSCLK` cleanly from `PLL (144 MHz)` directly to **`HSE (12 MHz)`** (`RCC_CFGR0.SW = HSE`, `HPRE = DIV1`, `PPRE1 = DIV1`, `PPRE2 = DIV1`), wait `SWS == HSE`, then power down the PLL (`RCC_CTLR.PLLON = 0`) and reduce Flash wait states (`FLASH_ACTLR = 0`).
-     - **Why `12 MHz HSE` instead of `8 MHz HSI`:** `12 MHz` crystal gives `12,000,000 / 230,400 = 52.083` (`USART3->BRR = 0x0034`, **`0.16%` baud error** with crystal stability—vs `2.1%` + thermal RC drift on `8 MHz HSI`), AND keeps `HSE` oscillating so wake only needs `PLL` relock (`~100–200 µs`) instead of `2 ms` crystal startup!
-     - Re-scale `USART3->BRR = 0x0034` (`PCLK1 = 12 MHz`), `TIM1->PSC = 0` + `RPTCR` / `ATRLR` for `~1–4 ms` standby wakeup cadence, and gate unused `SPI1`/`ADC1`/`ADC2` APB2 peripheral clocks (`RCC_APB2PCENR`) except during the `13.95 Hz` telemetry burst.
-2. **Fast `~200 µs` Wakeup & Zero Missed Steps:**
-   - **On `PB5` falling edge (`EXTI5`):** immediately latch `TIM3->CNT` (`pending_step_anchor`), re-enable `RCC_CTLR.PLLON = 1`, wait `PLLRDY` (`~100–200 µs`—only `0–2` microsteps even at `200 mm/s`, fully captured by hardware `TIM3`!), restore `FLASH_ACTLR`, switch `SW = PLL (144 MHz)` + `PPRE1 = DIV2`, restore `USART3->BRR = 0x0139`, re-enable `ADC1`/`ADC2`/`SPI1` clocks + `ADON = 1` with `70 µs` warmup guard, and resume `28.571 kHz` FOC cleanly.
-   - **On RS-485 start bit (`EXTI11` `WFE` Event):** service single `0x08` / `0x0C` / `0x0F` / `0x13` queries directly at `12 MHz HSE` (no PLL relock needed!) so idle `k2busd` telemetry polls never wake the `144 MHz` PLL; only relock `144 MHz` on `PB5` enable or `0x05` / `0x0B` transitions.
-3. **Optional `STOP` Mode / Host-Coordinated Deep Sleep (Future):**
-   - For multi-hour unattended idle (`idle_timeout`), optionally coordinate via an RS-485 deep-sleep opcode or longer `k2busd` quiet interval to gate even more peripherals when no live telemetry is needed.
+### Phase 2 Live Results (`144 MHz PLL → 12 MHz HSE` Standby — Completed)
+Implemented crystal-accurate `144 MHz PLL → 12 MHz HSE` standby scaling (`PLLON = 0`, `PPRE1 = /1`, `ADCPRE = /2`, `USART3->BRR = 52` / `230,769 baud` `+0.16%`, `TIM1->RPTCR = 15` / `3.36 ms`, `ADC1/ADC2/SPI1` APB2 clock gating between `9.30 Hz` polls, glitch-free `PB10 = OUT_PP HIGH` → `UE = 0` → `BRR` → `UE = 1` → `PB10 = AF_PP` baud switching, and read-only live hardware register diagnostic `0xFD`):
+- **Live 6-minute quiet soak across all 5 K2 Plus drives (`21.9 °C` chamber ambient, `0` RS-485 errors / `0` retries across `893` TX / `892` RX frames, `0xFD == 0x**7B` on all bus axes):**
+  - `X`: **`37.8 °C`** (`+15.9 °C` above chamber vs `+24.5 °C` Phase-1 / `+28.6 °C` original — **`-8.6 °C` below Phase 1, `-12.7 °C` total / `-44%` heat rise!**)
+  - `Y`: **`40.7 °C`** (`+18.8 °C` above chamber vs `+27.2 °C` Phase-1 / `+31.3 °C` original — **`-8.4 °C` below Phase 1, `-12.5 °C` total / `-40%` heat rise!**)
+  - `Z`: **`34.5 °C`** (`+12.6 °C` above chamber vs `+21.0 °C` Phase-1 / `+25.3 °C` original — **`-8.4 °C` below Phase 1, `-12.7 °C` total / `-50%` heat rise!**)
+  - `Z1`: **`31.1 °C`** (`+9.2 °C` above chamber vs `+16.7 °C` Phase-1 / `+21.7 °C` original — **`-7.5 °C` below Phase 1, `-12.5 °C` total / `-58%` heat rise!**)
+  - `E`: **`34.2 °C`** (`+12.3 °C` above chamber vs `+16.2 °C` original, `0` faults, `boot_confirmed=true`)
+- **Verified wake/sleep & DFU:** 3 consecutive `12 MHz HSE ↔ 144 MHz PLL` `EXTI5` wake/sleep cycles (`0` retries, `0` faults, `0.0 µm` `zazen` hold) plus live `0x0B 0x00` DFU re-entry directly from `12 MHz HSE` standby.
+- **Full RV32IMFC silicon emulation (`ch32v303_emu_dfu`):** enforces `PCLK1 <= 72 MHz`, `UE == 0` during `USART3->BRR` writes with `PB10` held `OUT_PP HIGH`, live `USART3` baud matching against `PCLK1`, `RCC_APB2PCENR` clock gating, and `TIM1` `144 MHz ↔ 12 MHz` rate scaling across both `023` and `022` binaries.
 
-### Expected Payoff & Safety Invariants
-- **Expected savings:** an additional **`~5–8 °C`** die-temperature drop (`~0.35–0.50 W` per drive, bringing total standby savings to `~4–5 W` across all 5 motors and `X`/`Y` idle temps into the mid-`30s °C`).
-- **Safety invariants:**
-  - Never downclock before `boot_confirmed == true` (45 s `BOOT_COMMS_DEADMAN_TICKS` auto-DFU stays exact).
-  - Never lose `USART3` framing during `144 MHz ↔ 12 MHz` clock switching (only switch when `USART3_STATR.TC == 1`, `RXNE == 0`, and `PB11 == HIGH` idle).
-  - Keep `IWDG` (independent `40 kHz` LSI domain) petted every `~18–50 ms` (`> 40×` margin below `2.0 s` timeout).
-  - Add full `RCC_CFGR0` `SWS` / `PLLON` / `USART3_BRR` baud-validation enforcement to `k2busd/tests/ch32_emu` so real compiled `023`/`022` binaries are verified end-to-end before flashing.
+### Remaining Optional Future Work
+- **Optional `STOP` Mode / Host-Coordinated Deep Sleep:** For multi-hour unattended idle (`idle_timeout`), optionally coordinate via an RS-485 deep-sleep opcode or longer `k2busd` quiet interval to gate remaining clocks when no live telemetry is needed.

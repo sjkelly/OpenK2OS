@@ -14,7 +14,11 @@ use k2foc_core::{
 
 use crate::cal_flash::LoadedCalibration;
 use crate::hal::{Ch32FocHal, ShuntProbeStatus};
-use crate::pac::{ChipIo, BOOTLOADER_MAGIC_NORMAL_APP, BOOTLOADER_MAGIC_SRAM_ADDR};
+use crate::pac::{
+    ChipIo, BOOTLOADER_MAGIC_NORMAL_APP, BOOTLOADER_MAGIC_SRAM_ADDR, RCC_APB2PCENR_OFF,
+    RCC_APB2_STANDBY_GATE_MASK, RCC_BASE, RCC_CFGR0_OFF, RCC_CFGR0_SWS_HSE, RCC_CFGR0_SWS_MASK,
+    RCC_CTLR_OFF, RCC_CTLR_PLLRDY, USART3_BASE, USART3_BRR_230400_AT_12MHZ, USART_BRR_OFF,
+};
 
 pub const FUNC_CONTROL: u8 = 0x05;
 pub const FUNC_SYS_PARAM: u8 = 0x06;
@@ -661,7 +665,7 @@ impl Rs485Server {
                         let mut p = [0u8; 8];
                         p[0] = st;
                         p[1] = FUNC_SYS_PARAM;
-                        let plen = self.encode_param_read(pid, hal, foc, cal, &mut p[2..]);
+                        let plen = self.encode_param_read(pid, io, hal, foc, cal, &mut p[2..]);
                         tx_len = encode_frame_no_alloc(self.rs485_addr, &p[..2 + plen], tx_wire)
                             .unwrap_or(0);
                     }
@@ -899,9 +903,10 @@ impl Rs485Server {
         }
     }
 
-    fn encode_param_read(
+    fn encode_param_read<IO: ChipIo>(
         &self,
         pid: u8,
+        io: &IO,
         hal: &Ch32FocHal,
         foc: &FocController,
         cal: &LoadedCalibration,
@@ -992,6 +997,29 @@ impl Rs485Server {
             0xFA => put_i16(hal.shunt_probe_avg_ia_ma, out),
             0xFB => put_i16(hal.shunt_probe_avg_ib_ma, out),
             0xFC => put_i16(hal.shunt_probe_avg_id1_ma, out),
+            // Read-only power/clock standby diagnostics (`0xFD`, never writable):
+            // b0=standby_sleep_active, b1=clock_scaled_12mhz, b2=zazen_pwm_parked,
+            // b3=(SWS==HSE), b4=(PLLRDY==0), b5=(USART3_BRR==52), b6=(ADC1/2+SPI1 gated),
+            // b8..15=clock_scale_entries.min(255)
+            0xFD => {
+                let sws_hse = (io.read_u32(RCC_BASE + RCC_CFGR0_OFF) & RCC_CFGR0_SWS_MASK)
+                    == RCC_CFGR0_SWS_HSE;
+                let pll_off = (io.read_u32(RCC_BASE + RCC_CTLR_OFF) & RCC_CTLR_PLLRDY) == 0;
+                let brr_12m = (io.read_u32(USART3_BASE + USART_BRR_OFF) & 0xFFFF)
+                    == USART3_BRR_230400_AT_12MHZ;
+                let apb2_gated = (io.read_u32(RCC_BASE + RCC_APB2PCENR_OFF)
+                    & RCC_APB2_STANDBY_GATE_MASK)
+                    == 0;
+                let flags = (hal.standby_sleep_active as u16)
+                    | ((hal.clock_scaled_12mhz as u16) << 1)
+                    | ((foc.zazen_pwm_parked as u16) << 2)
+                    | ((sws_hse as u16) << 3)
+                    | ((pll_off as u16) << 4)
+                    | ((brr_12m as u16) << 5)
+                    | ((apb2_gated as u16) << 6)
+                    | (hal.clock_scale_entries.min(255) << 8);
+                put_u16(flags, out)
+            }
             // Read-only probation, calibration & effective loop resistance diagnostics (never writable)
             0xEC => put_u16(cal.flash_e0_off, out),
             0xED => put_u16(
