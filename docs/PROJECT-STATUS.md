@@ -29,13 +29,13 @@ and `k2busd` (`SCHED_FIFO 40`) in-process on `CPU0` via wait-free hazard-pointer
 | Extrusion & viscoelastic PA | Carreau non-linear shear-thinning PA (`EXPONENT`, `REF_VELOCITY`), high-flow droop compensation (`SET_FLOW_DROOP`), **XY-shaper-synchronized extrusion (`Synced PA`)**, and **2-state Maxwell viscoelastic PA** (`SLOW_SMOOTH_TIME`, `SLOW_WEIGHT`, `VE_LEAD`) |
 | Zero-waste pre-print `SMART_PRIME_CAL` | Stage-1 `800 Hz` HX711 chute staircase solving shear-thinning $n$, cold-core/slip `SET_MAX_FLOW`, moisture pops, and 2-state viscoelastic relaxation + Stage-2 pre-warmed `1600×1200` optical Flow+Z (Zone A) & Non-Linear PA+Droop (Zone B) calibration with anti-ooze post-camera re-prime |
 | Predictive thermal & safety control | Lookahead volumetric-flow + part-fan hotend feedforward with online `(K_flow, K_fan)` adaptation (**`0.322 °C` RMS hotend error** across 150-layer Benchy under `100%` part fan), high-temp PID (`>280 °C`), `20 s / 2.0 °C` `verify_heater`, and `VerifyHeater::check_sample_jump` thermistor step-discontinuity emergency stop |
-| In-print health & post-print audit | Closed-loop `ExtrusionHealthMonitor` (HX711 squeeze-adapted force + FOC `iq` partial-clog auto-derate, upstream tangle, and slip detection), `PRINT_MODEL_REPORT` (`print_model_telemetry.jsonl`), and `END_PRINT` `1600×1200` (`48.5 px/mm`) down-facing microscope `POST_PRINT_SURFACE_AUDIT` |
-| Cold boot & closed-loop servos | 5× RS485 FOC servos woken by `k2busd` (`SCHED_FIFO 40`); X/Y sensorless stall homing with self-healing `x` `Kp` restore, live MCU temps/faults, and K2 Plus motorized strain-gauge `BELT_TENSION` |
+| In-print health & post-print audit | Closed-loop `ExtrusionHealthMonitor` (HX711 squeeze-adapted force + FOC `iq` partial-clog auto-derate, upstream tangle, slip detection, and online thermal tare-drift tracking), `PRINT_MODEL_REPORT` (`print_model_telemetry.jsonl`), and `END_PRINT` `1600×1200` (`48.5 px/mm`) specular-immune down-facing microscope `POST_PRINT_SURFACE_AUDIT` |
+| Cold boot & open-source FOC servos | All 5 RS485 closed-loop servos (`X/Y/Z/Z1` `023`, `E` `022`) running open-source Rust `k2foc-fw` (`28.571 kHz` FOC + LESO/ADRC + FWC up to `800 mm/s` + `0x17` synchronized trace buffer + `FOC_SERVO_AUTOTUNE` with `Synced PA` `time_offset`), woken by `k2busd` (`SCHED_FIFO 40`), with X/Y sensorless stall homing, live MCU temps/faults, and K2 Plus motorized strain-gauge `BELT_TENSION` |
 | Z reference & warm fast-home | `PA15` / `PA8` optical bottom switches (`KZ_ALIGN_BOTTOM`) + cumulative `Z_TILT_ADJUST` (`hark_z_tilt.json`) on cold start (`~100.4 s`), then `SMART_HOME_Z` single load-cell tap (`~9.8–15.0 s`, `<1 µm` repeatability) across warm prints |
 | Adaptive mesh | Bicubic/Lagrange mesh with unhomed-Z travel guard, prime-tower coverage, and `K2MeshGuard` contamination check |
 | CFS & external spool | 4-slot load, purge, cut, unload, mid-print toolchange, ERR8 retry, runout failover, and automatic rear-spool (`SLOT=E`) detection |
 | Touchscreen & cameras | Pure-Rust `k2screen` / `k2splash` (`120 s` dim / `300 s` sleep via `PWM5`, binary `/run/k2raker-ui.sock` UI IPC), `k2cam` 720p15 V4L2 H.264 WebRTC (`/webcam/` + zero-eviction `/webcam/snapshot.h264`), and `PF2`-gated `k2vision` toolhead microscope |
-| Idle power saving | Dynamic `schedutil` (idle) / `performance` (active) T113-i CPU governor scaling (`SET_CPU_GOVERNOR`), `300 s` chamber LED auto-off, `600 s` `idle_timeout` shutting down all fans/LED/nozzle-cam/background timers/motors, `300 s` cooldown fan cap, and `POWER_SAVE` standby macro |
+| Idle power saving | Dynamic `schedutil` (idle) / `performance` (active) T113-i CPU governor scaling (`SET_CPU_GOVERNOR`), `k2foc-fw` `WFE`/`EXTI11` motor-MCU standby sleep (`-3.0` to `-5.4 °C` die drop) + sub-deadtime `zazen_pwm_parked` hold, `300 s` chamber LED auto-off, `600 s` `idle_timeout` shutting down all fans/LED/nozzle-cam/background timers/motors, `300 s` cooldown fan cap, and `POWER_SAVE` standby macro |
 
 ## Known limitations
 
@@ -44,10 +44,12 @@ and `k2busd` (`SCHED_FIFO 40`) in-process on `CPU0` via wait-free hazard-pointer
   and `structure_version=1` boards still need community verification.
 - Sub-board MCUs (`mcu`, `nozzle_mcu`, `bed_mcu`) keep Creality's signed-VLQ firmware
   by design; `k2klippy` speaks those native dictionaries directly in Rust.
-- Motor speed-loop notch filters (`0x92–0x9d`) and torque-ripple tables (`0x9e–0xa7`)
-  are locked in motor controller ROM; RAM-tunable `Kp`, feedforward, and `LESO`
-  registers (`0x42–0x79`) are open (see [MOTOR-CONTROLLER.md](MOTOR-CONTROLLER.md)
-  and Project 5 in [NEXT-PROJECTS.md](NEXT-PROJECTS.md)).
+- On stock Creality `mot2_002_081` motor firmware, speed-loop notch filters
+  (`0x92–0x9d`) and torque-ripple tables (`0x9e–0xa7`) are locked in ROM while
+  RAM-tunable `Kp`, feedforward, and `LESO` registers (`0x42–0x79`) remain open;
+  flashing open-source Rust `k2foc-fw` (live-verified across all 5 axes on K2
+  Plus `F008`; see [MOTOR-FOC-COMMISSIONING.md](MOTOR-FOC-COMMISSIONING.md))
+  unlocks full servo, `0x17` trace, and standby power control.
 - Updates are built declaratively via Nix and flashed atomically to the inactive
   A/B slot rather than mutating SquashFS in place ([NIX-DEPLOY.md](NIX-DEPLOY.md)).
 - Power-loss recovery (`PLR_STATUS` / `PLR_RESUME`) has full Rust unit coverage but
