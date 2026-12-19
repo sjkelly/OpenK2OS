@@ -3686,6 +3686,22 @@ pub fn analyze_post_print_top_surface(
     }
 
     let n = interior_pts.len() as f64;
+    let mut fg_lumas: Vec<f32> = interior_pts
+        .iter()
+        .map(|&(x, y)| luma.data[y * w + x])
+        .collect();
+    fg_lumas.sort_by(|a, b| a.total_cmp(b));
+    let p50_fg = fg_lumas[fg_lumas.len() / 2] as f64;
+    // Clamp the trench ceiling to `1.08 * p50_fg` so coaxial-LED specular glints (240..255) on
+    // glossy filament cannot drag `close_env` upward and misclassify normal diffuse plastic
+    // (`v ~ p50_fg`) as dark under-extrusion trenches, while keeping full sensitivity to dark gaps.
+    let ce_cap = (1.08 * p50_fg).max(26.0);
+    let gap_luma_cap = 0.68 * p50_fg;
+    // Floor `open_env` at `0.85 * p50_fg` so dark micro-texture or perimeter bore edges cannot
+    // inflate `ridge_rel` on normal diffuse plastic, and require genuinely bright specular ridges.
+    let oe_floor = (0.85 * p50_fg).max(26.0);
+    let ridge_luma_min = (p50_fg + 78.0).max(175.0);
+
     let mut sum_l = 0.0f64;
     let mut sum_l2 = 0.0f64;
     let mut sum_grad = 0.0f64;
@@ -3695,8 +3711,8 @@ pub fn analyze_post_print_top_surface(
     for &(x, y) in &interior_pts {
         let idx = y * w + x;
         let v = luma.data[idx] as f64;
-        let ce = (close_env.data[idx] as f64).max(26.0);
-        let oe = (open_env.data[idx] as f64).max(26.0);
+        let ce = (close_env.data[idx] as f64).min(ce_cap).max(26.0);
+        let oe = (open_env.data[idx] as f64).max(oe_floor);
         sum_l += v;
         sum_l2 += v * v;
         let gx = (luma.data[idx + 1] - luma.data[idx - 1]).abs() as f64 * 0.5;
@@ -3705,10 +3721,10 @@ pub fn analyze_post_print_top_surface(
 
         let trench_rel = (ce - v) / ce;
         let ridge_rel = (v - oe) / oe;
-        if trench_rel >= 0.28 {
+        if trench_rel >= 0.34 && v < gap_luma_cap {
             gap_cnt += 1;
         }
-        if ridge_rel >= 0.34 && v >= 175.0 {
+        if ridge_rel >= 0.42 && v >= ridge_luma_min {
             ridge_cnt += 1;
         }
     }
@@ -5911,6 +5927,9 @@ pub struct ExtrusionHealthMonitor {
     /// Calibrated Extruder FOC motor torque current model: `|iq|_hat(Q) = iq_rest_a + iq_k_a * Q^pa_exponent`.
     pub iq_rest_a: f64,
     pub iq_k_a: f64,
+    /// Flow rate `Q` (mm^3/s) at which Stage 1 sampled `iq_high`, used to preserve `iq` scale
+    /// accurately when `sync_active_pa_exponent` transitions from Stage-1 `n` to optical `n`.
+    pub iq_seed_q_ref: f64,
     /// Non-blocking 2-phase HX711 capture state (`None` = idle, `Some(t)` = armed at monotonic `t`).
     pub armed_at_monotonic: Option<f64>,
     pub last_poll_monotonic: Option<f64>,
@@ -5925,6 +5944,7 @@ pub struct ExtrusionHealthMonitor {
     pub slip_streak: u32,
     pub polarity_flip_streak: u32,
     pub layer_squeeze_adapt_remaining: u8,
+    pub layer_squeeze_adapted: bool,
     pub learn_force_samples: Vec<(f64, f64)>,
     pub learn_iq_samples: Vec<(f64, f64)>,
     pub last_sample: Option<ExtrusionHealthSample>,
@@ -5957,6 +5977,7 @@ impl ExtrusionHealthMonitor {
             noise_counts: 200.0,
             iq_rest_a: 0.08,
             iq_k_a: 0.0,
+            iq_seed_q_ref: 12.0,
             armed_at_monotonic: None,
             last_poll_monotonic: None,
             was_printing: false,
@@ -5970,6 +5991,7 @@ impl ExtrusionHealthMonitor {
             slip_streak: 0,
             polarity_flip_streak: 0,
             layer_squeeze_adapt_remaining: 0,
+            layer_squeeze_adapted: false,
             learn_force_samples: Vec::new(),
             learn_iq_samples: Vec::new(),
             last_sample: None,
@@ -6002,6 +6024,7 @@ impl ExtrusionHealthMonitor {
             self.force_k_counts = s1.force_k_counts;
             self.pa_exponent = s1.pa_exponent.clamp(0.45, 1.0);
             self.layer_squeeze_adapt_remaining = 4;
+            self.layer_squeeze_adapted = false;
             self.learn_force_samples.clear();
         }
         if let Some((iq_rest, q_high, iq_high)) = foc_iq_rest_and_high {
@@ -6009,6 +6032,7 @@ impl ExtrusionHealthMonitor {
             self.iq_rest_a = rest_abs;
             if q_high >= 2.0 && iq_high.abs() > rest_abs + 0.03 {
                 let net = iq_high.abs() - rest_abs;
+                self.iq_seed_q_ref = q_high.clamp(2.0, 60.0);
                 self.iq_k_a = (net / q_high.powf(self.pa_exponent)).clamp(0.005, 0.50);
                 self.learn_iq_samples.clear();
             }
@@ -6017,18 +6041,21 @@ impl ExtrusionHealthMonitor {
     }
 
     /// Synchronize `pa_exponent` with the active fused optical/slot `SET_PRESSURE_ADVANCE EXPONENT=`
-    /// while preserving expected force & `iq` scale at `Q_ref = 12.0 mm^3/s`.
+    /// while preserving expected force scale at `Q_ref = 12.0 mm^3/s` and `iq` scale at the true
+    /// Stage-1 `iq_seed_q_ref`.
     pub fn sync_active_pa_exponent(&mut self, new_exp: f64) {
         if !new_exp.is_finite() {
             return;
         }
         let clamped = new_exp.clamp(0.45, 1.0);
         if (clamped - self.pa_exponent).abs() > 1.0e-3 {
-            let scale_12 = 12.0_f64.powf(self.pa_exponent - clamped);
+            let de = self.pa_exponent - clamped;
             if self.iq_k_a > 0.0 {
-                self.iq_k_a = (self.iq_k_a * scale_12).clamp(0.005, 0.50);
+                let scale_iq = self.iq_seed_q_ref.clamp(2.0, 60.0).powf(de);
+                self.iq_k_a = (self.iq_k_a * scale_iq).clamp(0.005, 0.50);
             }
             if self.force_k_counts > 10.0 {
+                let scale_12 = 12.0_f64.powf(de);
                 self.force_k_counts *= scale_12;
             }
             self.pa_exponent = clamped;
@@ -6076,23 +6103,39 @@ impl ExtrusionHealthMonitor {
         foc_iq_opt: Option<f64>,
     ) -> ExtrusionHealthDecision {
         // 1. Zero-flow travel / retract window: track thermal strain-gauge rest drift & idle FOC current!
-        if flow_mm3_s <= 0.20 && prev_flow_mm3_s <= 0.20 {
-            if let Some(raw) = raw_hx711_opt.filter(|v| v.is_finite()) {
-                match self.rest_raw_counts {
-                    None => self.rest_raw_counts = Some(raw),
-                    Some(prev_rest) => {
-                        // Reject bed-contact spikes (> 90,000 counts) while allowing 100%-fan
-                        // strain-gauge thermal drift (~30,000-45,000 counts over 10+ min) to re-zero.
-                        if (raw - prev_rest).abs() < 90_000.0 {
-                            self.rest_raw_counts = Some(0.75 * prev_rest + 0.25 * raw);
+        if flow_mm3_s <= 0.20 {
+            if prev_flow_mm3_s <= 0.20 {
+                if let Some(raw) = raw_hx711_opt.filter(|v| v.is_finite()) {
+                    match self.rest_raw_counts {
+                        None => self.rest_raw_counts = Some(raw),
+                        Some(prev_rest) => {
+                            // Reject bed-contact spikes (> 90,000 counts) while allowing 100%-fan
+                            // strain-gauge thermal drift (~30,000-50,000 counts over 10+ min) to re-zero.
+                            if (raw - prev_rest).abs() < 90_000.0 {
+                                self.rest_raw_counts = Some(0.70 * prev_rest + 0.30 * raw);
+                            }
                         }
                     }
                 }
-            }
-            if let Some(iq) = foc_iq_opt.filter(|v| v.is_finite()) {
-                let iq_abs = iq.abs();
-                if iq_abs < 0.35 {
-                    self.iq_rest_a = 0.80 * self.iq_rest_a + 0.20 * iq_abs;
+                if let Some(iq) = foc_iq_opt.filter(|v| v.is_finite()) {
+                    let iq_abs = iq.abs();
+                    if iq_abs < 0.35 {
+                        self.iq_rest_a = 0.80 * self.iq_rest_a + 0.20 * iq_abs;
+                    }
+                }
+            } else if let (Some(raw), Some(prev_rest)) = (
+                raw_hx711_opt.filter(|v| v.is_finite()),
+                self.rest_raw_counts,
+            ) {
+                // Fast prints often have <300 ms travels (`flow <= 0.20` while `prev_flow > 0.20`).
+                // Residual melt pressure can only push `signed = force_polarity * (raw - prev_rest)`
+                // positive; when `signed < 0` (non-extrusion direction) and the extruder motor is
+                // quiescent (`|iq| < 0.35 A`, excluding active retraction yank), safely track
+                // downward thermal tare drift without ever absorbing residual melt pressure.
+                let motor_idle = foc_iq_opt.map_or(true, |iq| iq.is_finite() && iq.abs() < 0.35);
+                let signed = self.force_polarity * (raw - prev_rest);
+                if motor_idle && signed > -90_000.0 && signed < 0.0 {
+                    self.rest_raw_counts = Some(0.70 * prev_rest + 0.30 * raw);
                 }
             }
             return ExtrusionHealthDecision::Healthy;
@@ -6172,19 +6215,51 @@ impl ExtrusionHealthMonitor {
                 let ef0 = (self.force_k_counts * q_pow).max(3.0 * self.noise_counts);
                 let prev_rem = self.layer_squeeze_adapt_remaining;
                 self.layer_squeeze_adapt_remaining -= 1;
-                // `0.8 mm` nozzles on solid bottom layers normally draw ~0.60-0.75 A; keep the
+                // `0.8 mm` nozzles on solid bottom layers normally draw ~0.50-0.75 A; keep the
                 // squeeze-adapt gate below genuine partial-clog / tangle currents (>= 0.90 A) and
                 // never adapt away an already-escalating clog (`clog_streak > 0` or derated).
                 let motor_ok = self.clog_streak == 0
                     && !self.derated_this_print
                     && foc_iq_opt.map_or(true, |iq| iq.abs() < 0.90);
-                if nf > 2.2 * ef0 && motor_ok && q_pow > 0.5 {
+                let adapted_force = if nf > 2.2 * ef0 && motor_ok && q_pow > 0.5 {
                     let obs_k = nf / q_pow;
                     self.force_k_counts = if prev_rem == 4 {
                         obs_k
                     } else {
                         0.45 * self.force_k_counts + 0.55 * obs_k
                     };
+                    self.layer_squeeze_adapted = true;
+                    true
+                } else {
+                    false
+                };
+                // Open-air chute Stage-1 `iq_k_a` misses both nozzle-to-bed layer squeeze and
+                // steady gearbox/PTFE kinetic friction. When `force_k_counts` adapts from open-air
+                // chute to bed squeeze (or while `nozzle_force` stays in a strictly healthy
+                // `0.75..1.35x` band, never collapsed like a tangle nor elevated like a clog),
+                // blend `iq_k_a` across the same 4-sample startup window.
+                if motor_ok && self.tangle_streak == 0 && q_pow > 0.5 && self.iq_k_a > 0.0 {
+                    if let Some(iq) = foc_iq_opt.filter(|v| v.is_finite()) {
+                        let net = (iq.abs() - self.iq_rest_a).max(0.0);
+                        let obs_iq_k = (net / q_pow).clamp(0.005, 0.50);
+                        let force_healthy_band = nf >= 0.75 * ef0 && nf <= 1.35 * ef0;
+                        let should_adapt_iq = (adapted_force && iq.abs() < 0.85)
+                            || (self.layer_squeeze_adapted && force_healthy_band && iq.abs() < 0.85)
+                            || (force_healthy_band
+                                && obs_iq_k > 1.35 * self.iq_k_a
+                                && iq.abs() < 0.72);
+                        if should_adapt_iq {
+                            self.iq_k_a = if prev_rem == 4 {
+                                obs_iq_k
+                            } else {
+                                0.45 * self.iq_k_a + 0.55 * obs_iq_k
+                            };
+                            if self.layer_squeeze_adapted && force_healthy_band {
+                                self.force_k_counts =
+                                    0.45 * self.force_k_counts + 0.55 * (nf / q_pow);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -6615,7 +6690,18 @@ impl ExtrusionHealthMonitor {
             if let Some(te) = r.temp_e_c.filter(|v| v.is_finite()) {
                 pk_te = Some(pk_te.map_or(te, |p| p.max(te)));
             }
-            if r.flow_mm3_s <= 0.20 && r.prev_flow_mm3_s <= 0.20 {
+            if r.flow_mm3_s <= 0.20
+                && (r.prev_flow_mm3_s <= 0.20
+                    || (r.iq_e_a.map_or(true, |v| v.abs() < 0.35)
+                        && matches!(
+                            (r.raw_hx711, r.rest_raw_counts),
+                            (Some(raw), Some(rest))
+                                if {
+                                    let signed = self.force_polarity * (raw - rest);
+                                    signed > -90_000.0 && signed <= 0.0
+                                }
+                        )))
+            {
                 zero_rows.push(r);
             }
             if r.steady {
@@ -9357,6 +9443,164 @@ mod tests {
     }
 
     #[test]
+    fn extrusion_health_rescales_iq_at_stage1_qref_adapts_layer_iq_and_tracks_travel_tare_drift() {
+        let mut mon = ExtrusionHealthMonitor::new(ExtrusionHealthConfig::default());
+        let s1 = StaircaseRheologyResult {
+            ok: true,
+            reason: None,
+            pa_exponent: 1.0,
+            pa_ref_vel: 2.0,
+            chute_pa_k0: 0.039,
+            tau_high_s: Some(0.025),
+            tau_decay_s: Some(0.058),
+            ve_slow_smooth_s: Some(0.16),
+            ve_slow_weight: 0.311,
+            ve_lead_s: 0.0056,
+            melt_ceiling_mm3_s: None,
+            cold_core_knee_mm3_s: Some(25.4),
+            max_clean_flow_mm3_s: 36.0,
+            r_squared: 0.96,
+            confidence: 0.96,
+            drift_rate_counts_per_s: 15.0,
+            rest_raw_counts: -3_130_521.5,
+            force_polarity: 1.0,
+            force_k_counts: 3_000.0,
+            noise_counts: 200.0,
+            moisture_pop_count: 0,
+            wet_filament_warning: false,
+            steps: Vec::new(),
+        };
+        // Stage 1 samples open-air `iq = -0.52 A` at `q_high = 36 mm^3/s` with `n = 1.0`,
+        // then cached optical profile switches `pa_exponent` to `0.688`.
+        mon.seed_from_stage1(&s1, Some((0.01, 36.0, -0.52)));
+        assert!((mon.iq_seed_q_ref - 36.0).abs() < 1e-6);
+        let expected_iq_at_36_before = mon.iq_k_a * 36.0_f64.powf(1.0);
+        mon.sync_active_pa_exponent(0.688);
+        let expected_iq_at_36_after = mon.iq_k_a * 36.0_f64.powf(0.688);
+        assert!(
+            (expected_iq_at_36_after - expected_iq_at_36_before).abs() < 1e-3,
+            "iq scale at q_high=36 must be preserved across n=1.0->0.688: before={expected_iq_at_36_before} after={expected_iq_at_36_after}"
+        );
+
+        mon.on_print_state(true);
+        let rest0 = -3_130_521.5_f64;
+
+        // Layer 3-5 steady samples adapt BOTH `force_k_counts` and `iq_k_a` cleanly across 4 polls
+        let startup = [
+            (10.0, 5.72, 72_481.5, -0.386),
+            (12.0, 18.37, 153_306.5, -0.437),
+            (14.0, 17.40, 174_037.5, -0.485),
+            (16.0, 17.36, 168_388.5, -0.528),
+        ];
+        for (t, q, f, iq) in startup {
+            let dec = mon.evaluate_observation(t, q, q, Some(rest0 + f), Some(iq));
+            assert_eq!(dec, ExtrusionHealthDecision::Healthy);
+        }
+        assert!(mon.layer_squeeze_adapted);
+        assert!(
+            (mon.iq_k_a - 0.073).abs() < 0.015,
+            "expected layer-adapted iq_k_a ~ 0.073, got {}",
+            mon.iq_k_a
+        );
+
+        // Short <300ms travels (`flow=0`, `prev_flow=16`) during fast printing:
+        // 1. Residual positive melt pressure (`+82,000 cts`) MUST NOT pull `rest_raw_counts` upward!
+        let rest_before_res = mon.rest_raw_counts.unwrap();
+        assert_eq!(
+            mon.evaluate_observation(20.0, 0.0, 16.0, Some(rest_before_res + 82_000.0), Some(0.04)),
+            ExtrusionHealthDecision::Healthy
+        );
+        assert!((mon.rest_raw_counts.unwrap() - rest_before_res).abs() < 1e-6);
+
+        // 2. Active retraction tug (`|iq| = 0.55 A >= 0.35 A`) MUST NOT pull `rest_raw_counts`!
+        assert_eq!(
+            mon.evaluate_observation(22.0, 0.0, 16.0, Some(rest_before_res - 35_000.0), Some(-0.55)),
+            ExtrusionHealthDecision::Healthy
+        );
+        assert!((mon.rest_raw_counts.unwrap() - rest_before_res).abs() < 1e-6);
+
+        // 3. Quiescent short travels (`|iq| < 0.35 A`, thermal drift `-36,000 cts`) DO track rest drift
+        //    and also feed `build_model_report` `zero_flow_rows` / `tare_drift_counts`!
+        for (idx, (t, raw_drifted, tc)) in [
+            (24.0, rest0 - 15_000.0, 24.0),
+            (26.0, rest0 - 26_000.0, 26.0),
+            (28.0, rest0 - 34_000.0, 27.5),
+            (30.0, rest0 - 36_000.0, 28.0),
+            (32.0, rest0 - 36_000.0, 28.2),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(
+                mon.evaluate_observation(t, 0.0, 16.0, Some(raw_drifted), Some(-0.02)),
+                ExtrusionHealthDecision::Healthy
+            );
+            let ctx = PrintTelemetryContext {
+                x_mm: 175.0,
+                y_mm: 175.0,
+                z_mm: 5.0 + (idx as f64) * 3.0,
+                layer: Some(20 + (idx as u32) * 8),
+                nozzle_temp_c: 220.0,
+                nozzle_target_c: 220.0,
+                chamber_temp_c: Some(tc),
+                part_fan_speed: 1.0,
+                ..PrintTelemetryContext::default()
+            };
+            mon.record_print_telemetry(t, 0.0, 16.0, Some(raw_drifted), Some(-0.02), &ctx);
+        }
+        let rest_tracked = mon.rest_raw_counts.unwrap();
+        assert!(
+            rest_tracked < rest0 - 22_000.0 && rest_tracked > rest0 - 37_000.0,
+            "expected short-travel thermal drift tracking, got rest={rest_tracked} (rest0={rest0})"
+        );
+        let rep = mon.build_model_report("run3_benchy.gcode", None, None);
+        assert_eq!(rep.zero_flow_rows, 5);
+        assert!(rep.tare_drift_counts.is_some());
+
+        // 4. Healthy Layer-61 extrusion under `-36,000 cts` thermal drift stays Healthy (no false tangle!)
+        for t in [40.0, 42.0, 44.0, 46.0] {
+            let dec = mon.evaluate_observation(
+                t,
+                13.9,
+                13.9,
+                Some((rest0 - 36_000.0) + 124_000.0),
+                Some(-0.55),
+            );
+            assert_eq!(dec, ExtrusionHealthDecision::Healthy, "false pause at t={t}");
+        }
+        assert_eq!(mon.tangle_streak, 0);
+
+        // 5. Genuine upstream spool tangle (`iq = -1.05 A`, collapsed melt force `0.60x`) still pauses!
+        let f_exp = mon.force_k_counts * 13.9_f64.powf(0.688);
+        for t in [50.0, 52.0] {
+            let _ = mon.evaluate_observation(
+                t,
+                13.9,
+                13.9,
+                Some(rest_tracked + 0.60 * f_exp),
+                Some(-1.05),
+            );
+        }
+        let dtangle = mon.evaluate_observation(
+            54.0,
+            13.9,
+            13.9,
+            Some(rest_tracked + 0.58 * f_exp),
+            Some(-1.08),
+        );
+        assert!(
+            matches!(
+                dtangle,
+                ExtrusionHealthDecision::PausePrint {
+                    fault: ExtrusionFaultKind::UpstreamTangle,
+                    ..
+                }
+            ),
+            "expected genuine upstream tangle pause, got {dtangle:?}"
+        );
+    }
+
+    #[test]
     fn mechanical_health_evaluates_belt_skew_foc_friction_damped_shaper_and_freshness() {
         let dir = temp_test_dir("mech_health");
         let store = dir.join("hark_mech_health.json");
@@ -9541,6 +9785,50 @@ mod tests {
         assert!(res_gap.ok);
         assert_eq!(res_gap.verdict, "under_extruded_gaps");
         assert!(res_gap.dark_gap_fraction >= 0.12);
+
+        // 3. Well-fused glossy PLA chimney ring with scattered coaxial-LED specular glints (v=246)
+        //    must stay `well_fused` instead of misclassifying normal diffuse plastic (v=158) as dark gaps.
+        let mut glossy = RgbImage::new(w, h, [0, 0, 0]);
+        for y in 0..h {
+            for x in 0..w {
+                let dx = (x as f64) - 160.0;
+                let dy = (y as f64) - 120.0;
+                let r = dx.hypot(dy);
+                let v = if (24.0..=68.0).contains(&r) {
+                    // Sparse concentric coaxial specular glints (~7% of ring) on smooth diffuse PLA
+                    if ((r as usize) % 13 == 0) && ((x + y) % 3 == 0) {
+                        246u8
+                    } else {
+                        (158.0 + 10.0 * ((r as f64) * 0.5).sin()).round() as u8
+                    }
+                } else {
+                    10u8
+                };
+                glossy.set(x, y, [v, v, v]);
+            }
+        }
+        let res_glossy =
+            analyze_post_print_top_surface(&glossy, 175.0, 175.0, 48.0, 60.0, "/tmp/glossy.jpg");
+        assert!(res_glossy.ok, "res_glossy={res_glossy:?}");
+        assert_eq!(res_glossy.verdict, "well_fused", "res_glossy={res_glossy:?}");
+        assert!(res_glossy.dark_gap_fraction < 0.05, "res_glossy={res_glossy:?}");
+
+        // 4. Over-extruded surface with periodic bright specular plow ridges (v=248 on v=165 tracks)
+        let mut ridged = RgbImage::new(w, h, [0, 0, 0]);
+        for y in 0..h {
+            for x in 0..w {
+                let v = if (y % 8) < 2 { 248u8 } else { 165u8 };
+                ridged.set(x, y, [v, v, v]);
+            }
+        }
+        let res_ridge =
+            analyze_post_print_top_surface(&ridged, 175.0, 175.0, 48.0, 60.0, "/tmp/ridge.jpg");
+        assert!(res_ridge.ok, "res_ridge={res_ridge:?}");
+        assert_eq!(
+            res_ridge.verdict, "over_extruded_ridges",
+            "res_ridge={res_ridge:?}"
+        );
+        assert!(res_ridge.specular_ridge_fraction >= 0.14);
     }
 
     #[test]
