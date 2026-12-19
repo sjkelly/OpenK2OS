@@ -37,9 +37,11 @@ pub const ADC_FULL_SCALE: f32 = 4096.0;
 pub const CURRENT_AMP_GAIN_V_V: f32 = 20.0;
 pub const VBUS_DIVIDER_GAIN: f32 = 11.234;
 
-/// Isolated `1 KiB` factory calibration flash page address & version key on `CH32V303CBT6`.
+/// Isolated `1 KiB` factory calibration flash page address & supported version keys on `CH32V303CBT6`
+/// (`0x024B` from `mot2_002_081`, `0x0249` from `mot2_002_077`).
 pub const FACTORY_CAL_FLASH_ADDR: u32 = 0x0802_2C00;
 pub const FACTORY_CAL_FLASH_KEY: u16 = 0x024B;
+pub const FACTORY_CAL_FLASH_KEY_077: u16 = 0x0249;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BoardVariant {

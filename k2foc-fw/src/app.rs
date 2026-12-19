@@ -51,6 +51,7 @@ impl<IO: ChipIo> FocFirmwareNode<IO> {
                 raw_flash_key: 0,
                 expected_csum: 0,
                 actual_csum: 0,
+                flash_e0_off: 0,
                 dev_uuid: [0u8; 8],
             },
             rs485: Rs485Server::new_const(0x81, version_tag, &spec),
@@ -148,7 +149,11 @@ impl<IO: ChipIo> FocFirmwareNode<IO> {
                 (0.0, 0.0, false)
             }
         };
-        let (step_total, latest_edge) = self.hal.sample_tim3_steps_and_stk(&self.io);
+        let (step_total, _polled_edge) = self.hal.sample_tim3_steps_and_stk(&self.io);
+        // `TIM3->CNT` is polled at `35 us` (`5,040`-cycle) `TIM1_UP` ticks rather than hardware
+        // `144 MHz` input-capture; passing `None` lets `StepEdgePll`'s `alpha-beta` observer track
+        // raw `TIM3->CNT` cleanly without `35 us` polling-jitter spikes at `250-800 mm/s`!
+        let latest_edge: Option<u32> = None;
         self.hal
             .tick_aux_28k57(&mut self.io, self.foc.error_bits != 0, adc_opt.is_some());
 

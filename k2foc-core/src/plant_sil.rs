@@ -547,4 +547,156 @@ mod tests {
         assert!(peak_spd < 1.0, "bare-rotor peak |spd|={peak_spd:.3}rad/s >= 1.0rad/s");
         assert!(peak_err_um < 5.0, "bare-rotor peak |err|={peak_err_um:.2}um >= 5.0um");
     }
+
+    #[test]
+    fn axis_023_leadscrew_z_with_encoder_latency_and_ws4000_holds_silently() {
+        let mut z_spec = BoardSpec::NEMA17_AXIS_023;
+        z_spec.r_phase_ohm = 2.95; // ~3.35 Ohm loop like live K2 Plus Z/Z1 leadscrew motors
+        let mut z = SilServoAxis::new(z_spec, 0.40, false, 3.0e-6);
+        z.ctrl.pos_kp = 100.0;
+        z.ctrl.spd_kp = 0.035;
+        z.ctrl.spd_ki = 2.0;
+        z.ctrl.leso.wp_rad_s = 4000.0;
+        z.ctrl.leso.ws_rad_s = 4000.0;
+        z.ctrl.set_measured_loop_r_ohm(3.35);
+        z.plant.external_load_torque_nm = -0.008; // slight gravity bias
+
+        let (init_enc, _, _) = z.plant.sample_sensors(&z.ctrl.spec);
+        let mut enc_pipe = [init_enc; 4];
+        let mut pipe_idx = 0usize;
+        let cycles_per_tick = (MCU_SYSCLK_HZ as f32 * INNER_LOOP_DT_S) as u32;
+        let steps_per_rad = (STEP_PULSES_PER_REV as f32) / TAU;
+        let mut accum = 0.0_f32;
+        let mut moved_rad = 0.0_f32;
+
+        let step_once = |ax: &mut SilServoAxis,
+                         enc_pipe: &mut [u16; 4],
+                         pipe_idx: &mut usize,
+                         accum: &mut f32,
+                         w_cmd: f32| {
+            let delta = w_cmd * INNER_LOOP_DT_S * steps_per_rad;
+            *accum += delta;
+            while *accum >= 1.0 {
+                *accum -= 1.0;
+                ax.step_total += 1;
+                ax.latest_edge_cycles = Some(ax.mcu_cycles_32);
+            }
+            while *accum <= -1.0 {
+                *accum += 1.0;
+                ax.step_total -= 1;
+                ax.latest_edge_cycles = Some(ax.mcu_cycles_32);
+            }
+            let (enc_now, ia_meas, ib_meas_raw, adc_sat, _, _) =
+                ax.plant.sample_sensors_with_raw(&ax.ctrl.spec);
+            let enc_delayed = enc_pipe[*pipe_idx];
+            enc_pipe[*pipe_idx] = enc_now;
+            *pipe_idx = (*pipe_idx + 1) % enc_pipe.len();
+            let duties = ax.ctrl.step_28k57_with_adc_sat(
+                true,
+                enc_delayed,
+                ia_meas,
+                ib_meas_raw,
+                adc_sat,
+                ax.plant.vbus_v,
+                ax.plant.mcu_temp_c,
+                ax.step_total,
+                ax.latest_edge_cycles,
+            );
+            ax.plant
+                .advance_pwm_period(duties, ax.ctrl.pb9_bridge_enabled);
+            ax.mcu_cycles_32 = ax.mcu_cycles_32.wrapping_add(cycles_per_tick);
+        };
+
+        // Command -2 mm upward lift (-1.57 rad at -8.0 rad/s)
+        while moved_rad < 1.57 {
+            step_once(&mut z, &mut enc_pipe, &mut pipe_idx, &mut accum, -8.0);
+            moved_rad += 8.0 * INNER_LOOP_DT_S;
+        }
+        // Check standstill settling before AND after zazen (1.4 s hold)
+        let mut peak_spd_post = 0.0_f32;
+        for k in 0..40_000u32 {
+            step_once(&mut z, &mut enc_pipe, &mut pipe_idx, &mut accum, 0.0);
+            if k >= 10_000 {
+                peak_spd_post = max_f32(peak_spd_post, abs_f32(z.ctrl.spd_fdb_rad_s));
+            }
+        }
+        assert_eq!(z.ctrl.error_bits, 0);
+        assert!(z.ctrl.zazen_active);
+        assert!(peak_spd_post < 1.0, "Z standstill oscillation spd={peak_spd_post:.3} rad/s");
+    }
+
+    #[test]
+    fn axis_023_corexy_kp300_with_encoder_latency_and_high_probed_r_holds_silently() {
+        // Reproduces live K2 Plus X/Y (`pos_kp=300`, `ws=3200`, `r_loop` probed `3.98 Ω` on `0.78 Ω`
+        // motor + `140 us` MT6826S SPI delay): must settle silently into `zazen=on` with zero `223 Hz` limit cycle!
+        let mut x = SilServoAxis::new(BoardSpec::NEMA17_AXIS_023, 2.84, false, 18.0e-6);
+        x.ctrl.pos_kp = 300.0;
+        x.ctrl.leso.wp_rad_s = 3200.0;
+        x.ctrl.leso.ws_rad_s = 3200.0;
+        x.ctrl.set_measured_loop_r_ohm(3.98);
+
+        let (init_enc, _, _) = x.plant.sample_sensors(&x.ctrl.spec);
+        let mut enc_pipe = [init_enc; 4];
+        let mut pipe_idx = 0usize;
+        let cycles_per_tick = (MCU_SYSCLK_HZ as f32 * INNER_LOOP_DT_S) as u32;
+        let steps_per_rad = (STEP_PULSES_PER_REV as f32) / TAU;
+        let mut accum = 0.0_f32;
+        let mut moved_rad = 0.0_f32;
+
+        let step_once = |ax: &mut SilServoAxis,
+                         enc_pipe: &mut [u16; 4],
+                         pipe_idx: &mut usize,
+                         accum: &mut f32,
+                         w_cmd: f32| {
+            let delta = w_cmd * INNER_LOOP_DT_S * steps_per_rad;
+            *accum += delta;
+            while *accum >= 1.0 {
+                *accum -= 1.0;
+                ax.step_total += 1;
+                ax.latest_edge_cycles = Some(ax.mcu_cycles_32);
+            }
+            while *accum <= -1.0 {
+                *accum += 1.0;
+                ax.step_total -= 1;
+                ax.latest_edge_cycles = Some(ax.mcu_cycles_32);
+            }
+            let (enc_now, ia_meas, ib_meas_raw, adc_sat, _, _) =
+                ax.plant.sample_sensors_with_raw(&ax.ctrl.spec);
+            let enc_delayed = enc_pipe[*pipe_idx];
+            enc_pipe[*pipe_idx] = enc_now;
+            *pipe_idx = (*pipe_idx + 1) % enc_pipe.len();
+            let duties = ax.ctrl.step_28k57_with_adc_sat(
+                true,
+                enc_delayed,
+                ia_meas,
+                ib_meas_raw,
+                adc_sat,
+                ax.plant.vbus_v,
+                ax.plant.mcu_temp_c,
+                ax.step_total,
+                ax.latest_edge_cycles,
+            );
+            ax.plant
+                .advance_pwm_period(duties, ax.ctrl.pb9_bridge_enabled);
+            ax.mcu_cycles_32 = ax.mcu_cycles_32.wrapping_add(cycles_per_tick);
+        };
+
+        while moved_rad < 0.5 {
+            step_once(&mut x, &mut enc_pipe, &mut pipe_idx, &mut accum, 6.0);
+            moved_rad += 6.0 * INNER_LOOP_DT_S;
+        }
+        let mut peak_spd_post = 0.0_f32;
+        let mut peak_err_um = 0.0_f32;
+        for k in 0..40_000u32 {
+            step_once(&mut x, &mut enc_pipe, &mut pipe_idx, &mut accum, 0.0);
+            if k >= 10_000 {
+                peak_spd_post = max_f32(peak_spd_post, abs_f32(x.ctrl.spd_fdb_rad_s));
+                peak_err_um = max_f32(peak_err_um, abs_f32(x.tracking_error_um()));
+            }
+        }
+        assert_eq!(x.ctrl.error_bits, 0);
+        assert!(x.ctrl.zazen_active, "CoreXY X failed to settle into zazen (spd={peak_spd_post:.3} err={peak_err_um:.2}um)");
+        assert!(peak_spd_post < 1.0, "CoreXY X standstill oscillation spd={peak_spd_post:.3} rad/s");
+        assert!(peak_err_um < 5.0, "CoreXY X standstill error={peak_err_um:.2} um");
+    }
 }

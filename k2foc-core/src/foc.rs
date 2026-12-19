@@ -460,8 +460,10 @@ impl StepEdgePll {
         let d_steps = step_total - self.last_step_total;
         if d_steps != 0 {
             self.idle_time_s = 0.0;
-            // `144 MHz` inter-edge velocity measurement; confidence-weighted for `35 µs`-quantized
-            // `TIM1_UP` polling (`5,040` cycles/tick) so single-tick edges cannot inject `iq_ffd` spikes.
+            // `144 MHz` inter-edge velocity measurement when hardware input-capture timestamps are
+            // available (`Some(edge_cyc)`). When `TIM3` is polled at `35 us` ISR ticks (`None`),
+            // the critically-damped `alpha-beta` observer below tracks `TIM3->CNT` smoothly with
+            // zero `35 us` polling-jitter spikes into `alpha_hat` / `iq_ffd` / `vd_ff`!
             if let Some(edge_cyc) = latest_edge_cycles {
                 if self.has_prev_edge {
                     let d_cyc = edge_cyc.wrapping_sub(self.last_edge_cycles);
@@ -502,7 +504,7 @@ impl StepEdgePll {
             }
         }
 
-        // 2. Critically-damped `\alpha-\beta-\gamma` correction against `(raw_turns, raw_theta)`
+        // 2. Critically-damped `\alpha-\beta` correction against `(raw_turns, raw_theta)`
         let w = self.bw_rad_s;
         let err = diff_turns_rad(raw_turns, raw_theta, self.theta_turns, self.theta_hat_rad);
         let g_alpha = 1.0 - (1.0 / (1.0 + 2.0 * w * dt_s));
@@ -613,8 +615,11 @@ impl LesoObserver {
             return (self.z1_pos_rad, 0.0, 0.0);
         }
 
-        // Discrete-stable Tustin/pole-clamped observer gains (`w_eff` bounded below Nyquist `0.35 / dt_s`)
-        let w_pos = min_f32(self.ws_rad_s, 0.35 / max_f32(dt_s, 1.0e-5));
+        // Discrete + MT6826S-latency-safe observer ceiling (`0.21 / dt_s = 1500 rad/s` @ 7.143 kHz):
+        // accounts for the ~140 us SPI encoder pipeline + ZOH phase lag so high-R leadscrew Z/Z1
+        // and bare-rotor drives never excite the ~268 Hz torsional limit cycle even when host
+        // overrides leave `ws = 3200..4000 rad/s`.
+        let w_pos = min_f32(self.ws_rad_s, 0.21 / max_f32(dt_s, 1.0e-5));
         let w_dist = min_f32(self.wd_rad_s, 0.20 * w_pos);
         let err = wrap_angle_pi_f32(w_meas - self.z1_pos_rad);
 
@@ -748,6 +753,9 @@ pub struct FocController {
     /// until closed-loop motion verifies positive mechanical work (`> +0.015 A*rad`).
     pub probation_active: bool,
     pub probation_work_a_rad: f32,
+    /// Diagnostic sub-reason for `ERR_BIT_PHASE_RUNAWAY` (`0`=none, `1`=neg-work, `2`=probation-stall,
+    /// `3`=locked-rotor-vmax, `4`=non-finite-v).
+    pub probation_trip_reason: u8,
 
     // `4 KiB` DMA-safe post-move SRAM burst trace ring (`opcode 0x17`)
     pub trace_ring: TraceRing512,
@@ -832,6 +840,7 @@ impl FocController {
             r_loop_eff_ohm: spec.r_phase_ohm + 2.0 * spec.mos_ron_ohm,
             probation_active: false,
             probation_work_a_rad: 0.0,
+            probation_trip_reason: 0,
             trace_ring: TraceRing512::new(),
         }
     }
@@ -904,6 +913,7 @@ impl FocController {
             r_loop_eff_ohm: spec.effective_loop_r_ohm(),
             probation_active: false,
             probation_work_a_rad: 0.0,
+            probation_trip_reason: 0,
             trace_ring: TraceRing512::new(),
         }
     }
@@ -949,6 +959,7 @@ impl FocController {
         self.encoder_mutation_streak = 0;
         self.hw_oc_streak = 0;
         self.cmd_i_envelope_a = 0.0;
+        self.probation_trip_reason = 0;
         if self.probation_active {
             self.probation_work_a_rad = 0.0;
         }
@@ -1140,7 +1151,7 @@ impl FocController {
                 adc_rail_saturated || abs_f32(ia_a) > 3.90 || abs_f32(ib_a) > 3.90
             }
             crate::board::BoardVariant::Nema17Axis023 => {
-                adc_rail_saturated && self.cmd_i_envelope_a < 1.15
+                adc_rail_saturated && self.cmd_i_envelope_a < 0.90
             }
         };
         if uncommanded_rail_short {
@@ -1195,9 +1206,14 @@ impl FocController {
                         // healthy gravity-assisted downward Z moves where `pos_err` remains near zero!
                         self.probation_work_a_rad += work;
                     }
+                    let neg_work_trip = match self.spec.variant {
+                        crate::board::BoardVariant::ExtruderPancake022 => -0.012,
+                        crate::board::BoardVariant::Nema17Axis023 => -0.022,
+                    };
                     if self.probation_work_a_rad >= 0.015 {
                         self.probation_active = false;
-                    } else if self.probation_work_a_rad <= -0.012 {
+                    } else if self.probation_work_a_rad <= neg_work_trip {
+                        self.probation_trip_reason = 1;
                         self.error_bits |= ERR_BIT_PHASE_RUNAWAY;
                     }
                 }
@@ -1335,18 +1351,23 @@ impl FocController {
         if self.en_ffd_uduq {
             // Physical BEMF (`Ke * wm`) and rotational cross-coupling (`+-we * L * i`) follow
             // actual rotor velocity `spd_fdb_rad_s`, blending `0.5 * (spd_ref - spd_fdb)` phase
-            // lead during healthy dynamic tracking (`|dv| <= 35 rad/s`) and tapering smoothly to
-            // `0` across `35..70 rad/s` so a saturated stall/jam (`spd_ref = +-361 rad/s`) never
-            // injects phantom decoupling/BEMF voltages!
+            // lead ONLY while actually moving (`|spd_fdb| > 2 rad/s`) and tapering smoothly to
+            // `0` across `35..70 rad/s` so standstill `pos_kp * pos_err` never bypasses the speed
+            // loop into `vq_ff` and a saturated stall/jam never injects phantom BEMF voltages!
             let wm_ff = if self.en_ffd_idiq {
                 let dv = self.spd_ref_rad_s - self.spd_fdb_rad_s;
+                let move_scale = clamp_f32((abs_f32(self.spd_fdb_rad_s) - 2.0) * 0.25, 0.0, 1.0);
                 let lead_scale = clamp_f32((70.0 - abs_f32(dv)) * (1.0 / 35.0), 0.0, 1.0);
-                self.spd_fdb_rad_s + 0.5 * dv * lead_scale
+                self.spd_fdb_rad_s + 0.5 * dv * move_scale * lead_scale
             } else {
                 self.spd_fdb_rad_s
             };
             let we = (STEPPER_POLE_PAIRS as f32) * wm_ff;
-            let r = self.r_loop_eff_ohm;
+            // Use passive nominal loop resistance (`spec.effective_loop_r_ohm()` = `1.18 Ω` on `023`,
+            // `2.40 Ω` on `022`) for `R * i` feedforward so low-current probe over-estimates
+            // (`3.3–4.0 Ω` on `023`) never overdrive `vq_ff` into a standstill negative-resistance
+            // limit cycle (`probation_vmax_v()` still uses `r_loop_eff_ohm`).
+            let r = self.spec.effective_loop_r_ohm();
             let l = self.spec.l_phase_h;
             vd_ff = r * self.id_ref_a - we * l * self.iq_ref_a;
             vq_ff = r * self.iq_ref_a + we * l * self.id_ref_a + self.spec.ke_v_s_rad * wm_ff;
@@ -1364,6 +1385,7 @@ impl FocController {
         let vd_raw = self.cur_kp * eff_err_d + self.cur_d_i_v + vd_ff;
         let vq_raw = self.cur_kp * eff_err_q + self.cur_q_i_v + vq_ff;
         if !vd_raw.is_finite() || !vq_raw.is_finite() {
+            self.probation_trip_reason = 4;
             self.error_bits |= ERR_BIT_PHASE_RUNAWAY;
             return self.disarm_bridge_outputs();
         }
@@ -1376,16 +1398,28 @@ impl FocController {
         self.v_utilization = v_util;
         self.last_v_cmd_v = hypot_f32(vd, vq);
 
-        let (va, vb_rot) = inv_park_2phase(vd, vq, sin_e, cos_e);
+        // Compensate `1.5 * INNER_LOOP_DT_S` (`52.5 us`) `TIM1` center-aligned shadow-register +
+        // ZOH voltage application delay in Inverse Park so high-speed `100-200 rad/s` (`500-800 mm/s`
+        // diagonal) commutation stays strictly orthogonal to the rotor `d`-axis (zero change at 0 rad/s).
+        let elec_pwm_rad = elec_rad
+            + (1.5 * INNER_LOOP_DT_S) * ((STEPPER_POLE_PAIRS as f32) * self.spd_fdb_rad_s);
+        let (sin_pwm, cos_pwm) = sin_cos_f32(elec_pwm_rad);
+        let (va, vb_rot) = inv_park_2phase(vd, vq, sin_pwm, cos_pwm);
         let vb = vb_rot * phase_sign;
-        // Smooth linear-knee (~250 mV) H-bridge deadtime compensation (~400 ns = 1.15% of 35 us):
-        // closes the real C30 H-bridge deadband (~0.37 V) while keeping a gentle 0 V slope (4.0/V)
-        // so zero-deadtime SIL bare-rotor tests stay completely silent!
+        // H-bridge deadtime compensation (`0.52% Vbus ~= 182 ns`):
+        // - `023` (`cur_kp = 2.5 V/A`, CoreXY `pos_kp = 300`): wide `1.0 V` knee keeps zero-crossing
+        //   small-signal gain near unity (`1.13x`), eliminating the `223 Hz` CoreXY standstill limit cycle.
+        // - `022` (`cur_kp = 0.6 V/A`, `pos_kp = 100`): `250 mV` knee (`4.0/V`, `1.51x`) closes the
+        //   deadband cleanly so loaded extrusion under Coulomb friction never hunts at `~5.7 Hz`.
         let (va_out, vb_out) = if self.en_ffd_uduq {
-            let v_dt = 0.0115 * vbus_v;
+            let v_dt = 0.0052 * vbus_v;
+            let dt_slope = match self.spec.variant {
+                crate::board::BoardVariant::ExtruderPancake022 => 4.0,
+                crate::board::BoardVariant::Nema17Axis023 => 1.0,
+            };
             (
-                va + v_dt * clamp_f32(va * 4.0, -1.0, 1.0),
-                vb + v_dt * clamp_f32(vb * 4.0, -1.0, 1.0),
+                va + v_dt * clamp_f32(va * dt_slope, -1.0, 1.0),
+                vb + v_dt * clamp_f32(vb * dt_slope, -1.0, 1.0),
             )
         } else {
             (va, vb)
@@ -1446,6 +1480,7 @@ impl FocController {
         if !self.probation_active && self.last_v_cmd_v > 10.5 && abs_f32(omega_fdb) < 3.0 {
             self.phase_runaway_timer_s += OUTER_LOOP_DT_S;
             if self.phase_runaway_timer_s >= 0.035 {
+                self.probation_trip_reason = 3;
                 self.error_bits |= ERR_BIT_PHASE_RUNAWAY;
             }
         } else if self.probation_active
@@ -1461,6 +1496,7 @@ impl FocController {
         {
             self.phase_runaway_timer_s += OUTER_LOOP_DT_S;
             if self.phase_runaway_timer_s >= 0.045 {
+                self.probation_trip_reason = 2;
                 self.error_bits |= ERR_BIT_PHASE_RUNAWAY;
             }
         } else {
@@ -1483,8 +1519,9 @@ impl FocController {
                     StallPinMode::HomingStall => self.stall_current_a * 0.82,
                     _ => self.cutter_current_a * 0.82,
                 };
+                let z3_thresh = max_f32(self.leso.b0_rad_s2_per_a * i_thresh * 0.85, 1200.0);
                 let stalled = abs_f32(pos_err) >= self.stall_pos_err_rad
-                    && (abs_f32(self.iq_fdb_a) >= i_thresh || abs_f32(z3_dist) > 1200.0);
+                    && (abs_f32(self.iq_fdb_a) >= i_thresh || abs_f32(z3_dist) > z3_thresh);
                 if stalled {
                     self.stall_hold_timer_s += OUTER_LOOP_DT_S;
                     if self.stall_hold_timer_s >= 3.0 * OUTER_LOOP_DT_S {

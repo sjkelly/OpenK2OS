@@ -4,6 +4,7 @@
 
 use k2foc_core::{
     abs_f32, BoardSpec, ELEC_RAD_PER_ENCODER_COUNT, FACTORY_CAL_FLASH_KEY,
+    FACTORY_CAL_FLASH_KEY_077,
 };
 
 use crate::pac::{
@@ -55,8 +56,19 @@ pub const CAL_OFF_R_SHUNT_OHM_F32: u32 = 0x042; // ID 0x1E (0.05 on 021/023, 0.0
 pub const CAL_OFF_MOTOR_R_F32: u32 = 0x046; // ID 0x29
 pub const CAL_OFF_MOTOR_L_F32: u32 = 0x04A; // ID 0x2A
 pub const CAL_OFF_MOTOR_KE_F32: u32 = 0x04E; // ID 0x2B
-pub const CAL_OFF_FLASH_CHECKSUM_U16: u32 = 0x100; // ID 0xE1 (u16 sum of halfwords excl 0x100)
-pub const CAL_TOTAL_BYTES: u32 = 0x106; // 262 bytes across 77 registered params
+pub const CAL_OFF_FLASH_KEY_U16: u32 = 0x0FE; // ID 0xE0 = 0x5B25 in 0x024B (immediately before ID 0xE1)
+pub const CAL_OFF_FLASH_CHECKSUM_U16: u32 = 0x100; // ID 0xE1 in 0x024B (u16 sum of halfwords excl 0x100)
+pub const CAL_TOTAL_BYTES: u32 = 0x106; // 262 bytes across 77 registered params (0x024B)
+
+// Exact `mot2_002_077` (`key = 0x0249`) layout differences (`FlashManager` lays out flash in
+// ascending numeric ID order, so `0x00..0x2B` sit at the exact same offsets as `0x024B`, while
+// extra tail params place `ID 0xE0` `flash_key` (`0x5B25`) at `+0x112` and `ID 0xE1`
+// `flash_checksum` at `+0x114` across `0x11E` = `286 B`; stock `077` leaves `0xE1 = 0x0000`
+// because `0xE3 > 0xE1` shifts `max_id` past `0xE1`):
+pub const CAL077_OFF_FLASH_KEY_U16: u32 = 0x112; // ID 0xE0 = 0x5B25
+pub const CAL077_OFF_FLASH_CHECKSUM_U16: u32 = 0x114; // ID 0xE1
+pub const CAL077_TOTAL_BYTES: u32 = 0x11E; // 286 bytes across 84 registered params
+pub const CAL_SENTINEL_KEY_5B25: u16 = 0x5B25;
 
 // Factory production identity block at `0x0802_2B00`:
 pub const ID_MAGIC_5A5A: u16 = 0x5A5A;
@@ -78,6 +90,8 @@ pub struct LoadedCalibration {
     pub raw_flash_key: u16,
     pub expected_csum: u16,
     pub actual_csum: u16,
+    /// Byte offset of `ID 0xE0` (`0x5B25` `param_flash_key`) inside `0x0802_2C00` (`0` if absent).
+    pub flash_e0_off: u16,
     pub dev_uuid: [u8; 8],
 }
 
@@ -124,13 +138,17 @@ pub fn read_factory_or_uid_uuid<IO: ChipIo>(io: &IO) -> [u8; 8] {
     [lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]]
 }
 
-/// Compute the `u16` halfword checksum over `0x0802_2C00 .. 0x0802_2D06` excluding `+0x100`
-/// (`ID 0xE1` `flash_checksum`), matching `mot2_002_081` `FlashManager` (`0xa2d8..0xa3c6`).
-pub fn compute_cal_page_halfword_checksum<IO: ChipIo>(io: &IO) -> u16 {
+/// Compute the `u16` halfword checksum over `0x0802_2C00 .. 0x0802_2C00 + total_bytes` excluding
+/// `csum_off` (`ID 0xE1` `flash_checksum`), matching `mot2_002_081` (`0x024B`) and `mot2_002_077` (`0x0249`).
+pub fn compute_cal_page_halfword_checksum_range<IO: ChipIo>(
+    io: &IO,
+    total_bytes: u32,
+    csum_off: u32,
+) -> u16 {
     let mut acc: u16 = 0;
     let mut off = 0u32;
-    while off < CAL_TOTAL_BYTES {
-        if off != CAL_OFF_FLASH_CHECKSUM_U16 {
+    while off < total_bytes {
+        if off != csum_off {
             acc = acc.wrapping_add(io.read_u16(FACTORY_PARAM_FLASH_ADDR + off));
         }
         off += 2;
@@ -138,39 +156,84 @@ pub fn compute_cal_page_halfword_checksum<IO: ChipIo>(io: &IO) -> u16 {
     acc
 }
 
+/// Compute the `u16` halfword checksum over `0x0802_2C00 .. 0x0802_2D06` excluding `+0x100`
+/// (`ID 0xE1` `flash_checksum`), matching `mot2_002_081` `FlashManager` (`0xa2d8..0xa3c6`).
+pub fn compute_cal_page_halfword_checksum<IO: ChipIo>(io: &IO) -> u16 {
+    compute_cal_page_halfword_checksum_range(io, CAL_TOTAL_BYTES, CAL_OFF_FLASH_CHECKSUM_U16)
+}
+
+/// Scan `[0x0F0..=0x160]` (2-byte aligned) for the `ID 0xE0` (`param_flash_key = 0x5B25`) tail
+/// sentinel written by Creality `FlashManager` across both `mot2_002_077` (`0x0249`, `+0x112`)
+/// and `mot2_002_081` (`0x024B`, e.g. `+0x118`).
+pub fn find_cal_sentinel_5b25_offset<IO: ChipIo>(io: &IO) -> Option<u32> {
+    let mut off = 0x0F0u32;
+    while off <= 0x160 {
+        if io.read_u16(FACTORY_PARAM_FLASH_ADDR + off) == CAL_SENTINEL_KEY_5B25 {
+            return Some(off);
+        }
+        off += 2;
+    }
+    None
+}
+
 /// Decode factory calibration from `0x0802_2C00` without ever writing or unlocking Flash.
 ///
-/// Also cross-checks stored `driver_board_R_of_current_sample_ohm` (`+0x042`) against
-/// `spec.r_shunt_ohm` (`0.05 Ω` on `021/023` vs `0.02 Ω` on `022`): if a `50 mΩ` build is
-/// booted on a `20 mΩ` extruder board (or vice versa), `stored_shunt_mismatch = true` prevents
-/// `PB9` from ever energizing the power stage!
+/// Supports both `mot2_002_081` (`0x024B`) and `mot2_002_077` (`0x0249`). Also cross-checks stored
+/// `driver_board_R_of_current_sample_ohm` against `spec.r_shunt_ohm` (`0.05 Ω` on `021/023` vs
+/// `0.02 Ω` on `022`): if a `50 mΩ` build is booted on a `20 mΩ` extruder board (or vice versa),
+/// `stored_shunt_mismatch = true` prevents `PB9` from ever energizing the power stage!
 pub fn load_factory_calibration<IO: ChipIo>(io: &IO, spec: &BoardSpec) -> LoadedCalibration {
     let dev_uuid = read_factory_or_uid_uuid(io);
     let key = io.read_u16(FACTORY_PARAM_FLASH_ADDR + CAL_OFF_PARAM_VERSION_U16);
-    if key != FACTORY_CAL_FLASH_KEY {
-        return LoadedCalibration {
-            valid_flash_page: false,
-            stored_shunt_mismatch: false,
-            elec_offset_counts: 0.0,
-            elec_offset_rad: 0.0,
-            elec_offset_err_deg: 99.0,
-            phase_order_invert: matches!(
-                spec.variant,
-                k2foc_core::BoardVariant::ExtruderPancake022
-            ),
-            motion_dir: 1.0,
-            stored_r_shunt_ohm: spec.r_shunt_ohm,
-            stored_amp_gain_v_v: spec.amp_gain_v_v,
-            raw_flash_key: key,
-            expected_csum: 0,
-            actual_csum: 0,
-            dev_uuid,
-        };
-    }
+    let (off_csum, total_bytes) = match key {
+        FACTORY_CAL_FLASH_KEY => (CAL_OFF_FLASH_CHECKSUM_U16, CAL_TOTAL_BYTES),
+        FACTORY_CAL_FLASH_KEY_077 => (CAL077_OFF_FLASH_CHECKSUM_U16, CAL077_TOTAL_BYTES),
+        _ => {
+            return LoadedCalibration {
+                valid_flash_page: false,
+                stored_shunt_mismatch: false,
+                elec_offset_counts: 0.0,
+                elec_offset_rad: 0.0,
+                elec_offset_err_deg: 99.0,
+                phase_order_invert: matches!(
+                    spec.variant,
+                    k2foc_core::BoardVariant::ExtruderPancake022
+                ),
+                motion_dir: 1.0,
+                stored_r_shunt_ohm: spec.r_shunt_ohm,
+                stored_amp_gain_v_v: spec.amp_gain_v_v,
+                raw_flash_key: key,
+                expected_csum: 0,
+                actual_csum: 0,
+                flash_e0_off: 0,
+                dev_uuid,
+            };
+        }
+    };
 
-    let expected_csum = io.read_u16(FACTORY_PARAM_FLASH_ADDR + CAL_OFF_FLASH_CHECKSUM_U16);
-    let actual_csum = compute_cal_page_halfword_checksum(io);
-    let csum_ok = expected_csum == actual_csum;
+    let expected_csum = io.read_u16(FACTORY_PARAM_FLASH_ADDR + off_csum);
+    let actual_csum = compute_cal_page_halfword_checksum_range(io, total_bytes, off_csum);
+    let mut flash_e0_off = 0u16;
+    let csum_ok = if key == FACTORY_CAL_FLASH_KEY_077 {
+        let tail_k = io.read_u16(FACTORY_PARAM_FLASH_ADDR + CAL077_OFF_FLASH_KEY_U16);
+        if tail_k == CAL_SENTINEL_KEY_5B25 {
+            flash_e0_off = CAL077_OFF_FLASH_KEY_U16 as u16;
+            expected_csum == actual_csum || expected_csum == 0
+        } else {
+            false
+        }
+    } else if expected_csum == actual_csum {
+        true
+    } else if let Some(e0_off) = find_cal_sentinel_5b25_offset(io) {
+        // Real Creality `mot2_002_081` (`0x024B`) writes `ID 0xE0 = 0x5B25` (`param_flash_key`)
+        // at `+0x0FE` immediately before `ID 0xE1` (`+0x100`), while its `FlashManager` checksum
+        // skips non-scalar / RAM-flagged fields (live-verified on K2 Plus X: `+0x0FE == 0x5B25`,
+        // `+0x100 == 0x003C`, with exact factory `0x09..0x1E` calibration fields).
+        flash_e0_off = e0_off as u16;
+        true
+    } else {
+        false
+    };
 
     let raw_offset_counts =
         read_f32_le(io, FACTORY_PARAM_FLASH_ADDR + CAL_OFF_ELEC_OFFSET_COUNTS_F32);
@@ -220,6 +283,7 @@ pub fn load_factory_calibration<IO: ChipIo>(io: &IO, spec: &BoardSpec) -> Loaded
         raw_flash_key: key,
         expected_csum,
         actual_csum,
+        flash_e0_off,
         dev_uuid,
     }
 }
@@ -305,5 +369,47 @@ mod tests {
             assert!(cal_real.valid_flash_page);
             assert!((cal_real.elec_offset_rad - counts * ELEC_RAD_PER_ENCODER_COUNT).abs() < 1.0e-5);
         }
+
+        // 5. `mot2_002_077` (`key = 0x0249`, `286 B`, ID-sorted offsets match `0x024B`, `0xE0 = 0x5B25` @ `+0x112`, `0xE1 = 0x0000` @ `+0x114`)
+        io.flash_cal_2c00.fill(0);
+        io.flash_cal_2c00[0..2].copy_from_slice(&FACTORY_CAL_FLASH_KEY_077.to_le_bytes());
+        io.flash_cal_2c00[0x02..0x04].copy_from_slice(&0x4286u16.to_le_bytes());
+        io.flash_cal_2c00[0x18..0x1C].copy_from_slice(&223.6904_f32.to_le_bytes());
+        io.flash_cal_2c00[0x1C..0x1E].copy_from_slice(&1u16.to_le_bytes());
+        io.flash_cal_2c00[0x2E..0x32].copy_from_slice(&1.0f32.to_le_bytes());
+        io.flash_cal_2c00[0x36..0x3A].copy_from_slice(&0.06f32.to_le_bytes());
+        io.flash_cal_2c00[0x3E..0x42].copy_from_slice(&20.0f32.to_le_bytes());
+        io.flash_cal_2c00[0x42..0x46].copy_from_slice(&0.02f32.to_le_bytes());
+        io.flash_cal_2c00[0x112..0x114].copy_from_slice(&CAL_SENTINEL_KEY_5B25.to_le_bytes());
+        io.flash_cal_2c00[0x114..0x116].copy_from_slice(&0u16.to_le_bytes());
+        let cal_077 = load_factory_calibration(&io, &spec_022);
+        assert!(cal_077.valid_flash_page);
+        assert!(!cal_077.stored_shunt_mismatch);
+        assert!(cal_077.phase_order_invert);
+        assert_eq!(cal_077.raw_flash_key, FACTORY_CAL_FLASH_KEY_077);
+        assert_eq!(cal_077.flash_e0_off, CAL077_OFF_FLASH_KEY_U16 as u16);
+        assert!((cal_077.elec_offset_counts - 223.6904).abs() < 1.0e-4);
+        // Missing tail sentinel `0x5B25` rejects `0x0249` safely
+        io.flash_cal_2c00[0x112..0x114].copy_from_slice(&0u16.to_le_bytes());
+        assert!(!load_factory_calibration(&io, &spec_022).valid_flash_page);
+
+        // 6. Real `mot2_002_081` (`key = 0x024B`, live-verified on K2 Plus X) places `ID 0xE0 = 0x5B25`
+        //    at `+0x0FE` immediately before `ID 0xE1` (`+0x100 = 0x003C`)
+        io.flash_cal_2c00.fill(0);
+        io.flash_cal_2c00[0..2].copy_from_slice(&FACTORY_CAL_FLASH_KEY.to_le_bytes());
+        io.flash_cal_2c00[0x18..0x1C].copy_from_slice(&296.3603_f32.to_le_bytes());
+        io.flash_cal_2c00[0x2E..0x32].copy_from_slice(&1.0f32.to_le_bytes());
+        io.flash_cal_2c00[0x36..0x3A].copy_from_slice(&0.15f32.to_le_bytes());
+        io.flash_cal_2c00[0x3E..0x42].copy_from_slice(&20.0f32.to_le_bytes());
+        io.flash_cal_2c00[0x42..0x46].copy_from_slice(&0.05f32.to_le_bytes());
+        io.flash_cal_2c00[0x0FE..0x100].copy_from_slice(&CAL_SENTINEL_KEY_5B25.to_le_bytes());
+        io.flash_cal_2c00[0x100..0x102].copy_from_slice(&0x003Cu16.to_le_bytes());
+        let cal_081_tail = load_factory_calibration(&io, &spec_023);
+        assert!(cal_081_tail.valid_flash_page);
+        assert_eq!(cal_081_tail.flash_e0_off, CAL_OFF_FLASH_KEY_U16 as u16);
+        assert!((cal_081_tail.elec_offset_counts - 296.3603).abs() < 1.0e-4);
+        // Removing tail `0x5B25` rejects `0x024B` cleanly when `+0x100` does not match checksum
+        io.flash_cal_2c00[0x0FE..0x100].copy_from_slice(&0u16.to_le_bytes());
+        assert!(!load_factory_calibration(&io, &spec_023).valid_flash_page);
     }
 }
