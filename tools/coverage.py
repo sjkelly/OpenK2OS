@@ -48,6 +48,7 @@ RUST_PURE_LIB_CRATES = (
     "k2prtouch",
     "k2foc-core",
     "k2foc-fw",
+    "k2mcu-core",
 )
 RUST_ALL_CRATES = ("k2bin",) + RUST_BIN_CRATES + RUST_PURE_LIB_CRATES
 

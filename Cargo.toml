@@ -11,6 +11,8 @@ members = [
   "k2gcode",
   "k2init",
   "k2klippy",
+  "k2mcu-core",
+  "k2mcu-fw",
   "k2pa",
   "k2prtouch",
   "k2raker",
@@ -29,3 +31,9 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+
+[profile.release.package.k2mcu-core]
+opt-level = "s"
+
+[profile.release.package.k2mcu-fw]
+opt-level = "s"

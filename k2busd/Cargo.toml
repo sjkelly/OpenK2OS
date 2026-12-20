@@ -9,3 +9,6 @@ description = "Minimal pure-Rust RS485 bus daemon and CLI for Creality K2 closed
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+[dev-dependencies]
+k2mcu-core = { path = "../k2mcu-core" }

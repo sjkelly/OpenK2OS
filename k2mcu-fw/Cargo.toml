@@ -1,0 +1,21 @@
+[package]
+name = "k2mcu-fw"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-dependency #![no_std] GD32F303RET6 (mcu) & GD32F303CBT6 (nozzle_mcu) Klipper step-generation firmware for Creality K2 / K2 Plus"
+
+[lib]
+name = "k2mcu_fw"
+path = "src/lib.rs"
+
+[[bin]]
+name = "k2mcu_main_gd32f303xe"
+path = "src/bin/k2mcu_main_gd32f303xe.rs"
+
+[[bin]]
+name = "k2mcu_noz_gd32f303xb"
+path = "src/bin/k2mcu_noz_gd32f303xb.rs"
+
+[dependencies]
+k2mcu-core = { path = "../k2mcu-core" }

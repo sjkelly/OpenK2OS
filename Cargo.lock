@@ -709,6 +709,7 @@ dependencies = [
 name = "k2busd"
 version = "0.1.0"
 dependencies = [
+ "k2mcu-core",
  "libc",
  "serde",
  "serde_json",
@@ -772,6 +773,7 @@ dependencies = [
  "k2fast",
  "k2foc-core",
  "k2foc-fw",
+ "k2mcu-core",
  "k2pa",
  "k2prtouch",
  "k2vision",
@@ -781,6 +783,17 @@ dependencies = [
  "serde",
  "serde_json",
  "slab",
+]
+
+[[package]]
+name = "k2mcu-core"
+version = "0.1.0"
+
+[[package]]
+name = "k2mcu-fw"
+version = "0.1.0"
+dependencies = [
+ "k2mcu-core",
 ]
 
 [[package]]

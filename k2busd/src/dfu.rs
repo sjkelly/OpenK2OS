@@ -84,6 +84,23 @@ pub fn crc16_buypass(data: &[u8]) -> u16 {
     crc
 }
 
+/// MSB-first CRC-16/XMODEM (`poly=0x1021`, `init=0x0000`, non-reflected, `xorout=0x0000`).
+/// Used by the GD32F303RET6 mainboard `mcu0_*_G32` bootloader (`noz0` uses `crc16_buypass`).
+pub fn crc16_xmodem(data: &[u8]) -> u16 {
+    let mut crc: u16 = 0x0000;
+    for &b in data {
+        crc ^= (b as u16) << 8;
+        for _ in 0..8 {
+            if (crc & 0x8000) != 0 {
+                crc = (crc << 1) ^ 0x1021;
+            } else {
+                crc <<= 1;
+            }
+        }
+    }
+    crc
+}
+
 /// Creality `mcu_util` 1-byte checksum: bitwise inverse of the modulo-256 sum of data bytes.
 #[inline]
 pub fn ones_comp_sum(data: &[u8]) -> u8 {
@@ -248,6 +265,9 @@ pub trait DfuPort {
     fn read_some(&mut self, buf: &mut [u8], timeout_ms: u64) -> Result<usize, String>;
     fn reset_input(&mut self) -> Result<(), String>;
     fn sleep_ms(&mut self, ms: u64);
+    fn set_baud(&mut self, _baud: u32) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 pub struct LinuxDfuPort {
@@ -286,6 +306,12 @@ impl DfuPort for LinuxDfuPort {
 
     fn sleep_ms(&mut self, ms: u64) {
         std::thread::sleep(Duration::from_millis(ms));
+    }
+
+    fn set_baud(&mut self, baud: u32) -> Result<(), String> {
+        self.serial
+            .set_baud(baud)
+            .map_err(|e| format!("serial set_baud({baud}) error: {e}"))
     }
 }
 
@@ -1160,6 +1186,496 @@ pub fn flash_extruder_022<P: DfuPort>(
     })
 }
 
+pub const MCU_MAX_APP_BYTES: usize = 96 * 1024;
+pub const MCU_SRAM_BASE: u32 = 0x2000_0000;
+
+/// Step-generation GD32F303 MCU target for direct `mcu_util` UART DFU.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McuTarget {
+    /// Mainboard `GD32F303RET6` (`64 KiB` SRAM, `/dev/ttyS2`, `CRC-16/XMODEM`).
+    Mcu0,
+    /// Toolhead `GD32F303CBT6` (`32 KiB` SRAM, `/dev/ttyS3`, `CRC-16/BUYPASS`).
+    Noz0,
+}
+
+impl McuTarget {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "mcu0" | "main" | "mcu" | "gd32f303xe" | "gd32f303ret6" => Ok(Self::Mcu0),
+            "noz0" | "nozzle" | "nozzle_mcu" | "gd32f303xb" | "gd32f303cbt6" => Ok(Self::Noz0),
+            other => Err(format!(
+                "invalid MCU target {other:?} (expected mcu0 or noz0)"
+            )),
+        }
+    }
+
+    pub const fn max_msp(self) -> u32 {
+        match self {
+            Self::Mcu0 => MCU_SRAM_BASE + 64 * 1024,
+            Self::Noz0 => MCU_SRAM_BASE + 32 * 1024,
+        }
+    }
+
+    pub const fn default_serial(self) -> &'static str {
+        match self {
+            Self::Mcu0 => "/dev/ttyS2",
+            Self::Noz0 => "/dev/ttyS3",
+        }
+    }
+
+    pub const fn crc_name(self) -> &'static str {
+        match self {
+            Self::Mcu0 => "CRC-16/XMODEM",
+            Self::Noz0 => "CRC-16/BUYPASS",
+        }
+    }
+
+    pub fn compute_crc16(self, masked: &[u8]) -> u16 {
+        match self {
+            Self::Mcu0 => crc16_xmodem(masked),
+            Self::Noz0 => crc16_buypass(masked),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct McuImageInfo {
+    pub target: McuTarget,
+    pub size_bytes: usize,
+    pub version_tag: String,
+    pub crc_algorithm: String,
+    pub stored_crc16: u16,
+    pub embedded_len: u32,
+    pub initial_msp_hex: String,
+    pub reset_vector_hex: String,
+    pub is_stock_rollback: bool,
+}
+
+fn infer_mcu_target_from_tag(tag: &str) -> Option<(McuTarget, bool)> {
+    let low = tag.to_ascii_lowercase();
+    if low.starts_with("k2mc") {
+        Some((McuTarget::Mcu0, false))
+    } else if low.starts_with("mcu0") {
+        Some((McuTarget::Mcu0, true))
+    } else if low.starts_with("k2nz") {
+        Some((McuTarget::Noz0, false))
+    } else if low.starts_with("noz0") {
+        Some((McuTarget::Noz0, true))
+    } else {
+        None
+    }
+}
+
+/// Strictly validate a GD32F303 `mcu0` or `noz0` `.bin` image against the `12 KiB` Creality
+/// UART bootloader ABI (`+0x000` Cortex-M4 vectors, `+0x200` header, target-exact CRC-16).
+pub fn inspect_mcu_image(
+    data: &[u8],
+    expected_target: Option<McuTarget>,
+    allow_stock_rollback: bool,
+) -> Result<McuImageInfo, String> {
+    if !(MIN_IMAGE_BYTES..=MCU_MAX_APP_BYTES).contains(&data.len()) {
+        return Err(format!(
+            "MCU image size {} B outside allowed [{}..={}] B",
+            data.len(),
+            MIN_IMAGE_BYTES,
+            MCU_MAX_APP_BYTES
+        ));
+    }
+
+    let raw_tag = &data[0x200..0x20C];
+    let trimmed_len = raw_tag.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
+    if trimmed_len < 4
+        || !raw_tag[..trimmed_len]
+            .iter()
+            .all(|&b| b.is_ascii_graphic() || b == b' ')
+    {
+        return Err("+0x200..+0x20C MCU version tag is empty or non-ASCII".to_string());
+    }
+    let version_tag = String::from_utf8_lossy(&raw_tag[..trimmed_len]).into_owned();
+
+    if data[0x212..0x220].iter().any(|&b| b != 0) {
+        return Err("+0x212..+0x220 reserved header tail is non-zero".to_string());
+    }
+    let stored_crc16 = read_u16_le(data, 0x20C);
+    let embedded_len = read_u32_le(data, 0x20E);
+    if embedded_len as usize != data.len() {
+        return Err(format!(
+            "unstamped or truncated MCU image: header len {embedded_len} != actual {} B",
+            data.len()
+        ));
+    }
+
+    let inferred = infer_mcu_target_from_tag(&version_tag);
+    let (target, is_stock_tag) = match (expected_target, inferred) {
+        (Some(exp), Some((inf, stock))) if exp == inf => (exp, stock),
+        (Some(exp), Some((inf, _))) => {
+            return Err(format!(
+                "refusing cross-target MCU DFU: image tag {version_tag:?} is {inf:?}, incompatible with expected {exp:?}"
+            ));
+        }
+        (Some(exp), None) => (exp, true),
+        (None, Some((inf, stock))) => (inf, stock),
+        (None, None) => {
+            return Err(format!(
+                "cannot infer MCU target from tag {version_tag:?}; specify --target mcu0|noz0"
+            ));
+        }
+    };
+
+    if is_stock_tag && !allow_stock_rollback {
+        return Err(format!(
+            "refusing stock/non-k2mcu tag {version_tag:?} for {target:?} without --allow-stock-rollback"
+        ));
+    }
+
+    let msp = read_u32_le(data, 0x000);
+    if msp <= MCU_SRAM_BASE || msp > target.max_msp() || (msp & 0x7) != 0 {
+        return Err(format!(
+            "invalid Cortex-M4 initial MSP 0x{msp:08x} for {target:?} (expected 8-byte aligned within (0x20000000..=0x{:08x}])",
+            target.max_msp()
+        ));
+    }
+    let flash_end = APP_FLASH_BASE + (data.len() as u32);
+    let reset_vec = read_u32_le(data, 0x004);
+    for (name, off) in [("Reset", 0x004usize), ("SysTick", 0x03C), ("USART2", 0x0D8)] {
+        let vec = read_u32_le(data, off);
+        if (vec & 1) != 1 || (vec & !1) < APP_FLASH_BASE || (vec & !1) >= flash_end {
+            return Err(format!(
+                "Cortex-M4 vector {name} = 0x{vec:08x} is not a valid Thumb handler in [0x{APP_FLASH_BASE:08x}, 0x{flash_end:08x})"
+            ));
+        }
+    }
+
+    let mut masked = Vec::with_capacity(data.len());
+    masked.extend_from_slice(&data[..0x20C]);
+    masked.extend_from_slice(&[0u8; 6]);
+    masked.extend_from_slice(&data[0x212..]);
+    let computed_crc16 = target.compute_crc16(&masked);
+    if stored_crc16 != computed_crc16 {
+        return Err(format!(
+            "+0x20C {} mismatch for {target:?}: stored 0x{stored_crc16:04x} != computed 0x{computed_crc16:04x}",
+            target.crc_name()
+        ));
+    }
+
+    Ok(McuImageInfo {
+        target,
+        size_bytes: data.len(),
+        version_tag,
+        crc_algorithm: target.crc_name().to_string(),
+        stored_crc16,
+        embedded_len,
+        initial_msp_hex: format!("0x{msp:08x}"),
+        reset_vector_hex: format!("0x{reset_vec:08x}"),
+        is_stock_rollback: is_stock_tag,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct McuProbeResult {
+    pub target: McuTarget,
+    pub boot_version_hex: String,
+    pub boot_version_ascii: String,
+    pub sector_size_hex: String,
+    pub sector_size_bytes: u32,
+    pub exited_to_app: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct McuFlashOpts {
+    pub target: McuTarget,
+    pub wait_boot_ms: u64,
+    pub allow_stock_rollback: bool,
+    pub enter_boot: bool,
+    pub dry_run: bool,
+}
+
+impl McuFlashOpts {
+    pub fn new(target: McuTarget) -> Self {
+        Self {
+            target,
+            wait_boot_ms: 3_000,
+            allow_stock_rollback: false,
+            enter_boot: false,
+            dry_run: true,
+        }
+    }
+}
+
+fn klipper_crc16_ccitt(buf: &[u8]) -> u16 {
+    let mut crc: u16 = 0xFFFF;
+    for &b in buf {
+        let mut data = b ^ (crc & 0xFF) as u8;
+        data ^= data << 4;
+        crc = (((data as u16) << 8) | (crc >> 8)) ^ ((data >> 4) as u16) ^ ((data as u16) << 3);
+    }
+    crc
+}
+
+fn encode_klipper_frame(seq: u8, payload: &[u8]) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(5 + payload.len());
+    frame.push((5 + payload.len()) as u8);
+    frame.push(0x10 | (seq & 0x0F));
+    frame.extend_from_slice(payload);
+    let crc = klipper_crc16_ccitt(&frame);
+    frame.push((crc >> 8) as u8);
+    frame.push((crc & 0xFF) as u8);
+    frame.push(0x7E);
+    frame
+}
+
+fn find_klipper_ack_seq(rx: &[u8]) -> Option<u8> {
+    // Prefer a 5-byte empty ACK frame (`[0x05, 0x10|seq, crc_hi, crc_lo, 0x7E]`); fall back
+    // to any valid Klipper response frame so we learn the MCU's live `receive_seq`.
+    let mut fallback: Option<u8> = None;
+    let mut i = 0usize;
+    while i + 5 <= rx.len() {
+        let len = rx[i] as usize;
+        let seq_b = rx[i + 1];
+        if (5..=64).contains(&len)
+            && (seq_b & 0xF0) == 0x10
+            && i + len <= rx.len()
+            && rx[i + len - 1] == 0x7E
+        {
+            let crc = klipper_crc16_ccitt(&rx[i..i + len - 3]);
+            if rx[i + len - 3] == (crc >> 8) as u8 && rx[i + len - 2] == (crc & 0xFF) as u8 {
+                let seq = seq_b & 0x0F;
+                if len == 5 {
+                    return Some(seq);
+                }
+                fallback = Some(seq);
+                i += len;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    fallback
+}
+
+/// Request a live Klipper GD32F303 MCU (`mcu0` or `noz0`) at `app_baud` (`230,400`) to jump
+/// cleanly into its `12 KiB` factory UART bootloader via Klipper `reset` (cmd ID `72`), then
+/// switch the same open serial descriptor to `dfu_baud` (`115,200`) for `0x75` DFU sync.
+///
+/// Returns `Ok(Some(seq))` when a live Klipper MCU acknowledged and was reset, or `Ok(None)`
+/// when no Klipper ACK arrived (e.g., MCU was already in its `115,200` bootloader).
+pub fn enter_mcu_boot_klipper<P: DfuPort>(
+    port: &mut P,
+    app_baud: u32,
+    dfu_baud: u32,
+) -> Result<Option<u8>, String> {
+    const KLIPPER_CMD_RESET: u8 = 72;
+    port.set_baud(app_baud)?;
+    port.reset_input()?;
+
+    // Two empty frames ensure that even if the MCU is in `need_sync`, the second frame produces
+    // a clean 5-byte ACK carrying its expected `receive_seq`.
+    let mut probe = encode_klipper_frame(0, &[]);
+    probe.extend_from_slice(&encode_klipper_frame(0, &[]));
+    port.write_all(&probe)?;
+
+    let rx = read_burst_022(port, 80, 25)?;
+    let learned_seq = find_klipper_ack_seq(&rx);
+    if let Some(seq) = learned_seq {
+        let reset_frame = encode_klipper_frame(seq, &[KLIPPER_CMD_RESET]);
+        port.write_all(&reset_frame)?;
+        port.sleep_ms(80);
+    }
+
+    port.set_baud(dfu_baud)?;
+    port.reset_input()?;
+    Ok(learned_seq)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct McuFlashReport {
+    pub ok: bool,
+    pub dry_run: bool,
+    pub target: McuTarget,
+    pub image: McuImageInfo,
+    pub boot_version_ascii: Option<String>,
+    pub bytes_written: usize,
+    pub chunks_sent: usize,
+    pub sector_size_bytes: u32,
+    pub app_started: bool,
+    pub detail: String,
+}
+
+/// Command a GD32F303 `mcu0` or `noz0` UART bootloader to jump to `0x0800_3000` (`0x02 0xFD`).
+pub fn start_app_mcu_uart<P: DfuPort>(port: &mut P) -> Result<(), String> {
+    send_022_cmd_expect_ack(port, &[0x02, 0xFD], false, 1000, "start_mcu_app")?;
+    Ok(())
+}
+
+/// Probe a GD32F303 `mcu0` (`/dev/ttyS2`) or `noz0` (`/dev/ttyS3`) `12 KiB` factory bootloader
+/// directly at `115,200` 8N1 (`0x75` sync -> `0x00 0xFF` version -> `0x03 0xFC` sector size).
+pub fn probe_mcu_uart<P: DfuPort>(
+    port: &mut P,
+    target: McuTarget,
+    wait_boot_ms: u64,
+    exit_to_app: bool,
+) -> Result<McuProbeResult, String> {
+    handshake_022_nozzle(port, wait_boot_ms)?;
+
+    port.reset_input()?;
+    port.write_all(&[0x00, 0xFF])?;
+    let ver_rx = read_burst_022(port, 300, 25)?;
+    if ver_rx.len() < 2 {
+        return Err(format!(
+            "short {target:?} bootloader version reply ({} B, expected >= 2 B)",
+            ver_rx.len()
+        ));
+    }
+
+    port.reset_input()?;
+    port.write_all(&[0x03, 0xFC])?;
+    let sec_rx = read_burst_022(port, 300, 25)?;
+    if sec_rx.len() < 2 {
+        return Err(format!(
+            "short {target:?} bootloader sector-size reply ({} B, expected >= 2 B)",
+            sec_rx.len()
+        ));
+    }
+
+    let sector_size_bytes = parse_sector_size_le(&sec_rx, 2048);
+    let boot_version_ascii = decode_022_version_ascii(&ver_rx);
+
+    if exit_to_app {
+        start_app_mcu_uart(port)?;
+    }
+
+    Ok(McuProbeResult {
+        target,
+        boot_version_hex: format_hex(&ver_rx),
+        boot_version_ascii,
+        sector_size_hex: format_hex(&sec_rx),
+        sector_size_bytes,
+        exited_to_app: exit_to_app,
+    })
+}
+
+/// Flash a validated `k2mcu-main-gd32f303xe.bin` (`mcu0`, `CRC-16/XMODEM`) or
+/// `k2mcu-noz-gd32f303xb.bin` (`noz0`, `CRC-16/BUYPASS`) over direct `115,200` 8N1 UART.
+pub fn flash_mcu_uart<P: DfuPort>(
+    port: &mut P,
+    image: &[u8],
+    opts: &McuFlashOpts,
+) -> Result<McuFlashReport, String> {
+    let info = inspect_mcu_image(image, Some(opts.target), opts.allow_stock_rollback)?;
+    let planned_sectors = image.len().div_ceil(2048);
+    if opts.dry_run {
+        return Ok(McuFlashReport {
+            ok: true,
+            dry_run: true,
+            target: opts.target,
+            image: info,
+            boot_version_ascii: None,
+            bytes_written: 0,
+            chunks_sent: planned_sectors,
+            sector_size_bytes: 2048,
+            app_started: false,
+            detail: format!(
+                "dry-run validated {:?} image ({} B in {} 2048-B sectors); pass --execute to flash",
+                opts.target,
+                image.len(),
+                planned_sectors
+            ),
+        });
+    }
+
+    if opts.enter_boot {
+        enter_mcu_boot_klipper(port, 230_400, 115_200)?;
+    }
+
+    let probe = probe_mcu_uart(port, opts.target, opts.wait_boot_ms, false)?;
+    let low_ver = probe.boot_version_ascii.to_ascii_lowercase();
+    match opts.target {
+        McuTarget::Mcu0 if low_ver.contains("noz0") || low_ver.contains("mot0") => {
+            return Err(format!(
+                "refusing flash: live bootloader {:?} does not match target Mcu0",
+                probe.boot_version_ascii
+            ));
+        }
+        McuTarget::Noz0 if low_ver.contains("mcu0") || low_ver.contains("mot0") => {
+            return Err(format!(
+                "refusing flash: live bootloader {:?} does not match target Noz0",
+                probe.boot_version_ascii
+            ));
+        }
+        _ => {}
+    }
+
+    let sector_sz = (probe.sector_size_bytes as usize).clamp(128, 4096);
+    send_022_cmd_expect_ack(port, &[0x01, 0xFE], false, 5000, "mcu_update_request")?;
+
+    let len_le = (image.len() as u32).to_le_bytes();
+    let len_pkt = [
+        len_le[0],
+        len_le[1],
+        len_le[2],
+        len_le[3],
+        ones_comp_sum(&len_le),
+    ];
+    send_022_cmd_expect_ack(port, &len_pkt, false, 5000, "mcu_app_len")?;
+
+    let total_sectors = image.len().div_ceil(sector_sz);
+    let mut chunks_sent = 0usize;
+    for (idx, chunk) in image.chunks(sector_sz).enumerate() {
+        let mut pkt = Vec::with_capacity(chunk.len() + 1);
+        pkt.extend_from_slice(chunk);
+        pkt.push(ones_comp_sum(chunk));
+        let is_last = idx + 1 == total_sectors;
+        let rx = send_022_cmd_expect_ack(
+            port,
+            &pkt,
+            is_last,
+            3000,
+            &format!("mcu_sector {}/{}", idx + 1, total_sectors),
+        )?;
+        if is_last && rx[0] == DFU_HEAD_ACK {
+            let done = if rx.len() >= 4 {
+                rx[2..4].to_vec()
+            } else if rx.len() == 3 {
+                let mut d = vec![rx[2]];
+                d.extend_from_slice(&read_exact_min(port, 1, 5000)?);
+                d
+            } else {
+                read_exact_min(port, 2, 5000)?
+            };
+            if done[0] != DFU_END_ACK || done[1] != !DFU_END_ACK {
+                return Err(format!(
+                    "{:?} update_done unexpected ack bytes {} (expected 0x20 0xdf)",
+                    opts.target,
+                    format_hex(&done)
+                ));
+            }
+        }
+        chunks_sent += 1;
+    }
+
+    start_app_mcu_uart(port)?;
+
+    Ok(McuFlashReport {
+        ok: true,
+        dry_run: false,
+        target: opts.target,
+        image: info,
+        boot_version_ascii: Some(probe.boot_version_ascii),
+        bytes_written: image.len(),
+        chunks_sent,
+        sector_size_bytes: sector_sz as u32,
+        app_started: true,
+        detail: format!(
+            "flashed {} B to {:?} ({} sectors @ {} B)",
+            image.len(),
+            opts.target,
+            chunks_sent,
+            sector_sz
+        ),
+    })
+}
+
 fn next_dfu_arg<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str, String> {
     *i += 1;
     args.get(*i)
@@ -1189,7 +1705,7 @@ fn parse_u64_flag(args: &[String], i: &mut usize, flag: &str) -> Result<u64, Str
 /// CLI entrypoint for `k2busd dfu ...`. Returns JSON value for stdout printing.
 pub fn run_dfu_cli(args: &[String]) -> Result<serde_json::Value, String> {
     let sub = args.first().map(|s| s.as_str()).ok_or_else(|| {
-        "usage: k2busd dfu <inspect|probe-023|start-app-023|flash-023|probe-022|start-app-022|flash-022> ..."
+        "usage: k2busd dfu <inspect|probe-023|start-app-023|flash-023|probe-022|start-app-022|flash-022|inspect-mcu|probe-mcu|start-app-mcu|flash-mcu> ..."
             .to_string()
     })?;
     let rest = &args[1..];
@@ -1433,6 +1949,165 @@ pub fn run_dfu_cli(args: &[String]) -> Result<serde_json::Value, String> {
             } else {
                 let mut port = LinuxDfuPort::open(&serial, baud)?;
                 let report = flash_extruder_022(&mut port, &data, &opts)?;
+                Ok(serde_json::to_value(report).map_err(|e| e.to_string())?)
+            }
+        }
+        "inspect-mcu" => {
+            let mut bin_path: Option<String> = None;
+            let mut expected_target: Option<McuTarget> = None;
+            let mut allow_stock_rollback = false;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--target" | "--expected-target" => {
+                        expected_target = Some(McuTarget::parse(next_dfu_arg(
+                            rest,
+                            &mut i,
+                            "--target",
+                        )?)?);
+                    }
+                    "--allow-stock-rollback" => allow_stock_rollback = true,
+                    other if other.starts_with('-') => {
+                        return Err(format!("unknown dfu inspect-mcu option {other:?}"));
+                    }
+                    other => {
+                        if bin_path.is_some() {
+                            return Err(format!("unexpected extra argument {other:?}"));
+                        }
+                        bin_path = Some(other.to_string());
+                    }
+                }
+                i += 1;
+            }
+            let path = bin_path.ok_or_else(|| {
+                "usage: k2busd dfu inspect-mcu <bin> [--target mcu0|noz0] [--allow-stock-rollback]"
+                    .to_string()
+            })?;
+            let data = fs::read(&path).map_err(|e| format!("failed to read {path}: {e}"))?;
+            let info = inspect_mcu_image(&data, expected_target, allow_stock_rollback)?;
+            Ok(serde_json::json!({ "ok": true, "image": info }))
+        }
+        "probe-mcu" => {
+            let mut target = McuTarget::Mcu0;
+            let mut serial: Option<String> = None;
+            let mut baud = 115_200u32;
+            let mut wait_boot_ms = 3_000u64;
+            let mut enter_boot = false;
+            let mut exit_to_app = false;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--target" => {
+                        target = McuTarget::parse(next_dfu_arg(rest, &mut i, "--target")?)?;
+                    }
+                    "--serial" => serial = Some(next_dfu_arg(rest, &mut i, "--serial")?.to_string()),
+                    "--baud" => baud = parse_u32_flag(rest, &mut i, "--baud")?,
+                    "--wait-boot-ms" => {
+                        wait_boot_ms = parse_u64_flag(rest, &mut i, "--wait-boot-ms")?
+                    }
+                    "--enter-boot" => enter_boot = true,
+                    "--exit-to-app" => exit_to_app = true,
+                    other => return Err(format!("unknown dfu probe-mcu option {other:?}")),
+                }
+                i += 1;
+            }
+            let dev = serial.unwrap_or_else(|| target.default_serial().to_string());
+            let mut port = LinuxDfuPort::open(&dev, if enter_boot { 230_400 } else { baud })?;
+            if enter_boot {
+                enter_mcu_boot_klipper(&mut port, 230_400, baud)?;
+            }
+            let probe = probe_mcu_uart(&mut port, target, wait_boot_ms, exit_to_app)?;
+            Ok(serde_json::json!({ "ok": true, "probe": probe }))
+        }
+        "start-app-mcu" => {
+            let mut target = McuTarget::Mcu0;
+            let mut serial: Option<String> = None;
+            let mut baud = 115_200u32;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--target" => {
+                        target = McuTarget::parse(next_dfu_arg(rest, &mut i, "--target")?)?;
+                    }
+                    "--serial" => serial = Some(next_dfu_arg(rest, &mut i, "--serial")?.to_string()),
+                    "--baud" => baud = parse_u32_flag(rest, &mut i, "--baud")?,
+                    other => return Err(format!("unknown dfu start-app-mcu option {other:?}")),
+                }
+                i += 1;
+            }
+            let dev = serial.unwrap_or_else(|| target.default_serial().to_string());
+            let mut port = LinuxDfuPort::open(&dev, baud)?;
+            start_app_mcu_uart(&mut port)?;
+            Ok(serde_json::json!({
+                "ok": true,
+                "target": target,
+                "app_started": true,
+            }))
+        }
+        "flash-mcu" => {
+            let mut bin_path: Option<String> = None;
+            let mut target: Option<McuTarget> = None;
+            let mut serial: Option<String> = None;
+            let mut baud = 115_200u32;
+            let mut wait_boot_ms = 3_000u64;
+            let mut allow_stock_rollback = false;
+            let mut enter_boot = false;
+            let mut explicit_dry_run = false;
+            let mut explicit_execute = false;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--target" => {
+                        target = Some(McuTarget::parse(next_dfu_arg(rest, &mut i, "--target")?)?);
+                    }
+                    "--serial" => serial = Some(next_dfu_arg(rest, &mut i, "--serial")?.to_string()),
+                    "--baud" => baud = parse_u32_flag(rest, &mut i, "--baud")?,
+                    "--wait-boot-ms" => {
+                        wait_boot_ms = parse_u64_flag(rest, &mut i, "--wait-boot-ms")?
+                    }
+                    "--allow-stock-rollback" => allow_stock_rollback = true,
+                    "--enter-boot" => enter_boot = true,
+                    "--dry-run" => explicit_dry_run = true,
+                    "--execute" => explicit_execute = true,
+                    other if other.starts_with('-') => {
+                        return Err(format!("unknown dfu flash-mcu option {other:?}"));
+                    }
+                    other => {
+                        if bin_path.is_some() {
+                            return Err(format!("unexpected extra argument {other:?}"));
+                        }
+                        bin_path = Some(other.to_string());
+                    }
+                }
+                i += 1;
+            }
+            if explicit_dry_run && explicit_execute {
+                return Err("conflicting flags: cannot combine --dry-run and --execute".to_string());
+            }
+            let target = target.ok_or_else(|| {
+                "usage: k2busd dfu flash-mcu <bin> --target mcu0|noz0 [--serial DEV] [--dry-run|--execute]"
+                    .to_string()
+            })?;
+            let path = bin_path.ok_or_else(|| {
+                "usage: k2busd dfu flash-mcu <bin> --target mcu0|noz0 [--serial DEV] [--dry-run|--execute]"
+                    .to_string()
+            })?;
+            let data = fs::read(&path).map_err(|e| format!("failed to read {path}: {e}"))?;
+            let opts = McuFlashOpts {
+                target,
+                wait_boot_ms,
+                allow_stock_rollback,
+                enter_boot,
+                dry_run: !explicit_execute,
+            };
+            if opts.dry_run {
+                let mut dummy = NullDfuPort;
+                let report = flash_mcu_uart(&mut dummy, &data, &opts)?;
+                Ok(serde_json::to_value(report).map_err(|e| e.to_string())?)
+            } else {
+                let dev = serial.unwrap_or_else(|| target.default_serial().to_string());
+                let mut port = LinuxDfuPort::open(&dev, if enter_boot { 230_400 } else { baud })?;
+                let report = flash_mcu_uart(&mut port, &data, &opts)?;
                 Ok(serde_json::to_value(report).map_err(|e| e.to_string())?)
             }
         }
@@ -2395,6 +3070,387 @@ mod tests {
             "--wait-boot-ms",
             "100",
             "--exit-to-app",
+        ]))
+        .is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn make_valid_mcu_bin(target: McuTarget, tag: &str, total_len: usize) -> Vec<u8> {
+        let mut buf = vec![0u8; total_len];
+        let msp = target.max_msp();
+        buf[0x000..0x004].copy_from_slice(&msp.to_le_bytes());
+        let thumb_handler = APP_FLASH_BASE + 0x221;
+        for slot in 1..64usize {
+            buf[slot * 4..slot * 4 + 4].copy_from_slice(&thumb_handler.to_le_bytes());
+        }
+        let tag_bytes = tag.as_bytes();
+        let n = tag_bytes.len().min(12);
+        buf[0x200..0x200 + n].copy_from_slice(&tag_bytes[..n]);
+        buf[0x20E..0x212].copy_from_slice(&(total_len as u32).to_le_bytes());
+        let mut masked = buf.clone();
+        masked[0x20C..0x212].fill(0);
+        let crc = target.compute_crc16(&masked);
+        buf[0x20C..0x20E].copy_from_slice(&crc.to_le_bytes());
+        buf
+    }
+
+    #[test]
+    fn mcu_image_inspection_enforces_xmodem_vs_buypass_and_target_guards() {
+        let mcu_img = make_valid_mcu_bin(McuTarget::Mcu0, "k2mc_001_000", 4096);
+        let noz_img = make_valid_mcu_bin(McuTarget::Noz0, "k2nz_001_000", 4096);
+        let stock_mcu = make_valid_mcu_bin(McuTarget::Mcu0, "mcu0_022_000", 4096);
+
+        let m_info = inspect_mcu_image(&mcu_img, Some(McuTarget::Mcu0), false).unwrap();
+        assert_eq!(m_info.target, McuTarget::Mcu0);
+        assert_eq!(m_info.crc_algorithm, "CRC-16/XMODEM");
+        assert!(!m_info.is_stock_rollback);
+
+        let n_info = inspect_mcu_image(&noz_img, Some(McuTarget::Noz0), false).unwrap();
+        assert_eq!(n_info.target, McuTarget::Noz0);
+        assert_eq!(n_info.crc_algorithm, "CRC-16/BUYPASS");
+
+        // Cross-target rejected!
+        assert!(inspect_mcu_image(&mcu_img, Some(McuTarget::Noz0), true).is_err());
+        assert!(inspect_mcu_image(&noz_img, Some(McuTarget::Mcu0), true).is_err());
+
+        // Stock tag requires explicit `--allow-stock-rollback`.
+        assert!(inspect_mcu_image(&stock_mcu, Some(McuTarget::Mcu0), false).is_err());
+        let s_info = inspect_mcu_image(&stock_mcu, Some(McuTarget::Mcu0), true).unwrap();
+        assert!(s_info.is_stock_rollback);
+
+        // Wrong CRC algorithm (BUYPASS stamped into Mcu0) rejected!
+        let mut bad_crc = mcu_img.clone();
+        let mut masked = bad_crc.clone();
+        masked[0x20C..0x212].fill(0);
+        let wrong_crc = crc16_buypass(&masked);
+        bad_crc[0x20C..0x20E].copy_from_slice(&wrong_crc.to_le_bytes());
+        assert!(inspect_mcu_image(&bad_crc, Some(McuTarget::Mcu0), false).is_err());
+
+        // Oversized MSP on 32 KiB Noz0 rejected!
+        let mut bad_msp = noz_img.clone();
+        bad_msp[0x000..0x004].copy_from_slice(&0x2001_0000u32.to_le_bytes());
+        assert!(inspect_mcu_image(&bad_msp, Some(McuTarget::Noz0), false).is_err());
+
+        // Dry-run flash plan via CLI succeeds without touching any serial device.
+        let dir = std::env::temp_dir().join(format!("k2busd_mcu_dfu_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let mcu_path = dir.join("mcu0.bin");
+        fs::write(&mcu_path, &mcu_img).unwrap();
+        let to_vec = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let out = run_dfu_cli(&to_vec(&[
+            "inspect-mcu",
+            mcu_path.to_str().unwrap(),
+            "--target",
+            "mcu0",
+        ]))
+        .unwrap();
+        assert_eq!(out["ok"], true);
+        let plan = run_dfu_cli(&to_vec(&[
+            "flash-mcu",
+            mcu_path.to_str().unwrap(),
+            "--target",
+            "mcu0",
+            "--dry-run",
+        ]))
+        .unwrap();
+        assert_eq!(plan["dry_run"], true);
+        assert_eq!(plan["chunks_sent"], 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    struct MockMcuUartPort {
+        in_klipper_app: bool,
+        klipper_seq: u8,
+        klipper_reset_received: bool,
+        emit_non_empty_klipper_frame: bool,
+        baud_history: Vec<u32>,
+        boot_banner: Vec<u8>,
+        short_ver_reply: bool,
+        short_sec_reply: bool,
+        split_end_ack_len: usize, // 2 = separate read, 3 = 1+1 split, 4 = combined
+        corrupt_end_ack: bool,
+        app_started: bool,
+        phase: u8, // 0=sync, 1=idle, 2=len, 3=data
+        expected_len: usize,
+        received: Vec<u8>,
+        rx: VecDeque<u8>,
+    }
+
+    impl MockMcuUartPort {
+        fn new(banner: &[u8], in_klipper_app: bool, seq: u8) -> Self {
+            Self {
+                in_klipper_app,
+                klipper_seq: seq,
+                klipper_reset_received: false,
+                emit_non_empty_klipper_frame: false,
+                baud_history: Vec::new(),
+                boot_banner: banner.to_vec(),
+                short_ver_reply: false,
+                short_sec_reply: false,
+                split_end_ack_len: 4,
+                corrupt_end_ack: false,
+                app_started: false,
+                phase: 0,
+                expected_len: 0,
+                received: Vec::new(),
+                rx: VecDeque::new(),
+            }
+        }
+    }
+
+    impl DfuPort for MockMcuUartPort {
+        fn set_baud(&mut self, baud: u32) -> Result<(), String> {
+            self.baud_history.push(baud);
+            Ok(())
+        }
+        fn write_all(&mut self, data: &[u8]) -> Result<(), String> {
+            if self.in_klipper_app {
+                // Check if host sent Klipper reset frame (`[6, 0x10|seq, 72, crc_hi, crc_lo, 0x7E]`)
+                if data.len() == 6 && data[0] == 6 && data[1] == (0x10 | self.klipper_seq) && data[2] == 72 {
+                    self.klipper_reset_received = true;
+                    self.in_klipper_app = false;
+                    self.phase = 0;
+                    return Ok(());
+                }
+                // Reply with Klipper ACK (or non-empty frame if testing fallback path)
+                let reply = if self.emit_non_empty_klipper_frame {
+                    encode_klipper_frame(self.klipper_seq, &[0x40, 0x01])
+                } else {
+                    encode_klipper_frame(self.klipper_seq, &[])
+                };
+                self.rx.extend(reply);
+                return Ok(());
+            }
+            match self.phase {
+                0 => {
+                    if data == [DFU_HEAD_ACK] {
+                        self.phase = 1;
+                        self.rx.push_back(DFU_HEAD_ACK);
+                    }
+                }
+                1 => {
+                    if data == [0x00, 0xFF] {
+                        if self.short_ver_reply {
+                            self.rx.push_back(0x00);
+                        } else {
+                            self.rx.extend(&self.boot_banner);
+                            self.rx.push_back(ones_comp_sum(&self.boot_banner));
+                        }
+                    } else if data == [0x03, 0xFC] {
+                        if self.short_sec_reply {
+                            self.rx.push_back(0x02);
+                        } else {
+                            self.rx.extend([0x02, 0xFD]);
+                        }
+                    } else if data == [0x01, 0xFE] {
+                        self.phase = 2;
+                        self.received.clear();
+                        self.rx.extend([DFU_HEAD_ACK, !DFU_HEAD_ACK]);
+                    } else if data == [0x02, 0xFD] {
+                        self.app_started = true;
+                        self.rx.extend([DFU_HEAD_ACK, !DFU_HEAD_ACK]);
+                    }
+                }
+                2 => {
+                    self.expected_len = read_u32_le(data, 0) as usize;
+                    self.phase = 3;
+                    self.rx.extend([DFU_HEAD_ACK, !DFU_HEAD_ACK]);
+                }
+                3 => {
+                    self.received.extend_from_slice(&data[..data.len() - 1]);
+                    if self.received.len() >= self.expected_len {
+                        self.phase = 1;
+                        let end = if self.corrupt_end_ack {
+                            [0x1Fu8, 0xE0u8]
+                        } else {
+                            [DFU_END_ACK, !DFU_END_ACK]
+                        };
+                        match self.split_end_ack_len {
+                            2 => {
+                                self.rx.extend([DFU_HEAD_ACK, !DFU_HEAD_ACK]);
+                                self.rx.extend(end);
+                            }
+                            3 => {
+                                self.rx.extend([DFU_HEAD_ACK, !DFU_HEAD_ACK, end[0], end[1]]);
+                            }
+                            _ => {
+                                self.rx.extend([DFU_HEAD_ACK, !DFU_HEAD_ACK, end[0], end[1]]);
+                            }
+                        }
+                    } else {
+                        self.rx.extend([DFU_HEAD_ACK, !DFU_HEAD_ACK]);
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+        fn read_some(&mut self, buf: &mut [u8], _timeout_ms: u64) -> Result<usize, String> {
+            let cap = if self.split_end_ack_len == 3 && self.rx.len() == 4 {
+                3.min(buf.len())
+            } else if self.split_end_ack_len == 2 && self.rx.len() == 4 {
+                2.min(buf.len())
+            } else {
+                buf.len()
+            };
+            let mut n = 0;
+            while n < cap {
+                let Some(b) = self.rx.pop_front() else {
+                    break;
+                };
+                buf[n] = b;
+                n += 1;
+            }
+            Ok(n)
+        }
+        fn reset_input(&mut self) -> Result<(), String> {
+            self.rx.clear();
+            Ok(())
+        }
+        fn sleep_ms(&mut self, _ms: u64) {}
+    }
+
+    #[test]
+    fn mcu_uart_enter_boot_flash_errors_and_cli_paths() {
+        // 1. McuTarget::parse aliases + error + default_serial + McuFlashOpts::new
+        assert_eq!(McuTarget::parse("main").unwrap(), McuTarget::Mcu0);
+        assert_eq!(McuTarget::parse("gd32f303ret6").unwrap(), McuTarget::Mcu0);
+        assert_eq!(McuTarget::parse("nozzle_mcu").unwrap(), McuTarget::Noz0);
+        assert_eq!(McuTarget::parse("gd32f303cbt6").unwrap(), McuTarget::Noz0);
+        assert!(McuTarget::parse("bogus").is_err());
+        assert_eq!(McuTarget::Mcu0.default_serial(), "/dev/ttyS2");
+        assert_eq!(McuTarget::Noz0.default_serial(), "/dev/ttyS3");
+        let def_opts = McuFlashOpts::new(McuTarget::Noz0);
+        assert!(def_opts.dry_run && !def_opts.enter_boot && def_opts.target == McuTarget::Noz0);
+
+        // 2. inspect_mcu_image edge errors: bad size, bad tag, non-zero tail, bad embedded len,
+        //    uninferrable tag, bad Thumb vector, and inferred target with expected_target=None
+        let mcu_img = make_valid_mcu_bin(McuTarget::Mcu0, "k2mc_001_000", 4096);
+        let noz_img = make_valid_mcu_bin(McuTarget::Noz0, "k2nz_001_000", 4096);
+        assert!(inspect_mcu_image(&[0u8; 100], None, false).is_err());
+        assert_eq!(inspect_mcu_image(&mcu_img, None, false).unwrap().target, McuTarget::Mcu0);
+        assert_eq!(inspect_mcu_image(&noz_img, None, false).unwrap().target, McuTarget::Noz0);
+        let mut bad_tag = mcu_img.clone();
+        bad_tag[0x200..0x20C].fill(0xFF);
+        assert!(inspect_mcu_image(&bad_tag, Some(McuTarget::Mcu0), true).is_err());
+        let mut bad_tail = mcu_img.clone();
+        bad_tail[0x215] = 0xAA;
+        assert!(inspect_mcu_image(&bad_tail, Some(McuTarget::Mcu0), true).is_err());
+        let mut bad_len = mcu_img.clone();
+        bad_len[0x20E..0x212].copy_from_slice(&1234u32.to_le_bytes());
+        assert!(inspect_mcu_image(&bad_len, Some(McuTarget::Mcu0), true).is_err());
+        let unknown_tag = make_valid_mcu_bin(McuTarget::Mcu0, "custom_tag", 4096);
+        assert!(inspect_mcu_image(&unknown_tag, None, true).is_err());
+        assert!(inspect_mcu_image(&unknown_tag, Some(McuTarget::Mcu0), true).unwrap().is_stock_rollback);
+        let mut bad_vec = mcu_img.clone();
+        bad_vec[0x03C..0x040].copy_from_slice(&0x0000_0000u32.to_le_bytes());
+        assert!(inspect_mcu_image(&bad_vec, Some(McuTarget::Mcu0), true).is_err());
+
+        // 3. enter_mcu_boot_klipper: live Klipper ACK seq learning + reset + baud switch,
+        //    non-empty frame fallback, AND already-in-bootloader fallback (returns Ok(None))
+        let mut p_live = MockMcuUartPort::new(b"mcu0_140_G32-mcu0_022_000", true, 9);
+        assert_eq!(enter_mcu_boot_klipper(&mut p_live, 230_400, 115_200).unwrap(), Some(9));
+        assert!(p_live.klipper_reset_received);
+        assert_eq!(p_live.baud_history, vec![230_400, 115_200]);
+
+        let mut p_fb = MockMcuUartPort::new(b"mcu0_140_G32-mcu0_022_000", true, 5);
+        p_fb.emit_non_empty_klipper_frame = true;
+        assert_eq!(enter_mcu_boot_klipper(&mut p_fb, 230_400, 115_200).unwrap(), Some(5));
+        assert!(p_fb.klipper_reset_received);
+
+        let mut p_already = MockMcuUartPort::new(b"mcu0_140_G32-mcu0_022_000", false, 0);
+        assert_eq!(enter_mcu_boot_klipper(&mut p_already, 230_400, 115_200).unwrap(), None);
+        assert_eq!(p_already.baud_history, vec![230_400, 115_200]);
+
+        // 4. flash_mcu_uart with enter_boot=true + split 2-byte and 3-byte final ACK,
+        //    corrupt final ACK, short probe replies, and wrong-target bootloader refusal!
+        for split in [2usize, 3, 4] {
+            let mut p = MockMcuUartPort::new(b"mcu0_140_G32-mcu0_022_000", true, 3);
+            p.split_end_ack_len = split;
+            let opts = McuFlashOpts {
+                target: McuTarget::Mcu0,
+                wait_boot_ms: 50,
+                allow_stock_rollback: false,
+                enter_boot: true,
+                dry_run: false,
+            };
+            let rep = flash_mcu_uart(&mut p, &mcu_img, &opts).unwrap();
+            assert!(rep.ok && rep.app_started && p.app_started);
+            assert_eq!(p.received, mcu_img);
+        }
+
+        let mut p_bad_end = MockMcuUartPort::new(b"mcu0_140_G32-mcu0_022_000", false, 0);
+        p_bad_end.corrupt_end_ack = true;
+        assert!(flash_mcu_uart(
+            &mut p_bad_end,
+            &mcu_img,
+            &McuFlashOpts { dry_run: false, ..McuFlashOpts::new(McuTarget::Mcu0) }
+        )
+        .is_err());
+
+        // Wrong-target live bootloader refusal (Mcu0 seeing noz0, Noz0 seeing mcu0)
+        let mut p_wrong1 = MockMcuUartPort::new(b"noz0_130_G30-noz0_021_000", false, 0);
+        assert!(flash_mcu_uart(
+            &mut p_wrong1,
+            &mcu_img,
+            &McuFlashOpts { dry_run: false, ..McuFlashOpts::new(McuTarget::Mcu0) }
+        )
+        .unwrap_err()
+        .contains("does not match target Mcu0"));
+
+        let mut p_wrong2 = MockMcuUartPort::new(b"mcu0_140_G32-mcu0_022_000", false, 0);
+        assert!(flash_mcu_uart(
+            &mut p_wrong2,
+            &noz_img,
+            &McuFlashOpts { dry_run: false, ..McuFlashOpts::new(McuTarget::Noz0) }
+        )
+        .unwrap_err()
+        .contains("does not match target Noz0"));
+
+        // Short probe version & sector-size replies
+        let mut p_sv = MockMcuUartPort::new(b"mcu0_140", false, 0);
+        p_sv.short_ver_reply = true;
+        assert!(probe_mcu_uart(&mut p_sv, McuTarget::Mcu0, 50, false).is_err());
+        let mut p_ss = MockMcuUartPort::new(b"mcu0_140", false, 0);
+        p_ss.short_sec_reply = true;
+        assert!(probe_mcu_uart(&mut p_ss, McuTarget::Mcu0, 50, false).is_err());
+
+        // 5. CLI coverage for inspect-mcu, probe-mcu, start-app-mcu, flash-mcu flag parsing
+        let dir = std::env::temp_dir().join(format!("k2busd_mcu_cli_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let mcu_path = dir.join("mcu0.bin");
+        fs::write(&mcu_path, &mcu_img).unwrap();
+        let to_vec = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+
+        assert!(run_dfu_cli(&to_vec(&["inspect-mcu"])).is_err());
+        assert!(run_dfu_cli(&to_vec(&["inspect-mcu", "--bogus"])).is_err());
+        assert!(run_dfu_cli(&to_vec(&["inspect-mcu", "a", "b"])).is_err());
+        assert!(run_dfu_cli(&to_vec(&["inspect-mcu", mcu_path.to_str().unwrap(), "--allow-stock-rollback"])).is_ok());
+
+        assert!(run_dfu_cli(&to_vec(&["probe-mcu", "--bogus"])).is_err());
+        assert!(run_dfu_cli(&to_vec(&[
+            "probe-mcu", "--target", "noz0", "--serial", "/dev/definitely_missing_k2mcu_99",
+            "--baud", "115200", "--wait-boot-ms", "100", "--enter-boot", "--exit-to-app",
+        ]))
+        .is_err());
+
+        assert!(run_dfu_cli(&to_vec(&["start-app-mcu", "--bogus"])).is_err());
+        assert!(run_dfu_cli(&to_vec(&[
+            "start-app-mcu", "--target", "mcu0", "--serial", "/dev/definitely_missing_k2mcu_99",
+            "--baud", "115200",
+        ]))
+        .is_err());
+
+        assert!(run_dfu_cli(&to_vec(&["flash-mcu", "--bogus"])).is_err());
+        assert!(run_dfu_cli(&to_vec(&["flash-mcu", "a", "b"])).is_err());
+        assert!(run_dfu_cli(&to_vec(&["flash-mcu", mcu_path.to_str().unwrap(), "--dry-run", "--execute"])).is_err());
+        assert!(run_dfu_cli(&to_vec(&["flash-mcu", mcu_path.to_str().unwrap()])).is_err()); // missing --target
+        assert!(run_dfu_cli(&to_vec(&["flash-mcu", "--target", "mcu0"])).is_err()); // missing path
+        assert!(run_dfu_cli(&to_vec(&[
+            "flash-mcu", mcu_path.to_str().unwrap(), "--target", "mcu0",
+            "--serial", "/dev/definitely_missing_k2mcu_99", "--baud", "115200",
+            "--wait-boot-ms", "50", "--allow-stock-rollback", "--enter-boot", "--execute",
         ]))
         .is_err());
 

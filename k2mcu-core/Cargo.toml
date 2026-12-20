@@ -1,0 +1,10 @@
+[package]
+name = "k2mcu-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-dependency #![no_std] Klipper step-generation & Creality K2/K2 Plus extension engine (GD32F303RET6 mcu & GD32F303CBT6 nozzle_mcu)"
+
+[lib]
+name = "k2mcu_core"
+path = "src/lib.rs"

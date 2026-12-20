@@ -34,7 +34,7 @@
       #   k2fast    -> Pure-Rust motion, arc, bed-mesh & lookahead library
       #   k2prtouch -> Pure-Rust PRTouch strain-gauge & LIS2DW library
       k2RustBinCrates = [ "k2busd" "k2cam" "k2gcode" "k2init" "k2klippy" "k2pa" "k2raker" "k2screen" "k2vision" ];
-      k2RustPureLibCrates = [ "k2chelper" "k2fast" "k2prtouch" "k2foc-core" "k2foc-fw" ];
+      k2RustPureLibCrates = [ "k2chelper" "k2fast" "k2prtouch" "k2foc-core" "k2foc-fw" "k2mcu-core" "k2mcu-fw" ];
       k2RustCrates = [ "k2bin" ] ++ k2RustBinCrates ++ k2RustPureLibCrates;
       workspaceVersion = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).workspace.package.version;
 
@@ -59,6 +59,7 @@
               ./tools/assemble.py
               ./tools/k2plus/make_k2plus_cfg.py
               ./tools/motor/k2foc_image.py
+              ./tools/mcu/k2mcu_image.py
               (noBytecode ./config)
             ];
           };
@@ -73,6 +74,7 @@
             targets = [
               "armv7-unknown-linux-musleabihf"
               "riscv32imafc-unknown-none-elf"
+              "thumbv7em-none-eabi"
             ];
           };
           rustCovToolchain = rustToolchain.override {
@@ -252,6 +254,55 @@
             '';
           };
 
+          # Zero-dependency #![no_std] pure-Rust ARM Cortex-M4 (GD32F303RET6 / GD32F303CBT6)
+          # Klipper step-generation firmware for K2/K2 Plus `mcu` (`mcu0`) and `nozzle_mcu` (`noz0`).
+          k2mcu-fw = helpers.rustPlatform.buildRustPackage {
+            pname = "k2mcu-fw";
+            version = workspaceVersion;
+            src = helpers.mkRustWorkspaceSrc false;
+            cargoLock.lockFile = ./Cargo.lock;
+
+            nativeBuildInputs = [
+              pkgs.llvmPackages.bintools
+              pkgs.binutils
+              pkgs.python3
+            ];
+
+            dontUseCmakeConfigure = true;
+            dontStrip = true;
+            dontPatchELF = true;
+            doCheck = false;
+
+            buildPhase = ''
+              runHook preBuild
+              export HOME="$TMPDIR"
+              cargo build --release --offline -p k2mcu-fw --target thumbv7em-none-eabi
+              runHook postBuild
+            '';
+
+            installPhase = ''
+              runHook preInstall
+              mkdir -p "$out/share/k2mcu"
+              for spec in \
+                "k2mcu_main_gd32f303xe:k2mcu-main-gd32f303xe.bin:mcu0:k2mc_001_000" \
+                "k2mcu_noz_gd32f303xb:k2mcu-noz-gd32f303xb.bin:noz0:k2nz_001_000"; do
+                IFS=":" read -r bin_name out_bin target tag <<< "$spec"
+                elf_src="target/thumbv7em-none-eabi/release/$bin_name"
+                elf_dst="$out/share/k2mcu/''${bin_name}.elf"
+                raw_bin="$TMPDIR/''${bin_name}.raw.bin"
+                stamped_bin="$out/share/k2mcu/$out_bin"
+
+                install -Dm644 "$elf_src" "$elf_dst"
+                llvm-objcopy -O binary "$elf_src" "$raw_bin"
+                python3 ${./tools/mcu/k2mcu_image.py} stamp "$raw_bin" "$stamped_bin" --target "$target" --tag "$tag"
+                python3 ${./nix/verify-gd32f303-fw.py} "$elf_dst" "$stamped_bin" "$target" "$tag"
+              done
+              python3 ${./tools/mcu/k2mcu_image.py} inspect "$out/share/k2mcu/k2mcu-main-gd32f303xe.bin" --expected-target mcu0 --require-stamped --json > "$out/share/k2mcu/k2mcu-main-gd32f303xe.manifest.json"
+              python3 ${./tools/mcu/k2mcu_image.py} inspect "$out/share/k2mcu/k2mcu-noz-gd32f303xb.bin" --expected-target noz0 --require-stamped --json > "$out/share/k2mcu/k2mcu-noz-gd32f303xb.manifest.json"
+              runHook postInstall
+            '';
+          };
+
           # Build Hark K2 edition of Mainsail from pinned git submodule source.
           mainsail = pkgs.buildNpmPackage {
             pname = "mainsail-hark";
@@ -311,7 +362,9 @@
                 --source-root "$PWD" \
                 --out "$out" \
                 --bins-dir "${k2-bins}/bin" \
-                --mainsail "${mainsail}"
+                --mainsail "${mainsail}" \
+                --k2mcu-fw "${k2mcu-fw}/share/k2mcu" \
+                --k2foc-fw "${k2foc-fw}/share/k2foc"
 
               for f in \
                 k2bin/k2bin \
@@ -335,6 +388,24 @@
               fi
               if [ -e "$out/klippy" ] || [ -e "$out/k2fast" ] || [ -e "$out/k2prtouch" ]; then
                 echo "FAIL: Python klippy or CFFI .so directories remained in zero-Python runtime bundle" >&2
+                exit 1
+              fi
+              for fw in \
+                firmware/k2mcu/k2mcu-main-gd32f303xe.bin \
+                firmware/k2mcu/k2mcu-main-gd32f303xe.manifest.json \
+                firmware/k2mcu/k2mcu-noz-gd32f303xb.bin \
+                firmware/k2mcu/k2mcu-noz-gd32f303xb.manifest.json \
+                firmware/k2foc/k2foc-023-axis.bin \
+                firmware/k2foc/k2foc-023-axis.manifest.json \
+                firmware/k2foc/k2foc-022-extruder.bin \
+                firmware/k2foc/k2foc-022-extruder.manifest.json; do
+                if [ ! -f "$out/$fw" ]; then
+                  echo "FAIL: bundle/$fw missing from firmware payload" >&2
+                  exit 1
+                fi
+              done
+              if find "$out/firmware" -name "*.elf" | grep -q .; then
+                echo "FAIL: raw .elf debug images must not be packed into runtime bundle" >&2
                 exit 1
               fi
               runHook postInstall
@@ -368,6 +439,7 @@
           inherit
             k2-bins
             k2foc-fw
+            k2mcu-fw
             mainsail
             bundle
             kernel-k2plus
@@ -391,6 +463,7 @@
             src = helpers.mkRustWorkspaceSrc true;
             cargoLock.lockFile = ./Cargo.lock;
             K2FOC_FW_DIR = "${self.packages.${pkgs.stdenv.hostPlatform.system}.k2foc-fw}/share/k2foc";
+            K2MCU_FW_DIR = "${self.packages.${pkgs.stdenv.hostPlatform.system}.k2mcu-fw}/share/k2mcu";
 
             nativeBuildInputs = [
               pkgs.cmake
@@ -429,6 +502,7 @@
         {
           inherit rust-tests;
           k2foc-fw = self.packages.${pkgs.stdenv.hostPlatform.system}.k2foc-fw;
+          k2mcu-fw = self.packages.${pkgs.stdenv.hostPlatform.system}.k2mcu-fw;
 
           # Host Python test suite assembled directly without forcing ARMv7
           # cross-compilation (k2-bins) or Node.js Mainsail builds.
@@ -443,6 +517,8 @@
               --source-root "${helpers.appSource}" \
               --out "$TMPDIR/tree" \
               --bins-dir "${rust-tests}/bin" \
+              --k2mcu-fw "${self.packages.${pkgs.stdenv.hostPlatform.system}.k2mcu-fw}/share/k2mcu" \
+              --k2foc-fw "${self.packages.${pkgs.stdenv.hostPlatform.system}.k2foc-fw}/share/k2foc" \
               --skip-k2plus-regen
 
             cp -r ${helpers.cleanTree ./tests} "$TMPDIR/tree/tests"

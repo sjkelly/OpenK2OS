@@ -1,0 +1,1066 @@
+//! Standard Klipper peripherals implemented zero-alloc for `k2mcu-core`:
+//! `DigitalOut` (software PWM + `max_duration`), `AnalogIn` (oversampling + hard shutdown),
+//! `Endstop`, `Trsync`, `SpiDev` (software SPI), `Lis2dw`, `Counter`, and `Buttons`.
+
+use crate::hal::{time_is_after_or_eq, time_is_before, McuHardware};
+use crate::proto::ShutdownReason;
+
+// ============================================================================
+// 1. DigitalOut (Software PWM + Hardware `max_duration` & Shutdown Default)
+// ============================================================================
+
+pub const MAX_DIGITAL_OUTS: usize = 24;
+const DO_QUEUE_CAP: usize = 8;
+
+#[derive(Debug, Clone, Copy, Default)]
+struct DoUpdate {
+    clock: u32,
+    on_ticks: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct DigitalOut {
+    pub active: bool,
+    pub pin: u8,
+    pub default_value: bool,
+    pub max_duration: u32,
+    pub cycle_ticks: u32,
+    pub on_ticks: u32,
+    pub current_state: bool,
+    pub timer_active: bool,
+    pub waketime: u32,
+    pub end_time: u32,
+    pub pwm_high_phase: bool,
+    queue: [DoUpdate; DO_QUEUE_CAP],
+    q_head: usize,
+    q_len: usize,
+}
+
+impl DigitalOut {
+    pub const fn empty() -> Self {
+        Self {
+            active: false,
+            pin: 0,
+            default_value: false,
+            max_duration: 0,
+            cycle_ticks: 0,
+            on_ticks: 0,
+            current_state: false,
+            timer_active: false,
+            waketime: 0,
+            end_time: 0,
+            pwm_high_phase: false,
+            queue: [DoUpdate {
+                clock: 0,
+                on_ticks: 0,
+            }; DO_QUEUE_CAP],
+            q_head: 0,
+            q_len: 0,
+        }
+    }
+
+    pub fn configure<H: McuHardware>(
+        &mut self,
+        hw: &mut H,
+        pin: u8,
+        value: bool,
+        default_value: bool,
+        max_duration: u32,
+    ) {
+        *self = Self::empty();
+        self.active = true;
+        self.pin = pin;
+        self.default_value = default_value;
+        self.max_duration = max_duration;
+        self.current_state = value;
+        hw.gpio_config_output(pin, value);
+    }
+
+    pub fn set_pwm_cycle(&mut self, cycle_ticks: u32) -> Result<(), ShutdownReason> {
+        if self.q_len > 0 {
+            return Err(ShutdownReason::SoftPwmCycleWhilePending);
+        }
+        self.cycle_ticks = cycle_ticks;
+        Ok(())
+    }
+
+    pub fn update_immediate<H: McuHardware>(
+        &mut self,
+        hw: &mut H,
+        value: bool,
+    ) -> Result<(), ShutdownReason> {
+        if self.q_len > 0 || self.timer_active {
+            return Err(ShutdownReason::UpdateDigitalOutActiveQueue);
+        }
+        self.current_state = value;
+        hw.gpio_write(self.pin, value);
+        Ok(())
+    }
+
+    pub fn queue_update<H: McuHardware>(
+        &mut self,
+        hw: &mut H,
+        clock: u32,
+        on_ticks: u32,
+    ) -> Result<(), ShutdownReason> {
+        if self.q_len >= DO_QUEUE_CAP {
+            return Err(ShutdownReason::MoveQueueOverflow);
+        }
+        let slot = (self.q_head + self.q_len) % DO_QUEUE_CAP;
+        self.queue[slot] = DoUpdate { clock, on_ticks };
+        self.q_len += 1;
+        if !self.timer_active || time_is_before(clock, self.waketime) {
+            self.waketime = clock;
+            self.timer_active = true;
+            let _ = hw;
+        }
+        Ok(())
+    }
+
+    pub fn apply_shutdown<H: McuHardware>(&mut self, hw: &mut H) {
+        if self.active {
+            self.timer_active = false;
+            self.q_len = 0;
+            self.on_ticks = 0;
+            self.current_state = self.default_value;
+            hw.gpio_write(self.pin, self.default_value);
+        }
+    }
+
+    pub fn on_timer<H: McuHardware>(&mut self, hw: &mut H) -> Result<(), ShutdownReason> {
+        if !self.timer_active {
+            return Ok(());
+        }
+        let now = hw.clock_ticks();
+
+        // Check if a queued update is due now.
+        if self.q_len > 0 && time_is_after_or_eq(now, self.queue[self.q_head].clock) {
+            let upd = self.queue[self.q_head];
+            self.q_head = (self.q_head + 1) % DO_QUEUE_CAP;
+            self.q_len -= 1;
+
+            self.on_ticks = upd.on_ticks;
+            let active_state = if self.cycle_ticks == 0 {
+                upd.on_ticks != 0
+            } else {
+                upd.on_ticks > 0
+            };
+            self.current_state = active_state;
+            hw.gpio_write(self.pin, active_state);
+
+            // Track `max_duration` whenever driven away from `default_value`.
+            let non_default = if self.cycle_ticks == 0 {
+                active_state != self.default_value
+            } else if self.default_value {
+                upd.on_ticks < self.cycle_ticks
+            } else {
+                upd.on_ticks > 0
+            };
+            if self.max_duration != 0 && non_default {
+                let mut end = upd.clock.wrapping_add(self.max_duration);
+                if end == 0 {
+                    end = 1;
+                }
+                self.end_time = end;
+            } else {
+                self.end_time = 0;
+            }
+
+            if self.cycle_ticks > 0 && upd.on_ticks > 0 && upd.on_ticks < self.cycle_ticks {
+                self.pwm_high_phase = true;
+                let next_edge = upd.clock.wrapping_add(upd.on_ticks);
+                self.waketime = self.clamp_next_wakeup(next_edge);
+                return Ok(());
+            }
+
+            // Pure high or pure low: schedule next queued update or max_duration expiry.
+            if let Some(next_t) = self.next_non_pwm_wakeup() {
+                self.waketime = next_t;
+            } else {
+                self.timer_active = false;
+            }
+            return Ok(());
+        }
+
+        // Check `max_duration` expiry.
+        if self.max_duration != 0 && self.end_time != 0 && time_is_after_or_eq(now, self.end_time) {
+            // Only fault if no new update arrived before end_time.
+            let non_default = if self.cycle_ticks == 0 {
+                self.current_state != self.default_value
+            } else if self.default_value {
+                self.on_ticks < self.cycle_ticks
+            } else {
+                self.on_ticks > 0
+            };
+            if non_default {
+                self.apply_shutdown(hw);
+                return Err(ShutdownReason::DigitalOutExceedMaxDuration);
+            }
+        }
+
+        // Software PWM toggle step.
+        if self.cycle_ticks > 0 && self.on_ticks > 0 && self.on_ticks < self.cycle_ticks {
+            if self.pwm_high_phase {
+                self.pwm_high_phase = false;
+                self.current_state = false;
+                hw.gpio_write(self.pin, false);
+                let off_ticks = self.cycle_ticks.saturating_sub(self.on_ticks);
+                self.waketime = self.clamp_next_wakeup(self.waketime.wrapping_add(off_ticks));
+            } else {
+                self.pwm_high_phase = true;
+                self.current_state = true;
+                hw.gpio_write(self.pin, true);
+                self.waketime = self.clamp_next_wakeup(self.waketime.wrapping_add(self.on_ticks));
+            }
+            return Ok(());
+        }
+
+        if let Some(next_t) = self.next_non_pwm_wakeup() {
+            self.waketime = next_t;
+        } else {
+            self.timer_active = false;
+        }
+        Ok(())
+    }
+
+    fn next_non_pwm_wakeup(&self) -> Option<u32> {
+        let q_next = if self.q_len > 0 {
+            Some(self.queue[self.q_head].clock)
+        } else {
+            None
+        };
+        let end_next = if self.max_duration != 0 && self.end_time != 0 {
+            Some(self.end_time)
+        } else {
+            None
+        };
+        match (q_next, end_next) {
+            (Some(a), Some(b)) => Some(if time_is_before(a, b) { a } else { b }),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
+    fn clamp_next_wakeup(&self, pwm_next: u32) -> u32 {
+        if let Some(other) = self.next_non_pwm_wakeup() {
+            if time_is_before(other, pwm_next) {
+                return other;
+            }
+        }
+        pwm_next
+    }
+}
+
+// ============================================================================
+// 2. AnalogIn (Oversampling + Hard Shutdown on Range Fault)
+// ============================================================================
+
+pub const MAX_ANALOG_INS: usize = 8;
+const ADC_SAMPLE_DELAY_TICKS: u32 = 3_600; // 30 us @ 120 MHz (> 25.2 us for 239.5-cycle conv @ 10 MHz ADCCLK)
+
+#[derive(Debug, Clone, Copy)]
+pub struct AnalogIn {
+    pub active: bool,
+    pub oid: u8,
+    pub pin: u8,
+    pub timer_active: bool,
+    pub waketime: u32,
+    pub next_begin_time: u32,
+    pub rest_ticks: u32,
+    pub sample_ticks: u32,
+    pub sample_count: u8,
+    pub samples_taken: u8,
+    pub value_acc: u16,
+    pub min_value: u16,
+    pub max_value: u16,
+    pub range_check_count: u8,
+    pub invalid_count: u8,
+    pub conv_started: bool,
+    pub pending_report: Option<(u8, u32, u16)>,
+}
+
+impl AnalogIn {
+    pub const fn empty() -> Self {
+        Self {
+            active: false,
+            oid: 0,
+            pin: 0,
+            timer_active: false,
+            waketime: 0,
+            next_begin_time: 0,
+            rest_ticks: 0,
+            sample_ticks: 0,
+            sample_count: 0,
+            samples_taken: 0,
+            value_acc: 0,
+            min_value: 0,
+            max_value: 0,
+            range_check_count: 0,
+            invalid_count: 0,
+            conv_started: false,
+            pending_report: None,
+        }
+    }
+
+    pub fn configure<H: McuHardware>(
+        &mut self,
+        hw: &mut H,
+        oid: u8,
+        pin: u8,
+    ) -> Result<(), ShutdownReason> {
+        if !hw.adc_setup(pin) {
+            return Err(ShutdownReason::NotAValidAdcPin);
+        }
+        *self = Self::empty();
+        self.active = true;
+        self.oid = oid;
+        self.pin = pin;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn query(
+        &mut self,
+        clock: u32,
+        sample_ticks: u32,
+        sample_count: u8,
+        rest_ticks: u32,
+        min_value: u16,
+        max_value: u16,
+        range_check_count: u8,
+    ) {
+        self.sample_ticks = sample_ticks;
+        self.sample_count = sample_count.max(1);
+        self.rest_ticks = rest_ticks;
+        self.min_value = min_value;
+        self.max_value = max_value;
+        self.range_check_count = range_check_count;
+        self.samples_taken = 0;
+        self.value_acc = 0;
+        self.invalid_count = 0;
+        self.conv_started = false;
+        self.pending_report = None;
+        if rest_ticks == 0 {
+            self.timer_active = false;
+        } else {
+            self.next_begin_time = clock;
+            self.waketime = clock;
+            self.timer_active = true;
+        }
+    }
+
+    pub fn on_timer<H: McuHardware>(&mut self, hw: &mut H) -> Result<(), ShutdownReason> {
+        if !self.timer_active {
+            return Ok(());
+        }
+        if !self.conv_started {
+            if !hw.adc_start_sample(self.pin) {
+                self.waketime = hw.clock_ticks().wrapping_add(ADC_SAMPLE_DELAY_TICKS);
+                return Ok(());
+            }
+            self.conv_started = true;
+            self.waketime = hw.clock_ticks().wrapping_add(ADC_SAMPLE_DELAY_TICKS);
+            return Ok(());
+        }
+
+        let Some(raw) = hw.adc_poll_sample() else {
+            self.waketime = hw.clock_ticks().wrapping_add(ADC_SAMPLE_DELAY_TICKS);
+            return Ok(());
+        };
+        self.conv_started = false;
+        self.value_acc = self.value_acc.saturating_add(raw);
+        self.samples_taken += 1;
+
+        if self.samples_taken < self.sample_count {
+            self.waketime = hw.clock_ticks().wrapping_add(self.sample_ticks);
+            return Ok(());
+        }
+
+        let sum = self.value_acc;
+        self.samples_taken = 0;
+        self.value_acc = 0;
+
+        // Hard thermal safety: unlike stock Creality's non-halting `fakeshutdown`, trigger a real
+        // MCU `shutdown(AdcOutOfRange)` cutting all heaters immediately after `range_check_count`.
+        if sum < self.min_value || sum > self.max_value {
+            self.invalid_count = self.invalid_count.saturating_add(1);
+            if self.invalid_count >= self.range_check_count {
+                self.timer_active = false;
+                return Err(ShutdownReason::AdcOutOfRange);
+            }
+        } else {
+            self.invalid_count = 0;
+        }
+
+        self.next_begin_time = self.next_begin_time.wrapping_add(self.rest_ticks);
+        self.waketime = self.next_begin_time;
+        self.pending_report = Some((self.oid, self.next_begin_time, sum));
+        Ok(())
+    }
+}
+
+// ============================================================================
+// 3. Trsync & Endstop (`config_trsync`, `config_endstop`, `endstop_home`)
+// ============================================================================
+
+pub const MAX_TRSYNCS: usize = 4;
+pub const MAX_ENDSTOPS: usize = 8;
+
+#[derive(Debug, Clone, Copy)]
+pub struct Trsync {
+    pub active: bool,
+    pub oid: u8,
+    pub can_trigger: bool,
+    pub trigger_reason: u8,
+    pub expire_reason: u8,
+    pub report_active: bool,
+    pub report_waketime: u32,
+    pub report_ticks: u32,
+    pub expire_active: bool,
+    pub expire_waketime: u32,
+    pub pending_report: bool,
+    pub last_report_clock: u32,
+}
+
+impl Trsync {
+    pub const fn empty() -> Self {
+        Self {
+            active: false,
+            oid: 0,
+            can_trigger: false,
+            trigger_reason: 0,
+            expire_reason: 0,
+            report_active: false,
+            report_waketime: 0,
+            report_ticks: 0,
+            expire_active: false,
+            expire_waketime: 0,
+            pending_report: false,
+            last_report_clock: 0,
+        }
+    }
+
+    pub fn configure(&mut self, oid: u8) {
+        *self = Self::empty();
+        self.active = true;
+        self.oid = oid;
+    }
+
+    pub fn start(&mut self, report_clock: u32, report_ticks: u32, expire_reason: u8) {
+        self.can_trigger = true;
+        self.trigger_reason = 0;
+        self.expire_reason = expire_reason;
+        self.report_ticks = report_ticks;
+        self.report_waketime = report_clock;
+        self.report_active = report_ticks != 0;
+        self.expire_active = false;
+        self.pending_report = false;
+    }
+
+    pub fn set_timeout(&mut self, clock: u32) {
+        if self.can_trigger {
+            self.expire_waketime = clock;
+            self.expire_active = true;
+        }
+    }
+
+    /// Trigger this trsync. Returns `true` if this was the first trigger (should stop bound steppers).
+    pub fn trigger(&mut self, now: u32, reason: u8) -> bool {
+        if !self.can_trigger {
+            return false;
+        }
+        self.can_trigger = false;
+        self.trigger_reason = reason;
+        self.report_active = false;
+        self.expire_active = false;
+        self.last_report_clock = now;
+        self.pending_report = true;
+        true
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Endstop {
+    pub active: bool,
+    pub pin: u8,
+    pub homing: bool,
+    pub pin_value: bool,
+    pub trsync_oid: u8,
+    pub trigger_reason: u8,
+    pub sample_ticks: u32,
+    pub sample_count: u8,
+    pub samples_left: u8,
+    pub rest_ticks: u32,
+    pub nextwake: u32,
+    pub timer_active: bool,
+    pub waketime: u32,
+}
+
+impl Endstop {
+    pub const fn empty() -> Self {
+        Self {
+            active: false,
+            pin: 0,
+            homing: false,
+            pin_value: false,
+            trsync_oid: 0,
+            trigger_reason: 0,
+            sample_ticks: 0,
+            sample_count: 0,
+            samples_left: 0,
+            rest_ticks: 0,
+            nextwake: 0,
+            timer_active: false,
+            waketime: 0,
+        }
+    }
+
+    pub fn configure<H: McuHardware>(&mut self, hw: &mut H, pin: u8, pull_up: i8) {
+        *self = Self::empty();
+        self.active = true;
+        self.pin = pin;
+        hw.gpio_config_input(pin, pull_up);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn home(
+        &mut self,
+        clock: u32,
+        sample_ticks: u32,
+        sample_count: u8,
+        rest_ticks: u32,
+        pin_value: u8,
+        trsync_oid: u8,
+        trigger_reason: u8,
+    ) {
+        if sample_count == 0 {
+            self.homing = false;
+            self.timer_active = false;
+            return;
+        }
+        self.homing = true;
+        self.pin_value = pin_value != 0;
+        self.trsync_oid = trsync_oid;
+        self.trigger_reason = trigger_reason;
+        self.sample_ticks = sample_ticks;
+        self.sample_count = sample_count;
+        self.samples_left = sample_count;
+        self.rest_ticks = rest_ticks;
+        self.nextwake = clock;
+        self.waketime = clock;
+        self.timer_active = true;
+    }
+
+    /// Returns `Some((trsync_oid, trigger_reason))` when debounced endstop triggers.
+    pub fn on_timer<H: McuHardware>(&mut self, hw: &mut H) -> Option<(u8, u8)> {
+        if !self.timer_active || !self.homing {
+            self.timer_active = false;
+            return None;
+        }
+        let val = hw.gpio_read_input(self.pin);
+        if val != self.pin_value {
+            // Not triggered: reset debounce counter and wait `rest_ticks`.
+            self.samples_left = self.sample_count;
+            self.nextwake = self.nextwake.wrapping_add(self.rest_ticks);
+            self.waketime = self.nextwake;
+            return None;
+        }
+        if self.samples_left <= 1 {
+            self.homing = false;
+            self.timer_active = false;
+            return Some((self.trsync_oid, self.trigger_reason));
+        }
+        self.samples_left -= 1;
+        self.waketime = hw.clock_ticks().wrapping_add(self.sample_ticks);
+        None
+    }
+}
+
+// ============================================================================
+// 4. Software SPI & LIS2DW 1600 Hz Accelerometer
+// ============================================================================
+
+pub const MAX_SPIS: usize = 4;
+pub const MAX_LIS2DWS: usize = 2;
+
+#[derive(Debug, Clone, Copy)]
+pub struct SpiDev {
+    pub active: bool,
+    pub has_cs: bool,
+    pub cs_pin: u8,
+    pub cs_active_high: bool,
+    pub sw_configured: bool,
+    pub miso_pin: u8,
+    pub mosi_pin: u8,
+    pub sclk_pin: u8,
+    pub mode: u8,
+    pub half_bit_ticks: u32,
+}
+
+impl SpiDev {
+    pub const fn empty() -> Self {
+        Self {
+            active: false,
+            has_cs: false,
+            cs_pin: 0,
+            cs_active_high: false,
+            sw_configured: false,
+            miso_pin: 0,
+            mosi_pin: 0,
+            sclk_pin: 0,
+            mode: 0,
+            half_bit_ticks: 0,
+        }
+    }
+
+    pub fn config_with_cs<H: McuHardware>(&mut self, hw: &mut H, cs_pin: u8, cs_active_high: bool) {
+        *self = Self::empty();
+        self.active = true;
+        self.has_cs = true;
+        self.cs_pin = cs_pin;
+        self.cs_active_high = cs_active_high;
+        hw.gpio_config_output(cs_pin, !cs_active_high);
+    }
+
+    pub fn config_without_cs(&mut self) {
+        *self = Self::empty();
+        self.active = true;
+    }
+
+    pub fn set_software_bus<H: McuHardware>(
+        &mut self,
+        hw: &mut H,
+        miso_pin: u8,
+        mosi_pin: u8,
+        sclk_pin: u8,
+        mode: u8,
+        rate: u32,
+    ) -> Result<(), ShutdownReason> {
+        if mode > 3 {
+            return Err(ShutdownReason::InvalidSpiConfig);
+        }
+        self.sw_configured = true;
+        self.miso_pin = miso_pin;
+        self.mosi_pin = mosi_pin;
+        self.sclk_pin = sclk_pin;
+        self.mode = mode;
+        let cpol = (mode & 2) != 0;
+        hw.gpio_config_input(miso_pin, 0);
+        hw.gpio_config_output(mosi_pin, false);
+        hw.gpio_config_output(sclk_pin, cpol);
+        let rate_clamped = rate.max(10_000);
+        self.half_bit_ticks = (120_000_000 / (2 * rate_clamped)).max(2);
+        Ok(())
+    }
+
+    pub fn transfer<H: McuHardware>(&self, hw: &mut H, data: &mut [u8], receive: bool) {
+        if !self.sw_configured {
+            return;
+        }
+        let cpol = (self.mode & 2) != 0;
+        let cpha = (self.mode & 1) != 0;
+        let dly = self.half_bit_ticks.max(2);
+
+        if self.has_cs {
+            hw.gpio_write(self.cs_pin, self.cs_active_high);
+        }
+        for byte in data.iter_mut() {
+            let out_b = *byte;
+            let mut in_b = 0u8;
+            for bit in (0..8).rev() {
+                let mosi = ((out_b >> bit) & 1) != 0;
+                if !cpha {
+                    hw.gpio_write(self.mosi_pin, mosi);
+                    hw.delay_ticks(dly);
+                    hw.gpio_write(self.sclk_pin, !cpol);
+                    if receive {
+                        in_b = (in_b << 1) | (hw.gpio_read_input(self.miso_pin) as u8);
+                    }
+                    hw.delay_ticks(dly);
+                    hw.gpio_write(self.sclk_pin, cpol);
+                } else {
+                    hw.gpio_write(self.sclk_pin, !cpol);
+                    hw.gpio_write(self.mosi_pin, mosi);
+                    hw.delay_ticks(dly);
+                    hw.gpio_write(self.sclk_pin, cpol);
+                    if receive {
+                        in_b = (in_b << 1) | (hw.gpio_read_input(self.miso_pin) as u8);
+                    }
+                    hw.delay_ticks(dly);
+                }
+            }
+            if receive {
+                *byte = in_b;
+            }
+        }
+        if self.has_cs {
+            hw.gpio_write(self.cs_pin, !self.cs_active_high);
+        }
+    }
+}
+
+pub const LIS2DW_PKT_BYTES: usize = 48; // 8 samples * 6 bytes/sample
+
+#[derive(Debug, Clone, Copy)]
+pub struct Lis2dw {
+    pub active: bool,
+    pub oid: u8,
+    pub spi_idx: u8,
+    pub timer_active: bool,
+    pub waketime: u32,
+    pub rest_ticks: u32,
+    pub sequence: u16,
+    pub limit_count: u16,
+    pub data_count: usize,
+    pub data: [u8; LIS2DW_PKT_BYTES],
+    pub pending_poll: bool,
+}
+
+impl Lis2dw {
+    pub const fn empty() -> Self {
+        Self {
+            active: false,
+            oid: 0,
+            spi_idx: 0,
+            timer_active: false,
+            waketime: 0,
+            rest_ticks: 0,
+            sequence: 0,
+            limit_count: 0,
+            data_count: 0,
+            data: [0; LIS2DW_PKT_BYTES],
+            pending_poll: false,
+        }
+    }
+
+    pub fn configure(&mut self, oid: u8, spi_idx: u8) {
+        *self = Self::empty();
+        self.active = true;
+        self.oid = oid;
+        self.spi_idx = spi_idx;
+    }
+
+    pub fn start_query(&mut self, clock: u32, rest_ticks: u32) {
+        self.rest_ticks = rest_ticks;
+        self.sequence = 0;
+        self.limit_count = 0;
+        self.data_count = 0;
+        self.pending_poll = false;
+        self.waketime = clock;
+        self.timer_active = true;
+    }
+
+    pub fn on_timer(&mut self) {
+        if !self.timer_active {
+            return;
+        }
+        self.waketime = self.waketime.wrapping_add(self.rest_ticks);
+        self.pending_poll = true;
+    }
+
+    /// Drain one FIFO sample from LIS2DW over `spi`. Returns `Some((oid, seq, data_slice))` when a
+    /// full 48-byte block is ready.
+    pub fn poll_sample<H: McuHardware>(
+        &mut self,
+        hw: &mut H,
+        spi: &SpiDev,
+    ) -> Option<(u8, u16, [u8; LIS2DW_PKT_BYTES], usize)> {
+        if !self.pending_poll {
+            return None;
+        }
+        self.pending_poll = false;
+
+        // Read FIFO_SAMPLES (`0x2F | 0x80 = 0xAF`): bits [5:0] hold 0..=32 queued samples.
+        let mut status_msg = [0xAFu8, 0x00];
+        spi.transfer(hw, &mut status_msg, true);
+        let mut fifo = (status_msg[1] & 0x3F) as usize;
+        if fifo == 0 {
+            return None;
+        }
+        if fifo >= 31 {
+            self.limit_count = self.limit_count.saturating_add(1);
+        }
+
+        // Drain up to a full 8-sample (48-byte) packet per poll (matching Klipper `sensor_lis2dw.c`).
+        while fifo > 0 {
+            let mut msg = [0xA8u8, 0, 0, 0, 0, 0, 0];
+            spi.transfer(hw, &mut msg, true);
+            fifo -= 1;
+            if self.data_count + 6 <= LIS2DW_PKT_BYTES {
+                self.data[self.data_count..self.data_count + 6].copy_from_slice(&msg[1..7]);
+                self.data_count += 6;
+            }
+            if self.data_count >= LIS2DW_PKT_BYTES {
+                let pkt = self.data;
+                let seq = self.sequence;
+                self.sequence = self.sequence.wrapping_add(1);
+                self.data_count = 0;
+                if fifo > 0 {
+                    self.pending_poll = true;
+                }
+                return Some((self.oid, seq, pkt, LIS2DW_PKT_BYTES));
+            }
+        }
+        None
+    }
+
+    /// Stop streaming (`query_lis2dw` with `rest_ticks == 0`) or handle `query_lis2dw_status`.
+    pub fn query_status<H: McuHardware>(
+        &mut self,
+        hw: &mut H,
+        spi: &SpiDev,
+        stop_fifo: bool,
+    ) -> (u32, u32, u16, u8, u8, u16, Option<(u16, [u8; LIS2DW_PKT_BYTES], usize)>) {
+        if stop_fifo {
+            self.timer_active = false;
+            self.pending_poll = false;
+        }
+        let t1 = hw.clock_ticks();
+        if stop_fifo {
+            // Stop FIFO: write FIFO_CTRL (`0x2E`) = `0x00` (bypass mode).
+            let mut stop_cmd = [0x2Eu8, 0x00];
+            spi.transfer(hw, &mut stop_cmd, false);
+        }
+        let t2 = hw.clock_ticks();
+        let mut st_msg = [0xAFu8, 0x00];
+        spi.transfer(hw, &mut st_msg, true);
+        let fifo = st_msg[1] & 0x3F;
+
+        let flush = if stop_fifo && self.data_count > 0 {
+            let n = self.data_count;
+            let buf = self.data;
+            let seq = self.sequence;
+            self.sequence = self.sequence.wrapping_add(1);
+            self.data_count = 0;
+            Some((seq, buf, n))
+        } else {
+            None
+        };
+        let buffered = self.data_count as u8;
+        (
+            t1,
+            t2.wrapping_sub(t1),
+            self.sequence,
+            buffered,
+            fifo,
+            self.limit_count,
+            flush,
+        )
+    }
+}
+
+// ============================================================================
+// 5. Pulse Counter & Buttons (`config_counter`, `config_buttons`)
+// ============================================================================
+
+pub const MAX_COUNTERS: usize = 6;
+pub const MAX_BUTTONS_GROUPS: usize = 4;
+pub const MAX_BUTTONS_PER_GROUP: usize = 8;
+
+#[derive(Debug, Clone, Copy)]
+pub struct PulseCounter {
+    pub active: bool,
+    pub oid: u8,
+    pub pin: u8,
+    pub timer_active: bool,
+    pub waketime: u32,
+    pub poll_ticks: u32,
+    pub sample_ticks: u32,
+    pub next_report: u32,
+    pub last_state: bool,
+    pub count: u32,
+    pub count_clock: u32,
+    pub pending_report: Option<(u8, u32, u32, u32)>,
+}
+
+impl PulseCounter {
+    pub const fn empty() -> Self {
+        Self {
+            active: false,
+            oid: 0,
+            pin: 0,
+            timer_active: false,
+            waketime: 0,
+            poll_ticks: 0,
+            sample_ticks: 0,
+            next_report: 0,
+            last_state: false,
+            count: 0,
+            count_clock: 0,
+            pending_report: None,
+        }
+    }
+
+    pub fn configure<H: McuHardware>(&mut self, hw: &mut H, oid: u8, pin: u8, pull_up: i8) {
+        *self = Self::empty();
+        self.active = true;
+        self.oid = oid;
+        self.pin = pin;
+        hw.gpio_config_input(pin, pull_up);
+        self.last_state = hw.gpio_read_input(pin);
+    }
+
+    pub fn query(&mut self, clock: u32, poll_ticks: u32, sample_ticks: u32) {
+        self.poll_ticks = poll_ticks;
+        self.sample_ticks = sample_ticks;
+        self.pending_report = None;
+        if poll_ticks == 0 || sample_ticks == 0 {
+            self.timer_active = false;
+        } else {
+            self.waketime = clock;
+            self.next_report = clock.wrapping_add(sample_ticks);
+            self.timer_active = true;
+        }
+    }
+
+    pub fn on_timer<H: McuHardware>(&mut self, hw: &mut H) {
+        if !self.timer_active {
+            return;
+        }
+        let now = hw.clock_ticks();
+        let st = hw.gpio_read_input(self.pin);
+        // Match upstream Klipper `src/pulse_counter.c`: count every level transition (both edges; host scales ppr*2).
+        if st != self.last_state {
+            self.last_state = st;
+            self.count = self.count.wrapping_add(1);
+            self.count_clock = now;
+        }
+        self.waketime = self.waketime.wrapping_add(self.poll_ticks);
+        if time_is_after_or_eq(now, self.next_report) {
+            self.next_report = self.next_report.wrapping_add(self.sample_ticks);
+            self.pending_report = Some((self.oid, self.next_report, self.count, self.count_clock));
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ButtonsGroup {
+    pub active: bool,
+    pub oid: u8,
+    pub count: usize,
+    pub pins: [u8; MAX_BUTTONS_PER_GROUP],
+    pub timer_active: bool,
+    pub waketime: u32,
+    pub rest_ticks: u32,
+    pub invert: u8,
+    pub retransmit_count: u8,
+    pub retransmit_timer: u8,
+    pub last_bits: u8,
+    pub ack_count: u8,
+    pub unacked: [u8; 8],
+    pub unacked_len: usize,
+    pub pending_send: bool,
+}
+
+impl ButtonsGroup {
+    pub const fn empty() -> Self {
+        Self {
+            active: false,
+            oid: 0,
+            count: 0,
+            pins: [0; MAX_BUTTONS_PER_GROUP],
+            timer_active: false,
+            waketime: 0,
+            rest_ticks: 0,
+            invert: 0,
+            retransmit_count: 0,
+            retransmit_timer: 0,
+            last_bits: 0,
+            ack_count: 0,
+            unacked: [0; 8],
+            unacked_len: 0,
+            pending_send: false,
+        }
+    }
+
+    pub fn configure(&mut self, oid: u8, button_count: u8) -> Result<(), ShutdownReason> {
+        if button_count as usize > MAX_BUTTONS_PER_GROUP {
+            return Err(ShutdownReason::MaxOf8Buttons);
+        }
+        *self = Self::empty();
+        self.active = true;
+        self.oid = oid;
+        self.count = button_count as usize;
+        Ok(())
+    }
+
+    pub fn add<H: McuHardware>(
+        &mut self,
+        hw: &mut H,
+        pos: u8,
+        pin: u8,
+        pull_up: i8,
+    ) -> Result<(), ShutdownReason> {
+        let idx = pos as usize;
+        if idx >= self.count {
+            return Err(ShutdownReason::SetButtonPastMax);
+        }
+        hw.gpio_config_input(pin, pull_up);
+        self.pins[idx] = pin;
+        Ok(())
+    }
+
+    pub fn query(
+        &mut self,
+        clock: u32,
+        rest_ticks: u32,
+        retransmit_count: u8,
+        invert: u8,
+    ) -> Result<(), ShutdownReason> {
+        if retransmit_count >= 128 {
+            return Err(ShutdownReason::InvalidButtonsRetransmit);
+        }
+        self.rest_ticks = rest_ticks;
+        self.retransmit_count = retransmit_count;
+        self.retransmit_timer = 0;
+        self.invert = invert;
+        // Upstream Klipper `src/buttons.c`: `invert` initializes `last_pressed` to the unpressed raw
+        // pin level so `buttons_state` reports raw pin bits and immediately detects active-at-boot pins.
+        self.last_bits = invert;
+        self.waketime = clock;
+        self.timer_active = rest_ticks != 0;
+        Ok(())
+    }
+
+    pub fn ack(&mut self, count: u8) {
+        let n = (count as usize).min(self.unacked_len);
+        if n > 0 {
+            self.unacked.copy_within(n..self.unacked_len, 0);
+            self.unacked_len -= n;
+            self.ack_count = self.ack_count.wrapping_add(n as u8);
+            if self.unacked_len == 0 {
+                self.retransmit_timer = 0;
+            }
+        }
+    }
+
+    pub fn on_timer<H: McuHardware>(&mut self, hw: &mut H) {
+        if !self.timer_active {
+            return;
+        }
+        self.waketime = self.waketime.wrapping_add(self.rest_ticks);
+        let mut bits = 0u8;
+        for i in 0..self.count {
+            if hw.gpio_read_input(self.pins[i]) {
+                bits |= 1 << i;
+            }
+        }
+        if bits != self.last_bits {
+            self.last_bits = bits;
+            if self.unacked_len < self.unacked.len() {
+                self.unacked[self.unacked_len] = bits;
+                self.unacked_len += 1;
+            }
+            self.retransmit_timer = self.retransmit_count;
+            self.pending_send = true;
+        } else if self.unacked_len > 0 && self.retransmit_count > 0 {
+            if self.retransmit_timer <= 1 {
+                self.retransmit_timer = self.retransmit_count;
+                self.pending_send = true;
+            } else {
+                self.retransmit_timer -= 1;
+            }
+        }
+    }
+}

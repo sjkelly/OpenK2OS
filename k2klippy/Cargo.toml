@@ -24,3 +24,4 @@ slab = "0.4"
 
 [dev-dependencies]
 k2foc-fw = { path = "../k2foc-fw" }
+k2mcu-core = { path = "../k2mcu-core" }

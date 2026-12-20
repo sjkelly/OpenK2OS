@@ -1,0 +1,192 @@
+#!/bin/sh
+# Safe on-device GD32F303 Klipper MCU firmware flasher for K2-OpenKlipper OS.
+# Flashes stamped open-source k2mcu-fw binaries from /opt/k2-openklipper/firmware/k2mcu/
+# via `k2busd dfu flash-mcu`, guarding heater temperatures and s6 `k2host` lifecycle.
+set -eu
+
+FW_DIR="${K2MCU_FW_DIR:-/opt/k2-openklipper/firmware/k2mcu}"
+MCU0_BIN="$FW_DIR/k2mcu-main-gd32f303xe.bin"
+NOZ0_BIN="$FW_DIR/k2mcu-noz-gd32f303xb.bin"
+K2BUSD="${K2BUSD_BIN:-/usr/bin/k2busd}"
+K2HOST_SVC="${K2HOST_SVC:-/run/service/k2host}"
+
+TARGET="all"
+IMAGE=""
+SERIAL=""
+WAIT_BOOT_MS="4000"
+ALLOW_STOCK=""
+ENTER_BOOT="--enter-boot"
+EXECUTE="0"
+FORCE_HOT="0"
+
+usage() {
+    cat <<'EOF'
+Usage: k2-flash-mcu [OPTIONS]
+
+Safely validate (default --dry-run) or flash (--execute) GD32F303 Klipper MCU
+firmware images bundled in /opt/k2-openklipper/firmware/k2mcu/.
+
+Options:
+  --target mcu0|noz0|all   Target board(s) (default: all -> noz0 then mcu0)
+  --image PATH             Override .bin path (only with --target mcu0|noz0)
+  --serial DEV             Override UART device (only with --target mcu0|noz0)
+  --wait-boot-ms MS        Bootloader 0x75 handshake timeout (default: 4000)
+  --allow-stock-rollback   Permit flashing a Creality stock rollback image
+  --no-enter-boot          Skip 230,400 Klipper reset (MCU already in bootloader)
+  --dry-run                Validate image(s) without stopping k2host (default)
+  --execute                Stop k2host, flash target MCU(s), and restart k2host
+  --force-hot              Bypass live Moonraker heater temperature safety check
+  -h, --help               Show this help
+EOF
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --target)
+            TARGET="${2:-}"
+            shift 2
+            ;;
+        --image)
+            IMAGE="${2:-}"
+            shift 2
+            ;;
+        --serial)
+            SERIAL="${2:-}"
+            shift 2
+            ;;
+        --wait-boot-ms)
+            WAIT_BOOT_MS="${2:-}"
+            shift 2
+            ;;
+        --allow-stock-rollback)
+            ALLOW_STOCK="--allow-stock-rollback"
+            shift
+            ;;
+        --no-enter-boot)
+            ENTER_BOOT=""
+            shift
+            ;;
+        --dry-run)
+            EXECUTE="0"
+            shift
+            ;;
+        --execute)
+            EXECUTE="1"
+            shift
+            ;;
+        --force-hot)
+            FORCE_HOT="1"
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "ERROR: unknown option: $1" >&2
+            usage >&2
+            exit 2
+            ;;
+    esac
+done
+
+case "$TARGET" in
+    mcu0|noz0|all) ;;
+    *)
+        echo "ERROR: invalid --target '$TARGET' (expected mcu0, noz0, or all)" >&2
+        exit 2
+        ;;
+esac
+
+if [ "$TARGET" = "all" ] && { [ -n "$IMAGE" ] || [ -n "$SERIAL" ]; }; then
+    echo "ERROR: --image and --serial require a single --target (mcu0 or noz0)" >&2
+    exit 2
+fi
+
+if [ ! -x "$K2BUSD" ]; then
+    echo "ERROR: k2busd not found or not executable at $K2BUSD" >&2
+    exit 1
+fi
+
+image_for() {
+    if [ -n "$IMAGE" ]; then
+        printf '%s\n' "$IMAGE"
+    elif [ "$1" = "noz0" ]; then
+        printf '%s\n' "$NOZ0_BIN"
+    else
+        printf '%s\n' "$MCU0_BIN"
+    fi
+}
+
+check_heaters_safe() {
+    [ "$FORCE_HOT" = "1" ] && return 0
+    command -v wget >/dev/null 2>&1 || return 0
+    JSON=$(wget -q -T 2 -O - "http://127.0.0.1:4408/printer/objects/query?extruder&heater_bed&heater_generic%20chamber_heater" 2>/dev/null || true)
+    [ -n "$JSON" ] || return 0
+    UNSAFE=$(printf '%s' "$JSON" | awk '
+        BEGIN { RS=","; bad=0; }
+        /"target"[ \t]*:[ \t]*[0-9.]+/ {
+            s=$0; sub(/.*"target"[ \t]*:[ \t]*/, "", s); sub(/[^0-9.].*/, "", s);
+            if (s + 0 > 0.0) bad=1;
+        }
+        /"temperature"[ \t]*:[ \t]*[0-9.]+/ {
+            s=$0; sub(/.*"temperature"[ \t]*:[ \t]*/, "", s); sub(/[^0-9.].*/, "", s);
+            if (s + 0 > 48.0) bad=1;
+        }
+        END { print bad; }
+    ')
+    if [ "$UNSAFE" = "1" ]; then
+        echo "ERROR: refusing MCU flash while a heater is active or > 48 C (cool down first, or pass --force-hot)" >&2
+        exit 1
+    fi
+}
+
+TARGETS="$TARGET"
+if [ "$TARGET" = "all" ]; then
+    # Flash toolhead noz0 first, then mainboard mcu0
+    TARGETS="noz0 mcu0"
+fi
+
+# 1. Always dry-run validate every image BEFORE touching k2host
+for t in $TARGETS; do
+    img=$(image_for "$t")
+    if [ ! -f "$img" ]; then
+        echo "ERROR: firmware image not found: $img" >&2
+        exit 1
+    fi
+    # shellcheck disable=SC2086
+    "$K2BUSD" dfu flash-mcu "$img" --target "$t" $ALLOW_STOCK --dry-run
+done
+
+if [ "$EXECUTE" != "1" ]; then
+    exit 0
+fi
+
+# 2. Live flash: verify cold heaters, stop k2host with guaranteed restart trap
+check_heaters_safe
+
+RESTART_K2HOST="0"
+if [ -d "$K2HOST_SVC" ] && command -v s6-svc >/dev/null 2>&1; then
+    RESTART_K2HOST="1"
+    cleanup() {
+        if [ "$RESTART_K2HOST" = "1" ]; then
+            echo "Starting k2host..." >&2
+            s6-svc -u "$K2HOST_SVC" >/dev/null 2>&1 || true
+        fi
+    }
+    trap cleanup EXIT INT TERM
+    echo "Stopping k2host..." >&2
+    s6-svc -d "$K2HOST_SVC"
+    sleep 1
+fi
+
+for t in $TARGETS; do
+    img=$(image_for "$t")
+    SER_FLAG=""
+    if [ -n "$SERIAL" ]; then
+        SER_FLAG="--serial $SERIAL"
+    fi
+    echo "Flashing $t from $img..." >&2
+    # shellcheck disable=SC2086
+    "$K2BUSD" dfu flash-mcu "$img" --target "$t" $SER_FLAG $ENTER_BOOT --wait-boot-ms "$WAIT_BOOT_MS" $ALLOW_STOCK --execute
+done

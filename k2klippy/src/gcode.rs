@@ -9492,6 +9492,9 @@ impl GCodeHost {
             }
         }
         if let Some(heater) = wait_heater {
+            // Flush any buffered lookahead moves and transition ToolHead into NeedPrime so
+            // `print_time` is never left frozen at a pre-wait timestamp after M109/M190.
+            self.wait_moves()?;
             self.refresh_telemetry_snapshot(monotonic_sec(), true);
             let deadline = monotonic_sec() + 600.0;
             let mut preempted = false;
@@ -9574,6 +9577,9 @@ impl GCodeHost {
         if self.is_all_mcus_simulated() || (min_opt.is_none() && max_opt.is_none()) {
             return Ok(());
         }
+        // Flush lookahead and re-enter NeedPrime before blocking on TEMPERATURE_WAIT so
+        // post-wait moves re-prime `print_time` from the live MCU clock instead of stalling in the past.
+        self.wait_moves()?;
         self.refresh_telemetry_snapshot(monotonic_sec(), true);
         let deadline = monotonic_sec() + 600.0;
         while monotonic_sec() < deadline {
@@ -16403,49 +16409,81 @@ impl GCodeHost {
         let old_max_a = self.gcode_move.max_accel;
         let old_mcr = self.gcode_move.minimum_cruise_ratio;
 
+        let is_sim = self.is_all_mcus_simulated();
+        let min_x = self.gcode_move.axis_minimum[0];
+        let max_x = self.gcode_move.axis_maximum[0];
+        let min_y = self.gcode_move.axis_minimum[1];
+        let max_y = self.gcode_move.axis_maximum[1];
+
         let mut old_shaper = None;
+        if let Some(ref mut hw) = self.hw {
+            if let Some(ref mut th) = hw.toolhead {
+                old_shaper = Some(th.input_shaper.clone());
+                let _ = th.set_input_shaper(InputShaperConfig::default());
+            }
+        }
+
         let mut end_pt = 0.0;
         let sweep_res: Result<(), GCodeError> = (|| {
-            if let Some(ref mut hw) = self.hw {
-                if let Some(ref mut th) = hw.toolhead {
-                    let saved_shaper = th.input_shaper.clone();
-                    old_shaper = Some(saved_shaper);
-                    let _ = th.set_input_shaper(InputShaperConfig::default());
+            if self.hw.as_ref().and_then(|h| h.toolhead.as_ref()).is_none() {
+                return Ok(());
+            }
+            let mut freq = freq_start;
+            let mut sign = 1.0f64;
+            let mut seg_count = 0usize;
+            while freq <= freq_end + 1.0e-6 {
+                let mut wait_target: Option<f64> = None;
+                if let Some(ref mut hw) = self.hw {
+                    if let Some(ref mut th) = hw.toolhead {
+                        // Queue a bounded batch (~32 half-cycles) so CPU1 never dumps
+                        // 100 s (~1 MB) of moves synchronously and starves `serialqueue`.
+                        let batch_end = seg_count + 32;
+                        while freq <= freq_end + 1.0e-6 && seg_count < batch_end {
+                            let t_seg = 0.25 / freq;
+                            let accel = accel_per_hz * freq;
+                            let max_v = (accel * t_seg).max(0.5);
+                            let half_len = 0.5 * accel * t_seg * t_seg;
 
-                    let min_x = self.gcode_move.axis_minimum[0];
-                    let max_x = self.gcode_move.axis_maximum[0];
-                    let min_y = self.gcode_move.axis_minimum[1];
-                    let max_y = self.gcode_move.axis_maximum[1];
+                            th.cfg.max_velocity = old_max_v.max(max_v);
+                            th.cfg.max_accel = accel;
+                            th.cfg.minimum_cruise_ratio = 0.0;
+                            th.sync_engine_config();
 
-                    let mut freq = freq_start;
-                    let mut sign = 1.0f64;
-                    let mut seg_count = 0usize;
-                    while freq <= freq_end + 1.0e-6 {
-                        let t_seg = 0.25 / freq;
-                        let accel = accel_per_hz * freq;
-                        let max_v = (accel * t_seg).max(0.5);
-                        let half_len = 0.5 * accel * t_seg * t_seg;
-
-                        th.cfg.max_velocity = old_max_v.max(max_v);
-                        th.cfg.max_accel = accel;
-                        th.cfg.minimum_cruise_ratio = 0.0;
-                        th.sync_engine_config();
-
-                        let nx = (center[0] + sign * vx * half_len).clamp(min_x, max_x);
-                        let ny = (center[1] + sign * vy * half_len).clamp(min_y, max_y);
-                        th.move_to([nx, ny, center[2], cur_e], max_v)
-                            .map_err(|e| GCodeError::new(e.to_string()))?;
-
-                        sign = -sign;
-                        freq += 2.0 * t_seg * hz_per_sec;
-                        seg_count += 1;
-                        if seg_count % 64 == 0 {
-                            th.flush_step_generation()
+                            let nx = (center[0] + sign * vx * half_len).clamp(min_x, max_x);
+                            let ny = (center[1] + sign * vy * half_len).clamp(min_y, max_y);
+                            th.move_to([nx, ny, center[2], cur_e], max_v)
                                 .map_err(|e| GCodeError::new(e.to_string()))?;
+
+                            sign = -sign;
+                            freq += 2.0 * t_seg * hz_per_sec;
+                            seg_count += 1;
+                        }
+                        th.note_lookahead_step_generation(false)
+                            .map_err(|e| GCodeError::new(e.to_string()))?;
+                        if !is_sim {
+                            let est_pt = th
+                                .primary_mcu
+                                .estimated_print_time(k2chelper::get_monotonic());
+                            let queued_pt = th.print_time();
+                            if queued_pt > est_pt + 1.8 {
+                                wait_target = Some((queued_pt - 1.0).max(est_pt));
+                            }
                         }
                     }
+                }
+                if let Some(wt) = wait_target {
+                    self.wait_until_print_time_reached(wt)?;
+                    if self.restart_requested().is_some() {
+                        break;
+                    }
+                } else if !is_sim && self.poll_blocking_wait_preemption()? {
+                    break;
+                }
+            }
 
-                    // Return to probe center and flush remaining steps.
+            // Return to probe center and flush remaining steps.
+            if let Some(ref mut hw) = self.hw {
+                if let Some(ref mut th) = hw.toolhead {
                     th.cfg.max_velocity = old_max_v;
                     th.cfg.max_accel = old_max_a;
                     th.cfg.minimum_cruise_ratio = old_mcr;

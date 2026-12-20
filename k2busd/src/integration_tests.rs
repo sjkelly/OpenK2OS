@@ -504,7 +504,7 @@ fn serial_port_configures_raw_termios_and_exclusive_lock() {
     use crate::serial::SerialPort;
 
     let pty = PtyPair::open().expect("openpty");
-    let port = SerialPort::open(&pty.slave_path, 230400).expect("open slave");
+    let mut port = SerialPort::open(&pty.slave_path, 230400).expect("open slave");
 
     let mut tio: libc::termios = unsafe { std::mem::zeroed() };
     assert_eq!(unsafe { libc::tcgetattr(port.raw_fd(), &mut tio) }, 0);
@@ -522,6 +522,13 @@ fn serial_port_configures_raw_termios_and_exclusive_lock() {
     assert_eq!(tio.c_cc[libc::VTIME], 0);
     assert_eq!(unsafe { libc::cfgetispeed(&tio) }, libc::B230400);
     assert_eq!(unsafe { libc::cfgetospeed(&tio) }, libc::B230400);
+
+    // Live baud switch on the same open descriptor (used by `enter_mcu_boot_klipper` 230400 -> 115200)
+    port.set_baud(115200).expect("set_baud 115200");
+    assert_eq!(unsafe { libc::tcgetattr(port.raw_fd(), &mut tio) }, 0);
+    assert_eq!(unsafe { libc::cfgetispeed(&tio) }, libc::B115200);
+    assert_eq!(unsafe { libc::cfgetospeed(&tio) }, libc::B115200);
+    assert!(port.set_baud(123_456).is_err());
 
     // Second open must fail due to exclusive flock
     let dup = SerialPort::open(&pty.slave_path, 230400);

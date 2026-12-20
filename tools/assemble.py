@@ -95,6 +95,16 @@ def main() -> int:
         ap.add_argument(f"--{bname}", default=None, help=f"Prebuilt {bname} binary")
     ap.add_argument("--mainsail", default=None, help="Prebuilt Mainsail dist/ directory")
     ap.add_argument(
+        "--k2mcu-fw",
+        default=None,
+        help="Directory containing stamped k2mcu-fw .bin and .manifest.json assets",
+    )
+    ap.add_argument(
+        "--k2foc-fw",
+        default=None,
+        help="Directory containing stamped k2foc-fw .bin and .manifest.json assets",
+    )
+    ap.add_argument(
         "--skip-k2plus-regen",
         action="store_true",
         help="Do not rerun tools/k2plus/make_k2plus_cfg.py on output config/",
@@ -119,6 +129,25 @@ def main() -> int:
 
     if args.mainsail:
         copy_tree_clean(Path(args.mainsail).resolve(), out_dir / "mainsail")
+
+    for fw_arg, fw_subdir in ((args.k2mcu_fw, "k2mcu"), (args.k2foc_fw, "k2foc")):
+        if fw_arg:
+            fw_src = Path(fw_arg).resolve()
+            if not fw_src.is_dir():
+                raise RuntimeError(f"Firmware directory not found: {fw_src}")
+            fw_dst = out_dir / "firmware" / fw_subdir
+            fw_dst.mkdir(parents=True, exist_ok=True)
+            copied = 0
+            for item in sorted(fw_src.iterdir()):
+                if item.is_file() and (
+                    item.name.endswith(".bin") or item.name.endswith(".manifest.json")
+                ):
+                    dst_item = fw_dst / item.name
+                    shutil.copy2(item, dst_item)
+                    dst_item.chmod(0o644)
+                    copied += 1
+            if copied == 0:
+                raise RuntimeError(f"No .bin/.manifest.json firmware assets found in {fw_src}")
 
     cfg_ex = src_root / "k2cam" / "k2cam.cfg.example"
     if cfg_ex.is_file():

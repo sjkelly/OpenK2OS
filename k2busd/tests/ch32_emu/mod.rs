@@ -30,6 +30,12 @@ fn ensure_rv32_binaries_built() -> Result<(), String> {
                 .current_dir(&root)
                 .env_remove("RUSTFLAGS")
                 .env_remove("CARGO_ENCODED_RUSTFLAGS")
+                .env_remove("CARGO_BUILD_RUSTFLAGS")
+                .env_remove("RUSTC_WRAPPER")
+                .env_remove("RUSTC_WORKSPACE_WRAPPER")
+                .env_remove("CARGO_LLVM_COV")
+                .env_remove("LLVM_PROFILE_FILE")
+                .env_remove("CARGO_TARGET_RISCV32IMAFC_UNKNOWN_NONE_ELF_RUSTFLAGS")
                 .args([
                     "build",
                     "--release",
@@ -113,9 +119,14 @@ pub fn load_k2foc_bin(variant: Variant) -> Result<Vec<u8>, String> {
     };
 
     if let Ok(dir) = std::env::var("K2FOC_FW_DIR") {
-        let path = Path::new(&dir).join(bin_name);
-        if path.is_file() {
-            return fs::read(&path).map_err(|e| format!("failed to read {}: {e}", path.display()));
+        for cand in [
+            Path::new(&dir).join(bin_name),
+            Path::new(&dir).join("share/k2foc").join(bin_name),
+        ] {
+            if cand.is_file() {
+                return fs::read(&cand)
+                    .map_err(|e| format!("failed to read {}: {e}", cand.display()));
+            }
         }
     }
 

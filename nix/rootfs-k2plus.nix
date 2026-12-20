@@ -311,6 +311,7 @@ pkgs.stdenvNoCC.mkDerivation {
     install -Dm755 "${osDir}/bin/k2-usb-mount" "$ROOT/usr/libexec/k2-usb-mount"
     install -Dm755 "${osDir}/bin/storage-links.sh" "$ROOT/usr/libexec/storage-links.sh"
     install -Dm755 "${osDir}/bin/get_sn_mac.sh" "$ROOT/usr/bin/get_sn_mac.sh"
+    install -Dm755 "${osDir}/bin/k2-flash-mcu" "$ROOT/usr/bin/k2-flash-mcu"
 
     # Default Moonraker config
     install -Dm644 "${osDir}/etc/moonraker.conf" "$ROOT/etc/moonraker.conf"
@@ -636,6 +637,19 @@ for req_lib in ("ld-linux-armhf.so.3", "libc.so.6", "libm.so.6", "libpthread.so.
     lp = resolve_in_root("/lib/" + req_lib)
     if not os.path.isfile(lp):
         sys.exit(f"ERROR: required /lib/{req_lib} missing from rootfs!")
+
+for req_fw in (
+    "/usr/bin/k2-flash-mcu",
+    "/opt/k2-openklipper/firmware/k2mcu/k2mcu-main-gd32f303xe.bin",
+    "/opt/k2-openklipper/firmware/k2mcu/k2mcu-main-gd32f303xe.manifest.json",
+    "/opt/k2-openklipper/firmware/k2mcu/k2mcu-noz-gd32f303xb.bin",
+    "/opt/k2-openklipper/firmware/k2mcu/k2mcu-noz-gd32f303xb.manifest.json",
+    "/opt/k2-openklipper/firmware/k2foc/k2foc-023-axis.bin",
+    "/opt/k2-openklipper/firmware/k2foc/k2foc-022-extruder.bin",
+):
+    fp = resolve_in_root(req_fw)
+    if not os.path.isfile(fp):
+        sys.exit(f"ERROR: required bundled firmware/tool {req_fw} missing from rootfs!")
 
 needed_re = re.compile(r"\(NEEDED\)\s+Shared library:\s+\[([^\]]+)\]")
 rpath_re = re.compile(r"\((?:RUNPATH|RPATH)\)\s+Library r(?:un)?path:\s+\[([^\]]+)\]")

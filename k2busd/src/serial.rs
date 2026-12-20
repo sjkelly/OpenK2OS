@@ -319,6 +319,13 @@ impl SerialPort {
         self.fd
     }
 
+    pub fn set_baud(&mut self, baud: u32) -> io::Result<()> {
+        let speed = baud_to_speed(baud)?;
+        self.configure_raw(speed)?;
+        let _ = self.reset_input_buffer();
+        Ok(())
+    }
+
     pub fn reset_input_buffer(&mut self) -> io::Result<()> {
         if unsafe { libc::tcflush(self.fd, libc::TCIFLUSH) } != 0 {
             let err = io::Error::last_os_error();

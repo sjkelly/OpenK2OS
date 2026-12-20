@@ -30,7 +30,7 @@ and `k2busd` (`SCHED_FIFO 40`) in-process on `CPU0` via wait-free hazard-pointer
 | Zero-waste pre-print `SMART_PRIME_CAL` | Stage-1 `800 Hz` HX711 chute staircase solving shear-thinning $n$, cold-core/slip `SET_MAX_FLOW`, moisture pops, and 2-state viscoelastic relaxation + Stage-2 pre-warmed `1600×1200` optical Flow+Z (Zone A) & Non-Linear PA+Droop (Zone B) calibration with anti-ooze post-camera re-prime |
 | Predictive thermal & safety control | Lookahead volumetric-flow + part-fan hotend feedforward with online `(K_flow, K_fan)` adaptation (**`0.322 °C` RMS hotend error** across 150-layer Benchy under `100%` part fan), high-temp PID (`>280 °C`), `20 s / 2.0 °C` `verify_heater`, and `VerifyHeater::check_sample_jump` thermistor step-discontinuity emergency stop |
 | In-print health & post-print audit | Closed-loop `ExtrusionHealthMonitor` (HX711 squeeze-adapted force + FOC `iq` partial-clog auto-derate, upstream tangle, slip detection, and online thermal tare-drift tracking), `PRINT_MODEL_REPORT` (`print_model_telemetry.jsonl`), and `END_PRINT` `1600×1200` (`48.5 px/mm`) specular-immune down-facing microscope `POST_PRINT_SURFACE_AUDIT` |
-| Cold boot & open-source FOC servos | All 5 RS485 closed-loop servos (`X/Y/Z/Z1` `023`, `E` `022`) running open-source Rust `k2foc-fw` (`28.571 kHz` FOC + LESO/ADRC + FWC up to `800 mm/s` + `0x17` synchronized trace buffer + `FOC_SERVO_AUTOTUNE` with `Synced PA` `time_offset`), woken by `k2busd` (`SCHED_FIFO 40`), with X/Y sensorless stall homing, live MCU temps/faults, and K2 Plus motorized strain-gauge `BELT_TENSION` |
+| Cold boot & open-source MCUs + FOC servos | **All 7 core printer MCUs running 100% open-source Rust:** both `GD32F303` Klipper step-generation MCUs (`k2mcu-fw` `k2mc_001_000` on `mcu` `GD32F303RET6` + `k2nz_001_000` on `nozzle_mcu` `GD32F303CBT6`, live print-verified through `500 mm/s @ 15,000 mm/s²`, `0.0023 mm` std-dev PRTouch probing, AC bed/chamber PTC `M112` cutoffs, and live PLA test prints with `0.991` top-surface fusion) plus all 5 RS485 closed-loop servos (`X/Y/Z/Z1` `023`, `E` `022`) running `k2foc-fw` (`28.571 kHz` FOC + LESO/ADRC + FWC up to `800 mm/s` + `0x17` synchronized trace buffer + `FOC_SERVO_AUTOTUNE` with `Synced PA` `time_offset`), woken by `k2busd` (`SCHED_FIFO 40`), with X/Y sensorless stall homing, live MCU temps/faults, and K2 Plus motorized strain-gauge `BELT_TENSION` |
 | Z reference & warm fast-home | `PA15` / `PA8` optical bottom switches (`KZ_ALIGN_BOTTOM`) + cumulative `Z_TILT_ADJUST` (`hark_z_tilt.json`) on cold start (`~100.4 s`), then `SMART_HOME_Z` single load-cell tap (`~9.8–15.0 s`, `<1 µm` repeatability) across warm prints |
 | Adaptive mesh | Bicubic/Lagrange mesh with unhomed-Z travel guard, prime-tower coverage, and `K2MeshGuard` contamination check |
 | CFS & external spool | 4-slot load, purge, cut, unload, mid-print toolchange, ERR8 retry, runout failover, and automatic rear-spool (`SLOT=E`) detection |
@@ -42,8 +42,12 @@ and `k2busd` (`SCHED_FIFO 40`) in-process on `CPU0` via wait-free hazard-pointer
 - One K2 (`F021`, with CFS) and one K2 Plus (`F008` / `CR0CN240319C13`, `1.1.8.0`,
   external spool) have been live-verified; K2 Pro (`F012`), multi-box CFS on K2 Plus,
   and `structure_version=1` boards still need community verification.
-- Sub-board MCUs (`mcu`, `nozzle_mcu`, `bed_mcu`) keep Creality's signed-VLQ firmware
-  by design; `k2klippy` speaks those native dictionaries directly in Rust.
+- Sub-board step-generation MCUs (`mcu` `GD32F303RET6` and `nozzle_mcu` `GD32F303CBT6`;
+  the K2 series has no separate `bed_mcu`) are live print-verified on K2 Plus (`F008`)
+  running pure-Rust `#![no_std]` `k2mcu-fw` (`k2mc_001_000` / `k2nz_001_000`) with full
+  two-way stock rollback via `k2busd dfu flash-mcu` ([MCU-STEPGEN-HARDWARE.md](MCU-STEPGEN-HARDWARE.md));
+  live hardware validation of `k2mcu-fw` on K2 (`F021`, including `PC1` `tmcuart` Z TMC2208)
+  and K2 Pro (`F012`) remains open (unit- and emulator-verified only so far).
 - On stock Creality `mot2_002_081` motor firmware, speed-loop notch filters
   (`0x92–0x9d`) and torque-ripple tables (`0x9e–0xa7`) are locked in ROM while
   RAM-tunable `Kp`, feedforward, and `LESO` registers (`0x42–0x79`) remain open;

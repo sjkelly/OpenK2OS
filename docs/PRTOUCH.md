@@ -126,14 +126,14 @@ deflection threshold and depths are the K2 Plus values.
 
 ### Dead time (`pres_ded_tkms` -> `lmt_dead`)
 
-We send `lmt_dead=128`. The K2 Plus firmware reads the option as
-milliseconds and sends `round(128 / 0.78125) = 164`. The suffix `_tkms`
-matches `pres_acq_tkms` (0.78125, a period in ms), which supports their
-reading, but the MCU field is a bare `%u` and nothing in hand shows its unit.
-If the MCU counts samples, ours is 100 ms of dead time and theirs 128 ms;
-our warmup waits `(lmt_dead + 8)` samples (106 ms) before the move either
-way, so our dead window always ends before Z moves. Unchanged until a
-capture of what stock Creality firmware sends settles it.
+We send `lmt_dead=128`. Firmware analysis of `noz0_130_G30-noz0_021_000.bin`
+(documented in [MCU-STEPGEN-HARDWARE.md](MCU-STEPGEN-HARDWARE.md)) settled the
+MCU unit conclusively: `start_prtouch_pres` clamps `lmt_dead >= 64` and gates
+trigger detection directly on `sample_cnt >= lmt_dead`, so **`lmt_dead` is
+strictly in Chipsea `CS1237` samples** (`128` samples at `1280 Hz` = `100.0 ms`,
+while `round(128 / 0.78125) = 164` samples = `128.1 ms`). Because our warmup
+waits `(lmt_dead + 8)` samples (`106 ms`) before the move, the dead window
+always ends cleanly before Z moves.
 
 ### Hot-nozzle compensation sign
 
