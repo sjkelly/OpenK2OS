@@ -133,30 +133,24 @@ show_status() {
 
     echo "=== Live MCU Versions (Moonraker) ==="
     if command -v wget >/dev/null 2>&1; then
-        JSON=$(wget -q -T 2 -O - "http://127.0.0.1:4408/printer/objects/query?mcu&mcu%20nozzle_mcu" 2>/dev/null || true)
-        if [ -n "$JSON" ]; then
-            printf '%s' "$JSON" | awk '
-                BEGIN { RS="\"mcu"; }
-                NR > 1 {
-                    name = $0; sub(/".*/, "", name);
-                    if (name == "") name = "mcu"; else name = "mcu" name;
-                    ver = ""; bver = "";
-                    if (match($0, /"mcu_version"[ \t]*:[ \t]*"[^"]*"/)) {
-                        ver = substr($0, RSTART, RLENGTH);
-                        sub(/.*"mcu_version"[ \t]*:[ \t]*"/, "", ver);
-                        sub(/"$/, "", ver);
-                    }
-                    if (match($0, /"mcu_build_versions"[ \t]*:[ \t]*"[^"]*"/)) {
-                        bver = substr($0, RSTART, RLENGTH);
-                        sub(/.*"mcu_build_versions"[ \t]*:[ \t]*"/, "", bver);
-                        sub(/"$/, "", bver);
-                    }
-                    if (ver != "") printf "  %s: version=%s build=%s\n", name, ver, (bver != "" ? bver : "(none)");
-                }
-            '
-        else
-            echo "  (Moonraker unreachable on 127.0.0.1:4408)"
-        fi
+        live_any="0"
+        for pair in "mcu:mcu" "nozzle_mcu:mcu%20nozzle_mcu"; do
+            label="${pair%%:*}"
+            qobj="${pair#*:}"
+            JSON=$(wget -q -T 2 -O - "http://127.0.0.1:4408/printer/objects/query?${qobj}" 2>/dev/null || true)
+            [ -n "$JSON" ] || continue
+            line=$(printf '%s' "$JSON" | awk '
+                BEGIN { RS=","; }
+                /"mcu_version"/        { v=$0; sub(/.*"mcu_version"[ \t]*:[ \t]*"/, "", v); sub(/".*/, "", v); }
+                /"mcu_build_versions"/ { b=$0; sub(/.*"mcu_build_versions"[ \t]*:[ \t]*"/, "", b); sub(/".*/, "", b); }
+                END { if (v != "") printf "version=%s build=%s", v, (b != "" ? b : "(none)"); }
+            ')
+            if [ -n "$line" ]; then
+                live_any="1"
+                echo "  $label: $line"
+            fi
+        done
+        [ "$live_any" = "1" ] || echo "  (Moonraker unreachable on 127.0.0.1:4408)"
     else
         echo "  (wget unavailable)"
     fi
