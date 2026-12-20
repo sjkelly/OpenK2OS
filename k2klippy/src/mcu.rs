@@ -3026,6 +3026,12 @@ pub struct FilamentSwitchSensor {
     pub enabled: AtomicBool,
     pub filament_detected: AtomicBool,
     pub runout_triggered: AtomicBool,
+    /// Armed once initial boot-time `buttons_state` sync has settled so startup presence
+    /// never triggers a false filament-swap calibration invalidation.
+    pub swap_tracking_armed: AtomicBool,
+    /// Latched on any physical `present <-> absent` edge after `swap_tracking_armed` is set
+    /// (including when `enabled == false` during `UNLOAD_FILAMENT`).
+    pub swap_detected: AtomicBool,
 }
 
 impl FilamentSwitchSensor {
@@ -3044,11 +3050,22 @@ impl FilamentSwitchSensor {
             enabled: AtomicBool::new(true),
             filament_detected: AtomicBool::new(initial_detected),
             runout_triggered: AtomicBool::new(false),
+            swap_tracking_armed: AtomicBool::new(false),
+            swap_detected: AtomicBool::new(false),
         })
+    }
+
+    /// Arm physical swap detection after initial boot `buttons_state` packets have settled.
+    pub fn arm_swap_tracking(&self) {
+        self.swap_detected.store(false, Ordering::Release);
+        self.swap_tracking_armed.store(true, Ordering::Release);
     }
 
     pub fn note_filament_present(&self, is_present: bool) {
         let was_present = self.filament_detected.swap(is_present, Ordering::AcqRel);
+        if was_present != is_present && self.swap_tracking_armed.load(Ordering::Acquire) {
+            self.swap_detected.store(true, Ordering::Release);
+        }
         if !self.enabled.load(Ordering::Acquire) {
             return;
         }
@@ -5588,5 +5605,38 @@ mod tests {
         let raw1 = h_guard.handle_temperature_sample(1.3, 203.0).unwrap();
         assert!(h_guard.check_verify_heater_sample(1.3, raw1, 0.35, 1.3).is_err());
         assert!(h_guard.check_verify_heater(2.0).is_err());
+    }
+
+    #[test]
+    fn filament_switch_sensor_swap_tracking_ignores_boot_sync_and_catches_disabled_unload() {
+        let fs = FilamentSwitchSensor::new("filament_sensor", true, None, None, false);
+
+        // Initial boot sync before arming must NOT flag a physical swap.
+        fs.note_filament_present(true);
+        assert!(fs.filament_detected.load(Ordering::Acquire));
+        assert!(!fs.swap_detected.load(Ordering::Acquire));
+        assert!(!fs.runout_triggered.load(Ordering::Acquire));
+
+        // Arm swap tracking after boot sync settles.
+        fs.arm_swap_tracking();
+
+        // UNLOAD_FILAMENT disables runout pause before cutting/retracting:
+        // swap_detected MUST still latch without firing runout_triggered.
+        fs.enabled.store(false, Ordering::Release);
+        fs.note_filament_present(false);
+        assert!(!fs.filament_detected.load(Ordering::Acquire));
+        assert!(fs.swap_detected.swap(false, Ordering::AcqRel));
+        assert!(!fs.runout_triggered.load(Ordering::Acquire));
+
+        // Pushing a new spool in also latches swap_detected.
+        fs.note_filament_present(true);
+        assert!(fs.filament_detected.load(Ordering::Acquire));
+        assert!(fs.swap_detected.swap(false, Ordering::AcqRel));
+
+        // Re-enabled sensor: removal triggers both runout_triggered and swap_detected.
+        fs.enabled.store(true, Ordering::Release);
+        fs.note_filament_present(false);
+        assert!(fs.runout_triggered.load(Ordering::Acquire));
+        assert!(fs.swap_detected.load(Ordering::Acquire));
     }
 }

@@ -4854,6 +4854,12 @@ pub fn fuse_smart_prime_results(
         prior_pa_scale(&prior.material, prior.nozzle_d, None)
     };
 
+    let fallback_pa = if prior.prior_pa_k0 > 0.005 {
+        prior.prior_pa_k0.clamp(0.008, 0.160)
+    } else {
+        0.040
+    };
+
     let (stage1_ok, s1_exp, s1_vc, s1_bed_k0, melt_ceiling, wet_warn, pop_cnt, raw_chute_k0) =
         if let Some(s1) = stage1 {
             if s1.ok && s1.confidence >= 0.35 {
@@ -4883,7 +4889,7 @@ pub fn fuse_smart_prime_results(
                     false,
                     exp_fb,
                     vc_fb,
-                    prior.prior_pa_k0.clamp(0.008, 0.160),
+                    fallback_pa,
                     s1.melt_ceiling_mm3_s,
                     s1.wet_filament_warning,
                     s1.moisture_pop_count,
@@ -4905,7 +4911,7 @@ pub fn fuse_smart_prime_results(
                 false,
                 exp_fb,
                 vc_fb,
-                prior.prior_pa_k0.clamp(0.008, 0.160),
+                fallback_pa,
                 None,
                 false,
                 0,
@@ -4982,7 +4988,7 @@ pub fn fuse_smart_prime_results(
             app_k0
         }
     } else {
-        prior.prior_pa_k0
+        fallback_pa
     };
 
     let learned_pa_exponent = if stage2_pa_ok || stage1_ok {
@@ -9219,6 +9225,24 @@ mod tests {
         assert!((fused.applied_pa_k0 - 0.047).abs() < 0.008);
         assert!(fused.applied_pa_exponent >= 0.55 && fused.applied_pa_exponent <= 0.85);
         assert!(fused.applied_flow_droop_beta > 0.00010);
+
+        // Uncalibrated fresh spool (`prior_pa_k0 == 0.0`): optical measurement is learned directly
+        // with zero EMA drag, while double-failure falls back safely to 0.040 (not 0.008).
+        let fresh_prior = SmartPrimePrior {
+            material: "PETG".into(),
+            nozzle_d: 0.4,
+            prior_flow_ratio: 0.95,
+            prior_pa_k0: 0.0,
+            prior_pa_exponent: 0.0,
+            prior_pa_ref_vel: 2.0,
+            prior_flow_droop: 0.0,
+            prior_pa_scale: 0.0,
+        };
+        let fresh_fused = fuse_smart_prime_results(&fresh_prior, None, Some(&f_res), Some(&p_res));
+        assert!((fresh_fused.learned_pa_k0 - fresh_fused.applied_pa_k0).abs() < 1e-6);
+        let fallback_only = fuse_smart_prime_results(&fresh_prior, None, None, None);
+        assert!((fallback_only.applied_pa_k0 - 0.040).abs() < 1e-6);
+        assert!((fallback_only.learned_pa_k0 - 0.040).abs() < 1e-6);
         let _ = fs::remove_dir_all(&tmp_out);
     }
 

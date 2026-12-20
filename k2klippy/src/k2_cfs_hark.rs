@@ -5710,10 +5710,15 @@ impl HarkCfsSlots {
     ) -> Result<(), String> {
         let slot = Self::parse_slot_param(gcmd.req_str("SLOT")?)?;
         let mut rec = self.slots.get(&slot).cloned().unwrap_or_default();
+        let prev_loaded = rec.loaded;
+        let prev_type = rec.material_type.clone();
+        let prev_color = rec.color.clone();
+        let prev_brand = rec.brand.clone();
         let colour = match gcmd.get_str("COLOR") {
             Some(c) => norm_colour(c)?,
             None => String::new(),
         };
+        let replaced_profile = gcmd.has("FILAMENT") || gcmd.has("NAME");
         if let Some(key) = gcmd.get_str("FILAMENT").or_else(|| gcmd.get_str("NAME")) {
             let fil = self.find_filament(key).cloned();
             if fil.is_none() && gcmd.has("FILAMENT") {
@@ -5733,6 +5738,31 @@ impl HarkCfsSlots {
         }
         if let Some(b) = gcmd.get_str("BRAND") {
             rec.brand = b.to_string();
+        }
+        // Changing a loaded spool's material, color, or brand invalidates cached SmartPrime
+        // calibration so the next print recalibrates automatically (unless explicit CAL_TS was passed).
+        if !replaced_profile && prev_loaded && !gcmd.has("CAL_TS") {
+            let type_changed = !rec.material_type.eq_ignore_ascii_case(&prev_type);
+            let color_changed = !rec.color.eq_ignore_ascii_case(&prev_color);
+            let brand_changed = !rec.brand.eq_ignore_ascii_case(&prev_brand);
+            if type_changed || color_changed || brand_changed {
+                rec.smart_prime_ts = 0.0;
+                rec.smart_prime_temp = 0.0;
+                rec.smart_prime_nozzle = 0.0;
+                rec.pa_exponent = 0.0;
+                rec.pa_ref_velocity = 0.0;
+                rec.flow_droop = 0.0;
+                rec.pa_scale = 0.0;
+                rec.max_clean_flow = 0.0;
+                if type_changed {
+                    if !gcmd.has("PA") {
+                        rec.pressure_advance = 0.0;
+                    }
+                    if !gcmd.has("FLOW") {
+                        rec.flow_ratio = 0.0;
+                    }
+                }
+            }
         }
         Self::apply_setting_params_to_slot(&mut rec, gcmd)?;
         if rec.name.is_empty() || rec.material_type.is_empty() {
@@ -5781,6 +5811,104 @@ impl HarkCfsSlots {
         gcmd: &GcodeParams,
     ) -> Result<(), String> {
         self.cmd_cfs_slot_clear_ex(host, gcmd, true)
+    }
+
+    /// Clear cached SmartPrime / rheology calibration for `slot` (`A..E`) so the next print
+    /// runs a full filament calibration. When `reset_priors` is true, also resets learned
+    /// `pressure_advance` to `0.0` and restores `flow_ratio` to the base profile default (or `0.0`).
+    /// Returns `Ok(true)` if any persisted slot field changed and was saved to disk.
+    pub fn invalidate_slot_calibration(
+        &mut self,
+        slot: &str,
+        reset_priors: bool,
+    ) -> Result<bool, String> {
+        let slot = Self::parse_slot_param(slot)?;
+        let Some(existing) = self.slots.get(&slot) else {
+            return Ok(false);
+        };
+        if !existing.loaded {
+            return Ok(false);
+        }
+        let base_flow = if !existing.filament.is_empty() {
+            self.find_filament(&existing.filament)
+                .map(|f| f.flow_ratio)
+                .unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        let mut changed = false;
+        if let Some(rec) = self.slots.get_mut(&slot) {
+            if rec.smart_prime_ts != 0.0
+                || rec.smart_prime_temp != 0.0
+                || rec.smart_prime_nozzle != 0.0
+                || rec.pa_exponent != 0.0
+                || rec.pa_ref_velocity != 0.0
+                || rec.flow_droop.abs() > 1.0e-12
+                || rec.pa_scale != 0.0
+                || rec.max_clean_flow != 0.0
+            {
+                changed = true;
+            }
+            rec.smart_prime_ts = 0.0;
+            rec.smart_prime_temp = 0.0;
+            rec.smart_prime_nozzle = 0.0;
+            rec.pa_exponent = 0.0;
+            rec.pa_ref_velocity = 0.0;
+            rec.flow_droop = 0.0;
+            rec.pa_scale = 0.0;
+            rec.max_clean_flow = 0.0;
+            if reset_priors {
+                if rec.pressure_advance != 0.0 || (rec.flow_ratio - base_flow).abs() > 1.0e-6 {
+                    changed = true;
+                }
+                rec.pressure_advance = 0.0;
+                rec.flow_ratio = base_flow;
+            }
+        }
+        if changed {
+            self.save(true)?;
+        }
+        Ok(changed)
+    }
+
+    pub fn cmd_cfs_slot_invalidate_cal(
+        &mut self,
+        host: &mut dyn HostAdapter,
+        gcmd: &GcodeParams,
+        cfs_fitted: bool,
+    ) -> Result<Vec<String>, String> {
+        let raw_slot = gcmd
+            .get_str("SLOT")
+            .unwrap_or(if cfs_fitted { "ALL" } else { EXTERNAL_SLOT })
+            .trim()
+            .to_ascii_uppercase();
+        let reset_priors = gcmd.get_i64("RESET_PRIORS", Some(1))?.unwrap_or(1) != 0;
+        let reason = gcmd.get_str("REASON").unwrap_or("manual").trim();
+        let targets: Vec<String> = if raw_slot == "ALL" {
+            ALL_SLOTS.iter().map(|s| (*s).to_string()).collect()
+        } else {
+            vec![Self::parse_slot_param(&raw_slot)?]
+        };
+        let mut invalidated_any = false;
+        for slot in &targets {
+            if self.invalidate_slot_calibration(slot, reset_priors)? {
+                invalidated_any = true;
+                host.respond_info(&format!(
+                    "SmartPrime: invalidated slot {slot} calibration ({reason}); next print will recalibrate"
+                ));
+            }
+        }
+        if !invalidated_any && reason.eq_ignore_ascii_case("manual") {
+            let label = if raw_slot == "ALL" {
+                "all slots".to_string()
+            } else {
+                format!("slot {}", targets[0])
+            };
+            host.respond_info(&format!(
+                "SmartPrime: {label} calibration cleared; next print will recalibrate"
+            ));
+        }
+        Ok(targets)
     }
 
     pub fn cmd_cfs_slot_apply(
@@ -8117,6 +8245,7 @@ pub struct K2Cfs {
     flush_cache: Option<((PathBuf, u128, u64), FlushMetadata)>,
     busd_cfs_cfg: Option<(u8, u64, Vec<String>)>,
     last_env_poll_time: Option<f64>,
+    pending_cal_invalidations: Vec<(String, String)>,
 }
 
 impl K2Cfs {
@@ -8160,7 +8289,12 @@ impl K2Cfs {
             flush_cache: None,
             busd_cfs_cfg: None,
             last_env_poll_time: None,
+            pending_cal_invalidations: Vec::new(),
         }
+    }
+
+    pub fn take_pending_cal_invalidations(&mut self) -> Vec<(String, String)> {
+        std::mem::take(&mut self.pending_cal_invalidations)
     }
 
     fn load_stats_from(path: &Path) -> BTreeMap<String, CfsSlotStatsRecord> {
@@ -8464,6 +8598,10 @@ impl K2Cfs {
                         .as_str()
                         .map(str::to_string)
                         .unwrap_or_else(|| e.to_string());
+                    if matches!(ev_str.as_str(), "inserted" | "removed" | "rfid_ready") {
+                        self.pending_cal_invalidations
+                            .push((s.clone(), ev_str.clone()));
+                    }
                     format!("{s} {ev_str}")
                 })
                 .collect();
@@ -16354,6 +16492,7 @@ pub struct K2CfsHarkSuite {
     pub calib: HarkCalib,
     pub mesh_check: HarkMeshCheck,
     last_safety_poll_time: Option<f64>,
+    pending_optical_cache_clears: Vec<String>,
 }
 
 impl K2CfsHarkSuite {
@@ -16402,7 +16541,12 @@ impl K2CfsHarkSuite {
             calib,
             mesh_check,
             last_safety_poll_time: None,
+            pending_optical_cache_clears: Vec::new(),
         })
+    }
+
+    pub fn take_pending_optical_cache_clears(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.pending_optical_cache_clears)
     }
 
     /// `klippy:ready` hook: applies saved bed power, offers startup PLR journal (and clears
@@ -16510,6 +16654,20 @@ impl K2CfsHarkSuite {
                 Some(&self.cfs_slots),
                 true,
             );
+            for (slot, ev_reason) in self.cfs.take_pending_cal_invalidations() {
+                if !self.pending_optical_cache_clears.contains(&slot) {
+                    self.pending_optical_cache_clears.push(slot.clone());
+                }
+                if self
+                    .cfs_slots
+                    .invalidate_slot_calibration(&slot, true)
+                    .unwrap_or(false)
+                {
+                    host.respond_info(&format!(
+                        "SmartPrime: invalidated slot {slot} calibration (CFS {ev_reason}); next print will recalibrate"
+                    ));
+                }
+            }
         }
 
         // 5. Motor MCU temperature cache / bus poll
@@ -16609,11 +16767,43 @@ impl K2CfsHarkSuite {
             "CFS_SLOT_EDIT" => self.cfs_slots.cmd_cfs_slot_edit(host, &gcmd)?,
             "CFS_SLOT_SET" => {
                 self.cfs_slots
-                    .cmd_cfs_slot_set_ex(host, &gcmd, self.cfs.fitted)?
+                    .cmd_cfs_slot_set_ex(host, &gcmd, self.cfs.fitted)?;
+                if let Some(raw) = gcmd.get_str("SLOT") {
+                    if let Ok(slot) = HarkCfsSlots::parse_slot_param(raw) {
+                        let clear_mem = self
+                            .cfs_slots
+                            .slots
+                            .get(&slot)
+                            .map(|r| !r.loaded || r.smart_prime_ts <= 0.0)
+                            .unwrap_or(true);
+                        if clear_mem && !self.pending_optical_cache_clears.contains(&slot) {
+                            self.pending_optical_cache_clears.push(slot);
+                        }
+                    }
+                }
             }
             "CFS_SLOT_CLEAR" => {
                 self.cfs_slots
-                    .cmd_cfs_slot_clear_ex(host, &gcmd, self.cfs.fitted)?
+                    .cmd_cfs_slot_clear_ex(host, &gcmd, self.cfs.fitted)?;
+                if let Some(raw) = gcmd.get_str("SLOT") {
+                    if let Ok(slot) = HarkCfsSlots::parse_slot_param(raw) {
+                        if !self.pending_optical_cache_clears.contains(&slot) {
+                            self.pending_optical_cache_clears.push(slot);
+                        }
+                    }
+                }
+            }
+            "CFS_SLOT_INVALIDATE_CAL" => {
+                let cleared = self.cfs_slots.cmd_cfs_slot_invalidate_cal(
+                    host,
+                    &gcmd,
+                    self.cfs.fitted,
+                )?;
+                for slot in cleared {
+                    if !self.pending_optical_cache_clears.contains(&slot) {
+                        self.pending_optical_cache_clears.push(slot);
+                    }
+                }
             }
             "CFS_SLOT_APPLY" => {
                 self.cfs_slots
@@ -18739,6 +18929,7 @@ mod tests {
             calib: HarkCalib::new(),
             mesh_check: HarkMeshCheck::new(),
             last_safety_poll_time: None,
+            pending_optical_cache_clears: Vec::new(),
         };
 
         // Unrecognized G-code returns Ok(false)
@@ -19608,6 +19799,7 @@ mod tests {
             calib: HarkCalib::new(),
             mesh_check: HarkMeshCheck::new(),
             last_safety_poll_time: None,
+            pending_optical_cache_clears: Vec::new(),
         };
         let mut tr = MockTransport::new();
         host.ps.state = "standby".into();
@@ -19943,5 +20135,166 @@ mod tests {
         bus.cmd_motor_fault_check(&mut host, &mut tr).unwrap();
         let fault_out = host.infos.last().expect("MOTOR_FAULTS output");
         assert!(fault_out.contains("detail[probe=faulted r_loop=1.950ohm vbus=24.52V cal_key=0x024b csum=0x1111/0x1111 boot=true]"), "{fault_out}");
+    }
+
+    #[test]
+    fn test_slot_calibration_invalidation_on_change_command_and_cfs_events() {
+        let dir = TempTestDir::new("cal_inv");
+        let cr_dir = dir.path.join("creality");
+        fs::create_dir_all(&cr_dir).unwrap();
+        fs::write(
+            cr_dir.join("material_database.json"),
+            json!({
+                "result": {
+                    "list": [
+                        {
+                            "base": {
+                                "id": "00001",
+                                "name": "Generic PLA",
+                                "brand": "Generic",
+                                "meterialType": "PLA"
+                            },
+                            "kvParam": {
+                                "nozzle_temperature": "220",
+                                "hot_plate_temp": "60",
+                                "filament_flow_ratio": "0.98",
+                                "pressure_advance": "0.04"
+                            }
+                        },
+                        {
+                            "base": {
+                                "id": "00003",
+                                "name": "Generic PETG",
+                                "brand": "Generic",
+                                "meterialType": "PETG"
+                            },
+                            "kvParam": {
+                                "nozzle_temperature": "250",
+                                "hot_plate_temp": "70",
+                                "filament_flow_ratio": "0.95",
+                                "pressure_advance": "0.1"
+                            }
+                        }
+                    ]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut cfs_cfg = K2CfsConfig::default();
+        cfs_cfg.stats_path = dir.path.join("cfs_stats.json");
+        let mut plr_cfg = HarkPlrConfig::default();
+        plr_cfg.state_path = dir.path.join("plr.json");
+        let mut suite = K2CfsHarkSuite {
+            motor_bus: K2MotorBus::new(K2MotorBusConfig::default()),
+            cfs_slots: HarkCfsSlots::open(dir.path.join("slots.json"), cr_dir),
+            pid_profiles: HarkPidProfiles::open(dir.path.join("pids.json"), BTreeMap::new()),
+            cfs: K2Cfs::new(cfs_cfg),
+            chamber: HarkChamber::new(HarkChamberConfig::default()),
+            plr: HarkPlr::open(plr_cfg),
+            safety: HarkSafety::new(HarkSafetyConfig::default()),
+            fan_feedback: FanFeedback::new(1).unwrap(),
+            fans: HarkFans::open(dir.path.join("fans.json")),
+            bed_power: HarkBedPower::open(dir.path.join("bed.json"), "auto"),
+            maintenance: HarkMaintenance::open(dir.path.join("maint.json")),
+            flow_cal: HarkFlowCal::default(),
+            calib: HarkCalib::new(),
+            mesh_check: HarkMeshCheck::new(),
+            last_safety_poll_time: None,
+            pending_optical_cache_clears: Vec::new(),
+        };
+        let mut host = MockHost::default();
+        let mut tr = MockTransport::new();
+
+        // 1. Seed Slot E as calibrated PLA, then change color without FILAMENT= -> must clear cal.
+        suite
+            .dispatch_gcode(
+                &mut host,
+                &mut tr,
+                "CFS_SLOT_SET SLOT=E FILAMENT=\"Generic PLA\" COLOR=FFFFFF PA=0.0385 FLOW=0.9107 PA_EXP=0.55 PA_VC=2.0 FLOW_DROOP=0.00008 PA_SCALE=1.25 MAX_FLOW=21.0 CAL_TS=1797737885 CAL_TEMP=220 CAL_NOZZLE=0.8",
+                None,
+                &[],
+                10.0,
+            )
+            .unwrap();
+        assert!(suite.take_pending_optical_cache_clears().is_empty());
+        assert_eq!(suite.cfs_slots.slots["E"].smart_prime_ts, 1797737885.0);
+
+        suite
+            .dispatch_gcode(
+                &mut host,
+                &mut tr,
+                "CFS_SLOT_SET SLOT=E COLOR=000000",
+                None,
+                &[],
+                10.0,
+            )
+            .unwrap();
+        assert_eq!(suite.cfs_slots.slots["E"].smart_prime_ts, 0.0);
+        assert_eq!(suite.cfs_slots.slots["E"].pa_exponent, 0.0);
+        assert_eq!(suite.take_pending_optical_cache_clears(), vec!["E".to_string()]);
+
+        // 2. Switch Slot E to Generic PETG + calibrate, then CFS_SLOT_INVALIDATE_CAL RESET_PRIORS=1
+        //    must clear learned PA/droop/cal_ts while restoring Generic PETG base flow_ratio (0.95).
+        suite
+            .dispatch_gcode(
+                &mut host,
+                &mut tr,
+                "CFS_SLOT_SET SLOT=E FILAMENT=\"Generic PETG\" COLOR=FFFFFF PA=0.055 FLOW=0.93 PA_EXP=0.62 FLOW_DROOP=0.00005 PA_SCALE=1.18 CAL_TS=1797739999 CAL_TEMP=250 CAL_NOZZLE=0.8",
+                None,
+                &[],
+                10.0,
+            )
+            .unwrap();
+        suite
+            .dispatch_gcode(
+                &mut host,
+                &mut tr,
+                "CFS_SLOT_INVALIDATE_CAL SLOT=E RESET_PRIORS=1 REASON=unload",
+                None,
+                &[],
+                10.0,
+            )
+            .unwrap();
+        let rec_e = &suite.cfs_slots.slots["E"];
+        assert_eq!(rec_e.material_type, "PETG");
+        assert_eq!(rec_e.smart_prime_ts, 0.0);
+        assert_eq!(rec_e.pressure_advance, 0.0);
+        assert_eq!(rec_e.pa_exponent, 0.0);
+        assert_eq!(rec_e.flow_droop, 0.0);
+        assert!((rec_e.flow_ratio - 0.95).abs() < 1e-6);
+        assert_eq!(suite.take_pending_optical_cache_clears(), vec!["E".to_string()]);
+
+        // 3. CFS 0x30 SLOT_EVENT (A removed, B inserted) during suite.tick() invalidates A and B
+        //    while leaving untouched Slot C's calibration intact.
+        for s in ["A", "B", "C"] {
+            suite
+                .dispatch_gcode(
+                    &mut host,
+                    &mut tr,
+                    &format!("CFS_SLOT_SET SLOT={s} FILAMENT=\"Generic PLA\" COLOR=FFFFFF PA=0.04 FLOW=0.96 CAL_TS=1797739999 CAL_TEMP=220 CAL_NOZZLE=0.4"),
+                    None,
+                    &[],
+                    10.0,
+                )
+                .unwrap();
+        }
+        suite.cfs.fitted = true;
+        suite.cfs.last_actuation_time = 0.0;
+        suite.cfs.last_env_poll_time = None;
+        host.now = 100.0;
+        tr.cfs_measuring_queue
+            .push_back(vec![CFS_STATUS_SLOT_EVENT, 0x0A, 2, 1, 0, 0]);
+        tr.cfs_measuring_queue
+            .push_back(vec![0x00, 0x0A, 25, 40, 0, 0, 0, 0]);
+        let _ = suite.tick(100.0, &mut host, &mut tr);
+        assert_eq!(suite.cfs_slots.slots["A"].smart_prime_ts, 0.0);
+        assert_eq!(suite.cfs_slots.slots["B"].smart_prime_ts, 0.0);
+        assert_eq!(suite.cfs_slots.slots["C"].smart_prime_ts, 1797739999.0);
+        let cleared = suite.take_pending_optical_cache_clears();
+        assert!(cleared.contains(&"A".to_string()));
+        assert!(cleared.contains(&"B".to_string()));
+        assert!(!cleared.contains(&"C".to_string()));
     }
 }

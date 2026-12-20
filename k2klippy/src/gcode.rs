@@ -4740,7 +4740,8 @@ struct HardwareRuntime {
     nozzle_cam_by_id_dir: PathBuf,
     smart_prime_plan: Option<SmartPrimePlan>,
     last_smart_prime: Option<SmartPrimeCalSummary>,
-    slot_optical_cal_mono: FxHashMap<String, (f64, f64, f64)>,
+    slot_optical_cal_mono: FxHashMap<String, (f64, f64, f64, String)>,
+    swap_tracking_arm_at_mono: f64,
     belt_tension: Option<K2BeltTensionDriver>,
     extrusion_health: ExtrusionHealthMonitor,
     mech_health: MechanicalHealthMonitor,
@@ -4803,6 +4804,7 @@ const K2_SUITE_COMMANDS: &[&str] = &[
     "CFS_SLOT_EDIT",
     "CFS_SLOT_SET",
     "CFS_SLOT_CLEAR",
+    "CFS_SLOT_INVALIDATE_CAL",
     "CFS_SLOT_APPLY",
     "CFS_FILAMENT_SAVE",
     "CFS_FILAMENT_DELETE",
@@ -7451,6 +7453,7 @@ impl GCodeHost {
             smart_prime_plan: None,
             last_smart_prime: None,
             slot_optical_cal_mono: FxHashMap::default(),
+            swap_tracking_arm_at_mono: monotonic_sec() + 1.0,
             belt_tension,
             extrusion_health,
             mech_health,
@@ -7484,9 +7487,66 @@ impl GCodeHost {
         }
         self.suite = Some(suite);
         self.bus_transport = Some(transport);
+        if let Some(ref mut hw) = self.hw {
+            hw.swap_tracking_arm_at_mono = monotonic_sec() + 1.0;
+        }
+        self.apply_pending_optical_cache_clears();
         self.refresh_cached_suite_statuses();
         self.slow_telemetry_dirty.store(true, Ordering::Release);
         self.refresh_telemetry_snapshot(monotonic_sec(), true);
+    }
+
+    /// Immediately arm physical filament-switch swap tracking (used after startup sync settles
+    /// and in deterministic unit tests).
+    pub fn arm_filament_swap_tracking(&mut self) {
+        if let Some(ref mut hw) = self.hw {
+            hw.swap_tracking_arm_at_mono = 0.0;
+            for fs_obj in hw.filament_sensors.values() {
+                fs_obj.arm_swap_tracking();
+            }
+        }
+    }
+
+    fn apply_pending_optical_cache_clears(&mut self) {
+        let slots = self
+            .suite
+            .as_mut()
+            .map(|s| s.take_pending_optical_cache_clears())
+            .unwrap_or_default();
+        if slots.is_empty() {
+            return;
+        }
+        if let Some(ref mut hw) = self.hw {
+            for slot in slots {
+                hw.slot_optical_cal_mono.remove(&slot);
+            }
+        }
+    }
+
+    fn invalidate_slot_smart_prime(&mut self, slot: &str, reset_priors: bool, reason: &str) {
+        let slot_key = slot.trim().to_ascii_uppercase();
+        let mem_removed = self
+            .hw
+            .as_mut()
+            .and_then(|hw| hw.slot_optical_cal_mono.remove(&slot_key))
+            .is_some();
+        let disk_changed = self
+            .suite
+            .as_mut()
+            .and_then(|s| {
+                s.cfs_slots
+                    .invalidate_slot_calibration(&slot_key, reset_priors)
+                    .ok()
+            })
+            .unwrap_or(false);
+        if mem_removed || disk_changed {
+            self.refresh_cached_suite_statuses();
+            self.slow_telemetry_dirty.store(true, Ordering::Release);
+            self.respond_info(&format!(
+                "SmartPrime: invalidated slot {} calibration ({}); next print will recalibrate",
+                slot_key, reason
+            ));
+        }
     }
 
     /// Scan all attached MCUs for firmware `is_shutdown` and transition `GCodeHost` to
@@ -7555,6 +7615,31 @@ impl GCodeHost {
         let mut thermal_fault: Option<String> = None;
         let mut stepgen_fault: Option<String> = None;
         let mut runout_actions: Vec<(bool, Option<String>)> = Vec::new();
+        let mut filament_swap_detected = false;
+        let cfs_owns_toolhead = self
+            .suite
+            .as_ref()
+            .map(|s| {
+                if !s.cfs.fitted {
+                    return false;
+                }
+                let active_slot = s
+                    .cfs
+                    .status
+                    .get("active_slot")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let active_mask = s
+                    .cfs
+                    .status
+                    .get("active_mask")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                let recent_cfs =
+                    s.cfs.last_actuation_time > 0.0 && (now - s.cfs.last_actuation_time).abs() < 5.0;
+                !active_slot.is_empty() || active_mask != 0 || recent_cfs
+            })
+            .unwrap_or(false);
 
         if let Some(ref mut hw) = self.hw {
             let raw_now = k2chelper::get_monotonic();
@@ -7574,15 +7659,29 @@ impl GCodeHost {
                     thermal_fault = Some(err.to_string());
                 }
             }
+            let mono_now = monotonic_sec();
+            if mono_now >= hw.swap_tracking_arm_at_mono {
+                for fs_obj in hw.filament_sensors.values() {
+                    if !fs_obj.swap_tracking_armed.load(Ordering::Acquire) {
+                        fs_obj.arm_swap_tracking();
+                    }
+                }
+            }
             if self.print_stats.state == "printing" {
                 for fs_obj in hw.filament_sensors.values() {
                     if fs_obj.runout_triggered.swap(false, Ordering::AcqRel) {
                         runout_actions.push((fs_obj.pause_on_runout, fs_obj.runout_gcode.clone()));
                     }
+                    if cfs_owns_toolhead {
+                        fs_obj.swap_detected.store(false, Ordering::Release);
+                    }
                 }
             } else {
                 for fs_obj in hw.filament_sensors.values() {
                     fs_obj.runout_triggered.store(false, Ordering::Release);
+                    if fs_obj.swap_detected.swap(false, Ordering::AcqRel) {
+                        filament_swap_detected = true;
+                    }
                 }
             }
             if let Some(ref mut th) = hw.toolhead {
@@ -7613,6 +7712,9 @@ impl GCodeHost {
         if let Some(reason) = thermal_fault.or(stepgen_fault) {
             self.trigger_emergency_stop(&reason);
             return;
+        }
+        if filament_swap_detected && !cfs_owns_toolhead {
+            self.invalidate_slot_smart_prime("E", true, "filament sensor swap");
         }
         for (do_pause, script_opt) in runout_actions {
             if do_pause {
@@ -7684,6 +7786,7 @@ impl GCodeHost {
         let tripped_changed = suite.safety.tripped != was_tripped;
         self.suite = Some(suite);
         self.bus_transport = Some(transport);
+        self.apply_pending_optical_cache_clears();
         if self.print_stats.state != "printing" || tripped_changed || cfs_fitted {
             self.refresh_cached_suite_statuses();
             if tripped_changed || cfs_fitted {
@@ -11015,6 +11118,7 @@ impl GCodeHost {
         };
         self.suite = Some(suite);
         self.bus_transport = Some(transport);
+        self.apply_pending_optical_cache_clears();
         self.refresh_cached_suite_statuses();
 
         match res {
@@ -13031,7 +13135,14 @@ impl GCodeHost {
     ///   with automatic fallback to Stage-1 + `_CREALITY_PRIME_LINE` whenever unavailable.
     fn exec_smart_prime_cal(&mut self, gcmd: &GCodeCommand) -> Result<(), GCodeError> {
         let slot = gcmd.get_str_or("SLOT", "E").trim().to_ascii_uppercase();
-        let material_arg = gcmd.get_str_or("MATERIAL", "PLA").trim().to_string();
+        let material_arg_opt = gcmd
+            .get_opt_str("MATERIAL")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let material_arg = material_arg_opt
+            .clone()
+            .unwrap_or_else(|| "PLA".to_string());
         let length_mm = gcmd.get_f64_or("LENGTH", 90.0)?.max(20.0);
         let pre_mm = gcmd.get_f64_or("PRE", 5.0)?.max(0.0);
         let fan_pwm = gcmd.get_int_or("FAN", 180)?.clamp(0, 255);
@@ -13084,11 +13195,24 @@ impl GCodeHost {
             })
             .unwrap_or((0.4, 0.04, 0.040, 1.0, 2.0, 0.0));
 
+        let default_flow_for_material = |mat: &str| -> f64 {
+            let m = mat.trim().to_ascii_uppercase();
+            if m.starts_with("PETG")
+                || m.starts_with("ABS")
+                || m.starts_with("ASA")
+                || m.starts_with("PA")
+                || m.starts_with("PC")
+            {
+                0.95
+            } else {
+                0.98
+            }
+        };
         let mut prior = SmartPrimePrior {
             material: material_arg.clone(),
             nozzle_d,
-            prior_flow_ratio: 0.98,
-            prior_pa_k0: if cfg_pa > 0.004 { cfg_pa } else { 0.040 },
+            prior_flow_ratio: default_flow_for_material(&material_arg),
+            prior_pa_k0: if cfg_pa > 0.004 { cfg_pa } else { 0.0 },
             prior_pa_exponent: if cfg_exp < 0.999 { cfg_exp } else { 0.0 },
             prior_pa_ref_vel: cfg_vc.max(0.5),
             prior_flow_droop: cfg_droop.max(0.0),
@@ -13099,43 +13223,62 @@ impl GCodeHost {
             .map(|d| d.as_secs_f64())
             .unwrap_or(0.0);
         let mut slot_loaded = false;
+        let mut material_matches = true;
         let mut fresh_optical_cached = false;
         if let Some(ref suite) = self.suite {
             if let Some(rec) = suite.cfs_slots.slots.get(&slot) {
                 if rec.loaded {
                     slot_loaded = true;
-                    if !rec.material_type.trim().is_empty() {
-                        prior.material = rec.material_type.clone();
+                    let rec_mat = rec.material_type.trim();
+                    if material_arg_opt.is_none() && !rec_mat.is_empty() {
+                        prior.material = rec_mat.to_string();
+                        prior.prior_flow_ratio = default_flow_for_material(rec_mat);
                     }
-                    if rec.flow_ratio > 0.5 {
+                    material_matches = match (&material_arg_opt, rec_mat) {
+                        (Some(arg), rm) if !rm.is_empty() => arg.eq_ignore_ascii_case(rm),
+                        _ => true,
+                    };
+                    let temp_matches = rec.smart_prime_temp <= 0.0
+                        || (rec.smart_prime_temp - target_temp).abs() <= 8.0;
+                    let nozzle_matches = rec.smart_prime_nozzle <= 0.0
+                        || (rec.smart_prime_nozzle - nozzle_d).abs() <= 0.05;
+                    let has_calibrated_prior =
+                        rec.smart_prime_ts > 0.0 && material_matches && temp_matches && nozzle_matches;
+
+                    if material_matches && rec.flow_ratio > 0.5 {
                         prior.prior_flow_ratio = rec.flow_ratio;
                     }
-                    if rec.pressure_advance > 0.004 {
-                        prior.prior_pa_k0 = rec.pressure_advance;
-                    }
-                    if rec.pa_exponent >= 0.45 {
-                        prior.prior_pa_exponent = rec.pa_exponent;
-                    }
-                    if rec.pa_ref_velocity >= 0.5 {
-                        prior.prior_pa_ref_vel = rec.pa_ref_velocity;
-                    }
-                    if rec.flow_droop > 0.0 {
-                        prior.prior_flow_droop = rec.flow_droop;
-                    }
-                    if rec.pa_scale > 0.25 {
-                        prior.prior_pa_scale = rec.pa_scale;
+                    if has_calibrated_prior {
+                        if rec.pressure_advance > 0.004 {
+                            prior.prior_pa_k0 = rec.pressure_advance;
+                        }
+                        if rec.pa_exponent >= 0.45 {
+                            prior.prior_pa_exponent = rec.pa_exponent;
+                        }
+                        if rec.pa_ref_velocity >= 0.5 {
+                            prior.prior_pa_ref_vel = rec.pa_ref_velocity;
+                        }
+                        if rec.flow_droop > 0.0 {
+                            prior.prior_flow_droop = rec.flow_droop;
+                        }
+                        if rec.pa_scale > 0.25 {
+                            prior.prior_pa_scale = rec.pa_scale;
+                        }
+                    } else {
+                        // Fresh or invalidated slot: never carry stale PA / droop / scale priors
+                        // from a prior spool or uncalibrated stock profile into EMA learning.
+                        prior.prior_pa_k0 = 0.0;
+                        prior.prior_pa_exponent = 0.0;
+                        prior.prior_flow_droop = 0.0;
+                        prior.prior_pa_scale = 0.0;
                     }
                     if !force_cal
                         && reuse_hours > 0.0
-                        && rec.smart_prime_ts > 0.0
+                        && has_calibrated_prior
                         && now_unix >= rec.smart_prime_ts
                         && (now_unix - rec.smart_prime_ts) <= reuse_hours * 3600.0
                         && rec.flow_ratio > 0.5
                         && rec.pressure_advance > 0.004
-                        && (rec.smart_prime_temp <= 0.0
-                            || (rec.smart_prime_temp - target_temp).abs() <= 8.0)
-                        && (rec.smart_prime_nozzle <= 0.0
-                            || (rec.smart_prime_nozzle - nozzle_d).abs() <= 0.05)
                     {
                         fresh_optical_cached = true;
                     }
@@ -13144,16 +13287,22 @@ impl GCodeHost {
         }
 
         let now_mono = monotonic_sec();
-        if !force_cal && reuse_hours > 0.0 && slot_loaded && !fresh_optical_cached {
-            if let Some(&(cal_m, cal_t, cal_nd)) = self
+        if !force_cal
+            && reuse_hours > 0.0
+            && slot_loaded
+            && material_matches
+            && !fresh_optical_cached
+        {
+            if let Some((cal_m, cal_t, cal_nd, cal_mat)) = self
                 .hw
                 .as_ref()
                 .and_then(|h| h.slot_optical_cal_mono.get(&slot))
             {
-                if now_mono >= cal_m
-                    && (now_mono - cal_m) <= reuse_hours * 3600.0
-                    && (cal_t - target_temp).abs() <= 8.0
-                    && (cal_nd - nozzle_d).abs() <= 0.05
+                if now_mono >= *cal_m
+                    && (now_mono - *cal_m) <= reuse_hours * 3600.0
+                    && (*cal_t - target_temp).abs() <= 8.0
+                    && (*cal_nd - nozzle_d).abs() <= 0.05
+                    && (cal_mat.is_empty() || cal_mat.eq_ignore_ascii_case(&prior.material))
                 {
                     fresh_optical_cached = true;
                 }
@@ -13438,8 +13587,10 @@ impl GCodeHost {
                 nc.last_smart_prime = Some(summary.clone());
             }
             if summary.optical_used && !slot.is_empty() {
-                hw.slot_optical_cal_mono
-                    .insert(slot.clone(), (monotonic_sec(), target_temp, nozzle_d));
+                hw.slot_optical_cal_mono.insert(
+                    slot.clone(),
+                    (monotonic_sec(), target_temp, nozzle_d, prior.material.clone()),
+                );
             }
             hw.extrusion_health
                 .sync_active_pa_exponent(summary.applied_pa_exponent);
@@ -13489,40 +13640,47 @@ impl GCodeHost {
             && self.suite.is_some()
             && (summary.stage1_ok || summary.optical_used)
         {
-            let max_q_save = stage1_res
-                .as_ref()
-                .and_then(|s| s.melt_ceiling_mm3_s.or(s.cold_core_knee_mm3_s).or_else(|| {
-                    if s.ok && s.max_clean_flow_mm3_s > 0.0 {
-                        Some(s.max_clean_flow_mm3_s)
-                    } else {
-                        None
-                    }
-                }))
-                .unwrap_or(0.0);
-            let mut slot_cmd = if fresh_optical_cached && !summary.optical_used {
-                format!("CFS_SLOT_SET SLOT={slot}")
-            } else {
-                format!(
-                    "CFS_SLOT_SET SLOT={} PA={:.4} FLOW={:.4} PA_EXP={:.3} PA_VC={:.3} FLOW_DROOP={:.7} PA_SCALE={:.3}",
-                    slot,
-                    summary.learned_pa_k0,
-                    summary.learned_flow_ratio,
-                    summary.learned_pa_exponent,
-                    summary.applied_pa_ref_vel,
-                    summary.learned_flow_droop_beta,
-                    summary.learned_pa_scale
-                )
-            };
-            if max_q_save > 0.0 {
-                slot_cmd.push_str(&format!(" MAX_FLOW={max_q_save:.2}"));
-            }
-            if summary.optical_used && now_unix > 0.0 {
-                slot_cmd.push_str(&format!(
-                    " CAL_TS={now_unix:.0} CAL_TEMP={target_temp:.1} CAL_NOZZLE={nozzle_d:.3}"
+            if !material_matches {
+                self.respond_info(&format!(
+                    "SmartPrime: slot {slot} material does not match print MATERIAL={}; applied calibration for this print without overwriting slot {slot}",
+                    prior.material
                 ));
-            }
-            if slot_cmd.contains('=') && slot_cmd != format!("CFS_SLOT_SET SLOT={slot}") {
-                let _ = self.run_script(&slot_cmd);
+            } else {
+                let max_q_save = stage1_res
+                    .as_ref()
+                    .and_then(|s| s.melt_ceiling_mm3_s.or(s.cold_core_knee_mm3_s).or_else(|| {
+                        if s.ok && s.max_clean_flow_mm3_s > 0.0 {
+                            Some(s.max_clean_flow_mm3_s)
+                        } else {
+                            None
+                        }
+                    }))
+                    .unwrap_or(0.0);
+                let mut slot_cmd = if fresh_optical_cached && !summary.optical_used {
+                    format!("CFS_SLOT_SET SLOT={slot}")
+                } else {
+                    format!(
+                        "CFS_SLOT_SET SLOT={} PA={:.4} FLOW={:.4} PA_EXP={:.3} PA_VC={:.3} FLOW_DROOP={:.7} PA_SCALE={:.3}",
+                        slot,
+                        summary.learned_pa_k0,
+                        summary.learned_flow_ratio,
+                        summary.learned_pa_exponent,
+                        summary.applied_pa_ref_vel,
+                        summary.learned_flow_droop_beta,
+                        summary.learned_pa_scale
+                    )
+                };
+                if max_q_save > 0.0 {
+                    slot_cmd.push_str(&format!(" MAX_FLOW={max_q_save:.2}"));
+                }
+                if summary.optical_used && now_unix > 0.0 {
+                    slot_cmd.push_str(&format!(
+                        " CAL_TS={now_unix:.0} CAL_TEMP={target_temp:.1} CAL_NOZZLE={nozzle_d:.3}"
+                    ));
+                }
+                if slot_cmd.contains('=') && slot_cmd != format!("CFS_SLOT_SET SLOT={slot}") {
+                    let _ = self.run_script(&slot_cmd);
+                }
             }
         }
 
@@ -17950,5 +18108,175 @@ gcode:
         assert!(host.run_script("RESTORE_GCODE_STATE NAME=nonexistent").is_err());
         host.run_script("SAVE_GCODE_STATE NAME=s1").unwrap();
         assert!(host.run_script("RESTORE_GCODE_STATE NAME=s1 MOVE=1 MOVE_SPEED=0").is_err());
+    }
+
+    #[test]
+    fn filament_sensor_swap_and_slot_commands_invalidate_smart_prime_cache() {
+        let tmp = std::env::temp_dir().join(format!(
+            "k2_swap_cal_inv_test_{}_{}",
+            std::process::id(),
+            monotonic_sec().to_bits()
+        ));
+        let _ = fs::create_dir_all(&tmp);
+        let cfg_path = tmp.join("printer.cfg");
+        fs::write(
+            &cfg_path,
+            r#"[mcu]
+serial: /dev/null
+
+[printer]
+kinematics: cartesian
+max_velocity: 300
+max_accel: 3000
+
+[stepper_x]
+step_pin: PC1
+dir_pin: PC2
+enable_pin: !PC3
+microsteps: 16
+rotation_distance: 40
+endstop_pin: ^PC4
+position_endstop: 0
+position_max: 350
+
+[stepper_y]
+step_pin: PC5
+dir_pin: PC6
+enable_pin: !PC7
+microsteps: 16
+rotation_distance: 40
+endstop_pin: ^PC8
+position_endstop: 0
+position_max: 350
+
+[stepper_z]
+step_pin: PB0
+dir_pin: PB1
+enable_pin: !PB2
+microsteps: 16
+rotation_distance: 8
+endstop_pin: ^PB4
+position_endstop: 0
+position_max: 350
+
+[filament_switch_sensor filament_sensor]
+switch_pin: ^PA11
+pause_on_runout: True
+
+[k2_motor_bus]
+socket: /tmp/nonexistent-k2busd-test.sock
+
+[k2_cfs]
+fitted: no
+
+[hark_cfs_slots]
+"#,
+        )
+        .unwrap();
+
+        let cfg = KlipperConfig::load(&cfg_path).unwrap();
+        let mut host = GCodeHost::new(cfg).unwrap();
+        host.assemble_hardware().unwrap();
+        host.set_ready();
+        // Keep boot grace window active first so we can verify boot sync does not false-trigger.
+        host.hw.as_mut().unwrap().swap_tracking_arm_at_mono = monotonic_sec() + 60.0;
+
+        host.run_script(
+            "CFS_SLOT_SET SLOT=E NAME=\"Generic PLA\" TYPE=PLA COLOR=FFFFFF PA=0.0385 FLOW=0.9107 PA_EXP=0.55 PA_VC=2.0 FLOW_DROOP=0.00008 PA_SCALE=1.25 CAL_TS=1797737885 CAL_TEMP=220 CAL_NOZZLE=0.8",
+        )
+        .unwrap();
+        host.hw
+            .as_mut()
+            .unwrap()
+            .slot_optical_cal_mono
+            .insert("E".to_string(), (monotonic_sec(), 220.0, 0.8, "PLA".to_string()));
+
+        // 1. Pre-arm boot transition must NOT invalidate Slot E calibration.
+        let fs_arc = Arc::clone(
+            host.hw
+                .as_ref()
+                .unwrap()
+                .filament_sensors
+                .get("filament_switch_sensor filament_sensor")
+                .unwrap(),
+        );
+        fs_arc.note_filament_present(false);
+        fs_arc.note_filament_present(true);
+        host.periodic_hardware_tick(10.0);
+        assert!(host.hw.as_ref().unwrap().slot_optical_cal_mono.contains_key("E"));
+        assert_eq!(
+            host.suite.as_ref().unwrap().cfs_slots.slots["E"].smart_prime_ts,
+            1797737885.0
+        );
+
+        // 2. After arming, physical removal while idle invalidates BOTH persisted and in-memory caches.
+        host.arm_filament_swap_tracking();
+        fs_arc.note_filament_present(false);
+        host.periodic_hardware_tick(11.0);
+        assert!(!host.hw.as_ref().unwrap().slot_optical_cal_mono.contains_key("E"));
+        let rec_after_swap = &host.suite.as_ref().unwrap().cfs_slots.slots["E"];
+        assert_eq!(rec_after_swap.smart_prime_ts, 0.0);
+        assert_eq!(rec_after_swap.pressure_advance, 0.0);
+        assert_eq!(rec_after_swap.pa_exponent, 0.0);
+        assert_eq!(rec_after_swap.flow_droop, 0.0);
+
+        // 3. CFS_SLOT_INVALIDATE_CAL clears both disk and in-memory optical cache.
+        host.run_script(
+            "CFS_SLOT_SET SLOT=E NAME=\"Generic PETG\" TYPE=PETG COLOR=FFFFFF PA=0.05 FLOW=0.95 CAL_TS=1797739999 CAL_TEMP=250 CAL_NOZZLE=0.8",
+        )
+        .unwrap();
+        host.hw
+            .as_mut()
+            .unwrap()
+            .slot_optical_cal_mono
+            .insert("E".to_string(), (monotonic_sec(), 250.0, 0.8, "PETG".to_string()));
+        host.run_script("CFS_SLOT_INVALIDATE_CAL SLOT=E RESET_PRIORS=1 REASON=load")
+            .unwrap();
+        assert!(!host.hw.as_ref().unwrap().slot_optical_cal_mono.contains_key("E"));
+        assert_eq!(
+            host.suite.as_ref().unwrap().cfs_slots.slots["E"].smart_prime_ts,
+            0.0
+        );
+
+        // 4. CFS_SLOT_SET profile/material change also clears in-memory optical cache.
+        host.run_script(
+            "CFS_SLOT_SET SLOT=E NAME=\"Generic PLA\" TYPE=PLA COLOR=FFFFFF PA=0.04 FLOW=0.98 CAL_TS=1797739999 CAL_TEMP=220 CAL_NOZZLE=0.8",
+        )
+        .unwrap();
+        host.hw
+            .as_mut()
+            .unwrap()
+            .slot_optical_cal_mono
+            .insert("E".to_string(), (monotonic_sec(), 220.0, 0.8, "PLA".to_string()));
+        host.run_script("CFS_SLOT_SET SLOT=E NAME=\"Generic PETG\" TYPE=PETG COLOR=FFFFFF")
+            .unwrap();
+        assert!(!host.hw.as_ref().unwrap().slot_optical_cal_mono.contains_key("E"));
+
+        // 5. When a CFS slot owns the toolhead, PA11 edges must NOT invalidate external Slot E.
+        host.run_script(
+            "CFS_SLOT_SET SLOT=E NAME=\"Generic PETG\" TYPE=PETG COLOR=FFFFFF PA=0.05 FLOW=0.95 CAL_TS=1797739999 CAL_TEMP=250 CAL_NOZZLE=0.8",
+        )
+        .unwrap();
+        host.hw
+            .as_mut()
+            .unwrap()
+            .slot_optical_cal_mono
+            .insert("E".to_string(), (monotonic_sec(), 250.0, 0.8, "PETG".to_string()));
+        {
+            let cfs = &mut host.suite.as_mut().unwrap().cfs;
+            cfs.fitted = true;
+            cfs.status
+                .insert("active_slot".into(), serde_json::json!("A"));
+        }
+        fs_arc.note_filament_present(true);
+        fs_arc.note_filament_present(false);
+        host.periodic_hardware_tick(12.0);
+        assert!(host.hw.as_ref().unwrap().slot_optical_cal_mono.contains_key("E"));
+        assert_eq!(
+            host.suite.as_ref().unwrap().cfs_slots.slots["E"].smart_prime_ts,
+            1797739999.0
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
