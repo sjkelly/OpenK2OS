@@ -6151,10 +6151,10 @@ impl ExtrusionHealthMonitor {
             return ExtrusionHealthDecision::Healthy;
         }
 
-        // Require quasi-steady extrusion across the 300 ms lookback so deretraction / PA corner
-        // acceleration torque spikes and 80 ms melt-chamber lag never corrupt self-learning or
-        // masquerade as clogs, tangles, or slips.
-        if prev_flow_mm3_s < 0.70 * flow_mm3_s || prev_flow_mm3_s > 1.35 * flow_mm3_s {
+        // Require quasi-steady extrusion across the 300 ms lookback (matching `record_print_telemetry`
+        // `0.78..1.25`) so deretraction / PA deceleration viscoelastic pressure decay never
+        // inflates `F_ratio` or masquerades as clogs, tangles, or slips.
+        if prev_flow_mm3_s < 0.78 * flow_mm3_s || prev_flow_mm3_s > 1.25 * flow_mm3_s {
             return ExtrusionHealthDecision::Healthy;
         }
 
@@ -6221,13 +6221,25 @@ impl ExtrusionHealthMonitor {
                 let ef0 = (self.force_k_counts * q_pow).max(3.0 * self.noise_counts);
                 let prev_rem = self.layer_squeeze_adapt_remaining;
                 self.layer_squeeze_adapt_remaining -= 1;
-                // `0.8 mm` nozzles on solid bottom layers normally draw ~0.50-0.75 A; keep the
+                // `0.8 mm` nozzles on solid bottom layers normally draw ~0.35-0.75 A; keep the
                 // squeeze-adapt gate below genuine partial-clog / tangle currents (>= 0.90 A) and
                 // never adapt away an already-escalating clog (`clog_streak > 0` or derated).
                 let motor_ok = self.clog_streak == 0
                     && !self.derated_this_print
                     && foc_iq_opt.map_or(true, |iq| iq.abs() < 0.90);
-                let adapted_force = if nf > 2.2 * ef0 && motor_ok && q_pow > 0.5 {
+                // On the very first steady on-bed sample (`prev_rem == 4`)—or while continuing an
+                // already-active chute-to-bed squeeze adaptation—adapt from `>= 1.50x` (closing the
+                // `1.70x..2.20x` dead zone that previously locked out adaptation on 0.8 mm PETG).
+                // If sample #1 already matched open-air (`~1.0x`, `!layer_squeeze_adapted`), keep
+                // the strict `> 2.2x` gate on later samples so a sudden mid-print clog still trips.
+                let squeeze_thresh = if (prev_rem == 4 || self.layer_squeeze_adapted)
+                    && foc_iq_opt.map_or(true, |iq| iq.abs() < 0.72)
+                {
+                    1.50
+                } else {
+                    2.20
+                };
+                let adapted_force = if nf > squeeze_thresh * ef0 && motor_ok && q_pow > 0.5 {
                     let obs_k = nf / q_pow;
                     self.force_k_counts = if prev_rem == 4 {
                         obs_k
@@ -6376,8 +6388,14 @@ impl ExtrusionHealthMonitor {
                 let msg = format!(
                     "Extrusion health: partial nozzle clog or heat-creep ({rf:.2}x expected melt force, extruder iq={iq_disp:.2}A at Q={flow_mm3_s:.1} mm^3/s)"
                 );
+                // When FOC extruder torque is available, require genuine elevated motor load
+                // (`|iq| >= 0.58 A`) or extreme nozzle-crash force (`rf >= 4.5x`) before halting
+                // the print—preventing low-torque fan-tare drift or layer-squeeze spikes from
+                // false-pausing a healthy print.
+                let torque_confirms_jam =
+                    foc_iq_opt.map_or(true, |iq| iq.abs() >= 0.58) || rf >= 4.5;
                 self.note_event(ExtrusionFaultKind::PartialClog, &msg);
-                if self.cfg.action == ExtrusionHealthAction::Pause {
+                if self.cfg.action == ExtrusionHealthAction::Pause && torque_confirms_jam {
                     self.tripped_this_print = true;
                     return ExtrusionHealthDecision::PausePrint {
                         fault: ExtrusionFaultKind::PartialClog,
@@ -9621,6 +9639,107 @@ mod tests {
                 }
             ),
             "expected genuine upstream tangle pause, got {dtangle:?}"
+        );
+    }
+
+    #[test]
+    fn extrusion_health_live_petg_08mm_layer4_trace_does_not_false_pause() {
+        // Exact replay of the live 0.8 mm White PETG Layer 2-4 print trace that previously
+        // fell into the 1.70..2.20x squeeze-adapt dead zone on a 1.335x decel transient and
+        // false-paused at iq = -0.41 A.
+        let mut mon = ExtrusionHealthMonitor::new(ExtrusionHealthConfig::default());
+        let s1 = StaircaseRheologyResult {
+            ok: true,
+            reason: None,
+            pa_exponent: 1.0,
+            pa_ref_vel: 1.996,
+            chute_pa_k0: 0.0141,
+            tau_high_s: Some(0.014),
+            tau_decay_s: Some(0.0113),
+            ve_slow_smooth_s: Some(0.16),
+            ve_slow_weight: 0.113,
+            ve_lead_s: 0.0,
+            melt_ceiling_mm3_s: None,
+            cold_core_knee_mm3_s: Some(26.74),
+            max_clean_flow_mm3_s: 36.0,
+            r_squared: 0.99,
+            confidence: 0.99,
+            drift_rate_counts_per_s: 12.0,
+            rest_raw_counts: -3_172_688.0,
+            force_polarity: 1.0,
+            force_k_counts: 3_057.0,
+            noise_counts: 200.0,
+            moisture_pop_count: 0,
+            wet_filament_warning: false,
+            steps: Vec::new(),
+        };
+        mon.seed_from_stage1(&s1, Some((0.014, 20.0, -0.324)));
+        mon.on_print_state(true);
+
+        let live_rows = [
+            (1214.82, 21.733, 4.259, -3_027_665.0, -0.4713),
+            (1231.69, 18.804, 0.753, -3_045_752.0, -0.3604),
+            (1233.99, 10.922, 17.755, -3_121_734.0, -0.5525),
+            (1236.33, 14.128, 18.858, -3_085_887.0, -0.3333),
+            (1238.66, 16.682, 18.121, -3_047_475.0, -0.4042),
+            (1241.05, 12.238, 12.254, -3_038_411.0, -0.4090),
+        ];
+        for (pt, q, pq, raw, iq) in live_rows {
+            let dec = mon.evaluate_observation(pt, q, pq, Some(raw), Some(iq));
+            assert_eq!(
+                dec,
+                ExtrusionHealthDecision::Healthy,
+                "live healthy PETG trace must not derate or pause at pt={pt}: {dec:?}"
+            );
+        }
+        assert!(mon.layer_squeeze_adapted);
+        assert_eq!(mon.clog_streak, 0);
+        assert!(!mon.derated_this_print);
+        assert!(!mon.tripped_this_print);
+
+        // Even if sample #1 hits dead-center of the old 1.70..2.20x dead zone (2.01x, steady Q)
+        // with low healthy torque (-0.33 A), it must adapt cleanly instead of locking out adaptation.
+        let mut mon_dz = ExtrusionHealthMonitor::new(ExtrusionHealthConfig::default());
+        mon_dz.seed_from_stage1(&s1, Some((0.014, 20.0, -0.324)));
+        mon_dz.on_print_state(true);
+        let rest = -3_172_688.0;
+        assert_eq!(
+            mon_dz.evaluate_observation(10.0, 14.13, 14.13, Some(rest + 86_801.0), Some(-0.333)),
+            ExtrusionHealthDecision::Healthy
+        );
+        assert!(mon_dz.layer_squeeze_adapted);
+        assert_eq!(mon_dz.clog_streak, 0);
+        assert_eq!(
+            mon_dz.evaluate_observation(12.0, 16.68, 16.68, Some(rest + 125_213.0), Some(-0.404)),
+            ExtrusionHealthDecision::Healthy
+        );
+        assert_eq!(mon_dz.clog_streak, 0);
+
+        // Post-adaptation low-torque fan/tare spike (`|iq| = 0.41 A < 0.58 A`, `rf = 3.0x`) warns
+        // without false-pausing, whereas a genuine high-torque clog (`|iq| = 0.72 A`) pauses cleanly.
+        mon_dz.layer_squeeze_adapt_remaining = 0;
+        let f_adapt = mon_dz.force_k_counts * 12.24;
+        let _ = mon_dz.evaluate_observation(20.0, 12.24, 12.24, Some(rest + 3.0 * f_adapt), Some(-0.41));
+        let _ = mon_dz.evaluate_observation(22.0, 12.24, 12.24, Some(rest + 3.0 * f_adapt), Some(-0.41));
+        let d_low_iq =
+            mon_dz.evaluate_observation(24.0, 12.24, 12.24, Some(rest + 3.0 * f_adapt), Some(-0.41));
+        assert!(
+            matches!(d_low_iq, ExtrusionHealthDecision::Warning(_)),
+            "low-torque 0.41A force spike must warn instead of pausing: {d_low_iq:?}"
+        );
+        assert!(!mon_dz.tripped_this_print);
+
+        let d_real_jam =
+            mon_dz.evaluate_observation(26.0, 12.24, 12.24, Some(rest + 3.0 * f_adapt), Some(-0.72));
+        assert!(
+            matches!(
+                d_real_jam,
+                ExtrusionHealthDecision::PausePrint {
+                    fault: ExtrusionFaultKind::PartialClog,
+                    ..
+                }
+            ),
+            "genuine high-torque 0.72A clog must pause: {d_real_jam:?}"
         );
     }
 
