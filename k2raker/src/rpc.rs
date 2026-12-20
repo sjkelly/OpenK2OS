@@ -190,7 +190,7 @@ pub struct AppRouter {
     pub update_mgr: UpdateManagerStub,
     pub announcements: Arc<AnnouncementsStub>,
     pub access: Arc<AccessManager>,
-    pub mdns: Option<MdnsResponder>,
+    pub mdns: std::sync::Mutex<Option<MdnsResponder>>,
     pub ui_ipc: std::sync::Mutex<Option<UiIpcServer>>,
 }
 
@@ -415,7 +415,7 @@ impl AppRouter {
             update_mgr,
             announcements,
             access,
-            mdns,
+            mdns: std::sync::Mutex::new(mdns),
             ui_ipc: std::sync::Mutex::new(None),
         });
 
@@ -444,7 +444,7 @@ impl AppRouter {
         if let Some(srv) = self.ui_ipc.lock().unwrap().take() {
             srv.stop();
         }
-        if let Some(ref m) = self.mdns {
+        if let Some(m) = self.mdns.lock().unwrap().take() {
             m.stop();
         }
         self.proc_stats.stop();
@@ -452,6 +452,22 @@ impl AppRouter {
         self.files.stop();
         self.klippy.stop();
         self.history.on_server_exit();
+    }
+
+    /// Update the printer's hostname (persisting `/etc/hostname` + live kernel hostname)
+    /// and restart mDNS advertisement under `<hostname>.local` if active.
+    pub fn set_hostname(&self, raw: &str) -> RpcResult<String> {
+        let host = self.machine.set_hostname(raw)?;
+        let mut guard = self.mdns.lock().unwrap();
+        if let Some(prev) = guard.take() {
+            prev.stop();
+            *guard = Some(MdnsResponder::start(
+                Some(host.as_str()),
+                self.config.server.port,
+                None,
+            ));
+        }
+        Ok(host)
     }
 
     pub fn is_ip_trusted(&self, ip: IpAddr) -> bool {
@@ -1482,7 +1498,7 @@ impl WsRouterProxy {
             update_mgr: self.update_mgr.clone(),
             announcements: Arc::clone(&self.announcements),
             access: Arc::clone(&self.access),
-            mdns: None,
+            mdns: std::sync::Mutex::new(None),
             ui_ipc: std::sync::Mutex::new(None),
         }
     }

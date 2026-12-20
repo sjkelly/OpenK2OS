@@ -15,11 +15,16 @@ pub const DEFAULT_HELIX_SETTINGS_PATH: &str =
     "/mnt/UDISK/printer_data_mainline/config/helixscreen/settings.json";
 
 pub const SPOOL_MATERIALS: &[(&str, u16, u32)] = &[
-    ("PLA", 220, 0xff38_bdf8),
-    ("PETG", 240, 0xfff5_9e0b),
-    ("ABS", 260, 0xffef_4444),
-    ("TPU", 220, 0xffa8_55f7),
+    ("PLA", 220, 0xff0a_84ff),
+    ("PETG", 240, 0xffff_9f0a),
+    ("ABS", 260, 0xffff_453a),
+    ("ASA", 260, 0xfff9_7316),
+    ("TPU", 220, 0xffbf_5af2),
+    ("PA", 280, 0xff30_d158),
+    ("PC", 280, 0xff94_a3b8),
 ];
+
+pub const NOZZLE_SIZES_MM: &[f32] = &[0.2, 0.4, 0.6, 0.8];
 
 pub fn spool_material_spec(name: &str) -> (&'static str, u16, u32) {
     let up = name.trim().to_ascii_uppercase();
@@ -242,6 +247,26 @@ mod tests {
         assert_eq!(policy.dim_after_ms, 60_000);
         assert_eq!(policy.sleep_after_ms, 240_000);
         assert!(!policy.sleep_while_printing);
+
+        // Corrupt k2screen JSON falls back to HelixScreen migration
+        fs::write(&k2_path, "{ not valid json").unwrap();
+        let recovered = ScreenSettings::load_or_migrate(&k2_path, &hx_path);
+        assert_eq!(recovered.dim_sec, 60);
+
+        // Rotation clamping & all 7 polymer specs
+        for (raw, exp) in [(0, 0), (90, 90), (180, 180), (270, 270), (45, 270)] {
+            let s = ScreenSettings {
+                rotation_deg: raw,
+                ..ScreenSettings::default()
+            }
+            .clamped();
+            assert_eq!(s.rotation_deg, exp);
+        }
+        for (name, temp, _) in SPOOL_MATERIALS {
+            assert_eq!(spool_material_spec(&name.to_ascii_lowercase()).0, *name);
+            assert_eq!(spool_material_spec(name).1, *temp);
+        }
+        assert_eq!(NOZZLE_SIZES_MM, &[0.2, 0.4, 0.6, 0.8]);
 
         let _ = fs::remove_dir_all(&tmp);
     }

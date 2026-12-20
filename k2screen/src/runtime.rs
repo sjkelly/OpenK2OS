@@ -386,13 +386,7 @@ where
         if self.policy.state() == BacklightState::Sleeping {
             return 0;
         }
-        let active_activity = matches!(
-            self.app.snap.print_state,
-            k2raker::ui_ipc::PrintState::Printing | k2raker::ui_ipc::PrintState::Paused
-        ) || self.app.snap.extruder_target > 0.5
-            || self.app.snap.bed_target > 0.5
-            || self.app.snap.chamber_target > 0.5
-            || matches!(self.app.screen, Screen::Control | Screen::Hardware);
+        let active_activity = self.app.is_busy() || matches!(self.app.screen, Screen::Filament);
         if self.policy.state() == BacklightState::Awake && active_activity {
             4
         } else {
@@ -1008,7 +1002,13 @@ mod tests {
         assert_eq!(s2.policy.state(), BacklightState::Awake);
         assert_eq!(s2.current_sub_hz, 1);
         assert_eq!(s2.rendered_frames, frames0);
-        s2.input.push_tap(45, 155); // Tap "Temps" nav button
+        let files_r = s2
+            .app
+            .hit_map
+            .find_rect(|a| matches!(a, crate::ui::UiAction::OpenScreen(Screen::Files)))
+            .unwrap();
+        let (fx, fy) = files_r.center();
+        s2.input.push_tap(fx, fy);
         s2.step(2750);
         assert!(s2.rendered_frames > frames0);
 
@@ -1116,8 +1116,8 @@ mod tests {
             s.step(*clock);
         };
 
-        // Hardware -> Load Spool with empty sensor -> readable long error banner
-        tap_rt(&mut sess, &|a| matches!(a, crate::ui::UiAction::OpenScreen(Screen::Hardware)), &mut now);
+        // Filament -> Load Spool with empty sensor -> readable long error banner
+        tap_rt(&mut sess, &|a| matches!(a, crate::ui::UiAction::OpenScreen(Screen::Filament)), &mut now);
         tap_rt(
             &mut sess,
             &|a| matches!(a, crate::ui::UiAction::LoadFilament { slot: Some(s) } if s == "E"),

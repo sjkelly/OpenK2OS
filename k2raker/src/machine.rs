@@ -694,7 +694,7 @@ pub struct MachineManager {
     static_cpu_info: Value,
     static_distribution: Value,
     static_sd_info: Value,
-    hostname_str: String,
+    hostname_str: Mutex<String>,
     printer_model_str: String,
     extra_allowed_services: Vec<String>,
     inner: Mutex<MachineInner>,
@@ -753,7 +753,7 @@ impl MachineManager {
             static_cpu_info,
             static_distribution,
             static_sd_info,
-            hostname_str,
+            hostname_str: Mutex::new(hostname_str),
             printer_model_str,
             extra_allowed_services,
             inner: Mutex::new(MachineInner {
@@ -965,8 +965,47 @@ impl MachineManager {
             .unwrap_or_default()
     }
 
-    pub fn hostname(&self) -> &str {
-        &self.hostname_str
+    pub fn hostname(&self) -> String {
+        self.hostname_str
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| "k2plus".to_string())
+    }
+
+    /// Validate and persist a new RFC 1123 host label (without `.local`), updating
+    /// `/etc/hostname` (persisted via K2OS `/overlay/k2os/upper/hostname`) and kernel hostname.
+    pub fn set_hostname(&self, raw: &str) -> RpcResult<String> {
+        let host = validate_hostname(raw).map_err(RpcError::bad_request)?;
+        if let Some(sdir) = self.effective_shim_dir() {
+            let _ = fs::create_dir_all(&sdir);
+            let _ = fs::write(sdir.join("hostname"), format!("{host}\n"));
+            let log_path = sdir.join("actions.log");
+            if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&log_path) {
+                let _ = writeln!(f, "set_hostname {host}");
+            }
+            if let Ok(mut g) = self.hostname_str.lock() {
+                *g = host.clone();
+            }
+            return Ok(host);
+        }
+
+        let payload = format!("{host}\n");
+        let tmp = Path::new("/etc/.hostname.tmp");
+        let write_res = fs::write(tmp, payload.as_bytes())
+            .and_then(|()| fs::rename(tmp, "/etc/hostname"))
+            .or_else(|_| fs::write("/etc/hostname", payload.as_bytes()));
+        if let Err(e) = write_res {
+            return Err(RpcError::internal(format!(
+                "Failed to write /etc/hostname: {e}"
+            )));
+        }
+        unsafe {
+            let _ = libc::sethostname(host.as_ptr() as *const libc::c_char, host.len());
+        }
+        if let Ok(mut g) = self.hostname_str.lock() {
+            *g = host.clone();
+        }
+        Ok(host)
     }
 
     pub fn printer_model(&self) -> &str {
@@ -1326,6 +1365,27 @@ impl MachineManager {
     pub fn peripherals_canbus(&self) -> Value {
         json!({ "can_uuids": [] })
     }
+}
+
+/// Validate and normalize an RFC 1123 host label (stripping optional `.local` suffix).
+pub fn validate_hostname(raw: &str) -> Result<String, String> {
+    let mut s = raw.trim().to_ascii_lowercase();
+    if let Some(stripped) = s.strip_suffix(".local") {
+        s = stripped.trim_end_matches('.').to_string();
+    }
+    if s.is_empty() || s.len() > 63 {
+        return Err("Hostname must be 1–63 characters".to_string());
+    }
+    if s.starts_with('-') || s.ends_with('-') {
+        return Err("Hostname cannot start or end with '-'".to_string());
+    }
+    if !s
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return Err("Hostname may only contain a–z, 0–9, and '-'".to_string());
+    }
+    Ok(s)
 }
 
 fn read_local_hostname() -> String {
@@ -2289,5 +2349,39 @@ Serial\t\t: 0000000000000000
         let stats = sampler.get_proc_stats();
         let arr = stats["moonraker_stats"].as_array().unwrap();
         assert_eq!(arr.len(), PROC_STATS_HISTORY_CAP);
+    }
+
+    #[test]
+    fn test_validate_and_set_hostname_in_shim_mode() {
+        assert_eq!(validate_hostname("K2Plus-Lab.local").unwrap(), "k2plus-lab");
+        assert_eq!(validate_hostname("  printer01 ").unwrap(), "printer01");
+        assert!(validate_hostname("").is_err());
+        assert!(validate_hostname("-bad").is_err());
+        assert!(validate_hostname("bad-").is_err());
+        assert!(validate_hostname("bad_name").is_err());
+        assert!(validate_hostname(&"a".repeat(64)).is_err());
+
+        let tmp = std::env::temp_dir().join(format!(
+            "k2raker-host-test-{}-{}",
+            std::process::id(),
+            crate::unix_now_f64().to_bits()
+        ));
+        let shim_dir = tmp.join("shim");
+        fs::create_dir_all(&shim_dir).unwrap();
+        let opts = MachineOptions {
+            data_path: tmp.clone(),
+            shim_state_dir: Some(shim_dir.clone()),
+            spawn_watcher: false,
+            ..MachineOptions::default()
+        };
+        let mgr = MachineManager::with_options(opts, Arc::new(|_, _| {}));
+        assert_eq!(mgr.set_hostname("Workshop-K2.local").unwrap(), "workshop-k2");
+        assert_eq!(mgr.hostname(), "workshop-k2");
+        assert_eq!(
+            fs::read_to_string(shim_dir.join("hostname")).unwrap().trim(),
+            "workshop-k2"
+        );
+        assert!(mgr.set_hostname("bad host!").is_err());
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

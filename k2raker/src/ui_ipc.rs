@@ -558,6 +558,12 @@ pub struct UiSnapshot {
     pub mem_used_kb: u32,
     pub mem_total_kb: u32,
     pub services: Vec<ServiceStatusInfo>,
+    #[serde(default = "default_nozzle_diameter")]
+    pub nozzle_diameter: f32,
+}
+
+fn default_nozzle_diameter() -> f32 {
+    0.4
 }
 
 impl Default for UiSnapshot {
@@ -612,6 +618,7 @@ impl Default for UiSnapshot {
             mem_used_kb: 0,
             mem_total_kb: 0,
             services: Vec::new(),
+            nozzle_diameter: 0.4,
         }
     }
 }
@@ -678,6 +685,7 @@ impl UiSnapshot {
         w.write_u32(self.mem_used_kb);
         w.write_u32(self.mem_total_kb);
         w.write_vec(&self.services, |w, svc| svc.encode(w));
+        w.write_f32(self.nozzle_diameter);
     }
 
     fn decode(r: &mut BinReader<'_>) -> io::Result<Self> {
@@ -731,6 +739,11 @@ impl UiSnapshot {
             mem_used_kb: r.read_u32()?,
             mem_total_kb: r.read_u32()?,
             services: r.read_vec(ServiceStatusInfo::decode)?,
+            nozzle_diameter: if r.remaining() >= 4 {
+                r.read_f32()?
+            } else {
+                0.4
+            },
         })
     }
 }
@@ -895,6 +908,12 @@ pub enum UiCommand {
     },
     FirmwareRestart,
     KlipperRestart,
+    SetNozzleDiameter {
+        diameter_mm: f32,
+    },
+    SetHostname {
+        hostname: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -979,6 +998,14 @@ impl UiCommandEnvelope {
             }
             UiCommand::FirmwareRestart => w.write_u8(17),
             UiCommand::KlipperRestart => w.write_u8(18),
+            UiCommand::SetNozzleDiameter { diameter_mm } => {
+                w.write_u8(19);
+                w.write_f32(*diameter_mm);
+            }
+            UiCommand::SetHostname { hostname } => {
+                w.write_u8(20);
+                w.write_str(hostname);
+            }
         }
         w.into_vec()
     }
@@ -1038,6 +1065,12 @@ impl UiCommandEnvelope {
             },
             17 => UiCommand::FirmwareRestart,
             18 => UiCommand::KlipperRestart,
+            19 => UiCommand::SetNozzleDiameter {
+                diameter_mm: r.read_f32()?,
+            },
+            20 => UiCommand::SetHostname {
+                hostname: r.read_str()?,
+            },
             other => {
                 return Err(io::Error::new(
                     ErrorKind::InvalidData,
@@ -1661,6 +1694,7 @@ fn handle_ui_client(
 pub struct AppRouterUiBackend {
     router: Weak<AppRouter>,
     cached_query_objects: Mutex<Option<(String, SubscriptionMap)>>,
+    cached_nozzle_diameter: Mutex<Option<(String, f32)>>,
 }
 
 impl AppRouterUiBackend {
@@ -1668,7 +1702,52 @@ impl AppRouterUiBackend {
         Self {
             router,
             cached_query_objects: Mutex::new(None),
+            cached_nozzle_diameter: Mutex::new(None),
         }
+    }
+
+    fn resolve_nozzle_diameter(&self, router: &AppRouter, klippy_state_str: &str) -> f32 {
+        if let Ok(guard) = self.cached_nozzle_diameter.lock() {
+            if let Some((ref st, d)) = *guard {
+                if st == klippy_state_str && d > 0.05 {
+                    return d;
+                }
+            }
+        }
+        let mut found: Option<f32> = None;
+        if router.klippy.is_connected() && klippy_state_str == "ready" {
+            let mut q = SubscriptionMap::default();
+            q.insert("configfile".to_string(), Some(vec!["settings".to_string()]));
+            if let Ok(resp) = router.klippy.objects_query(q) {
+                if let Some(d) = resp
+                    .pointer("/status/configfile/settings/extruder/nozzle_diameter")
+                    .and_then(Value::as_f64)
+                {
+                    if d.is_finite() && d > 0.05 {
+                        found = Some(d as f32);
+                    }
+                }
+            }
+        }
+        if found.is_none() {
+            let ov_path = router.data_path.join("config").join("printer-overrides.cfg");
+            if let Ok(raw) = fs::read_to_string(&ov_path) {
+                if let Some(val) = parse_ini_override(&raw, "extruder", "nozzle_diameter") {
+                    if let Ok(d) = val.parse::<f32>() {
+                        if d.is_finite() && d > 0.05 {
+                            found = Some(d);
+                        }
+                    }
+                }
+            }
+        }
+        let result = found.unwrap_or(0.4);
+        if klippy_state_str == "ready" || found.is_some() {
+            if let Ok(mut guard) = self.cached_nozzle_diameter.lock() {
+                *guard = Some((klippy_state_str.to_string(), result));
+            }
+        }
+        result
     }
 
     fn build_query_map(&self, router: &AppRouter, klippy_state_str: &str) -> SubscriptionMap {
@@ -1765,12 +1844,13 @@ impl UiIpcBackend for AppRouterUiBackend {
             router.klippy.cached_status_snapshot()
         };
 
+        let nozzle_diameter = self.resolve_nozzle_diameter(&router, &kstate_str);
         let mut snap = UiSnapshot {
             seq,
             timestamp_s: unix_now_f64(),
             klippy_state: kstate_str,
             klippy_state_message: kmsg,
-            hostname: router.machine.hostname().to_string(),
+            hostname: router.machine.hostname(),
             printer_model: router.machine.printer_model().to_string(),
             ip_addresses,
             cpu_temp_c,
@@ -1780,6 +1860,7 @@ impl UiIpcBackend for AppRouterUiBackend {
                 .into_iter()
                 .map(|(name, active)| ServiceStatusInfo { name, active })
                 .collect(),
+            nozzle_diameter,
             ..UiSnapshot::default()
         };
 
@@ -2101,6 +2182,65 @@ impl UiIpcBackend for AppRouterUiBackend {
                 },
                 Err(e) => map_err(e),
             },
+            UiCommand::SetNozzleDiameter { diameter_mm } => {
+                if !diameter_mm.is_finite() || !(0.15..=1.2).contains(&diameter_mm) {
+                    return UiReply::Err {
+                        code: 400,
+                        message: "Nozzle size must be between 0.2 and 1.2 mm".to_string(),
+                    };
+                }
+                let snap_now = self.snapshot(0);
+                if matches!(
+                    snap_now.print_state,
+                    PrintState::Printing | PrintState::Paused
+                ) {
+                    return UiReply::Err {
+                        code: 409,
+                        message: "Finish or cancel the active print before changing nozzle size"
+                            .to_string(),
+                    };
+                }
+                let snapped = (diameter_mm * 100.0).round() / 100.0;
+                let cfg_dir = router.data_path.join("config");
+                if let Err(e) = fs::create_dir_all(&cfg_dir) {
+                    return UiReply::Err {
+                        code: 500,
+                        message: format!("Failed preparing config dir: {e}"),
+                    };
+                }
+                let ov_path = cfg_dir.join("printer-overrides.cfg");
+                let existing = fs::read_to_string(&ov_path).unwrap_or_default();
+                let updated = upsert_ini_override(
+                    &existing,
+                    "extruder",
+                    "nozzle_diameter",
+                    &format!("{snapped:.3}"),
+                );
+                let tmp_path = cfg_dir.join("printer-overrides.cfg.tmp");
+                let write_res = fs::write(&tmp_path, updated.as_bytes())
+                    .and_then(|()| fs::rename(&tmp_path, &ov_path));
+                if let Err(e) = write_res {
+                    return UiReply::Err {
+                        code: 500,
+                        message: format!("Failed saving printer-overrides.cfg: {e}"),
+                    };
+                }
+                if let Ok(mut guard) = self.cached_nozzle_diameter.lock() {
+                    *guard = Some((snap_now.klippy_state, snapped));
+                }
+                if router.klippy.is_connected() {
+                    let _ = router.klippy.restart();
+                }
+                UiReply::Ok {
+                    message: format!("Nozzle set to {snapped:.1} mm"),
+                }
+            }
+            UiCommand::SetHostname { hostname } => match router.set_hostname(&hostname) {
+                Ok(h) => UiReply::Ok {
+                    message: format!("Hostname set to {h}.local"),
+                },
+                Err(e) => map_err(e),
+            },
         }
     }
 }
@@ -2306,6 +2446,83 @@ fn build_ui_file_list(router: &AppRouter, root: &str) -> UiReply {
         out.push(entry);
     }
     UiReply::Files(out)
+}
+
+/// Read a single `(section, key)` value from an INI/Klipper `.cfg` file (ignoring comments).
+pub fn parse_ini_override(text: &str, want_sec: &str, want_key: &str) -> Option<String> {
+    let mut cur_sec = String::new();
+    let mut found = None;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() >= 3 {
+            cur_sec = trimmed[1..trimmed.len() - 1].trim().to_string();
+            continue;
+        }
+        if cur_sec.eq_ignore_ascii_case(want_sec) {
+            if let Some((k, v)) = trimmed.split_once(':').or_else(|| trimmed.split_once('=')) {
+                if k.trim().eq_ignore_ascii_case(want_key) {
+                    let clean = v.split('#').next().unwrap_or(v).trim();
+                    found = Some(clean.to_string());
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Update or insert `(section, key, value)` inside a `printer-overrides.cfg` file while
+/// preserving all user comments, blank lines, and unrelated sections verbatim.
+pub fn upsert_ini_override(existing: &str, want_sec: &str, want_key: &str, want_val: &str) -> String {
+    let mut lines: Vec<String> = existing.lines().map(String::from).collect();
+    let mut cur_sec = String::new();
+    let mut sec_last_content: Option<usize> = None;
+    let mut replaced = false;
+
+    for (idx, line) in lines.iter_mut().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() >= 3 {
+            cur_sec = trimmed[1..trimmed.len() - 1].trim().to_string();
+            if cur_sec.eq_ignore_ascii_case(want_sec) {
+                sec_last_content = Some(idx);
+            }
+            continue;
+        }
+        if cur_sec.eq_ignore_ascii_case(want_sec) {
+            if !trimmed.is_empty() {
+                sec_last_content = Some(idx);
+            }
+            if !trimmed.starts_with('#') && !trimmed.starts_with(';') {
+                if let Some((k, _)) = trimmed.split_once(':').or_else(|| trimmed.split_once('=')) {
+                    if k.trim().eq_ignore_ascii_case(want_key) {
+                        *line = format!("{want_key}: {want_val}");
+                        replaced = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if !replaced {
+        let entry = format!("{want_key}: {want_val}");
+        if let Some(after) = sec_last_content {
+            lines.insert(after + 1, entry);
+        } else {
+            if !lines.is_empty() && !lines.last().unwrap().trim().is_empty() {
+                lines.push(String::new());
+            }
+            lines.push(format!("[{want_sec}]"));
+            lines.push(entry);
+        }
+    }
+    let mut out = lines.join("\n");
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out
 }
 
 fn find_disk_thumbnail_fallback(gc_root: &Path, file_rel_path: &str) -> String {
@@ -2697,6 +2914,7 @@ mod tests {
                 name: "klipper".to_string(),
                 active: true,
             }],
+            nozzle_diameter: 0.4,
         };
 
         let decoded = UiSnapshot::from_bytes(&snap.to_bytes()).unwrap();
@@ -3913,6 +4131,102 @@ mod tests {
             .unwrap()
             .iter()
             .any(|e| e["message"].as_str().unwrap_or("").contains("Material mismatch notice")));
+
+        router.shutdown();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn ui_ipc_set_nozzle_diameter_and_set_hostname_roundtrip() {
+        // Wire codec roundtrip for new commands & UiSnapshot.nozzle_diameter
+        for cmd in [
+            UiCommand::SetNozzleDiameter { diameter_mm: 0.6 },
+            UiCommand::SetHostname {
+                hostname: "k2-studio".to_string(),
+            },
+        ] {
+            let env = UiCommandEnvelope {
+                req_id: 77,
+                cmd: cmd.clone(),
+            };
+            let dec = UiCommandEnvelope::from_bytes(&env.to_bytes()).unwrap();
+            assert_eq!(dec, env);
+        }
+
+        let mut snap = UiSnapshot::default();
+        snap.nozzle_diameter = 0.8;
+        let dec_snap = UiSnapshot::from_bytes(&snap.to_bytes()).unwrap();
+        assert!((dec_snap.nozzle_diameter - 0.8).abs() < 1e-4);
+
+        // INI upsert preserves comments and updates existing section cleanly
+        let initial = "# User config\n[k2_cfs]\ncfs_fitted: False\n";
+        let added = upsert_ini_override(initial, "extruder", "nozzle_diameter", "0.600");
+        assert!(added.contains("# User config"));
+        assert!(added.contains("cfs_fitted: False"));
+        assert_eq!(
+            parse_ini_override(&added, "extruder", "nozzle_diameter").as_deref(),
+            Some("0.600")
+        );
+        let replaced = upsert_ini_override(&added, "extruder", "nozzle_diameter", "0.800");
+        assert_eq!(
+            parse_ini_override(&replaced, "extruder", "nozzle_diameter").as_deref(),
+            Some("0.800")
+        );
+        assert_eq!(replaced.matches("nozzle_diameter:").count(), 1);
+
+        // End-to-end AppRouterUiBackend SetNozzleDiameter + SetHostname
+        let tmp = std::env::temp_dir().join(format!(
+            "k2raker-ui-cfg-test-{}-{}",
+            std::process::id(),
+            unix_now_f64().to_bits()
+        ));
+        let cfg_dir = tmp.join("config");
+        let shim_dir = tmp.join("shim");
+        fs::create_dir_all(&cfg_dir).unwrap();
+        fs::create_dir_all(&shim_dir).unwrap();
+        fs::write(cfg_dir.join("printer-overrides.cfg"), initial).unwrap();
+
+        let mut opts = crate::rpc::AppOptions::for_test(
+            tmp.clone(),
+            crate::config::MoonrakerConfig::default(),
+        );
+        opts.shim_state_dir = Some(shim_dir.clone());
+        let router = AppRouter::new(opts).unwrap();
+        let backend = AppRouterUiBackend::new(Arc::downgrade(&router));
+
+        // Initial snapshot defaults to 0.4mm
+        assert!((backend.snapshot(1).nozzle_diameter - 0.4).abs() < 1e-4);
+
+        // Invalid nozzle diameter rejected
+        assert!(matches!(
+            backend.handle_command(UiCommand::SetNozzleDiameter { diameter_mm: 5.0 }),
+            UiReply::Err { code: 400, .. }
+        ));
+
+        // Valid nozzle diameter persists atomically into printer-overrides.cfg and updates snapshot
+        let ok_noz = backend.handle_command(UiCommand::SetNozzleDiameter { diameter_mm: 0.6 });
+        assert!(matches!(ok_noz, UiReply::Ok { ref message } if message.contains("0.6 mm")));
+        let disk = fs::read_to_string(cfg_dir.join("printer-overrides.cfg")).unwrap();
+        assert_eq!(
+            parse_ini_override(&disk, "extruder", "nozzle_diameter").as_deref(),
+            Some("0.600")
+        );
+        assert!((backend.snapshot(2).nozzle_diameter - 0.6).abs() < 1e-4);
+
+        // SetHostname updates MachineManager + shim hostname + snapshot
+        assert!(matches!(
+            backend.handle_command(UiCommand::SetHostname {
+                hostname: "-invalid".to_string(),
+            }),
+            UiReply::Err { .. }
+        ));
+        let ok_host = backend.handle_command(UiCommand::SetHostname {
+            hostname: "K2-Workbench.local".to_string(),
+        });
+        assert!(
+            matches!(ok_host, UiReply::Ok { ref message } if message.contains("k2-workbench.local"))
+        );
+        assert_eq!(backend.snapshot(3).hostname, "k2-workbench");
 
         router.shutdown();
         let _ = fs::remove_dir_all(&tmp);

@@ -307,6 +307,20 @@ mod tests {
         assert_eq!(fs::read_to_string(dir.join("brightness")).unwrap().trim(), "51");
         assert_eq!(bl.get_brightness_pct().unwrap(), 20);
 
+        // Zero brightness writes raw 0
+        bl.set_brightness_pct(0).unwrap();
+        assert_eq!(fs::read_to_string(dir.join("brightness")).unwrap().trim(), "0");
+
+        // Invalid sysfs file returns InvalidData error
+        fs::write(dir.join("brightness"), "not-a-number\n").unwrap();
+        assert!(bl.probe().is_err());
+        fs::write(dir.join("brightness"), "51\n").unwrap();
+
+        // Missing directory probe returns NotFound
+        let missing = SysfsBacklight::new(dir.join("missing"), 20);
+        assert!(missing.probe().is_err());
+        let _ = SysfsBacklight::default_k2();
+
         // Power off sets bl_power=4 & brightness=0
         bl.set_power(false).unwrap();
         assert_eq!(fs::read_to_string(dir.join("bl_power")).unwrap().trim(), "4");
@@ -348,5 +362,23 @@ mod tests {
 
         // Next touch immediately passes through
         assert!(!pol.on_touch(401_100, &mut bl).unwrap());
+
+        // Dimmed state touch wakes immediately with absorption & SimBacklight probe/get work
+        assert_eq!(pol.tick(522_000, false, &mut bl).unwrap(), BacklightState::Dimmed);
+        assert_eq!(bl.get_brightness_pct().unwrap(), 20);
+        assert!(pol.on_touch(523_000, &mut bl).unwrap());
+        assert_eq!(pol.state(), BacklightState::Awake);
+        assert_eq!(bl.get_brightness_pct().unwrap(), 80);
+
+        // Explicit sleep_now & SimBacklight zero/probe
+        pol.sleep_now(&mut bl).unwrap();
+        assert_eq!(pol.state(), BacklightState::Sleeping);
+        let p = bl.probe().unwrap();
+        assert_eq!(p.bl_power, 4);
+        assert_eq!(p.brightness_pct, 0);
+        bl.set_brightness_pct(0).unwrap();
+        assert_eq!(bl.brightness_pct, 0);
+        let def_pol = BacklightPolicy::default();
+        assert_eq!(def_pol.state(), BacklightState::Awake);
     }
 }

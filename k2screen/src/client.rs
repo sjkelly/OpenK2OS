@@ -323,12 +323,12 @@ impl SimUiClient {
             hostname: "k2plus-sim".to_string(),
             printer_model: "Creality K2 Plus (Simulated)".to_string(),
             ip_addresses: vec!["192.168.1.146".to_string()],
-            extruder_temp: 24.5,
+            extruder_temp: 24.2,
             extruder_target: 0.0,
             bed_temp: 23.0,
             bed_target: 0.0,
             has_chamber_heater: true,
-            chamber_temp: 23.5,
+            chamber_temp: 23.2,
             chamber_target: 0.0,
             part_fan: 0.0,
             aux_fan: 0.0,
@@ -522,6 +522,12 @@ impl SimUiClient {
             }
         }
         s
+    }
+
+    /// Mark `self.snap` as modified so the next `poll_snapshot()` delivers it to `UiApp`.
+    pub fn mark_snapshot_dirty(&mut self) {
+        self.snap.seq = self.snap.seq.wrapping_add(1);
+        self.pending_snapshot = true;
     }
 
     pub fn advance_time(&mut self, dt_s: f32) {
@@ -900,10 +906,22 @@ impl SimUiClient {
                         } else {
                             "Silent mode OFF".to_string()
                         };
+                    } else if up.starts_with("POWER_SAVE") {
+                        self.snap.extruder_target = 0.0;
+                        self.snap.bed_target = 0.0;
+                        self.snap.chamber_target = 0.0;
+                        self.snap.part_fan = 0.0;
+                        self.snap.aux_fan = 0.0;
+                        self.snap.exhaust_fan = 0.0;
+                        self.snap.chamber_led = 0.0;
+                        self.snap.homed_axes.clear();
+                        self.snap.display_message = "Power save active".to_string();
                     } else if up.starts_with("NOZZLE_CLEAR") {
-                        self.snap.display_message = "Nozzle cleaned".to_string();
+                        self.snap.display_message = "Scrubbing the nozzle on the strip".to_string();
                     } else if up.starts_with("BED_MESH_CALIBRATE") {
-                        self.snap.display_message = "Bed mesh calibrated".to_string();
+                        self.snap.display_message = "Bed mesh".to_string();
+                    } else if up.starts_with("INPUTSHAPER") || up.starts_with("SHAPER_CALIBRATE") {
+                        self.snap.display_message = "Calibrating input shaper".to_string();
                     } else if up.starts_with("SAVE_CONFIG") {
                         self.snap.display_message = "Configuration saved".to_string();
                     }
@@ -927,6 +945,43 @@ impl SimUiClient {
                 self.snap.klippy_state_message = "Printer is ready".to_string();
                 UiReply::Ok {
                     message: "restarted".to_string(),
+                }
+            }
+            UiCommand::SetNozzleDiameter { diameter_mm } => {
+                if !diameter_mm.is_finite() || !(0.15..=1.2).contains(&diameter_mm) {
+                    return UiReply::Err {
+                        code: 400,
+                        message: "Nozzle size must be between 0.2 and 1.2 mm".to_string(),
+                    };
+                }
+                if matches!(
+                    self.snap.print_state,
+                    PrintState::Printing | PrintState::Paused
+                ) {
+                    return UiReply::Err {
+                        code: 409,
+                        message: "Finish or cancel the active print before changing nozzle size"
+                            .to_string(),
+                    };
+                }
+                let snapped = (diameter_mm * 100.0).round() / 100.0;
+                self.snap.nozzle_diameter = snapped;
+                UiReply::Ok {
+                    message: format!("Nozzle set to {snapped:.1} mm"),
+                }
+            }
+            UiCommand::SetHostname { hostname } => {
+                match k2raker::machine::validate_hostname(&hostname) {
+                    Ok(h) => {
+                        self.snap.hostname = h.clone();
+                        UiReply::Ok {
+                            message: format!("Hostname set to {h}.local"),
+                        }
+                    }
+                    Err(e) => UiReply::Err {
+                        code: 400,
+                        message: e,
+                    },
                 }
             }
         }
@@ -1279,6 +1334,82 @@ mod tests {
             })
             .unwrap(),
             UiReply::Err { ref message, .. } if message.contains("UNLOAD_FILAMENT SLOT=E")
+        ));
+    }
+
+    #[test]
+    fn sim_ui_client_nozzle_hostname_power_save_and_maintenance_commands() {
+        let mut sim = SimUiClient::new();
+        assert!((sim.snap.nozzle_diameter - 0.4).abs() < 0.01);
+
+        // Valid nozzle change
+        assert!(matches!(
+            sim.send_command(UiCommand::SetNozzleDiameter { diameter_mm: 0.6 }).unwrap(),
+            UiReply::Ok { .. }
+        ));
+        assert!((sim.snap.nozzle_diameter - 0.6).abs() < 0.01);
+
+        // Out-of-range nozzle rejected
+        assert!(matches!(
+            sim.send_command(UiCommand::SetNozzleDiameter { diameter_mm: 2.5 }).unwrap(),
+            UiReply::Err { .. }
+        ));
+
+        // Valid & invalid hostname
+        assert!(matches!(
+            sim.send_command(UiCommand::SetHostname {
+                hostname: "Studio-K2".into()
+            })
+            .unwrap(),
+            UiReply::Ok { .. }
+        ));
+        assert_eq!(sim.snap.hostname, "studio-k2");
+        assert!(matches!(
+            sim.send_command(UiCommand::SetHostname {
+                hostname: "-bad_host!".into()
+            })
+            .unwrap(),
+            UiReply::Err { .. }
+        ));
+
+        // Power Save cools heaters, disables steppers, turns off chamber LED
+        sim.snap.extruder_target = 210.0;
+        sim.snap.bed_target = 60.0;
+        sim.snap.homed_axes = "xyz".into();
+        sim.snap.chamber_led = 1.0;
+        assert!(matches!(
+            sim.send_command(UiCommand::RunGcode {
+                script: "POWER_SAVE".into()
+            })
+            .unwrap(),
+            UiReply::Ok { .. }
+        ));
+        assert_eq!(sim.snap.extruder_target, 0.0);
+        assert_eq!(sim.snap.bed_target, 0.0);
+        assert!(sim.snap.homed_axes.is_empty());
+        assert_eq!(sim.snap.chamber_led, 0.0);
+
+        // Input Shaper & mark_snapshot_dirty
+        assert!(matches!(
+            sim.send_command(UiCommand::RunGcode {
+                script: "INPUTSHAPER".into()
+            })
+            .unwrap(),
+            UiReply::Ok { .. }
+        ));
+        let _ = sim.poll_snapshot().unwrap();
+        assert!(sim.poll_snapshot().unwrap().is_none());
+        sim.mark_snapshot_dirty();
+        assert!(sim.poll_snapshot().unwrap().is_some());
+
+        // Nozzle change blocked during active print
+        sim.send_command(UiCommand::PrintStart {
+            filename: "3DBenchy_PLA_34m.gcode".into(),
+        })
+        .unwrap();
+        assert!(matches!(
+            sim.send_command(UiCommand::SetNozzleDiameter { diameter_mm: 0.8 }).unwrap(),
+            UiReply::Err { .. }
         ));
     }
 }

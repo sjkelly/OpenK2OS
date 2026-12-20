@@ -611,7 +611,31 @@ mod tests {
         assert!(sim.connect("Workshop5G", Some("wrong")).is_err());
         sim.connect("Lab24G", Some("lab-secret")).unwrap();
         assert_eq!(sim.status().unwrap().ssid, "Lab24G");
-        sim.disconnect().unwrap();
+        // Open network needs no password; unknown network fails
+        sim.connect("GuestOpen", None).unwrap();
+        assert_eq!(sim.status().unwrap().ssid, "GuestOpen");
+        assert!(sim.connect("NoSuchSsid", None).is_err());
+        // Secured network without entry in expected_passwords requires >= 8 chars
+        sim.available.push(WifiNetwork {
+            ssid: "CustomWPA".into(),
+            bssid: "aa:bb:cc:dd:ee:99".into(),
+            freq_mhz: 2437,
+            rssi_dbm: -62,
+            signal_bars: rssi_to_bars(-62),
+            flags: "[WPA2-PSK]".into(),
+            is_secured: true,
+        });
+        assert!(sim.connect("CustomWPA", Some("short")).is_err());
+        sim.connect("CustomWPA", Some("longenough123")).unwrap();
+        assert_eq!(sim.status().unwrap().ssid, "CustomWPA");
+        sim.forget(0).unwrap();
         assert_eq!(sim.status().unwrap().state, "DISCONNECTED");
+
+        // Verify rssi_to_bars thresholds across full dBm range
+        assert_eq!(rssi_to_bars(-45), 4);
+        assert_eq!(rssi_to_bars(-62), 3);
+        assert_eq!(rssi_to_bars(-72), 2);
+        assert_eq!(rssi_to_bars(-82), 1);
+        assert_eq!(rssi_to_bars(-95), 0);
     }
 }

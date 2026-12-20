@@ -11,10 +11,11 @@ use std::ptr;
 use serde::{Deserialize, Serialize};
 use zune_jpeg::JpegDecoder;
 
-use crate::font_atlas::{FontFace, ATLAS_DATA, FACE_LG, FACE_MD, FACE_SM, FACE_XL};
+use crate::font_atlas::{FontFace, ATLAS_DATA, FACE_LG, FACE_MD, FACE_SM, FACE_XL, FACE_XS};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FontSize {
+    Xs,
     Sm,
     Md,
     Lg,
@@ -35,6 +36,7 @@ impl FontSize {
     #[inline]
     pub fn face(self) -> &'static FontFace {
         match self {
+            Self::Xs => &FACE_XS,
             Self::Sm => &FACE_SM,
             Self::Md => &FACE_MD,
             Self::Lg => &FACE_LG,
@@ -1153,19 +1155,54 @@ impl Canvas {
         Self::measure_text_sized(text, FontSize::from_scale(scale.max(1)))
     }
 
+    /// Measure string advance width in 1/16 px (Q12.4) using proportional kerning or
+    /// OpenType `tnum` tabular digits.
+    pub fn measure_text_q4(text: &str, size: FontSize, tabular_digits: bool) -> u32 {
+        if text.is_empty() {
+            return 0;
+        }
+        let face = size.face();
+        let fallback = face.glyph('?');
+        let mut pen_q4: i32 = 0;
+        let mut prev_cp: Option<u16> = None;
+        let mut prev_digit = false;
+        for ch in text.chars() {
+            let Some(g) = face.glyph_mode(ch, tabular_digits).or(fallback) else {
+                continue;
+            };
+            let is_digit = ch.is_ascii_digit();
+            if let Some(prev) = prev_cp {
+                if !(tabular_digits && (prev_digit || is_digit)) {
+                    pen_q4 += i32::from(face.kern_q4(prev, g.codepoint));
+                }
+            }
+            pen_q4 += i32::from(g.adv_q4);
+            prev_cp = Some(g.codepoint);
+            prev_digit = is_digit;
+        }
+        pen_q4.max(0) as u32
+    }
+
     pub fn measure_text_sized(text: &str, size: FontSize) -> (u32, u32) {
         if text.is_empty() {
             return (0, 0);
         }
-        let face = size.face();
-        let fallback = face.glyph('?');
-        let mut w = 0u32;
-        for ch in text.chars() {
-            if let Some(g) = face.glyph(ch).or(fallback) {
-                w += u32::from(g.advance);
-            }
+        let w = (Self::measure_text_q4(text, size, false) + 15) >> 4;
+        (w, u32::from(size.face().line_height))
+    }
+
+    pub fn measure_text_tabular_sized(text: &str, size: FontSize) -> (u32, u32) {
+        if text.is_empty() {
+            return (0, 0);
         }
-        (w, u32::from(face.line_height))
+        let w = (Self::measure_text_q4(text, size, true) + 15) >> 4;
+        (w, u32::from(size.face().line_height))
+    }
+
+    /// Returns `true` if `text` exceeds `rect.w` (minus standard 4px ellipsis padding) at `size`.
+    pub fn would_truncate_sized(rect: Rect, size: FontSize, text: &str) -> bool {
+        let max_w = (rect.w - 4).max(0) as u32;
+        Self::measure_text_sized(text, size).0 > max_w
     }
 
     pub fn draw_text(&mut self, x: i32, y: i32, scale: u32, argb: u32, text: &str) {
@@ -1173,26 +1210,59 @@ impl Canvas {
     }
 
     pub fn draw_text_sized(&mut self, x: i32, y: i32, size: FontSize, argb: u32, text: &str) {
+        let baseline_y = y + i32::from(size.face().ascent);
+        self.draw_text_at_baseline(x, baseline_y, size, argb, text, false);
+    }
+
+    pub fn draw_text_tabular_sized(
+        &mut self,
+        x: i32,
+        y: i32,
+        size: FontSize,
+        argb: u32,
+        text: &str,
+    ) {
+        let baseline_y = y + i32::from(size.face().ascent);
+        self.draw_text_at_baseline(x, baseline_y, size, argb, text, true);
+    }
+
+    fn draw_text_at_baseline(
+        &mut self,
+        x: i32,
+        baseline_y: i32,
+        size: FontSize,
+        argb: u32,
+        text: &str,
+        tabular_digits: bool,
+    ) {
         let a_base = (argb >> 24) & 0xff;
         if a_base == 0 || text.is_empty() {
             return;
         }
         let face = size.face();
         let fallback = face.glyph('?');
-        let baseline_y = y + i32::from(face.ascent);
         let stride = self.width as usize;
         let cw = self.width as i32;
         let ch_lim = self.height as i32;
-        let mut pen_x = x;
+        let mut pen_q4: i32 = x << 4;
+        let mut prev_cp: Option<u16> = None;
+        let mut prev_digit = false;
 
         for ch in text.chars() {
-            let Some(g) = face.glyph(ch).or(fallback) else {
+            let Some(g) = face.glyph_mode(ch, tabular_digits).or(fallback) else {
                 continue;
             };
+            let is_digit = ch.is_ascii_digit();
+            if let Some(prev) = prev_cp {
+                if !(tabular_digits && (prev_digit || is_digit)) {
+                    pen_q4 += i32::from(face.kern_q4(prev, g.codepoint));
+                }
+            }
+            let pen_px = (pen_q4 + 8) >> 4;
             let gw = i32::from(g.width);
             let gh = i32::from(g.height);
             if gw > 0 && gh > 0 {
-                let gx0 = pen_x + i32::from(g.x_off);
+                let gx0 = pen_px + i32::from(g.x_off);
                 let gy0 = baseline_y + i32::from(g.y_off);
                 let gx1 = gx0 + gw;
                 let gy1 = gy0 + gh;
@@ -1231,7 +1301,9 @@ impl Canvas {
                     }
                 }
             }
-            pen_x += i32::from(g.advance);
+            pen_q4 += i32::from(g.adv_q4);
+            prev_cp = Some(g.codepoint);
+            prev_digit = is_digit;
         }
     }
 
@@ -1255,7 +1327,19 @@ impl Canvas {
         text: &str,
     ) {
         let padded = Rect::new(rect.x + 2, rect.y, (rect.w - 4).max(0), rect.h);
-        self.draw_text_clipped_sized(padded, size, argb, align, text);
+        self.draw_text_clipped_mode(padded, size, argb, align, text, false);
+    }
+
+    pub fn draw_text_tabular_ellipsis_sized(
+        &mut self,
+        rect: Rect,
+        size: FontSize,
+        argb: u32,
+        align: TextAlign,
+        text: &str,
+    ) {
+        let padded = Rect::new(rect.x + 2, rect.y, (rect.w - 4).max(0), rect.h);
+        self.draw_text_clipped_mode(padded, size, argb, align, text, true);
     }
 
     /// Aspect-preserving bilinear scale and center of `src` inside `dst`.
@@ -1339,6 +1423,18 @@ impl Canvas {
         align: TextAlign,
         text: &str,
     ) {
+        self.draw_text_clipped_mode(rect, size, argb, align, text, false);
+    }
+
+    fn draw_text_clipped_mode(
+        &mut self,
+        rect: Rect,
+        size: FontSize,
+        argb: u32,
+        align: TextAlign,
+        text: &str,
+        tabular_digits: bool,
+    ) {
         if rect.is_empty() || text.is_empty() {
             return;
         }
@@ -1346,17 +1442,19 @@ impl Canvas {
         if max_w == 0 {
             return;
         }
-        let line_h = i32::from(size.face().line_height);
-        let (full_w, _) = Self::measure_text_sized(text, size);
+        let face = size.face();
+        let measure_w = |s: &str| (Self::measure_text_q4(s, size, tabular_digits) + 15) >> 4;
+        let full_w = measure_w(text);
         let display: String = if full_w <= max_w {
             text.to_string()
         } else {
-            let (ell_w, _) = Self::measure_text_sized("...", size);
+            let ell = "…";
+            let ell_w = measure_w(ell);
             if ell_w > max_w {
                 let mut dots = String::new();
                 for _ in 0..3 {
                     dots.push('.');
-                    if Self::measure_text_sized(&dots, size).0 > max_w {
+                    if measure_w(&dots) > max_w {
                         dots.pop();
                         break;
                     }
@@ -1367,26 +1465,30 @@ impl Canvas {
                 let mut prefix = String::new();
                 for ch in text.chars() {
                     prefix.push(ch);
-                    if Self::measure_text_sized(&prefix, size).0 > budget {
+                    if measure_w(&prefix) > budget {
                         prefix.pop();
                         break;
                     }
                 }
-                prefix.push_str("...");
+                while prefix.ends_with(' ') {
+                    prefix.pop();
+                }
+                prefix.push('…');
                 prefix
             }
         };
         if display.is_empty() {
             return;
         }
-        let (tw, _) = Self::measure_text_sized(&display, size);
+        let tw = measure_w(&display);
         let x = match align {
             TextAlign::Left => rect.x,
             TextAlign::Center => rect.x + (rect.w - tw as i32) / 2,
             TextAlign::Right => rect.x + rect.w - tw as i32,
         };
-        let y = rect.y + (rect.h - line_h) / 2;
-        self.draw_text_sized(x, y, size, argb, &display);
+        // Optical vertical centering using face cap_height (keeps buttons/badges dead-center)
+        let baseline_y = rect.y + (rect.h + i32::from(face.cap_height)) / 2;
+        self.draw_text_at_baseline(x, baseline_y, size, argb, &display, tabular_digits);
     }
 
     pub fn draw_text_wrapped(
@@ -1495,12 +1597,15 @@ impl Canvas {
         }
         if truncated {
             if let Some(last) = lines.last_mut() {
-                let (ell_w, _) = Self::measure_text_sized("...", size);
+                let (ell_w, _) = Self::measure_text_sized("…", size);
                 let budget = inner_w.saturating_sub(ell_w);
                 while !last.is_empty() && Self::measure_text_sized(last, size).0 > budget {
                     last.pop();
                 }
-                last.push_str("...");
+                while last.ends_with(' ') {
+                    last.pop();
+                }
+                last.push('…');
             }
         }
 
@@ -1561,7 +1666,8 @@ impl Canvas {
             self.fill_rounded_rect(Rect::new(rx as i32, ry as i32, rw as i32, rh as i32), 8, bg);
         }
 
-        self.draw_text_sized(start_x as i32, start_y as i32, size, fg_argb, text);
+        let baseline_y = (center_y as i32) + i32::from(size.face().cap_height) / 2;
+        self.draw_text_at_baseline(start_x as i32, baseline_y, size, fg_argb, text, false);
     }
 
     /// Encode this logical `Canvas` as an 8-bit RGBA PNG byte buffer.
@@ -2007,108 +2113,6 @@ pub fn lz4_decompress_block(src: &[u8], expected_len: usize) -> Result<Vec<u8>, 
     Ok(dst)
 }
 
-/// Compact 8×16 bitmap font for printable ASCII `0x20..=0x7E` (rows top-to-bottom, MSB left).
-pub fn glyph_8x16(ch: u8) -> [u8; 16] {
-    match ch {
-        b' ' => [0; 16],
-        b'!' => [0, 0, 0x18, 0x3c, 0x3c, 0x3c, 0x18, 0x18, 0x18, 0, 0x18, 0x18, 0, 0, 0, 0],
-        b'"' => [0, 0, 0x66, 0x66, 0x66, 0x24, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-        b'#' => [0, 0, 0x6c, 0x6c, 0xfe, 0x6c, 0x6c, 0x6c, 0xfe, 0x6c, 0x6c, 0, 0, 0, 0, 0],
-        b'$' => [0, 0x18, 0x18, 0x7c, 0xc6, 0xc0, 0x7c, 0x06, 0x06, 0xc6, 0x7c, 0x18, 0x18, 0, 0, 0],
-        b'%' => [0, 0, 0x62, 0x64, 0x08, 0x10, 0x20, 0x4c, 0x8c, 0, 0, 0, 0, 0, 0, 0],
-        b'&' => [0, 0, 0x38, 0x6c, 0x6c, 0x38, 0x76, 0xdc, 0xcc, 0xcc, 0xcc, 0x76, 0, 0, 0, 0],
-        b'\'' => [0, 0, 0x18, 0x18, 0x18, 0x30, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-        b'(' => [0, 0, 0x0c, 0x18, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x18, 0x0c, 0, 0, 0, 0],
-        b')' => [0, 0, 0x30, 0x18, 0x0c, 0x0c, 0x0c, 0x0c, 0x0c, 0x0c, 0x18, 0x30, 0, 0, 0, 0],
-        b'*' => [0, 0, 0, 0x66, 0x3c, 0xff, 0x3c, 0x66, 0, 0, 0, 0, 0, 0, 0, 0],
-        b'+' => [0, 0, 0, 0x18, 0x18, 0x18, 0x7e, 0x18, 0x18, 0x18, 0, 0, 0, 0, 0, 0],
-        b',' => [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x18, 0x18, 0x30, 0, 0],
-        b'-' => [0, 0, 0, 0, 0, 0, 0, 0x7e, 0, 0, 0, 0, 0, 0, 0, 0],
-        b'.' => [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x18, 0x18, 0, 0, 0],
-        b'/' => [0, 0, 0x06, 0x0c, 0x0c, 0x18, 0x18, 0x30, 0x30, 0x60, 0x60, 0xc0, 0, 0, 0, 0],
-        b'0' => [0, 0, 0x7c, 0xc6, 0xce, 0xd6, 0xd6, 0xe6, 0xc6, 0xc6, 0x7c, 0, 0, 0, 0, 0],
-        b'1' => [0, 0, 0x18, 0x38, 0x78, 0x18, 0x18, 0x18, 0x18, 0x18, 0x7e, 0, 0, 0, 0, 0],
-        b'2' => [0, 0, 0x7c, 0xc6, 0x06, 0x0c, 0x18, 0x30, 0x60, 0xc6, 0xfe, 0, 0, 0, 0, 0],
-        b'3' => [0, 0, 0x7c, 0xc6, 0x06, 0x06, 0x3c, 0x06, 0x06, 0xc6, 0x7c, 0, 0, 0, 0, 0],
-        b'4' => [0, 0, 0x0c, 0x1c, 0x3c, 0x6c, 0xcc, 0xfe, 0x0c, 0x0c, 0x1e, 0, 0, 0, 0, 0],
-        b'5' => [0, 0, 0xfe, 0xc0, 0xc0, 0xfc, 0x06, 0x06, 0x06, 0xc6, 0x7c, 0, 0, 0, 0, 0],
-        b'6' => [0, 0, 0x38, 0x60, 0xc0, 0xc0, 0xfc, 0xc6, 0xc6, 0xc6, 0x7c, 0, 0, 0, 0, 0],
-        b'7' => [0, 0, 0xfe, 0xc6, 0x06, 0x0c, 0x18, 0x30, 0x30, 0x30, 0x30, 0, 0, 0, 0, 0],
-        b'8' => [0, 0, 0x7c, 0xc6, 0xc6, 0xc6, 0x7c, 0xc6, 0xc6, 0xc6, 0x7c, 0, 0, 0, 0, 0],
-        b'9' => [0, 0, 0x7c, 0xc6, 0xc6, 0xc6, 0x7e, 0x06, 0x06, 0x0c, 0x78, 0, 0, 0, 0, 0],
-        b':' => [0, 0, 0, 0, 0, 0x18, 0x18, 0, 0, 0, 0x18, 0x18, 0, 0, 0, 0],
-        b';' => [0, 0, 0, 0, 0, 0x18, 0x18, 0, 0, 0, 0x18, 0x18, 0x30, 0, 0, 0],
-        b'<' => [0, 0, 0, 0x06, 0x0c, 0x18, 0x30, 0x60, 0x30, 0x18, 0x0c, 0x06, 0, 0, 0, 0],
-        b'=' => [0, 0, 0, 0, 0, 0x7e, 0, 0, 0x7e, 0, 0, 0, 0, 0, 0, 0],
-        b'>' => [0, 0, 0, 0x60, 0x30, 0x18, 0x0c, 0x06, 0x0c, 0x18, 0x30, 0x60, 0, 0, 0, 0],
-        b'?' => [0, 0, 0x7c, 0xc6, 0xc6, 0x0c, 0x18, 0x18, 0x18, 0, 0x18, 0x18, 0, 0, 0, 0],
-        b'@' => [0, 0, 0x7c, 0xc6, 0xde, 0xde, 0xde, 0xdc, 0xc0, 0xc2, 0x7c, 0, 0, 0, 0, 0],
-        b'A' => [0, 0, 0x38, 0x6c, 0xc6, 0xc6, 0xfe, 0xc6, 0xc6, 0xc6, 0xc6, 0, 0, 0, 0, 0],
-        b'B' => [0, 0, 0xfc, 0x66, 0x66, 0x66, 0x7c, 0x66, 0x66, 0x66, 0xfc, 0, 0, 0, 0, 0],
-        b'C' => [0, 0, 0x3c, 0x66, 0xc2, 0xc0, 0xc0, 0xc0, 0xc2, 0x66, 0x3c, 0, 0, 0, 0, 0],
-        b'D' => [0, 0, 0xf8, 0x6c, 0x66, 0x66, 0x66, 0x66, 0x66, 0x6c, 0xf8, 0, 0, 0, 0, 0],
-        b'E' => [0, 0, 0xfe, 0x62, 0x60, 0x64, 0x7c, 0x64, 0x60, 0x62, 0xfe, 0, 0, 0, 0, 0],
-        b'F' => [0, 0, 0xfe, 0x62, 0x60, 0x64, 0x7c, 0x64, 0x60, 0x60, 0xf0, 0, 0, 0, 0, 0],
-        b'G' => [0, 0, 0x3c, 0x66, 0xc2, 0xc0, 0xc0, 0xde, 0xc6, 0x66, 0x3a, 0, 0, 0, 0, 0],
-        b'H' => [0, 0, 0xc6, 0xc6, 0xc6, 0xc6, 0xfe, 0xc6, 0xc6, 0xc6, 0xc6, 0, 0, 0, 0, 0],
-        b'I' => [0, 0, 0x3c, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x3c, 0, 0, 0, 0, 0],
-        b'J' => [0, 0, 0x1e, 0x0c, 0x0c, 0x0c, 0x0c, 0x0c, 0xcc, 0xcc, 0x78, 0, 0, 0, 0, 0],
-        b'K' => [0, 0, 0xe6, 0x66, 0x6c, 0x78, 0x70, 0x78, 0x6c, 0x66, 0xe6, 0, 0, 0, 0, 0],
-        b'L' => [0, 0, 0xf0, 0x60, 0x60, 0x60, 0x60, 0x60, 0x62, 0x66, 0xfe, 0, 0, 0, 0, 0],
-        b'M' => [0, 0, 0xc6, 0xee, 0xfe, 0xfe, 0xd6, 0xc6, 0xc6, 0xc6, 0xc6, 0, 0, 0, 0, 0],
-        b'N' => [0, 0, 0xc6, 0xe6, 0xf6, 0xfe, 0xde, 0xce, 0xc6, 0xc6, 0xc6, 0, 0, 0, 0, 0],
-        b'O' => [0, 0, 0x7c, 0xc6, 0xc6, 0xc6, 0xc6, 0xc6, 0xc6, 0xc6, 0x7c, 0, 0, 0, 0, 0],
-        b'P' => [0, 0, 0xfc, 0x66, 0x66, 0x66, 0x7c, 0x60, 0x60, 0x60, 0xf0, 0, 0, 0, 0, 0],
-        b'Q' => [0, 0, 0x7c, 0xc6, 0xc6, 0xc6, 0xc6, 0xc6, 0xd6, 0xde, 0x7c, 0x0e, 0, 0, 0, 0],
-        b'R' => [0, 0, 0xfc, 0x66, 0x66, 0x66, 0x7c, 0x6c, 0x66, 0x66, 0xe6, 0, 0, 0, 0, 0],
-        b'S' => [0, 0, 0x7c, 0xc6, 0xc6, 0x60, 0x38, 0x0c, 0xc6, 0xc6, 0x7c, 0, 0, 0, 0, 0],
-        b'T' => [0, 0, 0x7e, 0x5a, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x3c, 0, 0, 0, 0, 0],
-        b'U' => [0, 0, 0xc6, 0xc6, 0xc6, 0xc6, 0xc6, 0xc6, 0xc6, 0xc6, 0x7c, 0, 0, 0, 0, 0],
-        b'V' => [0, 0, 0xc6, 0xc6, 0xc6, 0xc6, 0xc6, 0xc6, 0x6c, 0x38, 0x10, 0, 0, 0, 0, 0],
-        b'W' => [0, 0, 0xc6, 0xc6, 0xc6, 0xc6, 0xd6, 0xd6, 0xfe, 0xee, 0xc6, 0, 0, 0, 0, 0],
-        b'X' => [0, 0, 0xc6, 0xc6, 0x6c, 0x38, 0x38, 0x38, 0x6c, 0xc6, 0xc6, 0, 0, 0, 0, 0],
-        b'Y' => [0, 0, 0x66, 0x66, 0x66, 0x66, 0x3c, 0x18, 0x18, 0x18, 0x3c, 0, 0, 0, 0, 0],
-        b'Z' => [0, 0, 0xfe, 0xc6, 0x8c, 0x18, 0x30, 0x60, 0xc2, 0xc6, 0xfe, 0, 0, 0, 0, 0],
-        b'[' => [0, 0, 0x3c, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x3c, 0, 0, 0, 0, 0],
-        b'\\' => [0, 0, 0xc0, 0x60, 0x60, 0x30, 0x30, 0x18, 0x18, 0x0c, 0x0c, 0x06, 0, 0, 0, 0],
-        b']' => [0, 0, 0x3c, 0x0c, 0x0c, 0x0c, 0x0c, 0x0c, 0x0c, 0x0c, 0x3c, 0, 0, 0, 0, 0],
-        b'^' => [0, 0x10, 0x38, 0x6c, 0xc6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-        b'_' => [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0, 0],
-        b'`' => [0, 0x30, 0x18, 0x0c, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-        b'a' => [0, 0, 0, 0, 0, 0x78, 0x0c, 0x7c, 0xcc, 0xcc, 0x76, 0, 0, 0, 0, 0],
-        b'b' => [0, 0, 0xe0, 0x60, 0x60, 0x7c, 0x66, 0x66, 0x66, 0x66, 0xdc, 0, 0, 0, 0, 0],
-        b'c' => [0, 0, 0, 0, 0, 0x7c, 0xc6, 0xc0, 0xc0, 0xc6, 0x7c, 0, 0, 0, 0, 0],
-        b'd' => [0, 0, 0x1c, 0x0c, 0x0c, 0x7c, 0xcc, 0xcc, 0xcc, 0xcc, 0x76, 0, 0, 0, 0, 0],
-        b'e' => [0, 0, 0, 0, 0, 0x7c, 0xc6, 0xfe, 0xc0, 0xc6, 0x7c, 0, 0, 0, 0, 0],
-        b'f' => [0, 0, 0x38, 0x6c, 0x60, 0xf8, 0x60, 0x60, 0x60, 0x60, 0xf0, 0, 0, 0, 0, 0],
-        b'g' => [0, 0, 0, 0, 0, 0x76, 0xcc, 0xcc, 0xcc, 0x7c, 0x0c, 0xcc, 0x78, 0, 0, 0],
-        b'h' => [0, 0, 0xe0, 0x60, 0x60, 0x6c, 0x76, 0x66, 0x66, 0x66, 0xe6, 0, 0, 0, 0, 0],
-        b'i' => [0, 0, 0x18, 0x18, 0, 0x38, 0x18, 0x18, 0x18, 0x18, 0x3c, 0, 0, 0, 0, 0],
-        b'j' => [0, 0, 0x0c, 0x0c, 0, 0x1c, 0x0c, 0x0c, 0x0c, 0x0c, 0xcc, 0xcc, 0x78, 0, 0, 0],
-        b'k' => [0, 0, 0xe0, 0x60, 0x60, 0x66, 0x6c, 0x78, 0x6c, 0x66, 0xe6, 0, 0, 0, 0, 0],
-        b'l' => [0, 0, 0x38, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x3c, 0, 0, 0, 0, 0],
-        b'm' => [0, 0, 0, 0, 0, 0xec, 0xfe, 0xd6, 0xd6, 0xd6, 0xc6, 0, 0, 0, 0, 0],
-        b'n' => [0, 0, 0, 0, 0, 0xdc, 0x66, 0x66, 0x66, 0x66, 0x66, 0, 0, 0, 0, 0],
-        b'o' => [0, 0, 0, 0, 0, 0x7c, 0xc6, 0xc6, 0xc6, 0xc6, 0x7c, 0, 0, 0, 0, 0],
-        b'p' => [0, 0, 0, 0, 0, 0xdc, 0x66, 0x66, 0x66, 0x7c, 0x60, 0x60, 0xf0, 0, 0, 0],
-        b'q' => [0, 0, 0, 0, 0, 0x76, 0xcc, 0xcc, 0xcc, 0x7c, 0x0c, 0x0c, 0x1e, 0, 0, 0],
-        b'r' => [0, 0, 0, 0, 0, 0xdc, 0x76, 0x66, 0x60, 0x60, 0xf0, 0, 0, 0, 0, 0],
-        b's' => [0, 0, 0, 0, 0, 0x7c, 0xc6, 0x70, 0x1c, 0xc6, 0x7c, 0, 0, 0, 0, 0],
-        b't' => [0, 0, 0x10, 0x30, 0x30, 0xfc, 0x30, 0x30, 0x30, 0x36, 0x1c, 0, 0, 0, 0, 0],
-        b'u' => [0, 0, 0, 0, 0, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0x76, 0, 0, 0, 0, 0],
-        b'v' => [0, 0, 0, 0, 0, 0xc6, 0xc6, 0xc6, 0xc6, 0x6c, 0x38, 0, 0, 0, 0, 0],
-        b'w' => [0, 0, 0, 0, 0, 0xc6, 0xc6, 0xd6, 0xd6, 0xfe, 0x6c, 0, 0, 0, 0, 0],
-        b'x' => [0, 0, 0, 0, 0, 0xc6, 0x6c, 0x38, 0x38, 0x6c, 0xc6, 0, 0, 0, 0, 0],
-        b'y' => [0, 0, 0, 0, 0, 0xc6, 0xc6, 0xc6, 0xc6, 0x7e, 0x06, 0x0c, 0x78, 0, 0, 0],
-        b'z' => [0, 0, 0, 0, 0, 0xfe, 0x8c, 0x18, 0x30, 0x62, 0xfe, 0, 0, 0, 0, 0],
-        b'{' => [0, 0, 0x1c, 0x30, 0x30, 0x30, 0x60, 0x30, 0x30, 0x30, 0x1c, 0, 0, 0, 0, 0],
-        b'|' => [0, 0, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0, 0, 0, 0],
-        b'}' => [0, 0, 0x70, 0x18, 0x18, 0x18, 0x0c, 0x18, 0x18, 0x18, 0x70, 0, 0, 0, 0, 0],
-        b'~' => [0, 0, 0x76, 0xdc, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-        _ => [0, 0, 0x7e, 0x81, 0x81, 0x81, 0x81, 0x81, 0x81, 0x81, 0x7e, 0, 0, 0, 0, 0],
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2476,27 +2480,76 @@ mod tests {
         wrap_c.draw_text_wrapped(Rect::new(0, 0, 0, 0), 1, 0xffff_ffff, TextAlign::Left, 2, "x");
 
         // Anti-aliased Inter 4.1 font atlas invariants:
-        // tabular numerals at every optical size, proportional letter widths, degree & fallback lookup
-        for sz in [FontSize::Sm, FontSize::Md, FontSize::Lg, FontSize::Xl] {
-            let w_ones = Canvas::measure_text_sized("1111", sz).0;
-            let w_eights = Canvas::measure_text_sized("8888", sz).0;
-            assert_eq!(w_ones, w_eights, "tabular digits must share advance for {sz:?}");
+        // proportional digits by default, authentic `tnum` tabular numerals when requested,
+        // active pairwise kerning, optical cap_height, and UI glyph coverage.
+        for sz in [FontSize::Xs, FontSize::Sm, FontSize::Md, FontSize::Lg, FontSize::Xl] {
+            let prop_ones = Canvas::measure_text_sized("1111", sz).0;
+            let prop_eights = Canvas::measure_text_sized("8888", sz).0;
+            assert!(
+                prop_ones < prop_eights,
+                "proportional digits must not pad '1' to '8' width for {sz:?}"
+            );
+            let tnum_ones = Canvas::measure_text_tabular_sized("1111", sz).0;
+            let tnum_eights = Canvas::measure_text_tabular_sized("8888", sz).0;
+            assert_eq!(
+                tnum_ones, tnum_eights,
+                "tabular digits must share advance for {sz:?}"
+            );
             assert!(
                 Canvas::measure_text_sized("iii", sz).0 < Canvas::measure_text_sized("WWW", sz).0
             );
-            assert!(sz.face().glyph('°').is_some());
-            assert!(sz.face().glyph('·').is_some());
+            // Pairwise kerning tightens AV and .1 compared to unkerned sum
+            let av_q4 = Canvas::measure_text_q4("AV", sz, false);
+            let a_q4 = Canvas::measure_text_q4("A", sz, false);
+            let v_q4 = Canvas::measure_text_q4("V", sz, false);
+            assert!(av_q4 < a_q4 + v_q4, "AV must kern tighter for {sz:?}");
+            let dot1_q4 = Canvas::measure_text_q4(".1", sz, false);
+            let dot_q4 = Canvas::measure_text_q4(".", sz, false);
+            let one_q4 = Canvas::measure_text_q4("1", sz, false);
+            assert!(dot1_q4 < dot_q4 + one_q4, ".1 must kern tighter for {sz:?}");
+
+            assert!(sz.face().cap_height > 0 && sz.face().cap_height <= sz.face().ascent);
+            for ch in ['°', '·', '…', '›', '←', '→', '✓'] {
+                assert!(sz.face().glyph(ch).is_some(), "missing glyph {ch:?} in {sz:?}");
+            }
             assert!(sz.face().glyph('\u{1F600}').is_none());
         }
         assert_eq!(Canvas::measure_text_sized("", FontSize::Md), (0, 0));
-        assert!(glyph_8x16(b'A').iter().any(|&r| r != 0));
+        assert_eq!(Canvas::measure_text_tabular_sized("", FontSize::Md), (0, 0));
+        assert!(Canvas::would_truncate_sized(Rect::new(0, 0, 30, 24), FontSize::Md, "Calibration"));
+        assert!(!Canvas::would_truncate_sized(Rect::new(0, 0, 120, 24), FontSize::Md, "Ready"));
         assert_ne!(
-            Canvas::new_filled(40, 24, 0xff00_0000).pixels,
+            Canvas::new_filled(60, 24, 0xff00_0000).pixels,
             {
-                let mut tmp_c = Canvas::new_filled(40, 24, 0xff00_0000);
-                tmp_c.draw_text_sized(2, 2, FontSize::Sm, 0xffff_ffff, "18.0°C ±");
+                let mut tmp_c = Canvas::new_filled(60, 24, 0xff00_0000);
+                tmp_c.draw_text_tabular_sized(2, 2, FontSize::Sm, 0xffff_ffff, "220.0°C");
                 tmp_c.pixels
             }
+        );
+        // Verify optical vertical centering places 'H' pixels symmetrically inside rect
+        let mut center_c = Canvas::new_filled(40, 32, 0xff00_0000);
+        center_c.draw_text_ellipsis_sized(
+            Rect::new(0, 0, 40, 32),
+            FontSize::Md,
+            0xffff_ffff,
+            TextAlign::Center,
+            "H",
+        );
+        let mut min_y = 32i32;
+        let mut max_y = -1i32;
+        for py in 0..32i32 {
+            for px in 0..40i32 {
+                if center_c.get_pixel(px, py) != Some(0xff00_0000) {
+                    min_y = min_y.min(py);
+                    max_y = max_y.max(py);
+                }
+            }
+        }
+        let top_pad = min_y;
+        let bot_pad = 31 - max_y;
+        assert!(
+            (top_pad - bot_pad).abs() <= 1,
+            "optical vertical centering off: top_pad={top_pad}, bot_pad={bot_pad}"
         );
     }
 }

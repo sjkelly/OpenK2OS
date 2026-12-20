@@ -1196,9 +1196,11 @@ gcode:
             .get_or_load(&sess.app.files[0].thumb_rel_path, 64, 64)
             .is_some());
 
-        // 2. Control -> Load with empty filament sensor -> live Jinja2 action_raise_error guidance toast!
-        tap_live(&mut sess, &mut now_ms, "nav_control", &|a| matches!(a, UiAction::OpenScreen(Screen::Control)));
-        tap_live(&mut sess, &mut now_ms, "ctl_load_err", &|a| matches!(a, UiAction::LoadFilament { slot: None }));
+        // 2. Filament -> Load with empty filament sensor -> live Jinja2 action_raise_error guidance toast!
+        tap_live(&mut sess, &mut now_ms, "nav_filament", &|a| matches!(a, UiAction::OpenScreen(Screen::Filament)));
+        tap_live(&mut sess, &mut now_ms, "fil_load_err", &|a| {
+            matches!(a, UiAction::LoadFilament { slot: Some(s) } if s == "E")
+        });
         wait_until(&mut sess, &mut now_ms, &|s| {
             s.app
                 .toast
@@ -1214,35 +1216,38 @@ gcode:
             .klippy
             .gcode_script("SET_GCODE_VARIABLE MACRO=_TEST_FIL VARIABLE=present VALUE=1")
             .unwrap();
-        tap_live(&mut sess, &mut now_ms, "ctl_load_ok", &|a| matches!(a, UiAction::LoadFilament { slot: None }));
+        tap_live(&mut sess, &mut now_ms, "fil_load_ok", &|a| {
+            matches!(a, UiAction::LoadFilament { slot: Some(s) } if s == "E")
+        });
         wait_until(&mut sess, &mut now_ms, &|s| {
             s.app.snap.display_message == "Loading the external spool"
         });
 
         // 4. Unload -> sets M117 "Unloading the external spool" pushed via UDS!
-        tap_live(&mut sess, &mut now_ms, "ctl_unload", &|a| matches!(a, UiAction::UnloadFilament));
+        tap_live(&mut sess, &mut now_ms, "fil_unload", &|a| matches!(a, UiAction::UnloadFilament));
         wait_until(&mut sess, &mut now_ms, &|s| {
             s.app.snap.display_message == "Unloading the external spool"
         });
 
-        // 5. Files -> SelectFile -> Skip Bed Mesh -> Start Print (PrintEdited) -> Complete with 0 CPU1 JSON rebuilds!
+        // 5. Files -> SelectFile -> Start Print (trusting automatic calibrations) -> Complete with 0 CPU1 JSON rebuilds!
         tap_live(&mut sess, &mut now_ms, "nav_files_1", &|a| matches!(a, UiAction::OpenScreen(Screen::Files)));
         tap_live(&mut sess, &mut now_ms, "select_file_1", &|a| matches!(a, UiAction::SelectFile(0)));
-        tap_live(&mut sess, &mut now_ms, "toggle_mesh", &|a| matches!(a, UiAction::TogglePreviewFlag(0)));
         let rebuilds_before = klippy_handle.cpu1_json_rebuild_count().unwrap();
-        tap_live(&mut sess, &mut now_ms, "start_edited", &|a| matches!(a, UiAction::StartPreviewPrint(0)));
+        tap_live(&mut sess, &mut now_ms, "start_direct", &|a| matches!(a, UiAction::StartPreviewPrint(0)));
         assert_eq!(sess.app.screen, Screen::Home);
         wait_until(&mut sess, &mut now_ms, &|s| {
             s.app.snap.print_state == k2raker::ui_ipc::PrintState::Complete
                 && s.app.snap.display_message == "E2E Print Done"
         });
         let rebuilds_after = klippy_handle.cpu1_json_rebuild_count().unwrap();
+        // At most 2 slow rebuilds: 1 for SDCARD_PRINT_FILE launch + 1 for SET_GCODE_VARIABLE inside
+        // BED_MESH_CALIBRATE, with ZERO rebuilds across all 400 streaming G1 moves.
         assert!(
-            rebuilds_after <= rebuilds_before + 1,
+            rebuilds_after <= rebuilds_before + 2,
             "CPU1 performed {} unexpected JSON rebuilds during touchscreen-started print (before={rebuilds_before} after={rebuilds_after})",
             rebuilds_after.saturating_sub(rebuilds_before)
         );
-        let q_mesh_skipped = router
+        let q_mesh = router
             .klippy
             .objects_query_json(&Map::from_iter([(
                 "gcode_macro BED_MESH_CALIBRATE".to_string(),
@@ -1250,27 +1255,14 @@ gcode:
             )]))
             .unwrap();
         assert_eq!(
-            q_mesh_skipped["status"]["gcode_macro BED_MESH_CALIBRATE"]["count"],
-            0,
-            "Skip Bed Mesh toggle must comment out BED_MESH_CALIBRATE on edited print"
+            q_mesh["status"]["gcode_macro BED_MESH_CALIBRATE"]["count"],
+            1,
+            "Direct Start Print must run BED_MESH_CALIBRATE automatically"
         );
 
-        // 6. Direct Start Print (no skip flags) runs BED_MESH_CALIBRATE and finishes cleanly
-        tap_live(&mut sess, &mut now_ms, "nav_files_2", &|a| matches!(a, UiAction::OpenScreen(Screen::Files)));
-        tap_live(&mut sess, &mut now_ms, "select_file_2", &|a| matches!(a, UiAction::SelectFile(0)));
-        tap_live(&mut sess, &mut now_ms, "start_direct", &|a| matches!(a, UiAction::StartPreviewPrint(_)));
-        wait_until(&mut sess, &mut now_ms, &|s| {
-            s.app.snap.print_state == k2raker::ui_ipc::PrintState::Complete
-                && router
-                    .klippy
-                    .objects_query_json(&Map::from_iter([(
-                        "gcode_macro BED_MESH_CALIBRATE".to_string(),
-                        Value::Null,
-                    )]))
-                    .ok()
-                    .and_then(|v| v["status"]["gcode_macro BED_MESH_CALIBRATE"]["count"].as_i64())
-                    == Some(1)
-        });
+        // 6. Dismiss Completed card on Home returns cleanly to Ready state
+        tap_live(&mut sess, &mut now_ms, "dismiss_done", &|a| matches!(a, UiAction::DismissFinished));
+        assert_eq!(sess.app.printer_state(), k2screen::ui::PrinterUiState::Ready);
 
         drop(sess);
         router.shutdown();

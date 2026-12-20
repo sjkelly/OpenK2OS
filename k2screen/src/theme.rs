@@ -1,4 +1,4 @@
-//! Dark/light color themes, reverse-order touch hit-map, and reusable 2D widgets.
+//! Apple-inspired dark/light color themes, reverse-order touch hit-map, and reusable 2D widgets.
 
 use crate::fb::{Canvas, FontSize, Rect, TextAlign};
 
@@ -14,10 +14,14 @@ pub struct Theme {
     pub text: u32,
     pub text_muted: u32,
     pub accent: u32,
+    pub accent_soft: u32,
     pub accent_text: u32,
     pub danger: u32,
+    pub danger_soft: u32,
     pub warning: u32,
+    pub warning_soft: u32,
     pub success: u32,
+    pub success_soft: u32,
     pub info: u32,
     pub btn_bg: u32,
     pub btn_active: u32,
@@ -29,48 +33,56 @@ impl Theme {
     pub const fn dark() -> Self {
         Self {
             dark_mode: true,
-            bg: 0xff0d_1117,
-            topbar_bg: 0xff15_1b23,
-            nav_bg: 0xff12_1720,
-            card_bg: 0xff18_202b,
-            card_alt_bg: 0xff21_2b38,
-            border: 0xff2d_394a,
-            text: 0xfff1_f5f9,
-            text_muted: 0xff94_a3b8,
-            accent: 0xff38_bdf8,
-            accent_text: 0xff09_111a,
-            danger: 0xffdc_2626,
-            warning: 0xfff5_9e0b,
-            success: 0xff22_c55e,
-            info: 0xff3b_82f6,
-            btn_bg: 0xff23_2e3c,
-            btn_active: 0xff1d_4ed8,
-            pill_bg: 0xff1e_293b,
-            modal_backdrop: 0xb804_070c,
+            bg: 0xff0b_0d11,
+            topbar_bg: 0xff12_151c,
+            nav_bg: 0xff0f_1218,
+            card_bg: 0xff16_1a23,
+            card_alt_bg: 0xff1f_2533,
+            border: 0xff27_3042,
+            text: 0xfff5_f7fa,
+            text_muted: 0xff8e_9aaf,
+            accent: 0xff0a_84ff,
+            accent_soft: 0xff13_294b,
+            accent_text: 0xffff_ffff,
+            danger: 0xffff_453a,
+            danger_soft: 0xff3b_161a,
+            warning: 0xffff_9f0a,
+            warning_soft: 0xff3a_260b,
+            success: 0xff30_d158,
+            success_soft: 0xff12_3320,
+            info: 0xff64_d2ff,
+            btn_bg: 0xff23_2a38,
+            btn_active: 0xff0a_84ff,
+            pill_bg: 0xff1c_2230,
+            modal_backdrop: 0xc404_060a,
         }
     }
 
     pub const fn light() -> Self {
         Self {
             dark_mode: false,
-            bg: 0xfff1_f5f9,
+            bg: 0xfff2_f2f7,
             topbar_bg: 0xffff_ffff,
-            nav_bg: 0xffe2_e8f0,
+            nav_bg: 0xfff8_f9fb,
             card_bg: 0xffff_ffff,
-            card_alt_bg: 0xffe2_e8f0,
-            border: 0xffcb_d5e1,
-            text: 0xff0f_172a,
-            text_muted: 0xff47_5569,
-            accent: 0xff02_84c7,
+            card_alt_bg: 0xffe9_edf2,
+            border: 0xffd5_dce6,
+            text: 0xff11_1827,
+            text_muted: 0xff64_748b,
+            accent: 0xff00_7aff,
+            accent_soft: 0xffdf_eeff,
             accent_text: 0xffff_ffff,
-            danger: 0xffdc_2626,
-            warning: 0xffd9_7706,
-            success: 0xff16_a34a,
-            info: 0xff25_63eb,
-            btn_bg: 0xffcb_d5e1,
-            btn_active: 0xff02_84c7,
-            pill_bg: 0xffdb_eafe,
-            modal_backdrop: 0xa00f_172a,
+            danger: 0xffff_3b30,
+            danger_soft: 0xfffd_e4e4,
+            warning: 0xffff_9500,
+            warning_soft: 0xfffe_f0d6,
+            success: 0xff24_8a3d,
+            success_soft: 0xffdf_f5e5,
+            info: 0xff02_84c7,
+            btn_bg: 0xffe5_e9f0,
+            btn_active: 0xff00_7aff,
+            pill_bg: 0xffee_f2f7,
+            modal_backdrop: 0xa80f_172a,
         }
     }
 
@@ -151,17 +163,54 @@ pub fn draw_button(
     fg: u32,
     border: Option<u32>,
 ) {
-    c.fill_rounded_rect(rect, 8, bg);
+    draw_button_sized(c, rect, label, FontSize::from_scale(scale.max(1)), bg, fg, border);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn draw_button_sized(
+    c: &mut Canvas,
+    rect: Rect,
+    label: &str,
+    size: FontSize,
+    bg: u32,
+    fg: u32,
+    border: Option<u32>,
+) {
+    let radius = (rect.h / 4).clamp(8, 12) as u32;
+    c.fill_rounded_rect(rect, radius, bg);
     if let Some(b) = border {
-        c.stroke_rounded_rect(rect, 8, 1, b);
+        c.stroke_rounded_rect(rect, radius, 1, b);
     }
-    c.draw_text_ellipsis(rect, scale, fg, TextAlign::Center, label);
+    c.draw_text_ellipsis_sized(rect, size, fg, TextAlign::Center, label);
 }
 
 pub fn draw_badge(c: &mut Canvas, rect: Rect, label: &str, bg: u32, fg: u32) {
-    let r = (rect.h / 2).clamp(4, 12) as u32;
+    let r = (rect.h / 2).clamp(6, 16) as u32;
     c.fill_rounded_rect(rect, r, bg);
-    let sz = if rect.h <= 28 {
+    let sz = if rect.h <= 22 {
+        FontSize::Xs
+    } else if rect.h <= 30 {
+        FontSize::Sm
+    } else {
+        FontSize::Md
+    };
+    c.draw_text_ellipsis_sized(rect, sz, fg, TextAlign::Center, label);
+}
+
+pub fn draw_badge_outlined(
+    c: &mut Canvas,
+    rect: Rect,
+    label: &str,
+    bg: u32,
+    fg: u32,
+    border: u32,
+) {
+    let r = (rect.h / 2).clamp(6, 16) as u32;
+    c.fill_rounded_rect(rect, r, bg);
+    c.stroke_rounded_rect(rect, r, 1, border);
+    let sz = if rect.h <= 22 {
+        FontSize::Xs
+    } else if rect.h <= 30 {
         FontSize::Sm
     } else {
         FontSize::Md
@@ -170,116 +219,73 @@ pub fn draw_badge(c: &mut Canvas, rect: Rect, label: &str, bg: u32, fg: u32) {
 }
 
 pub fn draw_toggle(c: &mut Canvas, rect: Rect, on: bool, theme: &Theme) {
-    let h = rect.h.min(28).max(18);
-    let w = rect.w.min(52).max(36);
+    let h = rect.h.min(28).max(20);
+    let w = rect.w.min(50).max(38);
     let rx = rect.x + rect.w - w;
     let ry = rect.y + (rect.h - h) / 2;
     let pill = Rect::new(rx, ry, w, h);
     let r = (h / 2) as u32;
     let fill = if on { theme.success } else { theme.card_alt_bg };
     c.fill_rounded_rect(pill, r, fill);
-    c.stroke_rounded_rect(pill, r, 1, theme.border);
+    if !on {
+        c.stroke_rounded_rect(pill, r, 1, theme.border);
+    }
     let knob_r = (h / 2 - 3).max(4);
     let kx = if on { rx + w - h / 2 } else { rx + h / 2 };
     let ky = ry + h / 2;
     c.draw_circle_filled(kx, ky, knob_r, 0xffff_ffff);
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn draw_temp_gauge(
-    c: &mut Canvas,
-    cx: i32,
-    cy: i32,
-    r: i32,
-    thickness: i32,
-    temp_c: f32,
-    target_c: f32,
-    max_scale_c: f32,
-    accent: u32,
-    theme: &Theme,
-) {
-    let inner = (r - thickness).max(1) as f32;
-    c.draw_ring_arc(cx, cy, r as f32, inner, 0.0, 360.0, theme.card_alt_bg);
-    let max_c = max_scale_c.max(50.0);
-    let disp_c = (temp_c * 10.0).round() / 10.0;
-    let sweep = ((disp_c / max_c).clamp(0.0, 1.0)) * 360.0;
-    if sweep > 1.0 {
-        let color = if target_c > 1.0 {
-            accent
-        } else if disp_c > 50.0 {
-            theme.warning
-        } else {
-            theme.info
-        };
-        c.draw_ring_arc(cx, cy, r as f32, inner, 0.0, sweep, color);
-    }
-    let val_txt = format!("{temp_c:.0}°");
-    let (tw, th) = Canvas::measure_text_sized(&val_txt, FontSize::Sm);
-    c.draw_text_sized(
-        cx - (tw as i32) / 2,
-        cy - (th as i32) / 2,
-        FontSize::Sm,
-        theme.text,
-        &val_txt,
-    );
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NavIcon {
     Home,
-    Temps,
-    Control,
     Files,
-    Spool,
-    Setup,
+    Filament,
+    Settings,
 }
 
 /// Crisp geometric anti-aliased navigation icons centered at `(cx, cy)`.
 pub fn draw_nav_icon(c: &mut Canvas, cx: i32, cy: i32, icon: NavIcon, argb: u32) {
     match icon {
         NavIcon::Home => {
-            // Simple house / printer frame silhouette
-            for row in 0..8i32 {
+            for row in 0..9i32 {
                 c.fill_rect(
                     (cx - row).max(0) as u32,
-                    (cy - 8 + row).max(0) as u32,
+                    (cy - 9 + row).max(0) as u32,
                     (row as u32) * 2 + 1,
                     1,
                     argb,
                 );
             }
-            c.fill_rounded_rect(Rect::new(cx - 6, cy, 13, 8), 2, argb);
-            c.fill_rect((cx - 2).max(0) as u32, (cy + 3).max(0) as u32, 5, 5, 0x3300_0000);
-        }
-        NavIcon::Temps => {
-            // Thermometer bulb + vertical stem
-            c.draw_circle_filled(cx, cy + 5, 4, argb);
-            c.fill_rounded_rect(Rect::new(cx - 2, cy - 8, 5, 13), 2, argb);
-        }
-        NavIcon::Control => {
-            // 4-way axis crosshair + center pip
-            c.fill_rounded_rect(Rect::new(cx - 8, cy - 2, 17, 4), 2, argb);
-            c.fill_rounded_rect(Rect::new(cx - 2, cy - 8, 4, 17), 2, argb);
+            c.fill_rounded_rect(Rect::new(cx - 7, cy, 15, 9), 2, argb);
+            c.fill_rect((cx - 2).max(0) as u32, (cy + 3).max(0) as u32, 5, 6, 0x3800_0000);
         }
         NavIcon::Files => {
-            // Folder outline
-            c.fill_rounded_rect(Rect::new(cx - 8, cy - 7, 7, 4), 1, argb);
-            c.fill_rounded_rect(Rect::new(cx - 8, cy - 4, 17, 12), 2, argb);
+            c.fill_rounded_rect(Rect::new(cx - 9, cy - 8, 8, 4), 1, argb);
+            c.fill_rounded_rect(Rect::new(cx - 9, cy - 5, 19, 13), 3, argb);
         }
-        NavIcon::Spool => {
-            // Filament spool ring + inner hub
-            c.draw_ring_arc(cx, cy, 8.0, 4.5, 0.0, 360.0, argb);
+        NavIcon::Filament => {
+            c.draw_ring_arc(cx, cy, 9.0, 5.2, 0.0, 360.0, argb);
             c.draw_circle_filled(cx, cy, 2, argb);
         }
-        NavIcon::Setup => {
-            // Precision sliders (3 horizontal tracks + thumbs)
-            for (i, tx) in [-4i32, 3, -1].into_iter().enumerate() {
-                let ry = cy - 5 + (i as i32) * 5;
-                c.fill_rounded_rect(Rect::new(cx - 8, ry - 1, 17, 2), 1, argb);
-                c.draw_circle_filled(cx + tx, ry, 2, argb);
+        NavIcon::Settings => {
+            for (i, tx) in [-4i32, 4, -1].into_iter().enumerate() {
+                let ry = cy - 6 + (i as i32) * 6;
+                c.fill_rounded_rect(Rect::new(cx - 9, ry - 1, 19, 2), 1, argb);
+                c.draw_circle_filled(cx + tx, ry, 3, argb);
             }
         }
     }
+}
+
+/// Crisp minimalist chamber-light icon centered at `(cx, cy)`.
+pub fn draw_light_icon(c: &mut Canvas, cx: i32, cy: i32, on: bool, fg: u32) {
+    if on {
+        c.draw_circle_filled(cx, cy - 1, 5, fg);
+    } else {
+        c.draw_ring_arc(cx, cy - 1, 5.5, 3.8, 0.0, 360.0, fg);
+    }
+    c.fill_rounded_rect(Rect::new(cx - 3, cy + 5, 7, 2), 1, fg);
 }
 
 pub fn draw_signal_bars(
@@ -292,14 +298,14 @@ pub fn draw_signal_bars(
 ) {
     for i in 0..4u8 {
         let h = 4 + i32::from(i) * 4;
-        let bx = x + i32::from(i) * 6;
+        let bx = x + i32::from(i) * 5;
         let by = bottom_y - h;
         let col = if i < bars {
             active_argb
         } else {
             inactive_argb
         };
-        c.fill_rounded_rect(Rect::new(bx, by, 4, h), 1, col);
+        c.fill_rounded_rect(Rect::new(bx, by, 3, h), 1, col);
     }
 }
 
@@ -324,6 +330,7 @@ mod tests {
         assert!(dark.dark_mode);
         assert!(!light.dark_mode);
         assert_ne!(dark.bg, light.bg);
+        assert_ne!(dark.accent_soft, light.accent_soft);
 
         let mut hm = HitMap::default();
         hm.push(Rect::new(0, 0, 100, 100), "bg");
@@ -335,26 +342,41 @@ mod tests {
         hm.clear();
         assert!(hm.targets().is_empty());
 
-        let mut c = Canvas::new_filled(160, 120, dark.bg);
-        draw_card(&mut c, Rect::new(4, 4, 152, 112), 10, dark.card_bg, dark.border);
-        draw_button(&mut c, Rect::new(10, 10, 80, 32), "Button", 1, dark.accent, dark.accent_text, None);
-        draw_badge(&mut c, Rect::new(100, 10, 50, 20), "OK", dark.success, dark.accent_text);
-        draw_toggle(&mut c, Rect::new(100, 40, 50, 24), true, &dark);
-        draw_toggle(&mut c, Rect::new(100, 70, 50, 24), false, &light);
-        draw_temp_gauge(&mut c, 45, 78, 28, 6, 215.0, 220.0, 320.0, dark.warning, &dark);
+        let mut c = Canvas::new_filled(180, 120, dark.bg);
+        draw_card(&mut c, Rect::new(4, 4, 172, 112), 12, dark.card_bg, dark.border);
+        draw_button(
+            &mut c,
+            Rect::new(10, 10, 80, 32),
+            "Button",
+            1,
+            dark.accent,
+            dark.accent_text,
+            None,
+        );
+        draw_badge(&mut c, Rect::new(100, 10, 56, 20), "OK", dark.success, dark.accent_text);
+        draw_badge_outlined(
+            &mut c,
+            Rect::new(100, 34, 68, 24),
+            "READY",
+            dark.accent_soft,
+            dark.accent,
+            dark.accent,
+        );
+        draw_toggle(&mut c, Rect::new(100, 62, 54, 26), true, &dark);
+        draw_toggle(&mut c, Rect::new(100, 90, 54, 26), false, &light);
         draw_signal_bars(&mut c, 10, 110, 3, dark.success, dark.text_muted);
+        draw_light_icon(&mut c, 46, 102, true, dark.warning);
+        draw_light_icon(&mut c, 64, 102, false, dark.text_muted);
         for (idx, icon) in [
             NavIcon::Home,
-            NavIcon::Temps,
-            NavIcon::Control,
             NavIcon::Files,
-            NavIcon::Spool,
-            NavIcon::Setup,
+            NavIcon::Filament,
+            NavIcon::Settings,
         ]
         .into_iter()
         .enumerate()
         {
-            draw_nav_icon(&mut c, 20 + (idx as i32) * 24, 24, icon, dark.text);
+            draw_nav_icon(&mut c, 20 + (idx as i32) * 24, 68, icon, dark.text);
         }
 
         assert_eq!(format_duration(45), "45s");

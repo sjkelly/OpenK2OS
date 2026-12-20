@@ -26,7 +26,7 @@ use crate::touch::{
     EvdevTouch, GestureDetector, InputSource, SimTouch, TouchDeviceInfo, TouchGesture,
     DEFAULT_TOUCH_PATH,
 };
-use crate::ui::{Modal, NumPadTarget, Screen, UiAction, LOGICAL_H, LOGICAL_W};
+use crate::ui::{Modal, Screen, UiAction, LOGICAL_H, LOGICAL_W};
 use crate::wifi::{
     SimWifi, WifiControl, WifiStatus, WpaSupplicantClient, DEFAULT_WPA_CLIENT_DIR,
     DEFAULT_WPA_CTRL_SOCK,
@@ -613,50 +613,50 @@ fn run_screens_journey(out_dir: Option<&Path>) -> io::Result<SimScenarioResult> 
         s.step(*now_ref);
     };
 
-    // 1. Home idle
+    // 1. Home Ready (idle)
     sess.step(now);
-    save_frame("ui_home_idle", &sess.display)?;
+    save_frame("ui_home_ready", &sess.display)?;
 
-    // 2. Temps screen + NumPad
-    tap(&mut sess, &|a| matches!(a, UiAction::OpenScreen(Screen::Temps)), &mut now);
-    save_frame("ui_temps", &sess.display)?;
-    tap(&mut sess, &|a| matches!(a, UiAction::OpenNumPad(NumPadTarget::NozzleTemp)), &mut now);
-    for ch in ['C', '2', '2', '5'] {
-        let tgt = UiAction::NumPadKey(ch);
-        tap(&mut sess, &|a| *a == tgt, &mut now);
-    }
-    save_frame("ui_temps_numpad", &sess.display)?;
-    tap(&mut sess, &|a| matches!(a, UiAction::NumPadApply), &mut now);
-    assert!(matches!(sess.app.modal, None));
-
-    // 3. Control screen + Jog
-    tap(&mut sess, &|a| matches!(a, UiAction::OpenScreen(Screen::Control)), &mut now);
-    tap(&mut sess, &|a| matches!(a, UiAction::SendCommand(UiCommand::RunGcode { script }) if script == "G28"), &mut now);
-    save_frame("ui_control", &sess.display)?;
-
-    // 4. Files + PrintPreview + Start Print -> Printing Home
+    // 2. Files + Print Confirmation (Clean summary, zero skip toggles)
     tap(&mut sess, &|a| matches!(a, UiAction::OpenScreen(Screen::Files)), &mut now);
     save_frame("ui_files", &sess.display)?;
     tap(&mut sess, &|a| matches!(a, UiAction::SelectFile(0)), &mut now);
     save_frame("ui_print_preview", &sess.display)?;
+
+    // 3. Start Print -> Preparing state (Bed Mesh / Calibration) -> Printing -> Paused -> Completed
     tap(&mut sess, &|a| matches!(a, UiAction::StartPreviewPrint(0)), &mut now);
+    sess.client.snap.current_layer = 0;
+    sess.client.snap.display_message = "Measuring & levelling Z (smart nozzle tap)".to_string();
+    sess.client.mark_snapshot_dirty();
+    now += 60;
+    sess.step(now);
+    save_frame("ui_home_preparing", &sess.display)?;
+
+    sess.client.snap.display_message.clear();
     sess.client.advance_time(950.0);
     now += 250;
     sess.step(now);
-    save_frame("ui_printing_home", &sess.display)?;
+    save_frame("ui_home_printing", &sess.display)?;
 
-    // 5. Tune screen
-    tap(&mut sess, &|a| matches!(a, UiAction::OpenScreen(Screen::Tune)), &mut now);
-    tap(&mut sess, &|a| matches!(a, UiAction::ToggleSilentMode), &mut now);
-    save_frame("ui_tune", &sess.display)?;
+    tap(&mut sess, &|a| matches!(a, UiAction::SendCommand(UiCommand::PrintPause)), &mut now);
+    save_frame("ui_home_paused", &sess.display)?;
 
-    // 6. Hardware (CFS & FOC Motors)
-    tap(&mut sess, &|a| matches!(a, UiAction::OpenScreen(Screen::Hardware)), &mut now);
-    save_frame("ui_hardware_cfs_motors", &sess.display)?;
+    // 4. CFS Filament screen
+    tap(&mut sess, &|a| matches!(a, UiAction::OpenScreen(Screen::Filament)), &mut now);
+    save_frame("ui_filament_cfs", &sess.display)?;
 
-    // 7. Settings + Wifi + Keyboard modal
+    // 5. Settings + Hostname editor + Maintenance + Wifi + Keyboard modal
     tap(&mut sess, &|a| matches!(a, UiAction::OpenScreen(Screen::Settings)), &mut now);
     save_frame("ui_settings", &sess.display)?;
+
+    tap(&mut sess, &|a| matches!(a, UiAction::OpenHostnameEditor), &mut now);
+    save_frame("ui_hostname_keyboard", &sess.display)?;
+    tap(&mut sess, &|a| matches!(a, UiAction::CloseModal), &mut now);
+
+    tap(&mut sess, &|a| matches!(a, UiAction::OpenScreen(Screen::Maintenance)), &mut now);
+    save_frame("ui_maintenance", &sess.display)?;
+
+    tap(&mut sess, &|a| matches!(a, UiAction::OpenScreen(Screen::Settings)), &mut now);
     tap(&mut sess, &|a| matches!(a, UiAction::OpenScreen(Screen::Wifi)), &mut now);
     tap(&mut sess, &|a| matches!(a, UiAction::WifiScan), &mut now);
     tap(&mut sess, &|a| matches!(a, UiAction::WifiTapNetwork(0)), &mut now);
@@ -667,29 +667,56 @@ fn run_screens_journey(out_dir: Option<&Path>) -> io::Result<SimScenarioResult> 
     save_frame("ui_wifi_keyboard", &sess.display)?;
     tap(&mut sess, &|a| matches!(a, UiAction::CloseModal), &mut now);
 
-    // 8. E-Stop Confirm modal
+    // 6. E-Stop Confirm modal
     tap(&mut sess, &|a| matches!(a, UiAction::RequestEstop), &mut now);
     assert!(matches!(sess.app.modal, Some(Modal::Confirm { .. })));
     save_frame("ui_estop_modal", &sess.display)?;
     tap(&mut sess, &|a| matches!(a, UiAction::CloseModal), &mut now);
 
-    // 9. PLR Home banner
-    sess.client.send_command(UiCommand::PrintCancel)?;
-    sess.client.snap.plr_available = true;
-    sess.client.snap.plr_filename = "TallFunctionalBracket_PETG.gcode".to_string();
-    sess.client.snap.plr_layer = 87;
+    // 7. Completed Home, PLR Home, Fault Home & Light Theme
+    sess.client.snap.print_state = PrintState::Complete;
+    sess.client.snap.bed_temp = 54.0;
+    sess.client.snap.bed_target = 0.0;
+    sess.client.snap.extruder_temp = 62.0;
+    sess.client.snap.extruder_target = 0.0;
+    sess.client.mark_snapshot_dirty();
     now += 100;
     sess.step(now);
     tap(&mut sess, &|a| matches!(a, UiAction::OpenScreen(Screen::Home)), &mut now);
-    save_frame("ui_plr_home", &sess.display)?;
+    save_frame("ui_home_completed", &sess.display)?;
 
-    // 10. Light Theme preview
+    sess.client.snap.print_state = PrintState::Standby;
+    sess.client.snap.plr_available = true;
+    sess.client.snap.plr_filename = "TallFunctionalBracket_PETG.gcode".to_string();
+    sess.client.snap.plr_layer = 87;
+    sess.client.mark_snapshot_dirty();
+    now += 100;
+    sess.step(now);
+    save_frame("ui_home_plr", &sess.display)?;
+
+    sess.client.snap.plr_available = false;
+    sess.client.snap.klippy_state = "shutdown".to_string();
+    sess.client.snap.klippy_state_message =
+        "Heater extruder not heating at expected rate. Check thermistor wiring.".to_string();
+    sess.client.mark_snapshot_dirty();
+    now += 100;
+    sess.step(now);
+    save_frame("ui_home_fault", &sess.display)?;
+
+    sess.client.snap.klippy_state = "ready".to_string();
+    sess.client.snap.klippy_state_message = "Printer is ready".to_string();
+    sess.client.snap.bed_temp = 24.0;
+    sess.client.snap.extruder_temp = 24.5;
+    sess.client.snap.homed_axes.clear();
+    sess.client.mark_snapshot_dirty();
+    now += 100;
+    sess.step(now);
     tap(&mut sess, &|a| matches!(a, UiAction::OpenScreen(Screen::Settings)), &mut now);
     tap(&mut sess, &|a| matches!(a, UiAction::ToggleDarkMode), &mut now);
     tap(&mut sess, &|a| matches!(a, UiAction::OpenScreen(Screen::Home)), &mut now);
     save_frame("ui_light_theme", &sess.display)?;
 
-    // 11. Rear-spool (cfs_fitted: false) screens + wrapped error banner + no-filament preview
+    // 8. Rear-spool (cfs_fitted: false) Filament + error banner + no-filament preview
     let mut rear_ui = SimUiClient::new_rear_spool();
     rear_ui.snap.ip_addresses = vec!["192.168.1.146".to_string()];
     let mut rear_sess = RuntimeSession::new(
@@ -709,19 +736,22 @@ fn run_screens_journey(out_dir: Option<&Path>) -> io::Result<SimScenarioResult> 
     );
     let mut rnow = 100u64;
     rear_sess.step(rnow);
-    tap(&mut rear_sess, &|a| matches!(a, UiAction::OpenScreen(Screen::Hardware)), &mut rnow);
-    save_frame("ui_hardware_rear_spool", &rear_sess.display)?;
+    tap(&mut rear_sess, &|a| matches!(a, UiAction::OpenScreen(Screen::Filament)), &mut rnow);
+    save_frame("ui_filament_rear_spool", &rear_sess.display)?;
 
-    tap(&mut rear_sess, &|a| matches!(a, UiAction::OpenScreen(Screen::Control)), &mut rnow);
-    tap(&mut rear_sess, &|a| matches!(a, UiAction::LoadFilament { slot: None }), &mut rnow);
-    save_frame("ui_control_error_banner", &rear_sess.display)?;
+    tap(
+        &mut rear_sess,
+        &|a| matches!(a, UiAction::LoadFilament { slot: Some(s) } if s == "E"),
+        &mut rnow,
+    );
+    save_frame("ui_filament_error_banner", &rear_sess.display)?;
     tap(&mut rear_sess, &|a| matches!(a, UiAction::DismissToast), &mut rnow);
 
     tap(&mut rear_sess, &|a| matches!(a, UiAction::OpenScreen(Screen::Files)), &mut rnow);
     tap(&mut rear_sess, &|a| matches!(a, UiAction::SelectFile(0)), &mut rnow);
     save_frame("ui_print_preview_nofil", &rear_sess.display)?;
 
-    // 12. Built-in pure-Rust boot splash dark & light renders
+    // 9. Built-in pure-Rust boot splash dark & light renders
     if let Some(dir) = out_dir {
         fs::create_dir_all(dir)?;
         let (dark_splash, _) =
@@ -793,23 +823,25 @@ mod tests {
         assert!(out_dir.join("printing.png").is_file());
         assert!(out_dir.join("estop.png").is_file());
         for ui_shot in [
-            "ui_home_idle.png",
-            "ui_temps.png",
-            "ui_temps_numpad.png",
-            "ui_control.png",
+            "ui_home_ready.png",
+            "ui_home_preparing.png",
+            "ui_home_printing.png",
+            "ui_home_paused.png",
+            "ui_home_completed.png",
+            "ui_home_plr.png",
+            "ui_home_fault.png",
             "ui_files.png",
             "ui_print_preview.png",
-            "ui_printing_home.png",
-            "ui_tune.png",
-            "ui_hardware_cfs_motors.png",
+            "ui_filament_cfs.png",
+            "ui_filament_rear_spool.png",
+            "ui_filament_error_banner.png",
+            "ui_print_preview_nofil.png",
             "ui_settings.png",
+            "ui_hostname_keyboard.png",
+            "ui_maintenance.png",
             "ui_wifi_keyboard.png",
             "ui_estop_modal.png",
-            "ui_plr_home.png",
             "ui_light_theme.png",
-            "ui_hardware_rear_spool.png",
-            "ui_control_error_banner.png",
-            "ui_print_preview_nofil.png",
             "ui_splash_dark.png",
             "ui_splash_light.png",
         ] {
