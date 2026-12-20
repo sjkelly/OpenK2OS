@@ -746,6 +746,68 @@ pub struct UiFileEntry {
     pub first_layer_bed_temp: f32,
     pub first_layer_extruder_temp: f32,
     pub thumb_rel_path: String,
+    #[serde(default)]
+    pub filament_type: String,
+    #[serde(default)]
+    pub nozzle_diameter: f32,
+}
+
+/// Split slicer `filament_type` metadata (e.g. `"PLA"`, `"PLA;PETG"`, `"\"PETG\""`) into
+/// per-tool trimmed strings.
+pub fn parse_slicer_material_list(raw: &str) -> Vec<String> {
+    raw.split([';', ','])
+        .map(|s| s.trim().trim_matches(|c| c == '"' || c == '\'').trim())
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect()
+}
+
+/// Normalize a filament material or profile name (`"Creality Generic PETG"`, `"PLA-CF"`,
+/// `"Hyper PLA"`, `"PA6-CF"`, `"TPU 95A"`) into its canonical polymer family so cross-polymer
+/// mismatches (`PLA` vs `PETG`, `PETG` vs `ABS`) are caught without false alarms between
+/// variants of the same polymer family.
+pub fn canonical_material_family(raw: &str) -> String {
+    let trimmed = raw
+        .trim()
+        .trim_matches(|c| c == '"' || c == '\'' || c == ';')
+        .trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let up = trimmed.to_ascii_uppercase();
+    let tokens: Vec<&str> = up
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    for &t in &tokens {
+        match t {
+            "PCTG" => return "PCTG".to_string(),
+            "PETG" | "PETGCF" | "PETGGF" | "PETGHF" => return "PETG".to_string(),
+            "PLA" | "PLACF" | "PLAGF" | "PLASILK" | "PLALW" => return "PLA".to_string(),
+            "ASA" | "ASACF" | "ASAGF" => return "ASA".to_string(),
+            "ABS" | "ABSGF" | "ABSFR" => return "ABS".to_string(),
+            "TPU" | "TPE" => return "TPU".to_string(),
+            "NYLON" | "PA" | "PA6" | "PA12" | "PA612" | "PAHT" | "PACF" | "PAGF" => {
+                return "PA".to_string()
+            }
+            "PC" | "PCCF" => return "PC".to_string(),
+            "PET" | "PETCF" | "PETGF" => return "PET".to_string(),
+            "PVA" | "BVOH" | "HIPS" | "PP" | "POM" | "PPS" | "PEEK" => return t.to_string(),
+            _ => {}
+        }
+    }
+    up.split(|c: char| c == '-' || c == '_' || c == ' ')
+        .next()
+        .unwrap_or(&up)
+        .to_string()
+}
+
+/// Return `true` when `file_material` and `slot_material` belong to the same polymer family
+/// (or either side is empty/unknown).
+pub fn materials_compatible(file_material: &str, slot_material: &str) -> bool {
+    let f = canonical_material_family(file_material);
+    let s = canonical_material_family(slot_material);
+    f.is_empty() || s.is_empty() || f == s
 }
 
 impl UiFileEntry {
@@ -759,6 +821,8 @@ impl UiFileEntry {
         w.write_f32(self.first_layer_bed_temp);
         w.write_f32(self.first_layer_extruder_temp);
         w.write_str(&self.thumb_rel_path);
+        w.write_str(&self.filament_type);
+        w.write_f32(self.nozzle_diameter);
     }
 
     fn decode(r: &mut BinReader<'_>) -> io::Result<Self> {
@@ -772,6 +836,8 @@ impl UiFileEntry {
             first_layer_bed_temp: r.read_f32()?,
             first_layer_extruder_temp: r.read_f32()?,
             thumb_rel_path: r.read_str()?,
+            filament_type: r.read_str()?,
+            nozzle_diameter: r.read_f32()?,
         })
     }
 }
@@ -2222,6 +2288,13 @@ fn build_ui_file_list(router: &AppRouter, root: &str) -> UiReply {
                         .and_then(Value::as_f64)
                         .unwrap_or(0.0) as f32;
                     entry.thumb_rel_path = pick_best_thumbnail_rel(m.get("thumbnails"), &entry.path);
+                    entry.filament_type = m
+                        .get("filament_type")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    entry.nozzle_diameter = val_f32(m.get("nozzle_diameter"));
                 }
             }
             if entry.thumb_rel_path.is_empty() {
@@ -2710,6 +2783,8 @@ mod tests {
                 first_layer_bed_temp: 60.0,
                 first_layer_extruder_temp: 220.0,
                 thumb_rel_path: ".thumbs/benchy-300x300.png".to_string(),
+                filament_type: "PLA".to_string(),
+                nozzle_diameter: 0.4,
             }]),
         ];
         for (idx, reply) in replies.into_iter().enumerate() {
@@ -3640,6 +3715,205 @@ mod tests {
             .any(|s| s == "SDCARD_PRINT_FILE FILENAME=\"Bench Test 1.gcode\""));
 
         drop(cli);
+        router.shutdown();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn material_mismatch_detection_mainsail_prompt_and_orca_upload_guard() {
+        // 1. Polymer-family normalization & compatibility rules
+        assert_eq!(canonical_material_family("Creality Generic PLA @K2-all"), "PLA");
+        assert_eq!(canonical_material_family("Hyper PLA"), "PLA");
+        assert_eq!(canonical_material_family("PLA-CF"), "PLA");
+        assert_eq!(canonical_material_family("Generic PETG-HF"), "PETG");
+        assert_eq!(canonical_material_family("PET-CF"), "PET");
+        assert_eq!(canonical_material_family("PA6-CF"), "PA");
+        assert_eq!(canonical_material_family("Nylon"), "PA");
+        assert_eq!(canonical_material_family("PLATE"), "PLATE");
+        assert!(materials_compatible("PLA-CF", "Generic PLA"));
+        assert!(materials_compatible("PETG-HF", "PETG"));
+        assert!(!materials_compatible("PLA", "PETG"));
+        assert!(!materials_compatible("PETG", "ABS"));
+        assert!(!materials_compatible("PET-CF", "PETG"));
+        assert_eq!(parse_slicer_material_list("PLA;PETG"), vec!["PLA", "PETG"]);
+
+        // 2. Live AppRouter pre-print mismatch check: Slot E has PLA in FakeDirectKlippy!
+        let tmp = std::env::temp_dir().join(format!("k2raker-mm-test-{}", fastrand::u64(..)));
+        let gcodes_dir = tmp.join("gcodes");
+        fs::create_dir_all(&gcodes_dir).unwrap();
+        let petg_gcode = concat!(
+            "; generated by OrcaSlicer 2.3.2 on 2026-12-20 at 10:00:00\n",
+            "; filament_type = PETG\n",
+            "; first_layer_temperature = 250\n",
+            "; first_layer_bed_temperature = 70\n",
+            "; nozzle_diameter = 0.8\n",
+            "START_PRINT EXTRUDER_TEMP=250 BED_TEMP=70 TOOL=0 MATERIAL=PETG\n",
+            "G1 X10 Y10 E1.0 F1200\n",
+        );
+        let pla_gcode = concat!(
+            "; generated by OrcaSlicer 2.3.2 on 2026-12-20 at 10:00:00\n",
+            "; filament_type = PLA\n",
+            "; first_layer_temperature = 220\n",
+            "; first_layer_bed_temperature = 50\n",
+            "; nozzle_diameter = 0.8\n",
+            "START_PRINT EXTRUDER_TEMP=220 BED_TEMP=50 TOOL=0 MATERIAL=PLA\n",
+            "G1 X10 Y10 E1.0 F1200\n",
+        );
+        fs::write(gcodes_dir.join("part_PETG.gcode"), petg_gcode).unwrap();
+        fs::write(gcodes_dir.join("part_PLA.gcode"), pla_gcode).unwrap();
+
+        let klippy = Arc::new(FakeDirectKlippy::new());
+        let mut opts = AppOptions::for_test(tmp.clone(), MoonrakerConfig::default());
+        opts.direct_klippy = Some(klippy.clone());
+        let router = AppRouter::new(opts).unwrap();
+        let lo: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+
+        // Populate KlippyBridge subscription cache once via printer.objects.query
+        let _ = router
+            .dispatch_method(
+                "printer.objects.query",
+                &json!({"objects": {"hark_cfs_slots": null, "k2_cfs": null}}),
+                None,
+                None,
+                lo,
+                true,
+            )
+            .unwrap();
+
+        // ListFiles over ui_ipc must include filament_type and nozzle_diameter metadata!
+        let ui_files = match build_ui_file_list(&router, "gcodes") {
+            UiReply::Files(v) => v,
+            other => panic!("expected Files, got {other:?}"),
+        };
+        let petg_entry = ui_files.iter().find(|f| f.path == "part_PETG.gcode").unwrap();
+        assert_eq!(petg_entry.filament_type, "PETG");
+        assert!((petg_entry.nozzle_diameter - 0.8).abs() < 0.01);
+
+        // Mainsail printer.print.start on PETG file when Slot E has PLA -> REJECTED + prompt emitted!
+        let err = router
+            .dispatch_method(
+                "printer.print.start",
+                &json!({"filename": "part_PETG.gcode"}),
+                None,
+                None,
+                lo,
+                true,
+            )
+            .unwrap_err();
+        assert!(
+            err.message.contains("Material mismatch") && err.message.contains("PETG"),
+            "unexpected err: {}",
+            err.message
+        );
+        {
+            let scripts = klippy.scripts.lock().unwrap();
+            assert!(
+                scripts
+                    .iter()
+                    .any(|s| s.starts_with("PRINT_MATERIAL_MISMATCH_PROMPT") && s.contains("part_PETG.gcode")),
+                "expected Mainsail prompt gcode, got: {:?}",
+                *scripts
+            );
+            assert!(
+                !scripts.iter().any(|s| s.starts_with("SDCARD_PRINT_FILE")),
+                "mismatched print must NOT start SDCARD_PRINT_FILE"
+            );
+        }
+
+        // Matching PLA file starts cleanly!
+        router
+            .dispatch_method(
+                "printer.print.start",
+                &json!({"filename": "part_PLA.gcode"}),
+                None,
+                None,
+                lo,
+                true,
+            )
+            .unwrap();
+        assert!(klippy
+            .scripts
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| s == "SDCARD_PRINT_FILE FILENAME=\"part_PLA.gcode\""));
+
+        // Explicit force=true bypasses mismatch check when requested
+        klippy.scripts.lock().unwrap().clear();
+        router
+            .dispatch_method(
+                "printer.print.start",
+                &json!({"filename": "part_PETG.gcode", "force": true}),
+                None,
+                None,
+                lo,
+                true,
+            )
+            .unwrap();
+        assert!(klippy
+            .scripts
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| s == "SDCARD_PRINT_FILE FILENAME=\"part_PETG.gcode\""));
+
+        // OrcaSlicer Upload & Print (start_print=true) saves file on disk AND rejects with mismatch error
+        klippy.scripts.lock().unwrap().clear();
+        let tmp_up = tmp.join("upload_petg.tmp");
+        fs::write(&tmp_up, petg_gcode).unwrap();
+        let up_err = <AppRouter as crate::http::HttpApp>::finalize_upload(
+            router.as_ref(),
+            crate::http::UploadRequest {
+                root: "gcodes".into(),
+                path: None,
+                filename: "orca_upload_PETG.gcode".into(),
+                tmp_file_path: tmp_up,
+                size_bytes: petg_gcode.len() as u64,
+                sha256_hex: String::new(),
+                start_print: true,
+                select: false,
+                is_octoprint: false,
+            },
+        )
+        .unwrap_err();
+        assert!(up_err.message.contains("Material mismatch"));
+        assert!(up_err.message.contains("File was uploaded"));
+        assert!(gcodes_dir.join("orca_upload_PETG.gcode").exists());
+        assert!(!klippy
+            .scripts
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| s.starts_with("SDCARD_PRINT_FILE")));
+
+        // Upload-only (start_print=false) succeeds even when material mismatches (with console notice)
+        let tmp_up2 = tmp.join("upload_petg_only.tmp");
+        fs::write(&tmp_up2, petg_gcode).unwrap();
+        let up_ok = <AppRouter as crate::http::HttpApp>::finalize_upload(
+            router.as_ref(),
+            crate::http::UploadRequest {
+                root: "gcodes".into(),
+                path: None,
+                filename: "orca_upload_only_PETG.gcode".into(),
+                tmp_file_path: tmp_up2,
+                size_bytes: petg_gcode.len() as u64,
+                sha256_hex: String::new(),
+                start_print: false,
+                select: false,
+                is_octoprint: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(up_ok["print_started"], false);
+        assert!(router
+            .data_store
+            .get_gcode_store(Some(10))
+            .get("gcode_store")
+            .and_then(Value::as_array)
+            .unwrap()
+            .iter()
+            .any(|e| e["message"].as_str().unwrap_or("").contains("Material mismatch notice")));
+
         router.shutdown();
         let _ = fs::remove_dir_all(&tmp);
     }

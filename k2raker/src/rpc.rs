@@ -58,6 +58,39 @@ pub const SERVER_COMPONENTS: &[&str] = &[
     "helix_print",
 ];
 
+/// Detailed material / temperature mismatch detected before starting a print job.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PrintMaterialMismatch {
+    pub filename: String,
+    pub slot: String,
+    pub file_material: String,
+    pub slot_material: String,
+    pub slot_name: String,
+    pub file_extr_temp: f64,
+    pub file_bed_temp: f64,
+}
+
+impl PrintMaterialMismatch {
+    pub fn file_summary(&self) -> String {
+        match (!self.file_material.is_empty(), self.file_extr_temp > 0.0 || self.file_bed_temp > 0.0) {
+            (true, true) => format!("{} ({:.0}C/{:.0}C)", self.file_material, self.file_extr_temp, self.file_bed_temp),
+            (true, false) => self.file_material.clone(),
+            (false, true) => format!("{:.0}C/{:.0}C", self.file_extr_temp, self.file_bed_temp),
+            (false, false) => "unknown material".to_string(),
+        }
+    }
+
+    pub fn slot_summary(&self) -> String {
+        if !self.slot_name.is_empty() && !self.slot_material.is_empty() {
+            format!("{} ({})", self.slot_name, self.slot_material)
+        } else if !self.slot_material.is_empty() {
+            self.slot_material.clone()
+        } else {
+            "loaded filament".to_string()
+        }
+    }
+}
+
 /// Runtime construction options for [`AppRouter`].
 #[derive(Clone)]
 pub struct AppOptions {
@@ -542,6 +575,15 @@ impl AppRouter {
             "printer.gcode.help" => self.klippy.gcode_help(),
             "printer.print.start" => {
                 let filename = get_req_str(params, "filename")?;
+                let force = params
+                    .get("force")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if !force {
+                    if let Some(mm) = self.check_print_material_mismatch(filename) {
+                        return Err(self.notify_and_reject_material_mismatch(&mm, false));
+                    }
+                }
                 self.history.set_next_job_user("_TRUSTED_USER_");
                 self.klippy.print_start(filename)
             }
@@ -907,6 +949,9 @@ impl AppRouter {
                             .and_then(Value::as_str)
                             .filter(|s| !s.is_empty())
                         {
+                            if let Some(mm) = self.check_print_material_mismatch(fname) {
+                                return Err(self.notify_and_reject_material_mismatch(&mm, false));
+                            }
                             self.history.set_next_job_user("_TRUSTED_USER_");
                             self.klippy.print_start(fname)?;
                         }
@@ -961,6 +1006,9 @@ impl AppRouter {
                     let can_start = self.klippy.klippy_state() == KlippyState::Ready
                         && self.history.active_printing_filename().is_none();
                     if can_start {
+                        if let Some(mm) = self.check_print_material_mismatch(&filename) {
+                            return Err(self.notify_and_reject_material_mismatch(&mm, false));
+                        }
                         self.history.set_next_job_user("_TRUSTED_USER_");
                         self.klippy.print_start(&filename)?;
                     } else if self.config.file_manager.queue_gcode_uploads {
@@ -976,6 +1024,158 @@ impl AppRouter {
                 "Unknown OctoPrint endpoint: {http_method} {path}"
             ))),
         }
+    }
+    /// Check whether `filename` (under `gcodes`) has a material or print-temperature conflict
+    /// against the filament currently loaded in its target slot (`hark_cfs_slots`).
+    pub fn check_print_material_mismatch(&self, filename: &str) -> Option<PrintMaterialMismatch> {
+        let trimmed = filename.trim().trim_start_matches('/');
+        if trimmed.is_empty() {
+            return None;
+        }
+        let meta_val = self.files.get_metadata(&json!({ "filename": trimmed })).ok()?;
+        let meta = meta_val.as_object()?;
+        let raw_fil_type = meta
+            .get("filament_type")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let file_materials = crate::ui_ipc::parse_slicer_material_list(raw_fil_type);
+        let file_extr_temp = meta
+            .get("first_layer_extr_temp")
+            .or_else(|| meta.get("first_layer_extruder_temp"))
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        let file_bed_temp = meta
+            .get("first_layer_bed_temp")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+
+        let st = self.klippy.cached_status_snapshot();
+        let hark = st.get("hark_cfs_slots").and_then(Value::as_object)?;
+        let slots = hark.get("slots").and_then(Value::as_object)?;
+        let cfs_fitted = st
+            .get("k2_cfs")
+            .and_then(Value::as_object)
+            .and_then(|c| c.get("fitted"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let tool_map_external = hark
+            .get("tool_map_external")
+            .and_then(Value::as_bool)
+            .unwrap_or(!cfs_fitted);
+
+        let check_slot =
+            |slot_key: &str, file_mat: &str, check_temps: bool| -> Option<PrintMaterialMismatch> {
+                let rec = slots.get(slot_key).and_then(Value::as_object)?;
+                if rec.get("loaded").and_then(Value::as_bool) != Some(true) {
+                    return None;
+                }
+                let slot_mat = rec
+                    .get("type")
+                    .or_else(|| rec.get("material"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let slot_name = rec
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                if !file_mat.is_empty() && !slot_mat.is_empty() {
+                    if !crate::ui_ipc::materials_compatible(file_mat, slot_mat) {
+                        return Some(PrintMaterialMismatch {
+                            filename: trimmed.to_string(),
+                            slot: slot_key.to_string(),
+                            file_material: crate::ui_ipc::canonical_material_family(file_mat),
+                            slot_material: slot_mat.to_string(),
+                            slot_name: slot_name.to_string(),
+                            file_extr_temp,
+                            file_bed_temp,
+                        });
+                    }
+                    return None;
+                }
+                if check_temps && file_mat.is_empty() && file_extr_temp > 0.0 {
+                    let min_t = rec.get("min_temp").and_then(Value::as_f64).unwrap_or(0.0);
+                    let max_t = rec.get("max_temp").and_then(Value::as_f64).unwrap_or(0.0);
+                    let noz_t = rec.get("nozzle_temp").and_then(Value::as_f64).unwrap_or(0.0);
+                    let bed_t = rec.get("bed_temp").and_then(Value::as_f64).unwrap_or(0.0);
+                    let out_of_range = min_t > 0.0
+                        && max_t > 0.0
+                        && (file_extr_temp < min_t - 5.0 || file_extr_temp > max_t + 5.0);
+                    let big_dual_gap = noz_t > 0.0
+                        && bed_t > 0.0
+                        && file_bed_temp > 0.0
+                        && (file_extr_temp - noz_t).abs() >= 25.0
+                        && (file_bed_temp - bed_t).abs() >= 15.0;
+                    if out_of_range || big_dual_gap {
+                        return Some(PrintMaterialMismatch {
+                            filename: trimmed.to_string(),
+                            slot: slot_key.to_string(),
+                            file_material: String::new(),
+                            slot_material: slot_mat.to_string(),
+                            slot_name: slot_name.to_string(),
+                            file_extr_temp,
+                            file_bed_temp,
+                        });
+                    }
+                }
+                None
+            };
+
+        if !cfs_fitted || tool_map_external {
+            let fmat = file_materials.first().map(String::as_str).unwrap_or("");
+            return check_slot("E", fmat, true);
+        }
+
+        const DEFAULT_SLOTS: [&str; 4] = ["A", "B", "C", "D"];
+        let tool_map = hark.get("tool_map").and_then(Value::as_object);
+        let check_count = file_materials.len().clamp(1, 4);
+        for idx in 0..check_count {
+            let fmat = file_materials.get(idx).map(String::as_str).unwrap_or("");
+            let tkey = format!("T{idx}");
+            let mapped_slot = tool_map
+                .and_then(|tm| tm.get(&tkey))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(DEFAULT_SLOTS[idx]);
+            if let Some(mm) = check_slot(mapped_slot, fmat, idx == 0) {
+                return Some(mm);
+            }
+        }
+        None
+    }
+
+    fn notify_and_reject_material_mismatch(
+        &self,
+        mm: &PrintMaterialMismatch,
+        after_upload: bool,
+    ) -> RpcError {
+        let q = |s: &str| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', ""));
+        let prompt_script = format!(
+            "PRINT_MATERIAL_MISMATCH_PROMPT FILENAME={} SLOT={} FILE_MATERIAL={} SLOT_MATERIAL={} SLOT_NAME={} EXTR_TEMP={:.0} BED_TEMP={:.0}",
+            q(&mm.filename),
+            mm.slot,
+            q(&mm.file_material),
+            q(&mm.slot_material),
+            q(&mm.slot_name),
+            mm.file_extr_temp,
+            mm.file_bed_temp,
+        );
+        let _ = self.klippy.gcode_script(&prompt_script);
+        let suffix = if after_upload {
+            "File was uploaded; re-slice for the loaded filament or confirm in Mainsail / touchscreen."
+        } else {
+            "Re-slice for the loaded filament, or use the Mainsail / touchscreen dialog to switch slot or print anyway."
+        };
+        RpcError::bad_request(format!(
+            "Material mismatch: '{}' is sliced for {}, but Slot {} has {} loaded. {}",
+            mm.filename,
+            mm.file_summary(),
+            mm.slot,
+            mm.slot_summary(),
+            suffix
+        ))
     }
 }
 
@@ -1135,29 +1335,48 @@ impl HttpApp for AppRouter {
 
         let mut print_started = false;
         let mut print_queued = false;
-        if req.start_print && outcome.root == "gcodes" && outcome.is_gcode {
-            let klippy_ready = self.klippy.klippy_state() == KlippyState::Ready;
-            if outcome.can_start_print && klippy_ready {
-                self.history.set_next_job_user("_TRUSTED_USER_");
-                match self.klippy.print_start(&outcome.relative_path) {
-                    Ok(_) => print_started = true,
-                    Err(_) if outcome.queue_gcode_uploads => {
-                        let _ = self.job_queue.enqueue_filenames(
-                            std::slice::from_ref(&outcome.relative_path),
-                            false,
-                            false,
-                        );
-                        print_queued = true;
+        if outcome.root == "gcodes" && outcome.is_gcode {
+            let mismatch = self.check_print_material_mismatch(&outcome.relative_path);
+            if req.start_print {
+                let klippy_ready = self.klippy.klippy_state() == KlippyState::Ready;
+                if let Some(mm) = mismatch {
+                    if klippy_ready {
+                        return Err(self.notify_and_reject_material_mismatch(&mm, true));
                     }
-                    Err(_) => {}
                 }
-            } else if outcome.queue_gcode_uploads {
-                let _ = self.job_queue.enqueue_filenames(
-                    std::slice::from_ref(&outcome.relative_path),
-                    false,
-                    false,
+                if outcome.can_start_print && klippy_ready {
+                    self.history.set_next_job_user("_TRUSTED_USER_");
+                    match self.klippy.print_start(&outcome.relative_path) {
+                        Ok(_) => print_started = true,
+                        Err(_) if outcome.queue_gcode_uploads => {
+                            let _ = self.job_queue.enqueue_filenames(
+                                std::slice::from_ref(&outcome.relative_path),
+                                false,
+                                false,
+                            );
+                            print_queued = true;
+                        }
+                        Err(_) => {}
+                    }
+                } else if outcome.queue_gcode_uploads {
+                    let _ = self.job_queue.enqueue_filenames(
+                        std::slice::from_ref(&outcome.relative_path),
+                        false,
+                        false,
+                    );
+                    print_queued = true;
+                }
+            } else if let Some(mm) = mismatch {
+                let notice = format!(
+                    "// Material mismatch notice: uploaded '{}' ({}) while Slot {} has {} loaded.",
+                    mm.filename,
+                    mm.file_summary(),
+                    mm.slot,
+                    mm.slot_summary()
                 );
-                print_queued = true;
+                self.data_store.record_response(&notice);
+                self.ws_hub
+                    .broadcast_notification("notify_gcode_response", json!([notice]));
             }
         }
 

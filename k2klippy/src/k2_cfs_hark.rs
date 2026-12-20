@@ -5911,6 +5911,121 @@ impl HarkCfsSlots {
         Ok(targets)
     }
 
+    /// Surface an interactive Mainsail / Fluidd `action:prompt_*` warning dialog when a print's
+    /// sliced material conflicts with the filament loaded in the target slot.
+    pub fn cmd_print_material_mismatch_prompt(
+        &self,
+        host: &mut dyn HostAdapter,
+        gcmd: &GcodeParams,
+    ) -> Result<(), String> {
+        let filename = gcmd.req_str("FILENAME")?.trim();
+        if filename.is_empty() {
+            return Err("PRINT_MATERIAL_MISMATCH_PROMPT requires FILENAME".to_string());
+        }
+        let slot = gcmd
+            .get_str("SLOT")
+            .and_then(|s| Self::parse_slot_param(s).ok())
+            .unwrap_or_else(|| EXTERNAL_SLOT.to_string());
+        let file_mat = gcmd.get_str("FILE_MATERIAL").unwrap_or("").trim();
+        let slot_mat = gcmd.get_str("SLOT_MATERIAL").unwrap_or("").trim();
+        let slot_name = gcmd.get_str("SLOT_NAME").unwrap_or("").trim();
+        let extr_t = gcmd.get_f64("EXTR_TEMP", Some(0.0))?.unwrap_or(0.0);
+        let bed_t = gcmd.get_f64("BED_TEMP", Some(0.0))?.unwrap_or(0.0);
+
+        let file_desc = match (!file_mat.is_empty(), extr_t > 0.0 || bed_t > 0.0) {
+            (true, true) => format!("{file_mat} ({extr_t:.0}C / {bed_t:.0}C)"),
+            (true, false) => file_mat.to_string(),
+            (false, true) => format!("Temp {extr_t:.0}C / {bed_t:.0}C"),
+            (false, false) => "Unknown".to_string(),
+        };
+        let slot_desc = if !slot_name.is_empty() && !slot_mat.is_empty() {
+            format!("{slot_name} ({slot_mat})")
+        } else if !slot_mat.is_empty() {
+            slot_mat.to_string()
+        } else {
+            self.describe_slot(&slot)
+        };
+        let lines = vec![
+            format!("File: {filename}"),
+            format!("Sliced for: {file_desc}"),
+            format!("Loaded in Slot {slot}: {slot_desc}"),
+        ];
+        host.respond_info(&format!(
+            "Material mismatch: '{filename}' is sliced for {file_desc}, but Slot {slot} has {slot_desc} loaded."
+        ));
+
+        let safe_for_btn = !filename.contains('|') && !filename.contains('\n') && !filename.contains('\r');
+        let mut buttons: Vec<(String, String, &'static str)> = Vec::new();
+        if safe_for_btn && !file_mat.is_empty() && !file_mat.contains('|') {
+            buttons.push((
+                format!("Set Slot {slot} -> {file_mat} & Print"),
+                format!(
+                    "PRINT_START_OVERRIDE FILENAME={} SET_SLOT={slot} SET_MATERIAL={}",
+                    Self::quote_gcode_val(filename),
+                    Self::quote_gcode_val(file_mat)
+                ),
+                "primary",
+            ));
+        }
+        if safe_for_btn {
+            buttons.push((
+                "Print Anyway".to_string(),
+                format!(
+                    "PRINT_START_OVERRIDE FILENAME={}",
+                    Self::quote_gcode_val(filename)
+                ),
+                "warning",
+            ));
+        }
+        let footer = vec![(
+            "Cancel".to_string(),
+            "CFS_SLOTS_CLOSE".to_string(),
+            "secondary",
+        )];
+        self.emit_prompt(host, "Material Mismatch Warning", &lines, &buttons, &footer);
+        Ok(())
+    }
+
+    /// Confirm starting a print after a material mismatch dialog, optionally updating the target
+    /// slot profile first (which clears stale SmartPrime calibration and syncs `lane_data`).
+    pub fn cmd_print_start_override(
+        &mut self,
+        host: &mut dyn HostAdapter,
+        gcmd: &GcodeParams,
+        cfs_fitted: bool,
+    ) -> Result<Option<String>, String> {
+        let filename = gcmd.req_str("FILENAME")?.trim().trim_start_matches('/');
+        if filename.is_empty()
+            || filename.contains('\n')
+            || filename.contains('\r')
+            || filename.contains('\0')
+        {
+            return Err("PRINT_START_OVERRIDE requires a valid FILENAME".to_string());
+        }
+        host.respond_raw("// action:prompt_end");
+        let mut updated_slot: Option<String> = None;
+        if let Some(raw_mat) = gcmd.get_str("SET_MATERIAL").map(str::trim).filter(|s| !s.is_empty())
+        {
+            let slot = gcmd
+                .get_str("SET_SLOT")
+                .map(Self::parse_slot_param)
+                .transpose()?
+                .unwrap_or_else(|| EXTERNAL_SLOT.to_string());
+            let mat_up = raw_mat.to_ascii_uppercase();
+            let gen_name = format!("Generic {mat_up}");
+            let set_cmd = GcodeParams::parse_line(&format!(
+                "CFS_SLOT_SET SLOT={slot} NAME={} TYPE={} PA=0",
+                Self::quote_gcode_val(&gen_name),
+                Self::quote_gcode_val(&mat_up),
+            ));
+            self.cmd_cfs_slot_set_ex(host, &set_cmd, cfs_fitted)?;
+            updated_slot = Some(slot);
+        }
+        let escaped = filename.replace('\\', "\\\\").replace('"', "\\\"");
+        host.run_gcode(&format!("SDCARD_PRINT_FILE FILENAME=\"{escaped}\""))?;
+        Ok(updated_slot)
+    }
+
     pub fn cmd_cfs_slot_apply(
         &self,
         host: &mut dyn HostAdapter,
@@ -16805,6 +16920,20 @@ impl K2CfsHarkSuite {
                     }
                 }
             }
+            "PRINT_MATERIAL_MISMATCH_PROMPT" => {
+                self.cfs_slots
+                    .cmd_print_material_mismatch_prompt(host, &gcmd)?;
+            }
+            "PRINT_START_OVERRIDE" => {
+                if let Some(slot) =
+                    self.cfs_slots
+                        .cmd_print_start_override(host, &gcmd, self.cfs.fitted)?
+                {
+                    if !self.pending_optical_cache_clears.contains(&slot) {
+                        self.pending_optical_cache_clears.push(slot);
+                    }
+                }
+            }
             "CFS_SLOT_APPLY" => {
                 self.cfs_slots
                     .cmd_cfs_slot_apply(host, &gcmd, Some(&mut self.pid_profiles))?
@@ -20296,5 +20425,123 @@ mod tests {
         assert!(cleared.contains(&"A".to_string()));
         assert!(cleared.contains(&"B".to_string()));
         assert!(!cleared.contains(&"C".to_string()));
+    }
+
+    #[test]
+    fn test_print_material_mismatch_prompt_and_override() {
+        let dir = TempTestDir::new("mm_prompt");
+        let cr_dir = dir.path.join("creality");
+        fs::create_dir_all(&cr_dir).unwrap();
+        fs::write(
+            cr_dir.join("material_database.json"),
+            json!({
+                "result": {
+                    "list": [
+                        {
+                            "base": { "id": "00001", "name": "Generic PLA", "brand": "Generic", "meterialType": "PLA" },
+                            "kvParam": { "nozzle_temperature": "220", "hot_plate_temp": "50", "filament_flow_ratio": "0.98", "pressure_advance": "0.04" }
+                        },
+                        {
+                            "base": { "id": "00003", "name": "Generic PETG", "brand": "Generic", "meterialType": "PETG" },
+                            "kvParam": { "nozzle_temperature": "250", "hot_plate_temp": "70", "filament_flow_ratio": "0.95", "pressure_advance": "0.1" }
+                        }
+                    ]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut cfs_cfg = K2CfsConfig::default();
+        cfs_cfg.stats_path = dir.path.join("cfs_stats.json");
+        let mut plr_cfg = HarkPlrConfig::default();
+        plr_cfg.state_path = dir.path.join("plr.json");
+        let mut suite = K2CfsHarkSuite {
+            motor_bus: K2MotorBus::new(K2MotorBusConfig::default()),
+            cfs_slots: HarkCfsSlots::open(dir.path.join("slots.json"), cr_dir),
+            pid_profiles: HarkPidProfiles::open(dir.path.join("pids.json"), BTreeMap::new()),
+            cfs: K2Cfs::new(cfs_cfg),
+            chamber: HarkChamber::new(HarkChamberConfig::default()),
+            plr: HarkPlr::open(plr_cfg),
+            safety: HarkSafety::new(HarkSafetyConfig::default()),
+            fan_feedback: FanFeedback::new(1).unwrap(),
+            fans: HarkFans::open(dir.path.join("fans.json")),
+            bed_power: HarkBedPower::open(dir.path.join("bed.json"), "auto"),
+            maintenance: HarkMaintenance::open(dir.path.join("maint.json")),
+            flow_cal: HarkFlowCal::default(),
+            calib: HarkCalib::new(),
+            mesh_check: HarkMeshCheck::new(),
+            last_safety_poll_time: None,
+            pending_optical_cache_clears: Vec::new(),
+        };
+        let mut host = MockHost::default();
+        let mut tr = MockTransport::new();
+
+        suite
+            .dispatch_gcode(
+                &mut host,
+                &mut tr,
+                "CFS_SLOT_SET SLOT=E FILAMENT=\"Generic PETG\" COLOR=FFFFFF CAL_TS=1797739999",
+                None,
+                &[],
+                10.0,
+            )
+            .unwrap();
+        let _ = suite.take_pending_optical_cache_clears();
+        host.raws.clear();
+        host.gcodes.clear();
+
+        // 1. PRINT_MATERIAL_MISMATCH_PROMPT emits Mainsail action:prompt dialog with 3 options
+        suite
+            .dispatch_gcode(
+                &mut host,
+                &mut tr,
+                "PRINT_MATERIAL_MISMATCH_PROMPT FILENAME=\"cableguide_PLA.gcode\" SLOT=E FILE_MATERIAL=PLA SLOT_MATERIAL=PETG SLOT_NAME=\"Generic PETG\" EXTR_TEMP=220 BED_TEMP=50",
+                None,
+                &[],
+                10.0,
+            )
+            .unwrap();
+        assert!(host
+            .raws
+            .iter()
+            .any(|l| l.contains("action:prompt_begin Material Mismatch Warning")));
+        assert!(host.raws.iter().any(|l| {
+            l.contains("Set Slot E -> PLA & Print|PRINT_START_OVERRIDE FILENAME=\"cableguide_PLA.gcode\" SET_SLOT=E SET_MATERIAL=\"PLA\"|primary")
+        }));
+        assert!(host.raws.iter().any(|l| {
+            l.contains("Print Anyway|PRINT_START_OVERRIDE FILENAME=\"cableguide_PLA.gcode\"|warning")
+        }));
+        assert!(host
+            .raws
+            .iter()
+            .any(|l| l.contains("action:prompt_footer_button Cancel|CFS_SLOTS_CLOSE|secondary")));
+        assert!(host.raws.iter().any(|l| l.contains("action:prompt_show")));
+
+        // 2. PRINT_START_OVERRIDE with SET_SLOT + SET_MATERIAL updates Slot E, clears cal cache,
+        //    dismisses prompt, and starts SDCARD_PRINT_FILE.
+        host.raws.clear();
+        host.gcodes.clear();
+        suite
+            .dispatch_gcode(
+                &mut host,
+                &mut tr,
+                "PRINT_START_OVERRIDE FILENAME=\"cableguide_PLA.gcode\" SET_SLOT=E SET_MATERIAL=\"PLA\"",
+                None,
+                &[],
+                10.0,
+            )
+            .unwrap();
+        assert!(host.raws.iter().any(|l| l.contains("action:prompt_end")));
+        let rec_e = &suite.cfs_slots.slots["E"];
+        assert_eq!(rec_e.material_type, "PLA");
+        assert_eq!(rec_e.name, "Generic PLA");
+        assert_eq!(rec_e.smart_prime_ts, 0.0);
+        assert_eq!(rec_e.pressure_advance, 0.0);
+        assert_eq!(suite.take_pending_optical_cache_clears(), vec!["E".to_string()]);
+        assert!(host
+            .gcodes
+            .iter()
+            .any(|g| g == "SDCARD_PRINT_FILE FILENAME=\"cableguide_PLA.gcode\""));
     }
 }

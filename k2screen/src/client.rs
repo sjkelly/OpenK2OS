@@ -471,6 +471,8 @@ impl SimUiClient {
                 first_layer_bed_temp: 60.0,
                 first_layer_extruder_temp: 220.0,
                 thumb_rel_path: ".thumbs/3DBenchy_PLA_34m-300x300.png".to_string(),
+                filament_type: "PLA".to_string(),
+                nozzle_diameter: 0.4,
             },
             UiFileEntry {
                 path: "CalibrationCube_PETG_18m.gcode".to_string(),
@@ -482,6 +484,8 @@ impl SimUiClient {
                 first_layer_bed_temp: 75.0,
                 first_layer_extruder_temp: 245.0,
                 thumb_rel_path: ".thumbs/CalibrationCube_PETG_18m-300x300.png".to_string(),
+                filament_type: "PETG".to_string(),
+                nozzle_diameter: 0.4,
             },
         ];
 
@@ -774,6 +778,23 @@ impl SimUiClient {
                                 c.loaded = c.name.eq_ignore_ascii_case(&slot);
                             }
                             self.snap.display_message = format!("Loading slot {slot} and purging");
+                        }
+                    } else if up.starts_with("CFS_SLOT_SET ") {
+                        if let Some(slot) = parse_gcode_kv(&up, "SLOT") {
+                            let mat = parse_gcode_kv(&up, "TYPE")
+                                .or_else(|| parse_gcode_kv(&up, "MATERIAL"))
+                                .unwrap_or_default();
+                            if let Some(c) = self
+                                .snap
+                                .cfs_slots
+                                .iter_mut()
+                                .find(|c| c.name.eq_ignore_ascii_case(&slot))
+                            {
+                                if !mat.is_empty() {
+                                    c.material = mat;
+                                }
+                                c.loaded = true;
+                            }
                         }
                     } else if up.starts_with("CFS_UNLOAD_ACTIVE") {
                         if !self.snap.cfs_connected {

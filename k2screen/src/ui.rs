@@ -4,7 +4,10 @@
 //! so every screen, gesture, modal, keypad, keyboard, and confirmation flow can be
 //! verified deterministically in headless tests and simulators.
 
-use k2raker::ui_ipc::{CfsSlotInfo, PrintState, UiCommand, UiFileEntry, UiReply, UiSnapshot};
+use k2raker::ui_ipc::{
+    canonical_material_family, materials_compatible, parse_slicer_material_list, CfsSlotInfo,
+    PrintState, UiCommand, UiFileEntry, UiReply, UiSnapshot,
+};
 
 use crate::fb::{Canvas, FontSize, Rect, TextAlign};
 use crate::settings::{spool_material_spec, ScreenSettings, SPOOL_MATERIALS};
@@ -113,6 +116,7 @@ pub enum UiAction {
     KbSubmit,
     CloseModal,
     ConfirmYes,
+    ConfirmMaterialMismatch { idx: usize, switch_slot: bool },
     DismissToast,
     NoOp,
 }
@@ -150,6 +154,24 @@ pub enum Modal {
         symbols: bool,
         show_secret: bool,
     },
+    MaterialMismatch {
+        idx: usize,
+        filename: String,
+        slot: String,
+        file_material: String,
+        slot_material: String,
+        extr_temp: f32,
+        bed_temp: f32,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScreenMaterialMismatch {
+    pub slot: String,
+    pub file_material: String,
+    pub slot_material: String,
+    pub extr_temp: f32,
+    pub bed_temp: f32,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -258,6 +280,24 @@ impl UiApp {
         } else if snap.display_message.contains("Silent mode OFF") {
             self.silent_mode = false;
         }
+        // Keep local rear-spool selector in sync with Klipper's authoritative Slot E material
+        // whenever hark_cfs_slots reports a loaded external spool.
+        if !snap.cfs_connected {
+            if let Some(slot_e) = snap
+                .cfs_slots
+                .iter()
+                .find(|s| s.name.eq_ignore_ascii_case("E"))
+            {
+                if slot_e.loaded && !slot_e.material.trim().is_empty() {
+                    let fam = canonical_material_family(&slot_e.material);
+                    if SPOOL_MATERIALS.iter().any(|(m, _, _)| *m == fam)
+                        && !self.settings.spool_material.eq_ignore_ascii_case(&fam)
+                    {
+                        self.settings.spool_material = fam;
+                    }
+                }
+            }
+        }
         let changed = match self.rendered_snap.as_ref() {
             Some(prev) => !snapshot_visibly_equal(prev, &snap, self.screen),
             None => true,
@@ -359,6 +399,106 @@ impl UiApp {
         !self.snap.cfs_connected
             || self.snap.active_slot.eq_ignore_ascii_case("E")
             || (self.snap.active_slot.is_empty() && self.snap.filament_detected)
+    }
+
+    /// Return `(display_material, default_load_temp_c, swatch_rgb)` for the rear external spool,
+    /// preferring Klipper's authoritative `hark_cfs_slots.slots["E"]` over local settings.
+    fn rear_spool_display(&self) -> (String, u16, u32) {
+        if let Some(slot_e) = self
+            .snap
+            .cfs_slots
+            .iter()
+            .find(|s| s.name.eq_ignore_ascii_case("E"))
+        {
+            if slot_e.loaded && !slot_e.material.trim().is_empty() {
+                let raw = slot_e.material.trim();
+                let fam = canonical_material_family(raw);
+                let (_, temp, fallback_col) = spool_material_spec(&fam);
+                let col = if slot_e.color_rgb != 0 {
+                    0xff00_0000 | slot_e.color_rgb
+                } else {
+                    fallback_col
+                };
+                return (raw.to_string(), temp, col);
+            }
+        }
+        let (canon, temp, col) = spool_material_spec(&self.settings.spool_material);
+        (canon.to_string(), temp, col)
+    }
+
+    /// Return `(slot_name, loaded_material)` for the slot that will print a single-tool file.
+    fn target_print_slot_material(&self) -> Option<(String, String)> {
+        if !self.snap.cfs_connected {
+            let slot_e = self
+                .snap
+                .cfs_slots
+                .iter()
+                .find(|s| s.name.eq_ignore_ascii_case("E"))?;
+            if slot_e.loaded && !slot_e.material.trim().is_empty() {
+                return Some(("E".to_string(), slot_e.material.trim().to_string()));
+            }
+            return None;
+        }
+        let wanted = if !self.snap.active_slot.is_empty() {
+            self.snap.active_slot.as_str()
+        } else {
+            "A"
+        };
+        let slot = self
+            .snap
+            .cfs_slots
+            .iter()
+            .find(|s| s.name.eq_ignore_ascii_case(wanted))?;
+        if slot.loaded && !slot.material.trim().is_empty() {
+            Some((slot.name.clone(), slot.material.trim().to_string()))
+        } else {
+            None
+        }
+    }
+
+    /// Detect whether `f`'s sliced material conflicts with the currently loaded slot material.
+    pub fn check_file_material_mismatch(&self, f: &UiFileEntry) -> Option<ScreenMaterialMismatch> {
+        let (slot_name, slot_mat) = self.target_print_slot_material()?;
+        let file_mat_raw = parse_slicer_material_list(&f.filament_type)
+            .into_iter()
+            .next()
+            .unwrap_or_default();
+        if !file_mat_raw.is_empty() {
+            if !materials_compatible(&file_mat_raw, &slot_mat) {
+                return Some(ScreenMaterialMismatch {
+                    slot: slot_name,
+                    file_material: canonical_material_family(&file_mat_raw),
+                    slot_material: slot_mat,
+                    extr_temp: f.first_layer_extruder_temp,
+                    bed_temp: f.first_layer_bed_temp,
+                });
+            }
+            return None;
+        }
+        None
+    }
+
+    fn emit_start_preview_print(&mut self, idx: usize, effects: &mut Vec<UiEffect>) {
+        if let Some(f) = self.files.get(idx) {
+            let cmd = if self.preview_flags.any_set() {
+                UiCommand::PrintEdited {
+                    filename: f.path.clone(),
+                    disable_bed_mesh: self.preview_flags.disable_bed_mesh,
+                    disable_qgl: self.preview_flags.disable_qgl,
+                    disable_z_tilt: self.preview_flags.disable_z_tilt,
+                    disable_bed_leveling: self.preview_flags.disable_bed_mesh,
+                    disable_nozzle_clean: self.preview_flags.disable_nozzle_clean,
+                    disable_purge_line: self.preview_flags.disable_purge_line,
+                    disable_timelapse: self.preview_flags.disable_timelapse,
+                }
+            } else {
+                UiCommand::PrintStart {
+                    filename: f.path.clone(),
+                }
+            };
+            effects.push(UiEffect::SendCommand(cmd));
+            self.screen = Screen::Home;
+        }
     }
 
     pub fn tick(&mut self, now_ms: u64) {
@@ -501,10 +641,16 @@ impl UiApp {
                 let (canon, temp, _) = spool_material_spec(mat);
                 self.settings.spool_material = canon.to_string();
                 effects.push(UiEffect::SaveSettings(self.settings.clone()));
+                effects.push(UiEffect::SendCommand(UiCommand::RunGcode {
+                    script: format!(
+                        "CFS_SLOT_SET SLOT=E NAME=\"Generic {canon}\" TYPE={canon} PA=0"
+                    ),
+                }));
                 self.show_toast(format!("Rear spool: {canon} ({temp}°C)"), false, now_ms);
             }
             UiAction::CycleSpoolMaterial => {
-                let cur = spool_material_spec(&self.settings.spool_material).0;
+                let (cur_raw, _, _) = self.rear_spool_display();
+                let cur = spool_material_spec(&canonical_material_family(&cur_raw)).0;
                 let idx = SPOOL_MATERIALS
                     .iter()
                     .position(|(m, _, _)| *m == cur)
@@ -513,6 +659,11 @@ impl UiApp {
                     SPOOL_MATERIALS[(idx + 1) % SPOOL_MATERIALS.len()];
                 self.settings.spool_material = next_mat.to_string();
                 effects.push(UiEffect::SaveSettings(self.settings.clone()));
+                effects.push(UiEffect::SendCommand(UiCommand::RunGcode {
+                    script: format!(
+                        "CFS_SLOT_SET SLOT=E NAME=\"Generic {next_mat}\" TYPE={next_mat} PA=0"
+                    ),
+                }));
                 self.show_toast(
                     format!("Rear spool: {next_mat} ({next_temp}°C)"),
                     false,
@@ -668,26 +819,48 @@ impl UiApp {
                         true,
                         now_ms,
                     );
-                } else if let Some(f) = self.files.get(idx) {
-                    let cmd = if self.preview_flags.any_set() {
-                        UiCommand::PrintEdited {
-                            filename: f.path.clone(),
-                            disable_bed_mesh: self.preview_flags.disable_bed_mesh,
-                            disable_qgl: self.preview_flags.disable_qgl,
-                            disable_z_tilt: self.preview_flags.disable_z_tilt,
-                            disable_bed_leveling: self.preview_flags.disable_bed_mesh,
-                            disable_nozzle_clean: self.preview_flags.disable_nozzle_clean,
-                            disable_purge_line: self.preview_flags.disable_purge_line,
-                            disable_timelapse: self.preview_flags.disable_timelapse,
-                        }
+                } else if let Some(f) = self.files.get(idx).cloned() {
+                    if let Some(mm) = self.check_file_material_mismatch(&f) {
+                        self.modal = Some(Modal::MaterialMismatch {
+                            idx,
+                            filename: f.path,
+                            slot: mm.slot,
+                            file_material: mm.file_material,
+                            slot_material: mm.slot_material,
+                            extr_temp: mm.extr_temp,
+                            bed_temp: mm.bed_temp,
+                        });
                     } else {
-                        UiCommand::PrintStart {
-                            filename: f.path.clone(),
-                        }
-                    };
-                    effects.push(UiEffect::SendCommand(cmd));
-                    self.screen = Screen::Home;
+                        self.emit_start_preview_print(idx, &mut effects);
+                    }
                 }
+            }
+            UiAction::ConfirmMaterialMismatch { idx, switch_slot } => {
+                let pending = self.modal.take();
+                if switch_slot {
+                    if let Some(Modal::MaterialMismatch {
+                        slot,
+                        file_material,
+                        ..
+                    }) = pending
+                    {
+                        if !file_material.is_empty() {
+                            if slot.eq_ignore_ascii_case("E") {
+                                let fam = canonical_material_family(&file_material);
+                                if SPOOL_MATERIALS.iter().any(|(m, _, _)| *m == fam) {
+                                    self.settings.spool_material = fam;
+                                    effects.push(UiEffect::SaveSettings(self.settings.clone()));
+                                }
+                            }
+                            effects.push(UiEffect::SendCommand(UiCommand::RunGcode {
+                                script: format!(
+                                    "CFS_SLOT_SET SLOT={slot} NAME=\"Generic {file_material}\" TYPE={file_material} PA=0"
+                                ),
+                            }));
+                        }
+                    }
+                }
+                self.emit_start_preview_print(idx, &mut effects);
             }
             UiAction::RequestDeleteFile(idx) => {
                 if let Some(f) = self.files.get(idx) {
@@ -1972,11 +2145,12 @@ impl UiApp {
             );
         }
 
-        let (cur_mat, cur_temp, _) = spool_material_spec(&self.settings.spool_material);
+        let (cur_mat, cur_temp, _) = self.rear_spool_display();
+        let cur_fam = canonical_material_family(&cur_mat);
         if !self.snap.cfs_connected {
             for (mi, &(m_name, _, _)) in SPOOL_MATERIALS.iter().enumerate() {
                 let mr = Rect::new(right_r.x + 12 + (mi as i32) * 62, right_r.y + 274, 58, 30);
-                let sel = m_name == cur_mat;
+                let sel = m_name == cur_fam;
                 draw_card(
                     c,
                     mr,
@@ -2107,11 +2281,22 @@ impl UiApp {
             let col = (slot % 3) as i32;
             let row = (slot / 3) as i32;
             let cr = Rect::new(area.x + col * (cw + 10), area.y + 54 + row * (ch + 10), cw, ch);
-            draw_card(c, cr, 10, t.card_bg, t.border);
+            let f = self.files[idx].clone();
+            let mismatch = self.check_file_material_mismatch(&f);
+            let file_mat = parse_slicer_material_list(&f.filament_type)
+                .into_iter()
+                .next()
+                .unwrap_or_default();
+            draw_card(
+                c,
+                cr,
+                10,
+                t.card_bg,
+                if mismatch.is_some() { t.warning } else { t.border },
+            );
 
             let thumb_r = Rect::new(cr.x + 8, cr.y + 8, cw - 16, 102);
             draw_card(c, thumb_r, 8, t.card_alt_bg, t.border);
-            let f = self.files[idx].clone();
             if !f.thumb_rel_path.is_empty() {
                 if let Some(img) = thumbs.get_or_load(&f.thumb_rel_path, 200, 96) {
                     c.blit_fit(img, thumb_r);
@@ -2121,6 +2306,20 @@ impl UiApp {
             } else {
                 c.draw_text_ellipsis(thumb_r, 1, t.text_muted, TextAlign::Center, "GCODE");
             }
+            if !file_mat.is_empty() {
+                let badge_txt = if mismatch.is_some() {
+                    format!("! {file_mat}")
+                } else {
+                    file_mat.clone()
+                };
+                draw_badge(
+                    c,
+                    Rect::new(thumb_r.x + thumb_r.w - 68, thumb_r.y + 4, 64, 22),
+                    &badge_txt,
+                    if mismatch.is_some() { t.warning } else { t.card_bg },
+                    if mismatch.is_some() { 0xff0f_172a } else { t.text },
+                );
+            }
 
             c.draw_text_ellipsis(
                 Rect::new(cr.x + 8, cr.y + 116, cw - 16, 24),
@@ -2129,16 +2328,34 @@ impl UiApp {
                 TextAlign::Left,
                 &f.path,
             );
-            let meta_line = format!(
-                "{}  {:.0}/{:.0}°",
-                format_duration(f.estimated_time_s),
-                f.first_layer_extruder_temp,
-                f.first_layer_bed_temp
-            );
+            let meta_line = if let Some(ref mm) = mismatch {
+                format!(
+                    "! {} != {}  {:.0}/{:.0}°",
+                    mm.file_material,
+                    mm.slot_material,
+                    f.first_layer_extruder_temp,
+                    f.first_layer_bed_temp
+                )
+            } else if !file_mat.is_empty() {
+                format!(
+                    "{} · {}  {:.0}/{:.0}°",
+                    file_mat,
+                    format_duration(f.estimated_time_s),
+                    f.first_layer_extruder_temp,
+                    f.first_layer_bed_temp
+                )
+            } else {
+                format!(
+                    "{}  {:.0}/{:.0}°",
+                    format_duration(f.estimated_time_s),
+                    f.first_layer_extruder_temp,
+                    f.first_layer_bed_temp
+                )
+            };
             c.draw_text_ellipsis_sized(
                 Rect::new(cr.x + 8, cr.y + 144, cw - 16, 22),
                 FontSize::Sm,
-                t.text_muted,
+                if mismatch.is_some() { t.warning } else { t.text_muted },
                 TextAlign::Left,
                 &meta_line,
             );
@@ -2175,21 +2392,40 @@ impl UiApp {
             TextAlign::Left,
             &f.path,
         );
+        let mismatch = self.check_file_material_mismatch(&f);
+        let file_mat = parse_slicer_material_list(&f.filament_type)
+            .into_iter()
+            .next()
+            .unwrap_or_default();
+        let mat_line = if let Some(ref mm) = mismatch {
+            format!("Material: {} (Slot {}: {})", mm.file_material, mm.slot, mm.slot_material)
+        } else if !file_mat.is_empty() {
+            format!("Material: {file_mat}")
+        } else {
+            "Material: (not set in file)".to_string()
+        };
         let mb = (f.size_bytes as f32) / (1024.0 * 1024.0);
         let lines = [
-            format!("Time: {}", format_duration(f.estimated_time_s)),
-            format!("Layers: {}   Size: {:.1} MB", f.layer_count, mb),
-            format!("Filament: {:.2} m", f.filament_total_mm / 1000.0),
-            format!(
-                "1st Layer: {:.0}°C / {:.0}°C",
-                f.first_layer_extruder_temp, f.first_layer_bed_temp
+            (format!("Time: {}", format_duration(f.estimated_time_s)), t.text_muted),
+            (format!("Layers: {}   Size: {:.1} MB", f.layer_count, mb), t.text_muted),
+            (format!("Filament: {:.2} m", f.filament_total_mm / 1000.0), t.text_muted),
+            (
+                format!(
+                    "1st Layer: {:.0}°C / {:.0}°C",
+                    f.first_layer_extruder_temp, f.first_layer_bed_temp
+                ),
+                t.text_muted,
+            ),
+            (
+                mat_line,
+                if mismatch.is_some() { t.warning } else { t.text_muted },
             ),
         ];
-        for (li, line) in lines.iter().enumerate() {
+        for (li, (line, col)) in lines.iter().enumerate() {
             c.draw_text_ellipsis_sized(
-                Rect::new(left_r.x + 12, left_r.y + 280 + (li as i32) * 30, 258, 24),
+                Rect::new(left_r.x + 12, left_r.y + 276 + (li as i32) * 26, 258, 22),
                 FontSize::Sm,
-                t.text_muted,
+                *col,
                 TextAlign::Left,
                 line,
             );
@@ -2241,6 +2477,17 @@ impl UiApp {
                 t.warning,
                 0xff0f_172a,
             );
+        } else if let Some(ref mm) = mismatch {
+            draw_badge(
+                c,
+                Rect::new(right_r.x + 12, right_r.y + 278, 376, 36),
+                &format!(
+                    "MISMATCH: File {} != Slot {} {}",
+                    mm.file_material, mm.slot, mm.slot_material
+                ),
+                t.warning,
+                0xff0f_172a,
+            );
         } else if !self.snap.cfs_connected && !self.snap.filament_detected {
             draw_badge(
                 c,
@@ -2256,13 +2503,20 @@ impl UiApp {
         let start_r = Rect::new(right_r.x + 246, right_r.y + 346, 142, 58);
         draw_button(c, back_r, "Back", 1, t.btn_bg, t.text, Some(t.border));
         draw_button(c, del_r, "Delete", 1, t.danger, 0xffff_ffff, None);
+        let (start_lbl, start_bg, start_fg) = if print_busy {
+            ("Print Busy", t.card_alt_bg, t.text_muted)
+        } else if mismatch.is_some() {
+            ("Start (!)", t.warning, 0xff0f_172a)
+        } else {
+            ("Start Print", t.success, 0xffff_ffff)
+        };
         draw_button(
             c,
             start_r,
-            if print_busy { "Print Busy" } else { "Start Print" },
+            start_lbl,
             1,
-            if print_busy { t.card_alt_bg } else { t.success },
-            if print_busy { t.text_muted } else { 0xffff_ffff },
+            start_bg,
+            start_fg,
             if print_busy { Some(t.border) } else { None },
         );
         self.hit_map.push(back_r, UiAction::OpenScreen(Screen::Files));
@@ -2423,7 +2677,8 @@ impl UiApp {
         let cfs_box = Rect::new(area.x, area.y, area.w, 200);
         draw_card(c, cfs_box, 12, t.card_bg, t.border);
         let rear_unload = self.is_rear_spool_unload();
-        let (mat_name, mat_temp, mat_color) = spool_material_spec(&self.settings.spool_material);
+        let (mat_name, mat_temp, mat_color) = self.rear_spool_display();
+        let mat_fam = canonical_material_family(&mat_name);
         if self.snap.cfs_connected {
             let cfs_title = format!(
                 "CFS Filament (Online)  Active: {}",
@@ -2438,7 +2693,7 @@ impl UiApp {
             c.draw_text(cfs_box.x + 12, cfs_box.y + 12, 1, t.text, "Rear Spool (No CFS)");
             for (mi, &(m_lbl, _, _)) in SPOOL_MATERIALS.iter().enumerate() {
                 let pr = Rect::new(cfs_box.x + 196 + (mi as i32) * 66, cfs_box.y + 7, 60, 30);
-                let sel = m_lbl == mat_name;
+                let sel = m_lbl == mat_fam;
                 draw_card(
                     c,
                     pr,
@@ -2514,11 +2769,7 @@ impl UiApp {
             );
             let ext_mat_txt = format!("{mat_name} · {mat_temp}°C");
             let mat_lbl = if is_external {
-                if !self.snap.cfs_connected || slot.material.is_empty() {
-                    ext_mat_txt.as_str()
-                } else {
-                    slot.material.as_str()
-                }
+                ext_mat_txt.as_str()
             } else if slot.material.is_empty() {
                 "Empty"
             } else {
@@ -3010,6 +3261,100 @@ impl UiApp {
                 );
                 self.hit_map.push(cancel_r, UiAction::CloseModal);
                 self.hit_map.push(ok_r, UiAction::ConfirmYes);
+            }
+            Modal::MaterialMismatch {
+                idx,
+                filename,
+                slot,
+                file_material,
+                slot_material,
+                extr_temp,
+                bed_temp,
+            } => {
+                let mr = Rect::new(90, 92, 620, 286);
+                draw_card(c, mr, 14, t.card_bg, t.warning);
+                self.hit_map.push(mr, UiAction::NoOp);
+                c.draw_text_ellipsis(
+                    Rect::new(mr.x + 18, mr.y + 18, mr.w - 36, 32),
+                    2,
+                    t.warning,
+                    TextAlign::Center,
+                    "Material Mismatch!",
+                );
+                c.draw_text_ellipsis_sized(
+                    Rect::new(mr.x + 20, mr.y + 62, mr.w - 40, 24),
+                    FontSize::Sm,
+                    t.text,
+                    TextAlign::Center,
+                    &format!("File: {filename}"),
+                );
+                c.draw_text_ellipsis(
+                    Rect::new(mr.x + 20, mr.y + 96, mr.w - 40, 28),
+                    1,
+                    t.warning,
+                    TextAlign::Center,
+                    &format!(
+                        "Sliced for: {} ({:.0}°C / {:.0}°C)",
+                        if file_material.is_empty() {
+                            "Unknown"
+                        } else {
+                            file_material.as_str()
+                        },
+                        extr_temp,
+                        bed_temp
+                    ),
+                );
+                c.draw_text_ellipsis(
+                    Rect::new(mr.x + 20, mr.y + 130, mr.w - 40, 28),
+                    1,
+                    t.text_muted,
+                    TextAlign::Center,
+                    &format!("Loaded in Slot {slot}: {slot_material}"),
+                );
+                if !file_material.is_empty() {
+                    let cancel_r = Rect::new(mr.x + 18, mr.y + 204, 152, 58);
+                    let switch_r = Rect::new(mr.x + 182, mr.y + 204, 244, 58);
+                    let anyway_r = Rect::new(mr.x + 438, mr.y + 204, 164, 58);
+                    draw_button(c, cancel_r, "Cancel", 1, t.btn_bg, t.text, Some(t.border));
+                    draw_button(
+                        c,
+                        switch_r,
+                        &format!("Set {slot} -> {file_material} & Print"),
+                        1,
+                        t.btn_active,
+                        0xffff_ffff,
+                        None,
+                    );
+                    draw_button(c, anyway_r, "Print Anyway", 1, t.danger, 0xffff_ffff, None);
+                    self.hit_map.push(cancel_r, UiAction::CloseModal);
+                    self.hit_map.push(
+                        switch_r,
+                        UiAction::ConfirmMaterialMismatch {
+                            idx: *idx,
+                            switch_slot: true,
+                        },
+                    );
+                    self.hit_map.push(
+                        anyway_r,
+                        UiAction::ConfirmMaterialMismatch {
+                            idx: *idx,
+                            switch_slot: false,
+                        },
+                    );
+                } else {
+                    let cancel_r = Rect::new(mr.x + 28, mr.y + 204, 268, 58);
+                    let anyway_r = Rect::new(mr.x + 324, mr.y + 204, 268, 58);
+                    draw_button(c, cancel_r, "Cancel", 1, t.btn_bg, t.text, Some(t.border));
+                    draw_button(c, anyway_r, "Print Anyway", 1, t.danger, 0xffff_ffff, None);
+                    self.hit_map.push(cancel_r, UiAction::CloseModal);
+                    self.hit_map.push(
+                        anyway_r,
+                        UiAction::ConfirmMaterialMismatch {
+                            idx: *idx,
+                            switch_slot: false,
+                        },
+                    );
+                }
             }
             Modal::NumPad { title, buffer, .. } => {
                 let mr = Rect::new(220, 34, 360, 412);
@@ -4216,6 +4561,112 @@ mod tests {
         app.on_snapshot(sim.snap.clone());
         assert_eq!(app.snap.print_state, PrintState::Cancelled);
     }
+
+    #[test]
+    fn rear_spool_sync_and_material_mismatch_modal_flow() {
+        let mut sim = SimUiClient::new_rear_spool();
+        sim.snap.filament_detected = true;
+        // Klipper hark_cfs_slots reports White PETG loaded in Slot E
+        if let Some(e) = sim.snap.cfs_slots.iter_mut().find(|s| s.name == "E") {
+            e.loaded = true;
+            e.material = "PETG".to_string();
+            e.color_rgb = 0xFFFFFF;
+        }
+
+        let mut app = UiApp::new(ScreenSettings::default());
+        let mut canvas = Canvas::new_filled(LOGICAL_W, LOGICAL_H, 0);
+        let mut thumbs = ThumbCache::new("/nonexistent", 4);
+
+        // 1. Snapshot syncs local rear-spool selector from Klipper Slot E ("PETG")
+        app.on_snapshot(sim.snap.clone());
+        app.on_files(sim.files.clone());
+        assert_eq!(app.settings.spool_material, "PETG");
+        assert_eq!(app.rear_spool_display().0, "PETG");
+
+        // 2. PLA file mismatches PETG Slot E; PETG file matches cleanly
+        let pla_idx = app
+            .files
+            .iter()
+            .position(|f| f.filament_type == "PLA")
+            .unwrap();
+        let petg_idx = app
+            .files
+            .iter()
+            .position(|f| f.filament_type == "PETG")
+            .unwrap();
+        let mm = app
+            .check_file_material_mismatch(&app.files[pla_idx])
+            .expect("PLA file must mismatch PETG Slot E");
+        assert_eq!(mm.slot, "E");
+        assert_eq!(mm.file_material, "PLA");
+        assert_eq!(mm.slot_material, "PETG");
+        assert!(app.check_file_material_mismatch(&app.files[petg_idx]).is_none());
+
+        // 3. Tapping Start Print on PLA file opens Modal::MaterialMismatch instead of starting
+        app.screen = Screen::PrintPreview(pla_idx);
+        let eff = tap_action(
+            &mut app,
+            &mut canvas,
+            &mut thumbs,
+            |a| matches!(a, UiAction::StartPreviewPrint(_)),
+            1000,
+        );
+        assert!(eff.is_empty(), "mismatch must hold print for modal confirmation");
+        assert!(matches!(app.modal, Some(Modal::MaterialMismatch { .. })));
+
+        // Cancel dismisses modal without starting print
+        let cancel_eff = tap_action(
+            &mut app,
+            &mut canvas,
+            &mut thumbs,
+            |a| matches!(a, UiAction::CloseModal),
+            1050,
+        );
+        assert!(cancel_eff.is_empty());
+        assert!(app.modal.is_none());
+
+        // Re-tap Start Print -> tap "Set E -> PLA & Print" -> emits CFS_SLOT_SET + PrintStart
+        tap_action(
+            &mut app,
+            &mut canvas,
+            &mut thumbs,
+            |a| matches!(a, UiAction::StartPreviewPrint(_)),
+            1100,
+        );
+        let switch_eff = tap_action(
+            &mut app,
+            &mut canvas,
+            &mut thumbs,
+            |a| matches!(a, UiAction::ConfirmMaterialMismatch { switch_slot: true, .. }),
+            1150,
+        );
+        assert!(switch_eff.iter().any(|e| matches!(
+            e,
+            UiEffect::SendCommand(UiCommand::RunGcode { script })
+                if script.contains("CFS_SLOT_SET SLOT=E") && script.contains("TYPE=PLA")
+        )));
+        assert!(switch_eff.iter().any(|e| matches!(
+            e,
+            UiEffect::SendCommand(UiCommand::PrintStart { filename })
+                if filename == "3DBenchy_PLA_34m.gcode"
+        )));
+        assert_eq!(app.screen, Screen::Home);
+
+        // 4. Tapping SetSpoolMaterial("PETG") on Hardware syncs Klipper via CFS_SLOT_SET
+        app.screen = Screen::Hardware;
+        let set_eff = tap_action(
+            &mut app,
+            &mut canvas,
+            &mut thumbs,
+            |a| matches!(a, UiAction::SetSpoolMaterial("PETG")),
+            1200,
+        );
+        assert!(set_eff.iter().any(|e| matches!(
+            e,
+            UiEffect::SendCommand(UiCommand::RunGcode { script })
+                if script == "CFS_SLOT_SET SLOT=E NAME=\"Generic PETG\" TYPE=PETG PA=0"
+        )));
+    }
 }
 
 #[inline]
@@ -4291,6 +4742,7 @@ pub fn snapshot_visibly_equal(a: &UiSnapshot, b: &UiSnapshot, screen: Screen) ->
                     && a.cfs_connected == b.cfs_connected
                     && a.active_slot == b.active_slot
                     && a.filament_detected == b.filament_detected
+                    && a.cfs_slots == b.cfs_slots
                     && a.display_message == b.display_message
                     && a.print_message == b.print_message
             }
@@ -4317,6 +4769,7 @@ pub fn snapshot_visibly_equal(a: &UiSnapshot, b: &UiSnapshot, screen: Screen) ->
                 && a.cfs_connected == b.cfs_connected
                 && a.active_slot == b.active_slot
                 && a.filament_detected == b.filament_detected
+                && a.cfs_slots == b.cfs_slots
                 && a.display_message == b.display_message
         }
         Screen::Tune => {
@@ -4345,9 +4798,16 @@ pub fn snapshot_visibly_equal(a: &UiSnapshot, b: &UiSnapshot, screen: Screen) ->
         Screen::PrintPreview(_) => {
             a.print_state == b.print_state
                 && a.cfs_connected == b.cfs_connected
+                && a.active_slot == b.active_slot
                 && a.filament_detected == b.filament_detected
+                && a.cfs_slots == b.cfs_slots
+        }
+        Screen::Files => {
+            a.cfs_connected == b.cfs_connected
+                && a.active_slot == b.active_slot
+                && a.cfs_slots == b.cfs_slots
         }
         Screen::Settings => a.services == b.services,
-        Screen::Files | Screen::Wifi => true,
+        Screen::Wifi => true,
     }
 }
