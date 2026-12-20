@@ -2625,26 +2625,62 @@ impl GCodeHost {
         }
     }
 
-    /// Switch the Linux cpufreq governor on the host SoC (e.g. Allwinner T113-i:
-    /// `schedutil` scales down to 480 MHz @ 0.90 V when idle, while `performance`
-    /// locks 1200 MHz @ 1.10 V during printing and foreground commands for zero
-    /// PLL-reparenting jitter). Gracefully no-ops on hosts without writable sysfs cpufreq.
+    /// Switch the Linux cpufreq governor and frequency cap on the host SoC (e.g. Allwinner T113-i:
+    /// idle caps `scaling_max_freq` to `cpuinfo_min_freq` (`480 MHz @ 0.90 V`) so `SCHED_FIFO` RT
+    /// wakeups cannot pin `schedutil` at `1200 MHz`, while active mode restores `cpuinfo_max_freq`
+    /// (`1200 MHz @ 1.10 V`) under `performance` for zero PLL-reparenting jitter).
+    /// Gracefully no-ops on hosts without writable sysfs cpufreq.
     pub fn set_cpu_governor_idle(&mut self, idle: bool) -> bool {
         if self.cpufreq_supported == Some(false) {
             return false;
         }
-        let target = if idle { "schedutil" } else { "performance" };
         let avail_path = self.cpufreq_policy_dir.join("scaling_available_governors");
         let gov_path = self.cpufreq_policy_dir.join("scaling_governor");
         let Ok(avail) = std::fs::read_to_string(&avail_path) else {
             self.cpufreq_supported = Some(false);
             return false;
         };
-        if !avail.split_whitespace().any(|g| g == target) {
+        let target = if idle {
+            if avail.split_whitespace().any(|g| g == "powersave") {
+                "powersave"
+            } else if avail.split_whitespace().any(|g| g == "schedutil") {
+                "schedutil"
+            } else {
+                return false;
+            }
+        } else if avail.split_whitespace().any(|g| g == "performance") {
+            "performance"
+        } else {
             return false;
+        };
+
+        let max_freq_path = self.cpufreq_policy_dir.join("scaling_max_freq");
+        if !idle {
+            // Restore full clock ceiling BEFORE switching to `performance`.
+            if let Ok(max_khz) =
+                std::fs::read_to_string(self.cpufreq_policy_dir.join("cpuinfo_max_freq"))
+            {
+                let trimmed = max_khz.trim();
+                if !trimmed.is_empty() {
+                    let _ = std::fs::write(&max_freq_path, trimmed);
+                }
+            }
         }
+
         match std::fs::write(&gov_path, target) {
             Ok(()) => {
+                if idle {
+                    // Cap `scaling_max_freq` to `cpuinfo_min_freq` so `SCHED_FIFO` threads waking
+                    // `~100-330x/s` cannot spike `schedutil` back to `1200 MHz`.
+                    if let Ok(min_khz) =
+                        std::fs::read_to_string(self.cpufreq_policy_dir.join("cpuinfo_min_freq"))
+                    {
+                        let trimmed = min_khz.trim();
+                        if !trimmed.is_empty() {
+                            let _ = std::fs::write(&max_freq_path, trimmed);
+                        }
+                    }
+                }
                 self.cpufreq_supported = Some(true);
                 self.cpu_idle_governor_active = idle;
                 true
@@ -8214,9 +8250,21 @@ impl GCodeHost {
                 object_name["mcu ".len()..].trim()
             };
             let mcu = hw.registry.get(mcu_key)?;
+            let (id_ver, id_build_ver) = mcu.get_version_info();
+            let mcu_version = if !id_ver.is_empty() {
+                id_ver
+            } else {
+                mcu.get_constant_str("version")
+                    .unwrap_or_else(|| "v0.12.0-k2".into())
+            };
+            let mcu_build_versions = if !id_build_ver.is_empty() {
+                id_build_ver
+            } else {
+                mcu.get_constant_str("build_versions").unwrap_or_default()
+            };
             return Some(json!({
-                "mcu_version": mcu.get_constant_str("version").unwrap_or_else(|| "v0.12.0-k2".into()),
-                "mcu_build_versions": mcu.get_constant_str("build_versions").unwrap_or_default(),
+                "mcu_version": mcu_version,
+                "mcu_build_versions": mcu_build_versions,
                 "mcu_constants": {
                     "MCU": mcu.get_constant_str("MCU").unwrap_or_else(|| "gd32f303xe".into()),
                     "CLOCK_FREQ": mcu.mcu_freq() as u64,
@@ -17725,6 +17773,9 @@ gcode:
         .unwrap();
         fs::write(tmp.join("scaling_governor"), "performance\n").unwrap();
         fs::write(tmp.join("scaling_cur_freq"), "1200000\n").unwrap();
+        fs::write(tmp.join("cpuinfo_min_freq"), "480000\n").unwrap();
+        fs::write(tmp.join("cpuinfo_max_freq"), "1200000\n").unwrap();
+        fs::write(tmp.join("scaling_max_freq"), "1200000\n").unwrap();
         host.cpufreq_policy_dir = tmp.clone();
         host.cpufreq_supported = None;
 
@@ -17753,7 +17804,8 @@ gcode:
         );
         assert!(!host.idle_expired);
 
-        // Idle expiry after 600s must fire idle_timeout gcode AND switch CPU to schedutil.
+        // Idle expiry after 600s must fire idle_timeout gcode, switch CPU to schedutil,
+        // AND cap scaling_max_freq to cpuinfo_min_freq (480000 kHz) to stop SCHED_FIFO spikes!
         let t_idle = activity_before + 605.0;
         host.check_idle_timeout(t_idle);
         assert!(host.idle_expired);
@@ -17763,6 +17815,12 @@ gcode:
                 .unwrap()
                 .trim(),
             "schedutil"
+        );
+        assert_eq!(
+            fs::read_to_string(tmp.join("scaling_max_freq"))
+                .unwrap()
+                .trim(),
+            "480000"
         );
 
         // A delayed_gcode firing after idle_expired MUST NOT wake idle_timeout or CPU governor!
@@ -17776,7 +17834,7 @@ gcode:
             "schedutil"
         );
 
-        // Any foreground command restores performance governor and clears idle_expired.
+        // Any foreground command restores performance governor + full scaling_max_freq and clears idle_expired.
         host.run_script("M114").unwrap();
         assert!(!host.idle_expired);
         assert!(!host.cpu_idle_governor_active);
@@ -17785,6 +17843,12 @@ gcode:
                 .unwrap()
                 .trim(),
             "performance"
+        );
+        assert_eq!(
+            fs::read_to_string(tmp.join("scaling_max_freq"))
+                .unwrap()
+                .trim(),
+            "1200000"
         );
 
         // Paused print hitting idle_timeout must NOT drop CPU governor to schedutil.

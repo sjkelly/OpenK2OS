@@ -5,6 +5,7 @@
 set -eu
 
 FW_DIR="${K2MCU_FW_DIR:-/opt/k2-openklipper/firmware/k2mcu}"
+FOC_FW_DIR="${K2FOC_FW_DIR:-/opt/k2-openklipper/firmware/k2foc}"
 MCU0_BIN="$FW_DIR/k2mcu-main-gd32f303xe.bin"
 NOZ0_BIN="$FW_DIR/k2mcu-noz-gd32f303xb.bin"
 K2BUSD="${K2BUSD_BIN:-/usr/bin/k2busd}"
@@ -18,6 +19,7 @@ ALLOW_STOCK=""
 ENTER_BOOT="--enter-boot"
 EXECUTE="0"
 FORCE_HOT="0"
+STATUS_ONLY="0"
 
 usage() {
     cat <<'EOF'
@@ -35,6 +37,7 @@ Options:
   --no-enter-boot          Skip 230,400 Klipper reset (MCU already in bootloader)
   --dry-run                Validate image(s) without stopping k2host (default)
   --execute                Stop k2host, flash target MCU(s), and restart k2host
+  --status                 Print bundled firmware manifests and live MCU versions
   --force-hot              Bypass live Moonraker heater temperature safety check
   -h, --help               Show this help
 EOF
@@ -74,6 +77,10 @@ while [ $# -gt 0 ]; do
             EXECUTE="1"
             shift
             ;;
+        --status)
+            STATUS_ONLY="1"
+            shift
+            ;;
         --force-hot)
             FORCE_HOT="1"
             shift
@@ -101,6 +108,63 @@ esac
 if [ "$TARGET" = "all" ] && { [ -n "$IMAGE" ] || [ -n "$SERIAL" ]; }; then
     echo "ERROR: --image and --serial require a single --target (mcu0 or noz0)" >&2
     exit 2
+fi
+
+show_status() {
+    echo "=== Bundled Firmware Manifests ==="
+    found="0"
+    for d in "$FW_DIR" "$FOC_FW_DIR"; do
+        [ -d "$d" ] || continue
+        for m in "$d"/*.manifest.json; do
+            [ -f "$m" ] || continue
+            found="1"
+            base=$(basename "$m" .manifest.json)
+            summary=$(awk '
+                BEGIN { RS=","; }
+                /"version_tag_ascii"/ { t=$0; sub(/.*"version_tag_ascii"[ \t]*:[ \t]*"/, "", t); sub(/".*/, "", t); }
+                /"size_bytes"/        { sz=$0; sub(/.*"size_bytes"[ \t]*:[ \t]*/, "", sz); sub(/[^0-9].*/, "", sz); }
+                /"stored_crc16"/      { c=$0; sub(/.*"stored_crc16"[ \t]*:[ \t]*"/, "", c); sub(/".*/, "", c); }
+                END { printf "tag=%s size=%sB crc16=%s", (t?t:"?"), (sz?sz:"?"), (c?c:"?"); }
+            ' "$m")
+            echo "  $base: $summary"
+        done
+    done
+    [ "$found" = "1" ] || echo "  (no manifests found under $FW_DIR or $FOC_FW_DIR)"
+
+    echo "=== Live MCU Versions (Moonraker) ==="
+    if command -v wget >/dev/null 2>&1; then
+        JSON=$(wget -q -T 2 -O - "http://127.0.0.1:4408/printer/objects/query?mcu&mcu%20nozzle_mcu" 2>/dev/null || true)
+        if [ -n "$JSON" ]; then
+            printf '%s' "$JSON" | awk '
+                BEGIN { RS="\"mcu"; }
+                NR > 1 {
+                    name = $0; sub(/".*/, "", name);
+                    if (name == "") name = "mcu"; else name = "mcu" name;
+                    ver = ""; bver = "";
+                    if (match($0, /"mcu_version"[ \t]*:[ \t]*"[^"]*"/)) {
+                        ver = substr($0, RSTART, RLENGTH);
+                        sub(/.*"mcu_version"[ \t]*:[ \t]*"/, "", ver);
+                        sub(/"$/, "", ver);
+                    }
+                    if (match($0, /"mcu_build_versions"[ \t]*:[ \t]*"[^"]*"/)) {
+                        bver = substr($0, RSTART, RLENGTH);
+                        sub(/.*"mcu_build_versions"[ \t]*:[ \t]*"/, "", bver);
+                        sub(/"$/, "", bver);
+                    }
+                    if (ver != "") printf "  %s: version=%s build=%s\n", name, ver, (bver != "" ? bver : "(none)");
+                }
+            '
+        else
+            echo "  (Moonraker unreachable on 127.0.0.1:4408)"
+        fi
+    else
+        echo "  (wget unavailable)"
+    fi
+}
+
+if [ "$STATUS_ONLY" = "1" ]; then
+    show_status
+    exit 0
 fi
 
 if [ ! -x "$K2BUSD" ]; then

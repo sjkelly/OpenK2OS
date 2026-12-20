@@ -550,6 +550,22 @@ class TestRootfsFirmwareIntegration(unittest.TestCase):
             self.assertIn("--target noz0 --enter-boot --wait-boot-ms 4000 --execute", lines[2])
             self.assertIn("--target mcu0 --enter-boot --wait-boot-ms 4000 --execute", lines[3])
 
+            # --status prints bundled manifest tags/sizes/checksums cleanly even when Moonraker is offline
+            (fw_dir / "k2mcu-main-gd32f303xe.manifest.json").write_text(
+                json.dumps({
+                    "size_bytes": 49060,
+                    "header": {
+                        "version_tag_ascii": "k2mc_001_000",
+                        "stored_crc16": "0x0d49",
+                    },
+                }),
+                encoding="utf-8",
+            )
+            env["K2FOC_FW_DIR"] = str(td_p / "no-foc")
+            r_st = subprocess.run([str(script), "--status"], env=env, capture_output=True, text=True)
+            self.assertEqual(r_st.returncode, 0, r_st.stderr)
+            self.assertIn("k2mcu-main-gd32f303xe: tag=k2mc_001_000 size=49060B crc16=0x0d49", r_st.stdout)
+
         # Verify rootfs-k2plus.nix wires k2-flash-mcu and bundled firmware checks
         rootfs_nix = (REPO_ROOT / "nix" / "rootfs-k2plus.nix").read_text(encoding="utf-8")
         self.assertIn("k2-flash-mcu", rootfs_nix)

@@ -1737,6 +1737,12 @@ impl Mcu {
         }
     }
 
+    pub fn get_version_info(&self) -> (String, String) {
+        let mp = self.serial.msgparser.read().unwrap();
+        let (ver, build) = mp.get_version_info();
+        (ver.to_string(), build.to_string())
+    }
+
     pub fn get_constant_str(&self, name: &str) -> Option<String> {
         self.serial.msgparser.read().unwrap().get_constant_str(name)
     }

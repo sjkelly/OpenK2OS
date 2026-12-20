@@ -1044,3 +1044,132 @@ fn k2klippy_resonance_vibration_sweep_paces_real_k2mcu_without_starvation() {
     drop(noz);
     let _ = fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn k2klippy_mcu_version_exposure_pause_resume_and_dense_arcs_sil() {
+    let run_id = NEXT_SIL_ID.fetch_add(1, Ordering::Relaxed);
+    let tmp_dir = std::env::temp_dir().join(format!("k2mcu_sil_arc_{}_{}", std::process::id(), run_id));
+    fs::create_dir_all(&tmp_dir).unwrap();
+    let mcu_sock = tmp_dir.join("mcu.sock");
+    let noz_sock = tmp_dir.join("noz.sock");
+
+    let mcu = LiveK2McuServer::spawn::<3072>(mcu_sock.clone(), BoardProfile::MainGd32f303xe, 25.0, true);
+    let noz = LiveK2McuServer::spawn::<1024>(noz_sock.clone(), BoardProfile::NozzleGd32f303xb, 210.0, false);
+
+    let cfg_text = format!(
+        "[mcu]\n\
+         serial: {}\n\
+         baud: 230400\n\
+         [mcu nozzle_mcu]\n\
+         serial: {}\n\
+         baud: 230400\n\
+         [printer]\n\
+         kinematics: corexy\n\
+         max_velocity: 300\n\
+         max_accel: 6000\n\
+         max_z_velocity: 20\n\
+         max_z_accel: 500\n\
+         [gcode_arcs]\n\
+         resolution: 0.25\n\
+         [pause_resume]\n\
+         [stepper_x]\n\
+         step_pin: PB8\n\
+         dir_pin: PB7\n\
+         enable_pin: !PA9\n\
+         microsteps: 16\n\
+         rotation_distance: 40\n\
+         endstop_pin: PA4\n\
+         position_endstop: 0\n\
+         position_max: 200\n\
+         homing_speed: 30\n\
+         [stepper_y]\n\
+         step_pin: PB10\n\
+         dir_pin: PB9\n\
+         enable_pin: !PA9\n\
+         microsteps: 16\n\
+         rotation_distance: 40\n\
+         endstop_pin: PA5\n\
+         position_endstop: 0\n\
+         position_max: 200\n\
+         homing_speed: 30\n\
+         [stepper_z]\n\
+         step_pin: PB6\n\
+         dir_pin: PB5\n\
+         enable_pin: !PA9\n\
+         microsteps: 16\n\
+         rotation_distance: 8\n\
+         endstop_pin: PB4\n\
+         position_endstop: 0\n\
+         position_max: 200\n\
+         homing_speed: 10\n\
+         [extruder]\n\
+         step_pin: nozzle_mcu:PB5\n\
+         dir_pin: nozzle_mcu:PB4\n\
+         enable_pin: !nozzle_mcu:PB2\n\
+         microsteps: 16\n\
+         rotation_distance: 8\n\
+         nozzle_diameter: 0.8\n\
+         filament_diameter: 1.75\n\
+         heater_pin: nozzle_mcu:PB8\n\
+         sensor_type: EPCOS 100K B57560G104F\n\
+         sensor_pin: nozzle_mcu:PA0\n\
+         control: pid\n\
+         pid_Kp: 22.2\n\
+         pid_Ki: 1.08\n\
+         pid_Kd: 114.0\n\
+         min_temp: 0\n\
+         max_temp: 300\n\
+         min_extrude_temp: 170\n",
+        mcu_sock.display(),
+        noz_sock.display(),
+    );
+
+    let cfg = KlipperConfig::parse_str(&cfg_text, Some(tmp_dir.as_path())).unwrap();
+    let mut host = GCodeHost::new(cfg).unwrap();
+    host.assemble_hardware().unwrap();
+    host.set_ready();
+
+    // 1. Verify Moonraker `mcu` / `mcu nozzle_mcu` status exposes real top-level `identify` version & build_versions!
+    let mcu_st = host.query_object_status("mcu", 0.0).unwrap();
+    let noz_st = host.query_object_status("mcu nozzle_mcu", 0.0).unwrap();
+    assert_eq!(mcu_st["mcu_version"], "k2mcu-fw-0.1.0-mcu0-gd32f303xe");
+    assert_eq!(noz_st["mcu_version"], "k2mcu-fw-0.1.0-noz0-gd32f303xb");
+    assert_eq!(mcu_st["mcu_build_versions"], "rustc k2mcu-fw thumbv7em-none-eabi");
+    assert_eq!(noz_st["mcu_build_versions"], "rustc k2mcu-fw thumbv7em-none-eabi");
+
+    // 2. Dense G2/G3 arc extrusion + PAUSE + wait + RESUME + follow-up G1 across both real k2mcu-core engines!
+    host.run_script(
+        "G28\n\
+         G90\n\
+         M83\n\
+         G1 X40 Y40 Z0.32 F9000\n\
+         G2 X60 Y40 I10 J0 E2.0 F4800\n\
+         G3 X40 Y40 I-10 J0 E2.0 F4800\n\
+         G2 X60 Y40 I10 J0 E2.0 F4800\n\
+         PAUSE\n",
+    )
+    .expect("dense G2/G3 arcs + PAUSE must succeed without Stepper too far in past");
+
+    thread::sleep(Duration::from_millis(600));
+    host.run_script(
+        "RESUME\n\
+         G1 X50 Y50 E1.5 F4800\n\
+         M400\n",
+    )
+    .expect("RESUME + post-pause extrusion must succeed cleanly");
+
+    assert!(!mcu.tel.is_shutdown.load(Ordering::Acquire), "mcu must stay healthy across arcs & PAUSE/RESUME");
+    assert!(!noz.tel.is_shutdown.load(Ordering::Acquire), "nozzle_mcu must stay healthy across arcs & PAUSE/RESUME");
+    {
+        let p = mcu.tel.plant.lock().unwrap();
+        // Final pos (50, 50) @ 80 steps/mm -> A=(50+50)*80=8000, B=(50-50)*80=0!
+        assert_eq!(p.a_steps, 8000, "exact CoreXY A step count after G2/G3 + PAUSE/RESUME");
+        assert_eq!(p.b_steps, 0, "exact CoreXY B step count after G2/G3 + PAUSE/RESUME");
+    }
+    assert!(noz.tel.edges(k2mcu_core::board::PB5) > 200, "extruder must emit real steps on nozzle_mcu across arcs + resume");
+
+    drop(host);
+    drop(mcu);
+    drop(noz);
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
