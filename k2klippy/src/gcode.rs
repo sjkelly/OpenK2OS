@@ -5218,6 +5218,19 @@ impl GCodeHost {
         }
     }
 
+    /// Last `SecondarySync` calibration print-time for the named MCU (used by SIL tests).
+    pub fn mcu_last_sync_time(&self, mcu_name: &str) -> Option<f64> {
+        self.hw
+            .as_ref()
+            .and_then(|hw| hw.registry.get(mcu_name))
+            .and_then(|m| match &m.clocksync {
+                crate::clocksync::McuClockSync::Secondary(s) => {
+                    Some(s.read().unwrap().last_sync_time)
+                }
+                _ => None,
+            })
+    }
+
     /// True when at least one physical hardware UART MCU (`path != "/dev/null"`) attached to an
     /// already-configured `is_config == 1` state from before a warm Linux OS reboot.
     pub fn has_real_uart_attached_existing_config(&self) -> bool {
@@ -7628,13 +7641,16 @@ impl GCodeHost {
     /// `PrinterState::Shutdown` (turning off heaters, stopping SD print, and logging
     /// `!! MCU '<name>' shutdown: <reason>`) if not already in `Shutdown`.
     pub fn check_and_propagate_mcu_shutdown(&mut self) -> Option<String> {
-        let found = self.hw.as_ref().and_then(|hw| {
+        let (found, diag_mcu) = self.hw.as_ref().and_then(|hw| {
             hw.registry.iter().find_map(|(name, mcu)| {
                 if mcu.is_shutdown() {
                     let reason = mcu
                         .shutdown_reason()
                         .unwrap_or_else(|| "firmware reported is_shutdown=1".to_string());
-                    Some(format!("MCU '{}' shutdown: {}", name, reason))
+                    Some((
+                        format!("MCU '{}' shutdown: {}", name, reason),
+                        (name.clone(), Arc::clone(mcu)),
+                    ))
                 } else {
                     None
                 }
@@ -7643,6 +7659,9 @@ impl GCodeHost {
 
         if self.state != PrinterState::Shutdown {
             let now = monotonic_sec();
+            let (mcu_name, mcu) = diag_mcu;
+            let serial_stats = mcu.serial.stats_string();
+            let clock_dbg = mcu.clocksync.dump_debug();
             self.state = PrinterState::Shutdown;
             self.state_message = found.clone();
             if let Some(ref mut hw) = self.hw {
@@ -7662,6 +7681,56 @@ impl GCodeHost {
             self.emit_output(&format!("!! {}", found));
             if let Some(ref waker) = self.waker {
                 waker.wake();
+            }
+            let mut stepper_diag_line: Option<String> = None;
+            let has_debug_read = !mcu.is_fileoutput()
+                && !mcu.serial.is_closed()
+                && mcu
+                    .serial
+                    .msgparser
+                    .read()
+                    .unwrap()
+                    .get_message_by_name("debug_read")
+                    .is_some();
+            if has_debug_read {
+                let mut words = [0u32; 4];
+                let mut ok_all = true;
+                for (i, addr) in [0xE000_ED30u32, 0xE000_ED34, 0xE000_ED38, 0xE000_ED3C]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let cmd = format!("debug_read order=2 addr={addr}");
+                    match mcu.serial.send_with_response(
+                        &cmd,
+                        "debug_result",
+                        None,
+                        Duration::from_millis(150),
+                    ) {
+                        Ok(resp) => {
+                            words[i] = resp.msg.get_u32("val").unwrap_or(0);
+                        }
+                        Err(_) => {
+                            ok_all = false;
+                            break;
+                        }
+                    }
+                }
+                if ok_all {
+                    let idx = words[0] & 0xFFFF;
+                    let count = words[0] >> 16;
+                    let diff_ticks = words[3] as i32;
+                    let freq_mhz = (mcu.mcu_freq() / 1_000_000.0).max(1.0);
+                    let diff_ms = (diff_ticks as f64) / (freq_mhz * 1_000.0);
+                    stepper_diag_line = Some(format!(
+                        "MCU '{}' last_stepper_diag: stepper_idx={} count={} waketime={:#010x} now={:#010x} diff={} ({:.3} ms)",
+                        mcu_name, idx, count, words[1], words[2], diff_ticks, diff_ms
+                    ));
+                }
+            }
+            self.emit_output(&format!("// MCU '{}' stats: {}", mcu_name, serial_stats));
+            self.emit_output(&format!("// MCU '{}' {}", mcu_name, clock_dbg));
+            if let Some(line) = stepper_diag_line {
+                self.emit_output(&format!("// {}", line));
             }
         }
         Some(found)
@@ -9670,7 +9739,10 @@ impl GCodeHost {
                         thermal_fault = Some(err.to_string());
                     }
                 }
-                if let Some(ref th) = hw.toolhead {
+                if let Some(ref mut th) = hw.toolhead {
+                    // Keep secondary MCU clock_adj (e.g. nozzle_mcu) locked at ~1 Hz across
+                    // blocking M109/M190/TEMPERATURE_WAIT/PID_CALIBRATE/M400 waits.
+                    th.maybe_calibrate_clocks();
                     let part_fan = hw.fans.get("fan").map(|f| f.speed()).unwrap_or(0.0);
                     if let Some(ext_h) = hw.heater_mgr.heaters.get("extruder") {
                         let ff_cfg = ext_h.flow_feedforward_config();
@@ -12557,8 +12629,22 @@ impl GCodeHost {
                 Ok(())
             }
             "TEST_RESONANCES" | "SHAPER_CALIBRATE" | "INPUTSHAPER" => {
-                let axis = gcmd.get_str_or("AXIS", "X").to_ascii_uppercase();
-                let (vx, vy) = parse_resonance_axis_unit_vec(&axis)?;
+                let axes: Vec<String> = if let Some(a) = gcmd
+                    .get_opt_str("AXIS")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    vec![a.to_ascii_uppercase()]
+                } else if cmd == "TEST_RESONANCES" {
+                    vec!["X".to_string()]
+                } else {
+                    vec!["X".to_string(), "Y".to_string()]
+                };
+                let mut axis_vecs = Vec::with_capacity(axes.len());
+                for axis in axes {
+                    let vec = parse_resonance_axis_unit_vec(&axis)?;
+                    axis_vecs.push((axis, vec));
+                }
                 let cfg_f_min = self
                     .config
                     .get_f64_or("resonance_tester", "min_freq", 5.0)
@@ -12588,67 +12674,73 @@ impl GCodeHost {
                 }
                 let probe_pt = self.resolve_resonance_probe_point(gcmd.get_opt_str("POINT"))?;
 
-                // 1. Move to probe point before starting accelerometer stream.
-                self.move_and_wait_resonance_point(probe_pt)?;
+                for (axis, (vx, vy)) in axis_vecs {
+                    // 1. Move to probe point before starting accelerometer stream.
+                    self.move_and_wait_resonance_point(probe_pt)?;
 
-                let Some(mut lis) = self.hw.as_mut().and_then(|hw| hw.lis2dw.take()) else {
-                    return Err(GCodeError::new("[lis2dw_k2] is not configured"));
-                };
-                let start_res = {
-                    let mut backend = LiveLis2dwBackend::new(self);
-                    lis.start_measurements(&mut backend)
-                };
-                if let Err(err) = start_res {
+                    let Some(mut lis) = self.hw.as_mut().and_then(|hw| hw.lis2dw.take()) else {
+                        return Err(GCodeError::new("[lis2dw_k2] is not configured"));
+                    };
+                    let start_res = {
+                        let mut backend = LiveLis2dwBackend::new(self);
+                        lis.start_measurements(&mut backend)
+                    };
+                    if let Err(err) = start_res {
+                        if let Some(ref mut hw) = self.hw {
+                            hw.lis2dw = Some(lis);
+                        }
+                        return Err(GCodeError::new(err));
+                    }
+
+                    // 2. Execute `resonance_tester.py` frequency-sweep vibration strokes + M400 wait!
+                    let sweep_res = self.run_resonance_vibration_sweep(
+                        probe_pt,
+                        vx,
+                        vy,
+                        freq_start,
+                        freq_end,
+                        accel_per_hz,
+                        hz_per_sec,
+                    );
+
+                    // 3. Always stop & collect accelerometer stream even if sweep was interrupted.
+                    let finish_res = {
+                        let mut backend = LiveLis2dwBackend::new(self);
+                        lis.finish_measurements(&mut backend)
+                    };
                     if let Some(ref mut hw) = self.hw {
                         hw.lis2dw = Some(lis);
                     }
-                    return Err(GCodeError::new(err));
-                }
+                    sweep_res?;
+                    let samples = finish_res.map_err(GCodeError::new)?;
 
-                // 2. Execute `resonance_tester.py` frequency-sweep vibration strokes + M400 wait!
-                let sweep_res = self.run_resonance_vibration_sweep(
-                    probe_pt,
-                    vx,
-                    vy,
-                    freq_start,
-                    freq_end,
-                    accel_per_hz,
-                    hz_per_sec,
-                );
-
-                // 3. Always stop & collect accelerometer stream even if sweep was interrupted.
-                let finish_res = {
-                    let mut backend = LiveLis2dwBackend::new(self);
-                    lis.finish_measurements(&mut backend)
-                };
-                if let Some(ref mut hw) = self.hw {
-                    hw.lis2dw = Some(lis);
-                }
-                sweep_res?;
-                let samples = finish_res.map_err(GCodeError::new)?;
-
-                if cmd != "TEST_RESONANCES" && samples.len() >= 16 {
-                    let (fit, _, _) = calibrate_shaper_from_samples(
-                        &axis,
-                        &samples,
-                        self.gcode_move.square_corner_velocity,
-                        None,
-                        None,
-                        Some(0.1),
-                    )
-                    .map_err(GCodeError::new)?;
-                    self.apply_calibrated_axis_shaper(&axis, &fit.recommended_shaper, fit.recommended_freq_hz);
-                    self.respond_info(&format!(
-                        "Recommended shaper on {}: {} @ {:.1} Hz",
-                        axis, fit.recommended_shaper, fit.recommended_freq_hz
-                    ));
-                } else {
-                    self.respond_info(&format!(
-                        "{} completed on axis {} ({} samples)",
-                        cmd,
-                        axis,
-                        samples.len()
-                    ));
+                    if cmd != "TEST_RESONANCES" && samples.len() >= 16 {
+                        let (fit, _, _) = calibrate_shaper_from_samples(
+                            &axis,
+                            &samples,
+                            self.gcode_move.square_corner_velocity,
+                            None,
+                            None,
+                            Some(0.1),
+                        )
+                        .map_err(GCodeError::new)?;
+                        self.apply_calibrated_axis_shaper(
+                            &axis,
+                            &fit.recommended_shaper,
+                            fit.recommended_freq_hz,
+                        );
+                        self.respond_info(&format!(
+                            "Recommended shaper on {}: {} @ {:.1} Hz (max_accel <= {:.0} mm/s^2)",
+                            axis, fit.recommended_shaper, fit.recommended_freq_hz, fit.max_accel
+                        ));
+                    } else {
+                        self.respond_info(&format!(
+                            "{} completed on axis {} ({} samples)",
+                            cmd,
+                            axis,
+                            samples.len()
+                        ));
+                    }
                 }
                 Ok(())
             }
@@ -16636,19 +16728,38 @@ impl GCodeHost {
 
     /// Flush all queued lookahead / step-generation moves and wait until the primary MCU
     /// wall-clock `estimated_print_time` catches up (`klippy/toolhead.py:wait_moves`).
+    ///
+    /// On live/SIL MCUs, stream compressed steps incrementally ahead of `estimated_print_time`
+    /// (`note_lookahead_step_generation`) instead of calling `flush_step_generation()` upfront,
+    /// so long extrudes (e.g. 30 s `LOAD_FILAMENT` purges) never stall CPU1 past `BUFFER_TIME_START`.
     fn wait_moves(&mut self) -> Result<(), GCodeError> {
+        let sim = self.is_all_mcus_simulated();
         let mut end_pt = 0.0;
         if let Some(ref mut hw) = self.hw {
             if let Some(ref mut th) = hw.toolhead {
                 th.flush_lookahead(false)
                     .map_err(|e| GCodeError::new(e.to_string()))?;
                 end_pt = th.print_time().max(th.need_step_gen_time);
-                th.flush_step_generation()
-                    .map_err(|e| GCodeError::new(e.to_string()))?;
+                if sim {
+                    th.flush_step_generation()
+                        .map_err(|e| GCodeError::new(e.to_string()))?;
+                } else {
+                    th.note_lookahead_step_generation(false)
+                        .map_err(|e| GCodeError::new(e.to_string()))?;
+                }
                 self.gcode_move.position = th.position();
             }
         }
-        self.wait_until_print_time_reached(end_pt)
+        self.wait_until_print_time_reached(end_pt)?;
+        if !sim && self.restart_requested().is_none() && self.state == PrinterState::Ready {
+            if let Some(ref mut hw) = self.hw {
+                if let Some(ref mut th) = hw.toolhead {
+                    th.flush_step_generation()
+                        .map_err(|e| GCodeError::new(e.to_string()))?;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn wait_until_print_time_reached(&mut self, target_pt: f64) -> Result<(), GCodeError> {
@@ -16662,6 +16773,16 @@ impl GCodeHost {
         while k2chelper::get_monotonic() < deadline {
             if self.poll_blocking_wait_preemption()? {
                 return Ok(());
+            }
+            if let Some(ref mut hw) = self.hw {
+                if let Some(ref mut th) = hw.toolhead {
+                    if th.need_step_gen_time > th.last_step_gen_time
+                        || th.need_step_gen_time > th.last_flush_time
+                    {
+                        th.note_lookahead_step_generation(false)
+                            .map_err(|e| GCodeError::new(e.to_string()))?;
+                    }
+                }
             }
             if mcu.estimated_print_time(k2chelper::get_monotonic()) >= target_pt {
                 return Ok(());
@@ -18488,5 +18609,112 @@ fitted: no
         assert!(!host.is_deep_idle_standby());
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn shaper_calibrate_without_axis_sweeps_both_x_and_y() {
+        let cfg_text = "\
+[mcu]
+serial: /dev/null
+[mcu nozzle_mcu]
+serial: /dev/null
+[printer]
+kinematics: corexy
+max_velocity: 300
+max_accel: 5000
+max_z_velocity: 20
+max_z_accel: 500
+[input_shaper]
+shaper_type_x: mzv
+shaper_freq_x: 50.0
+shaper_type_y: mzv
+shaper_freq_y: 40.0
+[lis2dw_k2]
+cs_pin: nozzle_mcu:PA4
+spi_speed: 5000000
+axes_map: x,z,y
+spi_software_sclk_pin: nozzle_mcu:PA5
+spi_software_mosi_pin: nozzle_mcu:PA7
+spi_software_miso_pin: nozzle_mcu:PA6
+[resonance_tester]
+accel_chip: lis2dw_k2
+probe_points: 50, 50, 10
+min_freq: 20
+max_freq: 30
+accel_per_hz: 60
+hz_per_sec: 25
+[stepper_x]
+step_pin: PB8
+dir_pin: PB7
+enable_pin: !PA9
+microsteps: 16
+rotation_distance: 40
+endstop_pin: PA4
+position_endstop: 0
+position_max: 200
+homing_speed: 30
+[stepper_y]
+step_pin: PB10
+dir_pin: PB9
+enable_pin: !PA9
+microsteps: 16
+rotation_distance: 40
+endstop_pin: PA5
+position_endstop: 0
+position_max: 200
+homing_speed: 30
+[stepper_z]
+step_pin: PB6
+dir_pin: PB5
+enable_pin: !PA9
+microsteps: 16
+rotation_distance: 8
+endstop_pin: PB4
+position_endstop: 0
+position_max: 200
+homing_speed: 10
+";
+        let cfg = KlipperConfig::parse_str(cfg_text, None).unwrap();
+        let mut host = GCodeHost::new(cfg).unwrap();
+        let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let lines_cb = Arc::clone(&lines);
+        host.add_output_listener(Arc::new(move |msg| {
+            lines_cb.lock().unwrap().push(msg.to_string());
+        }));
+        host.assemble_hardware().unwrap();
+        host.set_ready();
+        host.run_script("G28\nG90\nSHAPER_CALIBRATE\n").unwrap();
+
+        let captured = lines.lock().unwrap().clone();
+        assert!(
+            captured.iter().any(|l| l.contains("SHAPER_CALIBRATE completed on axis X")),
+            "SHAPER_CALIBRATE without AXIS must sweep X; got {captured:?}"
+        );
+        assert!(
+            captured.iter().any(|l| l.contains("SHAPER_CALIBRATE completed on axis Y")),
+            "SHAPER_CALIBRATE without AXIS must sweep Y; got {captured:?}"
+        );
+
+        // Explicit AXIS=Y runs only Y.
+        lines.lock().unwrap().clear();
+        host.run_script("SHAPER_CALIBRATE AXIS=Y\n").unwrap();
+        let only_y = lines.lock().unwrap().clone();
+        assert!(
+            !only_y.iter().any(|l| l.contains("axis X")),
+            "SHAPER_CALIBRATE AXIS=Y must not sweep X; got {only_y:?}"
+        );
+        assert!(
+            only_y.iter().any(|l| l.contains("axis Y")),
+            "SHAPER_CALIBRATE AXIS=Y must sweep Y; got {only_y:?}"
+        );
+
+        // Ensure applying both axes queues both X and Y keys for SAVE_CONFIG.
+        host.apply_calibrated_axis_shaper("X", "mzv", 42.5);
+        host.apply_calibrated_axis_shaper("Y", "ei", 38.2);
+        let rendered = host.config.render_saved_contents();
+        assert!(rendered.contains("shaper_type_x = mzv"), "{rendered}");
+        assert!(rendered.contains("shaper_freq_x = 42.5"), "{rendered}");
+        assert!(rendered.contains("shaper_type_y = ei"), "{rendered}");
+        assert!(rendered.contains("shaper_freq_y = 38.2"), "{rendered}");
     }
 }

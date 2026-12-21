@@ -986,6 +986,36 @@ package K2OpenKlipper {
             attribute minWorkspaceLineCoveragePct : Real = 80.5;
         }
 
+        requirement def <'REQ-MAINT-001'> FilamentHandlingAndServiceCalibrationReq {
+            doc /*
+             * Filament load/unload and post-service recalibration (nozzle or heater block swap)
+             * shall be fault-safe, deterministic, and exposed on the touchscreen Maintenance screen:
+             *   - k2klippy wait_moves() shall stream lookahead steps incrementally ahead of
+             *     estimated_print_time (flushing kin_flush_delay Input Shaper tails to
+             *     need_step_gen_time) while poll_blocking_wait_preemption() runs
+             *     Toolhead::maybe_calibrate_clocks() at ~1 Hz across M109/M190/M400/PID_CALIBRATE
+             *     so secondary MCU clocks (nozzle_mcu) never trip StepperTooFarInPast.
+             *   - check_and_propagate_mcu_shutdown() shall execute heater-off/SD-stop cleanup
+             *     first, then collect serial stats, clock dump, and debug_read
+             *     0xE000_ED30..0xE000_ED3C diagnostics (debug_result allowed in shutdown).
+             *   - LOAD_FILAMENT, UNLOAD_FILAMENT (with CFS_PURGE_RETURN CONFIRM=1 before cutter
+             *     travel and token-aware material matching with M106 after M109), and
+             *     FILAMENT_CAL_CHUTE (live 800 Hz CS1237 SMART_PRIME_CAL MODE=chute_only) shall
+             *     wrap execution in RUN_SAFE cleanup/sensor-restore handlers.
+             *   - SHAPER_CALIBRATE and INPUTSHAPER without AXIS= shall sweep both X and Y axes.
+             *   - k2raker/k2screen shall sync authoritative Slot E nozzle_temp, quote MATERIAL,
+             *     guard FilamentBusy re-entry, and expose a 9-button confirmation-gated
+             *     Nozzle & Heater Block Swap Maintenance grid.
+             *   - Open legacy gap tracked honestly: PA_GAUGE_SETUP / TEST_PRESSURE_ADVANCE /
+             *     PA_CAL_STATIC and FLOW_CAL_RUN remain stubbed on live k2klippy
+             *     (k2klippy/src/gcode.rs) and are replaced in the Maintenance UI by live-verified
+             *     MOTOR_FAULT_CHECK and FILAMENT_CAL_CHUTE (SMART_PRIME_CAL MODE=chute_only).
+             */
+            subject sys : K2PrinterPhysicalAssembly;
+            attribute maxLoadRetransmitBytes : Integer = 0;
+            attribute maxShaperDefaultAxes : Integer = 2;
+        }
+
         // Top-level system requirement composition & satisfaction bindings
         requirement k2SystemSpec {
             subject sys : K2PrinterPhysicalAssembly = k2PlusSystem;
@@ -1012,9 +1042,11 @@ package K2OpenKlipper {
             requirement rSafe003 : AtomicAbOsAndBootloaderSafetyReq;
             requirement rPwr001 : DeepIdlePowerEfficiencyReq;
             requirement rPort001 : MultiModelAndModularCrateArchitectureReq;
+            requirement rMaint001 : FilamentHandlingAndServiceCalibrationReq;
         }
 
-        // Primary crate / subsystem satisfaction allocations (all 22 requirements covered)
+        // Primary crate / subsystem satisfaction allocations (all 23 requirements covered;
+        // rMaint001 co-implemented across k2klippy, k2raker, and k2screen)
         satisfy k2SystemSpec.rAcc001 by k2Software.k2fast;
         satisfy k2SystemSpec.rAcc002 by k2Software.k2vision;
         satisfy k2SystemSpec.rAcc003 by k2Software.k2prtouch;
@@ -1037,6 +1069,7 @@ package K2OpenKlipper {
         satisfy k2SystemSpec.rSafe003 by k2Software.kernel;
         satisfy k2SystemSpec.rPwr001 by k2Software.k2focFw;
         satisfy k2SystemSpec.rPort001 by k2Software.k2bin;
+        satisfy k2SystemSpec.rMaint001 by k2Software.k2klippy;
     }
 
     // =========================================================================
@@ -1141,6 +1174,95 @@ package K2OpenKlipper {
             }
             then done;
         }
+
+        action def HeaterBlockAndNozzleSwapPipeline {
+            doc /*
+             * Live-verified F008 K2 Plus (192.168.1.146, 2026-12-21) heater cartridge and
+             * 0.8 mm -> 0.4 mm nozzle swap, root-cause debug, software fixes, recalibration,
+             * and touchscreen Maintenance workflow (Slot B persisted, Slot A safe fallback).
+             */
+            first start;
+            then action s1_ForensicShutdownCapture {
+                doc /*
+                 * Captured shutdown nozzle_mcu directly on /dev/ttyS3 (DEBUG_READ=12, order=2):
+                 * GET_CONFIG is_config=1 crc=0x327a090e is_shutdown=1 move_count=1408;
+                 * GET_CLOCK=3690485027 (30.754042 s);
+                 * last_stepper_diag[0]=0x00020000 (stepper_idx=0, count=2),
+                 * waketime=0x6f55a726, now_err=0x6f6f1968, diff=-1667650 ticks (-13.897 ms);
+                 * RCU_RSTSCK=0x10000000, reset_tag=0xface0003, CFSR=0, IPSR=0 (k2mcu-fw clean).
+                 * Pre-fix M109 S240 overshoot=+7.132 degC, RMS=4.288 degC, bytes_retransmit=240.
+                 */
+            }
+            then action s2_RootCauseFixesAndTests {
+                doc /*
+                 * Fixed: (1) incremental wait_moves() streaming + kin_flush_delay tail flush to
+                 * need_step_gen_time (k2klippy/src/gcode.rs, motion.rs); (2) ~1 Hz
+                 * maybe_calibrate_clocks() in poll_blocking_wait_preemption(); (3) post-cutoff
+                 * shutdown diagnostics (debug_result allowed in shutdown, dump_debug(),
+                 * debug_read 0xE000_ED30..0xE000_ED3C); (4) RUN_SAFE LOAD_FILAMENT,
+                 * UNLOAD_FILAMENT (+ CFS_PURGE_RETURN CONFIRM=1, M106 after M109, mat_toks),
+                 * and FILAMENT_CAL_CHUTE (SMART_PRIME_CAL MODE=chute_only); (5) 2-axis default
+                 * SHAPER_CALIBRATE / INPUTSHAPER (X and Y); (6) k2raker/k2screen Slot E
+                 * nozzle_temp sync, FilamentBusy re-entry guard, and 9-button Maintenance grid.
+                 * Verified: full cargo test --workspace + k2mcu_sil (+400 ppm skew load purge
+                 * and Input Shaper sweep) + k2screen Dark/Light layout invariants + 60 Python tests.
+                 */
+            }
+            then action s3_ConfigUpdateAndPreflight {
+                doc /*
+                 * Updated printer-overrides.cfg (backup .bak-pre-swap): nozzle_diameter 0.8 -> 0.4,
+                 * kept time_offset=0.0042 under [extruder], commented old PID (11.747/1.284/26.872)
+                 * and old [input_shaper] (X 3hump_ei @ 84.8 Hz, Y mzv @ 40.2 Hz).
+                 * Cold parity: extruder=16.32 degC, bed=15.77 degC, chamber=16.50 degC.
+                 * MOTOR_FAULT_CHECK: X/Y/Z/Z1/E all ok.
+                 * FAN_CHECK: part fan 17062 rpm (usual 15616); hotend fan 15676-16012 rpm.
+                 */
+            }
+            then action s4_ExtruderPidBeforeLoad {
+                doc /*
+                 * NOZZLE_PID TARGET=240 FAN=102 SAVE=1 -> Kp=21.547, Ki=1.866, Kd=62.217.
+                 * NOZZLE_PID_HIGH TARGET=290 FAN=102 SAVE=1 ->
+                 * Kp_high_temp=22.771, Ki_high_temp=2.024, Kd_high_temp=64.044
+                 * (vs prior defaults 16.443 / 1.370 / 49.329).
+                 */
+            }
+            then action s5_LoadFilamentVerification {
+                doc /*
+                 * LOAD_FILAMENT SLOT=E (Generic PETG, 250 degC): completed cleanly ("Filament loaded",
+                 * target=0, _STAGE='', filament_detected=true).
+                 * nozzle_mcu: bytes_retransmit=0, bytes_invalid=0.
+                 * mcu: bytes_invalid=0, bytes_retransmit=21 (1059 packets).
+                 * Thermal: max_overshoot=2.642 degC, max_droop=1.938 degC, RMS=0.969 degC.
+                 */
+            }
+            then action s6_ChuteRheologyCalibration {
+                doc /*
+                 * Legacy PA_CAL_STATIC / FLOW_CAL_STATIC hit stubbed PA_GAUGE_SETUP /
+                 * TEST_PRESSURE_ADVANCE in k2klippy/src/gcode.rs; replaced by live
+                 * SMART_PRIME_CAL MODE=chute_only (FILAMENT_CAL_CHUTE).
+                 * Measured (22120 800 Hz CS1237 samples, R^2=0.995):
+                 * chute_k0=0.0357 s * pa_scale=1.13 -> PA k0=0.0403 s,
+                 * Carreau n=0.918 (vc=1.996 mm/s), tau_decay=0.0616 s,
+                 * ve_w=0.277, ve_st=0.160 s, ve_lead=+0.0078 s,
+                 * max_clean_Q=24.0 mm^3/s (knee=None). Saved to Slot E hark_cfs_slots.json.
+                 */
+            }
+            then action s7_CleanTramMeshShaperAndPersist {
+                doc /*
+                 * NOZZLE_DEEP_CLEAN done.
+                 * G28 Z: median -0.702500 mm (spread 0.007500 mm).
+                 * Z_TILT_ADJUST: adj [+0.0060, +0.0318] mm, span 0.0225 mm.
+                 * Post-tilt G28 Z: median +0.321324 mm (spread 0.002500 mm).
+                 * BED_MESH_CALIBRATE (9x9, 81 pts): min=-0.416324 mm, max=+0.231176 mm, range=0.647500 mm.
+                 * 2-axis INPUTSHAPER + SAVE_CONFIG (deployed Slot B):
+                 * X: mzv @ 40.2 Hz (max_accel <= 4200 mm/s^2);
+                 * Y: mzv @ 39.6 Hz (max_accel <= 4000 mm/s^2).
+                 * MAINTENANCE_DONE ITEM=nozzle: 483.3 g -> 0.0 g (shaper_calibrate 8.5 h -> 0.0 h).
+                 * deploy-os --persist-only: boot_normal persisted to Slot B (boot_safe=Slot A).
+                 */
+            }
+            then done;
+        }
     }
 
     // =========================================================================
@@ -1166,6 +1288,7 @@ package K2OpenKlipper {
                 verify k2SystemSpec.rTherm002;
                 verify k2SystemSpec.rRt003;
                 verify k2SystemSpec.rPort001;
+                verify k2SystemSpec.rMaint001;
             }
             return verdict : VerdictKind;
         }
@@ -1182,6 +1305,7 @@ package K2OpenKlipper {
                 verify k2SystemSpec.rSafe002;
                 verify k2SystemSpec.rPwr001;
                 verify k2SystemSpec.rDyn002;
+                verify k2SystemSpec.rMaint001;
             }
             return verdict : VerdictKind;
         }
@@ -1221,6 +1345,7 @@ package K2OpenKlipper {
                 verify k2SystemSpec.rTherm001;
                 verify k2SystemSpec.rTherm002;
                 verify k2SystemSpec.rRt002;
+                verify k2SystemSpec.rMaint001;
             }
             return verdict : VerdictKind;
         }

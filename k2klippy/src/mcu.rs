@@ -1210,7 +1210,7 @@ impl McuSerial {
     ) -> Result<WireResponse, McuError> {
         let allow_in_shutdown = matches!(
             response_name,
-            "identify_response" | "uptime" | "clock" | "config"
+            "identify_response" | "uptime" | "clock" | "config" | "debug_result"
         );
         if !allow_in_shutdown && self.is_shutdown() {
             return Err(self.firmware_shutdown_error());

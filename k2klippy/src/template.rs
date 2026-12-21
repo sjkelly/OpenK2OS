@@ -4588,7 +4588,8 @@ mod tests {
             start_lines
         );
 
-        // 2. UNLOAD_FILAMENT (`fitted=false` rear-spool path) -> `c.cutter_retract_speed * 60` == `F360`!
+        // 2. UNLOAD_FILAMENT (`fitted=false` rear-spool path) wraps `_UNLOAD_FILAMENT_RUN`
+        //    via `RUN_SAFE`, and `_UNLOAD_FILAMENT_RUN` emits `CFS_PURGE_RETURN CONFIRM=1` + `F360`!
         let unload = CompiledTemplate::compile(
             cfg.get_multiline("gcode_macro UNLOAD_FILAMENT", "gcode")
                 .unwrap(),
@@ -4602,9 +4603,33 @@ mod tests {
         );
         let unload_lines = unload.render_gcode_lines(&mut ctx).unwrap();
         assert!(
-            unload_lines.iter().any(|l| l.contains("F360")),
-            "UNLOAD_FILAMENT must compute numeric F360 (6 * 60), got: {:?}",
             unload_lines
+                .iter()
+                .any(|l| l.contains("RUN_SAFE RUN=_UNLOAD_FILAMENT_RUN FINALLY=_UNLOAD_FILAMENT_DONE")),
+            "UNLOAD_FILAMENT must wrap body with RUN_SAFE, got: {:?}",
+            unload_lines
+        );
+        let unload_run = CompiledTemplate::compile(
+            cfg.get_multiline("gcode_macro _UNLOAD_FILAMENT_RUN", "gcode")
+                .unwrap(),
+        )
+        .unwrap();
+        let mut ctx_run = EvalContext::new(
+            printer.clone(),
+            TemplateValue::from_json(&json!({ "TEMP": "240", "ACCEL": "5000" })),
+            "TEMP=240 ACCEL=5000",
+            &mut actions,
+        );
+        let unload_run_lines = unload_run.render_gcode_lines(&mut ctx_run).unwrap();
+        assert!(
+            unload_run_lines.iter().any(|l| l.contains("F360")),
+            "_UNLOAD_FILAMENT_RUN must compute numeric F360 (6 * 60), got: {:?}",
+            unload_run_lines
+        );
+        assert!(
+            unload_run_lines.iter().any(|l| l.contains("CFS_PURGE_RETURN CONFIRM=1")),
+            "_UNLOAD_FILAMENT_RUN must exit chute cleanly before cutter move, got: {:?}",
+            unload_run_lines
         );
 
         // 3. _SET_TIMELAPSE_SETUP -> emits `SET_GCODE_VARIABLE ... VALUE="{tl.park}"` with single-quoted keys

@@ -546,6 +546,13 @@ impl McuClockSync {
             Self::Secondary(s) => s.read().unwrap().stats(eventtime),
         }
     }
+
+    pub fn dump_debug(&self) -> String {
+        match self {
+            Self::Primary(p) => p.read().unwrap().dump_debug(),
+            Self::Secondary(s) => s.read().unwrap().dump_debug(),
+        }
+    }
 }
 
 #[cfg(test)]

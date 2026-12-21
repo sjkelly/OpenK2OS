@@ -576,7 +576,12 @@ impl UiApp {
             if slot_e.loaded && !slot_e.material.trim().is_empty() {
                 let raw = slot_e.material.trim();
                 let fam = canonical_material_family(raw);
-                let (_, temp, fallback_col) = spool_material_spec(&fam);
+                let (_, fallback_temp, fallback_col) = spool_material_spec(&fam);
+                let temp = if slot_e.temp_c.is_finite() && slot_e.temp_c >= 180.0 {
+                    slot_e.temp_c.round() as u16
+                } else {
+                    fallback_temp
+                };
                 let col = if slot_e.color_rgb != 0 {
                     0xff00_0000 | slot_e.color_rgb
                 } else {
@@ -799,8 +804,14 @@ impl UiApp {
                 self.show_toast(format!("Material set to {canon} ({temp}°C)"), false, now_ms);
             }
             UiAction::LoadFilament { slot } => {
-                let (mat, mat_temp, _) = spool_material_spec(&self.settings.spool_material);
-                if self.snap.print_state == PrintState::Printing {
+                let (mat, mat_temp, _) = self.rear_spool_display();
+                if matches!(self.printer_state(), PrinterUiState::FilamentBusy { .. }) {
+                    self.show_toast(
+                        "Filament operation already in progress",
+                        true,
+                        now_ms,
+                    );
+                } else if self.snap.print_state == PrintState::Printing {
                     self.show_toast(
                         "Pause the active print before loading filament",
                         true,
@@ -810,7 +821,9 @@ impl UiApp {
                     let s_up = s.to_ascii_uppercase();
                     if s_up == "E" {
                         effects.push(UiEffect::SendCommand(UiCommand::RunGcode {
-                            script: format!("LOAD_FILAMENT SLOT=E TEMP={mat_temp} MATERIAL={mat}"),
+                            script: format!(
+                                "LOAD_FILAMENT SLOT=E TEMP={mat_temp} MATERIAL=\"{mat}\""
+                            ),
                         }));
                         self.show_toast(
                             format!("Loading rear spool ({mat})…"),
@@ -833,7 +846,9 @@ impl UiApp {
                     || self.snap.active_slot.eq_ignore_ascii_case("E")
                 {
                     effects.push(UiEffect::SendCommand(UiCommand::RunGcode {
-                        script: format!("LOAD_FILAMENT SLOT=E TEMP={mat_temp} MATERIAL={mat}"),
+                        script: format!(
+                            "LOAD_FILAMENT SLOT=E TEMP={mat_temp} MATERIAL=\"{mat}\""
+                        ),
                     }));
                     self.show_toast(format!("Loading rear spool ({mat})…"), false, now_ms);
                 } else {
@@ -850,14 +865,20 @@ impl UiApp {
                 }
             }
             UiAction::UnloadFilament => {
-                if self.snap.print_state == PrintState::Printing {
+                if matches!(self.printer_state(), PrinterUiState::FilamentBusy { .. }) {
+                    self.show_toast(
+                        "Filament operation already in progress",
+                        true,
+                        now_ms,
+                    );
+                } else if self.snap.print_state == PrintState::Printing {
                     self.show_toast(
                         "Pause the active print before unloading filament",
                         true,
                         now_ms,
                     );
                 } else if self.is_rear_spool_unload() {
-                    let (mat, mat_temp, _) = spool_material_spec(&self.settings.spool_material);
+                    let (mat, mat_temp, _) = self.rear_spool_display();
                     effects.push(UiEffect::SendCommand(UiCommand::RunGcode {
                         script: format!("UNLOAD_FILAMENT SLOT=E TEMP={mat_temp}"),
                     }));
@@ -3725,9 +3746,9 @@ impl UiApp {
     }
 
     fn render_maintenance(&mut self, c: &mut Canvas, area: Rect, t: &Theme) {
-        let hdr = Rect::new(area.x, area.y, area.w, 52);
+        let hdr = Rect::new(area.x, area.y, area.w, 44);
         draw_card(c, hdr, 14, t.card_bg, t.border);
-        let back_r = Rect::new(hdr.x + 10, hdr.y + 8, 112, 36);
+        let back_r = Rect::new(hdr.x + 10, hdr.y + 5, 112, 34);
         self.btn(
             c,
             back_r,
@@ -3739,54 +3760,91 @@ impl UiApp {
             UiAction::OpenScreen(Screen::Settings),
         );
         c.draw_text_ellipsis_sized(
-            Rect::new(hdr.x + 136, hdr.y, 400, hdr.h),
+            Rect::new(hdr.x + 136, hdr.y, 440, hdr.h),
             FontSize::Lg,
             t.text,
             TextAlign::Left,
-            "Maintenance & Power",
+            "Maintenance & Swap Care",
         );
 
-        // Card 1: Calibration & Care routines
-        let care_r = Rect::new(area.x, area.y + 64, area.w, 134);
+        // Card 1: Nozzle & Heater Block Swap (3×3 grid of 9 confirmation-gated macros)
+        let care_r = Rect::new(area.x, area.y + 50, area.w, 240);
         draw_card(c, care_r, 14, t.card_bg, t.border);
         c.draw_text_ellipsis_sized(
-            Rect::new(care_r.x + 16, care_r.y + 12, care_r.w - 32, 24),
+            Rect::new(care_r.x + 16, care_r.y + 10, care_r.w - 32, 22),
             FontSize::Md,
             t.text,
             TextAlign::Left,
-            "Printer Care",
+            "Nozzle & Heater Block Swap",
         );
         c.draw_text_ellipsis_sized(
-            Rect::new(care_r.x + 16, care_r.y + 38, care_r.w - 32, 20),
+            Rect::new(care_r.x + 16, care_r.y + 34, care_r.w - 32, 18),
             FontSize::Sm,
             t.text_muted,
             TextAlign::Left,
-            "Start-of-print calibrations run automatically. Run these after hardware service.",
+            "Run after replacing a nozzle or heater block.",
         );
         let routines = [
             (
-                "Clean Nozzle",
-                "Scrub and wipe the nozzle tip.",
-                "NOZZLE_CLEAR",
+                "Nozzle PID",
+                "Calibrate normal extruder PID at 240°C with 40% part fan and save.",
+                "NOZZLE_PID TARGET=240 SAVE=1",
             ),
             (
-                "Bed Level",
-                "Home and run a full bed mesh measurement.",
-                "BED_MESH_CALIBRATE",
+                "High-Temp PID",
+                "Calibrate high-temp PID at 290°C (run with empty nozzle) and save.",
+                "NOZZLE_PID_HIGH TARGET=290 SAVE=1",
+            ),
+            (
+                "Fan Check",
+                "Spin and verify hotend heatsink and part-cooling fan RPMs.",
+                "FAN_CHECK FAN=all SPIN=1",
+            ),
+            (
+                "Motor Check",
+                "Verify all 5 closed-loop FOC servos report zero faults.",
+                "MOTOR_FAULT_CHECK",
+            ),
+            (
+                "Filament Cal",
+                "Measure PA, SyncedVe, and max flow over the chute and save.",
+                "FILAMENT_CAL_CHUTE",
+            ),
+            (
+                "Deep Clean",
+                "Heat, flush, and cool-wipe the nozzle tip over the purge chute.",
+                "NOZZLE_DEEP_CLEAN",
+            ),
+            (
+                "Z-Tilt & Mesh",
+                "Home, tram Z-tilt, re-home nozzle Z, rebuild bed mesh, and save.",
+                "G28\nZ_TILT_ADJUST\nG28 Z\nBED_MESH_CALIBRATE\nSAVE_CONFIG",
             ),
             (
                 "Input Shaper",
-                "Measure resonance frequencies for X and Y axes.",
-                "INPUTSHAPER",
+                "Home, measure post-swap X/Y resonances, and save.",
+                "INPUTSHAPER\nSAVE_CONFIG",
+            ),
+            (
+                "Reset Nozzle",
+                "Reset the nozzle service wear counter after replacement.",
+                "MAINTENANCE_DONE ITEM=nozzle",
             ),
         ];
         for (ri, (title, body, gcode)) in routines.into_iter().enumerate() {
-            let br = Rect::new(care_r.x + 16 + (ri as i32) * 222, care_r.y + 70, 212, 48);
+            let col = (ri % 3) as i32;
+            let row = (ri / 3) as i32;
+            let br = Rect::new(
+                care_r.x + 16 + col * (212 + 10),
+                care_r.y + 62 + row * (48 + 8),
+                212,
+                48,
+            );
             self.btn(
                 c,
                 br,
                 title,
-                FontSize::Md,
+                FontSize::Sm,
                 t.card_alt_bg,
                 t.text,
                 Some(t.border),
@@ -3799,11 +3857,11 @@ impl UiApp {
         }
 
         // Card 2: System Power & Restarts
-        let sys_r = Rect::new(area.x, area.y + 210, area.w, 114);
+        let sys_r = Rect::new(area.x, area.y + 298, area.w, 80);
         draw_card(c, sys_r, 14, t.card_bg, t.border);
         c.draw_text_ellipsis_sized(
-            Rect::new(sys_r.x + 16, sys_r.y + 12, sys_r.w - 32, 24),
-            FontSize::Md,
+            Rect::new(sys_r.x + 16, sys_r.y + 8, sys_r.w - 32, 18),
+            FontSize::Sm,
             t.text,
             TextAlign::Left,
             "System Power",
@@ -3815,7 +3873,7 @@ impl UiApp {
             ("Shut Down", t.danger, 0xffff_ffff, None, PendingConfirm::HostPower("shutdown")),
         ];
         for (pi, (lbl, bg, fg, bdr, confirm)) in pw_btns.into_iter().enumerate() {
-            let pr = Rect::new(sys_r.x + 16 + (pi as i32) * 166, sys_r.y + 48, 158, 50);
+            let pr = Rect::new(sys_r.x + 16 + (pi as i32) * 166, sys_r.y + 30, 158, 42);
             self.btn(
                 c,
                 pr,
@@ -3828,9 +3886,9 @@ impl UiApp {
             );
         }
 
-        // Card 3: Compact Hardware Health summary
-        let diag_r = Rect::new(area.x, area.y + 336, area.w, 76);
-        draw_card(c, diag_r, 14, t.card_bg, t.border);
+        // Card 3: Compact Hardware Health Footer
+        let diag_r = Rect::new(area.x, area.y + 384, area.w, 28);
+        draw_card(c, diag_r, 10, t.card_bg, t.border);
         let motor_total = self.snap.motors.len();
         let motor_ok = self
             .snap
@@ -3851,22 +3909,13 @@ impl UiApp {
             &self.snap.hostname
         };
         c.draw_text_ellipsis_sized(
-            Rect::new(diag_r.x + 16, diag_r.y + 12, diag_r.w - 32, 24),
-            FontSize::Sm,
-            t.text,
-            TextAlign::Left,
-            &format!(
-                "{host}.local · Nozzle {:.1} mm · {motor_summary}",
-                self.installed_nozzle_mm()
-            ),
-        );
-        c.draw_text_ellipsis_sized(
-            Rect::new(diag_r.x + 16, diag_r.y + 42, diag_r.w - 32, 22),
-            FontSize::Sm,
+            Rect::new(diag_r.x + 14, diag_r.y + 4, diag_r.w - 28, 20),
+            FontSize::Xs,
             t.text_muted,
             TextAlign::Left,
             &format!(
-                "CPU {:.1}°C · RAM {} / {} MB",
+                "{host}.local · Nozzle {:.1} mm · {motor_summary} · CPU {:.0}°C · RAM {} / {} MB",
+                self.installed_nozzle_mm(),
                 self.snap.cpu_temp_c,
                 self.snap.mem_used_kb / 1024,
                 self.snap.mem_total_kb / 1024
@@ -5229,5 +5278,88 @@ mod tests {
         app.render(&mut canvas, &mut thumbs);
         app.set_pressed_point(Some((5, 5)));
         assert!(app.pressed_rect.is_none());
+    }
+
+    #[test]
+    fn filament_actions_sync_slot_e_temp_and_guard_busy_and_maintenance_grid() {
+        let (mut app, sim, mut canvas, mut thumbs) = make_app_with_sim();
+        app.modal = None;
+        app.settings.spool_material = "PLA".into();
+        let mut snap = sim.snap.clone();
+        snap.cfs_connected = false;
+        snap.active_slot = "E".into();
+        snap.print_state = PrintState::Standby;
+        snap.display_message.clear();
+        snap.cfs_slots = vec![CfsSlotInfo {
+            name: "E".into(),
+            material: "Generic PETG".into(),
+            color_rgb: 0xff_ffff,
+            loaded: true,
+            remaining_pct: 100,
+            temp_c: 250.0,
+            humidity_pct: 0,
+        }];
+        app.on_snapshot(snap.clone());
+
+        // Rear spool Load & Unload must use authoritative Slot E temp (250C) & material ("Generic PETG")
+        let load_eff = app.apply_action(UiAction::LoadFilament { slot: Some("E".into()) }, 100);
+        assert!(load_eff.contains(&UiEffect::SendCommand(UiCommand::RunGcode {
+            script: "LOAD_FILAMENT SLOT=E TEMP=250 MATERIAL=\"Generic PETG\"".into(),
+        })));
+        let unload_eff = app.apply_action(UiAction::UnloadFilament, 110);
+        assert!(unload_eff.contains(&UiEffect::SendCommand(UiCommand::RunGcode {
+            script: "UNLOAD_FILAMENT SLOT=E TEMP=250".into(),
+        })));
+
+        // Re-entry guard while FilamentBusy emits zero RunGcode commands
+        let mut busy = snap.clone();
+        busy.display_message = "Loading the external spool".into();
+        app.on_snapshot(busy);
+        assert!(app
+            .apply_action(UiAction::LoadFilament { slot: Some("E".into()) }, 200)
+            .is_empty());
+        assert!(app.toast.as_ref().is_some_and(|t| t.is_error));
+        assert!(app.apply_action(UiAction::UnloadFilament, 210).is_empty());
+        assert!(app.toast.as_ref().is_some_and(|t| t.is_error));
+
+        // Maintenance swap grid: verify all 9 macros hit-test cleanly & trigger confirm modals
+        app.on_snapshot(snap);
+        app.screen = Screen::Maintenance;
+        app.render(&mut canvas, &mut thumbs);
+        let expected_scripts = [
+            "NOZZLE_PID TARGET=240 SAVE=1",
+            "NOZZLE_PID_HIGH TARGET=290 SAVE=1",
+            "FAN_CHECK FAN=all SPIN=1",
+            "MOTOR_FAULT_CHECK",
+            "FILAMENT_CAL_CHUTE",
+            "NOZZLE_DEEP_CLEAN",
+            "G28\nZ_TILT_ADJUST\nG28 Z\nBED_MESH_CALIBRATE\nSAVE_CONFIG",
+            "INPUTSHAPER\nSAVE_CONFIG",
+            "MAINTENANCE_DONE ITEM=nozzle",
+        ];
+        for script in expected_scripts {
+            let rect = app
+                .hit_map
+                .find_rect(|a| matches!(a, UiAction::RequestConfirm(PendingConfirm::MaintenanceGcode { script: s, .. }) if s == script))
+                .unwrap_or_else(|| panic!("missing maintenance button for {script}"));
+            let (cx, cy) = rect.center();
+            let hit = app
+                .hit_map
+                .hit_test(cx, cy)
+                .cloned()
+                .unwrap_or_else(|| panic!("hit_test missed maintenance button for {script}"));
+            let eff = app.apply_action(hit, 300);
+            assert!(eff.is_empty(), "maintenance button must open confirm modal first");
+            assert!(matches!(
+                &app.modal,
+                Some(Modal::Confirm { confirm: PendingConfirm::MaintenanceGcode { script: s, .. }, .. }) if s == script
+            ));
+            let confirm_eff = app.apply_action(UiAction::ConfirmYes, 310);
+            assert!(confirm_eff.contains(&UiEffect::SendCommand(UiCommand::RunGcode {
+                script: script.to_string(),
+            })));
+            app.screen = Screen::Maintenance;
+            app.render(&mut canvas, &mut thumbs);
+        }
     }
 }

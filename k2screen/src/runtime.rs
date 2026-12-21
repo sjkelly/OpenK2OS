@@ -1167,6 +1167,16 @@ mod tests {
             &mut now,
         );
         assert_eq!(sess.client.snap.display_message, "Loading the external spool");
+        // Re-entry guard blocks UnloadFilament while FilamentBusy is still active.
+        tap_rt(&mut sess, &|a| matches!(a, crate::ui::UiAction::UnloadFilament), &mut now);
+        assert!(sess.app.toast.as_ref().is_some_and(|t| t.is_error && t.message.contains("already in progress")));
+        assert!(sess.client.snap.filament_detected);
+        tap_rt(&mut sess, &|a| matches!(a, crate::ui::UiAction::DismissToast), &mut now);
+        // Simulate _STAGE CLEAR=1 once LOAD_FILAMENT completes.
+        sess.client.snap.display_message.clear();
+        sess.client.mark_snapshot_dirty();
+        now += 50;
+        sess.step(now);
         tap_rt(&mut sess, &|a| matches!(a, crate::ui::UiAction::UnloadFilament), &mut now);
         assert!(!sess.client.snap.filament_detected);
 

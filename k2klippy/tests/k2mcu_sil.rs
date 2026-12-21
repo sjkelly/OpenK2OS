@@ -340,6 +340,22 @@ impl LiveK2McuServer {
         initial_temp_c: f64,
         enable_corexy_plant: bool,
     ) -> Self {
+        Self::spawn_with_skew::<MOVE_CAP>(
+            sock_path,
+            profile,
+            initial_temp_c,
+            enable_corexy_plant,
+            0.0,
+        )
+    }
+
+    fn spawn_with_skew<const MOVE_CAP: usize>(
+        sock_path: PathBuf,
+        profile: BoardProfile,
+        initial_temp_c: f64,
+        enable_corexy_plant: bool,
+        clock_ppm: f64,
+    ) -> Self {
         let _ = fs::remove_file(&sock_path);
         let listener = UnixListener::bind(&sock_path).expect("bind k2mcu SIL socket");
         listener.set_nonblocking(true).expect("nonblocking accept");
@@ -390,7 +406,12 @@ impl LiveK2McuServer {
                 // Deliver hardware SysTick ISRs at their exact scheduled 120 MHz cycle up to wall_now
                 // (modeling real zero-CFS-jitter Cortex-M4 hardware timers while preserving wall-time
                 // checks for late host packets!).
-                let wall_now = ((start.elapsed().as_nanos() * 120) / 1000) as u32;
+                let wall_now = if clock_ppm == 0.0 {
+                    ((start.elapsed().as_nanos() * 120) / 1000) as u32
+                } else {
+                    let scale = 120.0 * (1.0 + clock_ppm * 1.0e-6);
+                    (((start.elapsed().as_nanos() as f64) * scale) / 1000.0) as u64 as u32
+                };
                 while engine.hw.timer_armed && time_is_after_or_eq(wall_now, engine.hw.next_timer) {
                     if time_is_after_or_eq(engine.hw.next_timer, engine.hw.sim_clock) {
                         engine.hw.sim_clock = engine.hw.next_timer;
@@ -1167,6 +1188,152 @@ fn k2klippy_mcu_version_exposure_pause_resume_and_dense_arcs_sil() {
         assert_eq!(p.b_steps, 0, "exact CoreXY B step count after G2/G3 + PAUSE/RESUME");
     }
     assert!(noz.tel.edges(k2mcu_core::board::PB5) > 200, "extruder must emit real steps on nozzle_mcu across arcs + resume");
+
+    drop(host);
+    drop(mcu);
+    drop(noz);
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn k2klippy_load_filament_m109_long_wait_and_purge_never_hits_stepper_too_far_in_past() {
+    let run_id = NEXT_SIL_ID.fetch_add(1, Ordering::Relaxed);
+    let tmp_dir = std::env::temp_dir().join(format!("k2mcu_sil_load_{}_{}", std::process::id(), run_id));
+    fs::create_dir_all(&tmp_dir).unwrap();
+    let mcu_sock = tmp_dir.join("mcu.sock");
+    let noz_sock = tmp_dir.join("noz.sock");
+
+    let mcu = LiveK2McuServer::spawn_with_skew::<3072>(
+        mcu_sock.clone(),
+        BoardProfile::MainGd32f303xe,
+        30.0,
+        true,
+        0.0,
+    );
+    // Inject +400 ppm oscillator skew on nozzle_mcu so stale SecondarySync would drift visibly.
+    let noz = LiveK2McuServer::spawn_with_skew::<1408>(
+        noz_sock.clone(),
+        BoardProfile::NozzleGd32f303xb,
+        88.0,
+        false,
+        400.0,
+    );
+
+    let cfg_text = format!(
+        "[mcu]\n\
+         serial: {}\n\
+         baud: 230400\n\
+         [mcu nozzle_mcu]\n\
+         serial: {}\n\
+         baud: 230400\n\
+         [printer]\n\
+         kinematics: corexy\n\
+         max_velocity: 300\n\
+         max_accel: 5000\n\
+         max_z_velocity: 20\n\
+         max_z_accel: 500\n\
+         [stepper_x]\n\
+         step_pin: PB8\n\
+         dir_pin: PB7\n\
+         enable_pin: !PA9\n\
+         microsteps: 16\n\
+         rotation_distance: 40\n\
+         endstop_pin: PA4\n\
+         position_endstop: 0\n\
+         position_max: 200\n\
+         homing_speed: 30\n\
+         [stepper_y]\n\
+         step_pin: PB10\n\
+         dir_pin: PB9\n\
+         enable_pin: !PA9\n\
+         microsteps: 16\n\
+         rotation_distance: 40\n\
+         endstop_pin: PA5\n\
+         position_endstop: 0\n\
+         position_max: 200\n\
+         homing_speed: 30\n\
+         [stepper_z]\n\
+         step_pin: PB6\n\
+         dir_pin: PB5\n\
+         enable_pin: !PA9\n\
+         microsteps: 16\n\
+         rotation_distance: 8\n\
+         endstop_pin: PB4\n\
+         position_endstop: 0\n\
+         position_max: 200\n\
+         homing_speed: 10\n\
+         [extruder]\n\
+         step_pin: nozzle_mcu:PB5\n\
+         dir_pin: !nozzle_mcu:PB4\n\
+         enable_pin: !nozzle_mcu:PB2\n\
+         microsteps: 16\n\
+         rotation_distance: 6.9\n\
+         nozzle_diameter: 0.4\n\
+         filament_diameter: 1.75\n\
+         max_extrude_only_distance: 1000\n\
+         heater_pin: nozzle_mcu:PB8\n\
+         sensor_type: EPCOS 100K B57560G104F\n\
+         sensor_pin: nozzle_mcu:PA0\n\
+         min_temp: 0\n\
+         max_temp: 320\n\
+         min_extrude_temp: 90\n\
+         control: pid\n\
+         pid_Kp: 20.0\n\
+         pid_Ki: 1.0\n\
+         pid_Kd: 50.0\n",
+        mcu_sock.display(),
+        noz_sock.display(),
+    );
+
+    let cfg = KlipperConfig::parse_str(&cfg_text, Some(tmp_dir.as_path())).unwrap();
+    let mut host = GCodeHost::new(cfg).unwrap();
+    host.assemble_hardware().unwrap();
+    host.set_ready();
+    host.run_script("G28\nG90\n").unwrap();
+
+    let last_sync_before = host.mcu_last_sync_time("nozzle_mcu").unwrap();
+
+    // Hold M109 S100 for ~2.6 s (spanning >2 CLOCK_POLL_INTERVAL ticks) before long purge.
+    let noz_tel = Arc::clone(&noz.tel);
+    let ramp = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(200));
+        for step in 0..=24 {
+            let t = (88.0 + (step as f64) * 0.5).min(100.0);
+            noz_tel
+                .adc_12bit
+                .store(temp_c_to_single_12bit_adc(t), Ordering::Release);
+            thread::sleep(Duration::from_millis(100));
+        }
+    });
+
+    host.run_script("M109 S100\n").unwrap();
+    ramp.join().unwrap();
+
+    let last_sync_after = host.mcu_last_sync_time("nozzle_mcu").unwrap();
+    assert!(
+        last_sync_after > last_sync_before + 1.5,
+        "SecondarySync must keep calibrating during M109 (before={last_sync_before:.3}, after={last_sync_after:.3})"
+    );
+
+    // Execute real K2 Plus LOAD_FILAMENT-shaped purge sequence (rotation_distance=6.9 -> 463.77 steps/mm):
+    // G1 E10 F120 (5 s) + G1 E15 F300 (3 s) + G1 E-2 F1800 (0.067 s) + M400 (~12,522 steps, ~25,044 edges).
+    host.run_script(
+        "M83\n\
+         G1 E0.010 F60\n\
+         G1 E10 F120\n\
+         G1 E15 F300\n\
+         G1 E-2 F1800\n\
+         M400\n",
+    )
+    .expect("long M109 + multi-second purge with skewed nozzle_mcu must never hit Stepper too far in past");
+
+    assert!(!mcu.tel.is_shutdown.load(Ordering::Acquire), "mcu must stay healthy after load purge");
+    assert!(!noz.tel.is_shutdown.load(Ordering::Acquire), "nozzle_mcu must stay healthy after load purge");
+    let edges = noz.tel.edges(k2mcu_core::board::PB5);
+    assert!(
+        edges >= 20_000,
+        "expected >= 20000 PB5 step toggle edges for 27 mm @ 463.77 steps/mm, got {edges}"
+    );
 
     drop(host);
     drop(mcu);

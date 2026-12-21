@@ -1223,7 +1223,19 @@ gcode:
             s.app.snap.display_message == "Loading the external spool"
         });
 
-        // 4. Unload -> sets M117 "Unloading the external spool" pushed via UDS!
+        // 4. Re-entry guard rejects Unload while FilamentBusy, then succeeds once _STAGE/M117 clears.
+        tap_live(&mut sess, &mut now_ms, "fil_unload_busy", &|a| matches!(a, UiAction::UnloadFilament));
+        assert!(
+            sess.app
+                .toast
+                .as_ref()
+                .is_some_and(|t| t.is_error && t.message.contains("already in progress")),
+            "expected FilamentBusy re-entry guard toast, got {:?}",
+            sess.app.toast
+        );
+        tap_live(&mut sess, &mut now_ms, "dismiss_busy", &|a| matches!(a, UiAction::DismissToast));
+        router.klippy.gcode_script("M117").unwrap();
+        wait_until(&mut sess, &mut now_ms, &|s| s.app.snap.display_message.is_empty());
         tap_live(&mut sess, &mut now_ms, "fil_unload", &|a| matches!(a, UiAction::UnloadFilament));
         wait_until(&mut sess, &mut now_ms, &|s| {
             s.app.snap.display_message == "Unloading the external spool"

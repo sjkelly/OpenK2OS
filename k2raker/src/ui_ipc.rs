@@ -2643,7 +2643,13 @@ fn populate_cfs_fields(status: &Map<String, Value>, snap: &mut UiSnapshot) {
                     .and_then(Value::as_u64)
                     .unwrap_or(if loaded { 100 } else { 0 })
                     .min(100) as u8;
-                let temp_c = val_f32(s.get("temp_c"));
+                let temp_c = val_f32(s.get("temp_c").or_else(|| {
+                    if key.eq_ignore_ascii_case("E") {
+                        s.get("nozzle_temp")
+                    } else {
+                        None
+                    }
+                }));
                 let humidity_pct = s
                     .get("humidity_pct")
                     .and_then(Value::as_u64)

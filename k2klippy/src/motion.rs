@@ -2581,7 +2581,7 @@ impl Toolhead {
             if is_idle_tick && ring_n > 0 {
                 self.flush_lookahead(false)?;
             }
-            let want_flush = (est_pt + 1.000).min(self.need_flush_time);
+            let want_flush = (est_pt + 1.000).min(self.need_step_gen_time);
             let want_sg = (est_pt + 1.250).min(self.need_step_gen_time);
             if want_flush > self.last_flush_time || want_sg > self.last_step_gen_time {
                 self.advance_flush_time(want_flush, want_sg)?;
@@ -2603,7 +2603,7 @@ impl Toolhead {
             // decelerate remaining lookahead ring smoothly to `v = 0` and re-enter `"NeedPrime"`
             // (`special_queuing_state_active = 1`) before generating steps into the `kin_flush_delay` tail!
             self.flush_lookahead(false)?;
-            let want_flush = (est_pt + 1.000).min(self.need_flush_time);
+            let want_flush = (est_pt + 1.000).min(self.need_step_gen_time);
             let want_sg = (est_pt + 1.250).min(self.need_step_gen_time);
             if want_flush > self.last_flush_time || want_sg > self.last_step_gen_time {
                 self.advance_flush_time(want_flush, want_sg)?;

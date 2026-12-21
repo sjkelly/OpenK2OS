@@ -111,6 +111,7 @@ flowchart TD
 
     OPS --> R_PW1["REQ-PWR-001: 480 MHz Host + 12 MHz HSE FOC Standby"]
     OPS --> R_PT1["REQ-PORT-001: F008/F021/F012 Parity, Modular Crates, >= 78.5% Cov"]
+    OPS --> R_MT1["REQ-MAINT-001: Fault-Safe Filament Handling & Swap Recalibration"]
 ```
 
 ### 3.2 Master Requirements Traceability Matrix
@@ -139,6 +140,7 @@ flowchart TD
 | **`REQ-SAFE-003`** | Brick-proof A/B OS & U-Boot safety | Inactive slot only, MD5 readback, unquoted `boot_normal` | **Live-verified USB OTA & `deploy-os`** | **Verified** | `nix/`, `os/init` | Tier 1, Tier 3, Tier 4 |
 | **`REQ-PWR-001`** | Deep idle power & thermal scaling | `480 MHz @ 0.90 V`, `12 MHz HSE` FOC, `0%` cam CPU, `wlan0` PS, coalesced timers | **`-12.5 °C` FOC rise, `wlan0` PS + timer coalescing landed** (`clk_ignore_unused` kept for `simple-framebuffer`) | **Phase 2 Done** | `k2foc-fw`, `k2klippy`, `k2cam`, `k2screen` | Tier 2, Tier 4 |
 | **`REQ-PORT-001`** | Multi-model parity & modular crate hygiene | `F008`/`F021`/`F012` full stack, multi-CFS, `PLR`, `>= 78.5%` cov | **`80.63%` Rust / `45.52%` Py cov**; `tools/check_sysml.py` active; `F021`/`F012` `k2mcu-fw`, `PLR` & monolith split open | **In Progress (`INIT-08`)** | Workspace (`17` crates) | Tier 1–4 |
+| **`REQ-MAINT-001`** | Fault-safe filament handling & swap recalibration | `0` `nozzle_mcu` retransmit/shutdown on load, `RUN_SAFE` load/unload/cal, 2-axis `SHAPER_CALIBRATE`, 9-button Maintenance UI | **Live-verified on `F008` Slot B (`0` retransmit, `0.4 mm` PID `21.547`/`22.771`, `R²=0.995` PA `0.0403`, X `40.2`/Y `39.6 Hz`)** | **Verified (`F008`)** | `k2klippy`, `k2raker`, `k2screen`, `config/` | Tier 1, Tier 2, Tier 4 |
 
 ---
 
@@ -366,6 +368,51 @@ sequenceDiagram
 | **High (`> 1.45×`)** | **Low / Dropping (`< 0.65×`)** | Upstream spool snag / CFS PTFE drag | Pause & alert upstream feed path (avoids false clog blame) |
 | **High (`> 1.45×`)** | **High (`> 1.45×`)** | Downstream partial clog / cold melt / Z-too-low | Auto-derate volumetric flow or pause before gear grind |
 | **Sudden Drop + `|θ_err|` skip** | **Sudden Drop** | Hobbed-gear filament strip / grind | Immediate `PAUSE` before printing air layers |
+
+### 6.4 Heater Block & Nozzle Swap Recalibration Pipeline (`HeaterBlockAndNozzleSwapPipeline`, `F008`, 2026-12-21)
+
+```mermaid
+flowchart TD
+    S1["1. Forensic Capture (ttyS3 DEBUG_READ=12): -13.897 ms StepperTooFarInPast, RCU_RSTSCK=0x10000000, CFSR=0"]
+    S2["2. Root-Cause Fixes & Tests: wait_moves streaming, kin_flush_delay tail, ~1 Hz clock cal, RUN_SAFE macros, 2-axis shaper"]
+    S3["3. Overrides & Pre-Flight: nozzle 0.8 -> 0.4 mm, MOTOR_FAULT_CHECK (5/5 ok), FAN_CHECK (17062 / 15900 rpm)"]
+    S4["4. Extruder PID (Empty Nozzle): 240 C & 290 C SAVE_CONFIG"]
+    S5["5. LOAD_FILAMENT SLOT=E (Generic PETG 250 C): 0 retransmit, 0 shutdowns"]
+    S6["6. FILAMENT_CAL_CHUTE (SMART_PRIME_CAL MODE=chute_only): 22120 samples, R^2=0.995"]
+    S7["7. Clean, Tram, 9x9 Mesh, 2-Axis INPUTSHAPER, Reset Nozzle, Persist Slot B"]
+
+    S1 --> S2 --> S3 --> S4 --> S5 --> S6 --> S7
+```
+
+**Root Causes & Fixes Captured in Code, Tests & Simulation:**
+
+| Issue | Root Cause | Fix | Verification |
+| :--- | :--- | :--- | :--- |
+| **`nozzle_mcu` `Stepper too far in past` on `LOAD_FILAMENT`** | `wait_moves()` called `flush_step_generation()` upfront for the entire ~30 s purge (~42,203 steps), stalling CPU1 past `BUFFER_TIME_START` (`-13.897 ms`, `stepper_idx=0, count=2`); `poll_blocking_wait_preemption()` also never ran `maybe_calibrate_clocks()` across `M109` | Stream lookahead incrementally via `note_lookahead_step_generation(false)` in `wait_until_print_time_reached()` (15 ms polling); call `maybe_calibrate_clocks()` at `~1 Hz` in `poll_blocking_wait_preemption()` | `k2klippy_load_filament_m109_long_wait_and_purge_never_hits_stepper_too_far_in_past` (`+400 ppm` skew SIL) + live `LOAD_FILAMENT SLOT=E` (`0` retransmits) |
+| **Input Shaper tail flush regression in `wait_moves()`** | `note_lookahead_step_generation()` capped `want_flush` at `need_flush_time` instead of `need_step_gen_time`, leaving `kin_flush_delay` tail steps unflushed until `est_pt` passed them | Cap `want_flush` at `need_step_gen_time` in both `special_queuing_state_active != 0` and runout paths plus `wait_until_print_time_reached()` | `k2klippy_resonance_vibration_sweep_paces_real_k2mcu_without_starvation` (`k2mcu_sil`) |
+| **Blind MCU shutdown diagnostics** | `debug_result` was blocked in shutdown, and `check_and_propagate_mcu_shutdown()` did not dump serial stats, clocksync, or `last_stepper_diag` | Allow `"debug_result"` in shutdown (`mcu.rs`), add `McuClockSync::dump_debug()`, and run `debug_read` (`0xE000_ED30..0xE000_ED3C`) after heater-off/SD-stop cleanup | Verified compile + clean safety ordering in `k2klippy/src/gcode.rs` |
+| **Unreliable `LOAD_FILAMENT` / `UNLOAD_FILAMENT` macros** | Neither wrapped in `RUN_SAFE`; `UNLOAD_FILAMENT` moved to cutter without `CFS_PURGE_RETURN CONFIRM=1`; `M106` ran before `M109`; prefix matching missed `"Generic PETG"` / `"CR-TPU"` | Wrap both (plus new `FILAMENT_CAL_CHUTE`) in `RUN_SAFE` with sensor/accel/heater/stage cleanup, `CFS_PURGE_RETURN CONFIRM=1`, `M106` after `M109`, and `mat_toks` token matching (`config/mainline_stage2.cfg` + regenerated `mainline_stage2_k2plus.cfg`) | `tests/test_k2plus_fixes.py`, `tests/test_resume_reheat.py` (60 tests), `k2klippy::template::tests` |
+| **Slot E temp mismatch & duplicate-tap race** | `k2raker/src/ui_ipc.rs` ignored `slots["E"].nozzle_temp` (`250 °C`); `k2screen` lacked a `FilamentBusy` re-entry guard and unquoted `MATERIAL` | Fall back to `nozzle_temp` for Slot E, use `rear_spool_display()`, quote `MATERIAL="..."`, and reject taps while `FilamentBusy` | `filament_actions_sync_slot_e_temp_and_guard_busy_and_maintenance_grid`, `runtime_session_ipc_error_toast_...`, `k2bin` unified E2E |
+| **Stubbed `PA_CAL_STATIC` / `FLOW_CAL_STATIC` on live runtime** | `PA_GAUGE_SETUP` / `TEST_PRESSURE_ADVANCE` / `PA_CAL_STATIC` return stub `ready` (`k2klippy/src/gcode.rs:12760`) and `FLOW_CAL_RUN` passes `stream_samples: None` | Tracked honestly here; added `FILAMENT_CAL_CHUTE` wrapping live 800 Hz CS1237 `SMART_PRIME_CAL MODE=chute_only` and replaced those two Maintenance buttons with `Motor Check` + `Filament Cal` | Live `SMART_PRIME_CAL MODE=chute_only` (`22,120` samples, `R² = 0.995`) |
+| **Single-axis `SHAPER_CALIBRATE` / `INPUTSHAPER`** | Defaulted to `AXIS="X"` only when `AXIS=` omitted, leaving `Y` on stale default `23.6 Hz` | Default to `["X", "Y"]` when `AXIS=` omitted and log `max_accel` | `shaper_calibrate_without_axis_sweeps_both_x_and_y` + live 2-axis `INPUTSHAPER` |
+
+**Touchscreen Maintenance Grid (`k2screen/src/ui.rs`, `"Nozzle & Heater Block Swap"`, 3×3 Confirmation-Gated):**
+1. `Nozzle PID` (`NOZZLE_PID TARGET=240 SAVE=1`) · 2. `High-Temp PID` (`NOZZLE_PID_HIGH TARGET=290 SAVE=1`) · 3. `Fan Check` (`FAN_CHECK FAN=all SPIN=1`) · 4. `Motor Check` (`MOTOR_FAULT_CHECK`) · 5. `Filament Cal` (`FILAMENT_CAL_CHUTE`) · 6. `Deep Clean` (`NOZZLE_DEEP_CLEAN`) · 7. `Z-Tilt & Mesh` (`G28`, `Z_TILT_ADJUST`, `G28 Z`, `BED_MESH_CALIBRATE`, `SAVE_CONFIG`) · 8. `Input Shaper` (`INPUTSHAPER`, `SAVE_CONFIG`) · 9. `Reset Nozzle` (`MAINTENANCE_DONE ITEM=nozzle`).
+
+**Live-Measured Post-Swap Results (`F008` K2 Plus, `192.168.1.146`, Slot B Persisted):**
+
+| Calibration Step | Pre-Swap / Pre-Fix | Post-Swap Measured Value |
+| :--- | :--- | :--- |
+| Nozzle diameter (`printer-overrides.cfg`) | `0.8 mm` | **`0.4 mm`** (`time_offset: 0.0042` under `[extruder]`) |
+| Cold ambient parity & motors | Shutdown `nozzle_mcu` (`-13.897 ms`) | Ext `16.32 °C`, bed `15.77 °C`, chamber `16.50 °C`; `X/Y/Z/Z1/E: ok` |
+| Cooling fans (`FAN_CHECK` / live tach) | — | Part `17,062 rpm` (usual `15,616`); hotend `15,676–16,012 rpm` |
+| `NOZZLE_PID TARGET=240 FAN=102 SAVE=1` | `11.747 / 1.284 / 26.872` | **`Kp=21.547, Ki=1.866, Kd=62.217`** |
+| `NOZZLE_PID_HIGH TARGET=290 FAN=102 SAVE=1` | `16.443 / 1.370 / 49.329` (default) | **`Kp=22.771, Ki=2.024, Kd=64.044`** |
+| `LOAD_FILAMENT SLOT=E` (`Generic PETG`, `250 °C`) | `+7.132 °C` ovs, `4.288 °C` RMS, `240 B` rtx | **`0 B` `nozzle_mcu` rtx/inv**, `+2.642 °C` ovs, `1.938 °C` droop, **`0.969 °C` RMS** (`mcu`: `0` inv, `21 B` rtx) |
+| `SMART_PRIME_CAL MODE=chute_only` (Slot E) | `PA = 0.0` (stubbed `PA_CAL_STATIC`) | **`PA k0 = 0.0403 s`** (`chute 0.0357 × 1.13`), **`n = 0.918`**, `vc = 1.996 mm/s`, `tau = 0.0616 s`, `ve_w = 0.277`, `ve_st = 0.160 s`, `ve_lead = +0.0078 s`, **`max_clean_Q = 24.0 mm³/s`**, `R² = 0.995` (`22,120` samples) |
+| `NOZZLE_DEEP_CLEAN`, `Z_TILT_ADJUST`, 9×9 mesh | `0.5725 mm` old mesh | Z home `-0.7025 mm` (`7.5 µm` spread) → Z-tilt span **`0.0225 mm`** → post-tilt Z `+0.3213 mm` (`2.5 µm`) → mesh **`-0.4163..+0.2312 mm` (`0.6475 mm` range)** |
+| 2-axis `INPUTSHAPER` + `SAVE_CONFIG` | `X: 3hump_ei @ 84.8 Hz`, `Y: mzv @ 40.2 Hz` | **`X: mzv @ 40.2 Hz` (`<= 4200 mm/s²`)**, **`Y: mzv @ 39.6 Hz` (`<= 4000 mm/s²`)** |
+| `MAINTENANCE_DONE` & A/B OS persist | Nozzle `483.3 g`, shaper `8.5 h`, Slot A | Nozzle **`0.0 g`**, shaper **`0.0 h`**, **`boot_normal = Slot B`** (`boot_safe = Slot A`) |
 
 ---
 

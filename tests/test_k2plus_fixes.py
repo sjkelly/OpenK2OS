@@ -549,6 +549,60 @@ class LiveCalibrationReliabilityTest(unittest.TestCase):
         self.assertNotIn("KZ_ALIGN_BOTTOM CONFIRM=1", out_tilted)
         self.assertIn("PRTOUCH_HOME_Z PROBE_SPEED=1", out_tilted)
 
+    def test_load_and_unload_filament_are_run_safe_and_exit_chute_cleanly(self):
+        for cfg_name, cfg in (("k2", self.k2_cfg), ("k2plus", self.k2plus_cfg)):
+            for macro, required in (
+                (
+                    "LOAD_FILAMENT",
+                    (
+                        "SAVE_GCODE_STATE NAME=LOAD_FILAMENT",
+                        "RUN_SAFE RUN=_LOAD_FILAMENT_RUN FINALLY=_LOAD_FILAMENT_DONE",
+                    ),
+                ),
+                (
+                    "_LOAD_FILAMENT_RUN",
+                    ("M106 S{purge_fan}", "M109 S{temp}", "G1 E0.010 F60", "M400", "_LOAD_FILAMENT_VERIFY"),
+                ),
+                (
+                    "_LOAD_FILAMENT_DONE",
+                    ("SET_FILAMENT_SENSOR SENSOR=filament_sensor ENABLE=1", "RESTORE_GCODE_STATE NAME=LOAD_FILAMENT", "M104 S0", "_STAGE CLEAR=1"),
+                ),
+                (
+                    "UNLOAD_FILAMENT",
+                    (
+                        "SAVE_GCODE_STATE NAME=UNLOAD_FILAMENT",
+                        "RUN_SAFE RUN=_UNLOAD_FILAMENT_RUN FINALLY=_UNLOAD_FILAMENT_DONE",
+                    ),
+                ),
+                (
+                    "_UNLOAD_FILAMENT_RUN",
+                    ("G1 E0.010 F60", "CFS_PURGE_RETURN CONFIRM=1", "_UNLOAD_FILAMENT_EXTRA_PULL"),
+                ),
+                (
+                    "_UNLOAD_FILAMENT_DONE",
+                    ("SET_VELOCITY_LIMIT ACCEL={accel}", "SET_FILAMENT_SENSOR SENSOR=filament_sensor ENABLE=1", "RESTORE_GCODE_STATE NAME=UNLOAD_FILAMENT", "M104 S0", "_STAGE CLEAR=1"),
+                ),
+                (
+                    "FILAMENT_CAL_CHUTE",
+                    (
+                        "SAVE_GCODE_STATE NAME=FILAMENT_CAL_CHUTE",
+                        "RUN_SAFE RUN=_FILAMENT_CAL_CHUTE_RUN FINALLY=_FILAMENT_CAL_CHUTE_DONE",
+                    ),
+                ),
+                (
+                    "_FILAMENT_CAL_CHUTE_RUN",
+                    ("M109 S{temp}", "SMART_PRIME_CAL", "MODE=chute_only"),
+                ),
+                (
+                    "_FILAMENT_CAL_CHUTE_DONE",
+                    ("RESTORE_GCODE_STATE NAME=FILAMENT_CAL_CHUTE", "M104 S0", "_STAGE CLEAR=1"),
+                ),
+            ):
+                m = re.search(r"(?ms)^\[gcode_macro %s\]\n(.*?)(?=^\[)" % macro, cfg)
+                self.assertIsNotNone(m, f"{cfg_name}/{macro} missing")
+                for needle in required:
+                    self.assertIn(needle, m.group(1), f"{cfg_name}/{macro} missing {needle!r}")
+
 
 if __name__ == "__main__":
     unittest.main()
