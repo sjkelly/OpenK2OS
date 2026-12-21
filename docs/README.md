@@ -24,6 +24,7 @@ K2-OpenKlipper replaces Creality's closed appliance stack on the **K2 (`F021`)**
 - [CFS-PROTOCOL.md](CFS-PROTOCOL.md) — 4-slot Creality Filament System (CFS) RS485 framing, RFID decoding, feed/unload state machine, and runout failover
 
 ## Status, Parity & Roadmap
+- [ARCHITECTURE-SYSML.md](ARCHITECTURE-SYSML.md) — Full-stack SysML v2 systems architecture, XY/Z parametric error budgets, 17-crate hardware/software allocations, verification pyramid, and roadmap governance (backed by the formal textual model in [sysml/k2_openklipper.sysml](sysml/k2_openklipper.sysml))
 - [PROJECT-STATUS.md](PROJECT-STATUS.md) — Current live-verified capabilities, benchmarks, known limitations, and release gates
 - [NEXT-PROJECTS.md](NEXT-PROJECTS.md) — Next-generation motion, viscoelastic rheology, spatial input shaping, $G^2$ corner blending, FOC ADRC autotuning, and `20.6 µm/px` optical CMM roadmap
 - [PARITY-MASTER-PLAN.md](PARITY-MASTER-PLAN.md) — Historical feature-parity audit against `CrealityOfficial/K2_Series_Klipper` and `Jacob10383/k2-improvements`
