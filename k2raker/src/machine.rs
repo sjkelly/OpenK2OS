@@ -1002,6 +1002,12 @@ impl MachineManager {
         unsafe {
             let _ = libc::sethostname(host.as_ptr() as *const libc::c_char, host.len());
         }
+        // Prompt udhcpc on wlan0/eth0 to respawn with the updated Option 12 hostname
+        // without dropping wpa_supplicant or releasing the current IPv4 lease.
+        signal_udhcpc_hostname_reload(&[
+            Path::new("/run/udhcpc-wlan0.pid"),
+            Path::new("/run/udhcpc-eth0.pid"),
+        ]);
         if let Ok(mut g) = self.hostname_str.lock() {
             *g = host.clone();
         }
@@ -1386,6 +1392,35 @@ pub fn validate_hostname(raw: &str) -> Result<String, String> {
         return Err("Hostname may only contain a–z, 0–9, and '-'".to_string());
     }
     Ok(s)
+}
+
+/// Signal running `udhcpc` daemons (verified via `/proc/<pid>/comm`) to respawn with
+/// the newly written `/etc/hostname` Option 12 without disturbing `wpa_supplicant`.
+pub fn signal_udhcpc_hostname_reload(pidfiles: &[&Path]) -> usize {
+    let mut signaled = 0usize;
+    for path in pidfiles {
+        let Ok(raw) = fs::read_to_string(path) else {
+            continue;
+        };
+        let Ok(pid) = raw.trim().parse::<libc::pid_t>() else {
+            continue;
+        };
+        if pid <= 1 {
+            continue;
+        }
+        let comm_path = format!("/proc/{pid}/comm");
+        let is_udhcpc = fs::read_to_string(comm_path)
+            .map(|c| c.trim() == "udhcpc")
+            .unwrap_or(false);
+        if is_udhcpc {
+            unsafe {
+                if libc::kill(pid, libc::SIGTERM) == 0 {
+                    signaled += 1;
+                }
+            }
+        }
+    }
+    signaled
 }
 
 fn read_local_hostname() -> String {
@@ -2380,6 +2415,19 @@ Serial\t\t: 0000000000000000
         assert_eq!(
             fs::read_to_string(shim_dir.join("hostname")).unwrap().trim(),
             "workshop-k2"
+        );
+        // Stale or non-udhcpc PID files must never be signaled
+        let fake_pid = tmp.join("udhcpc-wlan0.pid");
+        fs::write(&fake_pid, format!("{}\n", std::process::id())).unwrap();
+        let bad_pid = tmp.join("udhcpc-eth0.pid");
+        fs::write(&bad_pid, "not-a-pid\n").unwrap();
+        assert_eq!(
+            signal_udhcpc_hostname_reload(&[
+                fake_pid.as_path(),
+                bad_pid.as_path(),
+                tmp.join("missing.pid").as_path(),
+            ]),
+            0
         );
         assert!(mgr.set_hostname("bad host!").is_err());
         let _ = fs::remove_dir_all(&tmp);

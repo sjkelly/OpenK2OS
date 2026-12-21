@@ -16,7 +16,8 @@ use crate::fb::{Canvas, FontSize, Rect, TextAlign};
 use crate::settings::{spool_material_spec, ScreenSettings, NOZZLE_SIZES_MM, SPOOL_MATERIALS};
 use crate::theme::{
     draw_badge, draw_badge_outlined, draw_button_sized, draw_card, draw_light_icon, draw_nav_icon,
-    draw_signal_bars, draw_toggle, format_duration, HitMap, NavIcon, Theme,
+    draw_signal_bars, draw_swatch_circle, draw_swatch_rounded, draw_toggle, format_duration,
+    HitMap, NavIcon, Theme,
 };
 use crate::thumbs::ThumbCache;
 use crate::touch::{SwipeDir, TouchGesture};
@@ -245,6 +246,7 @@ pub struct UiApp {
     pub modal: Option<Modal>,
     pub toast: Option<Toast>,
     pub hit_map: HitMap<UiAction>,
+    pub pressed_rect: Option<Rect>,
     pub dirty: bool,
     rendered_snap: Option<UiSnapshot>,
     #[cfg(test)]
@@ -269,6 +271,7 @@ impl UiApp {
             modal: None,
             toast: None,
             hit_map: HitMap::default(),
+            pressed_rect: None,
             dirty: true,
             rendered_snap: None,
             #[cfg(test)]
@@ -679,6 +682,30 @@ impl UiApp {
         }
     }
 
+    /// Update active tactile press highlight from raw touch Down/Up coordinates.
+    pub fn set_pressed_point(&mut self, pt: Option<(i32, i32)>) {
+        let next = pt.and_then(|(x, y)| {
+            self.hit_map
+                .targets()
+                .iter()
+                .rev()
+                .find(|t| t.rect.contains(x, y))
+                .and_then(|t| {
+                    if matches!(t.action, UiAction::NoOp)
+                        || (t.rect.w >= LOGICAL_W as i32 && t.rect.h >= LOGICAL_H as i32)
+                    {
+                        None
+                    } else {
+                        Some(t.rect)
+                    }
+                })
+        });
+        if next != self.pressed_rect {
+            self.pressed_rect = next;
+            self.dirty = true;
+        }
+    }
+
     pub fn handle_gesture(&mut self, gesture: TouchGesture, now_ms: u64) -> Vec<UiEffect> {
         match gesture {
             TouchGesture::Tap { x, y } | TouchGesture::LongPress { x, y } => {
@@ -711,6 +738,7 @@ impl UiApp {
 
     pub fn apply_action(&mut self, action: UiAction, now_ms: u64) -> Vec<UiEffect> {
         let mut effects = Vec::new();
+        self.pressed_rect = None;
         self.dirty = true;
 
         match action {
@@ -1352,6 +1380,17 @@ impl UiApp {
             self.render_modal(canvas, &modal, &t);
         }
 
+        if let Some(pr) = self.pressed_rect {
+            let radius = (pr.h / 4).clamp(8, 16) as u32;
+            let tint = if self.settings.dark_mode {
+                0x28ff_ffff
+            } else {
+                0x1c00_0000
+            };
+            canvas.fill_rounded_rect(pr, radius, tint);
+            canvas.stroke_rounded_rect(pr, radius, 1, t.accent);
+        }
+
         if let Some(ref toast) = self.toast {
             if toast.is_error {
                 let banner = Rect::new(104, 386, 680, 82);
@@ -1859,7 +1898,45 @@ impl UiApp {
                 } else {
                     None
                 };
-                if let Some(frac) = heat_frac {
+                if is_print {
+                    let step_idx = preparing_step_index(stage);
+                    let steps = ["Heat", "Clean", "Level", "Prime"];
+                    let gap = 10;
+                    let total_w = card.w - 48;
+                    let seg_w = (total_w - gap * 3) / 4;
+                    let bar_y = card.y + 194;
+                    for (si, lbl) in steps.iter().enumerate() {
+                        let sx = card.x + 24 + (si as i32) * (seg_w + gap);
+                        let seg_r = Rect::new(sx, bar_y, seg_w, 10);
+                        if si < step_idx {
+                            c.fill_rounded_rect(seg_r, 5, t.success);
+                        } else if si == step_idx {
+                            let fill_frac = if si == 0 {
+                                heat_frac.unwrap_or(0.5).max(0.15)
+                            } else {
+                                0.65
+                            };
+                            c.draw_progress_bar(seg_r, 5, fill_frac, t.card_alt_bg, t.accent);
+                        } else {
+                            c.fill_rounded_rect(seg_r, 5, t.card_alt_bg);
+                        }
+                        let lbl_r = Rect::new(sx, bar_y + 14, seg_w, 20);
+                        let lbl_col = if si < step_idx {
+                            t.success
+                        } else if si == step_idx {
+                            t.text
+                        } else {
+                            t.text_muted
+                        };
+                        let txt = if si < step_idx {
+                            format!("✓ {lbl}")
+                        } else {
+                            (*lbl).to_string()
+                        };
+                        c.draw_text_ellipsis_sized(lbl_r, FontSize::Xs, lbl_col, TextAlign::Center, &txt);
+                        self.record_label(lbl_r, FontSize::Xs, &txt, "stepper");
+                    }
+                } else if let Some(frac) = heat_frac {
                     c.draw_progress_bar(
                         Rect::new(card.x + 24, card.y + 202, card.w - 48, 14),
                         7,
@@ -2257,7 +2334,7 @@ impl UiApp {
 
                 let (fil_title, fil_sub, fil_col) = self.home_filament_summary(t);
                 draw_card(c, fil_chip, 12, t.card_alt_bg, t.border);
-                c.draw_circle_filled(fil_chip.x + 24, fil_chip.y + 33, 10, fil_col);
+                draw_swatch_circle(c, fil_chip.x + 24, fil_chip.y + 33, 10, fil_col, t.border);
                 c.draw_text_ellipsis_sized(
                     Rect::new(fil_chip.x + 46, fil_chip.y + 10, fil_chip.w - 72, 24),
                     FontSize::Md,
@@ -2484,7 +2561,7 @@ impl UiApp {
 
         let start = self.file_page * 6;
         let cw = 220;
-        let ch = 172;
+        let ch = 164;
         for slot in 0..6usize {
             let idx = start + slot;
             if idx >= self.files.len() {
@@ -2494,7 +2571,7 @@ impl UiApp {
             let row = (slot / 3) as i32;
             let cr = Rect::new(
                 area.x + col * (cw + 14),
-                area.y + 54 + row * (ch + 12),
+                area.y + 52 + row * (ch + 10),
                 cw,
                 ch,
             );
@@ -2515,7 +2592,7 @@ impl UiApp {
                 if has_warn { t.warning } else { t.border },
             );
 
-            let thumb_r = Rect::new(cr.x + 8, cr.y + 8, cw - 16, 98);
+            let thumb_r = Rect::new(cr.x + 8, cr.y + 8, cw - 16, 92);
             draw_card(c, thumb_r, 10, t.card_alt_bg, t.border);
             if !f.thumb_rel_path.is_empty() {
                 if let Some(img) = thumbs.get_or_load(&f.thumb_rel_path, 196, 92) {
@@ -2573,7 +2650,7 @@ impl UiApp {
 
             let clean_name = display_gcode_name(&f.path);
             c.draw_text_ellipsis_sized(
-                Rect::new(cr.x + 10, cr.y + 114, cw - 20, 24),
+                Rect::new(cr.x + 10, cr.y + 108, cw - 20, 24),
                 FontSize::Md,
                 t.text,
                 TextAlign::Left,
@@ -2596,13 +2673,37 @@ impl UiApp {
                 format_duration(f.estimated_time_s)
             };
             c.draw_text_ellipsis_sized(
-                Rect::new(cr.x + 10, cr.y + 142, cw - 20, 20),
+                Rect::new(cr.x + 10, cr.y + 136, cw - 20, 20),
                 FontSize::Sm,
                 if has_warn { t.warning } else { t.text_muted },
                 TextAlign::Left,
                 &meta_line,
             );
             self.hit_map.push(cr, UiAction::SelectFile(idx));
+        }
+
+        // Centered iOS-style page indicator dots when multiple pages exist
+        if pages > 1 {
+            let visible_pages = pages.min(12);
+            let active_dot = self.file_page.min(visible_pages - 1);
+            let dot_h = 6;
+            let dot_gap = 8;
+            let total_w: i32 = (0..visible_pages)
+                .map(|p| if p == active_dot { 18 } else { 6 })
+                .sum::<i32>()
+                + ((visible_pages as i32 - 1) * dot_gap);
+            let mut dx = area.x + (area.w - total_w) / 2;
+            let dy = area.y + area.h - 10;
+            for p in 0..visible_pages {
+                let is_cur = p == active_dot;
+                let dw = if is_cur { 18 } else { 6 };
+                c.fill_rounded_rect(
+                    Rect::new(dx, dy, dw, dot_h),
+                    3,
+                    if is_cur { t.accent } else { t.border },
+                );
+                dx += dw + dot_gap;
+            }
         }
     }
 
@@ -2831,7 +2932,13 @@ impl UiApp {
             let hero = Rect::new(area.x, area.y, area.w, 118);
             draw_card(c, hero, 16, t.card_bg, t.border);
 
-            c.fill_rounded_rect(Rect::new(hero.x + 20, hero.y + 30, 58, 58), 14, mat_color);
+            draw_swatch_rounded(
+                c,
+                Rect::new(hero.x + 20, hero.y + 30, 58, 58),
+                14,
+                mat_color,
+                t.border,
+            );
             c.draw_text_ellipsis_sized(
                 Rect::new(hero.x + 94, hero.y + 20, 320, 20),
                 FontSize::Sm,
@@ -2916,7 +3023,14 @@ impl UiApp {
                     if sel { t.btn_active } else { t.card_alt_bg },
                     if sel { t.btn_active } else { t.border },
                 );
-                c.draw_circle_filled(pr.x + pr.w / 2, pr.y + 18, 5, if sel { 0xffff_ffff } else { m_col });
+                draw_swatch_circle(
+                    c,
+                    pr.x + pr.w / 2,
+                    pr.y + 18,
+                    5,
+                    if sel { 0xffff_ffff } else { m_col },
+                    if sel { 0x66ff_ffff } else { t.border },
+                );
                 let lbl_r = Rect::new(pr.x + 4, pr.y + 30, pr.w - 8, 24);
                 c.draw_text_ellipsis_sized(
                     lbl_r,
@@ -3058,7 +3172,13 @@ impl UiApp {
             } else {
                 t.card_alt_bg
             };
-            c.fill_rounded_rect(Rect::new(sr.x + 12, sr.y + 12, sr.w - 24, 16), 6, swatch);
+            draw_swatch_rounded(
+                c,
+                Rect::new(sr.x + 12, sr.y + 12, sr.w - 24, 16),
+                6,
+                swatch,
+                t.border,
+            );
             c.draw_text_ellipsis_sized(
                 Rect::new(sr.x + 12, sr.y + 36, 80, 22),
                 FontSize::Sm,
@@ -3116,7 +3236,7 @@ impl UiApp {
         // Bottom Rear Spool (Slot E) card
         let rear_box = Rect::new(area.x, area.y + 272, area.w, 140);
         draw_card(c, rear_box, 16, t.card_bg, t.border);
-        c.draw_circle_filled(rear_box.x + 24, rear_box.y + 28, 8, mat_color);
+        draw_swatch_circle(c, rear_box.x + 24, rear_box.y + 28, 8, mat_color, t.border);
         c.draw_text_ellipsis_sized(
             Rect::new(rear_box.x + 42, rear_box.y + 12, 260, 32),
             FontSize::Md,
@@ -4155,6 +4275,28 @@ impl UiApp {
     }
 }
 
+/// Map Klipper pre-print `_STAGE` messages into the 4-step calibration stepper:
+/// `0 = Heat`, `1 = Clean`, `2 = Level`, `3 = Prime`.
+pub fn preparing_step_index(stage: &str) -> usize {
+    let low = stage.to_ascii_lowercase();
+    if low.contains("prime") || low.contains("purg") {
+        3
+    } else if low.contains("level")
+        || low.contains("z_tilt")
+        || low.contains("tilt")
+        || low.contains("mesh")
+        || low.contains("shaper")
+        || low.contains("resonance")
+        || low.contains("calibrat")
+    {
+        2
+    } else if low.contains("clean") || low.contains("wip") || low.contains("scrub") {
+        1
+    } else {
+        0
+    }
+}
+
 /// Strip `.gcode` / `.gco` extension and path prefix for crisp display titles.
 pub fn friendly_stage_title(stage: &str) -> &'static str {
     let low = stage.to_ascii_lowercase();
@@ -4166,7 +4308,7 @@ pub fn friendly_stage_title(stage: &str) -> &'static str {
         "Input Shaper"
     } else if low.contains("clean") || low.contains("wip") || low.contains("scrub") {
         "Cleaning Nozzle"
-    } else if low.contains("prime") || low.contains("purge") {
+    } else if low.contains("prime") || low.contains("purg") {
         "Smart Prime"
     } else if low.contains("home") || low.contains("homing") {
         "Homing Axes"
@@ -4695,6 +4837,16 @@ mod tests {
         assert_eq!(friendly_stage_title("Homing G28"), "Homing Axes");
         assert_eq!(friendly_stage_title("Heat soak bed"), "Heating");
         assert_eq!(friendly_stage_title("Other task"), "Preparing");
+
+        // Pre-print 4-step calibration stepper mapping
+        assert_eq!(preparing_step_index("Heating bed to 60C"), 0);
+        assert_eq!(preparing_step_index("Homing axes"), 0);
+        assert_eq!(preparing_step_index("Cleaning nozzle on wiper"), 1);
+        assert_eq!(preparing_step_index("Scrubbing tip"), 1);
+        assert_eq!(preparing_step_index("Measuring & levelling Z"), 2);
+        assert_eq!(preparing_step_index("Probing adaptive bed mesh"), 2);
+        assert_eq!(preparing_step_index("Smart prime calibration"), 3);
+        assert_eq!(preparing_step_index("Purging nozzle"), 3);
     }
 
     #[test]
@@ -5040,5 +5192,42 @@ mod tests {
         let mut c = a.clone();
         c.hostname = "renamed".into();
         assert!(!snapshot_visibly_equal(&a, &c, Screen::Settings));
+
+        // Tactile press highlight & multi-page Files dots rendering invariants
+        let mut canvas = Canvas::new_filled(LOGICAL_W, LOGICAL_H, 0);
+        let mut thumbs = ThumbCache::new(PathBuf::from("/nonexistent"), 4);
+        let mut many = sim.files.clone();
+        for i in 0..14 {
+            let mut f = sim.files[0].clone();
+            f.path = format!("Bracket_{i:02}.gcode");
+            many.push(f);
+        }
+        app.on_files(many);
+        app.screen = Screen::Files;
+        app.file_page = 1;
+        assert_layout_invariants(&mut app, &mut canvas, &mut thumbs, "files_multipage_dots");
+
+        let sort_r = app
+            .hit_map
+            .find_rect(|a| matches!(a, UiAction::ToggleFileSort))
+            .unwrap();
+        let (sx, sy) = sort_r.center();
+        app.set_pressed_point(Some((sx, sy)));
+        assert_eq!(app.pressed_rect, Some(sort_r));
+        app.render(&mut canvas, &mut thumbs);
+        app.set_pressed_point(None);
+        assert!(app.pressed_rect.is_none());
+
+        // Modal backdrop NoOp target must not highlight
+        app.modal = Some(Modal::Confirm {
+            title: "Test".into(),
+            body: "Body".into(),
+            confirm_label: "OK".into(),
+            danger: false,
+            confirm: PendingConfirm::KlipperRestart,
+        });
+        app.render(&mut canvas, &mut thumbs);
+        app.set_pressed_point(Some((5, 5)));
+        assert!(app.pressed_rect.is_none());
     }
 }

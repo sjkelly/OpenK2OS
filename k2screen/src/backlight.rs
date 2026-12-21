@@ -165,6 +165,12 @@ impl BacklightPolicy {
     /// Record touch activity; returns `true` if screen woke from Dimmed/Sleeping so
     /// callers absorb the wake touch instead of accidentally clicking an underlying widget.
     pub fn on_touch(&mut self, now_ms: u64, ctrl: &mut dyn BacklightControl) -> io::Result<bool> {
+        self.wake(now_ms, ctrl)
+    }
+
+    /// Wake the panel from Dimmed/Sleeping to active brightness and reset the idle timer.
+    /// Returns `true` if the panel actually woke from a dimmed or sleeping state.
+    pub fn wake(&mut self, now_ms: u64, ctrl: &mut dyn BacklightControl) -> io::Result<bool> {
         self.last_activity_ms = now_ms;
         match self.state {
             BacklightState::Awake => Ok(false),

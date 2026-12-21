@@ -997,4 +997,69 @@ mod tests {
         assert!(EvdevTouch::probe_device("/nonexistent/event99").is_err());
         assert_eq!(scale_axis(10, 0, 0, 100), 10);
     }
+
+    #[test]
+    fn evdev_multi_slot_invalid_slots_and_affine_calibration() {
+        let mut cal = TouchCalibration::for_k2plus(Rotation::Deg0);
+        cal.affine = [1.0, 0.0, 10.0, 0.0, 1.0, -5.0];
+        cal.affine_valid = true;
+        // Out-of-bounds affine outputs clamp cleanly to logical 0..479 x 0..799
+        assert_eq!(cal.map_raw_to_logical(0, 0), (10, 0));
+        assert_eq!(cal.map_raw_to_logical(479, 799), (479, 794));
+
+        let mut parser = EvdevParser::new(TouchCalibration::for_k2plus(Rotation::Deg0));
+        assert_eq!(parser.calibration().rotation, Rotation::Deg0);
+        let mut out = Vec::new();
+        for pkt in [
+            // Invalid slot numbers must be ignored safely
+            RawInputEvent::new(EV_ABS, ABS_MT_SLOT, -2),
+            RawInputEvent::new(EV_ABS, ABS_MT_SLOT, 99),
+            // Two simultaneous slots (0 and 1)
+            RawInputEvent::new(EV_ABS, ABS_MT_SLOT, 0),
+            RawInputEvent::new(EV_ABS, ABS_MT_TRACKING_ID, 10),
+            RawInputEvent::new(EV_ABS, ABS_MT_POSITION_X, 50),
+            RawInputEvent::new(EV_ABS, ABS_MT_POSITION_Y, 60),
+            RawInputEvent::new(EV_ABS, ABS_MT_SLOT, 1),
+            RawInputEvent::new(EV_ABS, ABS_MT_TRACKING_ID, 11),
+            RawInputEvent::new(EV_ABS, ABS_MT_POSITION_X, 200),
+            RawInputEvent::new(EV_ABS, ABS_MT_POSITION_Y, 300),
+            RawInputEvent::new(EV_SYN, SYN_REPORT, 0),
+            // Release slot 1 while keeping slot 0
+            RawInputEvent::new(EV_ABS, ABS_MT_TRACKING_ID, -1),
+            RawInputEvent::new(EV_SYN, SYN_REPORT, 0),
+        ] {
+            parser.feed_event(pkt, &mut out);
+        }
+        assert_eq!(
+            out,
+            vec![
+                TouchEvent::Down { id: 0, x: 50, y: 60 },
+                TouchEvent::Down { id: 1, x: 200, y: 300 },
+                TouchEvent::Up { id: 1, x: 200, y: 300 },
+            ]
+        );
+
+        // Single-touch move path & short raw byte buffer guard
+        let mut st = EvdevParser::new(TouchCalibration::for_k2plus(Rotation::Deg0));
+        let mut st_out = Vec::new();
+        for pkt in [
+            RawInputEvent::new(EV_KEY, BTN_TOUCH, 1),
+            RawInputEvent::new(EV_ABS, ABS_X, 40),
+            RawInputEvent::new(EV_ABS, ABS_Y, 50),
+            RawInputEvent::new(EV_SYN, SYN_REPORT, 0),
+            RawInputEvent::new(EV_ABS, ABS_X, 48),
+            RawInputEvent::new(EV_ABS, ABS_Y, 58),
+            RawInputEvent::new(EV_SYN, SYN_REPORT, 0),
+        ] {
+            st.feed_event(pkt, &mut st_out);
+        }
+        assert_eq!(
+            st_out,
+            vec![
+                TouchEvent::Down { id: 0, x: 40, y: 50 },
+                TouchEvent::Move { id: 0, x: 48, y: 58 },
+            ]
+        );
+        assert!(RawInputEvent::from_ne_bytes(&[0u8; 4]).is_none());
+    }
 }

@@ -110,6 +110,13 @@ CLI_PID=""
 cleanup() {
     trap - EXIT INT TERM
     [ -n "$CLI_PID" ] && kill "$CLI_PID" 2>/dev/null || true
+    if [ -r "$PIDFILE" ]; then
+        child_dhcp=$(cat "$PIDFILE" 2>/dev/null || true)
+        case "$child_dhcp" in
+            ''|*[!0-9]*) ;;
+            *) kill "$child_dhcp" 2>/dev/null || true ;;
+        esac
+    fi
     [ -n "$DHCP_PID" ] && kill "$DHCP_PID" 2>/dev/null || true
     [ -n "$WPA_PID" ] && kill "$WPA_PID" 2>/dev/null || true
     rm -f "$PIDFILE"
@@ -121,7 +128,17 @@ trap 'cleanup' EXIT
 taskset 0x1 /usr/sbin/wpa_supplicant -i "$IFACE" -D nl80211 -c "$WPA_CONF" -O "$WPA_SOCK" &
 WPA_PID=$!
 
-taskset 0x1 /sbin/udhcpc -i "$IFACE" -p "$PIDFILE" -f -S -A 10 -t 5 -T 5 -s /usr/libexec/udhcpc-script >/dev/null 2>&1 &
+# Run udhcpc in a lightweight restart loop so a hostname change can SIGTERM the
+# udhcpc PID in $PIDFILE and re-announce DHCP Option 12 without dropping Wi-Fi.
+(
+    while kill -0 "$WPA_PID" 2>/dev/null; do
+        cur_host=$(tr -d ' \t\r\n' < /etc/hostname 2>/dev/null || hostname 2>/dev/null || echo k2plus)
+        [ -n "$cur_host" ] || cur_host=k2plus
+        taskset 0x1 /sbin/udhcpc -i "$IFACE" -p "$PIDFILE" -f -S -A 10 -t 5 -T 5 \
+            -x "hostname:$cur_host" -s /usr/libexec/udhcpc-script >/dev/null 2>&1 || true
+        sleep 1
+    done
+) &
 DHCP_PID=$!
 
 if [ -x /usr/sbin/wpa_cli ] && [ -x /usr/libexec/wpa-udhcpc-action ]; then

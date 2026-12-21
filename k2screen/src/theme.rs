@@ -153,6 +153,19 @@ pub fn draw_card(c: &mut Canvas, rect: Rect, radius: u32, bg: u32, border: u32) 
     c.stroke_rounded_rect(rect, radius, 1, border);
 }
 
+/// Circular color swatch with a 1 px contrast outline so light spools stay visible
+/// on Light Mode and dark spools stay visible on Dark Mode.
+pub fn draw_swatch_circle(c: &mut Canvas, cx: i32, cy: i32, radius: i32, fill: u32, border: u32) {
+    c.draw_circle_filled(cx, cy, radius + 1, border);
+    c.draw_circle_filled(cx, cy, radius, fill);
+}
+
+/// Rounded rectangular color swatch with a 1 px contrast outline.
+pub fn draw_swatch_rounded(c: &mut Canvas, rect: Rect, radius: u32, fill: u32, border: u32) {
+    c.fill_rounded_rect(rect, radius, fill);
+    c.stroke_rounded_rect(rect, radius, 1, border);
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn draw_button(
     c: &mut Canvas,
@@ -344,6 +357,8 @@ mod tests {
 
         let mut c = Canvas::new_filled(180, 120, dark.bg);
         draw_card(&mut c, Rect::new(4, 4, 172, 112), 12, dark.card_bg, dark.border);
+        draw_swatch_circle(&mut c, 40, 40, 8, 0xffff_ffff, light.border);
+        draw_swatch_rounded(&mut c, Rect::new(60, 26, 40, 16), 6, 0xff18_181b, dark.border);
         draw_button(
             &mut c,
             Rect::new(10, 10, 80, 32),

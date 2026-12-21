@@ -326,6 +326,7 @@ where
     was_connected: bool,
     current_sub_hz: u8,
     next_wifi_poll_ms: u64,
+    last_alert_kind: Option<u8>,
 }
 
 impl<D, I, B, W, C> RuntimeSession<D, I, B, W, C>
@@ -375,6 +376,16 @@ where
             was_connected: false,
             current_sub_hz: 1,
             next_wifi_poll_ms: 0,
+            last_alert_kind: None,
+        }
+    }
+
+    fn alert_wake_kind(state: &crate::ui::PrinterUiState) -> Option<u8> {
+        match state {
+            crate::ui::PrinterUiState::Fault { .. } => Some(1),
+            crate::ui::PrinterUiState::Completed => Some(2),
+            crate::ui::PrinterUiState::PowerLossRecovery { .. } => Some(3),
+            _ => None,
         }
     }
 
@@ -402,12 +413,13 @@ where
         let _ = self.input.poll_events(&mut raw_events);
         for ev in raw_events {
             match ev {
-                TouchEvent::Down { .. } => {
+                TouchEvent::Down { x, y, .. } => {
                     if let Ok(true) = self.policy.on_touch(now_ms, &mut self.backlight) {
                         self.absorb_until_up = true;
                         continue;
                     }
                     if !self.absorb_until_up {
+                        self.app.set_pressed_point(Some((x, y)));
                         if let Some(g) = self.gesture.on_event(ev, now_ms) {
                             let eff = self.app.handle_gesture(g, now_ms);
                             self.apply_effects(eff, now_ms);
@@ -419,6 +431,9 @@ where
                         continue;
                     }
                     if let Some(g) = self.gesture.on_event(ev, now_ms) {
+                        if matches!(g, crate::touch::TouchGesture::DragStart { .. }) {
+                            self.app.set_pressed_point(None);
+                        }
                         let eff = self.app.handle_gesture(g, now_ms);
                         self.apply_effects(eff, now_ms);
                     }
@@ -428,6 +443,7 @@ where
                         self.absorb_until_up = false;
                         continue;
                     }
+                    self.app.set_pressed_point(None);
                     if let Some(g) = self.gesture.on_event(ev, now_ms) {
                         let eff = self.app.handle_gesture(g, now_ms);
                         self.apply_effects(eff, now_ms);
@@ -451,6 +467,13 @@ where
                 self.requested_initial_files = false;
             }
         }
+        // Automatically wake a dimmed or sleeping panel when a print finishes, faults,
+        // or offers Power-Loss Recovery so status is visible immediately across the room.
+        let new_alert = Self::alert_wake_kind(&self.app.printer_state());
+        if new_alert.is_some() && new_alert != self.last_alert_kind {
+            let _ = self.policy.wake(now_ms, &mut self.backlight);
+        }
+        self.last_alert_kind = new_alert;
         let is_conn = self.client.is_connected();
         if is_conn && !self.was_connected {
             self.current_sub_hz = 1;
@@ -1170,6 +1193,145 @@ mod tests {
         }
         assert_eq!(sess.rendered_frames, frames_settled);
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn runtime_session_auto_wakes_on_alert_tracks_press_highlight_and_async_wifi_runner() {
+        let mut sess = RuntimeSession::new(
+            SimDisplay::new(LOGICAL_W, LOGICAL_H, Rotation::Deg270),
+            SimTouch::default_k2_sim(),
+            SimBacklight::new(80, K2_PWM5_FLOOR_PCT),
+            SyncWifiRunner::new(SimWifi::default()),
+            SimUiClient::new(),
+            ScreenSettings {
+                dim_sec: 1,
+                sleep_sec: 2,
+                sleep_while_printing: true,
+                ..ScreenSettings::default()
+            },
+            None,
+            PathBuf::from("/nonexistent"),
+            None,
+        );
+        sess.step(0);
+
+        // 1. Tactile press highlight tracks TouchEvent::Down -> Up and clears on DragStart
+        let files_r = sess
+            .app
+            .hit_map
+            .find_rect(|a| matches!(a, crate::ui::UiAction::OpenScreen(Screen::Files)))
+            .unwrap();
+        let (fx, fy) = files_r.center();
+        sess.input.push_event(TouchEvent::Down { id: 0, x: fx, y: fy });
+        sess.step(100);
+        assert_eq!(sess.app.pressed_rect, Some(files_r));
+        sess.input.push_event(TouchEvent::Move { id: 0, x: fx + 25, y: fy });
+        sess.step(120);
+        assert!(sess.app.pressed_rect.is_none());
+        sess.input.push_event(TouchEvent::Up { id: 0, x: fx + 25, y: fy });
+        sess.step(140);
+        assert!(sess.app.pressed_rect.is_none());
+
+        // 2. Sleep while idle, then print Completed wakes panel automatically
+        sess.step(3000);
+        assert_eq!(sess.policy.state(), BacklightState::Sleeping);
+        sess.client.snap.print_state = k2raker::ui_ipc::PrintState::Complete;
+        sess.client.snap.print_filename = "3DBenchy_PLA_34m.gcode".into();
+        sess.client.mark_snapshot_dirty();
+        sess.step(3100);
+        assert_eq!(sess.policy.state(), BacklightState::Awake);
+        assert!(sess.backlight.power_on);
+        assert_eq!(sess.backlight.brightness_pct, 80);
+
+        // 3. Sleep again, then Fault wakes panel automatically
+        sess.step(6000);
+        assert_eq!(sess.policy.state(), BacklightState::Sleeping);
+        sess.client.snap.klippy_state = "shutdown".into();
+        sess.client.snap.klippy_state_message = "MCU fault".into();
+        sess.client.mark_snapshot_dirty();
+        sess.step(6100);
+        assert_eq!(sess.policy.state(), BacklightState::Awake);
+
+        // 4. AsyncWifiRunner worker handles status/scan/connect/disconnect + error toast via wake pipe
+        let tmp = std::env::temp_dir().join(format!(
+            "k2screen-async-wifi-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cli_dir = tmp.join("client");
+        std::fs::create_dir_all(&cli_dir).unwrap();
+        let ctrl_sock = tmp.join("wlan0");
+
+        // Missing socket emits error toast cleanly
+        let mut missing_runner = AsyncWifiRunner::start(ctrl_sock.clone(), cli_dir.clone()).unwrap();
+        assert!(missing_runner.raw_fd().is_some());
+        missing_runner.request_status();
+        let mut err_updates = Vec::new();
+        for _ in 0..40 {
+            missing_runner.poll_updates(&mut err_updates);
+            if !err_updates.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(err_updates.iter().any(|u| matches!(u, WifiUpdate::Toast { is_error: true, .. })));
+        drop(missing_runner);
+
+        // Live mock wpa_supplicant datagram server exercises full AsyncWifiRunner worker
+        let srv = std::os::unix::net::UnixDatagram::bind(&ctrl_sock).unwrap();
+        srv.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let srv_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let srv_stop_c = std::sync::Arc::clone(&srv_stop);
+        let srv_handle = std::thread::spawn(move || {
+            let mut buf = [0u8; 1024];
+            while !srv_stop_c.load(std::sync::atomic::Ordering::Relaxed) {
+                let Ok((n, peer)) = srv.recv_from(&mut buf) else {
+                    break;
+                };
+                let cmd = std::str::from_utf8(&buf[..n]).unwrap_or("");
+                let Some(peer_path) = peer.as_pathname() else {
+                    continue;
+                };
+                let resp = match cmd {
+                    "STATUS" => "wpa_state=COMPLETED\nssid=AsyncNet\nip_address=192.168.1.50\nfreq=5180\n",
+                    "SIGNAL_POLL" => "RSSI=-50\n",
+                    "SCAN" => "OK\n",
+                    "SCAN_RESULTS" => {
+                        "bssid / frequency / signal level / flags / ssid\n\
+                         11:22:33:44:55:66\t5180\t-50\t[WPA2-PSK][ESS]\tAsyncNet\n"
+                    }
+                    "LIST_NETWORKS" => "network id / ssid / bssid / flags\n0\tAsyncNet\tany\t[CURRENT]\n",
+                    s if s.starts_with("SET_NETWORK") || s.starts_with("SELECT_NETWORK") => "OK\n",
+                    "DISCONNECT" | "SAVE_CONFIG" => "OK\n",
+                    _ => "OK\n",
+                };
+                let _ = srv.send_to(resp.as_bytes(), peer_path);
+            }
+        });
+
+        let mut runner = AsyncWifiRunner::start(ctrl_sock.clone(), cli_dir).unwrap();
+        runner.request_status();
+        runner.request_scan();
+        runner.request_connect("AsyncNet".into(), Some("password123".into()));
+        runner.request_disconnect();
+        let mut updates = Vec::new();
+        for _ in 0..80 {
+            runner.poll_updates(&mut updates);
+            if updates.len() >= 5 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(runner);
+        srv_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = srv_handle.join();
+        assert!(updates.iter().any(|u| matches!(u, WifiUpdate::Status(st) if st.ssid == "AsyncNet")));
+        assert!(updates.iter().any(|u| matches!(u, WifiUpdate::Scan(n) if n.len() == 1)));
+        assert!(updates.iter().any(|u| matches!(u, WifiUpdate::Toast { is_error: false, .. })));
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

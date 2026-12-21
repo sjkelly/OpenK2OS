@@ -617,9 +617,26 @@ fn run_screens_journey(out_dir: Option<&Path>) -> io::Result<SimScenarioResult> 
     sess.step(now);
     save_frame("ui_home_ready", &sess.display)?;
 
-    // 2. Files + Print Confirmation (Clean summary, zero skip toggles)
+    // 2. Files + Print Confirmation (Clean summary, zero skip toggles) + Mismatch modal
     tap(&mut sess, &|a| matches!(a, UiAction::OpenScreen(Screen::Files)), &mut now);
     save_frame("ui_files", &sess.display)?;
+
+    // Capture combined Material + Nozzle mismatch modal (PETG/0.4mm file vs PLA/0.6mm printer)
+    sess.client.snap.nozzle_diameter = 0.6;
+    sess.client.mark_snapshot_dirty();
+    now += 60;
+    sess.step(now);
+    tap(&mut sess, &|a| matches!(a, UiAction::SelectFile(1)), &mut now);
+    tap(&mut sess, &|a| matches!(a, UiAction::StartPreviewPrint(1)), &mut now);
+    assert!(matches!(sess.app.modal, Some(Modal::PrintMismatch { .. })));
+    save_frame("ui_mismatch_modal", &sess.display)?;
+    tap(&mut sess, &|a| matches!(a, UiAction::CloseModal), &mut now);
+    sess.client.snap.nozzle_diameter = 0.4;
+    sess.client.mark_snapshot_dirty();
+    now += 60;
+    sess.step(now);
+
+    tap(&mut sess, &|a| matches!(a, UiAction::OpenScreen(Screen::Files)), &mut now);
     tap(&mut sess, &|a| matches!(a, UiAction::SelectFile(0)), &mut now);
     save_frame("ui_print_preview", &sess.display)?;
 
@@ -832,6 +849,7 @@ mod tests {
             "ui_home_fault.png",
             "ui_files.png",
             "ui_print_preview.png",
+            "ui_mismatch_modal.png",
             "ui_filament_cfs.png",
             "ui_filament_rear_spool.png",
             "ui_filament_error_banner.png",

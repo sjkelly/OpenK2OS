@@ -33,5 +33,10 @@ if [ -r "/sys/class/net/$IFACE/addr_assign_type" ] \
     esac
 fi
 
+PIDFILE="/run/udhcpc-${IFACE}.pid"
+HOST_NAME=$(tr -d ' \t\r\n' < /etc/hostname 2>/dev/null || hostname 2>/dev/null || echo k2plus)
+[ -n "$HOST_NAME" ] || HOST_NAME=k2plus
+
 ip link set dev "$IFACE" up 2>/dev/null || ifconfig "$IFACE" up 2>/dev/null || true
-exec taskset 0x1 /sbin/udhcpc -i "$IFACE" -f -S -t 5 -T 5 -s /usr/libexec/udhcpc-script
+exec taskset 0x1 /sbin/udhcpc -i "$IFACE" -p "$PIDFILE" -f -S -t 5 -T 5 \
+    -x "hostname:$HOST_NAME" -s /usr/libexec/udhcpc-script
