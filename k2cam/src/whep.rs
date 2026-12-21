@@ -415,4 +415,114 @@ mod tests {
         hub.shutdown();
         let _ = srv.join();
     }
+
+    #[test]
+    fn parse_whep_path_and_select_advertise_ip_cases() {
+        assert_eq!(parse_whep_path("/whep"), Some(None));
+        assert_eq!(parse_whep_path("/whep/"), Some(None));
+        assert_eq!(parse_whep_path("/webcam/whep"), Some(None));
+        assert_eq!(parse_whep_path("/whep/42"), Some(Some(42)));
+        assert_eq!(parse_whep_path("/webcam/whep/7/"), Some(Some(7)));
+        assert_eq!(parse_whep_path("/whep/abc"), None);
+        assert_eq!(parse_whep_path("/other"), None);
+
+        let lo = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        assert_eq!(select_advertise_ip(Some(lo)), lo);
+        let _ = select_advertise_ip(Some(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))));
+        let _ = select_advertise_ip(None);
+    }
+
+    #[test]
+    fn whep_http_error_and_get_paths() {
+        from_feature_flags().install_process_default();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hub = CameraHub::new(Config::default());
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let hub_srv = Arc::clone(&hub);
+        let srv = thread::spawn(move || {
+            serve(listener, hub_srv, move || stop_srv.load(Ordering::Relaxed))
+        });
+
+        // Empty connection & truncated body
+        {
+            let _ = TcpStream::connect(addr).unwrap();
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.write_all(b"POST /whep HTTP/1.1\r\nContent-Length: 50\r\n\r\nhi").unwrap();
+            drop(s);
+        }
+
+        // OPTIONS /other -> 404
+        let opt404 = http_call(addr, "OPTIONS /other HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(opt404.starts_with("HTTP/1.1 404"));
+
+        // POST /other -> 404
+        let post404 = http_call(addr, "POST /other HTTP/1.1\r\nContent-Length: 0\r\n\r\n");
+        assert!(post404.starts_with("HTTP/1.1 404"));
+
+        // POST /whep invalid UTF-8 -> 400
+        {
+            let mut s = TcpStream::connect(addr).unwrap();
+            let body = [0xffu8, 0xfe];
+            let head = format!(
+                "POST /whep HTTP/1.1\r\nX-Real-IP: ::ffff:127.0.0.1\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            s.write_all(head.as_bytes()).unwrap();
+            s.write_all(&body).unwrap();
+            let mut resp = String::new();
+            s.read_to_string(&mut resp).unwrap();
+            assert!(resp.starts_with("HTTP/1.1 400"));
+        }
+
+        // POST /whep bad SDP with X-Forwarded-For -> 400
+        let bad_sdp = http_call(
+            addr,
+            "POST /whep HTTP/1.1\r\nX-Forwarded-For: 127.0.0.1, 10.0.0.1\r\nContent-Length: 3\r\n\r\nbad",
+        );
+        assert!(bad_sdp.starts_with("HTTP/1.1 400"));
+
+        // PATCH /whep/999 -> 404, PATCH /whep -> 404
+        assert!(http_call(addr, "PATCH /whep/999 HTTP/1.1\r\n\r\n").starts_with("HTTP/1.1 404"));
+        assert!(http_call(addr, "PATCH /whep HTTP/1.1\r\n\r\n").starts_with("HTTP/1.1 404"));
+
+        // DELETE /whep -> 404
+        assert!(http_call(addr, "DELETE /whep HTTP/1.1\r\n\r\n").starts_with("HTTP/1.1 404"));
+
+        // GET HTML pages and 404
+        for p in ["/", "/index.html", "/webcam", "/webcam/"] {
+            let r = http_call(addr, &format!("GET {p} HTTP/1.1\r\n\r\n"));
+            assert!(r.starts_with("HTTP/1.1 200"));
+            assert!(r.contains("K2 Camera"));
+        }
+        assert!(http_call(addr, "GET /nope?x=1 HTTP/1.1\r\n\r\n").starts_with("HTTP/1.1 404"));
+
+        // GET /snapshot.h264 with cached keyframe -> 200
+        hub.broadcast(crate::hub::Frame {
+            data: Arc::from(&[0x00, 0x00, 0x00, 0x01, 0x65, 0x88][..]),
+            captured_at: Instant::now(),
+            pts_90khz: 0,
+            is_keyframe: true,
+        });
+        let mut snap_stream = TcpStream::connect(addr).unwrap();
+        snap_stream.write_all(b"GET /snapshot.h264 HTTP/1.1\r\n\r\n").unwrap();
+        let mut snap_bytes = Vec::new();
+        snap_stream.read_to_end(&mut snap_bytes).unwrap();
+        let snap_ok = String::from_utf8_lossy(&snap_bytes);
+        assert!(snap_ok.starts_with("HTTP/1.1 200"));
+        assert!(snap_ok.contains("video/H264"));
+
+        // GET /webcam/snapshot.h264 after shutdown -> 504
+        hub.shutdown();
+        let snap_to = http_call(addr, "GET /webcam/snapshot.h264 HTTP/1.1\r\n\r\n");
+        assert!(snap_to.starts_with("HTTP/1.1 504"));
+
+        // Unsupported method -> 405
+        assert!(http_call(addr, "PUT /whep HTTP/1.1\r\n\r\n").starts_with("HTTP/1.1 405"));
+
+        stop.store(true, Ordering::SeqCst);
+        let _ = srv.join();
+    }
 }

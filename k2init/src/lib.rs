@@ -2038,4 +2038,440 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         assert_eq!(sup_thread.join().unwrap(), 0);
     }
+
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct EnvGuard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        prev_svc: Option<std::ffi::OsString>,
+        prev_shim: Option<std::ffi::OsString>,
+    }
+
+    impl EnvGuard {
+        fn new(svc_dir: Option<&Path>, shim_dir: Option<&Path>) -> Self {
+            let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let prev_svc = std::env::var_os("OKL_S6_SERVICE_DIR");
+            let prev_shim = std::env::var_os("OKL_SHIM_STATE_DIR");
+            match svc_dir {
+                Some(p) => std::env::set_var("OKL_S6_SERVICE_DIR", p),
+                None => std::env::remove_var("OKL_S6_SERVICE_DIR"),
+            }
+            match shim_dir {
+                Some(p) => std::env::set_var("OKL_SHIM_STATE_DIR", p),
+                None => std::env::remove_var("OKL_SHIM_STATE_DIR"),
+            }
+            Self {
+                _lock: lock,
+                prev_svc,
+                prev_shim,
+            }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match &self.prev_svc {
+                Some(v) => std::env::set_var("OKL_S6_SERVICE_DIR", v),
+                None => std::env::remove_var("OKL_S6_SERVICE_DIR"),
+            }
+            match &self.prev_shim {
+                Some(v) => std::env::set_var("OKL_SHIM_STATE_DIR", v),
+                None => std::env::remove_var("OKL_SHIM_STATE_DIR"),
+            }
+        }
+    }
+
+    fn make_exec(path: &Path, body: &str) {
+        fs::write(path, body).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn tai64n_svstatus_and_file_helpers_edge_cases() {
+        assert_eq!(Tai64N { secs: 0, nanos: 0 }.to_unix_secs(), 0);
+        assert!(SvStatus::unpack(&[0u8; S6_SVSTATUS_SIZE - 1]).is_none());
+        let st = SvStatus {
+            stamp: Tai64N::now(),
+            readystamp: Tai64N::now(),
+            pid: 0,
+            wstat: 0x0100,
+            paused: true,
+            finishing: true,
+            want_up: false,
+            ready: false,
+        };
+        let unpacked = SvStatus::unpack(&st.pack()).unwrap();
+        assert_eq!(unpacked, st);
+        assert!(!unpacked.is_up());
+        assert_eq!(unpacked.paused, true);
+        assert_eq!(unpacked.finishing, true);
+
+        let td = TempDir::new("helpers");
+        assert!(!is_executable_file(&td.0));
+        assert!(!is_executable_file(&td.0.join("missing")));
+        assert!(!is_executable_file(Path::new("/tmp/bad\0path")));
+        let plain = td.0.join("plain");
+        fs::write(&plain, "hi").unwrap();
+        assert!(!is_executable_file(&plain));
+        let exec = td.0.join("exec");
+        make_exec(&exec, "#!/bin/sh\nexit 0\n");
+        assert!(is_executable_file(&exec));
+
+        // ensure_fifo replaces regular file and is idempotent on existing FIFO
+        let fifo = td.0.join("ctl");
+        fs::write(&fifo, "not-a-fifo").unwrap();
+        ensure_fifo(&fifo, 0o600).unwrap();
+        ensure_fifo(&fifo, 0o600).unwrap();
+        assert!(ensure_fifo(Path::new("/tmp/bad\0fifo"), 0o600).is_err());
+
+        // s6_svc_send empty cmds succeeds; missing control fails
+        assert!(s6_svc_send(&td.0, &[]).is_ok());
+        assert!(s6_svc_send(&td.0.join("nope"), b"u").is_err());
+        assert!(read_live_svstatus(&td.0.join("nope")).is_none());
+
+        // Live control FIFO with missing / truncated status file returns None
+        let svc_dir = td.0.join("svc_trunc");
+        let svc = ManagedService::open(svc_dir.clone(), 100).unwrap();
+        fs::remove_file(svc_dir.join("supervise/status")).unwrap();
+        assert!(read_live_svstatus(&svc_dir).is_none());
+        fs::write(svc_dir.join("supervise/status"), [1u8; 5]).unwrap();
+        assert!(read_live_svstatus(&svc_dir).is_none());
+        drop(svc);
+    }
+
+    #[test]
+    fn managed_service_control_bytes_backoff_and_scan_filters() {
+        let td = TempDir::new("managed_svc");
+        let root = td.0.join("service");
+        fs::create_dir_all(&root).unwrap();
+
+        // Ignored entries: hidden dir, symlink, dir without run, non-exec run
+        fs::create_dir_all(root.join(".hidden")).unwrap();
+        let target = td.0.join("target_svc");
+        fs::create_dir_all(&target).unwrap();
+        make_exec(&target.join("run"), "#!/bin/sh\nexit 0\n");
+        let _ = std::os::unix::fs::symlink(&target, root.join("alias"));
+        fs::create_dir_all(root.join("norun")).unwrap();
+        fs::create_dir_all(root.join("noexec")).unwrap();
+        fs::write(root.join("noexec/run"), "#!/bin/sh\nexit 0\n").unwrap();
+
+        // Valid service starting down
+        let svc_dir = root.join("app");
+        fs::create_dir_all(&svc_dir).unwrap();
+        fs::write(svc_dir.join("down"), "").unwrap();
+        make_exec(&svc_dir.join("run"), "#!/bin/sh\ntrap 'exit 0' TERM\nwhile :; do sleep 1; done\n");
+
+        let mut services = BTreeMap::new();
+        scan_service_dir(&td.0.join("missing"), &mut services, 0);
+        scan_service_dir(&root, &mut services, 100);
+        assert_eq!(services.len(), 1);
+        // Re-scan ignores already-present service
+        scan_service_dir(&root, &mut services, 200);
+        assert_eq!(services.len(), 1);
+
+        let svc = services.get_mut("app").unwrap();
+        assert!(!svc.status.want_up);
+        assert_eq!(svc.next_start_ms, None);
+
+        // spawn_if_due no-ops when want_up is false
+        svc.spawn_if_due(100);
+        assert_eq!(svc.status.pid, 0);
+
+        // `r` while down marks want_up and schedules immediate start
+        svc.handle_control_byte(b'r', 100);
+        assert!(svc.status.want_up);
+        assert_eq!(svc.next_start_ms, Some(100));
+
+        // `spawn_if_due` before due time is a no-op
+        svc.spawn_if_due(50);
+        assert_eq!(svc.status.pid, 0);
+
+        // `o` while down sets once_mode, spawns, then clears once_mode & want_up
+        svc.handle_control_byte(b'o', 100);
+        assert!(svc.once_mode);
+        svc.spawn_if_due(100);
+        assert!(svc.status.pid > 0);
+        assert!(!svc.once_mode);
+        assert!(!svc.status.want_up);
+
+        // Control signals while running: p, c, h, a, t, o, x, unknown
+        svc.handle_control_byte(b'p', 120);
+        assert!(svc.status.paused);
+        svc.handle_control_byte(b'c', 125);
+        assert!(!svc.status.paused);
+        svc.handle_control_byte(b'h', 130);
+        svc.handle_control_byte(b'a', 131);
+        svc.handle_control_byte(b'o', 132);
+        assert!(!svc.status.want_up);
+        svc.handle_control_byte(b'u', 133);
+        assert!(svc.status.want_up);
+        svc.handle_control_byte(b'?', 134);
+        svc.handle_control_byte(b'x', 135);
+        assert!(svc.exit_when_down);
+
+        // check_kill_timeout before and at deadline
+        svc.kill_deadline_ms = Some(500);
+        svc.check_kill_timeout(400);
+        assert_eq!(svc.kill_deadline_ms, Some(500));
+        svc.handle_control_byte(b't', 450);
+        svc.check_kill_timeout(500);
+        assert_eq!(svc.kill_deadline_ms, None);
+        let pid = svc.status.pid as libc::pid_t;
+        let mut wstat = 0;
+        unsafe {
+            libc::waitpid(pid, &mut wstat, 0);
+        }
+
+        // on_reaped branches: restart_pending, crash backoff, want_down
+        svc.status.want_up = true;
+        svc.restart_pending = true;
+        svc.on_reaped(wstat, 1000);
+        assert_eq!(svc.next_start_ms, Some(1000));
+        assert!(!svc.restart_pending);
+
+        svc.on_reaped(0x0100, 2000);
+        assert_eq!(svc.next_start_ms, Some(3000));
+
+        svc.status.want_up = false;
+        svc.on_reaped(0, 4000);
+        assert_eq!(svc.next_start_ms, None);
+
+        // `k` while down clears kill_deadline_ms; missing run script defers start by 2000ms
+        svc.kill_deadline_ms = Some(9999);
+        svc.handle_control_byte(b'k', 4001);
+        assert_eq!(svc.kill_deadline_ms, None);
+        fs::remove_file(svc_dir.join("run")).unwrap();
+        svc.status.want_up = true;
+        svc.next_start_ms = Some(4002);
+        svc.spawn_if_due(4002);
+        assert_eq!(svc.next_start_ms, Some(6002));
+    }
+
+    #[test]
+    fn svscan_control_fifo_rescan_and_stop_and_error_root() {
+        let td = TempDir::new("svscan_ctl");
+        let blocker = td.0.join("not_a_dir");
+        fs::write(&blocker, "x").unwrap();
+        let stop = AtomicBool::new(false);
+        assert_eq!(run_svscan_loop(&blocker, &stop, false), 1);
+
+        let root = td.0.join("service");
+        fs::create_dir_all(&root).unwrap();
+        let stop_bg_flag = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop_bg_flag);
+        let root_bg = root.clone();
+        let handle = thread::spawn(move || run_svscan_loop(&root_bg, &stop_bg, false));
+
+        // Wait for .s6-svscan/control FIFO
+        let ctl = root.join(".s6-svscan/control");
+        for _ in 0..40 {
+            if ctl.exists() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        // Add a service after startup and send 'a' (rescan) then 't' (terminate loop)
+        let late = root.join("late");
+        fs::create_dir_all(&late).unwrap();
+        fs::write(late.join("down"), "").unwrap();
+        make_exec(&late.join("run"), "#!/bin/sh\nexit 0\n");
+
+        let mut sent = false;
+        for _ in 0..40 {
+            if let Ok(mut f) = OpenOptions::new().write(true).open(&ctl) {
+                let _ = f.write_all(b"an");
+                sent = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(sent);
+
+        for _ in 0..40 {
+            if read_live_svstatus(&late).is_some() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(read_live_svstatus(&late).is_some());
+
+        // Write 'x' to late so it gets removed from services map
+        s6_svc_send(&late, b"x").unwrap();
+        thread::sleep(Duration::from_millis(80));
+
+        // Stop svscan via control FIFO 't'
+        let mut f = OpenOptions::new().write(true).open(&ctl).unwrap();
+        f.write_all(b"t").unwrap();
+        assert_eq!(handle.join().unwrap(), 0);
+    }
+
+    #[test]
+    fn cli_dispatch_s6_svc_and_s6_svstat_variants() {
+        assert_eq!(cli_main_args(s(&["k2init", "--version"])), 0);
+        assert_eq!(cli_main_args(s(&["k2init", "--help"])), 0);
+        assert_eq!(cli_main_args(s(&["k2init", "s6-svscan", "-V"])), 0);
+        assert_eq!(cli_main_args(s(&["s6-svscan", "-t", "500", "-h"])), 0);
+        assert_eq!(cli_main_args(s(&["k2init", "s6-svc", "--version"])), 0);
+        assert_eq!(cli_main_args(s(&["s6-svc", "-h"])), 0);
+        assert_eq!(cli_main_args(s(&["s6-svc"])), 100);
+        assert_eq!(cli_main_args(s(&["s6-svc", "-"])), 100);
+        assert_eq!(cli_main_args(s(&["s6-svc", "-z"])), 100);
+        assert_eq!(cli_main_args(s(&["s6-svc", "-u", "-T", "100", "-wu", "--", "/nonexistent_k2init"])), 111);
+
+        assert_eq!(cli_main_args(s(&["k2init", "s6-svstat", "-V"])), 0);
+        assert_eq!(cli_main_args(s(&["s6-svstat", "-h"])), 0);
+        assert_eq!(cli_main_args(s(&["s6-svstat", "-o"])), 100);
+        assert_eq!(cli_main_args(s(&["s6-svstat"])), 100);
+        assert_eq!(cli_main_args(s(&["s6-svstat", "/nonexistent_k2init"])), 1);
+
+        let td = TempDir::new("svstat_formats");
+        let svc_dir = td.0.join("svc");
+        let mut svc = ManagedService::open(svc_dir.clone(), 0).unwrap();
+        let d = svc_dir.to_str().unwrap();
+
+        // 1. up + paused + want_down
+        svc.status.pid = 4242;
+        svc.status.paused = true;
+        svc.status.want_up = false;
+        svc.status.ready = true;
+        write_svstatus_atomic(&svc_dir, &svc.status).unwrap();
+        assert_eq!(cli_main_args(s(&["s6-svstat", d])), 0);
+        assert_eq!(
+            cli_main_args(s(&["s6-svstat", "-oup,wantedup,normallyup,ready,paused,pid,exitcode,signal,other", d])),
+            0
+        );
+
+        // 2. down with exitcode + want_up
+        svc.status.pid = 0;
+        svc.status.paused = false;
+        svc.status.want_up = true;
+        svc.status.wstat = 0x0500;
+        write_svstatus_atomic(&svc_dir, &svc.status).unwrap();
+        assert_eq!(cli_main_args(s(&["s6-svstat", d])), 0);
+        assert_eq!(cli_main_args(s(&["s6-svstat", "-o", "pid,exitcode,signal", d])), 0);
+
+        // 3. down with signal + want_up
+        svc.status.wstat = 9;
+        write_svstatus_atomic(&svc_dir, &svc.status).unwrap();
+        assert_eq!(cli_main_args(s(&["s6-svstat", d])), 0);
+        assert_eq!(cli_main_args(s(&["s6-svstat", "-o", "signal,exitcode", d])), 0);
+        drop(svc);
+
+        assert_eq!(applet_basename(""), "");
+        assert_eq!(applet_basename("/usr/bin/systemctl"), "systemctl");
+    }
+
+    #[test]
+    fn systemctl_shim_and_live_s6_modes() {
+        let td = TempDir::new("systemctl_modes");
+        let shim = td.0.join("shim");
+        let svc_root = td.0.join("service");
+        fs::create_dir_all(&shim).unwrap();
+        fs::create_dir_all(&svc_root).unwrap();
+
+        // Phase 1: Shim mode
+        {
+            let _env = EnvGuard::new(None, Some(&shim));
+            assert_eq!(cli_main_args(s(&["k2init", "systemctl"])), 2);
+            assert_eq!(cli_main_args(s(&["systemctl", "-V"])), 0);
+            assert_eq!(cli_main_args(s(&["systemctl", "bogus"])), 1);
+            assert_eq!(cli_main_args(s(&["systemctl", "list-units"])), 0);
+
+            fs::write(shim.join("services.list"), "klipper\n\nwebcamd\n").unwrap();
+            assert_eq!(cli_main_args(s(&["systemctl", "list-units"])), 0);
+
+            assert_eq!(cli_main_args(s(&["systemctl", "start"])), 2);
+            assert_eq!(cli_main_args(s(&["systemctl", "start", "klipper.service"])), 0);
+            assert_eq!(cli_main_args(s(&["systemctl", "is-active"])), 3);
+            assert_eq!(cli_main_args(s(&["systemctl", "is-active", "klipper"])), 0);
+            assert_eq!(cli_main_args(s(&["systemctl", "is-active", "webcamd"])), 3);
+
+            assert_eq!(
+                cli_main_args(s(&[
+                    "systemctl",
+                    "show",
+                    "-p",
+                    "ActiveState,SubState,Description,User,FragmentPath,Extra",
+                    "klipper",
+                    "webcamd",
+                ])),
+                0
+            );
+            assert_eq!(
+                cli_main_args(s(&[
+                    "systemctl",
+                    "show",
+                    "--property=ActiveState,SubState,Description,User,FragmentPath,Extra",
+                    "--value",
+                    "-x",
+                    "klipper",
+                ])),
+                0
+            );
+
+            assert_eq!(cli_main_args(s(&["systemctl", "status"])), 2);
+            fs::write(shim.join("pid.1234"), "klipper.service\n").unwrap();
+            assert_eq!(cli_main_args(s(&["systemctl", "status", "1234"])), 0);
+            assert_eq!(cli_main_args(s(&["systemctl", "status", "webcamd"])), 3);
+
+            assert_eq!(cli_main_args(s(&["systemctl", "restart", "klipper"])), 0);
+            assert_eq!(cli_main_args(s(&["systemctl", "stop", "klipper"])), 0);
+            assert_eq!(cli_main_args(s(&["systemctl", "status", "klipper"])), 3);
+            assert_eq!(cli_main_args(s(&["systemctl", "reboot"])), 0);
+            assert_eq!(cli_main_args(s(&["systemctl", "poweroff"])), 0);
+
+            let log = fs::read_to_string(shim.join("actions.log")).unwrap();
+            assert!(log.contains("start klipper"));
+            assert!(log.contains("restart klipper"));
+            assert!(log.contains("stop klipper"));
+            assert!(log.contains("reboot"));
+            assert!(log.contains("poweroff"));
+        }
+
+        // Phase 2: Live s6 mode (OKL_SHIM_STATE_DIR unset, OKL_S6_SERVICE_DIR set)
+        {
+            let _env = EnvGuard::new(Some(&svc_root), None);
+            let host_dir = svc_root.join("k2host");
+            let cam_dir = svc_root.join("k2cam");
+            let screen_dir = svc_root.join("k2screen");
+            fs::create_dir_all(&host_dir).unwrap();
+            fs::create_dir_all(&cam_dir).unwrap();
+            fs::create_dir_all(&screen_dir).unwrap();
+            let host_svc = ManagedService::open(host_dir.clone(), 0).unwrap();
+            let mut st = host_svc.status;
+            st.pid = 777;
+            write_svstatus_atomic(&host_dir, &st).unwrap();
+
+            assert_eq!(cli_main_args(s(&["systemctl", "list-units"])), 0);
+            assert_eq!(cli_main_args(s(&["systemctl", "is-active", "klipper.service"])), 0);
+            assert_eq!(cli_main_args(s(&["systemctl", "is-active", "unknown"])), 3);
+            assert_eq!(cli_main_args(s(&["systemctl", "is-active", "k2cam"])), 3);
+            assert_eq!(cli_main_args(s(&["systemctl", "start", "unknown"])), 1);
+            assert_eq!(cli_main_args(s(&["systemctl", "start", "dropbear"])), 1);
+            assert_eq!(cli_main_args(s(&["systemctl", "start", "klipper"])), 0);
+            assert_eq!(cli_main_args(s(&["systemctl", "stop", "k2cam"])), 1);
+            let self_pid = std::process::id().to_string();
+            assert_eq!(cli_main_args(s(&["systemctl", "status", &self_pid])), 3);
+            drop(host_svc);
+        }
+
+        // Extra mappings
+        assert_eq!(strip_service_suffix(".service"), ".service");
+        assert_eq!(map_s6_service_name("k2host"), Some("k2host"));
+        assert_eq!(map_s6_service_name("k2busd"), Some("k2busd"));
+        assert_eq!(map_s6_service_name("dropbear"), Some("dropbear"));
+        assert_eq!(map_s6_service_name("net-eth0"), Some("net-eth0"));
+        assert_eq!(map_s6_service_name("net-wlan0"), Some("net-wlan0"));
+        assert_eq!(map_s6_service_name("ntpd"), Some("ntpd"));
+        assert_eq!(map_s6_service_name("getty"), Some("getty"));
+        assert_eq!(map_cmdline_to_unit("/usr/bin/k2busd --foo"), Some("klipper-k2busd.service"));
+        assert_eq!(map_cmdline_to_unit("/usr/bin/k2cam"), Some("webcamd.service"));
+        assert_eq!(map_cmdline_to_unit("/usr/bin/k2klippy"), Some("klipper.service"));
+        assert_eq!(map_cmdline_to_unit("/usr/bin/k2raker"), Some("moonraker.service"));
+        assert_eq!(map_cmdline_to_unit("sh -c k2klippy"), Some("klipper.service"));
+        assert_eq!(map_cmdline_to_unit("sh -c k2screen"), Some("k2screen.service"));
+        assert_eq!(map_cmdline_to_unit("sh -c k2busd"), Some("klipper-k2busd.service"));
+        assert_eq!(map_cmdline_to_unit("sh -c k2cam"), Some("webcamd.service"));
+        assert_eq!(map_cmdline_to_unit("/usr/bin/unrelated"), None);
+    }
 }

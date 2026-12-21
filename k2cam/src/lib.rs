@@ -82,3 +82,23 @@ pub fn cli_main_args(args: Vec<String>) -> i32 {
     let _ = capture_thread.join();
     0
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_main_args_version_bad_args_and_bind_error() {
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+        assert_eq!(cli_main_args(s(&["k2cam", "--version"])), 0);
+        assert_eq!(cli_main_args(s(&["k2cam", "-V"])), 0);
+        assert_eq!(cli_main_args(s(&["k2cam", "--bogus"])), 2);
+
+        let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = occupied.local_addr().unwrap().to_string();
+        assert_eq!(cli_main_args(s(&["k2cam", "--listen", &addr])), 1);
+        handle_signal(libc::SIGTERM);
+        assert!(STOP_SIGNAL.load(Ordering::SeqCst));
+        STOP_SIGNAL.store(false, Ordering::SeqCst);
+    }
+}

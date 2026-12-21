@@ -323,6 +323,64 @@ class K2PlusConfigFixesTest(unittest.TestCase):
         self.assertIn("SET_VELOCITY_LIMIT ACCEL=30000 MINIMUM_CRUISE_RATIO=0.0", self.cfg)
         self.assertNotIn("M204 S20000", self.cfg)
 
+    def test_k2plus_symmetric_xy_servo_kp(self):
+        mb = re.search(r"(?ms)^\[k2_motor_bus\]\n(.*?)(?=^\[)", self.cfg).group(1)
+        self.assertRegex(mb, r"(?m)^x_controller_pos_loop_pid_param_kp:\s*250\s*$")
+        self.assertRegex(mb, r"(?m)^y_controller_pos_loop_pid_param_kp:\s*250\s*$")
+
+    def test_k2plus_foc_envelope_defaults(self):
+        pr = re.search(r"(?ms)^\[printer\]\n(.*?)(?=^\[)", self.cfg).group(1)
+        self.assertRegex(pr, r"(?m)^foc_envelope_enable:\s*true\b")
+        self.assertRegex(pr, r"(?m)^foc_envelope_vbus:\s*24\.5\s*$")
+        self.assertRegex(pr, r"(?m)^foc_envelope_mass_kg:\s*0\.65\s*$")
+        self.assertRegex(pr, r"(?m)^foc_envelope_orth_boost:\s*1\.0\s*$")
+        self.assertRegex(pr, r"(?m)^foc_envelope_headroom:\s*0\.76\s*$")
+
+    def test_k2plus_extruder_synced_pa_time_offset(self):
+        ext = re.search(r"(?ms)^\[extruder\]\n(.*?)(?=^\[)", self.cfg).group(1)
+        self.assertRegex(ext, r"(?m)^time_offset:\s*0\.00175\s*$")
+
+    def test_prtouch_multi_tap_home_and_tight_tolerance_in_both_configs(self):
+        for path in (
+            ROOT / "config" / "mainline_stage2.cfg",
+            ROOT / "config" / "mainline_stage2_k2plus.cfg",
+        ):
+            text = path.read_text(encoding="utf-8")
+            sec = re.search(
+                r"(?ms)^\[prtouch_mainline\]\n(.*?)(?=^\[)", text
+            ).group(1)
+            self.assertRegex(sec, r"(?m)^home_samples:\s*3\s*$", path.name)
+            self.assertRegex(sec, r"(?m)^home_samples_tolerance:\s*0\.010\s*$", path.name)
+            self.assertRegex(sec, r"(?m)^home_max_touches:\s*10\s*$", path.name)
+            self.assertRegex(sec, r"(?m)^home_allowed_noisy:\s*3\s*$", path.name)
+            self.assertRegex(sec, r"(?m)^probe_tap_samples:\s*1\s*$", path.name)
+            self.assertRegex(sec, r"(?m)^probe_tap_tolerance:\s*0\.025\s*$", path.name)
+
+    def test_thermal_min_temp_floor_and_chamber_runaway_guard(self):
+        common_sections = (
+            "extruder",
+            "heater_bed",
+            "temperature_sensor chamber_temperature",
+            "temperature_sensor mcu_temp",
+            "temperature_sensor nozzle_mcu_temp",
+        )
+        for path, extra in (
+            (ROOT / "config" / "mainline_stage2.cfg", ()),
+            (ROOT / "config" / "mainline_stage2_k2plus.cfg", ("heater_generic chamber_heater",)),
+        ):
+            text = path.read_text(encoding="utf-8")
+            self.assertNotIn("min_temp: -30", text, path.name)
+            for name in common_sections + extra:
+                sec = re.search(
+                    rf"(?ms)^\[{re.escape(name)}\]\n(.*?)(?=^\[|\Z)", text
+                ).group(1)
+                self.assertRegex(sec, r"(?m)^min_temp:\s*0\s*$", f"{path.name}: [{name}]")
+        hc = re.search(
+            r"(?ms)^\[hark_chamber\]\n(.*?)(?=^\[|\Z)", self.cfg
+        ).group(1)
+        self.assertRegex(hc, r"(?m)^heating_gain_time:\s*600\s*$")
+        self.assertRegex(hc, r"(?m)^heating_gain:\s*1\.0\s*$")
+
 
 class ScriptFixesTest(unittest.TestCase):
     def test_k2cam_service_pins_cpu0_and_nice(self):

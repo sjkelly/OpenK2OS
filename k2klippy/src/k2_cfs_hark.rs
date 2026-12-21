@@ -14,7 +14,7 @@ use std::f64::consts::PI;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use k2busd::bus::{BusController, CheckMode, XferParams};
 use k2busd::client::{
@@ -3947,6 +3947,7 @@ impl K2MotorBus {
             return Ok(None);
         }
         let addr = self.extruder_addr;
+        bus_proto::validate_motor_tx_safety(addr, payload)?;
         let frame = bus_proto::build_frame(addr, payload)?;
         let deadline = host.monotonic() + timeout_s;
         let _ = transport.e_transparent_send(&[], 2);
@@ -11937,6 +11938,8 @@ pub struct HarkChamberConfig {
     pub overtemp_time: f64,
     pub wait_margin: f64,
     pub wait_timeout: f64,
+    pub heating_gain_time: f64,
+    pub heating_gain: f64,
 }
 
 impl Default for HarkChamberConfig {
@@ -11956,6 +11959,8 @@ impl Default for HarkChamberConfig {
             overtemp_time: 30.0,
             wait_margin: 1.0,
             wait_timeout: 1200.0,
+            heating_gain_time: 600.0,
+            heating_gain: 1.0,
         }
     }
 }
@@ -12064,6 +12069,24 @@ impl HarkChamberConfig {
             Some(0.0),
             None,
         )?;
+        let heating_gain_time = check_f64_range(
+            SEC,
+            "heating_gain_time",
+            cfg.get_f64_or(SEC, "heating_gain_time", 600.0)
+                .map_err(|e| e.to_string())?,
+            Some(0.0),
+            None,
+            None,
+        )?;
+        let heating_gain = check_f64_range(
+            SEC,
+            "heating_gain",
+            cfg.get_f64_or(SEC, "heating_gain", 1.0)
+                .map_err(|e| e.to_string())?,
+            None,
+            Some(0.0),
+            None,
+        )?;
         Ok(Self {
             enable,
             heater_name: heater_name.to_string(),
@@ -12079,6 +12102,8 @@ impl HarkChamberConfig {
             overtemp_time,
             wait_margin,
             wait_timeout,
+            heating_gain_time,
+            heating_gain,
         })
     }
 }
@@ -12094,6 +12119,8 @@ pub struct HarkChamber {
     power_since: Option<f64>,
     zero_since: Option<f64>,
     over_since: Option<f64>,
+    gain_check_since: Option<f64>,
+    gain_baseline_temp: Option<f64>,
 }
 
 impl HarkChamber {
@@ -12109,6 +12136,8 @@ impl HarkChamber {
             power_since: None,
             zero_since: None,
             over_since: None,
+            gain_check_since: None,
+            gain_baseline_temp: None,
         }
     }
 
@@ -12160,6 +12189,8 @@ impl HarkChamber {
         self.power_since = None;
         self.zero_since = None;
         self.over_since = None;
+        self.gain_check_since = None;
+        self.gain_baseline_temp = None;
         self.applied = 0.0;
         host.set_chamber_heater(0.0, self.current_max_power);
         host.respond_raw(&format!("!! Chamber heater off: {why}"));
@@ -12236,9 +12267,37 @@ impl HarkChamber {
                     host,
                     format!("chamber {:.1}C, over the {limit:.0}C limit", th.chamber_temp),
                 );
+                return;
             }
         } else {
             self.over_since = None;
+        }
+
+        if self.applied <= 0.0
+            || self.held_for_bed
+            || th.chamber_power <= 0.5
+            || th.chamber_temp >= self.applied - self.cfg.wait_margin
+            || self.cfg.heating_gain_time <= 0.0
+        {
+            self.gain_check_since = None;
+            self.gain_baseline_temp = None;
+        } else {
+            let baseline = *self.gain_baseline_temp.get_or_insert(th.chamber_temp);
+            let since = *self.gain_check_since.get_or_insert(now);
+            if th.chamber_temp >= baseline + self.cfg.heating_gain {
+                self.gain_baseline_temp = Some(th.chamber_temp);
+                self.gain_check_since = Some(now);
+            } else if (now - since) >= self.cfg.heating_gain_time {
+                self.trip(
+                    host,
+                    format!(
+                        "chamber failed to gain {:.1}C over {:.0}s (stuck at {:.1}C; check thermistor/PTC)",
+                        self.cfg.heating_gain,
+                        now - since,
+                        th.chamber_temp
+                    ),
+                );
+            }
         }
     }
 
@@ -12645,6 +12704,118 @@ pub struct PlrCandidate {
     pub gcode: PlrGcodeState,
 }
 
+fn plr_tmp_path(path: &Path) -> PathBuf {
+    path.with_file_name(format!(
+        "{}.tmp",
+        path.file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("hark_plr.json")
+    ))
+}
+
+enum PlrWorkerOp {
+    Write { path: PathBuf, journal: PlrJournal },
+    Delete { path: PathBuf },
+}
+
+struct PlrWorkerQueue {
+    pending: Option<PlrWorkerOp>,
+    busy: bool,
+    shutdown: bool,
+}
+
+/// Single-slot latest-wins background writer pinned to `CPU0` so `HarkPlr` JSON serialization,
+/// `rename`, `unlink`, and `fsync` never stall the `CPU1` reactor loop.
+struct PlrAsyncWriter {
+    shared: Arc<(Mutex<PlrWorkerQueue>, Condvar)>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl PlrAsyncWriter {
+    fn spawn() -> Self {
+        let shared = Arc::new((
+            Mutex::new(PlrWorkerQueue {
+                pending: None,
+                busy: false,
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+        let worker_shared = Arc::clone(&shared);
+        let worker = std::thread::Builder::new()
+            .name("k2-plr-io".to_string())
+            .spawn(move || {
+                crate::reactor::pin_thread_sched_other_on_cpu(0);
+                crate::reactor::set_current_thread_comm("k2-plr-io");
+                loop {
+                    let op = {
+                        let (lock, cvar) = &*worker_shared;
+                        let mut q = lock.lock().unwrap();
+                        while q.pending.is_none() && !q.shutdown {
+                            q = cvar.wait(q).unwrap();
+                        }
+                        match q.pending.take() {
+                            Some(op) => {
+                                q.busy = true;
+                                op
+                            }
+                            None => break,
+                        }
+                    };
+                    match op {
+                        PlrWorkerOp::Write { path, journal } => {
+                            if let Ok(val) = serde_json::to_value(&journal) {
+                                let _ = write_json_atomic(&path, &val, false);
+                            }
+                        }
+                        PlrWorkerOp::Delete { path } => {
+                            let _ = fs::remove_file(&path);
+                            let _ = fs::remove_file(plr_tmp_path(&path));
+                        }
+                    }
+                    let (lock, cvar) = &*worker_shared;
+                    let mut q = lock.lock().unwrap();
+                    q.busy = false;
+                    cvar.notify_all();
+                }
+            })
+            .ok();
+        Self { shared, worker }
+    }
+
+    fn enqueue(&self, op: PlrWorkerOp) {
+        let (lock, cvar) = &*self.shared;
+        let mut q = lock.lock().unwrap();
+        q.pending = Some(op);
+        cvar.notify_one();
+    }
+
+    fn flush(&self) {
+        if self.worker.is_none() {
+            return;
+        }
+        let (lock, cvar) = &*self.shared;
+        let mut q = lock.lock().unwrap();
+        while q.pending.is_some() || q.busy {
+            q = cvar.wait(q).unwrap();
+        }
+    }
+}
+
+impl Drop for PlrAsyncWriter {
+    fn drop(&mut self) {
+        {
+            let (lock, cvar) = &*self.shared;
+            let mut q = lock.lock().unwrap();
+            q.shutdown = true;
+            cvar.notify_all();
+        }
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 pub struct HarkPlr {
     pub cfg: HarkPlrConfig,
     pub journal: Option<PlrJournal>,
@@ -12662,10 +12833,29 @@ pub struct HarkPlr {
     pub checkpoints: u64,
     pub last_error: String,
     session_counter: u64,
+    use_async_writer: bool,
+    async_writer: Option<PlrAsyncWriter>,
+    session_source_path: Option<PathBuf>,
+    session_rel_path: Option<String>,
+    session_file_size: u64,
+    session_file_mtime: f64,
+    session_mesh: Option<Value>,
+    session_mesh_loaded: bool,
+}
+
+impl Drop for HarkPlr {
+    fn drop(&mut self) {
+        self.flush_pending_writes();
+    }
 }
 
 impl HarkPlr {
     pub fn open(cfg: HarkPlrConfig) -> Self {
+        Self::open_with_async_writer(cfg, false)
+    }
+
+    pub fn open_with_async_writer(cfg: HarkPlrConfig, use_async_writer: bool) -> Self {
+        let async_writer = use_async_writer.then(PlrAsyncWriter::spawn);
         let mut plr = Self {
             cfg,
             journal: None,
@@ -12683,10 +12873,74 @@ impl HarkPlr {
             checkpoints: 0,
             last_error: String::new(),
             session_counter: 0,
+            use_async_writer,
+            async_writer,
+            session_source_path: None,
+            session_rel_path: None,
+            session_file_size: 0,
+            session_file_mtime: 0.0,
+            session_mesh: None,
+            session_mesh_loaded: false,
         };
         plr.journal = plr.read_journal();
         plr.offered = plr.journal.is_some();
         plr
+    }
+
+    pub fn flush_pending_writes(&self) {
+        if let Some(ref writer) = self.async_writer {
+            writer.flush();
+        }
+    }
+
+    pub fn needs_session_mesh(&self, ps: &PrintStateSnapshot) -> bool {
+        self.cfg.enabled && ps.state == "printing" && !self.session_mesh_loaded
+    }
+
+    pub fn invalidate_session_mesh(&mut self) {
+        self.session_mesh = None;
+        self.session_mesh_loaded = false;
+    }
+
+    fn clear_session_cache(&mut self) {
+        self.session_source_path = None;
+        self.session_rel_path = None;
+        self.session_file_size = 0;
+        self.session_file_mtime = 0.0;
+        self.session_mesh = None;
+        self.session_mesh_loaded = false;
+    }
+
+    fn cache_session_file_meta(&mut self, ps: &PrintStateSnapshot) {
+        let Some(sd_path) = ps.sdcard_file_path.as_ref() else {
+            self.session_source_path = None;
+            self.session_rel_path = None;
+            self.session_file_size = 0;
+            self.session_file_mtime = 0.0;
+            return;
+        };
+        let real_root =
+            fs::canonicalize(&ps.sdcard_root).unwrap_or_else(|_| ps.sdcard_root.clone());
+        let real_file = fs::canonicalize(sd_path).unwrap_or_else(|_| sd_path.clone());
+        let rel_path = real_file
+            .strip_prefix(&real_root)
+            .unwrap_or(&real_file)
+            .to_string_lossy()
+            .replace('\\', "/");
+        match fs::metadata(&real_file) {
+            Ok(meta) => {
+                self.session_source_path = Some(sd_path.clone());
+                self.session_rel_path = Some(rel_path);
+                self.session_file_size = meta.len();
+                self.session_file_mtime = Self::file_mtime_secs(&meta);
+            }
+            Err(_) => {
+                self.session_source_path = None;
+                self.session_rel_path = None;
+                self.session_file_size = 0;
+                self.session_file_mtime = 0.0;
+            }
+        }
     }
 
     pub fn is_available(&self) -> bool {
@@ -12694,6 +12948,7 @@ impl HarkPlr {
     }
 
     pub fn read_journal(&self) -> Option<PlrJournal> {
+        self.flush_pending_writes();
         let bytes = fs::read(&self.cfg.state_path).ok()?;
         let val: Value = serde_json::from_slice(&bytes).ok()?;
         if val.get("version").and_then(Value::as_u64) != Some(1) {
@@ -12703,21 +12958,32 @@ impl HarkPlr {
     }
 
     pub fn write_journal(&self, journal: &PlrJournal) -> Result<(), String> {
+        if self.use_async_writer {
+            if let Some(ref writer) = self.async_writer {
+                writer.enqueue(PlrWorkerOp::Write {
+                    path: self.cfg.state_path.clone(),
+                    journal: journal.clone(),
+                });
+                return Ok(());
+            }
+        }
         let val = serde_json::to_value(journal).map_err(|e| e.to_string())?;
         write_json_atomic(&self.cfg.state_path, &val, false)
     }
 
     pub fn delete_journal(&mut self) {
+        if self.use_async_writer {
+            if let Some(ref writer) = self.async_writer {
+                writer.enqueue(PlrWorkerOp::Delete {
+                    path: self.cfg.state_path.clone(),
+                });
+                self.journal = None;
+                self.offered = false;
+                return;
+            }
+        }
         let _ = fs::remove_file(&self.cfg.state_path);
-        let tmp = self.cfg.state_path.with_file_name(format!(
-            "{}.tmp",
-            self.cfg
-                .state_path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("hark_plr.json")
-        ));
-        let _ = fs::remove_file(tmp);
+        let _ = fs::remove_file(plr_tmp_path(&self.cfg.state_path));
         self.journal = None;
         self.offered = false;
     }
@@ -12828,6 +13094,11 @@ impl HarkPlr {
             self.offered = false;
             if self.resuming {
                 self.resuming = false;
+                if self.session_rel_path.is_none()
+                    || self.session_source_path.as_ref() != ps.sdcard_file_path.as_ref()
+                {
+                    self.cache_session_file_meta(&ps);
+                }
             } else if prev.as_deref() != Some("paused") {
                 self.delete_journal();
                 self.session_counter += 1;
@@ -12840,6 +13111,8 @@ impl HarkPlr {
                 self.safe = None;
                 self.last_written_id = None;
                 self.max_z = 0.0;
+                self.clear_session_cache();
+                self.cache_session_file_meta(&ps);
             }
         }
 
@@ -12849,7 +13122,13 @@ impl HarkPlr {
         if was_active && ended_cleanly {
             self.delete_journal();
             self.session = None;
+            self.clear_session_cache();
             return Ok(());
+        }
+
+        if ps.state == "printing" && (!self.session_mesh_loaded || mesh.is_some()) {
+            self.session_mesh = mesh;
+            self.session_mesh_loaded = true;
         }
 
         if ps.state != "printing" || self.session.is_none() || !ps.sdcard_is_active {
@@ -12870,15 +13149,12 @@ impl HarkPlr {
         let Some(sd_path) = ps.sdcard_file_path.as_ref() else {
             return Ok(());
         };
-        let real_root = fs::canonicalize(&ps.sdcard_root).unwrap_or_else(|_| ps.sdcard_root.clone());
-        let real_file = fs::canonicalize(sd_path).unwrap_or_else(|_| sd_path.clone());
-        let rel_path = real_file
-            .strip_prefix(&real_root)
-            .unwrap_or(&real_file)
-            .to_string_lossy()
-            .replace('\\', "/");
-        let meta = fs::metadata(&real_file)
-            .map_err(|e| format!("stat {}: {e}", real_file.display()))?;
+        if self.session_rel_path.is_none() || self.session_source_path.as_ref() != Some(sd_path) {
+            self.cache_session_file_meta(&ps);
+        }
+        let Some(rel_path) = self.session_rel_path.clone() else {
+            return Err(format!("stat {}: missing file metadata", sd_path.display()));
+        };
 
         let mut heaters = BTreeMap::new();
         heaters.insert("extruder".into(), th.extruder_target);
@@ -12902,8 +13178,8 @@ impl HarkPlr {
             saved_at: host.wall_time(),
             file: PlrFileMeta {
                 path: rel_path,
-                size: meta.len(),
-                mtime: Self::file_mtime_secs(&meta),
+                size: self.session_file_size,
+                mtime: self.session_file_mtime,
                 position: safe.file_position,
                 extra: BTreeMap::new(),
             },
@@ -12919,7 +13195,7 @@ impl HarkPlr {
                 th.minimum_cruise_ratio,
                 th.square_corner_velocity,
             ],
-            mesh,
+            mesh: self.session_mesh.clone(),
             excluded: ps.excluded_objects,
             cfs_slot,
             z_tilt_adjustments,
@@ -16606,11 +16882,26 @@ pub struct K2CfsHarkSuite {
     pub flow_cal: HarkFlowCal,
     pub calib: HarkCalib,
     pub mesh_check: HarkMeshCheck,
+    pub cfs_status_revision: u64,
     last_safety_poll_time: Option<f64>,
     pending_optical_cache_clears: Vec<String>,
 }
 
 impl K2CfsHarkSuite {
+    fn is_cfs_state_command(cmd: &str) -> bool {
+        cmd.starts_with("CFS_")
+            || matches!(
+                cmd,
+                "T0" | "T1"
+                    | "T2"
+                    | "T3"
+                    | "PRINT_START_OVERRIDE"
+                    | "PRINT_MATERIAL_MISMATCH_PROMPT"
+                    | "CALIB_SET"
+                    | "PID_PROFILE"
+            )
+    }
+
     /// Load every K2 motor, CFS, slot/tool-map, and `hark_*` supervisor directly from `KlipperConfig`,
     /// defaulting all persistent JSON paths to `resolve_config_dir(cfg)` (`/mnt/UDISK/printer_data_mainline/config`).
     pub fn from_klipper_config(cfg: &crate::config::KlipperConfig) -> Result<Self, String> {
@@ -16625,7 +16916,8 @@ impl K2CfsHarkSuite {
         let pid_profiles = HarkPidProfiles::from_klipper_config(cfg, &config_dir)?;
         let cfs = K2Cfs::new(cfs_cfg);
         let chamber = HarkChamber::new(HarkChamberConfig::from_klipper_config(cfg)?);
-        let plr = HarkPlr::open(HarkPlrConfig::from_klipper_config(cfg, &config_dir)?);
+        let plr =
+            HarkPlr::open_with_async_writer(HarkPlrConfig::from_klipper_config(cfg, &config_dir)?, true);
         let safety_cfg = HarkSafetyConfig::from_klipper_config(cfg)?;
         if cfg.has_section("hark_safety") {
             motor_bus.monitor_fault_interval_ms =
@@ -16655,6 +16947,7 @@ impl K2CfsHarkSuite {
             flow_cal,
             calib,
             mesh_check,
+            cfs_status_revision: 0,
             last_safety_poll_time: None,
             pending_optical_cache_clears: Vec::new(),
         })
@@ -16672,6 +16965,10 @@ impl K2CfsHarkSuite {
         host: &mut dyn HostAdapter,
         transport: &mut dyn MotorBusTransport,
     ) -> Result<(), String> {
+        let cfs_fitted_before = self.cfs.fitted;
+        let cfs_status_before = self.cfs.status.clone();
+        let slots_rev_before = self.cfs_slots.revision;
+        let tm_before = self.cfs_slots.tool_map.clone();
         self.bed_power.on_ready(host);
         self.plr.on_ready(host);
         self.cfs_slots.on_ready_check_plr(self.plr.is_available());
@@ -16695,6 +16992,13 @@ impl K2CfsHarkSuite {
                     "No CFS found: printing from the rear spool holder (external spool). A CFS connected later is picked up while the printer is idle.",
                 );
             }
+        }
+        if self.cfs.fitted != cfs_fitted_before
+            || self.cfs_slots.revision != slots_rev_before
+            || self.cfs_slots.tool_map != tm_before
+            || self.cfs.status != cfs_status_before
+        {
+            self.cfs_status_revision = self.cfs_status_revision.wrapping_add(1);
         }
         self.motor_bus.sync_busd_monitor(transport);
         self.cfs
@@ -16745,7 +17049,20 @@ impl K2CfsHarkSuite {
 
         // 3. Tool-map auto-clear watcher
         let ps = host.print_state();
+        let tm_before = (
+            self.cfs_slots.revision,
+            self.cfs_slots.tool_map.len(),
+            self.cfs_slots.tool_map_used,
+        );
         self.cfs_slots.watch_tool_map(host, &ps);
+        if (
+            self.cfs_slots.revision,
+            self.cfs_slots.tool_map.len(),
+            self.cfs_slots.tool_map_used,
+        ) != tm_before
+        {
+            self.cfs_status_revision = self.cfs_status_revision.wrapping_add(1);
+        }
 
         // 4. CFS environment / early-runout / hub-wheel clog check
         let env_iv = if ps.state == "printing" && self.cfs.cfg.print_poll_interval > 0.0 {
@@ -16761,6 +17078,10 @@ impl K2CfsHarkSuite {
                 .map(|t| now_sec - t >= env_iv)
                 .unwrap_or(true)
         {
+            let cfs_fitted_before = self.cfs.fitted;
+            let cfs_status_before = self.cfs.status.clone();
+            let slots_rev_before = self.cfs_slots.revision;
+            let mut invalidated_any = false;
             self.cfs.last_env_poll_time = Some(now_sec);
             let _ = self.cfs.env_poll(
                 host,
@@ -16770,6 +17091,7 @@ impl K2CfsHarkSuite {
                 true,
             );
             for (slot, ev_reason) in self.cfs.take_pending_cal_invalidations() {
+                invalidated_any = true;
                 if !self.pending_optical_cache_clears.contains(&slot) {
                     self.pending_optical_cache_clears.push(slot.clone());
                 }
@@ -16782,6 +17104,13 @@ impl K2CfsHarkSuite {
                         "SmartPrime: invalidated slot {slot} calibration (CFS {ev_reason}); next print will recalibrate"
                     ));
                 }
+            }
+            if invalidated_any
+                || self.cfs.fitted != cfs_fitted_before
+                || self.cfs_slots.revision != slots_rev_before
+                || self.cfs.status != cfs_status_before
+            {
+                self.cfs_status_revision = self.cfs_status_revision.wrapping_add(1);
             }
         }
 
@@ -16821,7 +17150,7 @@ impl K2CfsHarkSuite {
         } else {
             (None, 0.0, None)
         };
-        let mesh = if self.plr.cfg.enabled {
+        let mesh = if self.plr.needs_session_mesh(&ps) {
             host.bed_mesh_state()
         } else {
             None
@@ -16851,7 +17180,18 @@ impl K2CfsHarkSuite {
         z_align_retract_dist: f64,
     ) -> Result<bool, String> {
         let gcmd = GcodeParams::parse_line(line);
-        match gcmd.command.as_str() {
+        let cfs_snap = Self::is_cfs_state_command(&gcmd.command).then(|| {
+            (
+                self.cfs.fitted,
+                self.cfs.status.clone(),
+                self.cfs_slots.revision,
+                self.cfs_slots.tool_map.clone(),
+                self.cfs_slots.tool_map_file.clone(),
+                self.cfs_slots.tool_map_used,
+            )
+        });
+        let res = (|| -> Result<bool, String> {
+            match gcmd.command.as_str() {
             // Section 1: Closed-loop motors
             "MOTOR_INIT" => self.motor_bus.cmd_motor_init(host, transport)?,
             "MOTOR_STALL_MODE" => self.motor_bus.cmd_motor_stall_mode(host, transport, &gcmd)?,
@@ -17090,7 +17430,20 @@ impl K2CfsHarkSuite {
             }
             _ => return Ok(false),
         }
-        Ok(true)
+            Ok(true)
+        })();
+        if let Some((fitted, status, rev, tm, tm_file, tm_used)) = cfs_snap {
+            if self.cfs.fitted != fitted
+                || self.cfs_slots.revision != rev
+                || self.cfs_slots.tool_map_used != tm_used
+                || self.cfs_slots.tool_map_file != tm_file
+                || self.cfs_slots.tool_map != tm
+                || self.cfs.status != status
+            {
+                self.cfs_status_revision = self.cfs_status_revision.wrapping_add(1);
+            }
+        }
+        res
     }
 
     /// Query a single Klippy printer object status owned by `k2_cfs_hark` in `O(1)` without
@@ -19057,6 +19410,7 @@ mod tests {
             flow_cal: HarkFlowCal::default(),
             calib: HarkCalib::new(),
             mesh_check: HarkMeshCheck::new(),
+            cfs_status_revision: 0,
             last_safety_poll_time: None,
             pending_optical_cache_clears: Vec::new(),
         };
@@ -19216,7 +19570,7 @@ mod tests {
         let mut suite = K2CfsHarkSuite::from_klipper_config(&klipper_cfg)
             .expect("K2CfsHarkSuite::from_klipper_config");
 
-        // Verify `[k2_motor_bus]` 10 wake pins + 11 RAM overrides (`x` Kp = 100)
+        // Verify `[k2_motor_bus]` 10 wake pins + 12 RAM overrides (symmetric `x`/`y` Kp = 250)
         assert_eq!(suite.motor_bus.cfg.wake_pins.len(), 10);
         let x_kp = suite
             .motor_bus
@@ -19225,7 +19579,15 @@ mod tests {
             .get("x")
             .and_then(|v| v.iter().find(|s| s.pid == 0x46))
             .expect("x_controller_pos_loop_pid_param_kp override");
-        assert_eq!(x_kp.target, 100.0);
+        assert_eq!(x_kp.target, 250.0);
+        let y_kp = suite
+            .motor_bus
+            .cfg
+            .param_overrides
+            .get("y")
+            .and_then(|v| v.iter().find(|s| s.pid == 0x46))
+            .expect("y_controller_pos_loop_pid_param_kp override");
+        assert_eq!(y_kp.target, 250.0);
         let total_overrides: usize = suite
             .motor_bus
             .cfg
@@ -19233,7 +19595,7 @@ mod tests {
             .values()
             .map(Vec::len)
             .sum();
-        assert_eq!(total_overrides, 11);
+        assert_eq!(total_overrides, 12);
 
         // Verify K2 Plus `[k2_cfs]` positions, timeouts, and `stall_retry_moves` (`Y340, X300`)
         assert!(suite.cfs.cfg.allow_actuation);
@@ -19927,6 +20289,7 @@ mod tests {
             flow_cal: HarkFlowCal::default(),
             calib: HarkCalib::new(),
             mesh_check: HarkMeshCheck::new(),
+            cfs_status_revision: 0,
             last_safety_poll_time: None,
             pending_optical_cache_clears: Vec::new(),
         };
@@ -20330,6 +20693,7 @@ mod tests {
             flow_cal: HarkFlowCal::default(),
             calib: HarkCalib::new(),
             mesh_check: HarkMeshCheck::new(),
+            cfs_status_revision: 0,
             last_safety_poll_time: None,
             pending_optical_cache_clears: Vec::new(),
         };
@@ -20471,6 +20835,7 @@ mod tests {
             flow_cal: HarkFlowCal::default(),
             calib: HarkCalib::new(),
             mesh_check: HarkMeshCheck::new(),
+            cfs_status_revision: 0,
             last_safety_poll_time: None,
             pending_optical_cache_clears: Vec::new(),
         };
@@ -20543,5 +20908,320 @@ mod tests {
             .gcodes
             .iter()
             .any(|g| g == "SDCARD_PRINT_FILE FILENAME=\"cableguide_PLA.gcode\""));
+    }
+
+    #[test]
+    fn test_plr_async_writer_session_mesh_cache_and_cfs_revision() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct MeshCountingHost {
+            inner: MockHost,
+            mesh_calls: AtomicUsize,
+            mesh: Option<Value>,
+        }
+
+        impl HostAdapter for MeshCountingHost {
+            fn monotonic(&self) -> f64 {
+                self.inner.monotonic()
+            }
+            fn wall_time(&self) -> f64 {
+                self.inner.wall_time()
+            }
+            fn pause(&mut self, seconds: f64) {
+                self.inner.pause(seconds);
+            }
+            fn respond_info(&mut self, msg: &str) {
+                self.inner.respond_info(msg);
+            }
+            fn respond_raw(&mut self, msg: &str) {
+                self.inner.respond_raw(msg);
+            }
+            fn run_gcode(&mut self, script: &str) -> Result<(), String> {
+                self.inner.run_gcode(script)
+            }
+            fn set_toolhead_z_position(&mut self, new_z: f64) {
+                self.inner.set_toolhead_z_position(new_z);
+            }
+            fn print_state(&self) -> PrintStateSnapshot {
+                self.inner.print_state()
+            }
+            fn toolhead_state(&self) -> ToolheadSnapshot {
+                self.inner.toolhead_state()
+            }
+            fn fan_state(&self, name: &str) -> Option<FanReading> {
+                self.inner.fan_state(name)
+            }
+            fn set_chamber_heater(&mut self, target: f64, max_power: f64) {
+                self.inner.set_chamber_heater(target, max_power);
+            }
+            fn bed_mesh_state(&self) -> Option<Value> {
+                self.mesh_calls.fetch_add(1, Ordering::Relaxed);
+                self.mesh.clone()
+            }
+            fn z_frame_state(&self) -> (Option<PlrZFrame>, f64, Option<Vec<f64>>) {
+                self.inner.z_frame_state()
+            }
+        }
+
+        let dir = TempTestDir::new("plr_async_rt");
+        let gcodes_dir = dir.path.join("gcodes");
+        fs::create_dir_all(&gcodes_dir).unwrap();
+        let gcode_file = gcodes_dir.join("async_part.gcode");
+        fs::write(&gcode_file, b"G28\nG1 X10 Y10 Z1.0 E1.0\nG1 X20 Y20 Z2.0 E2.0\n").unwrap();
+
+        let mut plr_cfg = HarkPlrConfig::default();
+        plr_cfg.state_path = dir.path.join("hark_plr.json");
+        plr_cfg.candidate_interval = 0.25;
+        plr_cfg.checkpoint_interval = 0.25;
+        plr_cfg.mature_margin = 0.0;
+
+        let mut cfs_cfg = K2CfsConfig::default();
+        cfs_cfg.stats_path = dir.path.join("cfs_stats.json");
+        cfs_cfg.env_poll_interval = 60.0;
+        let mut cfs = K2Cfs::new(cfs_cfg);
+        cfs.set_fitted(true);
+
+        let mut suite = K2CfsHarkSuite {
+            motor_bus: K2MotorBus::new(K2MotorBusConfig::default()),
+            cfs_slots: HarkCfsSlots::open(dir.path.join("slots.json"), dir.path.join("cr")),
+            pid_profiles: HarkPidProfiles::open(dir.path.join("pids.json"), BTreeMap::new()),
+            cfs,
+            chamber: HarkChamber::new(HarkChamberConfig::default()),
+            plr: HarkPlr::open_with_async_writer(plr_cfg.clone(), true),
+            safety: HarkSafety::new(HarkSafetyConfig::default()),
+            fan_feedback: FanFeedback::new(1).unwrap(),
+            fans: HarkFans::open(dir.path.join("fans.json")),
+            bed_power: HarkBedPower::open(dir.path.join("bed.json"), "auto"),
+            maintenance: HarkMaintenance::open(dir.path.join("maint.json")),
+            flow_cal: HarkFlowCal::default(),
+            calib: HarkCalib::new(),
+            mesh_check: HarkMeshCheck::new(),
+            cfs_status_revision: 0,
+            last_safety_poll_time: None,
+            pending_optical_cache_clears: Vec::new(),
+        };
+        let mut tr = MockTransport::new();
+        let mut host = MeshCountingHost {
+            inner: MockHost::new(),
+            mesh_calls: AtomicUsize::new(0),
+            mesh: Some(json!({"name": "default", "params": {}, "matrix": [[0.0]]})),
+        };
+        host.inner.ps.sdcard_root = gcodes_dir;
+        host.inner.ps.sdcard_file_path = Some(gcode_file);
+        host.inner.ps.sdcard_is_active = true;
+        host.inner.ps.state = "printing".into();
+        host.inner.ps.next_file_position = 24;
+        host.inner.th.gcode_position = [10.0, 10.0, 1.0, 1.0];
+        host.inner.th.estimated_print_time = 100.0;
+        suite.cfs.last_env_poll_time = Some(0.0);
+
+        // First printing tick fetches bed mesh once and records initial session metadata.
+        suite.tick(0.5, &mut host, &mut tr);
+        assert_eq!(host.mesh_calls.load(Ordering::Relaxed), 1);
+
+        // Write two checkpoints via async worker without calling bed_mesh_state() again.
+        suite.on_sdcard_line(&host, "G1 X10 Y10 Z1.0 E1.0");
+        let rev_after_start = suite.cfs_status_revision;
+        host.pause(0.5);
+        suite.tick(1.0, &mut host, &mut tr);
+        host.pause(0.5);
+        suite.on_sdcard_line(&host, "G1 X20 Y20 Z2.0 E2.0");
+        host.pause(0.5);
+        suite.tick(2.0, &mut host, &mut tr);
+        assert_eq!(
+            host.mesh_calls.load(Ordering::Relaxed),
+            1,
+            "steady-state printing ticks must not re-query bed_mesh_state()"
+        );
+        assert_eq!(
+            suite.cfs_status_revision, rev_after_start,
+            "unchanged CFS/slot state must not bump cfs_status_revision"
+        );
+        suite.plr.flush_pending_writes();
+        assert!(plr_cfg.state_path.exists());
+        let saved_val: Value =
+            serde_json::from_slice(&fs::read(&plr_cfg.state_path).unwrap()).unwrap();
+        assert_eq!(saved_val["file"]["path"], json!("async_part.gcode"));
+        assert_eq!(saved_val["mesh"]["name"], json!("default"));
+
+        // Invalidating session mesh triggers exactly one refresh on the next tick.
+        suite.plr.invalidate_session_mesh();
+        host.pause(0.5);
+        suite.tick(2.5, &mut host, &mut tr);
+        assert_eq!(host.mesh_calls.load(Ordering::Relaxed), 2);
+
+        // Explicit CFS slot edit bumps cfs_status_revision.
+        suite
+            .dispatch_gcode(
+                &mut host,
+                &mut tr,
+                "CFS_SLOT_SET SLOT=A NAME=\"PLA Test\" TYPE=PLA COLOR=112233",
+                None,
+                &[],
+                10.0,
+            )
+            .unwrap();
+        assert!(suite.cfs_status_revision > rev_after_start);
+
+        // Clean completion asynchronously deletes both journal and `.tmp` file.
+        let tmp_path = plr_tmp_path(&plr_cfg.state_path);
+        fs::write(&tmp_path, b"stale").unwrap();
+        host.inner.ps.state = "complete".into();
+        suite.tick(3.0, &mut host, &mut tr);
+        suite.plr.flush_pending_writes();
+        assert!(!plr_cfg.state_path.exists());
+        assert!(!tmp_path.exists());
+    }
+
+    #[test]
+    fn test_hark_chamber_heating_gain_watchdog() {
+        let cfg_src = crate::config::KlipperConfig::parse_str(
+            "[hark_chamber]\nenable: True\nheating_gain_time: 120\nheating_gain: 1.5\n",
+            None,
+        )
+        .unwrap();
+        let cfg = HarkChamberConfig::from_klipper_config(&cfg_src).unwrap();
+        assert_eq!(cfg.heating_gain_time, 120.0);
+        assert_eq!(cfg.heating_gain, 1.5);
+
+        let bad_src = crate::config::KlipperConfig::parse_str(
+            "[hark_chamber]\nheating_gain: 0.0\n",
+            None,
+        )
+        .unwrap();
+        assert!(HarkChamberConfig::from_klipper_config(&bad_src).is_err());
+
+        let mut host = MockHost::new();
+        host.th.bed_target = 0.0;
+        host.th.chamber_temp = 25.0;
+        host.th.chamber_power = 1.0;
+        host.th.chamber_full_power = 1.0;
+        host.fans.insert(
+            "heater_fan ptc_fan".into(),
+            FanReading {
+                speed: 1.0,
+                rpm: Some(4200.0),
+            },
+        );
+
+        let mut ch = HarkChamber::new(cfg);
+        ch.cmd_chamber_heat(
+            &mut host,
+            &GcodeParams::parse_line("CHAMBER_HEAT TARGET=55"),
+        )
+        .unwrap();
+
+        // Held for bed resets gain watchdog.
+        host.th.bed_target = 100.0;
+        host.th.bed_temp = 60.0;
+        ch.supervise(&mut host);
+        host.pause(200.0);
+        ch.supervise(&mut host);
+        assert!(ch.fault.is_none());
+
+        // Bed ready + steady gain resets window without tripping.
+        host.th.bed_temp = 100.0;
+        ch.supervise(&mut host);
+        host.pause(100.0);
+        host.th.chamber_temp = 26.6;
+        ch.supervise(&mut host);
+        host.pause(100.0);
+        assert!(ch.fault.is_none());
+
+        // Stuck-cold thermistor at 26.6 C for >= 120 s trips watchdog.
+        host.pause(25.0);
+        ch.supervise(&mut host);
+        assert_eq!(ch.applied, 0.0);
+        let fault = ch.fault.as_deref().unwrap_or("");
+        assert!(fault.contains("failed to gain 1.5C"), "unexpected fault: {fault}");
+
+        // Already at target does not trip.
+        let mut ch2 = HarkChamber::new(HarkChamberConfig {
+            enable: true,
+            heating_gain_time: 10.0,
+            heating_gain: 1.0,
+            ..Default::default()
+        });
+        ch2.cmd_chamber_heat(
+            &mut host,
+            &GcodeParams::parse_line("CHAMBER_HEAT TARGET=55"),
+        )
+        .unwrap();
+        host.th.chamber_temp = 54.5;
+        ch2.supervise(&mut host);
+        host.pause(30.0);
+        ch2.supervise(&mut host);
+        assert!(ch2.fault.is_none());
+
+        // Disabled (`heating_gain_time = 0.0`) never trips.
+        let mut ch3 = HarkChamber::new(HarkChamberConfig {
+            enable: true,
+            heating_gain_time: 0.0,
+            heating_gain: 1.0,
+            ..Default::default()
+        });
+        host.th.chamber_temp = 25.0;
+        ch3.cmd_chamber_heat(
+            &mut host,
+            &GcodeParams::parse_line("CHAMBER_HEAT TARGET=55"),
+        )
+        .unwrap();
+        ch3.supervise(&mut host);
+        host.pause(1000.0);
+        ch3.supervise(&mut host);
+        assert!(ch3.fault.is_none());
+    }
+
+    #[test]
+    fn test_wait_e_calibration_reply_rejects_unsafe_tx() {
+        struct CountingEBridgeTransport {
+            calls: usize,
+        }
+
+        impl MotorBusTransport for CountingEBridgeTransport {
+            fn rs485_xfer(
+                &mut self,
+                _addr: u8,
+                _payload: &[u8],
+                _read_len: usize,
+                _timeout_ms: u64,
+                _mode: CheckMode,
+                _retry: Option<bool>,
+            ) -> Result<BusXferOutcome, String> {
+                Ok(BusXferOutcome::default())
+            }
+            fn has_e_bridge(&self) -> bool {
+                true
+            }
+            fn e_transparent_send(&mut self, _write: &[u8], _timeout_ms: u32) -> Result<Vec<u8>, String> {
+                self.calls += 1;
+                Ok(Vec::new())
+            }
+        }
+
+        let mut host = MockHost::new();
+        let mut bus = K2MotorBus::new(K2MotorBusConfig::default());
+        let mut tr = CountingEBridgeTransport { calls: 0 };
+
+        // Forbidden opcode 0x07 (flash parameter access)
+        let err_07 = bus
+            .wait_e_calibration_reply(&mut host, &mut tr, &[0x00, 0x07, 0x01, 0x00], 0x07, 0.1, false)
+            .unwrap_err();
+        assert!(err_07.contains("0x07"), "unexpected error: {err_07}");
+        assert_eq!(tr.calls, 0);
+
+        // Forbidden RAM write param 0x5E (FAL enable)
+        let err_5e = bus
+            .wait_e_calibration_reply(
+                &mut host,
+                &mut tr,
+                &[0x00, FUNC_SYS_PARAM, SYS_PARAM_WRITE, 0x5E, 0x01],
+                FUNC_SYS_PARAM,
+                0.1,
+                false,
+            )
+            .unwrap_err();
+        assert!(err_5e.contains("0x5e"), "unexpected error: {err_5e}");
+        assert_eq!(tr.calls, 0);
     }
 }

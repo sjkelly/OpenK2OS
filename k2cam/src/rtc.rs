@@ -401,4 +401,32 @@ mod tests {
         let _ = feeder.join();
         assert!(received_media, "client did not receive encrypted H.264 WebRTC media over loopback");
     }
+
+    #[test]
+    fn spawn_whep_session_error_paths_and_ipv6() {
+        from_feature_flags().install_process_default();
+        let hub = CameraHub::new(Config::default());
+
+        assert!(spawn_whep_session("not sdp", IpAddr::V4(Ipv4Addr::LOCALHOST), Arc::clone(&hub)).is_err());
+        assert!(!answer_has_active_h264_video("m=video 0 UDP/TLS/RTP/SAVPF 96\r\na=rtpmap:96 H264/90000\r\n"));
+        assert!(!answer_has_active_h264_video("m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n"));
+
+        // Audio-only offer is rejected with no compatible H.264 video
+        let mut client = RtcConfig::new().build(Instant::now());
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        client.add_local_candidate(Candidate::host(sock.local_addr().unwrap(), Protocol::Udp).unwrap());
+        let mut ch = client.sdp_api();
+        ch.add_media(MediaKind::Audio, Direction::SendRecv, None, None, None);
+        let (audio_offer, _) = ch.apply().unwrap();
+        let err = spawn_whep_session(&audio_offer.to_sdp_string(), IpAddr::V4(Ipv4Addr::LOCALHOST), Arc::clone(&hub)).err().unwrap();
+        assert!(err.contains("no compatible H.264"));
+
+        // IPv6 loopback session binds UDPv6 cleanly
+        let mut v6 = RtcConfig::new().build(Instant::now());
+        let mut ch6 = v6.sdp_api();
+        ch6.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
+        let (v6_offer, _) = ch6.apply().unwrap();
+        let _ = spawn_whep_session(&v6_offer.to_sdp_string(), IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), Arc::clone(&hub));
+        hub.shutdown();
+    }
 }

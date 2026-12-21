@@ -219,4 +219,71 @@ mod tests {
         assert_eq!((cfg.width, cfg.height), (1280, 720));
         assert_eq!(cfg.fps, 15);
     }
+
+    #[test]
+    fn apply_cfg_text_all_keys_and_parse_size_edges() {
+        assert_eq!(parse_size("640x360"), Some((640, 360)));
+        assert_eq!(parse_size(" 800x600 "), Some((800, 600)));
+        assert_eq!(parse_size("1280"), None);
+        assert_eq!(parse_size("axb"), None);
+        assert_eq!(parse_size("1280xb"), None);
+        assert_eq!(parse_size("100x100"), None);
+
+        let mut cfg = Config::default();
+        cfg.apply_cfg_text(
+            "no_colon_line\n\
+             device: /dev/video9\n\
+             device:   \n\
+             listen: 0.0.0.0:9090\n\
+             listen: \n\
+             fps: 1\n\
+             max_streams: 99\n\
+             idle_timeout: 42\n\
+             idle_timeout: bad\n",
+        );
+        assert_eq!(cfg.device, "/dev/video9");
+        assert_eq!(cfg.listen, "0.0.0.0:9090");
+        assert_eq!(cfg.fps, 5);
+        assert_eq!(cfg.max_viewers, 4);
+        assert_eq!(cfg.idle_timeout_secs, 42);
+    }
+
+    #[test]
+    fn from_args_loads_config_file_overrides_and_errors() {
+        let path = std::env::temp_dir().join(format!("k2cam_cfg_{}.cfg", std::process::id()));
+        fs::write(&path, "device: /dev/video2\nlisten: 127.0.0.1:9999\nsize: 640x480\nfps: 10\n").unwrap();
+        let p = path.to_str().unwrap();
+
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+        let cfg = Config::from_args(&s(&[
+            "k2cam", "--config", p, "--device", "/dev/video5", "--listen", "127.0.0.1:7777",
+            "--size", "1920x1080", "--fps", "25", "--max-viewers", "3", "--idle-timeout", "120",
+        ])).unwrap();
+        let _ = fs::remove_file(&path);
+        assert_eq!(cfg.device, "/dev/video5");
+        assert_eq!(cfg.listen, "127.0.0.1:7777");
+        assert_eq!((cfg.width, cfg.height), (1920, 1080));
+        assert_eq!(cfg.fps, 25);
+        assert_eq!(cfg.max_viewers, 3);
+        assert_eq!(cfg.idle_timeout_secs, 120);
+
+        for bad in [
+            s(&["k2cam", "--config"]),
+            s(&["k2cam", "--device"]),
+            s(&["k2cam", "--listen"]),
+            s(&["k2cam", "--size"]),
+            s(&["k2cam", "--size", "100x100"]),
+            s(&["k2cam", "--fps"]),
+            s(&["k2cam", "--fps", "x"]),
+            s(&["k2cam", "--max-viewers"]),
+            s(&["k2cam", "--max-viewers", "x"]),
+            s(&["k2cam", "--idle-timeout"]),
+            s(&["k2cam", "--idle-timeout", "x"]),
+            s(&["k2cam", "--help"]),
+            s(&["k2cam", "-h"]),
+            s(&["k2cam", "--unknown"]),
+        ] {
+            assert!(Config::from_args(&bad).is_err(), "expected error for {bad:?}");
+        }
+    }
 }

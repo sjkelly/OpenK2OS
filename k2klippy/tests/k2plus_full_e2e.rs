@@ -2634,10 +2634,11 @@ fn k2plus_homing_override_error_unwind_restores_rs485_and_mcu_shutdown_propagate
         json!({"response_template": {"method": "gcode_out"}}),
     );
 
-    // 1. Confirm baseline Motor X (`0x81`) `Kp` (`0x46` / `ID=70`) == `100.0` after startup wake.
+    // 1. Confirm baseline symmetric CoreXY `Kp` (`0x46` / `ID=70`) == `250.0` after startup wake.
     {
         let m = mock_busd.motors.lock().unwrap();
-        assert_eq!(m[&0x81].params[&0x46], 100.0);
+        assert_eq!(m[&0x81].params[&0x46], 250.0);
+        assert_eq!(m[&0x82].params[&0x46], 250.0);
         assert_eq!(m[&0x81].stall_mode, 2);
         assert_eq!(m[&0x82].stall_mode, 2);
     }
@@ -2655,13 +2656,13 @@ fn k2plus_homing_override_error_unwind_restores_rs485_and_mcu_shutdown_propagate
         "expected G28 X Y to fail on injected firmware shutdown: {g28_resp}"
     );
 
-    // 3. Verify `[homing_override]` unwind restored RS485 Motor X `Kp` -> `100.0`,
+    // 3. Verify `[homing_override]` unwind restored RS485 Motor X `Kp` -> `250.0`,
     //    sent `000c0b` clear-stall to BOTH X (`0x81`) & Y (`0x82`), and disarmed `stall_mode` -> `2`!
     {
         let m = mock_busd.motors.lock().unwrap();
         assert!(
-            (m[&0x81].params[&0x46] - 100.0).abs() < 1e-3,
-            "Motor X Kp must be restored to 100.0 on homing error, got {}",
+            (m[&0x81].params[&0x46] - 250.0).abs() < 1e-3,
+            "Motor X Kp must be restored to 250.0 on homing error, got {}",
             m[&0x81].params[&0x46]
         );
         assert_eq!(
@@ -2751,7 +2752,7 @@ fn k2plus_live_two_pass_g28_xy_z_align_prtouch_home_z_and_probe_accuracy() {
     // Keep real K2 Plus `[stepper_x]` (`position_endstop=352.5 == position_max`, `homing_retract_dist=10`),
     // `[stepper_y]` (`position_endstop=-6.2 == position_min`, `homing_retract_dist=10`),
     // `[k2_z_align]` (`position_endstop=349.5`, `retract_dist=10`), and `[prtouch_mainline]`
-    // (`home_samples=1`, `probe_arm_below_z=0.45`, `probe_minimum_z=-0.60`), trimming only settle
+    // (`home_samples=3`, `probe_arm_below_z=0.45`, `probe_minimum_z=-0.60`), trimming only settle
     // sleeps + dead-sample warmup so full multi-pass E2E completes in ~2s!
     fs::write(
         cfg_dir.join("printer-overrides.cfg"),
@@ -2884,7 +2885,7 @@ fn k2plus_live_two_pass_g28_xy_z_align_prtouch_home_z_and_probe_accuracy() {
     }
     {
         let m = mock_busd.motors.lock().unwrap();
-        assert!((m[&0x81].params[&0x46] - 100.0).abs() < 1e-3);
+        assert!((m[&0x81].params[&0x46] - 250.0).abs() < 1e-3);
         assert_eq!(m[&0x81].stall_mode, 2);
         assert_eq!(m[&0x82].stall_mode, 2);
     }
@@ -2936,8 +2937,8 @@ fn k2plus_live_two_pass_g28_xy_z_align_prtouch_home_z_and_probe_accuracy() {
     );
 
     // 4. `HIGH-G3`: Move near bed, run `G1 Z5 F600` + `M400` (`wait_moves`), and invoke
-    //    `PRTOUCH_HOME_Z PROBE_SPEED=1 LIFT_SPEED=15` — verifying `[prtouch_mainline] home_samples: 1`
-    //    from `mainline_stage2_k2plus.cfg` (`tap 1/1`, NOT struct default `3`) and `PROBE_SPEED`/`LIFT_SPEED`!
+    //    `PRTOUCH_HOME_Z PROBE_SPEED=1 LIFT_SPEED=15` — verifying `[prtouch_mainline] home_samples: 3`
+    //    from `mainline_stage2_k2plus.cfg` (`tap 3/3`) and `PROBE_SPEED`/`LIFT_SPEED`!
     let (prt_resp, prt_msgs) = client.call(
         "gcode/script",
         json!({
@@ -2958,8 +2959,8 @@ fn k2plus_live_two_pass_g28_xy_z_align_prtouch_home_z_and_probe_accuracy() {
         prt_msgs.iter().any(|m| m["params"]["response"]
             .as_str()
             .unwrap_or("")
-            .contains("PRTouch tap 1/1:")),
-        "expected PRTouch tap 1/1 (from mainline_stage2_k2plus.cfg home_samples: 1), got {prt_msgs:?}"
+            .contains("PRTouch tap 3/3:")),
+        "expected PRTouch tap 3/3 (from mainline_stage2_k2plus.cfg home_samples: 3), got {prt_msgs:?}"
     );
     let (prt_q, _) = client.call(
         "objects/query",
@@ -3587,7 +3588,8 @@ fn wave5_large_gcode_bounded_streaming_and_smart_warm_z_homing() {
              lift_speed: 50\n\
              home_settle_time: 0.01\n\
              probe_settle_time: 0.01\n\
-             pres_release_timeout: 0.01\n",
+             pres_release_timeout: 0.01\n\
+             home_samples: 1\n",
             mcu_sock.display(),
             nozzle_sock.display(),
             gcodes_dir.display(),
@@ -4328,7 +4330,12 @@ fn k2plus_foc_servo_autotune_synced_pa_time_offset_and_fault_rollback() {
          \n\
          [k2_motor_bus]\n\
          bus_socket: {}\n\
-         wake_delay: 0.02\n",
+         wake_delay: 0.02\n\
+         x_controller_pos_loop_pid_param_kp: 100\n\
+         y_controller_pos_loop_pid_param_kp: 300\n\
+         \n\
+         [extruder]\n\
+         time_offset: 0.0\n",
         mcu_sock.display(),
         nozzle_sock.display(),
         gcodes_dir.display(),

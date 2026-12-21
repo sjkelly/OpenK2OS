@@ -449,4 +449,365 @@ mod tests {
         assert!(out[1] > 0.0); // ry=-256 * (-scale) > 0
         assert!(out[2] > 0.0); // rx=256 * scale > 0
     }
+
+    #[test]
+    fn test_ffi_abi_and_unzip_wrappers() {
+        assert_eq!(k2prtouch_abi_version(), 1);
+        let mut out = [0i64; 4];
+        unsafe {
+            assert_eq!(k2prtouch_unzip_data(core::ptr::null(), 0, 1, out.as_mut_ptr(), out.len()), 0);
+            assert_eq!(k2prtouch_unzip_data(core::ptr::null(), 4, 1, out.as_mut_ptr(), out.len()), 0);
+            let blob: [u8; 4] = [2, 0x00, 0x03, 0x04];
+            assert_eq!(k2prtouch_unzip_data(blob.as_ptr(), blob.len(), 1, out.as_mut_ptr(), 4), 2);
+            assert_eq!(&out[..2], &[3, 7]);
+            assert_eq!(k2prtouch_unzip_data(blob.as_ptr(), blob.len(), 1, core::ptr::null_mut(), 0), -3);
+            assert_eq!(k2prtouch_unzip_data(blob.as_ptr(), 1, 1, out.as_mut_ptr(), 4), -1);
+            let trunc: [u8; 3] = [1, 0x03, 0x01];
+            assert_eq!(k2prtouch_unzip_data(trunc.as_ptr(), trunc.len(), 1, out.as_mut_ptr(), 4), -2);
+        }
+        // Direct zip capacity error (-3)
+        let mut small = [0i64; 1];
+        assert_eq!(zip::unzip_data_slice(&[2, 0x00, 0x01, 0x02], true, &mut small), -3);
+    }
+
+    #[test]
+    fn test_filter_edge_cases_and_ffi() {
+        // Triplet min with n < 3 and all tie/min branches (s0, s1, s2)
+        let mut d0 = [];
+        filter::apply_triplet_min(&[], &mut d0);
+        let mut d1 = [0.0; 1];
+        filter::apply_triplet_min(&[-3.0], &mut d1);
+        assert_eq!(d1, [-3.0]);
+        let mut d2 = [0.0; 2];
+        filter::apply_triplet_min(&[2.0, -4.0], &mut d2);
+        assert_eq!(d2, [2.0, -4.0]);
+
+        let mut d5 = [0.0; 5];
+        filter::apply_triplet_min(&[10.0, 5.0, 1.0, 2.0, 3.0], &mut d5);
+        assert_eq!(d5, [1.0, 1.0, 1.0, 2.0, 3.0]);
+
+        // Empty high-pass and low-pass
+        filter::apply_high_pass_in_place(&mut [], 2.0, 80.0);
+        filter::apply_low_pass_in_place(&mut [], 0.5);
+
+        let mut out_vals = [0.0f64; 400];
+        let mut out_len = 99usize;
+        let mut flat_tmp = [0.0f64; 1200];
+        let mut tmp_lens = [99usize; 4];
+
+        unsafe {
+            // Null / range guards for cal_offset and cal_filter
+            assert_eq!(
+                k2prtouch_cal_offset(
+                    1, core::ptr::null(), 0, core::ptr::null(), 0.5, 10,
+                    out_vals.as_mut_ptr(), out_vals.len(), &mut out_len,
+                    flat_tmp.as_mut_ptr(), flat_tmp.len(), tmp_lens.as_mut_ptr(),
+                ),
+                -1
+            );
+            let lens5 = [1usize; 5];
+            assert_eq!(
+                k2prtouch_cal_offset(
+                    5, core::ptr::null(), 0, lens5.as_ptr(), 0.5, 10,
+                    out_vals.as_mut_ptr(), out_vals.len(), &mut out_len,
+                    flat_tmp.as_mut_ptr(), flat_tmp.len(), tmp_lens.as_mut_ptr(),
+                ),
+                -1
+            );
+            assert_eq!(
+                k2prtouch_cal_offset(
+                    0, core::ptr::null(), 0, core::ptr::null(), 0.5, 10,
+                    out_vals.as_mut_ptr(), out_vals.len(), core::ptr::null_mut(),
+                    flat_tmp.as_mut_ptr(), flat_tmp.len(), tmp_lens.as_mut_ptr(),
+                ),
+                -1
+            );
+            assert_eq!(
+                k2prtouch_cal_filter(
+                    1, core::ptr::null(), 0, core::ptr::null(), 2.0, 0.5, 10,
+                    out_vals.as_mut_ptr(), out_vals.len(), &mut out_len,
+                    flat_tmp.as_mut_ptr(), flat_tmp.len(), tmp_lens.as_mut_ptr(),
+                ),
+                -1
+            );
+            assert_eq!(
+                k2prtouch_cal_filter(
+                    5, core::ptr::null(), 0, lens5.as_ptr(), 2.0, 0.5, 10,
+                    out_vals.as_mut_ptr(), out_vals.len(), &mut out_len,
+                    flat_tmp.as_mut_ptr(), flat_tmp.len(), tmp_lens.as_mut_ptr(),
+                ),
+                -1
+            );
+
+            // s_count == 0 succeeds with zero lengths
+            assert_eq!(
+                k2prtouch_cal_offset(
+                    0, core::ptr::null(), 0, core::ptr::null(), 0.5, 10,
+                    out_vals.as_mut_ptr(), out_vals.len(), &mut out_len,
+                    flat_tmp.as_mut_ptr(), flat_tmp.len(), tmp_lens.as_mut_ptr(),
+                ),
+                0
+            );
+            assert_eq!(out_len, 0);
+            assert_eq!(tmp_lens, [0, 0, 0, 0]);
+
+            // hft_hz == 0.0 -> -2
+            let one_in = [1.0, 2.0, 3.0, 4.0];
+            let one_len = [4usize];
+            assert_eq!(
+                k2prtouch_cal_filter(
+                    1, one_in.as_ptr(), one_in.len(), one_len.as_ptr(), 0.0, 0.5, 4,
+                    out_vals.as_mut_ptr(), out_vals.len(), &mut out_len,
+                    flat_tmp.as_mut_ptr(), flat_tmp.len(), tmp_lens.as_mut_ptr(),
+                ),
+                -2
+            );
+
+            // s_count == 1 with cal_filter (exercises 1-channel fast path + HP + LP)
+            assert_eq!(
+                k2prtouch_cal_filter(
+                    1, one_in.as_ptr(), one_in.len(), one_len.as_ptr(), 2.0, 0.5, 3,
+                    out_vals.as_mut_ptr(), out_vals.len(), &mut out_len,
+                    flat_tmp.as_mut_ptr(), flat_tmp.len(), tmp_lens.as_mut_ptr(),
+                ),
+                0
+            );
+            assert_eq!(out_len, 3);
+            assert_eq!(tmp_lens, [3, 0, 0, 0]);
+
+            // s_count == 2 with cal_offset (exercises generic `_ =>` path)
+            let two_in = [-1.0, 2.0, -3.0, 4.0, -2.0, 5.0, -1.0, 3.0];
+            let two_lens = [4usize, 4usize];
+            assert_eq!(
+                k2prtouch_cal_offset(
+                    2, two_in.as_ptr(), two_in.len(), two_lens.as_ptr(), 0.5, 2,
+                    out_vals.as_mut_ptr(), out_vals.len(), &mut out_len,
+                    flat_tmp.as_mut_ptr(), flat_tmp.len(), tmp_lens.as_mut_ptr(),
+                ),
+                0
+            );
+            assert_eq!(out_len, 2);
+            assert_eq!(tmp_lens, [2, 2, 0, 0]);
+
+            // s_count == 4 with equal lengths (4-channel fast path)
+            let four_in = [1.0f64; 16];
+            let four_lens = [4usize; 4];
+            assert_eq!(
+                k2prtouch_cal_offset(
+                    4, four_in.as_ptr(), four_in.len(), four_lens.as_ptr(), 0.5, 3,
+                    out_vals.as_mut_ptr(), out_vals.len(), &mut out_len,
+                    flat_tmp.as_mut_ptr(), flat_tmp.len(), tmp_lens.as_mut_ptr(),
+                ),
+                0
+            );
+            assert_eq!(out_len, 3);
+            assert_eq!(tmp_lens, [3, 3, 3, 3]);
+            assert!((out_vals[0] - 4.0).abs() < 1e-9);
+
+            // ch_slices[0] empty with non-empty ch_slices[1] (untrimmed/un-abs'd branch)
+            let ch0_empty_in = [-10.0, -20.0, -30.0];
+            let ch0_empty_lens = [0usize, 3usize];
+            assert_eq!(
+                k2prtouch_cal_offset(
+                    2, ch0_empty_in.as_ptr(), ch0_empty_in.len(), ch0_empty_lens.as_ptr(), 1.0, 1,
+                    out_vals.as_mut_ptr(), out_vals.len(), &mut out_len,
+                    flat_tmp.as_mut_ptr(), flat_tmp.len(), tmp_lens.as_mut_ptr(),
+                ),
+                0
+            );
+            assert_eq!(out_len, 0);
+            assert_eq!(tmp_lens, [0, 3, 0, 0]);
+            assert_eq!(&flat_tmp[..3], &[-10.0, -20.0, -30.0]);
+
+            // Heap path (max_len > 256) + uneven lengths (!all_cover branch)
+            let big_in = alloc::vec![2.0f64; 450];
+            let big_lens = [270usize, 180usize];
+            assert_eq!(
+                k2prtouch_cal_filter(
+                    2, big_in.as_ptr(), big_in.len(), big_lens.as_ptr(), 1.0, 0.25, 270,
+                    out_vals.as_mut_ptr(), out_vals.len(), &mut out_len,
+                    flat_tmp.as_mut_ptr(), flat_tmp.len(), tmp_lens.as_mut_ptr(),
+                ),
+                0
+            );
+            assert_eq!(out_len, 270);
+            assert_eq!(tmp_lens, [270, 180, 0, 0]);
+        }
+
+        // Direct validation errors in apply_filter_chain
+        assert_eq!(
+            filter::apply_filter_chain(
+                5, &[], &[0; 5], None, 0.5, 1, &mut out_vals, &mut out_len, &mut flat_tmp, &mut tmp_lens,
+            ),
+            -1
+        );
+        assert_eq!(
+            filter::apply_filter_chain(
+                2, &[], &[usize::MAX, 1], None, 0.5, 1, &mut out_vals, &mut out_len, &mut flat_tmp, &mut tmp_lens,
+            ),
+            -1
+        );
+        assert_eq!(
+            filter::apply_filter_chain(
+                2, &[1.0, 2.0], &[2, 2], None, 0.5, 1, &mut out_vals, &mut out_len, &mut flat_tmp, &mut tmp_lens,
+            ),
+            -1
+        );
+    }
+
+    #[test]
+    fn test_check_trigger_all_branches_and_ffi() {
+        unsafe {
+            assert_eq!(k2prtouch_check_trigger(0, core::ptr::null(), 5, core::ptr::null(), 0, 32, 0.8, 4000.0, 50000.0), -1);
+            let dummy = [0.0f64; 4];
+            assert_eq!(k2prtouch_check_trigger(0, dummy.as_ptr(), 2, core::ptr::null(), 0, 3, 0.8, 4000.0, 50000.0), -1);
+            // pi_count = 4, n = 2 -> n >= pi_count / 2 && n < 3 -> -1
+            assert_eq!(k2prtouch_check_trigger(0, dummy.as_ptr(), 2, core::ptr::null(), 0, 4, 0.8, 4000.0, 50000.0), -1);
+        }
+
+        // Flat signal (max_val - min_val == 0) fails Rule 6
+        let flat = [42.0f64; 16];
+        assert_eq!(pres::check_trigger_slice(&flat, 16, 0.8, 4000.0, 50000.0), 0);
+
+        // Rule 7 failure: head element exceeds v_prev2
+        let mut r7 = [100.0f64; 16];
+        r7[5] = 3000.0;
+        r7[13] = 2000.0;
+        r7[14] = 3500.0;
+        r7[15] = 6000.0;
+        assert_eq!(pres::check_trigger_slice(&r7, 16, 0.8, 4000.0, 50000.0), 0);
+
+        // Rule 8 failure: elevated early sample passes Rule 7 but fails normalized rise
+        let mut r8 = [100.0f64; 32];
+        r8[0] = 2000.0;
+        r8[29] = 2500.0;
+        r8[30] = 3500.0;
+        r8[31] = 6000.0;
+        assert_eq!(pres::check_trigger_slice(&r8, 32, 0.8, 4000.0, 50000.0), 0);
+
+        // Heap path (pi_count > 256) clean contact ramp returns 2
+        let mut big = alloc::vec![100.0f64; 260];
+        big[257] = 2000.0;
+        big[258] = 3500.0;
+        big[259] = 6000.0;
+        unsafe {
+            assert_eq!(
+                k2prtouch_check_trigger(
+                    0, big.as_ptr(), big.len(), core::ptr::null(), 0, big.len(), 0.8, 4000.0, 50000.0,
+                ),
+                2
+            );
+        }
+
+        // Rule 9 individual floor failures on n-2 and n-3
+        let mut r9_prev1 = [100.0f64; 16];
+        r9_prev1[13] = 1500.0;
+        r9_prev1[14] = 1999.0;
+        r9_prev1[15] = 5000.0;
+        assert_eq!(pres::check_trigger_slice(&r9_prev1, 16, 0.8, 4000.0, 50000.0), 0);
+
+        let mut r9_prev2 = [100.0f64; 16];
+        r9_prev2[13] = 1000.0;
+        r9_prev2[14] = 2500.0;
+        r9_prev2[15] = 5000.0;
+        assert_eq!(pres::check_trigger_slice(&r9_prev2, 16, 0.8, 4000.0, 50000.0), 0);
+    }
+
+    #[test]
+    fn test_lis2dw_ffi_and_errors() {
+        let pos = [0i32, 1, 2];
+        let scale = [1.0f64, 1.0, 1.0];
+        let mut out = [0.0f64; 8];
+        let mut clk = 0i64;
+        let data = [0u8; 6];
+        let lens = [6usize];
+        let seqs = [1u16];
+
+        unsafe {
+            // Null guards
+            assert_eq!(
+                k2prtouch_extract_lis2dw(
+                    data.as_ptr(), 6, lens.as_ptr(), seqs.as_ptr(), 1, 1,
+                    core::ptr::null(), scale.as_ptr(), 0.0, 0.0, 1.0,
+                    out.as_mut_ptr(), 2, &mut clk,
+                ),
+                -1
+            );
+            assert_eq!(
+                k2prtouch_extract_lis2dw(
+                    data.as_ptr(), 6, lens.as_ptr(), seqs.as_ptr(), 1, 1,
+                    pos.as_ptr(), core::ptr::null(), 0.0, 0.0, 1.0,
+                    out.as_mut_ptr(), 2, &mut clk,
+                ),
+                -1
+            );
+            assert_eq!(
+                k2prtouch_extract_lis2dw(
+                    data.as_ptr(), 6, lens.as_ptr(), seqs.as_ptr(), 1, 1,
+                    pos.as_ptr(), scale.as_ptr(), 0.0, 0.0, 1.0,
+                    out.as_mut_ptr(), 2, core::ptr::null_mut(),
+                ),
+                -1
+            );
+            assert_eq!(
+                k2prtouch_extract_lis2dw(
+                    data.as_ptr(), 6, core::ptr::null(), seqs.as_ptr(), 1, 1,
+                    pos.as_ptr(), scale.as_ptr(), 0.0, 0.0, 1.0,
+                    out.as_mut_ptr(), 2, &mut clk,
+                ),
+                -1
+            );
+            assert_eq!(
+                k2prtouch_extract_lis2dw(
+                    core::ptr::null(), 6, lens.as_ptr(), seqs.as_ptr(), 1, 1,
+                    pos.as_ptr(), scale.as_ptr(), 0.0, 0.0, 1.0,
+                    out.as_mut_ptr(), 2, &mut clk,
+                ),
+                -1
+            );
+            assert_eq!(
+                k2prtouch_extract_lis2dw(
+                    data.as_ptr(), 6, lens.as_ptr(), seqs.as_ptr(), 1, 1,
+                    pos.as_ptr(), scale.as_ptr(), 0.0, 0.0, 1.0,
+                    core::ptr::null_mut(), 2, &mut clk,
+                ),
+                -1
+            );
+            // Valid FFI call
+            assert_eq!(
+                k2prtouch_extract_lis2dw(
+                    data.as_ptr(), 6, lens.as_ptr(), seqs.as_ptr(), 1, 1,
+                    pos.as_ptr(), scale.as_ptr(), 1.0, 8.0, 0.001,
+                    out.as_mut_ptr(), 2, &mut clk,
+                ),
+                1
+            );
+            assert_eq!(clk, 8);
+        }
+
+        // Direct slice error paths
+        assert_eq!(
+            lis2dw::extract_lis2dw_slices(&data, &[6, 6], &[1], 1, &pos, &scale, 0.0, 0.0, 1.0, &mut out, &mut clk),
+            -1
+        );
+        assert_eq!(
+            lis2dw::extract_lis2dw_slices(&data, &[6], &[1], 1, &[0, 3, 2], &scale, 0.0, 0.0, 1.0, &mut out, &mut clk),
+            -1
+        );
+        assert_eq!(
+            lis2dw::extract_lis2dw_slices(&data, &[12], &[1], 1, &pos, &scale, 0.0, 0.0, 1.0, &mut out, &mut clk),
+            -1
+        );
+        let mut tiny = [0.0f64; 0];
+        assert_eq!(
+            lis2dw::extract_lis2dw_slices(&data, &[6], &[1], 1, &pos, &scale, 0.0, 0.0, 1.0, &mut tiny, &mut clk),
+            -2
+        );
+
+        // round6 non-finite, large magnitude, and normal half-to-even
+        assert!(math::round6(f64::NAN).is_nan());
+        assert_eq!(math::round6(5.0e9), 5.0e9);
+        assert_eq!(math::round6(1.000_002_5), 1.000_002);
+        assert_eq!(math::round6(1.000_003_5), 1.000_004);
+    }
 }

@@ -575,7 +575,7 @@ fn run_klippy_internal(
                 return crate::reactor::NEVER;
             }
             h.periodic_hardware_tick(eventtime);
-            eventtime + 0.100
+            eventtime + if h.is_deep_idle_standby() { 0.500 } else { 0.100 }
         });
 
         // Dynamic `0.5s`–`1.0s` `K2CfsHarkSuite` supervisor timer
@@ -583,6 +583,11 @@ fn run_klippy_internal(
         reactor.register_timer(now_boot + 1.0, move |_, eventtime| {
             let mut h = suite_tick_host.lock().unwrap();
             let delay = h.periodic_suite_tick(eventtime);
+            let delay = if h.is_deep_idle_standby() {
+                delay.max(5.0)
+            } else {
+                delay
+            };
             eventtime + delay
         });
 
@@ -1330,13 +1335,18 @@ fn run_unified_supervisor(
                 return crate::reactor::NEVER;
             }
             h.periodic_hardware_tick(eventtime);
-            eventtime + 0.100
+            eventtime + if h.is_deep_idle_standby() { 0.500 } else { 0.100 }
         });
 
         let suite_tick_host = Arc::clone(&host_arc);
         reactor.register_timer(now_boot + 1.0, move |_, eventtime| {
             let mut h = suite_tick_host.lock().unwrap();
             let delay = h.periodic_suite_tick(eventtime);
+            let delay = if h.is_deep_idle_standby() {
+                delay.max(5.0)
+            } else {
+                delay
+            };
             eventtime + delay
         });
 

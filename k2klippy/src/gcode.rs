@@ -1008,6 +1008,9 @@ pub struct GCodeHost {
     cpu_idle_governor_active: bool,
     cpufreq_supported: Option<bool>,
     cpufreq_policy_dir: PathBuf,
+    wifi_iface: String,
+    wifi_sysfs_dir: PathBuf,
+    wifi_power_save_active: bool,
 
     gcode_move: GCodeMoveState,
     print_stats: PrintStatsState,
@@ -1025,6 +1028,8 @@ pub struct GCodeHost {
     bus_transport: Option<Box<dyn MotorBusTransport + Send>>,
     inprocess_bus: Option<Arc<BusController<LazySerial>>>,
     cached_suite_statuses: FxHashMap<String, JsonValue>,
+    #[cfg(test)]
+    refresh_cached_suite_status_calls: u64,
     slow_telemetry_dirty: AtomicBool,
 
     output_listeners: Vec<OutputListener>,
@@ -1881,6 +1886,9 @@ impl GCodeHost {
             cpu_idle_governor_active: false,
             cpufreq_supported: None,
             cpufreq_policy_dir: PathBuf::from("/sys/devices/system/cpu/cpufreq/policy0"),
+            wifi_iface: "wlan0".to_string(),
+            wifi_sysfs_dir: PathBuf::from("/sys/class/net"),
+            wifi_power_save_active: false,
             gcode_move: gm,
             print_stats: PrintStatsState::default(),
             sdcard,
@@ -1895,6 +1903,8 @@ impl GCodeHost {
             bus_transport: None,
             inprocess_bus: None,
             cached_suite_statuses: FxHashMap::default(),
+            #[cfg(test)]
+            refresh_cached_suite_status_calls: 0,
             slow_telemetry_dirty: AtomicBool::new(true),
             output_listeners: Vec::new(),
             remote_method_hook: None,
@@ -2572,6 +2582,9 @@ impl GCodeHost {
             if self.cpu_idle_governor_active {
                 self.set_cpu_governor_idle(false);
             }
+            if self.wifi_power_save_active {
+                self.set_wifi_power_save(false);
+            }
         }
         for raw_line in script.split('\n') {
             let Some(gcmd) = parse_gcode_line(raw_line)? else {
@@ -2692,6 +2705,61 @@ impl GCodeHost {
         }
     }
 
+    /// Toggle 802.11 Wi-Fi power save (`iw dev <iface> set power_save on|off`) on a detached
+    /// `CPU0` thread. Gracefully no-ops when the interface or `iw` binary is absent.
+    pub fn set_wifi_power_save(&mut self, idle: bool) -> bool {
+        if !self.wifi_sysfs_dir.join(&self.wifi_iface).exists() {
+            self.wifi_power_save_active = false;
+            return false;
+        }
+        if self.wifi_power_save_active == idle {
+            return true;
+        }
+        self.wifi_power_save_active = idle;
+        let iface = self.wifi_iface.clone();
+        let mode = if idle { "on" } else { "off" };
+        let _ = std::thread::Builder::new()
+            .name("k2-wifi-ps".to_string())
+            .spawn(move || {
+                crate::reactor::pin_thread_sched_other_on_cpu(0);
+                let _ = std::process::Command::new("iw")
+                    .args(["dev", &iface, "set", "power_save", mode])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            });
+        true
+    }
+
+    /// True when the printer is in idle-governor standby with no print, SD stream, homing, or
+    /// active heater targets (`> 0.0`), allowing reactor background timers to coalesce.
+    pub fn is_deep_idle_standby(&self) -> bool {
+        if !self.cpu_idle_governor_active
+            || self.state != PrinterState::Ready
+            || self.print_stats.state == "printing"
+            || self.sdcard.is_active
+        {
+            return false;
+        }
+        if let Some(ref hw) = self.hw {
+            if hw
+                .toolhead
+                .as_ref()
+                .is_some_and(|th| th.is_homing_active())
+            {
+                return false;
+            }
+            if hw.heater_mgr.heaters.values().any(|h| h.get_temp().1 > 0.0) {
+                return false;
+            }
+        }
+        if self.heaters.values().any(|h| h.target > 0.0) {
+            return false;
+        }
+        true
+    }
+
     fn read_cpu_governor_status(&self) -> Option<(String, Option<u64>)> {
         let gov = std::fs::read_to_string(self.cpufreq_policy_dir.join("scaling_governor"))
             .ok()?
@@ -2715,6 +2783,9 @@ impl GCodeHost {
             self.idle_expired = false;
             if self.cpu_idle_governor_active {
                 self.set_cpu_governor_idle(false);
+            }
+            if self.wifi_power_save_active {
+                self.set_wifi_power_save(false);
             }
             return now + self.idle_timeout_sec.max(0.1);
         }
@@ -2760,6 +2831,7 @@ impl GCodeHost {
             }
             if enter_cpu_idle {
                 self.set_cpu_governor_idle(true);
+                self.set_wifi_power_save(true);
             }
         }
         NEVER
@@ -3867,6 +3939,7 @@ impl GCodeHost {
                         }
                     };
                     let changed = host.set_cpu_governor_idle(idle);
+                    host.set_wifi_power_save(idle);
                     if let Some((gov, mhz)) = host.read_cpu_governor_status() {
                         let freq_str = mhz
                             .map(|f| format!(" ({f} MHz)"))
@@ -7780,18 +7853,19 @@ impl GCodeHost {
             return 1.0;
         };
         let was_tripped = suite.safety.tripped;
-        let cfs_fitted = suite.cfs.fitted;
+        let cfs_rev_before = suite.cfs_status_revision;
         let next_delay = {
             let mut adapter = LiveHostAdapterMut(self);
             suite.tick(now, &mut adapter, &mut *transport)
         };
         let tripped_changed = suite.safety.tripped != was_tripped;
+        let cfs_rev_changed = suite.cfs_status_revision != cfs_rev_before;
         self.suite = Some(suite);
         self.bus_transport = Some(transport);
         self.apply_pending_optical_cache_clears();
-        if self.print_stats.state != "printing" || tripped_changed || cfs_fitted {
+        if self.print_stats.state != "printing" || tripped_changed || cfs_rev_changed {
             self.refresh_cached_suite_statuses();
-            if tripped_changed || cfs_fitted {
+            if tripped_changed || cfs_rev_changed {
                 self.slow_telemetry_dirty.store(true, Ordering::Release);
             }
         }
@@ -7832,7 +7906,17 @@ impl GCodeHost {
         let _ = self.failed_toolhead.take();
     }
 
+    fn invalidate_plr_session_mesh(&mut self) {
+        if let Some(ref mut suite) = self.suite {
+            suite.plr.invalidate_session_mesh();
+        }
+    }
+
     fn refresh_cached_suite_statuses(&mut self) {
+        #[cfg(test)]
+        {
+            self.refresh_cached_suite_status_calls += 1;
+        }
         let Some(ref suite) = self.suite else {
             return;
         };
@@ -10549,6 +10633,7 @@ impl GCodeHost {
                     th.sync_engine_config();
                 }
             }
+            host.invalidate_plr_session_mesh();
             Ok(())
         });
 
@@ -10571,15 +10656,21 @@ impl GCodeHost {
                             .map_err(|e| GCodeError::new(e.to_string()))?;
                     }
                 }
+                host.invalidate_plr_session_mesh();
             } else if let Some(rem_name) = gcmd.get_opt_str("REMOVE") {
+                let mut cleared_active = false;
                 if let Some(ref mut hw) = host.hw {
                     if let Some(ref mut th) = hw.toolhead {
                         th.bed_mesh.profiles.remove(rem_name);
                         if th.bed_mesh.active_profile.as_deref() == Some(rem_name) {
                             th.bed_mesh.clear();
                             th.sync_engine_config();
+                            cleared_active = true;
                         }
                     }
+                }
+                if cleared_active {
+                    host.invalidate_plr_session_mesh();
                 }
                 host.config
                     .remove_save_section(&format!("bed_mesh {}", rem_name));
@@ -11689,6 +11780,7 @@ impl GCodeHost {
                     .map_err(|e| GCodeError::new(e.to_string()))?;
             }
         }
+        self.invalidate_plr_session_mesh();
         if !is_custom_or_adaptive {
             self.save_active_bed_mesh_profile(&profile_name)?;
         }
@@ -18278,6 +18370,122 @@ fitted: no
             host.suite.as_ref().unwrap().cfs_slots.slots["E"].smart_prime_ts,
             1797739999.0
         );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn req_rt_001_periodic_suite_tick_gates_refresh_on_cfs_status_revision() {
+        struct NoopTransport;
+        impl crate::k2_cfs_hark::MotorBusTransport for NoopTransport {
+            fn rs485_xfer(
+                &mut self,
+                _addr: u8,
+                _payload: &[u8],
+                _read_len: usize,
+                _timeout_ms: u64,
+                _mode: k2busd::bus::CheckMode,
+                _retry: Option<bool>,
+            ) -> Result<crate::k2_cfs_hark::BusXferOutcome, String> {
+                Err("noop".to_string())
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "k2klippy_suite_tick_gate_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let cfg_text = format!(
+            "[virtual_sdcard]\npath: {}\n[k2_cfs]\nfitted: True\nenv_poll_interval: 60\n[hark_cfs_slots]\nstore_path: {}\n[hark_pid_profiles]\npath: {}\n[hark_fans]\npath: {}\n[hark_bed_power]\npath: {}\n[hark_maintenance]\npath: {}\n[hark_plr]\nenable: False\nstate_path: {}\n",
+            tmp.display(),
+            tmp.join("slots.json").display(),
+            tmp.join("pids.json").display(),
+            tmp.join("fans.json").display(),
+            tmp.join("bed.json").display(),
+            tmp.join("maint.json").display(),
+            tmp.join("plr.json").display(),
+        );
+        let cfg = KlipperConfig::parse_str(&cfg_text, Some(&tmp)).unwrap();
+        let mut host = GCodeHost::new(cfg).unwrap();
+        let mut suite = crate::k2_cfs_hark::K2CfsHarkSuite::from_klipper_config(&host.config).unwrap();
+        suite.cfs.set_fitted(true);
+        suite.cfs.status.insert("online".into(), json!(true));
+        host.suite = Some(Box::new(suite));
+        host.bus_transport = Some(Box::new(NoopTransport));
+        host.state = PrinterState::Ready;
+        host.print_stats.state = "printing";
+
+        // Prime safety.was_printing and last_env_poll_time so subsequent ticks are pure steady-state printing.
+        let _ = host.periodic_suite_tick(100.0);
+        host.refresh_cached_suite_status_calls = 0;
+        let _ = host.slow_telemetry_dirty.swap(false, Ordering::AcqRel);
+
+        // Steady-state printing ticks with cfs_fitted=true and unchanged cfs_status_revision:
+        // zero refresh_cached_suite_statuses() calls and slow_telemetry_dirty stays false.
+        let _ = host.periodic_suite_tick(101.0);
+        let _ = host.periodic_suite_tick(102.0);
+        assert_eq!(host.refresh_cached_suite_status_calls, 0);
+        assert!(!host.slow_telemetry_dirty.load(Ordering::Acquire));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn req_pwr_001_wifi_power_save_and_deep_idle_standby() {
+        let tmp = std::env::temp_dir().join(format!(
+            "k2klippy_wifi_idle_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let cfg = KlipperConfig::parse_str("[printer]\nkinematics: none\n", None).unwrap();
+        let mut host = GCodeHost::new(cfg).unwrap();
+        host.state = PrinterState::Ready;
+        host.wifi_sysfs_dir = tmp.join("net");
+        host.wifi_iface = "wlan99test".to_string();
+
+        // Missing interface cleanly no-ops.
+        assert!(!host.set_wifi_power_save(true));
+        assert!(!host.wifi_power_save_active);
+
+        // Present interface tracks state transitions and avoids redundant toggles.
+        fs::create_dir_all(host.wifi_sysfs_dir.join(&host.wifi_iface)).unwrap();
+        assert!(host.set_wifi_power_save(true));
+        assert!(host.wifi_power_save_active);
+        assert!(host.set_wifi_power_save(true));
+        assert!(host.set_wifi_power_save(false));
+        assert!(!host.wifi_power_save_active);
+
+        // Deep-idle standby gating.
+        assert!(!host.is_deep_idle_standby(), "inactive governor must not be deep idle");
+        host.cpu_idle_governor_active = true;
+        assert!(host.is_deep_idle_standby());
+
+        host.print_stats.state = "printing";
+        assert!(!host.is_deep_idle_standby());
+        host.print_stats.state = "standby";
+
+        host.sdcard.is_active = true;
+        assert!(!host.is_deep_idle_standby());
+        host.sdcard.is_active = false;
+
+        host.heaters.insert(
+            "extruder".to_string(),
+            VirtualHeater {
+                temperature: 25.0,
+                target: 200.0,
+                power: 0.5,
+            },
+        );
+        assert!(!host.is_deep_idle_standby());
+        host.heaters.get_mut("extruder").unwrap().target = 0.0;
+        assert!(host.is_deep_idle_standby());
+
+        host.state = PrinterState::Shutdown;
+        assert!(!host.is_deep_idle_standby());
 
         let _ = fs::remove_dir_all(&tmp);
     }

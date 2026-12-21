@@ -401,4 +401,14 @@ mod tests {
             assert_eq!(VIDIOC_STREAMOFF, 0x40045613);
         }
     }
+
+    #[test]
+    fn open_rejects_invalid_and_non_v4l2_paths() {
+        assert_eq!(
+            V4l2H264Capture::open("/dev/video\0bad", 640, 480, 15).err().unwrap().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert!(V4l2H264Capture::open("/dev/nonexistent_k2cam_v4l2", 640, 480, 15).is_err());
+        assert!(V4l2H264Capture::open("/dev/null", 640, 480, 15).is_err());
+    }
 }

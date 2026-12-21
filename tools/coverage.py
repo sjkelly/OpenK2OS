@@ -3,7 +3,8 @@
 
 Measures:
   1. Rust workspace unit & integration test coverage via `cargo llvm-cov`
-     across all 14 crates (lines, regions, functions).
+     across all 16 host-testable workspace crates (lines, regions, functions);
+     bare-metal `k2mcu-fw` is verified via ARM silicon emulator `gd32f303_emu_dfu`.
   2. Python unit test coverage via `coverage.py` (statements + branches)
      across `kernel/`, `nix/`, and `tools/`.
 

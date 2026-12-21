@@ -337,4 +337,101 @@ mod tests {
         assert!(hub.should_capture(&st, Instant::now()));
         assert!(!hub.should_capture(&st, Instant::now() + Duration::from_secs(11)));
     }
+
+    #[test]
+    fn snapshot_keyframe_cancel_broadcast_and_shutdown_paths() {
+        let cfg = Config {
+            max_viewers: 2,
+            idle_timeout_secs: 0,
+            ..Config::default()
+        };
+        let hub = CameraHub::new(cfg);
+        assert!(!hub.cancel_session(999));
+
+        // idle_timeout_secs == 0 and no waiters/subs -> should_capture is false
+        {
+            let st = hub.state.lock().unwrap();
+            assert!(!hub.should_capture(&st, Instant::now()));
+        }
+
+        // Timeout waiting for keyframe when none is broadcast
+        assert!(hub.snapshot_keyframe(Duration::from_millis(20)).is_none());
+
+        // Non-keyframe does not satisfy snapshot waiters
+        let hub_bg = Arc::clone(&hub);
+        let t = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(15));
+            hub_bg.broadcast(Frame {
+                data: Arc::from(&[0x00, 0x00, 0x00, 0x01, 0x41][..]),
+                captured_at: Instant::now(),
+                pts_90khz: 100,
+                is_keyframe: false,
+            });
+            thread::sleep(Duration::from_millis(15));
+            hub_bg.broadcast(Frame {
+                data: Arc::from(&[0x00, 0x00, 0x00, 0x01, 0x65][..]),
+                captured_at: Instant::now(),
+                pts_90khz: 200,
+                is_keyframe: true,
+            });
+        });
+        let kf = hub.snapshot_keyframe(Duration::from_secs(1)).unwrap();
+        assert_eq!(&kf[..], &[0x00, 0x00, 0x00, 0x01, 0x65]);
+        t.join().unwrap();
+
+        // Cached recent keyframe returns immediately
+        let cached = hub.snapshot_keyframe(Duration::from_millis(1)).unwrap();
+        assert_eq!(&cached[..], &kf[..]);
+
+        // Cancel active session + fill queue to hit TrySendError::Full
+        let sub_full = hub.subscribe();
+        assert!(hub.cancel_session(sub_full.id));
+        assert!(sub_full.cancel.load(Ordering::SeqCst));
+        for pts in 0..(FRAME_QUEUE_CAP + 2) {
+            hub.broadcast(Frame {
+                data: Arc::from(&[1u8][..]),
+                captured_at: Instant::now(),
+                pts_90khz: pts as u64,
+                is_keyframe: false,
+            });
+        }
+        assert!(hub.has_session(sub_full.id));
+
+        // Disconnected receiver is pruned on broadcast
+        let (tx, rx) = mpsc::sync_channel(1);
+        drop(rx);
+        hub.state.lock().unwrap().subs.push(Subscriber {
+            id: 777,
+            tx,
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        hub.broadcast(Frame {
+            data: Arc::from(&[2u8][..]),
+            captured_at: Instant::now(),
+            pts_90khz: 99,
+            is_keyframe: false,
+        });
+        assert!(!hub.has_session(777));
+
+        // spawn_capture sleeps cleanly and exits on shutdown
+        let cap_thread = hub.spawn_capture();
+        thread::sleep(Duration::from_millis(20));
+        hub.shutdown();
+        cap_thread.join().unwrap();
+        assert!(hub.snapshot_keyframe(Duration::from_millis(10)).is_none());
+        assert!(!hub.should_capture(&hub.state.lock().unwrap(), Instant::now()));
+    }
+
+    #[test]
+    fn should_capture_handles_none_last_active_and_waiters() {
+        let hub = CameraHub::new(Config {
+            idle_timeout_secs: 10,
+            ..Config::default()
+        });
+        let mut st = hub.state.lock().unwrap();
+        assert!(!hub.should_capture(&st, Instant::now()));
+        let (tx, _rx) = mpsc::sync_channel(1);
+        st.snap_waiters.push(tx);
+        assert!(hub.should_capture(&st, Instant::now()));
+    }
 }

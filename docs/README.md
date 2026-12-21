@@ -1,10 +1,10 @@
 # K2-OpenKlipper Documentation
 
-K2-OpenKlipper replaces Creality's closed appliance stack on the **K2 (`F021`)**, **K2 Pro (`F012`)**, and **K2 Plus (`F008`)** with a declarative **Zero-Python Pure-Rust SquashFS OS (`k2os`, `~30.1 MiB`)** and **mainline Linux `6.18.64-k2plus` LTS kernel**, driven by a single fat-LTO static ARMv7 NEON musl multi-call binary (`k2bin` / unified `k2host`).
+K2-OpenKlipper replaces Creality's closed appliance stack on the **K2 (`F021`)**, **K2 Pro (`F012`)**, and **K2 Plus (`F008`)** with a declarative **Zero-Python Pure-Rust SquashFS OS (`k2os`, `~13.2 MiB`)** and **mainline Linux `6.18.64-k2plus` LTS kernel**, driven by a single fat-LTO static ARMv7 NEON musl multi-call binary (`k2bin` / unified `k2host`).
 
 ## Installation, OS & Deployment
 - [INSTALL.md](INSTALL.md) — End-user installation (2-minute USB stick `.img` or SSH `deploy-os`), OrcaSlicer setup, `CFS_TOOL_MAP`, and instant A/B rollback to stock Creality OS
-- [NIX-DEPLOY.md](NIX-DEPLOY.md) — Declarative Nix build, 14-crate `k2bin` / `k2host` + `k2foc-fw` workspace architecture, 16-check ARMv7 QEMU integration suite, and atomic A/B flashing
+- [NIX-DEPLOY.md](NIX-DEPLOY.md) — Declarative Nix build, 17-crate pure-Rust workspace (`k2bin` / `k2host` incl. `k2screen`, plus `k2foc-core`/`k2foc-fw` and `k2mcu-core`/`k2mcu-fw`), 16-check ARMv7 QEMU integration suite, and atomic A/B flashing
 - [HARDWARE-AND-OS.md](HARDWARE-AND-OS.md) — K2 Plus T113-i SoC & eMMC partition inventory, GPIO map, mainline Linux `6.18` kernel bring-up, and Zero-Python SquashFS OS layout
 - [K2-PLUS-BETA.md](K2-PLUS-BETA.md) — Step-by-step first-run hardware verification checklist for K2 Plus (`F008`)
 

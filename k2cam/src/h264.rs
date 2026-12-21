@@ -142,5 +142,12 @@ mod tests {
         assert!(fixed_info.has_sps);
         assert!(fixed_info.has_pps);
         assert!(fixed_info.has_idr);
+
+        // 3-byte start code, empty NAL skipped, and no-cache passthrough
+        let three_byte = [0x00, 0x00, 0x01, 0x65, 0x88, 0x00, 0x00, 0x01];
+        let tb_info = inspect_access_unit(&three_byte);
+        assert!(tb_info.has_idr);
+        let passthrough = prepare_frame(&three_byte, &tb_info, None, None);
+        assert_eq!(&passthrough[..], &three_byte);
     }
 }

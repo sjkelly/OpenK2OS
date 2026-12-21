@@ -966,7 +966,9 @@ package K2OpenKlipper {
              * Idle standby shall lock T113-i at 480 MHz @ 0.90 V (0 sugov thrashing),
              * transition all 5 FOC drives to WFE/EXTI11 + 12 MHz HSE standby (-40..58% die
              * heat rise), release V4L2/PF2 cameras (0% CPU, 0 USB IRQs/s), dim/sleep LCD
-             * via PWM5, and support future wlan0 PS + unused clock gating + opt-in DEEP_SLEEP.
+             * via PWM5, toggle wlan0 802.11 power_save on idle/wake, and coalesce deep-idle
+             * reactor timers (0.5 s / 5.0 s). clk_ignore_unused remains intentionally retained
+             * until sun4i-drm migration because simple-framebuffer relies on U-Boot display clocks.
              */
             subject sys : K2PrinterPhysicalAssembly;
         }
@@ -977,10 +979,11 @@ package K2OpenKlipper {
              * across K2 Plus (F008), K2 (F021 incl. PC1 TMC2208 Z), and K2 Pro (F012), plus
              * multi-box CFS (0x01..0x04) and AC-pull PLR_RESUME. New precision algorithms
              * shall be factored into pure, host-testable library crates rather than expanding
-             * k2klippy monolith files.
+             * k2klippy monolith files (k2klippy monolith split tracked for a separate PR).
+             * Automated SysML parity enforced by tools/check_sysml.py & tests/test_sysml_model.py.
              */
             subject sys : K2PrinterPhysicalAssembly;
-            attribute minWorkspaceLineCoveragePct : Real = 78.5;
+            attribute minWorkspaceLineCoveragePct : Real = 80.5;
         }
 
         // Top-level system requirement composition & satisfaction bindings
@@ -1149,8 +1152,9 @@ package K2OpenKlipper {
 
         verification def <'VER-TIER1-RUST'> RustWorkspaceUnitAndCoverageGate {
             doc /*
-             * Tier 1: cargo test across all 17 crates (466+ tests, 0 failures) +
-             * tools/coverage.py --check ratchet (>= 78.69% lines; >= 89% motion/FOC).
+             * Tier 1: cargo test across all 17 crates (534 passed, 0 failed, 1 ignored across
+             * 58 suites) + tools/coverage.py --check ratchet (80.63% Rust / 45.52% Python;
+             * k2mcu-core tracked at 94.98%) + tools/check_sysml.py parity check.
              */
             subject sys : PhysicalArchitecture::K2PrinterPhysicalAssembly = k2PlusSystem;
             objective {

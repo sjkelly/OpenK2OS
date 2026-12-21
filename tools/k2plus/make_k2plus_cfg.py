@@ -163,6 +163,21 @@ max_z_accel: 1000  # stock K2 Plus
     ("Z-height kinematics taper ceiling: K2 Plus 350 mm build height",
      "z_taper_end: 260\n",
      "z_taper_end: 350\n"),
+    ("24 V voltage-ellipse envelope: enable FOC back-EMF protection up to 800 mm/s",
+     "z_taper_min_scv_scale: 0.65\n",
+     """z_taper_min_scv_scale: 0.65
+foc_envelope_enable: true  # 24 V 2-phase voltage-ellipse protection up to 800 mm/s
+foc_envelope_vbus: 24.5
+foc_envelope_mass_kg: 0.65
+foc_envelope_orth_boost: 1.0
+foc_envelope_headroom: 0.76
+"""),
+    ("extruder Synced PA servo group-delay offset: K2 Plus 022 vs 023 servos (+1.75 ms)",
+     "pressure_advance_smooth_time: 0.06\n",
+     """pressure_advance_smooth_time: 0.06
+# Live-verified Synced PA group-delay offset (tau_E - tau_XY for 022 vs 023 servos).
+time_offset: 0.00175
+"""),
     ("extruder PID: stock K2 Plus (its below-280C set; mainline Klipper has\n"
      "one set, Creality switches to 16.443/1.370/49.329 above 280C).\n"
      "Reviewed against a live K2 Plus by nur00's Claude, 11-02",
@@ -230,7 +245,7 @@ control: pid
 pid_kp: 18.578
 pid_ki: 0.152
 pid_kd: 298.489
-min_temp: -30
+min_temp: 0
 # Stock K2 hardware limit (135 C) gives PID overshoot headroom above
 # START_PRINT's 110 C bed cap.
 max_temp: 135
@@ -240,7 +255,7 @@ control: pid
 pid_kp: 37
 pid_ki: 0.18
 pid_kd: 280
-min_temp: -30
+min_temp: 0
 # Stock K2 Plus hardware limit (135 C) gives +15 C PID overshoot headroom above
 # START_PRINT's 120 C bed cap.
 max_temp: 135
@@ -383,7 +398,7 @@ cutter_y: 200
      "Z PB5=0 PB6=1 -> 0x83, Z1 PA1=1 PB15=1 -> 0x84 (stock motor_control).\n"
      "Extruder: 0x85 on Jacob10383's map, 0x81 on the K2; try both.\n"
      "Apply stock 1.1.8.0 F008 motor_control.cfg RAM overrides at wake\n"
-     "(0xbc=0.1 s tracking-error window, x Kp=100, Z/Z1 leadscrew gains)",
+     "(0xbc=0.1 s tracking-error window, matched X/Y Kp=250, Z/Z1 leadscrew gains)",
      """wake_pins: PB9=0, PB10=0, PB7=1, PB8=0, nozzle_mcu:PB4=0, nozzle_mcu:PB5=0
 """, """wake_pins: PB9=0, PB10=0, PB7=1, PB8=0, PB5=0, PB6=1, PA1=1, PB15=1, nozzle_mcu:PB4=0, nozzle_mcu:PB5=0
 bus_motors: x=0x81, y=0x82, z=0x83, z1=0x84
@@ -391,9 +406,11 @@ extruder_addr: 0x85, 0x81
 # Stock 1.1.8.0 F008 motor_control.cfg RAM overrides (opcode 0x06, applied at
 # wake with read-before-write and read-back verification):
 # - 0xbc tracking-error window: 0.1 s (factory flash default is 0.01 s)
-# - 0x46 x (0x81) pos-loop Kp: 100 during printing (bumped to 300 for XY homing)
+# - 0x46 x / y (0x81 / 0x82) pos-loop Kp: 250 matched symmetric baseline
+#   (live FOC_SERVO_AUTOTUNE verified; bumped to 300 for XY homing)
 # - z / z1 (0x83 / 0x84) leadscrew gains: pos Kp 100, speed Kp 0.035, Ki 2.0
-x_controller_pos_loop_pid_param_kp: 100
+x_controller_pos_loop_pid_param_kp: 250
+y_controller_pos_loop_pid_param_kp: 250
 x_protection_param_prt_track_err_time: 0.1
 y_protection_param_prt_track_err_time: 0.1
 z_controller_pos_loop_pid_param_kp: 100
@@ -598,7 +615,7 @@ scrub_y_max: 356.5
         {% endif %}
 """),
     ("XY homing: stock 1.1.8.0 sensorless.cfg bumps motor x (0x81, NUM=1)\n"
-     "pos-loop Kp (ID=70 / 0x46) from 100 to 300 for crisp stall detection,\n"
+     "pos-loop Kp (ID=70 / 0x46) from configured Kp (250) to 300 for crisp stall detection,\n"
      "then restores the configured printing Kp after XY homing completes",
      """    M204 S500
 
@@ -736,7 +753,7 @@ max_power: 1.0
 sensor_type: EPCOS 100K B57560G104F
 sensor_pin: PC5
 control: watermark
-min_temp: -30
+min_temp: 0
 max_temp: 80
 
 # Stock's limits: a chamber warms slowly and the door may be open, so the
@@ -762,6 +779,9 @@ tachometer_ppr: 2
 
 [hark_chamber]
 enable: True
+# Stuck-cold / detached thermistor runaway guard (matches HarkChamberConfig).
+heating_gain_time: 600
+heating_gain: 1.0
 
 # K2 Plus automatic belt tensioners (stock [belt_mdl mdlx]/[belt_mdl mdly]):
 # a motorised slider with a strain gauge on each belt, answering on the
