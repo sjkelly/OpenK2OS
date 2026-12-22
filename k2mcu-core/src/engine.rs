@@ -1149,10 +1149,10 @@ impl<H: McuHardware, const MOVE_CAP: usize, S: BoardSpec> McuEngine<H, MOVE_CAP,
             }
         }
 
-        // Auto-baud negotiation (`625,000` <-> `230,400` bps) ONLY while unconfigured (`!is_config`)
-        // so both new `625,000` configs and legacy `230,400` hosts connect seamlessly without reflashing.
+        // Auto-baud negotiation (`1,250,000` -> `625,000` -> `230,400` bps) ONLY while unconfigured (`!is_config`)
+        // so high-speed `1.25M`/`625k` configs and legacy `230.4k` hosts connect seamlessly without reflashing.
         if !self.is_config && !self.is_shutdown {
-            const BAUD_CYCLE_TICKS: u32 = CLOCK_FREQ_HZ / 4; // 250 ms
+            const BAUD_CYCLE_TICKS: u32 = CLOCK_FREQ_HZ / 5; // 200 ms per tier
             const BAUD_UNLOCK_IDLE_TICKS: u32 = CLOCK_FREQ_HZ * 3; // 3.0 s
             if self.baud_locked
                 && now.wrapping_sub(self.last_rx_frame_tick) >= BAUD_UNLOCK_IDLE_TICKS

@@ -151,7 +151,7 @@ fn mcu0_dfu_boot_clocks_identify_stepgen_trsync_zalign_fancheck_tmcuart_adc_and_
     assert!(mcu.soc.pmu_high_drive_active(), "GD32F303 PMU High-Drive engaged");
     assert!(mcu.soc.swj_jtag_disabled_swd_enabled(), "AFIO SWJ_CFG = 0b010");
     assert!(mcu.soc.dwt_cyccnt_active(), "CoreDebug TRCENA + DWT CYCCNT active");
-    assert_eq!(mcu.soc.usart2_baud, 0x0060, "USART2 must boot at 625,000 bps (BRR = 0x0060 = 60 MHz / 96)");
+    assert_eq!(mcu.soc.usart2_baud, 0x0030, "USART2 must boot at 1,250,000 bps (BRR = 0x0030 = 60 MHz / 48)");
     assert!(mcu.soc.iwdg_armed && mcu.soc.iwdg_feeds > 0, "500 ms IWDG armed and fed");
     for p in MAIN_INITIAL_PINS {
         assert_eq!(
@@ -599,14 +599,14 @@ fn noz0_dfu_boot_32k_sram_prtouch_cs1237_lis2dw_transparent_usart3_and_hardfault
     }
     assert_eq!(dict_zlib.as_slice(), NOZZLE_IDENTIFY_ZLIB);
 
-    // Verify `move_count == 1792`
+    // Verify `move_count == 1664`
     host.send_msg(&mut mcu, &MsgBuilder::new(cmd::GET_CONFIG));
     let frames = host.pump_frames(&mut mcu, 25_000, 10);
     let (f, mut pos) = KlipperHostSession::find_resp(&frames, resp::CONFIG).expect("config");
     let _ = vlq_decode_u8(f, &mut pos).unwrap();
     let _ = vlq_decode_u32(f, &mut pos).unwrap();
     let _ = vlq_decode_u8(f, &mut pos).unwrap();
-    assert_eq!(vlq_decode_u16(f, &mut pos).unwrap(), 1792);
+    assert_eq!(vlq_decode_u16(f, &mut pos).unwrap(), 1664);
 
     // 4. Configure `nozzle_mcu` peripherals:
     //    oid 0: hotend heater PB8 (value=1, default=0)
@@ -1526,7 +1526,7 @@ fn mcu0_and_noz0_hardware_timer_pwm_offload_and_shutdown_safety() {
     noz.boot_app_bin(&noz_bin).expect("boot noz0");
     let mut nh = KlipperHostSession::new();
     let _ = nh.pump_frames(&mut noz, 60_000, 10);
-    assert_eq!(noz.soc.usart2_baud, 0x0060, "noz0 USART2 must boot at 625,000 bps");
+    assert_eq!(noz.soc.usart2_baud, 0x0030, "noz0 USART2 must boot at 1,250,000 bps");
 
     let mut nalloc = MsgBuilder::new(cmd::ALLOCATE_OIDS);
     nalloc.push_u8(4);
@@ -1564,4 +1564,20 @@ fn mcu0_and_noz0_hardware_timer_pwm_offload_and_shutdown_safety() {
     let out = noz.run_steps(20_000, 10).expect("HardFault trap");
     assert_eq!(out, StepOutcome::SystemReset);
     assert_eq!(noz.soc.pwm_timers[0].cchp, 0, "HardFault trap MUST kill TIMER0 POEN");
+
+    // 3. Verify 3-tier auto-baud cycle (`1.25M -> 625k -> 230.4k -> 1.25M`) when no host frame arrives!
+    let mut ab = VirtualGd32Mcu::new(McuTarget::Mcu0, McuRunMode::Bootloader);
+    ab.boot_app_bin(&main_bin).expect("boot mcu0 for auto-baud");
+    let _ = ab.run_steps(60_000, 10).expect("boot run");
+    assert_eq!(ab.soc.usart2_baud, 0x0030, "tier 0: 1,250,000 bps");
+    for (expected_brr, label) in [
+        (0x0060u32, "tier 1: 625,000 bps"),
+        (0x0104u32, "tier 2: 230,400 bps"),
+        (0x0030u32, "wrap back to tier 0: 1,250,000 bps"),
+    ] {
+        ab.soc.dwt_cyccnt = ab.soc.dwt_cyccnt.wrapping_add(25_000_000); // +208 ms (> 200 ms tier)
+        ab.soc.systick_pending = true;
+        let _ = ab.run_steps(20_000, 10).expect("baud cycle tick");
+        assert_eq!(ab.soc.usart2_baud, expected_brr, "{label}");
+    }
 }

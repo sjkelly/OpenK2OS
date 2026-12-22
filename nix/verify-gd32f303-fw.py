@@ -73,7 +73,9 @@ def parse_sections(sec_text: str) -> dict[str, tuple[int, int]]:
     return out
 
 
-_MOVW_RE = re.compile(r"\bmovw\s+(r\d+|lr|ip|sp)\s*,\s*#(0x[0-9a-fA-F]+|\d+)\b", re.IGNORECASE)
+_MOVW_RE = re.compile(
+    r"\bmov(?:w|s|\.w)?\s+(r\d+|lr|ip|sp)\s*,\s*#(0x[0-9a-fA-F]+|\d+)\b", re.IGNORECASE
+)
 _MOVT_RE = re.compile(r"\bmovt\s+(r\d+|lr|ip|sp)\s*,\s*#(0x[0-9a-fA-F]+|\d+)\b", re.IGNORECASE)
 
 

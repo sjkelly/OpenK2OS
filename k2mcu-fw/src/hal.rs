@@ -40,33 +40,36 @@ use k2mcu_core::McuHardware;
 // 1. Host USART2 DMA0_CH5 (Circular RX) + DMA0_CH6 (Burst TX)
 // ============================================================================
 
-const USART2_DMA_RX_LEN: usize = 256; // Power of 2 (>= RECEIVE_WINDOW 192 + 64)
+const USART2_DMA_RX_LEN: usize = 512; // Power of 2 (> RECEIVE_WINDOW 384 + MESSAGE_MAX 64 = 448 B -> zero wrap drops!)
 const USART2_DMA_RX_MASK: usize = USART2_DMA_RX_LEN - 1;
-const USART2_TX_RING_LEN: usize = 256; // Power of 2
+const USART2_TX_RING_LEN: usize = 512; // Power of 2 (handles burst LIS2DW + PRTouch + ACKs with zero wait)
 const USART2_TX_RING_MASK: usize = USART2_TX_RING_LEN - 1;
-/// Primary host UART baud (`60 MHz / 96 = 625,000.000 bps` — exact `0.000%` error on GD32F303 & T113-i!).
+/// Tier 0 host UART baud (`60 MHz / 48 = 1,250,000.000 bps` — exact `0.000%` error on GD32F303 & T113-i `DL=5`!).
+const USART2_BRR_1250K: u32 = 0x0030;
+/// Tier 1 host UART baud (`60 MHz / 96 = 625,000.000 bps` — exact `0.000%` error on GD32F303 & T113-i `DL=10`!).
 const USART2_BRR_625K: u32 = 0x0060;
-/// Legacy host UART baud (`60 MHz / 260 = 230,769 bps`, `+0.16%`) for backward-compat auto-baud.
+/// Tier 2 legacy host UART baud (`60 MHz / 260 = 230,769 bps`, `+0.16%`) for backward-compat auto-baud.
 const USART2_BRR_230K4: u32 = 0x0104;
 /// Hold CPU awake after PA3 start-bit wakeup or any popped RX byte so the final `0x7E` frame byte
 /// is dispatched within `< 1 us` of stop bit without EVER reading `USART2_DATA` from CPU:
-/// `50 us` (~3.1 byte times @ `625,000` bps) or `100 us` (~2.3 byte times @ `230,400` bps).
-const USART2_RX_WAKE_HOLD_FAST: u32 = 6_000;
-const USART2_RX_WAKE_HOLD_LEGACY: u32 = 12_000;
+/// `30 us` (~3.75 byte times @ `1.25M`), `50 us` (~3.1 @ `625k`), or `100 us` (~2.3 @ `230.4k`).
+const USART2_RX_WAKE_HOLD_1250K: u32 = 3_600;
+const USART2_RX_WAKE_HOLD_625K: u32 = 6_000;
+const USART2_RX_WAKE_HOLD_230K4: u32 = 12_000;
 
 static mut G_USART2_RX_BUF: [u8; USART2_DMA_RX_LEN] = [0; USART2_DMA_RX_LEN];
 static mut G_USART2_RX_TAIL: usize = 0;
 static mut G_USART2_RX_ACTIVE_UNTIL: u32 = 0;
 static mut G_USART2_RX_HOLD_ACTIVE: bool = false;
-/// `false` = primary `625,000` bps (`0x0060`), `true` = legacy `230,400` bps (`0x0104`) (zero-init `.bss`).
-static mut G_USART2_BAUD_LEGACY: bool = false;
+/// Active auto-baud tier (`0` = `1,250,000`, `1` = `625,000`, `2` = `230,400`; zero-init `.bss`).
+static mut G_USART2_BAUD_TIER: u8 = 0;
 
 #[inline(always)]
 unsafe fn usart2_rx_wake_hold_ticks() -> u32 {
-    if read_volatile(addr_of!(G_USART2_BAUD_LEGACY)) {
-        USART2_RX_WAKE_HOLD_LEGACY
-    } else {
-        USART2_RX_WAKE_HOLD_FAST
+    match read_volatile(addr_of!(G_USART2_BAUD_TIER)) {
+        0 => USART2_RX_WAKE_HOLD_1250K,
+        1 => USART2_RX_WAKE_HOLD_625K,
+        _ => USART2_RX_WAKE_HOLD_230K4,
     }
 }
 
@@ -128,7 +131,7 @@ pub unsafe fn usart2_init() {
     write_volatile(addr_of_mut!(G_USART2_RX_TAIL), 0);
     write_volatile(addr_of_mut!(G_USART2_RX_ACTIVE_UNTIL), 0);
     write_volatile(addr_of_mut!(G_USART2_RX_HOLD_ACTIVE), false);
-    write_volatile(addr_of_mut!(G_USART2_BAUD_LEGACY), false);
+    write_volatile(addr_of_mut!(G_USART2_BAUD_TIER), 0);
     write_volatile(addr_of_mut!(G_USART2_TX_HEAD), 0);
     write_volatile(addr_of_mut!(G_USART2_TX_TAIL), 0);
     write_volatile(addr_of_mut!(G_USART2_TX_DMA_LEN), 0);
@@ -154,7 +157,7 @@ pub unsafe fn usart2_init() {
     // Leave DMA0_CH6 idle until first `serial_tx_push`.
     wr32(dma0_ch_ctl(6), 0);
 
-    wr32(USART2_BASE + USART_BAUD_OFF, USART2_BRR_625K); // 60 MHz / 96 = 625,000.000 baud (0.000%!)
+    wr32(USART2_BASE + USART_BAUD_OFF, USART2_BRR_1250K); // 60 MHz / 48 = 1,250,000.000 baud (0.000%!)
     wr32(USART2_BASE + USART_CTL2_OFF, USART_CTL2_DENR | USART_CTL2_DENT);
     // Keep IDLEIE/RXNEIE disabled: DMA0_CH5 has 100% exclusive ownership of USART2_DATA!
     wr32(
@@ -450,15 +453,30 @@ impl<const ALLOW_USART3: bool> McuHardware for Gd32F303Hal<ALLOW_USART3> {
             };
             let exti_idle = !read_volatile(addr_of!(G_EXTI_PRTOUCH_FIRED));
             if host_rx_empty && rx_hold_expired && aux_rx_empty && exti_idle {
+                // Check latched `EXTI_PD[3]` BEFORE arming WFI: if a start bit fell while the CPU
+                // was busy (e.g. a trailing `0x7E` with 7 HIGH bits currently finishing its stop bit),
+                // stay awake for one hold window instead of blindly clearing `EXTI_PD[3]` and sleeping!
+                if (rd32(EXTI_PD) & (1 << 3)) != 0 {
+                    wr32(EXTI_PD, 1 << 3);
+                    write_volatile(
+                        addr_of_mut!(G_USART2_RX_ACTIVE_UNTIL),
+                        rd32(DWT_CYCCNT).wrapping_add(usart2_rx_wake_hold_ticks()),
+                    );
+                    write_volatile(addr_of_mut!(G_USART2_RX_HOLD_ACTIVE), true);
+                    restore_irqs(pm);
+                    return;
+                }
                 // Arm PA3 falling-edge EXTI3 start-bit wakeup ONLY while sleeping in WFI.
-                wr32(EXTI_PD, 1 << 3);
                 wr32(EXTI_INTEN, rd32(EXTI_INTEN) | (1 << 3));
                 let pa3_idle_high = (rd32(gpio_base(0) + GPIO_ISTAT_OFF) & (1 << 3)) != 0;
-                if pa3_idle_high && usart2_rx_head() == read_volatile(addr_of!(G_USART2_RX_TAIL)) {
+                if (rd32(EXTI_PD) & (1 << 3)) == 0
+                    && pa3_idle_high
+                    && usart2_rx_head() == read_volatile(addr_of!(G_USART2_RX_TAIL))
+                {
                     core::arch::asm!("dsb sy", "wfi", options(nomem, nostack));
                 }
                 restore_irqs(pm);
-                // Any pending EXTI3 ISR has now run, disarmed EXTI3, and armed the 100 us hold.
+                // Any pending EXTI3 ISR has now run, disarmed EXTI3, and armed the RX hold.
                 // Also disarm EXTI3 in case TIMER1/SysTick/DMA woke WFI instead.
                 let pm2 = disable_irqs();
                 wr32(EXTI_INTEN, rd32(EXTI_INTEN) & !(1 << 3));
@@ -683,6 +701,9 @@ impl<const ALLOW_USART3: bool> McuHardware for Gd32F303Hal<ALLOW_USART3> {
                 addr_of_mut!(G_USART2_RX_TAIL),
                 (tail + 1) & USART2_DMA_RX_MASK,
             );
+            // Clear EXTI_PD[3] from the already-delivered byte so any subsequent falling edge on PA3
+            // cleanly signals an in-flight next byte to `cpu_idle()`.
+            wr32(EXTI_PD, 1 << 3);
             write_volatile(
                 addr_of_mut!(G_USART2_RX_ACTIVE_UNTIL),
                 rd32(DWT_CYCCNT).wrapping_add(usart2_rx_wake_hold_ticks()),
@@ -1018,12 +1039,12 @@ impl<const ALLOW_USART3: bool> McuHardware for Gd32F303Hal<ALLOW_USART3> {
     fn serial_cycle_baud(&mut self) {
         let pm = disable_irqs();
         unsafe {
-            let next_legacy = !read_volatile(addr_of!(G_USART2_BAUD_LEGACY));
-            write_volatile(addr_of_mut!(G_USART2_BAUD_LEGACY), next_legacy);
-            let brr = if next_legacy {
-                USART2_BRR_230K4
-            } else {
-                USART2_BRR_625K
+            let next_tier = (read_volatile(addr_of!(G_USART2_BAUD_TIER)) + 1) % 3;
+            write_volatile(addr_of_mut!(G_USART2_BAUD_TIER), next_tier);
+            let brr = match next_tier {
+                0 => USART2_BRR_1250K,
+                1 => USART2_BRR_625K,
+                _ => USART2_BRR_230K4,
             };
             // Pause USART2 + DMA0_CH5/6 briefly to apply new BRR cleanly with empty RX ring.
             wr32(USART2_BASE + USART_CTL0_OFF, 0);

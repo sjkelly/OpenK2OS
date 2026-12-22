@@ -1599,7 +1599,7 @@ pub fn flash_mcu_uart<P: DfuPort>(
     }
 
     if opts.enter_boot {
-        enter_mcu_boot_klipper_bauds(port, &[625_000, 230_400], 115_200)?;
+        enter_mcu_boot_klipper_bauds(port, &[1_250_000, 625_000, 230_400], 115_200)?;
     }
 
     let probe = probe_mcu_uart(port, opts.target, opts.wait_boot_ms, false)?;
@@ -2026,9 +2026,9 @@ pub fn run_dfu_cli(args: &[String]) -> Result<serde_json::Value, String> {
                 i += 1;
             }
             let dev = serial.unwrap_or_else(|| target.default_serial().to_string());
-            let mut port = LinuxDfuPort::open(&dev, if enter_boot { 625_000 } else { baud })?;
+            let mut port = LinuxDfuPort::open(&dev, if enter_boot { 1_250_000 } else { baud })?;
             if enter_boot {
-                enter_mcu_boot_klipper_bauds(&mut port, &[625_000, 230_400], baud)?;
+                enter_mcu_boot_klipper_bauds(&mut port, &[1_250_000, 625_000, 230_400], baud)?;
             }
             let probe = probe_mcu_uart(&mut port, target, wait_boot_ms, exit_to_app)?;
             Ok(serde_json::json!({ "ok": true, "probe": probe }))
@@ -2120,7 +2120,7 @@ pub fn run_dfu_cli(args: &[String]) -> Result<serde_json::Value, String> {
                 Ok(serde_json::to_value(report).map_err(|e| e.to_string())?)
             } else {
                 let dev = serial.unwrap_or_else(|| target.default_serial().to_string());
-                let mut port = LinuxDfuPort::open(&dev, if enter_boot { 625_000 } else { baud })?;
+                let mut port = LinuxDfuPort::open(&dev, if enter_boot { 1_250_000 } else { baud })?;
                 let report = flash_mcu_uart(&mut port, &data, &opts)?;
                 Ok(serde_json::to_value(report).map_err(|e| e.to_string())?)
             }
@@ -3379,10 +3379,10 @@ mod tests {
 
         let mut p_dual = MockMcuUartPort::new(b"mcu0_140_G32-mcu0_022_000", false, 0);
         assert_eq!(
-            enter_mcu_boot_klipper_bauds(&mut p_dual, &[625_000, 230_400], 115_200).unwrap(),
+            enter_mcu_boot_klipper_bauds(&mut p_dual, &[1_250_000, 625_000, 230_400], 115_200).unwrap(),
             None
         );
-        assert_eq!(p_dual.baud_history, vec![625_000, 230_400, 115_200]);
+        assert_eq!(p_dual.baud_history, vec![1_250_000, 625_000, 230_400, 115_200]);
 
         // 4. flash_mcu_uart with enter_boot=true + split 2-byte and 3-byte final ACK,
         //    corrupt final ACK, short probe replies, and wrong-target bootloader refusal!

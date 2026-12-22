@@ -1839,13 +1839,17 @@ impl Mcu {
                     let retry_transport = match &self.transport {
                         McuTransport::Uart { path, baud } if path != "/dev/null" => {
                             thread::sleep(Duration::from_millis(500));
-                            // When configured for high-speed UART (e.g. 625,000 bps), alternate
-                            // with legacy 230,400 bps on retries so stock/unflashed MCUs still connect.
-                            let next_baud = if *baud != 230_400 && (attempt_idx % 2 == 1) {
-                                230_400
-                            } else {
-                                *baud
-                            };
+                            // When configured for high-speed UART (e.g. 1,250,000 or 625,000 bps),
+                            // cycle cleanly through fallback tiers (`[baud, 625k, 230.4k]`) so any
+                            // older/stock MCU firmware still connects without intervention.
+                            let mut tiers = vec![*baud];
+                            if *baud != 625_000 && *baud > 625_000 {
+                                tiers.push(625_000);
+                            }
+                            if *baud != 230_400 {
+                                tiers.push(230_400);
+                            }
+                            let next_baud = tiers[attempt_idx % tiers.len()];
                             active_uart_baud = Some(next_baud);
                             McuTransport::Uart {
                                 path: path.clone(),

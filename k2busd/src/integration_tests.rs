@@ -523,7 +523,8 @@ fn serial_port_configures_raw_termios_and_exclusive_lock() {
     assert_eq!(unsafe { libc::cfgetispeed(&tio) }, libc::B230400);
     assert_eq!(unsafe { libc::cfgetospeed(&tio) }, libc::B230400);
 
-    // Live baud switch on the same open descriptor (used by `enter_mcu_boot_klipper` 625k/230.4k -> 115200)
+    // Live baud switch on the same open descriptor (used by `enter_mcu_boot_klipper` 1.25M/625k/230.4k -> 115200)
+    port.set_baud(1_250_000).expect("set_baud 1250000 BOTHER");
     port.set_baud(625_000).expect("set_baud 625000 BOTHER");
     port.set_baud(115200).expect("set_baud 115200");
     assert_eq!(unsafe { libc::tcgetattr(port.raw_fd(), &mut tio) }, 0);

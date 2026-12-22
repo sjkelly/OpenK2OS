@@ -20,7 +20,7 @@ mod fw_target {
 
     const PROFILE: BoardProfile = BoardProfile::NozzleGd32f303xb;
     const NOZ_STACK_TOP: u32 = 0x2000_8000;
-    const NOZ_MOVE_POOL: usize = 1_792;
+    const NOZ_MOVE_POOL: usize = 1_664; // +303 above stock 1,361 while preserving >= 6.6 KiB stack with 512B DMA rings
 
     #[used]
     #[link_section = ".k2mcu_vectors"]

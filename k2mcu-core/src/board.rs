@@ -4,11 +4,13 @@
 pub const CLOCK_FREQ_HZ: u32 = 120_000_000;
 /// `12-bit` `ADC1` full-scale reading.
 pub const ADC_MAX: u16 = 4095;
-/// Klipper serial host receive window.
-pub const RECEIVE_WINDOW: usize = 192;
-/// Primary host `USART2` baud rate (`BRR = 0x0060` at `60 MHz` APB1 = exact `0.000%` error on GD32F303 & T113-i).
-pub const HOST_SERIAL_BAUD: u32 = 625_000;
-/// Legacy host `USART2` fallback baud rate (`BRR = 0x0104` at `60 MHz` APB1, auto-detected before first valid frame).
+/// Klipper serial host receive window (`384 B`, backed by `512 B` `DMA0_CH5` RX ring & `448 B` parser buffer).
+pub const RECEIVE_WINDOW: usize = 384;
+/// Tier 0 host `USART2` baud rate (`BRR = 0x0030` = `60 MHz / 48` = exact `0.000%` error on GD32F303 & T113-i `DL=5`).
+pub const HOST_SERIAL_BAUD: u32 = 1_250_000;
+/// Tier 1 host `USART2` baud rate (`BRR = 0x0060` = `60 MHz / 96` = exact `0.000%` error on GD32F303 & T113-i `DL=10`).
+pub const HOST_SERIAL_BAUD_MID: u32 = 625_000;
+/// Tier 2 legacy host `USART2` fallback baud rate (`BRR = 0x0104` at `60 MHz` APB1, auto-detected pre-lock).
 pub const HOST_SERIAL_BAUD_LEGACY: u32 = 230_400;
 /// Klipper internal die-temperature ADC pseudo-pin (`ADC1_IN16`).
 pub const PIN_ADC_TEMPERATURE: u8 = 254;

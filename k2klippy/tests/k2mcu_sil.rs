@@ -601,7 +601,7 @@ fn k2klippy_boots_homes_prints_and_shuts_down_real_k2mcu_core_dual_mcus() {
         60.0,
         true,
     );
-    let noz = LiveK2McuServer::spawn::<1792>(
+    let noz = LiveK2McuServer::spawn::<1664>(
         noz_sock.clone(),
         BoardProfile::NozzleGd32f303xb,
         215.0,
@@ -1208,7 +1208,7 @@ fn k2klippy_load_filament_m109_long_wait_and_purge_never_hits_stepper_too_far_in
         0.0,
     );
     // Inject +400 ppm oscillator skew on nozzle_mcu so stale SecondarySync would drift visibly.
-    let noz = LiveK2McuServer::spawn_with_skew::<1792>(
+    let noz = LiveK2McuServer::spawn_with_skew::<1664>(
         noz_sock.clone(),
         BoardProfile::NozzleGd32f303xb,
         88.0,
