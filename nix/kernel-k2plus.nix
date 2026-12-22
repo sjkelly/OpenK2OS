@@ -69,11 +69,12 @@ pkgs.stdenv.mkDerivation {
         >> "$DTS_DIR/Makefile"
     fi
 
-    # Base sunxi_defconfig + K2 Plus fragment + built-in signed wireless-regdb
-    # (7.3 KiB, enables cfg80211 country=US / 5 GHz active scan before /overlay mounts)
+    # Base sunxi_defconfig + K2 Plus fragment + built-in wireless-regdb
+    # (~5 KiB baked read-only into kernel .rodata; enables cfg80211 country=US / 5 GHz
+    # active scan before /overlay mounts without PKCS7/X.509/RSA/MPI keyring bloat)
     make sunxi_defconfig
     scripts/kconfig/merge_config.sh -m .config ${configFragment}
-    bash scripts/config --set-str EXTRA_FIRMWARE "regulatory.db regulatory.db.p7s"
+    bash scripts/config --set-str EXTRA_FIRMWARE "regulatory.db"
     bash scripts/config --set-str EXTRA_FIRMWARE_DIR "${wirelessRegdb}/lib/firmware"
     make olddefconfig
 
@@ -109,7 +110,7 @@ pkgs.stdenv.mkDerivation {
                 act = resolved_map.get(sym, "<not enabled>")
                 errors.append(f"line {lineno}: requested `{s}` but resolved `{act}`")
 
-    req_fw = 'CONFIG_EXTRA_FIRMWARE="regulatory.db regulatory.db.p7s"'
+    req_fw = 'CONFIG_EXTRA_FIRMWARE="regulatory.db"'
     if req_fw not in resolved_set:
         errors.append(f"missing `{req_fw}` in resolved .config")
 
@@ -120,8 +121,10 @@ pkgs.stdenv.mkDerivation {
     print(f"Verified all Kconfig directives in {sys.argv[1]} against resolved .config.")
     PY
 
-    # Compile zImage once alongside both Slot A and Slot B K2 Plus DTBs
+    # Compile zImage once (tuned for Cortex-A7's in-order dual-issue pipeline)
+    # alongside both Slot A and Slot B K2 Plus DTBs
     make -j"$NIX_BUILD_CORES" \
+      KCFLAGS="-mtune=cortex-a7" \
       zImage \
       allwinner/sun8i-t113i-creality-k2plus-slotA.dtb \
       allwinner/sun8i-t113i-creality-k2plus-slotB.dtb

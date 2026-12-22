@@ -343,8 +343,8 @@ pub fn serve(listener: TcpListener, hub: Arc<CameraHub>, should_stop: impl Fn() 
 mod tests {
     use super::*;
     use crate::config::Config;
+    use crate::crypto;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use str0m::crypto::from_feature_flags;
     use str0m::media::{Direction, MediaKind};
     use str0m::net::Protocol;
     use str0m::{Candidate, RtcConfig};
@@ -361,7 +361,7 @@ mod tests {
 
     #[test]
     fn whep_options_post_patch_delete_round_trip() {
-        from_feature_flags().install_process_default();
+        crypto::default_provider().install_process_default();
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -434,7 +434,7 @@ mod tests {
 
     #[test]
     fn whep_http_error_and_get_paths() {
-        from_feature_flags().install_process_default();
+        crypto::default_provider().install_process_default();
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();

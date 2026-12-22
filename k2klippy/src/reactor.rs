@@ -2,9 +2,9 @@
 //! Deterministic Linux `epoll` + `CLOCK_MONOTONIC` nanosecond timer-wheel reactor.
 //!
 //! Provides single-threaded deterministic event dispatch matching Klipper's `reactor.py`:
-//! - `epoll_create1(EPOLL_CLOEXEC)` file-descriptor readiness multiplexing.
-//! - `CLOCK_MONOTONIC` `u64` nanosecond min-heap (`BinaryHeap`) timer wheel with `NEVER` sentinel.
-//! - Cross-thread wake self-pipe (`O_NONBLOCK | O_CLOEXEC`) + lock-guarded async callback queue.
+//! - `epoll_create1(EPOLL_CLOEXEC)` + `epoll_pwait2(2)` nanosecond-precision readiness multiplexing.
+//! - `CLOCK_MONOTONIC_RAW` `u64` nanosecond min-heap (`BinaryHeap`) timer wheel with `NEVER` sentinel.
+//! - Single-FD cross-thread wake `eventfd(2)` (`EFD_NONBLOCK | EFD_CLOEXEC`) + lock-guarded async queue.
 //! - Optional real-time memory locking (`mlockall`) and `SCHED_FIFO` thread scheduling.
 
 use std::cmp::Ordering;
@@ -23,7 +23,18 @@ pub const NEVER: f64 = 9_999_999_999_999_999.0;
 pub const NOW: f64 = 0.0;
 
 const NEVER_NS: u64 = u64::MAX;
-const WAKE_PIPE_TOKEN: u64 = u64::MAX;
+const WAKE_EVENT_TOKEN: u64 = u64::MAX;
+
+/// Linux `epoll_pwait2(2)` syscall number (`441` on ARM32 EABI, x86_64, and aarch64).
+const SYS_EPOLL_PWAIT2: libc::c_long = 441;
+
+/// Architecture-independent Linux 64-bit `struct __kernel_timespec` for `epoll_pwait2(2)`
+/// (always 16 bytes even on 32-bit ARMv7 toolchains).
+#[repr(C)]
+struct KernelTimespec {
+    tv_sec: i64,
+    tv_nsec: i64,
+}
 
 /// Bitflags for reactor file-descriptor readiness registration.
 pub const EVENT_READ: u32 = (libc::EPOLLIN | libc::EPOLLRDHUP) as u32;
@@ -121,21 +132,25 @@ struct FdSlot {
 }
 
 struct SharedWakeQueue {
-    wake_write_fd: RawFd,
+    wake_fd: RawFd,
     closed: AtomicBool,
     stop_requested: AtomicBool,
     callbacks: Mutex<Vec<AsyncCallback>>,
 }
 
 impl SharedWakeQueue {
-    fn notify_pipe(&self) {
+    fn notify_wake(&self) {
         if self.closed.load(AtomicOrdering::Acquire) {
             return;
         }
-        let byte: [u8; 1] = [1];
-        // SAFETY: `wake_write_fd` is a valid non-blocking pipe write end until `Reactor::drop`.
+        let val: u64 = 1;
+        // SAFETY: `wake_fd` is a valid non-blocking `eventfd` until `Reactor::drop`.
         unsafe {
-            let _ = libc::write(self.wake_write_fd, byte.as_ptr().cast(), 1);
+            let _ = libc::write(
+                self.wake_fd,
+                (&val as *const u64).cast(),
+                std::mem::size_of::<u64>(),
+            );
         }
     }
 }
@@ -147,9 +162,9 @@ pub struct ReactorWaker {
 }
 
 impl ReactorWaker {
-    /// Wake `epoll_wait` immediately without queuing a closure.
+    /// Wake `epoll_pwait2` immediately without queuing a closure.
     pub fn wake(&self) {
-        self.inner.notify_pipe();
+        self.inner.notify_wake();
     }
 
     /// Request the reactor loop to exit cleanly at the next iteration boundary.
@@ -157,10 +172,10 @@ impl ReactorWaker {
         self.inner
             .stop_requested
             .store(true, AtomicOrdering::Release);
-        self.inner.notify_pipe();
+        self.inner.notify_wake();
     }
 
-    /// Enqueue a closure to execute on the reactor thread and wake `epoll_wait`.
+    /// Enqueue a closure to execute on the reactor thread and wake `epoll_pwait2`.
     pub fn send_async<F>(&self, cb: F)
     where
         F: FnOnce(&mut Reactor, f64) + Send + 'static,
@@ -169,7 +184,7 @@ impl ReactorWaker {
             let mut guard = self.inner.callbacks.lock().unwrap();
             guard.push(Box::new(cb));
         }
-        self.inner.notify_pipe();
+        self.inner.notify_wake();
     }
 }
 
@@ -283,8 +298,7 @@ pub fn pin_thread_sched_other_on_cpu(cpu_id: usize) {
 /// Single-threaded deterministic `epoll` + monotonic timer-wheel reactor.
 pub struct Reactor {
     epoll_fd: RawFd,
-    wake_read_fd: RawFd,
-    wake_write_fd: RawFd,
+    wake_fd: RawFd,
     wake_shared: Arc<SharedWakeQueue>,
     timers: Slab<TimerSlot>,
     heap: BinaryHeap<HeapEntry>,
@@ -294,7 +308,7 @@ pub struct Reactor {
 }
 
 impl Reactor {
-    /// Create a new `epoll` reactor with a `CLOEXEC | NONBLOCK` cross-thread wake pipe.
+    /// Create a new `epoll` reactor with a single-FD `EFD_NONBLOCK | EFD_CLOEXEC` wake `eventfd`.
     pub fn new() -> io::Result<Self> {
         // SAFETY: Creates a new epoll instance with `EPOLL_CLOEXEC`.
         let epoll_fd = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
@@ -302,10 +316,9 @@ impl Reactor {
             return Err(io::Error::last_os_error());
         }
 
-        let mut fds = [0 as libc::c_int; 2];
-        // SAFETY: Creates a non-blocking `CLOEXEC` self-pipe for cross-thread wakeups.
-        let pipe_rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) };
-        if pipe_rc != 0 {
+        // SAFETY: Creates a non-blocking `CLOEXEC` eventfd for cross-thread wakeups.
+        let wake_fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+        if wake_fd < 0 {
             let err = io::Error::last_os_error();
             unsafe {
                 libc::close(epoll_fd);
@@ -313,28 +326,24 @@ impl Reactor {
             return Err(err);
         }
 
-        let wake_read_fd = fds[0];
-        let wake_write_fd = fds[1];
-
         let mut ev = libc::epoll_event {
             events: libc::EPOLLIN as u32,
-            u64: WAKE_PIPE_TOKEN,
+            u64: WAKE_EVENT_TOKEN,
         };
-        // SAFETY: Registers `wake_read_fd` on `epoll_fd`.
+        // SAFETY: Registers `wake_fd` on `epoll_fd`.
         let ctl_rc =
-            unsafe { libc::epoll_ctl(epoll_fd, libc::EPOLL_CTL_ADD, wake_read_fd, &mut ev) };
+            unsafe { libc::epoll_ctl(epoll_fd, libc::EPOLL_CTL_ADD, wake_fd, &mut ev) };
         if ctl_rc != 0 {
             let err = io::Error::last_os_error();
             unsafe {
-                libc::close(wake_read_fd);
-                libc::close(wake_write_fd);
+                libc::close(wake_fd);
                 libc::close(epoll_fd);
             }
             return Err(err);
         }
 
         let wake_shared = Arc::new(SharedWakeQueue {
-            wake_write_fd,
+            wake_fd,
             closed: AtomicBool::new(false),
             stop_requested: AtomicBool::new(false),
             callbacks: Mutex::new(Vec::new()),
@@ -342,8 +351,7 @@ impl Reactor {
 
         Ok(Self {
             epoll_fd,
-            wake_read_fd,
-            wake_write_fd,
+            wake_fd,
             wake_shared,
             timers: Slab::new(),
             heap: BinaryHeap::new(),
@@ -371,7 +379,7 @@ impl Reactor {
         self.wake_shared
             .stop_requested
             .store(true, AtomicOrdering::Release);
-        self.wake_shared.notify_pipe();
+        self.wake_shared.notify_wake();
     }
 
     pub fn is_stop_requested(&self) -> bool {
@@ -505,22 +513,50 @@ impl Reactor {
         self.drain_async_callbacks();
 
         // 2. Fire all due timers in deterministic monotonic order.
-        let timeout_ms = self.dispatch_due_timers(max_wait_ms);
+        let timeout_ns = self.dispatch_due_timers(max_wait_ms);
         if self.is_stop_requested() {
             return Ok(());
         }
 
-        // 3. Wait for FD readiness or next timer deadline via `epoll_wait`.
+        // 3. Wait for FD readiness or next timer deadline via nanosecond `epoll_pwait2(2)`
+        //    (falling back seamlessly to millisecond `epoll_wait` only on `ENOSYS`).
         let mut events = [libc::epoll_event { events: 0, u64: 0 }; 32];
-        // SAFETY: `events` is a valid stack array of 32 `epoll_event`s.
-        let n = unsafe {
-            libc::epoll_wait(
+        let ts_opt = timeout_ns.map(|ns| KernelTimespec {
+            tv_sec: (ns / 1_000_000_000) as i64,
+            tv_nsec: (ns % 1_000_000_000) as i64,
+        });
+        let ts_ptr = match ts_opt.as_ref() {
+            Some(ts) => ts as *const KernelTimespec,
+            None => std::ptr::null(),
+        };
+        // SAFETY: `events` is a valid stack array of 32 `epoll_event`s and `ts_ptr` is
+        // either NULL (infinite wait) or points to a valid 64-bit `KernelTimespec`.
+        let mut n = unsafe {
+            libc::syscall(
+                SYS_EPOLL_PWAIT2,
                 self.epoll_fd,
                 events.as_mut_ptr(),
                 events.len() as libc::c_int,
-                timeout_ms,
-            )
+                ts_ptr,
+                std::ptr::null::<libc::c_void>(),
+                std::mem::size_of::<u64>(),
+            ) as libc::c_int
         };
+        if n < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ENOSYS) {
+            let timeout_ms = match timeout_ns {
+                Some(0) => 0,
+                Some(ns) => ns.div_ceil(1_000_000).min(i32::MAX as u64) as i32,
+                None => -1,
+            };
+            n = unsafe {
+                libc::epoll_wait(
+                    self.epoll_fd,
+                    events.as_mut_ptr(),
+                    events.len() as libc::c_int,
+                    timeout_ms,
+                )
+            };
+        }
         if n < 0 {
             let err = io::Error::last_os_error();
             if err.kind() == io::ErrorKind::Interrupted {
@@ -531,8 +567,8 @@ impl Reactor {
 
         let eventtime = monotonic_sec();
         for ev in &events[..(n as usize)] {
-            if ev.u64 == WAKE_PIPE_TOKEN {
-                self.drain_wake_pipe();
+            if ev.u64 == WAKE_EVENT_TOKEN {
+                self.drain_wake_eventfd();
                 self.drain_async_callbacks();
                 continue;
             }
@@ -565,20 +601,15 @@ impl Reactor {
         Ok(())
     }
 
-    fn drain_wake_pipe(&self) {
-        let mut buf = [0u8; 64];
-        loop {
-            // SAFETY: Non-blocking read draining wake bytes from `self.wake_read_fd`.
-            let n = unsafe {
-                libc::read(
-                    self.wake_read_fd,
-                    buf.as_mut_ptr().cast(),
-                    buf.len(),
-                )
-            };
-            if n <= 0 {
-                break;
-            }
+    fn drain_wake_eventfd(&self) {
+        let mut val: u64 = 0;
+        // SAFETY: Non-blocking 8-byte read resets the kernel `eventfd` counter in one syscall.
+        unsafe {
+            let _ = libc::read(
+                self.wake_fd,
+                (&mut val as *mut u64).cast(),
+                std::mem::size_of::<u64>(),
+            );
         }
     }
 
@@ -597,7 +628,8 @@ impl Reactor {
     }
 
     /// Dispatch due timers (bounded per pass so a zero-interval timer cannot starve `epoll`).
-    fn dispatch_due_timers(&mut self, max_wait_ms: Option<i32>) -> i32 {
+    /// Returns remaining nanoseconds until the earliest active timer (`None` = infinite wait).
+    fn dispatch_due_timers(&mut self, max_wait_ms: Option<i32>) -> Option<u64> {
         let mut fired = 0usize;
         while fired < 256 && !self.is_stop_requested() {
             let now_ns = monotonic_ns();
@@ -654,9 +686,9 @@ impl Reactor {
             }
         }
 
-        // Compute remaining ms until the earliest active timer.
+        // Compute exact remaining nanoseconds until the earliest active timer.
         let now_ns = monotonic_ns();
-        let next_timeout = loop {
+        let next_timeout_ns = loop {
             let Some(&top) = self.heap.peek() else {
                 break None;
             };
@@ -669,19 +701,24 @@ impl Reactor {
                 continue;
             }
             if top.wake_ns <= now_ns {
-                break Some(0i32);
+                break Some(0u64);
             }
-            let diff_ns = top.wake_ns - now_ns;
-            // Round up sub-millisecond remainder so we don't wake slightly early and spin.
-            let diff_ms = diff_ns.div_ceil(1_000_000);
-            break Some(diff_ms.min(i32::MAX as u64) as i32);
+            break Some(top.wake_ns - now_ns);
         };
 
-        match (next_timeout, max_wait_ms) {
-            (Some(t), Some(m)) => t.min(m),
-            (Some(t), None) => t,
-            (None, Some(m)) => m,
-            (None, None) => -1,
+        let cap_ns = max_wait_ms.and_then(|m| {
+            if m < 0 {
+                None
+            } else {
+                Some((m as u64).saturating_mul(1_000_000))
+            }
+        });
+
+        match (next_timeout_ns, cap_ns) {
+            (Some(t), Some(m)) => Some(t.min(m)),
+            (Some(t), None) => Some(t),
+            (None, Some(m)) => Some(m),
+            (None, None) => None,
         }
     }
 }
@@ -691,10 +728,9 @@ impl Drop for Reactor {
         self.wake_shared
             .closed
             .store(true, AtomicOrdering::Release);
-        // SAFETY: Closes owned wake-pipe and epoll file descriptors once.
+        // SAFETY: Closes owned `eventfd` and `epoll` file descriptors once.
         unsafe {
-            libc::close(self.wake_read_fd);
-            libc::close(self.wake_write_fd);
+            libc::close(self.wake_fd);
             libc::close(self.epoll_fd);
         }
     }

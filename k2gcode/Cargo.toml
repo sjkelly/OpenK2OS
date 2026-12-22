@@ -6,6 +6,7 @@ license.workspace = true
 description = "Static pure-Rust streaming G-code object preprocessor, metadata parser, and thumbnail extractor for Creality K2"
 
 [dependencies]
+libc = "0.2"
 png = "0.17"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
