@@ -24,8 +24,9 @@ pub const MAX_OIDS: usize = 48;
 const RX_BUF_CAP: usize = RECEIVE_WINDOW + MESSAGE_MAX;
 /// Periodic `stats` interval (`5.0 s` at `120 MHz`, matching Klipper `sched_stats`).
 const STATS_PERIOD_TICKS: u32 = CLOCK_FREQ_HZ * 5;
-/// Idle timer heartbeat ceiling (`100 ms` at `120 MHz` — 5x inside 500 ms `IWDG` and `< 139.8 ms` 24-bit `SysTick`).
-const IDLE_HEARTBEAT_TICKS: u32 = CLOCK_FREQ_HZ / 10;
+/// Idle timer heartbeat ceiling (`20 ms` = `50 Hz` at `120 MHz`, strictly below Klipper's `25 ms` `rto`
+/// so `DMA0_CH5` RX is always polled before any retransmit timeout while keeping `WFI` ~99.99%).
+const IDLE_HEARTBEAT_TICKS: u32 = CLOCK_FREQ_HZ / 50;
 
 /// Zero-sized compile-time placeholder for peripherals dead-stripped on a specific MCU board.
 #[derive(Clone, Copy)]

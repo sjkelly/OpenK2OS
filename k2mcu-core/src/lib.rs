@@ -2460,10 +2460,10 @@ mod tests {
             }
             let mut p = 0;
             let _oid = vlq_decode_u8(body, &mut p).unwrap();
-            let _next_clk = vlq_decode_u32(body, &mut p).unwrap();
+            let next_clk = vlq_decode_u32(body, &mut p).unwrap();
             let cnt = vlq_decode_u32(body, &mut p).unwrap();
             let count_clk = vlq_decode_u32(body, &mut p).unwrap();
-            cnt == 42 && count_clk == 1_050_000
+            next_clk == 1_010_000 + 1_200_000 + 180_000 && cnt == 42 && count_clk == 1_050_000
         }));
 
         // NozzleBoardSpec rejects CONFIG_Z_ALIGN!

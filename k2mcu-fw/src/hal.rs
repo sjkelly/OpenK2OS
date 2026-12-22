@@ -125,12 +125,17 @@ pub unsafe fn usart2_init() {
     );
 }
 
-/// `USART2` `IDLEF` interrupt handler (priority `0x00`): fires ONCE per host burst, clears `IDLEF`
-/// via `STAT0` -> `DATA` read sequence (UM §17.4.1), and wakes `WFI`!
+/// `USART2` `IDLEF` interrupt handler (priority `0x00`): fires ONCE per host burst, waits a few
+/// AHB cycles for `DMA0_CH5` to drain any just-arrived `RBNE` byte so the CPU never steals a byte
+/// from DMA, clears `IDLEF` via `STAT0` -> `DATA` read sequence (UM §17.4.1), and wakes `WFI`!
 #[inline(always)]
 pub unsafe fn usart2_irq_handler() {
     let stat = rd32(USART2_BASE + USART_STAT_OFF);
     if (stat & (USART_STAT_IDLE | USART_STAT_ORE)) != 0 {
+        let mut spin = 0u32;
+        while (rd32(USART2_BASE + USART_STAT_OFF) & USART_STAT_RXNE) != 0 && spin < 64 {
+            spin += 1;
+        }
         let _ = rd32(USART2_BASE + USART_DATA_OFF);
     }
 }
@@ -209,8 +214,13 @@ pub unsafe fn usart3_irq_handler() {
 const EXTI_MAX_COUNTERS: usize = 6;
 const EXTI_OWNER_NONE: u8 = 0;
 const EXTI_OWNER_PRTOUCH: u8 = 0xFF;
+/// 100 us (`12,000` ticks @ 120 MHz) edge-blanking window: rejects sub-100 us open-collector
+/// pull-up chatter & PWM EMI spikes while cleanly counting tachs up to 5 kHz (`150,000 RPM` @ 2 PPR).
+const EXTI_TACH_DEBOUNCE_TICKS: u32 = 12_000;
 
 static mut G_EXTI_OWNER: [u8; 16] = [0; 16];
+static mut G_EXTI_PIN: [u8; EXTI_MAX_COUNTERS] = [0; EXTI_MAX_COUNTERS];
+static mut G_EXTI_LAST_LVL: [u8; EXTI_MAX_COUNTERS] = [0; EXTI_MAX_COUNTERS];
 static mut G_EXTI_CNT: [u32; EXTI_MAX_COUNTERS] = [0; EXTI_MAX_COUNTERS];
 static mut G_EXTI_CLK: [u32; EXTI_MAX_COUNTERS] = [0; EXTI_MAX_COUNTERS];
 static mut G_EXTI_PRTOUCH_FIRED: bool = false;
@@ -234,9 +244,22 @@ unsafe fn exti_dispatch_range(mask: u32) {
             write_volatile(addr_of_mut!(G_EXTI_PRTOUCH_FIRED), true);
         } else if (1..=(EXTI_MAX_COUNTERS as u8)).contains(&owner) {
             let idx = (owner - 1) as usize;
+            let pin = read_volatile(addr_of!(G_EXTI_PIN).cast::<u8>().add(idx));
+            let cur_lvl =
+                ((rd32(gpio_base(pin >> 4) + GPIO_ISTAT_OFF) >> (pin & 0x0F)) & 1) as u8;
+            let lvl_ptr = addr_of_mut!(G_EXTI_LAST_LVL).cast::<u8>().add(idx);
+            let prev_lvl = read_volatile(lvl_ptr);
             let c_ptr = addr_of_mut!(G_EXTI_CNT).cast::<u32>().add(idx);
-            write_volatile(c_ptr, read_volatile(c_ptr).wrapping_add(1));
-            write_volatile(addr_of_mut!(G_EXTI_CLK).cast::<u32>().add(idx), now);
+            let cnt = read_volatile(c_ptr);
+            let clk_ptr = addr_of_mut!(G_EXTI_CLK).cast::<u32>().add(idx);
+            let prev_clk = read_volatile(clk_ptr);
+            if cur_lvl != prev_lvl
+                && (cnt == 0 || now.wrapping_sub(prev_clk) >= EXTI_TACH_DEBOUNCE_TICKS)
+            {
+                write_volatile(lvl_ptr, cur_lvl);
+                write_volatile(c_ptr, cnt.wrapping_add(1));
+                write_volatile(clk_ptr, now);
+            }
         }
     }
 }
@@ -792,6 +815,10 @@ impl<const ALLOW_USART3: bool> McuHardware for Gd32F303Hal<ALLOW_USART3> {
                 let bit_mask = 1u32 << line;
                 wr32(EXTI_INTEN, rd32(EXTI_INTEN) & !bit_mask);
                 Self::afio_select_exti(pin);
+                let init_lvl =
+                    ((rd32(gpio_base(pin >> 4) + GPIO_ISTAT_OFF) >> (pin & 0x0F)) & 1) as u8;
+                write_volatile(addr_of_mut!(G_EXTI_PIN).cast::<u8>().add(idx), pin);
+                write_volatile(addr_of_mut!(G_EXTI_LAST_LVL).cast::<u8>().add(idx), init_lvl);
                 write_volatile(addr_of_mut!(G_EXTI_CNT).cast::<u32>().add(idx), 0);
                 write_volatile(addr_of_mut!(G_EXTI_CLK).cast::<u32>().add(idx), 0);
                 write_volatile(owner_ptr, counter_idx + 1);
@@ -817,6 +844,8 @@ impl<const ALLOW_USART3: bool> McuHardware for Gd32F303Hal<ALLOW_USART3> {
                 write_volatile(addr_of_mut!(G_EXTI_OWNER).cast::<u8>().add(i), 0);
             }
             for i in 0..EXTI_MAX_COUNTERS {
+                write_volatile(addr_of_mut!(G_EXTI_PIN).cast::<u8>().add(i), 0);
+                write_volatile(addr_of_mut!(G_EXTI_LAST_LVL).cast::<u8>().add(i), 0);
                 write_volatile(addr_of_mut!(G_EXTI_CNT).cast::<u32>().add(i), 0);
                 write_volatile(addr_of_mut!(G_EXTI_CLK).cast::<u32>().add(i), 0);
             }

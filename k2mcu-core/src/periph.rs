@@ -965,16 +965,23 @@ impl PulseCounter {
         if !self.timer_active {
             return;
         }
+        let now = hw.clock_ticks();
         if self.hw_exti {
             let (cnt, clk) = hw.exti_read_counter(self.counter_idx);
             self.count = cnt;
             self.count_clock = clk;
             self.next_report = self.next_report.wrapping_add(self.sample_ticks);
             self.waketime = self.next_report;
-            self.pending_report = Some((self.oid, self.next_report, self.count, self.count_clock));
+            // Klipper host computes `sample_time = next_clock - poll_ticks`, so the wire
+            // `next_clock` field must be `now + poll_ticks` (matching upstream `pulse_counter.c`).
+            self.pending_report = Some((
+                self.oid,
+                now.wrapping_add(self.poll_ticks),
+                self.count,
+                self.count_clock,
+            ));
             return;
         }
-        let now = hw.clock_ticks();
         let st = hw.gpio_read_input(self.pin);
         // Match upstream Klipper `src/pulse_counter.c`: count every level transition (both edges; host scales ppr*2).
         if st != self.last_state {
@@ -985,7 +992,7 @@ impl PulseCounter {
         self.waketime = self.waketime.wrapping_add(self.poll_ticks);
         if time_is_after_or_eq(now, self.next_report) {
             self.next_report = self.next_report.wrapping_add(self.sample_ticks);
-            self.pending_report = Some((self.oid, self.next_report, self.count, self.count_clock));
+            self.pending_report = Some((self.oid, self.waketime, self.count, self.count_clock));
         }
     }
 }
