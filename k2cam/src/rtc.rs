@@ -8,12 +8,12 @@ use std::time::{Duration, Instant};
 
 use str0m::change::SdpOffer;
 use str0m::config::DtlsCert;
-use str0m::crypto::from_feature_flags;
 use str0m::format::Codec;
 use str0m::media::{Direction, Frequency, MediaKind, MediaTime, Mid, Pt};
 use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc, RtcConfig};
 
+use crate::crypto;
 use crate::hub::{CameraHub, Subscription};
 
 const POLL_SLICE: Duration = Duration::from_millis(15);
@@ -25,7 +25,7 @@ static SHARED_DTLS_CERT: OnceLock<Option<DtlsCert>> = OnceLock::new();
 /// Avoids multi-second first-connection stalls and per-viewer keygen CPU spikes on ARMv7.
 pub fn shared_dtls_cert() -> Option<DtlsCert> {
     SHARED_DTLS_CERT
-        .get_or_init(|| from_feature_flags().dtls_provider.generate_certificate())
+        .get_or_init(|| crypto::default_provider().dtls_provider.generate_certificate())
         .clone()
 }
 
@@ -264,12 +264,11 @@ fn run_session(
 mod tests {
     use super::*;
     use crate::config::Config;
-    use str0m::crypto::from_feature_flags;
     use std::net::Ipv4Addr;
 
     #[test]
     fn mainsail_mediamtx_offer_negotiates_h264_msid_and_rejects_audio() {
-        from_feature_flags().install_process_default();
+        crypto::default_provider().install_process_default();
 
         // Build a real client offer matching Mainsail's WebrtcMediaMTX.vue:
         // video: sendrecv + audio: sendrecv
@@ -307,7 +306,7 @@ mod tests {
 
     #[test]
     fn loopback_webrtc_delivers_h264_keyframe_over_dtls_srtp() {
-        from_feature_flags().install_process_default();
+        crypto::default_provider().install_process_default();
 
         let mut client = RtcConfig::new().build(Instant::now());
         let client_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -404,7 +403,7 @@ mod tests {
 
     #[test]
     fn spawn_whep_session_error_paths_and_ipv6() {
-        from_feature_flags().install_process_default();
+        crypto::default_provider().install_process_default();
         let hub = CameraHub::new(Config::default());
 
         assert!(spawn_whep_session("not sdp", IpAddr::V4(Ipv4Addr::LOCALHOST), Arc::clone(&hub)).is_err());

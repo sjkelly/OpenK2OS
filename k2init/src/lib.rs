@@ -21,7 +21,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Size in bytes of `s6`'s binary `supervise/status` structure (`s6_svstatus_unpack`).
@@ -40,21 +40,180 @@ const DEFAULT_SHIM_SERVICES: &[&str] = &[
     "KlipperScreen",
 ];
 
-static SIG_PIPE_W: AtomicI32 = AtomicI32::new(-1);
-static GOT_TERM_OR_INT: AtomicBool = AtomicBool::new(false);
-static GOT_HUP: AtomicBool = AtomicBool::new(false);
+/// Default Linux cgroups v2 hierarchy root mounted by `/init`.
+const DEFAULT_CGROUP_ROOT: &str = "/sys/fs/cgroup";
+/// Default Linux hardware watchdog device (`CONFIG_SUNXI_WATCHDOG=y` on K2 Plus).
+const DEFAULT_WATCHDOG_PATH: &str = "/dev/watchdog";
+/// Linux `WDIOC_KEEPALIVE` (`_IOR('W', 5, int)`).
+const WDIOC_KEEPALIVE: libc::c_ulong = 0x8004_5705;
+/// Linux `WDIOC_SETTIMEOUT` (`_IOWR('W', 6, int)`).
+const WDIOC_SETTIMEOUT: libc::c_ulong = 0xC004_5706;
+/// Hardware watchdog timeout in seconds (`sunxi_wdt` max timeout is 16 s).
+const WATCHDOG_TIMEOUT_SECS: libc::c_int = 16;
+/// Pet the hardware watchdog at least every 4 s inside the PID-1 supervisor loop.
+const WATCHDOG_PET_INTERVAL_MS: u64 = 4_000;
+/// `pids.max` guardrail for auxiliary services (prevents fork leaks from starving `k2host`).
+const AUX_SERVICE_PIDS_MAX: &str = "64";
 
-extern "C" fn signal_handler(sig: libc::c_int) {
-    if sig == libc::SIGTERM || sig == libc::SIGINT {
-        GOT_TERM_OR_INT.store(true, Ordering::Relaxed);
-    } else if sig == libc::SIGHUP {
-        GOT_HUP.store(true, Ordering::Relaxed);
+/// Per-service cgroup v2 handle enabling leak-proof `cgroup.kill` teardown and `pids.max` caps.
+struct ServiceCgroup {
+    procs_cpath: CString,
+    kill_path: PathBuf,
+}
+
+impl ServiceCgroup {
+    fn create(root: &Path, service_name: &str) -> Option<Self> {
+        if !root.join("cgroup.controllers").exists() {
+            return None;
+        }
+        let sanitized: String = service_name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        if sanitized.is_empty() {
+            return None;
+        }
+        let dir = root.join(format!("k2-{sanitized}"));
+        fs::create_dir_all(&dir).ok()?;
+
+        // Cap auxiliary services at `AUX_SERVICE_PIDS_MAX` tasks while keeping `k2host` uncapped.
+        if !matches!(service_name, "k2host" | "klipper" | "moonraker") {
+            let _ = fs::write(dir.join("pids.max"), format!("{AUX_SERVICE_PIDS_MAX}\n"));
+        }
+
+        let procs_cpath = path_to_cstring(&dir.join("cgroup.procs"))?;
+        let kill_path = dir.join("cgroup.kill");
+        Some(Self {
+            procs_cpath,
+            kill_path,
+        })
     }
-    let fd = SIG_PIPE_W.load(Ordering::Relaxed);
-    if fd >= 0 {
-        let byte: u8 = sig as u8;
+
+    fn kill_tree(&self) -> bool {
+        fs::write(&self.kill_path, b"1\n").is_ok()
+    }
+}
+
+fn enable_cgroup_pids_controller(root: &Path) {
+    if root.join("cgroup.controllers").exists() {
+        let _ = fs::write(root.join("cgroup.subtree_control"), b"+pids\n");
+    }
+}
+
+/// Optional Linux hardware watchdog (`/dev/watchdog`) keepalive handle for PID 1.
+struct HardwareWatchdog {
+    fd: RawFd,
+    last_pet_ms: u64,
+}
+
+impl HardwareWatchdog {
+    fn open(path: &Path, now_ms: u64) -> Option<Self> {
+        let c_path = path_to_cstring(path)?;
+        let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC) };
+        if fd < 0 {
+            return None;
+        }
+        let mut timeout = WATCHDOG_TIMEOUT_SECS;
         unsafe {
-            let _ = libc::write(fd, (&byte as *const u8).cast::<libc::c_void>(), 1);
+            let _ = libc::ioctl(fd, WDIOC_SETTIMEOUT as _, &mut timeout as *mut libc::c_int);
+        }
+        let mut wdt = Self { fd, last_pet_ms: 0 };
+        wdt.pet(now_ms);
+        Some(wdt)
+    }
+
+    fn pet(&mut self, now_ms: u64) {
+        let ok = unsafe { libc::ioctl(self.fd, WDIOC_KEEPALIVE as _, 0 as libc::c_int) == 0 };
+        if !ok {
+            let byte = b"1";
+            unsafe {
+                let _ = libc::write(self.fd, byte.as_ptr().cast::<libc::c_void>(), 1);
+            }
+        }
+        self.last_pet_ms = now_ms;
+    }
+
+    fn maybe_pet(&mut self, now_ms: u64) {
+        if now_ms.saturating_sub(self.last_pet_ms) >= WATCHDOG_PET_INTERVAL_MS {
+            self.pet(now_ms);
+        }
+    }
+
+    fn disarm_and_close(self) {
+        let magic = b"V";
+        unsafe {
+            let _ = libc::write(self.fd, magic.as_ptr().cast::<libc::c_void>(), 1);
+            libc::close(self.fd);
+        }
+    }
+}
+
+/// Linux `signalfd(2)` receiver replacing the legacy global self-pipe signal handler.
+struct SignalFd {
+    fd: RawFd,
+    prev_mask: libc::sigset_t,
+}
+
+impl SignalFd {
+    fn install() -> Option<Self> {
+        unsafe {
+            let mut mask: libc::sigset_t = std::mem::zeroed();
+            let mut prev_mask: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut mask);
+            for &sig in &[libc::SIGCHLD, libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+                libc::sigaddset(&mut mask, sig);
+            }
+            if libc::sigprocmask(libc::SIG_BLOCK, &mask, &mut prev_mask) != 0 {
+                return None;
+            }
+            let fd = libc::signalfd(-1, &mask, libc::SFD_NONBLOCK | libc::SFD_CLOEXEC);
+            if fd < 0 {
+                let _ = libc::sigprocmask(libc::SIG_SETMASK, &prev_mask, std::ptr::null_mut());
+                return None;
+            }
+            let _ = libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+            Some(Self { fd, prev_mask })
+        }
+    }
+
+    /// Drain queued signals; returns `(got_hup, got_term_or_int)`.
+    fn drain(&self) -> (bool, bool) {
+        let mut got_hup = false;
+        let mut got_term = false;
+        let mut info: libc::signalfd_siginfo = unsafe { std::mem::zeroed() };
+        let sz = std::mem::size_of::<libc::signalfd_siginfo>();
+        loop {
+            let n = unsafe {
+                libc::read(
+                    self.fd,
+                    (&mut info as *mut libc::signalfd_siginfo).cast::<libc::c_void>(),
+                    sz,
+                )
+            };
+            if n != sz as isize {
+                break;
+            }
+            match info.ssi_signo as libc::c_int {
+                libc::SIGHUP => got_hup = true,
+                libc::SIGTERM | libc::SIGINT => got_term = true,
+                _ => {}
+            }
+        }
+        (got_hup, got_term)
+    }
+}
+
+impl Drop for SignalFd {
+    fn drop(&mut self) {
+        unsafe {
+            libc::close(self.fd);
+            let _ = libc::sigprocmask(libc::SIG_SETMASK, &self.prev_mask, std::ptr::null_mut());
         }
     }
 }
@@ -398,10 +557,20 @@ struct ManagedService {
     restart_pending: bool,
     once_mode: bool,
     exit_when_down: bool,
+    cgroup: Option<ServiceCgroup>,
 }
 
 impl ManagedService {
+    #[allow(dead_code)]
     fn open(dir: PathBuf, now_ms: u64) -> Result<Self, String> {
+        Self::open_with_cgroup(dir, now_ms, None)
+    }
+
+    fn open_with_cgroup(
+        dir: PathBuf,
+        now_ms: u64,
+        cgroup_root: Option<&Path>,
+    ) -> Result<Self, String> {
         let sup_dir = dir.join("supervise");
         fs::create_dir_all(&sup_dir)
             .map_err(|e| format!("mkdir {}: {e}", sup_dir.display()))?;
@@ -441,6 +610,11 @@ impl ManagedService {
             return Err(format!("open({} O_WRONLY): {err}", ctl_path.display()));
         }
 
+        let cgroup = cgroup_root.and_then(|cg_root| {
+            let svc_name = dir.file_name().and_then(|n| n.to_str())?;
+            ServiceCgroup::create(cg_root, svc_name)
+        });
+
         let want_up = !dir.join("down").exists();
         let now_tai = Tai64N::now();
         let status = SvStatus {
@@ -464,6 +638,7 @@ impl ManagedService {
             restart_pending: false,
             once_mode: false,
             exit_when_down: false,
+            cgroup,
         })
     }
 
@@ -477,6 +652,13 @@ impl ManagedService {
                 }
             }
         }
+    }
+
+    fn kill_service_hard(&self) {
+        if let Some(ref cg) = self.cgroup {
+            let _ = cg.kill_tree();
+        }
+        self.signal_service(libc::SIGKILL);
     }
 
     fn spawn_if_due(&mut self, now_ms: u64) {
@@ -495,13 +677,14 @@ impl ManagedService {
             return;
         }
 
+        let cg_procs = self.cgroup.as_ref().map(|cg| cg.procs_cpath.clone());
         let mut cmd = Command::new(&run_path);
         cmd.current_dir(&self.dir)
             .stdin(Stdio::null())
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit());
         unsafe {
-            cmd.pre_exec(|| {
+            cmd.pre_exec(move || {
                 let mut empty: libc::sigset_t = std::mem::zeroed();
                 libc::sigemptyset(&mut empty);
                 libc::sigprocmask(libc::SIG_SETMASK, &empty, std::ptr::null_mut());
@@ -519,6 +702,16 @@ impl ManagedService {
                     libc::signal(sig, libc::SIG_DFL);
                 }
                 let _ = libc::setsid();
+                // Enroll child atomically into its cgroup v2 directory before `execve`
+                // (async-signal-safe `open`/`write`/`close` on pre-built `CString`).
+                if let Some(ref c_procs) = cg_procs {
+                    let fd = libc::open(c_procs.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
+                    if fd >= 0 {
+                        let self_pid = b"0";
+                        let _ = libc::write(fd, self_pid.as_ptr().cast::<libc::c_void>(), 1);
+                        libc::close(fd);
+                    }
+                }
                 Ok(())
             });
         }
@@ -598,7 +791,7 @@ impl ManagedService {
             }
             b't' => self.signal_service(libc::SIGTERM),
             b'k' => {
-                self.signal_service(libc::SIGKILL);
+                self.kill_service_hard();
                 self.kill_deadline_ms = None;
             }
             b'h' => self.signal_service(libc::SIGHUP),
@@ -662,6 +855,10 @@ impl ManagedService {
             self.next_start_ms = Some(now_ms.saturating_add(1000));
         } else {
             self.next_start_ms = None;
+            // Sweep any lingering grandchildren (e.g. detached helpers) when stopped.
+            if let Some(ref cg) = self.cgroup {
+                let _ = cg.kill_tree();
+            }
         }
         let _ = write_svstatus_atomic(&self.dir, &self.status);
     }
@@ -670,7 +867,7 @@ impl ManagedService {
         if self.status.pid != 0 {
             if let Some(dl) = self.kill_deadline_ms {
                 if now_ms >= dl {
-                    self.signal_service(libc::SIGKILL);
+                    self.kill_service_hard();
                     self.kill_deadline_ms = None;
                 }
             }
@@ -695,6 +892,7 @@ fn scan_service_dir(
     root: &Path,
     services: &mut BTreeMap<String, ManagedService>,
     now_ms: u64,
+    cgroup_root: Option<&Path>,
 ) {
     let Ok(entries) = fs::read_dir(root) else {
         return;
@@ -720,7 +918,7 @@ fn scan_service_dir(
         if !path.is_dir() || !is_executable_file(&path.join("run")) {
             continue;
         }
-        match ManagedService::open(path, now_ms) {
+        match ManagedService::open_with_cgroup(path, now_ms, cgroup_root) {
             Ok(svc) => {
                 services.insert(name.to_string(), svc);
             }
@@ -731,34 +929,13 @@ fn scan_service_dir(
     }
 }
 
-fn install_signal_pipe() -> Option<RawFd> {
-    let mut fds = [-1i32; 2];
-    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } != 0 {
-        return None;
-    }
-    SIG_PIPE_W.store(fds[1], Ordering::Relaxed);
-    GOT_TERM_OR_INT.store(false, Ordering::Relaxed);
-    GOT_HUP.store(false, Ordering::Relaxed);
-
-    unsafe {
-        let mut sa: libc::sigaction = std::mem::zeroed();
-        sa.sa_sigaction = signal_handler as *const () as usize;
-        libc::sigemptyset(&mut sa.sa_mask);
-        sa.sa_flags = libc::SA_RESTART | libc::SA_NOCLDSTOP;
-        for &sig in &[libc::SIGCHLD, libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
-            let _ = libc::sigaction(sig, &sa, std::ptr::null_mut());
-        }
-        let _ = libc::signal(libc::SIGPIPE, libc::SIG_IGN);
-    }
-    Some(fds[0])
-}
-
 /// Core supervisor loop (`s6-svscan` / `k2init`).
-/// When `install_signals` is `true` (production daemon / PID 1), uses a self-pipe
-/// signal handler and `waitpid(-1, ..., WNOHANG)` to reap all supervised children
-/// AND orphaned grandchildren reparented to PID 1.
+/// When `install_signals` is `true` (production daemon / PID 1), uses Linux `signalfd(2)`,
+/// optional `/sys/fs/cgroup` service isolation (`cgroup.kill` + `pids.max`), optional
+/// `/dev/watchdog` hardware keepalive, and `waitpid(-1, ..., WNOHANG)` to reap all
+/// supervised children AND orphaned grandchildren reparented to PID 1.
 /// When `install_signals` is `false` (in-process multi-threaded unit tests), polls
-/// tracked child PIDs directly without modifying process-wide signal handlers.
+/// tracked child PIDs directly without modifying process-wide signal masks.
 pub fn run_svscan_loop(
     service_root: &Path,
     stop_flag: &AtomicBool,
@@ -770,8 +947,22 @@ pub fn run_svscan_loop(
     }
 
     let is_pid1 = unsafe { libc::getpid() == 1 };
-    let sig_rfd = if install_signals {
-        install_signal_pipe()
+    let sig_fd = if install_signals {
+        SignalFd::install()
+    } else {
+        None
+    };
+
+    let cgroup_root = if is_pid1 {
+        let root = Path::new(DEFAULT_CGROUP_ROOT);
+        enable_cgroup_pids_controller(root);
+        Some(root)
+    } else {
+        None
+    };
+
+    let mut watchdog = if is_pid1 {
+        HardwareWatchdog::open(Path::new(DEFAULT_WATCHDOG_PATH), monotonic_ms())
     } else {
         None
     };
@@ -803,12 +994,15 @@ pub fn run_svscan_loop(
 
     let mut services: BTreeMap<String, ManagedService> = BTreeMap::new();
     let mut last_scan_ms = monotonic_ms();
-    scan_service_dir(service_root, &mut services, last_scan_ms);
+    scan_service_dir(service_root, &mut services, last_scan_ms, cgroup_root);
 
     let mut pollfds: Vec<libc::pollfd> = Vec::with_capacity(32);
 
     loop {
         let now_ms = monotonic_ms();
+        if let Some(ref mut wdt) = watchdog {
+            wdt.maybe_pet(now_ms);
+        }
 
         // 1. Drain all control FIFOs BEFORE reaping children so `s6-svc -d . && exit 0`
         //    inside a one-shot service script never schedules a spurious 1s respawn!
@@ -832,7 +1026,7 @@ pub fn run_svscan_loop(
                 for &b in &sbuf[..(n as usize)] {
                     match b {
                         b'a' | b'n' => {
-                            scan_service_dir(service_root, &mut services, now_ms);
+                            scan_service_dir(service_root, &mut services, now_ms, cgroup_root);
                             last_scan_ms = now_ms;
                         }
                         b't' | b'q' if !is_pid1 => {
@@ -844,16 +1038,13 @@ pub fn run_svscan_loop(
             }
         }
 
-        if let Some(rfd) = sig_rfd {
-            let mut dbuf = [0u8; 64];
-            while unsafe { libc::read(rfd, dbuf.as_mut_ptr().cast::<libc::c_void>(), dbuf.len()) }
-                > 0
-            {}
-            if GOT_HUP.swap(false, Ordering::Relaxed) {
-                scan_service_dir(service_root, &mut services, now_ms);
+        if let Some(ref sfd) = sig_fd {
+            let (got_hup, got_term) = sfd.drain();
+            if got_hup {
+                scan_service_dir(service_root, &mut services, now_ms, cgroup_root);
                 last_scan_ms = now_ms;
             }
-            if GOT_TERM_OR_INT.swap(false, Ordering::Relaxed) && !is_pid1 {
+            if got_term && !is_pid1 {
                 stop_flag.store(true, Ordering::Relaxed);
             }
         }
@@ -902,7 +1093,7 @@ pub fn run_svscan_loop(
         services.retain(|_, svc| !(svc.exit_when_down && svc.status.pid == 0));
 
         if now_ms.saturating_sub(last_scan_ms) >= 2000 {
-            scan_service_dir(service_root, &mut services, now_ms);
+            scan_service_dir(service_root, &mut services, now_ms, cgroup_root);
             last_scan_ms = now_ms;
         }
 
@@ -933,9 +1124,9 @@ pub fn run_svscan_loop(
         }
 
         pollfds.clear();
-        if let Some(rfd) = sig_rfd {
+        if let Some(ref sfd) = sig_fd {
             pollfds.push(libc::pollfd {
-                fd: rfd,
+                fd: sfd.fd,
                 events: libc::POLLIN,
                 revents: 0,
             });
@@ -988,7 +1179,7 @@ pub fn run_svscan_loop(
     }
     for svc in services.values_mut() {
         if svc.status.pid != 0 {
-            svc.signal_service(libc::SIGKILL);
+            svc.kill_service_hard();
             let mut wstat: libc::c_int = 0;
             unsafe {
                 let _ = libc::waitpid(svc.status.pid as libc::pid_t, &mut wstat, 0);
@@ -997,19 +1188,16 @@ pub fn run_svscan_loop(
         }
     }
 
+    if let Some(wdt) = watchdog {
+        wdt.disarm_and_close();
+    }
+    drop(sig_fd);
     unsafe {
         if svscan_wfd >= 0 {
             libc::close(svscan_wfd);
         }
         if svscan_rfd >= 0 {
             libc::close(svscan_rfd);
-        }
-        if let Some(rfd) = sig_rfd {
-            libc::close(rfd);
-        }
-        let wfd = SIG_PIPE_W.swap(-1, Ordering::Relaxed);
-        if wfd >= 0 {
-            libc::close(wfd);
         }
     }
     0
@@ -2162,11 +2350,11 @@ mod tests {
         make_exec(&svc_dir.join("run"), "#!/bin/sh\ntrap 'exit 0' TERM\nwhile :; do sleep 1; done\n");
 
         let mut services = BTreeMap::new();
-        scan_service_dir(&td.0.join("missing"), &mut services, 0);
-        scan_service_dir(&root, &mut services, 100);
+        scan_service_dir(&td.0.join("missing"), &mut services, 0, None);
+        scan_service_dir(&root, &mut services, 100, None);
         assert_eq!(services.len(), 1);
         // Re-scan ignores already-present service
-        scan_service_dir(&root, &mut services, 200);
+        scan_service_dir(&root, &mut services, 200, None);
         assert_eq!(services.len(), 1);
 
         let svc = services.get_mut("app").unwrap();
@@ -2473,5 +2661,48 @@ mod tests {
         assert_eq!(map_cmdline_to_unit("sh -c k2busd"), Some("klipper-k2busd.service"));
         assert_eq!(map_cmdline_to_unit("sh -c k2cam"), Some("webcamd.service"));
         assert_eq!(map_cmdline_to_unit("/usr/bin/unrelated"), None);
+    }
+
+    #[test]
+    fn cgroup_v2_helper_sets_pids_max_and_writes_cgroup_kill() {
+        let root = TempDir::new("cgroup");
+        fs::write(root.0.join("cgroup.controllers"), "pids\n").unwrap();
+        fs::write(root.0.join("cgroup.subtree_control"), "").unwrap();
+
+        enable_cgroup_pids_controller(&root.0);
+        assert_eq!(
+            fs::read_to_string(root.0.join("cgroup.subtree_control")).unwrap(),
+            "+pids\n"
+        );
+
+        let cg_cam = ServiceCgroup::create(&root.0, "k2cam").expect("k2cam cgroup");
+        assert_eq!(
+            fs::read_to_string(root.0.join("k2-k2cam/pids.max")).unwrap(),
+            "64\n"
+        );
+        assert!(cg_cam.kill_tree());
+        assert_eq!(
+            fs::read_to_string(root.0.join("k2-k2cam/cgroup.kill")).unwrap(),
+            "1\n"
+        );
+
+        // `k2host` stays uncapped (`pids.max` not written).
+        let _cg_host = ServiceCgroup::create(&root.0, "k2host").expect("k2host cgroup");
+        assert!(!root.0.join("k2-k2host/pids.max").exists());
+    }
+
+    #[test]
+    fn hardware_watchdog_helper_pets_and_writes_magic_close() {
+        let dir = TempDir::new("watchdog");
+        let dev = dir.0.join("watchdog");
+        fs::write(&dev, "").unwrap();
+
+        let mut wdt = HardwareWatchdog::open(&dev, 1000).expect("open mock watchdog");
+        // Within 4s interval -> no duplicate write; after 4s -> pets again; close writes 'V'.
+        wdt.maybe_pet(2000);
+        wdt.maybe_pet(6000);
+        wdt.disarm_and_close();
+        let data = fs::read_to_string(&dev).unwrap();
+        assert_eq!(data, "11V");
     }
 }

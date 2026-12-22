@@ -1896,7 +1896,30 @@ fn parse_first_u64(s: &str) -> Option<u64> {
 fn generate_uuid_v4() -> String {
     let mut bytes = [0u8; 16];
     let mut filled = false;
-    if let Ok(mut f) = File::open("/dev/urandom") {
+    // Prefer direct `getrandom(2)` syscall (zero FD open/close, backed by sun8i-ce-trng / virtio-rng).
+    let mut got = 0usize;
+    while got < bytes.len() {
+        let rc = unsafe {
+            libc::getrandom(
+                bytes[got..].as_mut_ptr().cast::<libc::c_void>(),
+                bytes.len() - got,
+                0,
+            )
+        };
+        if rc > 0 {
+            got += rc as usize;
+        } else if rc < 0 {
+            if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            break;
+        } else {
+            break;
+        }
+    }
+    if got == bytes.len() {
+        filled = true;
+    } else if let Ok(mut f) = File::open("/dev/urandom") {
         if f.read_exact(&mut bytes).is_ok() {
             filled = true;
         }

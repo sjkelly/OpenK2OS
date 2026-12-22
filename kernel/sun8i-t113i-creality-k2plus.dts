@@ -35,7 +35,7 @@
 
 	chosen {
 		stdout-path = "serial0:115200n8";
-		bootargs = "clk_ignore_unused console=ttyS0,115200 quiet loglevel=4 panic=10 irqaffinity=0 rcu_nocbs=1 brcmfmac.roamoff=1 root=/dev/mmcblk0p7 rootfstype=squashfs rootwait init=/init partitions=boot-resource@mmcblk0p1:env@mmcblk0p2:env-redund@mmcblk0p3:bootA@mmcblk0p4:bootB@mmcblk0p5:rootfsA@mmcblk0p6:rootfsB@mmcblk0p7:dsp0@mmcblk0p8:private@mmcblk0p9:rootfs_data@mmcblk0p10:rvA@mmcblk0p11:rvB@mmcblk0p12:rv_data@mmcblk0p13:UDISK@mmcblk0p14 cma=16M boot_type=2 gpt=1";
+		bootargs = "clk_ignore_unused console=ttyS0,115200 quiet loglevel=4 panic=10 irqaffinity=0 rcu_nocbs=1 brcmfmac.roamoff=1 root=/dev/mmcblk0p7 rootfstype=squashfs rootwait init=/init partitions=boot-resource@mmcblk0p1:env@mmcblk0p2:env-redund@mmcblk0p3:bootA@mmcblk0p4:bootB@mmcblk0p5:rootfsA@mmcblk0p6:rootfsB@mmcblk0p7:dsp0@mmcblk0p8:private@mmcblk0p9:rootfs_data@mmcblk0p10:rvA@mmcblk0p11:rvB@mmcblk0p12:rv_data@mmcblk0p13:UDISK@mmcblk0p14 cma=4M boot_type=2 gpt=1";
 		#address-cells = <1>;
 		#size-cells = <1>;
 		ranges;

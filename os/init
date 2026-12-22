@@ -50,7 +50,7 @@ mount -t devpts -o gid=5,mode=0620,noexec,nosuid devpts /dev/pts 2>/dev/null || 
 mount -t tmpfs -o mode=1777,nosuid,nodev tmpfs /dev/shm 2>/dev/null || true
 mount -t tmpfs -o mode=0755,nosuid,nodev,size=32M tmpfs /run 2>/dev/null || true
 mount -t tmpfs -o mode=1777,nosuid,nodev,size=128M tmpfs /tmp 2>/dev/null || true
-mount -t cgroup2 -o nsdelegate,memory_recursiveprot cgroup2 /sys/fs/cgroup 2>/dev/null \
+mount -t cgroup2 -o nsdelegate cgroup2 /sys/fs/cgroup 2>/dev/null \
     || mount -t cgroup2 cgroup2 /sys/fs/cgroup 2>/dev/null || true
 
 mkdir -p /run/lock /run/log /run/service /run/resolv /run/wpa_supplicant/client /tmp/okl-logs
@@ -269,15 +269,19 @@ if [ -d /mnt/UDISK/firmware/brcm ] && [ -d /lib/firmware/brcm ]; then
     fi
 fi
 
-# 5. zram0 zstd compressed swap (128 MiB)
+# 5. zram0 lz4 compressed swap (128 MiB; low-latency Cortex-A7 spill buffer)
 if [ -e /sys/block/zram0/disksize ]; then
-    if [ -w /sys/block/zram0/comp_algorithm ] \
-            && grep -qw zstd /sys/block/zram0/comp_algorithm 2>/dev/null; then
-        echo zstd > /sys/block/zram0/comp_algorithm 2>/dev/null || true
+    _zalg=""
+    if [ -w /sys/block/zram0/comp_algorithm ]; then
+        if grep -qw lz4 /sys/block/zram0/comp_algorithm 2>/dev/null; then
+            echo lz4 > /sys/block/zram0/comp_algorithm 2>/dev/null && _zalg=lz4 || true
+        elif grep -qw zstd /sys/block/zram0/comp_algorithm 2>/dev/null; then
+            echo zstd > /sys/block/zram0/comp_algorithm 2>/dev/null && _zalg=zstd || true
+        fi
     fi
     echo 134217728 > /sys/block/zram0/disksize 2>/dev/null || true
     if mkswap /dev/zram0 >/dev/null 2>&1 && swapon -p 100 /dev/zram0 2>/dev/null; then
-        log "Enabled 128 MiB zstd swap on /dev/zram0"
+        log "Enabled 128 MiB ${_zalg:-default} swap on /dev/zram0"
     fi
 fi
 

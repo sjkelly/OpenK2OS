@@ -7,7 +7,7 @@ description = "Pure-Rust Klipper host daemon for Creality K2 / K2 Plus"
 
 [dependencies]
 bytes = "1"
-flate2 = "1.1"
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 k2busd = { path = "../k2busd" }
 k2chelper = { path = "../k2chelper", features = ["std"] }
 k2fast = { path = "../k2fast", features = ["std"] }

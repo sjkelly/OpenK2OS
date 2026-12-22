@@ -1,4 +1,5 @@
 mod config;
+mod crypto;
 mod h264;
 mod hub;
 mod rtc;
@@ -8,8 +9,6 @@ mod whep;
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-
-use str0m::crypto::from_feature_flags;
 
 use crate::config::Config;
 use crate::hub::CameraHub;
@@ -39,7 +38,7 @@ pub fn cli_main_args(args: Vec<String>) -> i32 {
     };
 
     STOP_SIGNAL.store(false, Ordering::SeqCst);
-    from_feature_flags().install_process_default();
+    crypto::default_provider().install_process_default();
 
     // Pre-generate the shared self-signed DTLS certificate in the background at startup
     // so the first browser WHEP POST responds in milliseconds with zero keygen stall.

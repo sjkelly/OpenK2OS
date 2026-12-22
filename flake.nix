@@ -85,26 +85,6 @@
             rustc = rustToolchain;
           };
 
-          mkZigArmWrapper = name: mode:
-            pkgs.writeShellScriptBin name ''
-              export ZIG_GLOBAL_CACHE_DIR="''${TMPDIR:-/tmp}/zig-global"
-              export ZIG_LOCAL_CACHE_DIR="''${TMPDIR:-/tmp}/zig-local"
-              args=()
-              for a in "$@"; do
-                case "$a" in
-                  --target=*|-march=*|-mfpu=*) ;;
-                  *) args+=("$a") ;;
-                esac
-              done
-              exec ${pkgs.zig}/bin/zig ${mode} -target arm-linux-musleabihf -mcpu=cortex_a7 -mfpu=neon-vfpv4 "''${args[@]}" -fno-sanitize=all
-            '';
-
-          zigArmMuslCc = mkZigArmWrapper "zig-arm-musl-cc" "cc";
-          zigArmMuslCxx = mkZigArmWrapper "zig-arm-musl-cxx" "c++";
-          zigArmMuslAr = pkgs.writeShellScriptBin "zig-arm-musl-ar" ''
-            exec ${pkgs.zig}/bin/zig ar "$@"
-          '';
-
           mkRustWorkspaceSrc = includeTests:
             fs.toSource {
               root = ./.;
@@ -141,9 +121,6 @@
             rustToolchain
             rustCovToolchain
             rustPlatform
-            zigArmMuslCc
-            zigArmMuslCxx
-            zigArmMuslAr
             mkRustWorkspaceSrc
             ;
         };
@@ -162,34 +139,20 @@
             cargoLock.lockFile = ./Cargo.lock;
 
             nativeBuildInputs = [
-              helpers.zigArmMuslCc
-              helpers.zigArmMuslCxx
-              helpers.zigArmMuslAr
-              pkgs.zig
-              pkgs.cmake
-              pkgs.gnumake
               pkgs.python3
               pkgs.binutils
             ];
 
-            dontUseCmakeConfigure = true;
             doCheck = false;
 
-            # Link k2bin with rust-lld + Rust's self-contained upstream musl libc.a (futex-backed
-            # mallocng) rather than zig-cc's libzigc.a SmpAllocator (whose non-futex `while (true)
-            # tryLock()` userspace spinlock priority-inverts SCHED_FIFO threads on a single CPU).
+            # Link pure-Rust k2bin with rust-lld + Rust's self-contained upstream musl libc.a
+            # (futex-backed mallocng; zero C/CMake/Zig cross-compiler deps).
             CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_LINKER = "rust-lld";
             CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_RUSTFLAGS = "-C target-cpu=cortex-a7 -C target-feature=+crt-static -C link-self-contained=yes";
-            CC_armv7_unknown_linux_musleabihf = "${helpers.zigArmMuslCc}/bin/zig-arm-musl-cc";
-            CXX_armv7_unknown_linux_musleabihf = "${helpers.zigArmMuslCxx}/bin/zig-arm-musl-cxx";
-            AR_armv7_unknown_linux_musleabihf = "${helpers.zigArmMuslAr}/bin/zig-arm-musl-ar";
 
             buildPhase = ''
               runHook preBuild
-              unset AWS_LC_SYS_USE_SYSTEM
               export HOME="$TMPDIR"
-              export ZIG_GLOBAL_CACHE_DIR="$TMPDIR/zig-global"
-              export ZIG_LOCAL_CACHE_DIR="$TMPDIR/zig-local"
               cargo build --release --offline -p k2bin --bin k2bin --target armv7-unknown-linux-musleabihf
               runHook postBuild
             '';
@@ -465,16 +428,10 @@
             K2FOC_FW_DIR = "${self.packages.${pkgs.stdenv.hostPlatform.system}.k2foc-fw}/share/k2foc";
             K2MCU_FW_DIR = "${self.packages.${pkgs.stdenv.hostPlatform.system}.k2mcu-fw}/share/k2mcu";
 
-            nativeBuildInputs = [
-              pkgs.cmake
-              pkgs.gnumake
-            ];
-            dontUseCmakeConfigure = true;
             doCheck = false;
 
             buildPhase = ''
               runHook preBuild
-              unset AWS_LC_SYS_USE_SYSTEM
               cargo test --workspace --offline
               cargo build --workspace --offline
               runHook postBuild

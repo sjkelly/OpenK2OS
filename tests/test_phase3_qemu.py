@@ -434,6 +434,16 @@ def run_suite(args: argparse.Namespace) -> int:
                 assert_in("etc overlayfs", " /etc overlay rw", out)
                 assert_in("UDISK async noatime", " /mnt/UDISK ext4 rw,noatime,nodiratime", out)
                 assert_in("cgroup2 mounted", " /sys/fs/cgroup cgroup2", out)
+                # Verify k2init placed supervised services into cgroup v2 directories with pids.max on aux daemons
+                rc_cg, cg_out = vm.run_cmd(
+                    "test -d /sys/fs/cgroup/k2-k2host && "
+                    "test -d /sys/fs/cgroup/k2-dropbear && "
+                    "cat /sys/fs/cgroup/k2-dropbear/pids.max && "
+                    "echo CG2_OK"
+                )
+                assert_eq("cgroup2 service isolation rc", rc_cg, 0)
+                assert_in("dropbear pids.max=64", "64", cg_out)
+                assert_in("cgroup2 services ok", "CG2_OK", cg_out)
                 # Phase 1 OpenWrt /overlay/upper must remain 100% untouched, while Dropbear key migrated!
                 rc2, p1 = vm.run_cmd(
                     "cat /overlay/upper/etc/phase1-sentinel && "
@@ -462,14 +472,14 @@ def run_suite(args: argparse.Namespace) -> int:
                 )
                 assert_eq("tuning rc", rc, 0)
                 assert_in("zram0 active", "/dev/zram0", out)
-                assert_in("zstd selected", "[zstd]", out)
+                assert_in("lz4 selected", "[lz4]", out)
                 assert_in("BBR active", "bbr", out)
                 assert_in("fq default qdisc", "fq", out)
                 assert_in("dirty_writeback=3000", "3000", out)
                 assert_in("vm.swappiness=10 + stat_interval=10 + CPU0 default IRQ", "SWAPPINESS=10 STAT_INT=10 IRQ_DEF=1", out)
                 assert_in("TUN device present", "TUN_OK", out)
 
-            check("zram0 zstd 128 MiB + BBR/fq + swappiness=10 + CPU0 IRQ/RCU isolation", t_zram_and_kernel_tuning)
+            check("zram0 lz4 128 MiB + BBR/fq + swappiness=10 + CPU0 IRQ/RCU isolation", t_zram_and_kernel_tuning)
 
             def t_no_creality_and_sinkhole():
                 rc, out = vm.run_cmd(
