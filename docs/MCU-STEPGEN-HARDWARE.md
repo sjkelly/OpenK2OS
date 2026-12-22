@@ -470,3 +470,24 @@ Both `k2mcu-fw` (`mcu0` + `noz0`) and `k2foc-fw` (`023` + `022`) stamped binarie
   - Defaults to `--dry-run` (`k2-flash-mcu --target all`); requires explicit `--execute` to flash.
   - Queries local Moonraker (`127.0.0.1:4408`) before touching `k2host` and refuses to flash if any heater (`extruder`, `heater_bed`, `chamber_heater`) has `target > 0` or `temperature > 48 °C`.
   - Pre-validates every image (`k2busd dfu flash-mcu --dry-run`) before stopping `k2host`, uses a POSIX `trap` to guarantee `s6-svc -u /run/service/k2host` on any exit path, flashes `noz0` before `mcu0`, and supports `--bin <path> --allow-stock-rollback` for two-way stock rollback.
+
+---
+
+## 8. Capabilities & Next Projects Unlocked by High-Bandwidth UART & Hardware Timer PWM
+
+With `k2mcu-fw` (`44c9a22`, `b2bb242`) providing **`625,000` / `1,250,000` bps zero-error host UART (`0.000%` divisor error on both `T113-i` `100 MHz` & `GD32F303` `60 MHz` `PCLK1`)**, `512 B` `DMA0_CH5/6` rings (`384 B` `RECEIVE_WINDOW`), zero-race `EXTI3` wakeup, native `120 MHz` `TIMER0`/`2`/`3`/`4` hardware fan/LED PWM, and exact-scaled `EXTI` tachometers (`freq * 30 / ppr`), the following follow-on hardware tuning and host features are unlocked (tracked alongside broader motion/metrology initiatives in [NEXT-PROJECTS.md](NEXT-PROJECTS.md#project-7--high-bandwidth-host-uart-625k--125m-bps--120-mhz-hardware-timer-pwm-applications)):
+
+### 8.1 Live Link & Hardware PWM Derisking Checklist (Before Promoting `1.25 Mbps` or `25 kHz` to Default)
+1. **Per-Port Baud Qualification (`/dev/ttyS2` vs `/dev/ttyS3`):** Test `625,000` bps (`DL=10`, `BRR=0x0060`) and `1,250,000` bps (`DL=5`, `BRR=0x0030`) independently on `mcu` (short mainboard trace) and `nozzle_mcu` (`~1 m` drag-chain umbilical next to `24 V` heater/fan wiring) under full bed + hotend heating EMI, `800 mm/s @ 30,000 mm/s²` CoreXY sprints, and `TEST_RESONANCES` X/Y. Require `0` invalid bytes and `0` retransmits before locking each port's config default.
+2. **Hardware PWM Linearity & Safe Cutoff:** Verify `0% / 30% / 50% / 75% / 100%` duty across `[fan]` (`!PB15`), `[heater_fan ptc_fan]` (`!PB14`), `[fan_generic auxiliary_fan]` (`PB4`), `[fan_generic exhaust_fan]` (`PA0`), and `[output_pin chamber_led]` (`PB0`), confirm exact `~12,390 RPM` `EXTI13` tach scaling, and verify `M112` cuts all timer outputs immediately.
+
+### 8.2 Hardware Timer PWM Opportunities
+- **Ultrasonic `25 kHz` 4-Wire Fan Drive (`!nozzle_mcu:PB15`, `!PB14`):** `TIMER0` supports `cycle_time: 0.00004` (`PSC = 0`, `CAR = 4,799`, `12.2-bit` duty resolution) with zero CPU interrupts — eliminating `100 Hz` PWM whine and improving `10–30%` low-duty fan stability (verify against board gate-driver RC response and tach linearity first).
+- **Flicker-Free Camera Lighting (`PB0`):** Higher-frequency hardware PWM on `PB0` eliminates rolling-shutter exposure banding in `k2cam` / nozzle-cam optical calibration when dimmed (`PA12` remains software PWM).
+- **Closed-Loop RPM Fan Control & Tighter Fault Guards:** Combining glitch-free hardware PWM with un-aliased, exact-RPM `EXTI` tachometry (`PC13`, `PA12`, `PC6`) enables direct RPM regulation and tight stall/degradation detection during prints.
+
+### 8.3 High-Bandwidth Host UART Opportunities (`62.5–125 KB/s`, `384 B` Window)
+- **Continuous In-Print `1,600 Hz` `LIS2DW` Spectral Monitoring:** Reduces `1,600 Hz` 3-axis accelerometer wire utilization on `/dev/ttyS3` from `~45%` (`230.4k`) to **`~16%` (`625k`) / `~8%` (`1.25M`)**, enabling live background belt-slip, loose-hardware, and resonance-drift monitoring during active prints.
+- **In-Print `1,280 Hz` `CS1237` Force + `022` FOC `iq` Fusion:** Streams full-rate nozzle load-cell telemetry concurrently with extruder `queue_step` and `022` `USART3` telemetry for real-time nozzle-crash, part-detachment, and partial-clog detection.
+- **Higher-Density Motion Trajectories:** `2.71×`–`5.43×` host→MCU throughput paired with `384 B` pipelining, `4,096` move slots, and `500 ns` single-ISR `TIMER1` stepping supports tighter `G2`/`G3` arc chord tolerances, $G^2$ spline corner blending, and higher CoreXY speed/accel ceilings with minimal `serialqueue` queue depth.
+- **Why `nozzle_mcu` ↔ `022` `USART3` Remains `230,400` bps:** `k2foc-fw`'s `6 MHz` deep-standby mode sets a hardware `USART3` ceiling of `375 kHz` (`BRR >= 16`), `022` stepgen already uses dedicated `PB5`/`PB4` `STEP`/`DIR`, and keeping `230,400` preserves stock `022` bootloader/rollback compatibility.

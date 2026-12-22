@@ -21,6 +21,7 @@ This document tracks the **6 flagship control, efficiency, and metrology project
 | **4 (Project 3)** | [Error-Bounded $G^2$ Spline Corner Blending, Curve Reconstruction & CoreXY Diamond Kinematics](#project-4--error-bounded-g2-spline-corner-blending--corexy-diamond-kinematics) | `k2fast`, `k2klippy` | **Planned** |
 | **5 (Project 4)** | [Closed-Loop FOC Servo ADRC/Feedforward Autotuning & Predictive Voxel Cooling](#project-5--closed-loop-foc-servo-adrc-autotuning--predictive-2d-voxel-cooling) | `k2busd`, `k2chelper`, `k2klippy`, `k2fast` | **Phase 1 Landed (`FOC_SERVO_AUTOTUNE` + `0x17` traces + `Synced PA` `time_offset`); Phase 2 Voxel Cooling Planned** |
 | **6** | [Deep FOC Drive Idle Power Scaling (`144 MHz PLL → 12 MHz HSE` Standby)](#project-6--deep-foc-drive-idle-power-scaling-144-mhz-pll--12-mhz-hse-standby) | `k2foc-fw`, `k2busd`, `k2klippy`, `k2screen`, `k2os` | **Phase 1 & 2 Completed & Live-Verified (`458d291`, `df505df`); Future Host/Peripheral Ideas Catalogued** |
+| **7** | [High-Bandwidth Host UART (`625k / 1.25M` bps) & `120 MHz` Hardware Timer PWM Applications](#project-7--high-bandwidth-host-uart-625k--125m-bps--120-mhz-hardware-timer-pwm-applications) | `k2mcu-fw`, `k2mcu-core`, `k2klippy`, `k2busd`, `k2pa` | **MCU/Host Plumbing Landed (`44c9a22`, `b2bb242`); Live `625k/1.25M` Derisking & Higher-Level Features Planned** |
 
 ---
 
@@ -178,3 +179,33 @@ A live idle audit on `192.168.1.146` confirmed that USB autosuspend (`usb1..4`, 
    - Cutting `gpio140` (`PE12`, the `mcu_reset.sh` `24 V` MCU/motor power rail) drops all 5 FOC drives to `+0 °C` ambient and powers down `mcu`, `nozzle_mcu`, and `bed_mcu`.
    - **Tradeoff:** Unsuitable for transparent `[idle_timeout]` because Klipper loses all MCU connections and live bed/hotend thermistor readouts while asleep, and waking requires `FIRMWARE_RESTART` + `MOTOR_INIT` + re-homing. Best implemented as an explicit **"Sleep Printer"** macro / touchscreen button.
    - **Wall-power floor note:** Even with all low-voltage rails off, the `24 V` SMPS idles at `~5–10 W` no-load; cutting that requires an external smart plug controlled via Moonraker `[power]`.
+
+---
+
+## Project 7 — High-Bandwidth Host UART (`625k / 1.25M` bps) & `120 MHz` Hardware Timer PWM Applications
+
+**Foundation Landed in:** `44c9a22`, `b2bb242` (`k2mcu-core`, `k2mcu-fw`, `k2busd`, `k2klippy`; full hardware details in [MCU-STEPGEN-HARDWARE.md](MCU-STEPGEN-HARDWARE.md#8-capabilities--next-projects-unlocked-by-high-bandwidth-uart--hardware-timer-pwm))
+
+### Foundation Unlocked
+With `k2mcu-fw` now running `APB2 = 120 MHz`, `DMA0_CH5/6` (`512 B` RX/TX rings, `384 B` `RECEIVE_WINDOW`, zero-race `EXTI3` `PA3` start-bit `WFI` wakeup), 3-tier exact-divisor auto-baud (`1,250,000` / `625,000` / `230,400` bps — **`0.000%` clock error** on both Allwinner `T113-i` `100 MHz` UART and `GD32F303` `60 MHz` `PCLK1` at `1.25M` and `625k`), native `120 MHz` `TIMER0`/`2`/`3`/`4` hardware fan/LED PWM, hardware `SPI0` (`3.75 MHz`), and exact-scaled hardware `EXTI` tachometers (`freq * 30 / ppr`), both serial links and MCU timers have substantial new headroom:
+
+- **Link capacity:** `625,000` bps (`62.5 KB/s`, `2.71×` stock) and `1,250,000` bps (`125 KB/s`, `5.43×` stock) with `2×` deeper `384 B` pipelining.
+- **Zero-ISR fan/LED PWM:** Glitch-free `0%`/`100%` hardware compare output (`CAR <= 65,534`) down to `40 µs` (`25 kHz`, `12.2-bit` resolution) while keeping heaters (`max_duration > 0`) on deterministic software GPIO and killing `TIMER0_CCHP` immediately on shutdown/HardFault.
+
+### Planned Capabilities & Follow-On Features
+
+1. **Live Hardware Qualification (`625,000` vs `1,250,000` bps & PWM Linearity Gate — *First Step*):**
+   - Qualify `625,000` bps and `1,250,000` bps independently on `/dev/ttyS2` (`mcu` short mainboard PCB trace) and `/dev/ttyS3` (`nozzle_mcu` `~1 m` drag-chain umbilical cable next to `24 V` heater/fan wiring) under simultaneous AC bed + hotend heating EMI, `800 mm/s @ 30,000 mm/s²` CoreXY sweeps, and `TEST_RESONANCES` X/Y.
+   - Lock each port to its highest empirically proven zero-invalid, zero-retransmit tier (`1,250,000` on `/dev/ttyS2` and either `1,250,000` or `625,000` on `/dev/ttyS3` depending on umbilical signal integrity).
+   - Verify hardware PWM linearity (`0% / 30% / 50% / 75% / 100%`) and exact `EXTI13` (`~12,390 RPM`) / `EXTI12` / `EXTI6` tach readouts.
+
+2. **Hardware Timer PWM Features (`TIMER0`/`2`/`3`/`4` @ `120 MHz`):**
+   - **Ultrasonic `25 kHz` 4-Wire Fan Drive (`!nozzle_mcu:PB15` part blower & `!PB14` PTC fan):** Lower `cycle_time` from `0.010` (`100 Hz`) to `0.00004` (`25 kHz`, `PSC = 0`, `CAR = 4,799`) after validating low-duty linearity (`10–30%`) against the `EXTI` tach curve and board gate-driver RC response — eliminating audible `100 Hz` PWM whine and improving low-speed torque.
+   - **Flicker-Free Camera Illumination (`chamber_led` `PB0`):** Raise hardware PWM frequency (`>= 2–25 kHz`) on `PB0` to eliminate rolling-shutter exposure banding when dimming chamber LEDs during `k2cam` / `SMART_PRIME_CAL` / `POST_PRINT_SURFACE_AUDIT` capture *(noting `PA12` has no timer channel and stays software PWM unless full on/off)*.
+   - **Closed-Loop RPM Fan Control & Tighter Stall/Degradation Guards (`k2klippy`):** Pair glitch-free hardware PWM with un-aliased, exact-RPM `EXTI` telemetry (`PC13`, `PA12`, `PC6`) for closed-loop target-RPM control (compensating duct backpressure, filter loading, and fan wear) and tighter real-time stall/under-speed detection — directly strengthening Project 5 Phase 2's lookahead `fan_lead_time` & 2D voxel cooling.
+
+3. **High-Bandwidth UART Features (`625,000` / `1,250,000` bps + `384 B` Window):**
+   - **Continuous In-Print `1,600 Hz` `LIS2DW` Spectral Anomaly Monitoring:** At `625k` / `1.25M` bps, full `1,600 Hz` 3-axis accelerometer streaming uses only **`~16%` / `~8%`** of `/dev/ttyS3` bandwidth (down from `~45%` at `230.4k`). Stream background accelerometer blocks during prints on `CPU0` to detect belt slip, progressive belt loosening, loose hardware rattle, or bearing degradation in real time without perturbing motion timing.
+   - **In-Print `1,280 Hz` `CS1237` Force + `022` FOC `iq` Sensor Fusion:** Full-rate `CS1237` nozzle load-cell streaming over `/dev/ttyS3` simultaneously with extruder `queue_step` and `USART3` `022` FOC telemetry unlocks live nozzle-crash / part-detachment abort, partial-clog backpressure detection (fusing `CS1237` axial force with `022` motor `iq` torque current), and live Layer-1 squish monitoring.
+   - **Higher-Density Motion Streaming (`Project 3` Spatial Shaper & `Project 4` $G^2$ Splines):** `62.5–125 KB/s` host→MCU throughput with `384 B` pipelining, `4,096` `mcu` move slots, and `500 ns` single-ISR `TIMER1` stepping supports tighter `G2`/`G3` arc chord tolerances, dense $G^2$ spline corner blends, and higher CoreXY speed/accel ceilings with lower `serialqueue` backlog and `0.001 s` `srtt`.
+   - **`nozzle_mcu` ↔ `022` `USART3` Baud Boundary Note:** Keep `USART3` at `230,400` bps — `k2foc-fw`'s `6 MHz` deep-standby mode caps `CH32V303` `USART3` at `375 kHz` (`BRR >= 16`), `022` stepping uses dedicated `PB5`/`PB4` `STEP`/`DIR`, and `230,400` preserves stock `022` bootloader/rollback compatibility.
