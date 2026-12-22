@@ -107,6 +107,7 @@ position_max: 270
 homing_speed: 10
 second_homing_speed: 5
 homing_retract_dist: 5
+step_pulse_duration: 0.0000005  # 500 ns: 5x above TMC2208 100 ns min & 6x above FOC 83 ns filter
 
 [tmc2208 stepper_z]
 uart_pin: PC1
@@ -124,6 +125,7 @@ position_max: 360
 homing_speed: 5
 second_homing_speed: 5
 homing_retract_dist: 5
+step_pulse_duration: 0.0000005  # 500 ns: enables k2mcu-fw single-ISR optimized unstep
 
 # Second Z motor (right side). Z_TILT_ADJUST levels the two.
 [stepper_z1]
@@ -132,6 +134,7 @@ dir_pin: PA1
 enable_pin: !PA9
 microsteps: 16
 rotation_distance: 8
+step_pulse_duration: 0.0000005  # 500 ns: enables k2mcu-fw single-ISR optimized unstep
 
 [z_tilt]
 z_positions:

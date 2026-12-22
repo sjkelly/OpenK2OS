@@ -276,7 +276,8 @@
             buildPhase = ''
               runHook preBuild
               export HOME="$TMPDIR"
-              cargo build --release --offline -p k2mcu-fw --target thumbv7em-none-eabi
+              CARGO_TARGET_THUMBV7EM_NONE_EABI_RUSTFLAGS="-C target-cpu=cortex-m4" \
+                cargo build --release --offline -p k2mcu-fw --target thumbv7em-none-eabi
               runHook postBuild
             '';
 

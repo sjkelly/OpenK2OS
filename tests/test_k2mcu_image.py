@@ -34,14 +34,28 @@ def _make_synthetic_gd32_raw_bin(
     msp = 0x2001_0000 if target == "mcu0" else 0x2000_8000
     reset_vec = 0x0800_3221
     fault_vec = 0x0800_3241
-    systick_vec = 0x0800_3281
+    timer_vec = 0x0800_3281
+    exti3_vec = 0x0800_3289
+    dma_rx_vec = 0x0800_3291
+    dma_tx_vec = 0x0800_32A1
+    exti9_5_vec = 0x0800_32B1
     usart2_vec = 0x0800_32C1
+    usart3_vec = 0x0800_32D1
+    exti15_10_vec = 0x0800_32E1
     struct.pack_into("<I", buf, 0x000, msp)
     for idx in range(1, 64):
         struct.pack_into("<I", buf, idx * 4, fault_vec)
     struct.pack_into("<I", buf, 1 * 4, reset_vec)
-    struct.pack_into("<I", buf, 15 * 4, systick_vec)
+    struct.pack_into("<I", buf, 15 * 4, timer_vec)
+    struct.pack_into("<I", buf, 25 * 4, exti3_vec)
+    struct.pack_into("<I", buf, 32 * 4, dma_rx_vec)
+    struct.pack_into("<I", buf, 33 * 4, dma_tx_vec)
+    struct.pack_into("<I", buf, 39 * 4, exti9_5_vec)
+    struct.pack_into("<I", buf, 44 * 4, timer_vec)
     struct.pack_into("<I", buf, 54 * 4, usart2_vec)
+    if target != "mcu0":
+        struct.pack_into("<I", buf, 55 * 4, usart3_vec)
+    struct.pack_into("<I", buf, 56 * 4, exti15_10_vec)
     buf[0x200 : 0x200 + len(tag)] = tag[:12]
     if include_aircr_literal and total_size >= 0x240:
         struct.pack_into("<I", buf, 0x230, 0xE000_ED0C)
@@ -407,11 +421,12 @@ class TestVerifyGd32f303Fw(unittest.TestCase):
             struct.pack_into("<I", bad_vecs, 0, 0x2000_8000)  # wrong MSP for mcu0
             struct.pack_into("<I", bad_vecs, 1 * 4, 0x0800_3241)  # Reset == HardFault!
             struct.pack_into("<I", bad_vecs, 2 * 4, 0x0800_3291)  # NMI != HardFault!
+            struct.pack_into("<I", bad_vecs, 55 * 4, 0x0800_32D1)  # USART3 != HardFault on mcu0!
             struct.pack_into("<I", bad_vecs, 7 * 4, 0x0000_0000)  # invalid vector[7]
             bin_p.write_bytes(bytes(bad_vecs))
             rc, _, err = self._run_verify(ver, elf_p, bin_p, "mcu0", "k2mc_001_000")
             self.assertEqual(rc, 1)
-            for needle in ("Initial MSP", "Vector[7]", "Vector[2]", "unexpectedly points to fault trap"):
+            for needle in ("Initial MSP", "Vector[7]", "Vector[2]", "Vector[55]", "unexpectedly points to fault trap"):
                 self.assertIn(needle, err)
 
 

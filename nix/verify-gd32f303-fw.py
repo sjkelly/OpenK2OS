@@ -259,16 +259,33 @@ def verify_one(elf_path: Path, bin_path: Path, target: str, expected_tag: str) -
                     f"[0x{APP_FLASH_BASE + 0x220:08x}, 0x{flash_end:08x})"
                 )
 
-        # Verify all fault/unused vectors point to the same HardFault trap, distinct from Reset/SysTick/USART2.
+        # Verify every unused/fault vector points to the same HardFault trap, and every active
+        # peripheral/runtime vector (Reset, SysTick, DMA0_CH5/6, EXTI9_5/15_10, TIMER1, USART2,
+        # plus USART3 on noz0 only) is wired to a distinct handler.
         fault_vec = vectors[3]
-        for idx in (2, 4, 5, 6, 11, 14, 16, 53, 55):
-            if vectors[idx] != fault_vec:
+        active_vecs: dict[int, str] = {
+            1: "Reset",
+            15: "SysTick",
+            25: "EXTI3",
+            32: "DMA0_CH5",
+            33: "DMA0_CH6",
+            39: "EXTI9_5",
+            44: "TIMER1",
+            54: "USART2",
+            56: "EXTI15_10",
+        }
+        if not spec["forbid_usart3"]:
+            active_vecs[55] = "USART3"
+        for idx in range(1, 64):
+            if idx in active_vecs:
+                if vectors[idx] == fault_vec:
+                    errors.append(
+                        f"Vector[{idx}] ({active_vecs[idx]}) unexpectedly points to fault trap"
+                    )
+            elif vectors[idx] != fault_vec:
                 errors.append(
                     f"Vector[{idx}] = 0x{vectors[idx]:08x} != HardFault trap 0x{fault_vec:08x}"
                 )
-        for name, idx in (("Reset", 1), ("SysTick", 15), ("USART2", 54)):
-            if vectors[idx] == fault_vec:
-                errors.append(f"Vector[{idx}] ({name}) unexpectedly points to fault trap")
 
         raw_tag = img[0x200:0x20C].rstrip(b"\x00").decode("ascii", errors="replace")
         stored_crc16, embedded_len = struct.unpack_from("<HI", img, 0x20C)

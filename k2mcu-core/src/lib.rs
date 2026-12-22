@@ -17,7 +17,7 @@ pub mod stepper;
 pub mod zip;
 
 pub use board::{BoardProfile, CLOCK_FREQ_HZ};
-pub use engine::McuEngine;
+pub use engine::{BoardSpec, FullBoardSpec, MainBoardSpec, McuEngine, NozzleBoardSpec};
 pub use hal::McuHardware;
 pub use proto::ShutdownReason;
 
@@ -130,10 +130,15 @@ mod tests {
     struct SimHw {
         clock: u32,
         next_timer: u32,
+        set_timer_calls: u32,
         watchdog_feeds: u32,
         gpio_out: [bool; 64],
         gpio_in: [bool; 64],
         gpio_is_out: [bool; 64],
+        gpio_write_log: Vec<(u32, u8, bool)>,
+        enable_hw_accel: bool,
+        hw_spi_transfers: u32,
+        hw_exti_counts: [(u32, u32); 6],
         adc_val: [u16; 256],
         adc_active_pin: u8,
         adc_ready: bool,
@@ -167,10 +172,15 @@ mod tests {
             Self {
                 clock: 1_000_000,
                 next_timer: 0,
+                set_timer_calls: 0,
                 watchdog_feeds: 0,
                 gpio_out: [false; 64],
                 gpio_in: [false; 64],
                 gpio_is_out: [false; 64],
+                gpio_write_log: Vec::new(),
+                enable_hw_accel: false,
+                hw_spi_transfers: 0,
+                hw_exti_counts: [(0, 0); 6],
                 adc_val: [2048; 256],
                 adc_active_pin: 0,
                 adc_ready: false,
@@ -267,6 +277,7 @@ mod tests {
         }
         fn set_next_timer(&mut self, waketime: u32) {
             self.next_timer = waketime;
+            self.set_timer_calls += 1;
         }
         fn disable_irqs(&mut self) -> u32 {
             0
@@ -297,6 +308,7 @@ mod tests {
         fn gpio_write(&mut self, pin: u8, high: bool) {
             self.gpio_out[pin as usize] = high;
             self.gpio_in[pin as usize] = high;
+            self.gpio_write_log.push((self.clock, pin, high));
             if self.tmc_pin == Some(pin) {
                 self.tmc_tx_log.push(high);
             }
@@ -384,9 +396,36 @@ mod tests {
                 self.delay_ticks(dt);
             }
         }
+        fn spi_hw_configure(&mut self, miso: u8, mosi: u8, sclk: u8, _mode: u8, _rate: u32) -> Option<u8> {
+            if self.enable_hw_accel && miso == PA6 && mosi == PA7 && sclk == PA5 {
+                Some(0)
+            } else {
+                None
+            }
+        }
+        fn spi_hw_configure_bus(&mut self, bus: u8, _mode: u8, _rate: u32) -> bool {
+            self.enable_hw_accel && bus == 0
+        }
+        fn spi_hw_transfer(&mut self, _bus: u8, data: &mut [u8], receive: bool) {
+            self.hw_spi_transfers += 1;
+            if receive && data.len() >= 2 && data[0] == 0x8F {
+                data[0] = 0xFF;
+                data[1] = 0x44;
+            }
+        }
+        fn exti_attach_counter(&mut self, pin: u8, counter_idx: u8) -> bool {
+            self.enable_hw_accel && (pin & 0xF) >= 5 && (counter_idx as usize) < 6
+        }
+        fn exti_read_counter(&self, counter_idx: u8) -> (u32, u32) {
+            self.hw_exti_counts[counter_idx as usize]
+        }
     }
 
-    fn send_host_cmd<const M: usize>(eng: &mut McuEngine<SimHw, M>, seq: &mut u8, m: &MsgBuilder) {
+    fn send_host_cmd<const M: usize, B: BoardSpec>(
+        eng: &mut McuEngine<SimHw, M, B>,
+        seq: &mut u8,
+        m: &MsgBuilder,
+    ) {
         let mut frame = [0u8; MESSAGE_MAX];
         let n = encode_frame(*seq, m.as_payload().unwrap(), &mut frame).unwrap();
         *seq = (*seq + 1) & 0x0F;
@@ -396,7 +435,9 @@ mod tests {
         eng.poll_background();
     }
 
-    fn drain_host_responses<const M: usize>(eng: &mut McuEngine<SimHw, M>) -> Vec<(i32, Vec<u8>)> {
+    fn drain_host_responses<const M: usize, B: BoardSpec>(
+        eng: &mut McuEngine<SimHw, M, B>,
+    ) -> Vec<(i32, Vec<u8>)> {
         let mut out = Vec::new();
         let mut buf = std::mem::take(&mut eng.hw.host_tx);
         let mut need_sync = false;
@@ -1116,7 +1157,7 @@ mod tests {
             eng.poll_background();
         }
         assert_eq!(eng.prtouch_step.acq_tick, 0, "prtouch_step MUST freeze immediately on PC7 LOW");
-        assert_eq!(eng.prtouch_step.z_pos[63], -420);
+        assert_eq!(eng.prtouch_step.latest_z_pos(), -420);
         let resps = drain_host_responses(&mut eng);
         assert!(resps.iter().any(|(id, _)| *id == resp::COUNTER_STATE));
         assert!(resps.iter().any(|(id, _)| *id == resp::BUTTONS_STATE));
@@ -1414,7 +1455,7 @@ mod tests {
         assert!(!eng.prtouch_apax.is_active());
 
         // 2. On-die ADC mode (`clk_pin == sdo_pin`) trigger check
-        let mut pres_adc = PrtouchPres::default();
+        let mut pres_adc: PrtouchPres = PrtouchPres::default();
         let mut hw_adc = SimHw::new();
         hw_adc.adc_val[PA0 as usize] = 500;
         assert_eq!(pres_adc.config(&mut hw_adc, 0, 0, PA15, PA0, PA0), 0);
@@ -2234,5 +2275,201 @@ mod tests {
         }))
         .is_err();
         assert!(reset_panicked, "cmd::RESET must invoke hw.system_reset()");
+    }
+
+    #[test]
+    fn optimized_unstep_500ns_single_isr_and_dir_ordering() {
+        let mut eng: McuEngine<SimHw, 256, MainBoardSpec> = McuEngine::new_zeroed(SimHw::new());
+        eng.boot_init_board(BoardProfile::MainGd32f303xe);
+        let _ = drain_host_responses(&mut eng);
+        let mut seq = 0u8;
+
+        let mut alloc = MsgBuilder::new(cmd::ALLOCATE_OIDS);
+        alloc.push_u8(2);
+        send_host_cmd(&mut eng, &mut seq, &alloc);
+
+        // Configure stepper oid=0 with `invert_step = 0` (active-HIGH) and `step_pulse_ticks = 60` (500 ns)!
+        let mut cs = MsgBuilder::new(cmd::CONFIG_STEPPER);
+        cs.push_u8(0);
+        cs.push_u8(PB8);
+        cs.push_u8(PB7);
+        cs.push_i32(0);
+        cs.push_u32(60);
+        send_host_cmd(&mut eng, &mut seq, &cs);
+
+        let mut rsc = MsgBuilder::new(cmd::RESET_STEP_CLOCK);
+        rsc.push_u8(0);
+        rsc.push_u32(1_010_000);
+        send_host_cmd(&mut eng, &mut seq, &rsc);
+
+        // Move 1: 3 forward steps, then Move 2: 2 reverse steps!
+        let mut sd = MsgBuilder::new(cmd::SET_NEXT_STEP_DIR);
+        sd.push_u8(0);
+        sd.push_u8(1);
+        send_host_cmd(&mut eng, &mut seq, &sd);
+        let mut q1 = MsgBuilder::new(cmd::QUEUE_STEP);
+        q1.push_u8(0);
+        q1.push_u32(2_000);
+        q1.push_u16(3);
+        q1.push_i16(0);
+        send_host_cmd(&mut eng, &mut seq, &q1);
+
+        let mut sd2 = MsgBuilder::new(cmd::SET_NEXT_STEP_DIR);
+        sd2.push_u8(0);
+        sd2.push_u8(0);
+        send_host_cmd(&mut eng, &mut seq, &sd2);
+        let mut q2 = MsgBuilder::new(cmd::QUEUE_STEP);
+        q2.push_u8(0);
+        q2.push_u32(2_000);
+        q2.push_u16(2);
+        q2.push_i16(0);
+        send_host_cmd(&mut eng, &mut seq, &q2);
+
+        eng.hw.gpio_write_log.clear();
+        let mut isr_calls = 0u32;
+        for _ in 0..10 {
+            if !eng.steppers[0].timer_active {
+                break;
+            }
+            eng.hw.clock = eng.steppers[0].waketime;
+            eng.on_timer_isr();
+            isr_calls += 1;
+        }
+        assert_eq!(isr_calls, 5, "5 steps with 500 ns SF_OPT_UNSTEP must take EXACTLY 5 timer ISRs!");
+        assert_eq!(eng.steppers[0].get_position(), 1, "3 forward - 2 reverse == +1");
+
+        // Verify every STEP pulse width >= 60 ticks AND STEP falls BEFORE DIR changes on step 3->4!
+        let mut pulse_start: Option<u32> = None;
+        let mut pulses = 0u32;
+        for &(clk, pin, high) in &eng.hw.gpio_write_log {
+            if pin == PB8 {
+                if high {
+                    assert!(pulse_start.is_none());
+                    pulse_start = Some(clk);
+                } else {
+                    let t0 = pulse_start.take().expect("STEP falling edge must follow rising edge");
+                    assert!(clk.wrapping_sub(t0) >= 60, "pulse width must be >= 60 ticks");
+                    pulses += 1;
+                }
+            } else if pin == PB7 {
+                assert!(
+                    pulse_start.is_none(),
+                    "DIR pin PB7 must NEVER change while STEP pin PB8 is asserted!"
+                );
+            }
+        }
+        assert_eq!(pulses, 5);
+    }
+
+    #[test]
+    fn board_spec_specialization_no_jitter_timer_and_hw_offload_paths() {
+        // 1. MainBoardSpec rejects nozzle-only peripherals & preserves armed timer across GET_CLOCK.
+        let mut main_eng: McuEngine<SimHw, 256, MainBoardSpec> = McuEngine::new_zeroed(SimHw::new());
+        main_eng.boot_init_board(BoardProfile::MainGd32f303xe);
+        let _ = drain_host_responses(&mut main_eng);
+        let mut seq = 0u8;
+
+        // Non-timer command (GET_CLOCK) must NOT spuriously reprogram the hardware timer!
+        let calls_before = main_eng.hw.set_timer_calls;
+        send_host_cmd(&mut main_eng, &mut seq, &MsgBuilder::new(cmd::GET_CLOCK));
+        assert_eq!(
+            main_eng.hw.set_timer_calls, calls_before,
+            "GET_CLOCK must not reprogram armed hardware timer"
+        );
+
+        let mut alloc = MsgBuilder::new(cmd::ALLOCATE_OIDS);
+        alloc.push_u8(4);
+        send_host_cmd(&mut main_eng, &mut seq, &alloc);
+        let mut ct = MsgBuilder::new(cmd::CONFIG_TRANSPARENT);
+        ct.push_u8(0);
+        send_host_cmd(&mut main_eng, &mut seq, &ct);
+        assert_eq!(
+            main_eng.shutdown_reason(),
+            ShutdownReason::InvalidCommand as u16,
+            "MainBoardSpec must reject CONFIG_TRANSPARENT at compile-time dispatch"
+        );
+
+        // 2. NozzleBoardSpec hardware SPI0 promotion & EXTI counter acceleration + rejects ZAlign.
+        let mut hw = SimHw::new();
+        hw.enable_hw_accel = true;
+        let mut noz_eng: McuEngine<SimHw, 256, NozzleBoardSpec> = McuEngine::new_zeroed(hw);
+        noz_eng.boot_init_board(BoardProfile::NozzleGd32f303xb);
+        let _ = drain_host_responses(&mut noz_eng);
+        let mut nseq = 0u8;
+
+        let mut nalloc = MsgBuilder::new(cmd::ALLOCATE_OIDS);
+        nalloc.push_u8(4);
+        send_host_cmd(&mut noz_eng, &mut nseq, &nalloc);
+
+        // SPI on PA5/PA6/PA7 auto-promotes to hardware SPI0!
+        let mut cspi = MsgBuilder::new(cmd::CONFIG_SPI);
+        cspi.push_u8(0);
+        cspi.push_u8(PA4);
+        cspi.push_u8(0);
+        send_host_cmd(&mut noz_eng, &mut nseq, &cspi);
+        let mut ssw = MsgBuilder::new(cmd::SPI_SET_SOFTWARE_BUS);
+        ssw.push_u8(0);
+        ssw.push_u8(PA6);
+        ssw.push_u8(PA7);
+        ssw.push_u8(PA5);
+        ssw.push_u8(3);
+        ssw.push_u32(5_000_000);
+        send_host_cmd(&mut noz_eng, &mut nseq, &ssw);
+        let mut xfer = MsgBuilder::new(cmd::SPI_TRANSFER);
+        xfer.push_u8(0);
+        xfer.push_bytes(&[0x8F, 0x00]);
+        send_host_cmd(&mut noz_eng, &mut nseq, &xfer);
+        assert_eq!(noz_eng.hw.hw_spi_transfers, 1);
+        let resps = drain_host_responses(&mut noz_eng);
+        assert!(resps.iter().any(|(id, body)| {
+            if *id != resp::SPI_TRANSFER_RESPONSE {
+                return false;
+            }
+            let mut p = 0;
+            let _oid = vlq_decode_u8(body, &mut p).unwrap();
+            vlq_decode_bytes(body, &mut p).unwrap() == [0xFF, 0x44]
+        }));
+
+        // PulseCounter on PC13 attaches to hardware EXTI and wakes only on sample_ticks!
+        let mut cpc = MsgBuilder::new(cmd::CONFIG_COUNTER);
+        cpc.push_u8(1);
+        cpc.push_u8(board::PC13);
+        cpc.push_u8(1);
+        send_host_cmd(&mut noz_eng, &mut nseq, &cpc);
+        noz_eng.hw.hw_exti_counts[0] = (42, 1_050_000);
+        let mut qc = MsgBuilder::new(cmd::QUERY_COUNTER);
+        qc.push_u8(1);
+        qc.push_u32(1_010_000);
+        qc.push_u32(180_000);
+        qc.push_u32(1_200_000);
+        send_host_cmd(&mut noz_eng, &mut nseq, &qc);
+        assert!(noz_eng.counters[0].hw_exti);
+        assert_eq!(
+            noz_eng.counters[0].waketime,
+            1_010_000 + 1_200_000,
+            "EXTI counter must arm directly at clock + sample_ticks instead of polling every poll_ticks"
+        );
+        noz_eng.hw.clock = 1_010_000 + 1_200_000;
+        noz_eng.on_timer_isr();
+        assert_eq!(noz_eng.counters[0].waketime, 1_010_000 + 2_400_000);
+        noz_eng.poll_background();
+        let resps = drain_host_responses(&mut noz_eng);
+        assert!(resps.iter().any(|(id, body)| {
+            if *id != resp::COUNTER_STATE {
+                return false;
+            }
+            let mut p = 0;
+            let _oid = vlq_decode_u8(body, &mut p).unwrap();
+            let next_clk = vlq_decode_u32(body, &mut p).unwrap();
+            let cnt = vlq_decode_u32(body, &mut p).unwrap();
+            let count_clk = vlq_decode_u32(body, &mut p).unwrap();
+            next_clk == 1_010_000 + 1_200_000 + 180_000 && cnt == 42 && count_clk == 1_050_000
+        }));
+
+        // NozzleBoardSpec rejects CONFIG_Z_ALIGN!
+        let mut cz = MsgBuilder::new(cmd::CONFIG_Z_ALIGN);
+        cz.push_u8(2);
+        send_host_cmd(&mut noz_eng, &mut nseq, &cz);
+        assert_eq!(noz_eng.shutdown_reason(), ShutdownReason::InvalidCommand as u16);
     }
 }

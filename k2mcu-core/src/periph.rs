@@ -591,6 +591,7 @@ pub struct SpiDev {
     pub cs_pin: u8,
     pub cs_active_high: bool,
     pub sw_configured: bool,
+    pub hw_bus: Option<u8>,
     pub miso_pin: u8,
     pub mosi_pin: u8,
     pub sclk_pin: u8,
@@ -606,6 +607,7 @@ impl SpiDev {
             cs_pin: 0,
             cs_active_high: false,
             sw_configured: false,
+            hw_bus: None,
             miso_pin: 0,
             mosi_pin: 0,
             sclk_pin: 0,
@@ -628,6 +630,22 @@ impl SpiDev {
         self.active = true;
     }
 
+    pub fn set_hardware_bus<H: McuHardware>(
+        &mut self,
+        hw: &mut H,
+        bus: u8,
+        mode: u8,
+        rate: u32,
+    ) -> Result<(), ShutdownReason> {
+        if mode > 3 || !hw.spi_hw_configure_bus(bus, mode, rate) {
+            return Err(ShutdownReason::InvalidSpiConfig);
+        }
+        self.sw_configured = true;
+        self.hw_bus = Some(bus);
+        self.mode = mode;
+        Ok(())
+    }
+
     pub fn set_software_bus<H: McuHardware>(
         &mut self,
         hw: &mut H,
@@ -645,6 +663,13 @@ impl SpiDev {
         self.mosi_pin = mosi_pin;
         self.sclk_pin = sclk_pin;
         self.mode = mode;
+        // Transparently promote matching pins (e.g. nozzle_mcu PA5/PA6/PA7 -> SPI0) to hardware SPI!
+        if let Some(bus) = hw.spi_hw_configure(miso_pin, mosi_pin, sclk_pin, mode, rate) {
+            self.hw_bus = Some(bus);
+            self.half_bit_ticks = 0;
+            return Ok(());
+        }
+        self.hw_bus = None;
         let cpol = (mode & 2) != 0;
         hw.gpio_config_input(miso_pin, 0);
         hw.gpio_config_output(mosi_pin, false);
@@ -658,13 +683,20 @@ impl SpiDev {
         if !self.sw_configured {
             return;
         }
+        if self.has_cs {
+            hw.gpio_write(self.cs_pin, self.cs_active_high);
+        }
+        if let Some(bus) = self.hw_bus {
+            hw.spi_hw_transfer(bus, data, receive);
+            if self.has_cs {
+                hw.gpio_write(self.cs_pin, !self.cs_active_high);
+            }
+            return;
+        }
         let cpol = (self.mode & 2) != 0;
         let cpha = (self.mode & 1) != 0;
         let dly = self.half_bit_ticks.max(2);
 
-        if self.has_cs {
-            hw.gpio_write(self.cs_pin, self.cs_active_high);
-        }
         for byte in data.iter_mut() {
             let out_b = *byte;
             let mut in_b = 0u8;
@@ -863,6 +895,8 @@ pub struct PulseCounter {
     pub active: bool,
     pub oid: u8,
     pub pin: u8,
+    pub counter_idx: u8,
+    pub hw_exti: bool,
     pub timer_active: bool,
     pub waketime: u32,
     pub poll_ticks: u32,
@@ -880,6 +914,8 @@ impl PulseCounter {
             active: false,
             oid: 0,
             pin: 0,
+            counter_idx: 0,
+            hw_exti: false,
             timer_active: false,
             waketime: 0,
             poll_ticks: 0,
@@ -892,13 +928,22 @@ impl PulseCounter {
         }
     }
 
-    pub fn configure<H: McuHardware>(&mut self, hw: &mut H, oid: u8, pin: u8, pull_up: i8) {
+    pub fn configure<H: McuHardware>(
+        &mut self,
+        hw: &mut H,
+        oid: u8,
+        pin: u8,
+        pull_up: i8,
+        counter_idx: u8,
+    ) {
         *self = Self::empty();
         self.active = true;
         self.oid = oid;
         self.pin = pin;
+        self.counter_idx = counter_idx;
         hw.gpio_config_input(pin, pull_up);
         self.last_state = hw.gpio_read_input(pin);
+        self.hw_exti = hw.exti_attach_counter(pin, counter_idx);
     }
 
     pub fn query(&mut self, clock: u32, poll_ticks: u32, sample_ticks: u32) {
@@ -908,8 +953,10 @@ impl PulseCounter {
         if poll_ticks == 0 || sample_ticks == 0 {
             self.timer_active = false;
         } else {
-            self.waketime = clock;
             self.next_report = clock.wrapping_add(sample_ticks);
+            // When hardware EXTI counts edges asynchronously, skip high-frequency `poll_ticks`
+            // wakeups and only wake once per `sample_ticks` (e.g. 100 ms instead of 1.5 ms)!
+            self.waketime = if self.hw_exti { self.next_report } else { clock };
             self.timer_active = true;
         }
     }
@@ -919,6 +966,22 @@ impl PulseCounter {
             return;
         }
         let now = hw.clock_ticks();
+        if self.hw_exti {
+            let (cnt, clk) = hw.exti_read_counter(self.counter_idx);
+            self.count = cnt;
+            self.count_clock = clk;
+            self.next_report = self.next_report.wrapping_add(self.sample_ticks);
+            self.waketime = self.next_report;
+            // Klipper host computes `sample_time = next_clock - poll_ticks`, so the wire
+            // `next_clock` field must be `now + poll_ticks` (matching upstream `pulse_counter.c`).
+            self.pending_report = Some((
+                self.oid,
+                now.wrapping_add(self.poll_ticks),
+                self.count,
+                self.count_clock,
+            ));
+            return;
+        }
         let st = hw.gpio_read_input(self.pin);
         // Match upstream Klipper `src/pulse_counter.c`: count every level transition (both edges; host scales ppr*2).
         if st != self.last_state {
@@ -929,7 +992,7 @@ impl PulseCounter {
         self.waketime = self.waketime.wrapping_add(self.poll_ticks);
         if time_is_after_or_eq(now, self.next_report) {
             self.next_report = self.next_report.wrapping_add(self.sample_ticks);
-            self.pending_report = Some((self.oid, self.next_report, self.count, self.count_clock));
+            self.pending_report = Some((self.oid, self.waketime, self.count, self.count_clock));
         }
     }
 }

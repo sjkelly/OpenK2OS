@@ -33,7 +33,10 @@ fn ensure_arm_binaries_built() -> Result<(), String> {
                 .env_remove("RUSTC_WORKSPACE_WRAPPER")
                 .env_remove("CARGO_LLVM_COV")
                 .env_remove("LLVM_PROFILE_FILE")
-                .env_remove("CARGO_TARGET_THUMBV7EM_NONE_EABI_RUSTFLAGS")
+                .env(
+                    "CARGO_TARGET_THUMBV7EM_NONE_EABI_RUSTFLAGS",
+                    "-C target-cpu=cortex-m4",
+                )
                 .args([
                     "build",
                     "--release",
