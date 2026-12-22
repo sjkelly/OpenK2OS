@@ -819,10 +819,10 @@ impl SmartPaFrameConfig {
         let sec_hi = carreau_secant_factor(q_slow / area, q_high / area, n, pa_ref_vel.max(0.5));
         let k_lo = round_n((0.45 * k0).max(0.006), 4);
         let k_hm = round_n((0.98 * k0).max(k_lo + 0.008), 4);
-        // Wide asymmetric upper bracket (`1.75 * k0`, compensated by `1 / sec_hi` when `n < 1.0`)
+        // Wide asymmetric upper bracket (`1.80 * k0`, compensated by `1 / sec_hi` when `n < 1.0`)
         // ensures fresh uncalibrated spools (including high-VE PETG) bracket cleanly on Run 1!
         let k_hi = round_n(
-            (1.65 * k0)
+            (1.80 * k0)
                 .max((1.25 * k0) / sec_hi)
                 .max(k_hm + 0.010)
                 .min(0.200),
@@ -982,7 +982,13 @@ fn percentile_sorted(sorted: &[f64], frac: f64) -> f64 {
 /// Measure smooth, specular-immune effective bead width along a 1D cross-section profile `prof`.
 /// `peak_ref` is calibrated from the track's 80th-percentile core brightness (`p_body`) rather than
 /// raw `max(prof)`, so glossy PETG specular highlights saturate cleanly at `1.05` instead of
-/// collapsing the matte bead integral, while starved gaps still read `0.0`.
+/// Sub-pixel geometric outer-edge width across a track cross-section strip.
+///
+/// Measures the true physical outer-to-outer bead span `(r_sub - l_sub) * dt` instead of
+/// luminance-weighted intensity integration so glossy LED-ring specular crown highlights
+/// (`luma = 249` beside `30-45` diffuse PETG), hollow-core translucent centers, and internal
+/// 1-4 px dark PEI pebble shadows never shrink width or fabricate fake PA bulges, while
+/// external isolated moat glints and genuine starved gaps (`0.0`) remain strictly rejected.
 fn measure_strip_eff_width(
     prof: &[f64],
     dt: f64,
@@ -993,84 +999,118 @@ fn measure_strip_eff_width(
     if n < 5 {
         return (0.0, 0.0, 0.0);
     }
-    let lo_c = n / 3;
-    let hi_c = (2 * n) / 3;
-    let mut peak_i = n / 2;
-    let mut peak_score = -1.0f64;
-    // Seed track core using a 5-px vertical median inside the central third `[n/3..2n/3]` so a
-    // bright 1-3 px textured-PEI specular glint in the moat (vertical median = 0!) can NEVER
-    // hijack `peak_i` away from a dimmer 20+ px wide filament bead!
-    for i in lo_c..=hi_c.min(n - 1) {
-        let mut vbuf = [0.0f64; 5];
-        for (slot, dy) in vbuf.iter_mut().zip([-2isize, -1, 0, 1, 2]) {
-            let yy = ((i as isize) + dy).clamp(0, (n - 1) as isize) as usize;
-            *slot = prof[yy];
-        }
-        vbuf.sort_by(f64::total_cmp);
-        let sc = vbuf[2];
-        if sc > peak_score {
-            peak_score = sc;
-            peak_i = i;
+    // Local core brightness capped to `[0.70, 1.45] * (peak_ref - bg_floor)`:
+    // - On vignetted matte filaments, `local_core` tracks exact local illumination `(x, y)` so
+    //   horizontal/vertical lighting gradients cancel identically at 42% FWHM!
+    // - On glossy PETG under coaxial LED-ring specular glare (`249` luma crown vs `35` diffuse
+    //   body), the `1.45x` cap prevents specular saturation from lifting `cut` above the diffuse
+    //   shoulders, while the `0.70x` floor keeps starved gaps (`0.0`) strictly below `cut`!
+    let base_denom = (peak_ref - bg_floor).max(12.0);
+    let mid = n / 2;
+    let loc_half = (n / 8).max(3);
+    let mut loc_buf = Vec::with_capacity(2 * loc_half + 1);
+    for &v in &prof[mid.saturating_sub(loc_half)..=(mid + loc_half).min(n - 1)] {
+        loc_buf.push(v);
+    }
+    loc_buf.sort_by(f64::total_cmp);
+    let local_core = percentile_sorted(&loc_buf, 0.75) - bg_floor;
+    let denom = local_core.clamp(0.70 * base_denom, 1.45 * base_denom).max(12.0);
+    let cut = bg_floor + (0.48 * denom).max(5.5);
+    let body_cut = bg_floor + (0.55 * denom).max(7.5);
+    let lo_lim = ((0.08 * (n as f64)).round() as usize).max(1);
+    let hi_lim = n.saturating_sub(1 + lo_lim).max(lo_lim);
+    let min_run_len = if dt > 1.25 { 3usize } else { 4usize };
+
+    // 1. Collect contiguous foreground runs (`>= min_run_len` pixels above `cut` with peak >= `body_cut`),
+    //    rejecting isolated 1-3 px PEI pebble glints in the dark moat.
+    let mut raw_runs: Vec<(usize, usize)> = Vec::new();
+    let mut i = lo_lim;
+    while i <= hi_lim {
+        if prof[i] > cut {
+            let s = i;
+            let mut rmax = prof[i];
+            i += 1;
+            while i <= hi_lim && prof[i] > cut {
+                if prof[i] > rmax {
+                    rmax = prof[i];
+                }
+                i += 1;
+            }
+            let e = i - 1;
+            if (e - s + 1) >= min_run_len && rmax >= body_cut {
+                raw_runs.push((s, e));
+            }
+        } else {
+            i += 1;
         }
     }
-    let peak_v = prof[peak_i].max(peak_score);
-    let denom = (peak_ref - bg_floor).max(10.0);
-    let cut = bg_floor + 0.18 * denom;
-    let body_cut = bg_floor + 0.30 * denom;
-    if peak_v <= cut {
+    if raw_runs.is_empty() {
         return (0.0, 0.0, 0.0);
     }
-    let mut l_idx = peak_i;
-    while l_idx > 0 && prof[l_idx - 1] > cut {
-        l_idx -= 1;
-    }
-    let mut r_idx = peak_i;
-    while r_idx + 1 < n && prof[r_idx + 1] > cut {
-        r_idx += 1;
-    }
-    // Bridge at most ONE 1-2 px dark PEI pebble pinhole inside translucent filament per side,
-    // requiring >= 3 contiguous pixels above `body_cut` beyond the pinhole so we NEVER island-hop
-    // across external 1-3 px textured-PEI specular glints!
-    if l_idx >= 5 && prof[l_idx - 1] <= cut {
-        for gap in 2..=3usize {
-            if l_idx >= gap + 2
-                && prof[l_idx - gap] > body_cut
-                && prof[l_idx - gap - 1] > body_cut
-                && prof[l_idx - gap - 2] > body_cut
-            {
-                l_idx -= gap;
-                while l_idx > 0 && prof[l_idx - 1] > cut {
-                    l_idx -= 1;
-                }
-                break;
+
+    // 2. Merge narrow 1-2 px internal dark PEI pebble shadows inside translucent filament without
+    //    bridging across external dark moats onto glints.
+    let max_pinhole_gap = 2usize;
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(raw_runs.len());
+    for (s, e) in raw_runs {
+        if let Some(last) = merged.last_mut() {
+            if s.saturating_sub(last.1) <= max_pinhole_gap + 1 {
+                last.1 = e;
+                continue;
             }
         }
+        merged.push((s, e));
     }
-    if r_idx + 5 < n && prof[r_idx + 1] <= cut {
-        for gap in 2..=3usize {
-            if r_idx + gap + 2 < n
-                && prof[r_idx + gap] > body_cut
-                && prof[r_idx + gap + 1] > body_cut
-                && prof[r_idx + gap + 2] > body_cut
+
+    let mid = n / 2;
+    let c_lo = n / 4;
+    let c_hi = (3 * n) / 4;
+    let c_runs: Vec<(usize, usize)> = merged
+        .into_iter()
+        .filter(|&(s, e)| e >= c_lo && s <= c_hi)
+        .collect();
+    if c_runs.is_empty() {
+        return (0.0, 0.0, 0.0);
+    }
+
+    // 3. Select the track body anchored on `mid`. If a translucent hollow-core bead split into two
+    //    symmetric ridges straddling `mid` (no run covers `mid`, one strictly above and one strictly
+    //    below within `<= 0.72 * n`), span outer-edge to outer-edge across both ridges; otherwise
+    //    pick the single merged run containing or closest to `mid` so external moat glints never attach!
+    let (l_idx, r_idx) = if let Some(&cov) = c_runs.iter().find(|&&(s, e)| s <= mid && e >= mid) {
+        cov
+    } else {
+        let above = c_runs.iter().copied().filter(|&(_, e)| e < mid).last();
+        let below = c_runs.iter().copied().find(|&(s, _)| s > mid);
+        match (above, below) {
+            (Some((s_a, _)), Some((_, e_b)))
+                if (e_b - s_a) <= ((0.72 * (n as f64)).round() as usize) =>
             {
-                r_idx += gap;
-                while r_idx + 1 < n && prof[r_idx + 1] > cut {
-                    r_idx += 1;
-                }
-                break;
+                (s_a, e_b)
             }
+            _ => *c_runs
+                .iter()
+                .min_by_key(|&&(s, e)| {
+                    let c = (s + e) / 2;
+                    c.abs_diff(mid)
+                })
+                .unwrap(),
         }
-    }
-    let mut sum = 0.0f64;
-    for &v in &prof[l_idx..=r_idx] {
-        sum += ((v - bg_floor) / denom).clamp(0.0, 1.05);
-    }
+    };
+
+    let l_sub = if l_idx > 0 && prof[l_idx] > prof[l_idx - 1] {
+        (l_idx as f64) - (prof[l_idx] - cut) / (prof[l_idx] - prof[l_idx - 1])
+    } else {
+        l_idx as f64
+    };
+    let r_sub = if r_idx + 1 < n && prof[r_idx] > prof[r_idx + 1] {
+        (r_idx as f64) + (prof[r_idx] - cut) / (prof[r_idx] - prof[r_idx + 1])
+    } else {
+        r_idx as f64
+    };
+    let width = ((r_sub - l_sub) * dt).max(0.0);
     let half_span = 0.5 * ((n - 1) as f64) * dt;
-    (
-        sum * dt,
-        -half_span + (l_idx as f64) * dt,
-        -half_span + (r_idx as f64) * dt,
-    )
+    (width, -half_span + l_sub * dt, -half_span + r_sub * dt)
 }
 
 /// Self-register the true horizontal centerline `x_mid_px` of the Zone B hairpin stack directly
@@ -1516,29 +1556,74 @@ fn analyze_hairpin_band(
         }
     };
 
-    // Calibrate separate 80th-percentile core brightness (`p_body_t`, `p_body_b`) for Top & Bottom
-    // tracks in the steady center so vertical coaxial-LED falloff and glossy specular glints never
-    // skew width or fail to cancel if one side has a masked strand!
+    // Calibrate separate diffuse body brightness (`p_body_t`, `p_body_b`) across the FULL track
+    // span using the 25th percentile of per-column 75th-percentile track-band luminance so coaxial
+    // LED-ring specular crown glare (`luma = 249` in the center of glossy PETG!) NEVER inflates
+    // `p_ref` above the matte/diffuse wings (`luma = 30-45`) and collapses transition width!
     let mut prof_t = Vec::with_capacity(n_prof + 1);
     let mut prof_b = Vec::with_capacity(n_prof + 1);
-    let mut core_t = Vec::new();
-    let mut core_b = Vec::new();
-    let core_half = (n_prof / 7).max(2);
+    let mut col_body_t = Vec::new();
+    let mut col_body_b = Vec::new();
+    let mut center_t = Vec::new();
+    let mut center_b = Vec::new();
+    let band_half = (n_prof / 8).max(3);
     let mid_idx = n_prof / 2;
-    xp = (x_mid + c_lo_mm * px_per_mm).max(8.0);
-    while xp <= x_c_end {
+    let span_half_mm = (half_fast + slow_len_mm - 1.2).max(half_fast);
+    let x_ref_lo = (x_mid - span_half_mm * px_per_mm).max(8.0);
+    let x_ref_hi = (x_mid + span_half_mm * px_per_mm).min((w - 9) as f64);
+    let ref_dx = ((x_ref_hi - x_ref_lo) / 60.0).max(col_dx);
+    let mut band_buf = Vec::with_capacity(2 * band_half + 1);
+    xp = x_ref_lo;
+    while xp <= x_ref_hi {
         sample_strip(xp, y_top_at(xp), &mut prof_t);
         sample_strip(xp, y_bot_at(xp), &mut prof_b);
-        for k in mid_idx.saturating_sub(core_half)..=(mid_idx + core_half).min(n_prof) {
-            core_t.push(prof_t[k]);
-            core_b.push(prof_b[k]);
+        let in_c = xp >= (x_mid + c_lo_mm * px_per_mm) && xp <= x_c_end;
+        band_buf.clear();
+        for &v in &prof_t[mid_idx.saturating_sub(band_half)..=(mid_idx + band_half).min(n_prof)] {
+            band_buf.push(v);
+            if in_c {
+                center_t.push(v);
+            }
         }
-        xp += col_dx;
+        band_buf.sort_by(f64::total_cmp);
+        let q75_t = percentile_sorted(&band_buf, 0.75);
+        if q75_t > bg_floor + 8.0 {
+            col_body_t.push(q75_t);
+        }
+        band_buf.clear();
+        for &v in &prof_b[mid_idx.saturating_sub(band_half)..=(mid_idx + band_half).min(n_prof)] {
+            band_buf.push(v);
+            if in_c {
+                center_b.push(v);
+            }
+        }
+        band_buf.sort_by(f64::total_cmp);
+        let q75_b = percentile_sorted(&band_buf, 0.75);
+        if q75_b > bg_floor + 8.0 {
+            col_body_b.push(q75_b);
+        }
+        xp += ref_dx;
     }
-    core_t.sort_by(f64::total_cmp);
-    core_b.sort_by(f64::total_cmp);
-    let p_body_t = percentile_sorted(&core_t, 0.80);
-    let p_body_b = percentile_sorted(&core_b, 0.80);
+    col_body_t.sort_by(f64::total_cmp);
+    col_body_b.sort_by(f64::total_cmp);
+    center_t.sort_by(f64::total_cmp);
+    center_b.sort_by(f64::total_cmp);
+    // Use 35th percentile across the full track span so glossy LED-ring crown glare (which covers
+    // <= 50% of the track length) never inflates `p_ref` while matte beads keep exact uniform scale!
+    let p_body_t = if col_body_t.len() >= 6 {
+        percentile_sorted(&col_body_t, 0.35)
+    } else if !center_t.is_empty() {
+        percentile_sorted(&center_t, 0.65)
+    } else {
+        bg_floor
+    };
+    let p_body_b = if col_body_b.len() >= 6 {
+        percentile_sorted(&col_body_b, 0.35)
+    } else if !center_b.is_empty() {
+        percentile_sorted(&center_b, 0.65)
+    } else {
+        bg_floor
+    };
     let p_center = p_body_t.max(p_body_b);
     if p_center <= bg_floor + 10.0 {
         return fail(format!("weak hairpin center contrast on '{label}'"));
@@ -1577,8 +1662,8 @@ fn analyze_hairpin_band(
         0.0
     };
 
-    // Keep transition scan windows strictly clear of U-turn corners (`>= 1.8 mm` inside slow wing)
-    let win_out = (slow_len_mm - 1.8).clamp(1.6, 2.6);
+    // Keep transition scan windows strictly clear of U-turn corners (`>= 2.2 mm` inside slow wing)
+    let win_out = (slow_len_mm - 2.2).clamp(1.4, 2.0);
     let win_in = (0.42 * fast_len_mm).clamp(1.8, 2.5);
     let l_lo_mm = -(half_fast + win_out);
     let l_hi_mm = -(half_fast - win_in);
@@ -2041,8 +2126,10 @@ pub fn analyze_pa_smart_frame(
 
     // 2. If Middle pair (`v_slow -> v_mid`) is valid, refine `(best_pa_k0, best_pa_exponent)` and
     //    measure symmetric high-vs-mid steady-width flow droop `flow_droop_beta`!
+    //    Only fit nonlinear `n` when high-Q PA was cleanly bracketed (never extrapolating a low
+    //    `n ~ 0.74` from an unbracketed 2-point ramp into oversized low-speed detail PA!).
     let (best_k0, best_n, high_mid_w_ratio, droop_beta) = if let Some(mid_pair) = mid_pair_opt {
-        let (solved_k0, opt_n) = if mid_pair.gap_penalty < 0.20 {
+        let (solved_k0, opt_n) = if mid_pair.gap_penalty < 0.20 && bracketed {
             let sec_mid_prior =
                 carreau_secant_factor(v_slow, v_mid, cfg.prior_pa_exponent, cfg.pa_ref_vel);
             let k_eff_mid_cmd = mid_pair.commanded_k0 * sec_mid_prior;

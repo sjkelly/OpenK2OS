@@ -3276,7 +3276,7 @@ pub fn prior_pa_scale(
     }
     match upper.as_str() {
         "PLA" => 1.34,
-        "PETG" => 1.13,
+        "PETG" => 1.32,
         _ => 1.00,
     }
 }
@@ -4816,15 +4816,20 @@ pub fn build_smart_prime_zone_b_gcode(
         let y_lo = yc - 0.5 * cfg.pair_spacing_mm;
         let y_hi = yc + 0.5 * cfg.pair_spacing_mm;
         if idx > 0 {
+            // Emit `SET_PRESSURE_ADVANCE` BEFORE the vertical step `prev_y_hi -> y_lo` so any
+            // lookahead flush-stop completes BEFORE turning into Track B, and mildly boost (1.06x)
+            // the 2 mm vertical connector so the nozzle arrives at `(x_l, y_lo)` fully pressurized!
+            cmds.push(format!(
+                "SET_PRESSURE_ADVANCE ADVANCE={k0:.4} SMOOTH_TIME={st:.3} EXPONENT={:.4} REF_VELOCITY={:.3}",
+                cfg.prior_pa_exponent, cfg.pa_ref_vel
+            ));
             cmds.push(format!(
                 "G1 X{x_l:.3} Y{y_lo:.3} E{:.5} F{f_slow}",
-                (y_lo - prev_y_hi).abs() * e_mm
+                (y_lo - prev_y_hi).abs() * e_mm * 1.06
             ));
         }
-        cmds.push(format!(
-            "SET_PRESSURE_ADVANCE ADVANCE={k0:.4} SMOOTH_TIME={st:.3} EXPONENT={:.4} REF_VELOCITY={:.3}",
-            cfg.prior_pa_exponent, cfg.pa_ref_vel
-        ));
+        // Note: `idx == 0` already set `SET_PRESSURE_ADVANCE ADVANCE=ordered_pairs[0].1` before
+        // the lead-in prime bar, avoiding a duplicate flush-stop right at `(x_l, first_y_lo)`.
         // Forward (+X) at y_lo: slow -> FAST -> slow
         cmds.push(format!(
             "G1 X{x_fl:.3} Y{y_lo:.3} E{:.5} F{f_slow}",
@@ -4904,6 +4909,10 @@ pub struct SmartPrimePrior {
     pub prior_pa_ref_vel: f64,
     pub prior_flow_droop: f64,
     pub prior_pa_scale: f64,
+    /// Optional cached relative `M221` % from a recent optical Zone A run (`0.0` = unused).
+    pub cached_m221_pct: f64,
+    /// Optional cached `Z_ADJUST` mm from a recent optical Zone A run (`0.0` = unused).
+    pub cached_z_adj_mm: f64,
 }
 
 impl Default for SmartPrimePrior {
@@ -4917,6 +4926,8 @@ impl Default for SmartPrimePrior {
             prior_pa_ref_vel: 2.0,
             prior_flow_droop: 0.0,
             prior_pa_scale: 0.0,
+            cached_m221_pct: 0.0,
+            cached_z_adj_mm: 0.0,
         }
     }
 }
@@ -5076,7 +5087,17 @@ pub fn fuse_smart_prime_results(
                 (false, m_prior, 100.0, m_prior, 0.0, 0.0)
             }
         } else {
-            (false, m_prior, 100.0, m_prior, 0.0, 0.0)
+            let cached_m221 = if prior.cached_m221_pct > 1.0 {
+                round_n(prior.cached_m221_pct.clamp(90.0, 110.0), 1)
+            } else {
+                100.0
+            };
+            let cached_z = if prior.cached_z_adj_mm.abs() >= 0.003 {
+                round_n(prior.cached_z_adj_mm.clamp(-0.035, 0.035), 4)
+            } else {
+                0.0
+            };
+            (false, m_prior, cached_m221, m_prior, cached_z, 0.0)
         };
 
     // Frame 2: Non-Linear PA + High-Flow Droop
@@ -6379,63 +6400,93 @@ impl ExtrusionHealthMonitor {
 
         if self.layer_squeeze_adapt_remaining > 0 && self.force_k_counts > 10.0 {
             if let Some(nf) = nozzle_force {
-                let ef0 = (self.force_k_counts * q_pow).max(3.0 * self.noise_counts);
-                let prev_rem = self.layer_squeeze_adapt_remaining;
-                self.layer_squeeze_adapt_remaining -= 1;
-                // `0.8 mm` nozzles on solid bottom layers normally draw ~0.35-0.75 A; keep the
-                // squeeze-adapt gate below genuine partial-clog / tangle currents (>= 0.90 A) and
-                // never adapt away an already-escalating clog (`clog_streak > 0` or derated).
-                let motor_ok = self.clog_streak == 0
-                    && !self.derated_this_print
-                    && foc_iq_opt.map_or(true, |iq| iq.abs() < 0.90);
-                // On the very first steady on-bed sample (`prev_rem == 4`)—or while continuing an
-                // already-active chute-to-bed squeeze adaptation—adapt from `>= 1.50x` (closing the
-                // `1.70x..2.20x` dead zone that previously locked out adaptation on 0.8 mm PETG).
-                // If sample #1 already matched open-air (`~1.0x`, `!layer_squeeze_adapted`), keep
-                // the strict `> 2.2x` gate on later samples so a sudden mid-print clog still trips.
-                let squeeze_thresh = if (prev_rem == 4 || self.layer_squeeze_adapted)
-                    && foc_iq_opt.map_or(true, |iq| iq.abs() < 0.72)
-                {
-                    1.50
-                } else {
-                    2.20
-                };
-                let adapted_force = if nf > squeeze_thresh * ef0 && motor_ok && q_pow > 0.5 {
-                    let obs_k = nf / q_pow;
-                    self.force_k_counts = if prev_rem == 4 {
-                        obs_k
+                // High-flow cold-core bursts at print start (`Q > 13 mm^3/s` with `|iq| >= 0.88 A`,
+                // e.g. uncapped 18 mm^3/s PETG solid bottom infill) should trigger `DerateMaxFlow`
+                // WITHOUT burning the chute-to-bed squeeze-adaptation budget!
+                let is_hi_flow_startup_burst = !self.layer_squeeze_adapted
+                    && flow_mm3_s > 13.0
+                    && foc_iq_opt.is_some_and(|iq| iq.abs() >= 0.88);
+                if !is_hi_flow_startup_burst {
+                    let ef0 = (self.force_k_counts * q_pow).max(3.0 * self.noise_counts);
+                    let open_k = if self.open_air_force_k_counts > 10.0 {
+                        self.open_air_force_k_counts
                     } else {
-                        0.45 * self.force_k_counts + 0.55 * obs_k
+                        self.force_k_counts
                     };
-                    self.layer_squeeze_adapted = true;
-                    true
-                } else {
-                    false
-                };
-                // Open-air chute Stage-1 `iq_k_a` misses both nozzle-to-bed layer squeeze and
-                // steady gearbox/PTFE kinetic friction. When `force_k_counts` adapts from open-air
-                // chute to bed squeeze (or while `nozzle_force` stays in a strictly healthy
-                // `0.75..1.35x` band, never collapsed like a tangle nor elevated like a clog),
-                // blend `iq_k_a` across the same 4-sample startup window.
-                if motor_ok && self.tangle_streak == 0 && q_pow > 0.5 && self.iq_k_a > 0.0 {
-                    if let Some(iq) = foc_iq_opt.filter(|v| v.is_finite()) {
-                        let net = (iq.abs() - self.iq_rest_a).max(0.0);
-                        let obs_iq_k = (net / q_pow).clamp(0.005, 0.50);
-                        let force_healthy_band = nf >= 0.75 * ef0 && nf <= 1.35 * ef0;
-                        let should_adapt_iq = (adapted_force && iq.abs() < 0.85)
-                            || (self.layer_squeeze_adapted && force_healthy_band && iq.abs() < 0.85)
-                            || (force_healthy_band
-                                && obs_iq_k > 1.35 * self.iq_k_a
-                                && iq.abs() < 0.72);
-                        if should_adapt_iq {
-                            self.iq_k_a = if prev_rem == 4 {
-                                obs_iq_k
-                            } else {
-                                0.45 * self.iq_k_a + 0.55 * obs_iq_k
-                            };
-                            if self.layer_squeeze_adapted && force_healthy_band {
-                                self.force_k_counts =
-                                    0.45 * self.force_k_counts + 0.55 * (nf / q_pow);
+                    let open_ef = (open_k * q_pow).max(3.0 * self.noise_counts);
+                    let prev_rem = self.layer_squeeze_adapt_remaining;
+                    self.layer_squeeze_adapt_remaining -= 1;
+                    // If an initial high-flow burst already triggered `derated_this_print` before
+                    // any normal-flow on-bed sample was seen (`!layer_squeeze_adapted`), still
+                    // allow ONE bounded chute-to-bed baseline adaptation once flow settles to
+                    // normal printing (`Q <= 13 mm^3/s`, `|iq| < 0.86 A`, `nf <= 2.55x open_air`),
+                    // capping `force_k` at `2.15x` open-air so genuine severe clogs ALWAYS trip!
+                    let first_bed_post_derate = !self.layer_squeeze_adapted
+                        && self.derated_this_print
+                        && flow_mm3_s <= 13.0
+                        && nf <= 2.55 * open_ef;
+                    let motor_ok = foc_iq_opt.map_or(true, |iq| iq.abs() < 0.86)
+                        && (first_bed_post_derate
+                            || (self.clog_streak == 0 && !self.derated_this_print));
+                    // On the first steady normal-flow sample (`prev_rem == 4`), on bounded
+                    // post-derate bed adaptation, or while continuing an active squeeze adaptation,
+                    // adapt from `>= 1.50x`. If sample #1 already matched open-air (`~1.0x`), keep
+                    // the strict `> 2.2x` gate so a sudden mid-print clog still trips.
+                    let squeeze_thresh = if (prev_rem == 4
+                        || self.layer_squeeze_adapted
+                        || first_bed_post_derate)
+                        && foc_iq_opt.map_or(true, |iq| iq.abs() < 0.86)
+                    {
+                        1.50
+                    } else {
+                        2.20
+                    };
+                    let adapted_force = if nf > squeeze_thresh * ef0 && motor_ok && q_pow > 0.5 {
+                        let raw_obs_k = nf / q_pow;
+                        let obs_k = if first_bed_post_derate {
+                            raw_obs_k.min(2.15 * open_k)
+                        } else {
+                            raw_obs_k
+                        };
+                        self.force_k_counts = if !self.layer_squeeze_adapted {
+                            obs_k
+                        } else {
+                            0.45 * self.force_k_counts + 0.55 * obs_k
+                        };
+                        if first_bed_post_derate {
+                            self.clog_streak = 0;
+                        }
+                        self.layer_squeeze_adapted = true;
+                        true
+                    } else {
+                        false
+                    };
+                    // Open-air chute Stage-1 `iq_k_a` misses both nozzle-to-bed layer squeeze and
+                    // steady gearbox/PTFE kinetic friction. When `force_k_counts` adapts from
+                    // open-air chute to bed squeeze (or while `nozzle_force` stays in a strictly
+                    // healthy `0.75..1.35x` band), blend `iq_k_a` across the same startup window.
+                    if motor_ok && self.tangle_streak == 0 && q_pow > 0.5 && self.iq_k_a > 0.0 {
+                        if let Some(iq) = foc_iq_opt.filter(|v| v.is_finite()) {
+                            let net = (iq.abs() - self.iq_rest_a).max(0.0);
+                            let obs_iq_k = (net / q_pow).clamp(0.005, 0.50);
+                            let force_healthy_band = nf >= 0.75 * ef0 && nf <= 1.35 * ef0;
+                            let should_adapt_iq = (adapted_force && iq.abs() < 0.86)
+                                || (self.layer_squeeze_adapted
+                                    && force_healthy_band
+                                    && iq.abs() < 0.86)
+                                || (force_healthy_band
+                                    && obs_iq_k > 1.35 * self.iq_k_a
+                                    && iq.abs() < 0.72);
+                            if should_adapt_iq {
+                                self.iq_k_a = if prev_rem == 4 {
+                                    obs_iq_k
+                                } else {
+                                    0.45 * self.iq_k_a + 0.55 * obs_iq_k
+                                };
+                                if self.layer_squeeze_adapted && force_healthy_band {
+                                    self.force_k_counts =
+                                        0.45 * self.force_k_counts + 0.55 * (nf / q_pow);
+                                }
                             }
                         }
                     }
@@ -9324,7 +9375,10 @@ mod tests {
             .iter()
             .filter(|l| l.starts_with("SET_PRESSURE_ADVANCE "))
             .count();
-        assert_eq!(pa_cmd_cnt, 5, "4-pair Zone B should emit initial + 4 pair PA commands");
+        assert_eq!(
+            pa_cmd_cnt, 4,
+            "4-pair Zone B should emit one PA command per pair (no duplicate stall on pair 0)"
+        );
         assert!(gcode_b.iter().any(|l| l == "G1 Z0.208 F900"));
         assert!(gcode_b.iter().any(|l| l == "G1 E2.65000 F1800"));
         assert!(gcode_b.iter().any(|l| l == "G1 E-2.40000 F2400"));
@@ -9350,6 +9404,47 @@ mod tests {
         assert!((smart_prime_camera_retract_mm(0.8) - 3.0).abs() < 1e-6);
         assert!((smart_prime_post_camera_prime_mm(0.8, true) - 3.90).abs() < 1e-6);
         assert!((smart_prime_post_camera_prime_mm(0.8, false) - 2.80).abs() < 1e-6);
+
+        // Verify Zone B places `SET_PRESSURE_ADVANCE` BEFORE each inter-pair vertical connector
+        // (never right after the connector at Track B's left start!) and verify cached optical
+        // M221 + Z_adj carry through `fuse_smart_prime_results` when `stage2_flow` is skipped.
+        let mut pa_indices: Vec<usize> = gcode_b
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, l)| l.starts_with("SET_PRESSURE_ADVANCE ").then_some(idx))
+            .collect();
+        assert_eq!(pa_indices.len(), 4);
+        for &pa_i in &pa_indices[1..] {
+            let next_line = gcode_b.get(pa_i + 1).expect("expected connector after PA");
+            assert!(
+                next_line.starts_with(&format!("G1 X{x_l:.3} Y")),
+                "inter-pair PA command must precede vertical Y connector at x_l={x_l:.3}, got {next_line:?}"
+            );
+        }
+        pa_indices.clear();
+        let cached_prior = SmartPrimePrior {
+            material: "PETG".to_string(),
+            nozzle_d: 0.4,
+            prior_flow_ratio: 0.868,
+            prior_pa_k0: 0.088,
+            prior_pa_exponent: 1.0,
+            prior_pa_ref_vel: 2.0,
+            prior_flow_droop: 0.0,
+            prior_pa_scale: 1.32,
+            cached_m221_pct: 91.4,
+            cached_z_adj_mm: 0.035,
+        };
+        let fused_cached = fuse_smart_prime_results(&cached_prior, None, None, None);
+        assert!(
+            (fused_cached.active_m221_pct - 91.4).abs() < 0.05,
+            "cached optical M221 must carry forward when Stage-2 optical is skipped, got {:.2}",
+            fused_cached.active_m221_pct
+        );
+        assert!(
+            (fused_cached.z_adjust_mm - 0.035).abs() < 1e-4,
+            "cached optical Z_adj must carry forward when Stage-2 optical is skipped, got {:.4}",
+            fused_cached.z_adjust_mm
+        );
 
         struct TwoFrameSynthSource {
             frames: Vec<RgbImage>,
@@ -9486,6 +9581,8 @@ mod tests {
             prior_pa_ref_vel: 2.0,
             prior_flow_droop: 0.0,
             prior_pa_scale: 1.34,
+            cached_m221_pct: 0.0,
+            cached_z_adj_mm: 0.0,
         };
         let fused = fuse_smart_prime_results(&prior, None, Some(&f_res), Some(&p_res));
         assert!(fused.optical_used);
@@ -9512,6 +9609,8 @@ mod tests {
             prior_pa_ref_vel: 2.0,
             prior_flow_droop: 0.0,
             prior_pa_scale: 0.0,
+            cached_m221_pct: 0.0,
+            cached_z_adj_mm: 0.0,
         };
         let fresh_fused = fuse_smart_prime_results(&fresh_prior, None, Some(&f_res), Some(&p_res));
         assert!((fresh_fused.learned_pa_k0 - fresh_fused.applied_pa_k0).abs() < 1e-6);
@@ -9558,6 +9657,8 @@ mod tests {
             prior_pa_ref_vel: 2.0,
             prior_flow_droop: 0.0,
             prior_pa_scale: 1.0,
+            cached_m221_pct: 0.0,
+            cached_z_adj_mm: 0.0,
         };
         let gated = fuse_smart_prime_results(&petg_prior, Some(&s1_clean), Some(&f_res), Some(&p_outlier));
         assert!(!gated.stage2_pa_ok, "2.5x optical PA outlier must be rejected");
@@ -9582,7 +9683,7 @@ mod tests {
         assert!(accepted.learned_pa_scale > 1.25);
 
         // Run-4 high-VE PETG regression (`tau_rise=0.0312s << tau_decay=0.053s, ve_w=0.342, ve_st=0.16s`):
-        // Stage-1 PA seed MUST use total Maxwell capacitance (~0.060s -> s1_bed_k0 ~ 0.068s, NOT 0.035s!),
+        // Stage-1 PA seed MUST use total Maxwell capacitance (~0.060s * 1.32 -> ~0.079s, NOT 0.035s!),
         // and VE transient center lag MUST be subtracted from optical `flow_droop_beta`!
         let s1_run4 = StaircaseRheologyResult {
             chute_pa_k0: 0.0312,
@@ -9596,8 +9697,8 @@ mod tests {
         };
         let r4_seed = fuse_smart_prime_results(&fresh_prior, Some(&s1_run4), None, None);
         assert!(
-            r4_seed.applied_pa_k0 >= 0.064 && r4_seed.applied_pa_k0 <= 0.072,
-            "expected Maxwell viscoelastic PA seed ~0.068s on Run-4 PETG, got {}",
+            r4_seed.applied_pa_k0 >= 0.075 && r4_seed.applied_pa_k0 <= 0.084,
+            "expected Maxwell viscoelastic PA seed ~0.079s on Run-4 PETG, got {}",
             r4_seed.applied_pa_k0
         );
         let mut p_ve_droop = p_res.clone();
@@ -9833,6 +9934,120 @@ mod tests {
             matches!(d_early, ExtrusionHealthDecision::DerateMaxFlow { .. }),
             "expected high-current (>=0.90A) clog during squeeze-adapt window to derate, got {d_early:?}"
         );
+    }
+
+    #[test]
+    fn extrusion_health_high_flow_startup_burst_does_not_lock_out_layer_squeeze_adapt() {
+        // Reproduces live `cover_PETG_37m52s.gcode` pause:
+        // Stage-1 chute free-air baseline (`force_k = 40,754`, `n = 0.745`), followed by uncapped
+        // `Q = 18.0 mm^3/s` solid infill (`|iq| = 0.94..1.00 A`) triggering `DerateMaxFlow`, then
+        // normal on-bed PETG printing (`Q = 7.6 mm^3/s`, `nf = 442k = 2.39x` open-air, `|iq| = 0.72 A`).
+        let mut mon = ExtrusionHealthMonitor::new(ExtrusionHealthConfig::default());
+        let s1 = StaircaseRheologyResult {
+            ok: true,
+            reason: None,
+            pa_exponent: 0.745,
+            pa_ref_vel: 2.0,
+            chute_pa_k0: 0.046,
+            tau_high_s: Some(0.045),
+            tau_decay_s: Some(0.046),
+            ve_slow_smooth_s: None,
+            ve_slow_weight: 0.15,
+            ve_lead_s: 0.0,
+            melt_ceiling_mm3_s: None,
+            cold_core_knee_mm3_s: None,
+            max_clean_flow_mm3_s: 24.0,
+            r_squared: 0.96,
+            confidence: 0.96,
+            drift_rate_counts_per_s: 10.0,
+            rest_raw_counts: -2_714_000.0,
+            force_polarity: -1.0,
+            force_k_counts: 40_754.0,
+            noise_counts: 350.0,
+            moisture_pop_count: 0,
+            wet_filament_warning: false,
+            steps: Vec::new(),
+        };
+        mon.seed_from_stage1(&s1, Some((0.044, 24.0, -0.58)));
+        mon.on_print_state(true);
+
+        // 1. Initial `Q = 18.0 mm^3/s` cold-core burst (`nf = 750k`, `iq = -0.94 A` then `-1.00 A`):
+        //    must trigger `DerateMaxFlow` WITHOUT burning `layer_squeeze_adapt_remaining`!
+        let d1 = mon.evaluate_observation(10.0, 18.0, 18.0, Some(-2_714_000.0 - 750_000.0), Some(-0.94));
+        assert_eq!(d1, ExtrusionHealthDecision::Healthy);
+        let d2 = mon.evaluate_observation(12.0, 18.0, 18.0, Some(-2_714_000.0 - 760_000.0), Some(-1.00));
+        assert!(
+            matches!(d2, ExtrusionHealthDecision::DerateMaxFlow { .. }),
+            "expected DerateMaxFlow on 18 mm^3/s cold-core burst, got {d2:?}"
+        );
+        assert!(
+            mon.layer_squeeze_adapt_remaining > 0,
+            "high-flow cold-core burst must NOT exhaust layer_squeeze_adapt_remaining"
+        );
+
+        // 2. Subsequent normal-flow on-bed PETG printing (`Q = 9.7` outer wall, then `Q = 7.6`
+        //    solid top surface at `442k = 2.39x` free-air chute, `|iq| = 0.72 A`): must adapt
+        //    boundedly (`<= 2.15x open_k`) and stay `Healthy` with zero false `PausePrint`!
+        assert_eq!(
+            mon.evaluate_observation(20.0, 9.71, 9.71, Some(-2_714_000.0 - 225_000.0), Some(-0.35)),
+            ExtrusionHealthDecision::Healthy
+        );
+        for t in [22.0, 24.0, 26.0, 28.0] {
+            let dec = mon.evaluate_observation(
+                t,
+                7.6,
+                7.6,
+                Some(-2_714_000.0 - 442_000.0),
+                Some(-0.72),
+            );
+            assert_eq!(dec, ExtrusionHealthDecision::Healthy, "false pause on healthy PETG bed squeeze at t={t}: {dec:?}");
+        }
+        assert!(mon.layer_squeeze_adapted);
+        assert!(mon.force_k_counts <= 2.16 * 40_754.0);
+        assert!(!mon.tripped_this_print);
+
+        // 3. Genuine mid-print clog AFTER post-derate adaptation (`2.4x` adapted force, `1.10 A`)
+        //    must STILL pause the print immediately on streak!
+        let adapted_ef = mon.force_k_counts * 8.0_f64.powf(0.745);
+        let mut paused = false;
+        for t in [40.0, 42.0, 44.0] {
+            let dec = mon.evaluate_observation(
+                t,
+                8.0,
+                8.0,
+                Some(-2_714_000.0 - 2.4 * adapted_ef),
+                Some(-1.10),
+            );
+            if matches!(dec, ExtrusionHealthDecision::PausePrint { fault: ExtrusionFaultKind::PartialClog, .. }) {
+                paused = true;
+                break;
+            }
+        }
+        assert!(paused, "genuine mid-print clog after post-derate adaptation must still PausePrint");
+
+        // 4. Genuine Layer-1 severe clog right after a high-flow burst (`3.2x` open-air, `1.05 A`)
+        //    must NEVER be adapted away (`nf > 2.55x open_ef` and `|iq| >= 0.86 A`) -> PausePrint!
+        let mut mon_sev = ExtrusionHealthMonitor::new(ExtrusionHealthConfig::default());
+        mon_sev.seed_from_stage1(&s1, Some((0.044, 24.0, -0.58)));
+        mon_sev.on_print_state(true);
+        let _ = mon_sev.evaluate_observation(10.0, 18.0, 18.0, Some(-2_714_000.0 - 750_000.0), Some(-0.94));
+        let _ = mon_sev.evaluate_observation(12.0, 18.0, 18.0, Some(-2_714_000.0 - 760_000.0), Some(-1.00));
+        let open_ef_8 = 40_754.0 * 8.0_f64.powf(0.745);
+        let mut sev_paused = false;
+        for t in [20.0, 22.0, 24.0] {
+            let dec = mon_sev.evaluate_observation(
+                t,
+                8.0,
+                8.0,
+                Some(-2_714_000.0 - 3.2 * open_ef_8),
+                Some(-1.05),
+            );
+            if matches!(dec, ExtrusionHealthDecision::PausePrint { fault: ExtrusionFaultKind::PartialClog, .. }) {
+                sev_paused = true;
+                break;
+            }
+        }
+        assert!(sev_paused, "severe Layer-1 clog (3.2x / 1.05A) after derate must PausePrint");
     }
 
     #[test]

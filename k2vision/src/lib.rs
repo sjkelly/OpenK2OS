@@ -1592,4 +1592,130 @@ mod tests {
         );
         assert!((res_miss.flow_droop_beta - 0.0).abs() < 1e-9);
     }
+
+    #[test]
+    fn smart_pa_survives_glossy_led_glare_and_pebble_pinholes_and_guards_unbracketed_n() {
+        // 1. Glossy translucent white PETG under coaxial LED-ring specular crown glare (248 luma
+        //    in the center of P0/P1/P2 vs ~65-luma diffuse outer bead wings) + dark 1-2 px PEI
+        //    pebble pinholes inside the bead (reproduces live Run-5 Zone B capture).
+        let prior_k0 = 0.068;
+        let cfg = SmartPaFrameConfig::for_prior(prior_k0, 1.0, 2.0, 0.40, Some(12.0), 49.0, false);
+        assert!(
+            cfg.pair_k0_values[2] >= 1.79 * prior_k0,
+            "upper PA bracket must cover >= 1.80x prior (got {:.4} for prior {:.4})",
+            cfg.pair_k0_values[2],
+            prior_k0
+        );
+        let true_k0 = 0.088;
+        let ppm = 49.0;
+        let mut img = crate::synth::render_smart_pa_frame_shifted(
+            1600,
+            1200,
+            &cfg,
+            true_k0,
+            1.0,
+            0.0,
+            ppm,
+            -0.45,
+            0.20,
+            [10.0, 10.0, 12.0],
+            [62.0, 66.0, 78.0],
+            2050,
+        );
+        // Inject blinding 248-luma LED-ring specular glare down the central crown of P0/P1/P2
+        // AND dark 12-luma 1-2 px PEI pebble pinholes inside the translucent tracks.
+        let cx_px = 0.5 * (img.width as f64) - 0.45 * ppm;
+        let cy_px = 0.5 * (img.height as f64) + 0.20 * ppm;
+        let pair_y_offsets = [
+            -1.5 * cfg.pair_pitch_y_mm,
+            -0.5 * cfg.pair_pitch_y_mm,
+            0.5 * cfg.pair_pitch_y_mm,
+        ];
+        for (p_idx, &dy_mm) in pair_y_offsets.iter().enumerate() {
+            for &side in &[-0.5 * cfg.pair_spacing_mm, 0.5 * cfg.pair_spacing_mm] {
+                let ty = (cy_px + (dy_mm + side) * ppm).round() as isize;
+                // Central specular crown stripe (~7 mm wide, ~5 px tall)
+                let x0 = (cx_px - 3.6 * ppm).round().max(0.0) as usize;
+                let x1 = (cx_px + 3.6 * ppm).round().min((img.width - 1) as f64) as usize;
+                for dy in -2_isize..=2 {
+                    let y = (ty + dy).clamp(0, (img.height - 1) as isize) as usize;
+                    for x in x0..=x1 {
+                        if ((x + p_idx * 7 + y * 3) % 5) != 0 {
+                            let off = (y * img.width + x) * 3;
+                            img.data[off] = 248;
+                            img.data[off + 1] = 248;
+                            img.data[off + 2] = 250;
+                        }
+                    }
+                }
+                // Translucent dark 1-2 px PEI pebble pinholes across the full track length
+                let px0 = (cx_px - 6.5 * ppm).round().max(0.0) as usize;
+                let px1 = (cx_px + 6.5 * ppm).round().min((img.width - 1) as f64) as usize;
+                for x in (px0..=px1).step_by(9) {
+                    let y = (ty + ((x as isize / 9) % 5) - 2).clamp(0, (img.height - 1) as isize)
+                        as usize;
+                    for dpy in 0..2 {
+                        let yy = (y + dpy).min(img.height - 1);
+                        let off = (yy * img.width + x) * 3;
+                        img.data[off] = 12;
+                        img.data[off + 1] = 12;
+                        img.data[off + 2] = 14;
+                    }
+                }
+            }
+        }
+        crate::synth::inject_pei_specular_glints(&mut img, 2051, 55.0);
+
+        let res = analyze_pa_smart_frame(&img, &cfg, None);
+        assert!(
+            res.ok,
+            "glossy LED-glare + pebble-pinhole PETG frame failed: {:?} pairs={:?}",
+            res.reason,
+            res.pairs
+        );
+        for p in &res.pairs {
+            assert!(
+                p.gap_penalty < 0.08,
+                "pair {} suffered glare-induced drop-out (gap_penalty={:.3}, w={:.1}px)",
+                p.label,
+                p.gap_penalty,
+                p.steady_width_px
+            );
+        }
+        assert!(
+            (res.best_pa_k0 - true_k0).abs() < 0.008,
+            "expected k0~{true_k0:.4} under glossy glare, got {:.4} (pairs={:?})",
+            res.best_pa_k0,
+            res.pairs
+        );
+
+        // 2. Unbracketed slight-miss guard: when all high-Q pairs remain slightly under-PA
+        //    (e.g. Run-5 `prior=0.052` vs `true_k0=0.100`, above `k_hi=0.094`), the solver MUST
+        //    keep `best_pa_exponent == prior_pa_exponent` instead of extrapolating a bogus `n`
+        //    from `mid_q`!
+        let cfg_unbr = SmartPaFrameConfig::for_prior(0.052, 1.0, 2.0, 0.40, Some(12.0), 49.0, false);
+        let mut img_unbr = crate::synth::render_smart_pa_frame_shifted(
+            1600,
+            1200,
+            &cfg_unbr,
+            0.102,
+            1.0,
+            0.0,
+            ppm,
+            0.0,
+            0.0,
+            [10.0, 10.0, 12.0],
+            [195.0, 195.0, 198.0],
+            2060,
+        );
+        crate::synth::inject_pei_specular_glints(&mut img_unbr, 2061, 45.0);
+        let res_unbr = analyze_pa_smart_frame(&img_unbr, &cfg_unbr, None);
+        assert!(
+            (res_unbr.best_pa_exponent - 1.0).abs() < 1e-6,
+            "unbracketed frame must NOT extrapolate nonlinear exponent n (got {:.4}, ok={}, pairs={:?})",
+            res_unbr.best_pa_exponent,
+            res_unbr.ok,
+            res_unbr.pairs
+        );
+    }
 }

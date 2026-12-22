@@ -4761,6 +4761,10 @@ pub struct CfsSlotRecord {
     #[serde(default, skip_serializing_if = "is_zero_f64", deserialize_with = "de_lenient_f64")]
     pub smart_prime_nozzle: f64,
     #[serde(default, skip_serializing_if = "is_zero_f64", deserialize_with = "de_lenient_f64")]
+    pub smart_prime_m221_pct: f64,
+    #[serde(default, skip_serializing_if = "is_zero_f64", deserialize_with = "de_lenient_f64")]
+    pub smart_prime_z_adj: f64,
+    #[serde(default, skip_serializing_if = "is_zero_f64", deserialize_with = "de_lenient_f64")]
     pub max_clean_flow: f64,
     #[serde(deserialize_with = "de_lenient_f64")]
     pub flow_ratio: f64,
@@ -4800,6 +4804,8 @@ impl Default for CfsSlotRecord {
             smart_prime_ts: 0.0,
             smart_prime_temp: 0.0,
             smart_prime_nozzle: 0.0,
+            smart_prime_m221_pct: 0.0,
+            smart_prime_z_adj: 0.0,
             max_clean_flow: 0.0,
             flow_ratio: 0.0,
             retract_length: 0.0,
@@ -5455,6 +5461,12 @@ impl HarkCfsSlots {
         if let Some(v) = gcmd.get_f64("CAL_NOZZLE", None)? {
             rec.smart_prime_nozzle = v.clamp(0.0, 4.0);
         }
+        if let Some(v) = gcmd.get_f64("M221", None)? {
+            rec.smart_prime_m221_pct = if v > 1.0 { v.clamp(85.0, 115.0) } else { 0.0 };
+        }
+        if let Some(v) = gcmd.get_f64("Z_ADJ", None)? {
+            rec.smart_prime_z_adj = v.clamp(-0.08, 0.08);
+        }
         if let Some(v) = gcmd.get_f64("MAX_FLOW", None)? {
             rec.max_clean_flow = v.clamp(0.0, 200.0);
         }
@@ -5842,6 +5854,8 @@ impl HarkCfsSlots {
             if rec.smart_prime_ts != 0.0
                 || rec.smart_prime_temp != 0.0
                 || rec.smart_prime_nozzle != 0.0
+                || rec.smart_prime_m221_pct != 0.0
+                || rec.smart_prime_z_adj.abs() > 1.0e-9
                 || rec.pa_exponent != 0.0
                 || rec.pa_ref_velocity != 0.0
                 || rec.flow_droop.abs() > 1.0e-12
@@ -5853,6 +5867,8 @@ impl HarkCfsSlots {
             rec.smart_prime_ts = 0.0;
             rec.smart_prime_temp = 0.0;
             rec.smart_prime_nozzle = 0.0;
+            rec.smart_prime_m221_pct = 0.0;
+            rec.smart_prime_z_adj = 0.0;
             rec.pa_exponent = 0.0;
             rec.pa_ref_velocity = 0.0;
             rec.flow_droop = 0.0;

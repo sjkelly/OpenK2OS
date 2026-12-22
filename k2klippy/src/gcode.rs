@@ -13473,6 +13473,8 @@ impl GCodeHost {
             prior_pa_ref_vel: cfg_vc.max(0.5),
             prior_flow_droop: cfg_droop.max(0.0),
             prior_pa_scale: 0.0,
+            cached_m221_pct: 0.0,
+            cached_z_adj_mm: 0.0,
         };
         let now_unix = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -13481,6 +13483,7 @@ impl GCodeHost {
         let mut slot_loaded = false;
         let mut material_matches = true;
         let mut fresh_optical_cached = false;
+        let mut cached_max_clean_flow = 0.0_f64;
         if let Some(ref suite) = self.suite {
             if let Some(rec) = suite.cfs_slots.slots.get(&slot) {
                 if rec.loaded {
@@ -13520,6 +13523,9 @@ impl GCodeHost {
                         if rec.pa_scale > 0.25 {
                             prior.prior_pa_scale = rec.pa_scale;
                         }
+                        if rec.max_clean_flow > 2.0 {
+                            cached_max_clean_flow = rec.max_clean_flow;
+                        }
                     } else {
                         // Fresh or invalidated slot: never carry stale PA / droop / scale priors
                         // from a prior spool or uncalibrated stock profile into EMA learning.
@@ -13537,6 +13543,16 @@ impl GCodeHost {
                         && rec.pressure_advance > 0.004
                     {
                         fresh_optical_cached = true;
+                        // Preserve calibrated Zone-A relative M221 & Z_ADJUST across `< reuse_hours`
+                        // cached prints (falling back to learned flow vs material nominal if older
+                        // `hark_cfs_slots.json` predates `smart_prime_m221_pct`).
+                        prior.cached_m221_pct = if rec.smart_prime_m221_pct > 1.0 {
+                            rec.smart_prime_m221_pct.clamp(90.0, 110.0)
+                        } else {
+                            let nom = default_flow_for_material(&prior.material).max(0.5);
+                            (100.0 * (rec.flow_ratio / nom)).clamp(90.0, 110.0)
+                        };
+                        prior.cached_z_adj_mm = rec.smart_prime_z_adj.clamp(-0.035, 0.035);
                     }
                 }
             }
@@ -13656,6 +13672,22 @@ impl GCodeHost {
                         self.respond_info(&format!(
                             "SmartPrime: cold-core melt knee at {:.1} mm^3/s -> SET_MAX_FLOW FLOW={:.1} mm^3/s (thermal_ff={})",
                             knee, cap, ff_on
+                        ));
+                    } else if fresh_optical_cached
+                        && cached_max_clean_flow > 2.0
+                        && cached_max_clean_flow < 20.0
+                    {
+                        let ff_on = self
+                            .hw
+                            .as_ref()
+                            .and_then(|h| h.heater_mgr.heaters.get("extruder"))
+                            .is_some_and(|eh| eh.flow_feedforward_config().gain_pwm_per_mm3_s > 0.0);
+                        let cap = ((if ff_on { 1.15 } else { 0.95 }) * cached_max_clean_flow).max(4.0);
+                        self.run_script(&format!("SET_MAX_FLOW FLOW={:.2}", cap))?;
+                        applied_dynamic_cap = Some(cap);
+                        self.respond_info(&format!(
+                            "SmartPrime: cached slot melt knee at {:.1} mm^3/s -> SET_MAX_FLOW FLOW={:.1} mm^3/s (thermal_ff={})",
+                            cached_max_clean_flow, cap, ff_on
                         ));
                     }
                 }
@@ -13992,13 +14024,22 @@ impl GCodeHost {
             } else {
                 let max_q_save = stage1_res
                     .as_ref()
-                    .and_then(|s| s.melt_ceiling_mm3_s.or(s.cold_core_knee_mm3_s).or_else(|| {
-                        if s.ok && s.max_clean_flow_mm3_s > 0.0 {
-                            Some(s.max_clean_flow_mm3_s)
-                        } else {
-                            None
-                        }
-                    }))
+                    .and_then(|s| {
+                        s.melt_ceiling_mm3_s.or(s.cold_core_knee_mm3_s).or_else(|| {
+                            // Never overwrite a lower real cached cold-core knee with `24.0` when
+                            // a `< reuse_hours` cached Stage-1 staircase reported `knee=None`!
+                            if s.ok
+                                && s.max_clean_flow_mm3_s > 0.0
+                                && !(fresh_optical_cached
+                                    && cached_max_clean_flow > 2.0
+                                    && cached_max_clean_flow < s.max_clean_flow_mm3_s)
+                            {
+                                Some(s.max_clean_flow_mm3_s)
+                            } else {
+                                None
+                            }
+                        })
+                    })
                     .unwrap_or(0.0);
                 let mut slot_cmd = if fresh_optical_cached && !summary.optical_used {
                     format!("CFS_SLOT_SET SLOT={slot}")
@@ -14019,7 +14060,8 @@ impl GCodeHost {
                 }
                 if summary.optical_used && now_unix > 0.0 {
                     slot_cmd.push_str(&format!(
-                        " CAL_TS={now_unix:.0} CAL_TEMP={target_temp:.1} CAL_NOZZLE={nozzle_d:.3}"
+                        " CAL_TS={now_unix:.0} CAL_TEMP={target_temp:.1} CAL_NOZZLE={nozzle_d:.3} M221={:.1} Z_ADJ={:.4}",
+                        summary.active_m221_pct, summary.z_adjust_mm
                     ));
                 }
                 if slot_cmd.contains('=') && slot_cmd != format!("CFS_SLOT_SET SLOT={slot}") {
@@ -18574,9 +18616,15 @@ fitted: no
         host.hw.as_mut().unwrap().swap_tracking_arm_at_mono = monotonic_sec() + 60.0;
 
         host.run_script(
-            "CFS_SLOT_SET SLOT=E NAME=\"Generic PLA\" TYPE=PLA COLOR=FFFFFF PA=0.0385 FLOW=0.9107 PA_EXP=0.55 PA_VC=2.0 FLOW_DROOP=0.00008 PA_SCALE=1.25 CAL_TS=1797737885 CAL_TEMP=220 CAL_NOZZLE=0.8",
+            "CFS_SLOT_SET SLOT=E NAME=\"Generic PLA\" TYPE=PLA COLOR=FFFFFF PA=0.0385 FLOW=0.9107 PA_EXP=0.55 PA_VC=2.0 FLOW_DROOP=0.00008 PA_SCALE=1.25 M221=91.4 Z_ADJ=0.035 MAX_FLOW=8.82 CAL_TS=1797737885 CAL_TEMP=220 CAL_NOZZLE=0.8",
         )
         .unwrap();
+        {
+            let rec_init = &host.suite.as_ref().unwrap().cfs_slots.slots["E"];
+            assert!((rec_init.smart_prime_m221_pct - 91.4).abs() < 1e-6);
+            assert!((rec_init.smart_prime_z_adj - 0.035).abs() < 1e-6);
+            assert!((rec_init.max_clean_flow - 8.82).abs() < 1e-6);
+        }
         host.hw
             .as_mut()
             .unwrap()
@@ -18611,10 +18659,13 @@ fitted: no
         assert_eq!(rec_after_swap.pressure_advance, 0.0);
         assert_eq!(rec_after_swap.pa_exponent, 0.0);
         assert_eq!(rec_after_swap.flow_droop, 0.0);
+        assert_eq!(rec_after_swap.smart_prime_m221_pct, 0.0);
+        assert_eq!(rec_after_swap.smart_prime_z_adj, 0.0);
+        assert_eq!(rec_after_swap.max_clean_flow, 0.0);
 
         // 3. CFS_SLOT_INVALIDATE_CAL clears both disk and in-memory optical cache.
         host.run_script(
-            "CFS_SLOT_SET SLOT=E NAME=\"Generic PETG\" TYPE=PETG COLOR=FFFFFF PA=0.05 FLOW=0.95 CAL_TS=1797739999 CAL_TEMP=250 CAL_NOZZLE=0.8",
+            "CFS_SLOT_SET SLOT=E NAME=\"Generic PETG\" TYPE=PETG COLOR=FFFFFF PA=0.05 FLOW=0.95 M221=92.5 Z_ADJ=0.025 MAX_FLOW=9.5 CAL_TS=1797739999 CAL_TEMP=250 CAL_NOZZLE=0.8",
         )
         .unwrap();
         host.hw
@@ -18625,10 +18676,11 @@ fitted: no
         host.run_script("CFS_SLOT_INVALIDATE_CAL SLOT=E RESET_PRIORS=1 REASON=load")
             .unwrap();
         assert!(!host.hw.as_ref().unwrap().slot_optical_cal_mono.contains_key("E"));
-        assert_eq!(
-            host.suite.as_ref().unwrap().cfs_slots.slots["E"].smart_prime_ts,
-            0.0
-        );
+        let rec_after_inv = &host.suite.as_ref().unwrap().cfs_slots.slots["E"];
+        assert_eq!(rec_after_inv.smart_prime_ts, 0.0);
+        assert_eq!(rec_after_inv.smart_prime_m221_pct, 0.0);
+        assert_eq!(rec_after_inv.smart_prime_z_adj, 0.0);
+        assert_eq!(rec_after_inv.max_clean_flow, 0.0);
 
         // 4. CFS_SLOT_SET profile/material change also clears in-memory optical cache.
         host.run_script(

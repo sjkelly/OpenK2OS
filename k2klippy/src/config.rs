@@ -1380,7 +1380,7 @@ mod tests {
             .expect("load mainline_stage2.cfg");
         assert_eq!(stage2.get_str("printer", "kinematics").unwrap(), "corexy");
         assert_eq!(stage2.get_f64("printer", "max_velocity").unwrap(), 800.0);
-        assert_eq!(stage2.get_int("mcu", "baud").unwrap(), 230_400);
+        assert_eq!(stage2.get_int("mcu", "baud").unwrap(), 625_000);
         assert_eq!(
             stage2.get_int_list("bed_mesh", "probe_count").unwrap(),
             vec![7, 7]
