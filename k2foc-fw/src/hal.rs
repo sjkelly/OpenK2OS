@@ -23,21 +23,26 @@ const SHUNT_PROBE_AVG_TICKS: u16 = 64;
 const SHUNT_PROBE_STAGE_TICKS: u16 = SHUNT_PROBE_SETTLE_TICKS + SHUNT_PROBE_AVG_TICKS;
 const SHUNT_PROBE_TOTAL_TICKS: u16 = SHUNT_PROBE_STAGE_TICKS * 2;
 
+/// `TIM1->PSC` prescaler for active `28.571 kHz` (`144 MHz` CK_CNT) and Phase-1 standby.
+pub const TIM1_PSC_ACTIVE: u32 = 0;
+/// `TIM1->PSC` prescaler for `6 MHz HSE` deep standby (`6 MHz / 8 = 750 kHz`, `6.72 ms`/up-down cycle).
+pub const TIM1_PSC_STANDBY_6MHZ: u32 = 7;
 /// `TIM1->RPTCR` repetition count for active `28.571 kHz` (`35 µs`) FOC control (`RPTCR + 1 = 2` UEVs).
 pub const TIM1_RPTCR_ACTIVE: u32 = 1;
 /// `TIM1->RPTCR` repetition count for `144 MHz` standby (`RPTCR + 1 = 64` UEVs = `32 × 35 µs` = `1.12 ms` / `892.9 Hz`).
 pub const TIM1_RPTCR_STANDBY: u32 = 63;
-/// `TIM1->RPTCR` repetition count for `12 MHz HSE` deep standby (`RPTCR + 1 = 16` UEVs = `8 × 420 µs` = `3.36 ms` / `297.6 Hz`).
-pub const TIM1_RPTCR_STANDBY_12MHZ: u32 = 15;
+/// `TIM1->RPTCR` repetition count for `6 MHz HSE` deep standby (`PSC = 7`, `RPTCR + 1 = 4` UEVs = `2 × 6.72 ms` = `13.44 ms` / `74.40 Hz`).
+pub const TIM1_RPTCR_STANDBY_6MHZ: u32 = 3;
 /// Number of `35 µs` active-rate tick equivalents elapsed per `144 MHz` standby `TIM1_UP` wakeup (`(63 + 1) / (1 + 1)`).
 pub const STANDBY_TICK_EQUIV: u32 = 32;
-/// Number of `35 µs` active-rate tick equivalents elapsed per `12 MHz HSE` standby `TIM1_UP` wakeup (`8 × 12 = 96`).
-pub const STANDBY_12MHZ_TICK_EQUIV: u32 = 96;
+/// Number of `35 µs` active-rate tick equivalents elapsed per `6 MHz HSE` standby `TIM1_UP` wakeup (`8 × 24 × 2 = 384`).
+pub const STANDBY_6MHZ_TICK_EQUIV: u32 = 384;
 /// Active `144 MHz` `RCC_CFGR0` prescaler & PLL configuration (without `SW` bits).
 pub const CFGR0_144MHZ_BASE: u32 =
     RCC_CFGR0_PPRE1_DIV2 | RCC_CFGR0_ADCPRE_DIV8 | RCC_CFGR0_PLLSRC_HSE | RCC_CFGR0_PLLMUL12;
-/// Deep standby `12 MHz HSE` `RCC_CFGR0`: `HPRE=/1`, `PPRE1=/1` (`12 MHz` `USART3`), `PPRE2=/1`, `ADCPRE=/2` (`6 MHz`), preserving `PLLSRC_HSE|PLLMUL12`.
-pub const CFGR0_12MHZ_HSE: u32 = RCC_CFGR0_PLLSRC_HSE | RCC_CFGR0_PLLMUL12 | RCC_CFGR0_SW_HSE;
+/// Deep standby `6 MHz HSE` `RCC_CFGR0`: `HPRE=/2` (`6 MHz` HCLK), `PPRE1=/1` (`6 MHz` `USART3`), `PPRE2=/1`, `ADCPRE=/2` (`3 MHz`), preserving `PLLSRC_HSE|PLLMUL12`.
+pub const CFGR0_6MHZ_HSE: u32 =
+    RCC_CFGR0_HPRE_DIV2 | RCC_CFGR0_PLLSRC_HSE | RCC_CFGR0_PLLMUL12 | RCC_CFGR0_SW_HSE;
 /// `35 µs` ticks to let `ADC1/ADC2` stabilize after waking from `ADON = 0 -> 1` (`70 µs` > `35x t_STAB`).
 pub const ADC_WAKE_WARMUP_TICKS: u8 = 2;
 
@@ -72,11 +77,13 @@ pub struct Ch32FocHal {
     pub rx_dma_read_idx: u8,
     slow_adc_div: u8,
     slow_adc_pending: bool,
-    /// True while disabled standby sleep is active (`MOE = 0`, `RPTCR = 63`, `ADC` power-cycled at `14 Hz`, `WFE`).
+    /// True while disabled standby sleep is active (`MOE = 0`, `RPTCR = 63`, `ADC` power-cycled, `WFE`).
     pub standby_sleep_active: bool,
-    /// True while deep clock-scaled `12 MHz HSE` standby is active (`PLLON = 0`, `PPRE1 = /1`, `BRR = 52`, `ADC1/2+SPI1` gated).
-    pub clock_scaled_12mhz: bool,
-    /// Number of times this boot has entered `12 MHz HSE` deep standby (exposed in read-only diag `0xFD`).
+    /// True while deep clock-scaled `6 MHz HSE` standby is active (`PLLON = 0`, `HPRE = /2`, `PPRE1 = /1`, `BRR = 26`, `PSC = 7`, `RPTCR = 3`, `ADC1/2+SPI1` gated).
+    pub clock_scaled_6mhz: bool,
+    /// True while `PC13` LED is parked Hi-Z (`GPIO_MODE_AIN`, polarity-agnostic zero current) with `IOPCEN = 0`.
+    pub pc13_led_parked: bool,
+    /// Number of times this boot has entered `6 MHz HSE` deep standby (exposed in read-only diag `0xFD`).
     pub clock_scale_entries: u16,
     standby_poll_div: u8,
     /// Remaining `35 µs` ticks to settle `ADC1/ADC2` after waking from standby `ADON = 0 -> 1`.
@@ -129,7 +136,8 @@ impl Ch32FocHal {
             slow_adc_div: 0,
             slow_adc_pending: false,
             standby_sleep_active: false,
-            clock_scaled_12mhz: false,
+            clock_scaled_6mhz: false,
+            pc13_led_parked: false,
             clock_scale_entries: 0,
             standby_poll_div: 0,
             adc_warmup_ticks: 0,
@@ -178,7 +186,8 @@ impl Ch32FocHal {
         self.select_adc_fast_currents(io);
         self.slow_adc_pending = false;
         self.standby_sleep_active = false;
-        self.clock_scaled_12mhz = false;
+        self.clock_scaled_6mhz = false;
+        self.pc13_led_parked = false;
         self.clock_scale_entries = 0;
         self.standby_poll_div = 0;
         self.adc_warmup_ticks = 0;
@@ -186,6 +195,8 @@ impl Ch32FocHal {
         io.write_u32(ADC2_BASE + ADC_STATR_OFF, 0);
         io.write_u32(TIM1_BASE + TIM_INTFR_OFF, 0);
         self.init_pfic_interrupts(io);
+        // Gate AFIO APB2 clock off once TIM3 partial remap and EXTI5/8/11 port muxes are latched.
+        self.set_apb2_periph_clocks(io, RCC_APB2_AFIOEN, false);
 
         // Fail-safe boot guard: keep `0x2000_1EC0 = 0x8567` (`ENTER_DFU`) and arm hardware `IWDG`
         // (`~2.0 s`) across startup. `FocFirmwareNode::poll_background_rs485` only promotes
@@ -252,10 +263,15 @@ impl Ch32FocHal {
         {
             guard -= 1;
         }
+        if guard > 0 {
+            // Power down unused 8 MHz internal RC oscillator once 144 MHz HSE-backed PLL is live.
+            let ctlr_no_hsi = io.read_u32(RCC_BASE + RCC_CTLR_OFF) & !RCC_CTLR_HSION;
+            io.write_u32(RCC_BASE + RCC_CTLR_OFF, ctlr_no_hsi);
+        }
 
         // 3. Enable peripheral clocks and pulse reset ONLY on non-GPIO peripherals (never reset IOPA/IOPB!).
-        //    Preserve `SRAMEN | FLITFEN` (`0x14`) so `DMA1_Channel3` keeps writing incoming
-        //    `USART3` RS-485 bytes into SRAM while the core sleeps in `WFI`!
+        //    Preserve `SRAMEN | FLITFEN` (`0x14`) so `DMA1_Channel2/3` keep serving `USART3` while
+        //    the core sleeps in `WFE`! Omit unused `IOPDEN` (HSE pins bypass GPIOD APB2 clock).
         io.write_u32(
             RCC_BASE + RCC_AHBPCENR_OFF,
             RCC_AHB_DMA1EN | RCC_AHB_SRAMEN | RCC_AHB_FLITFEN,
@@ -266,7 +282,6 @@ impl Ch32FocHal {
                 | RCC_APB2_IOPAEN
                 | RCC_APB2_IOPBEN
                 | RCC_APB2_IOPCEN
-                | RCC_APB2_IOPDEN
                 | RCC_APB2_ADC1EN
                 | RCC_APB2_ADC2EN
                 | RCC_APB2_TIM1EN
@@ -702,6 +717,26 @@ impl Ch32FocHal {
         );
     }
 
+    /// Return `(EXTI9_5, TIM1_UP)` ISR entry addresses for `PFIC` VTF fast-vector channels.
+    #[inline(always)]
+    fn vtf_isr_addrs() -> (u32, u32) {
+        #[cfg(target_arch = "riscv32")]
+        {
+            extern "C" {
+                fn _k2foc_exti9_5_trampoline();
+                fn _k2foc_tim1_up_trampoline();
+            }
+            (
+                _k2foc_exti9_5_trampoline as *const () as usize as u32,
+                _k2foc_tim1_up_trampoline as *const () as usize as u32,
+            )
+        }
+        #[cfg(not(target_arch = "riscv32"))]
+        {
+            (0x0000_3300, 0x0000_3380)
+        }
+    }
+
     fn init_pfic_interrupts<IO: ChipIo>(&self, io: &mut IO) {
         // Clear any leftover bootloader interrupts and pending flags across all 128 PFIC lines first.
         io.write_u32(PFIC_BASE + PFIC_IRER1_OFF, u32::MAX);
@@ -718,6 +753,24 @@ impl Ch32FocHal {
         // (`TIM1_UP`, `EXTI9_5`) AND on `EXTI11` (`PB11` `USART3_RX` start-bit hardware Event)!
         io.write_u32(PFIC_BASE + PFIC_ITHRESDR_OFF, 0);
         io.write_u32(PFIC_BASE + PFIC_SCTLR_OFF, PFIC_SCTLR_WFITOWFE);
+
+        // Bind QingKe V4 Vector-Table-Free (VTF) channels 0 & 1 directly to `EXTI9_5` (IRQ 39)
+        // and `TIM1_UP` (IRQ 41) so IRQ entry bypasses the Flash vector-table memory fetch.
+        let (exti_addr, tim1_addr) = Self::vtf_isr_addrs();
+        io.write_u32(
+            PFIC_BASE + PFIC_VTFIDR_OFF,
+            (IRQN_EXTI9_5 as u32) | ((IRQN_TIM1_UP as u32) << 8),
+        );
+        io.write_u32(
+            PFIC_BASE + PFIC_VTFADDRR0_OFF,
+            (exti_addr & !1) | PFIC_VTFADDRR_EN,
+        );
+        io.write_u32(
+            PFIC_BASE + PFIC_VTFADDRR1_OFF,
+            (tim1_addr & !1) | PFIC_VTFADDRR_EN,
+        );
+        io.write_u32(PFIC_BASE + PFIC_VTFADDRR2_OFF, 0);
+        io.write_u32(PFIC_BASE + PFIC_VTFADDRR3_OFF, 0);
 
         // Give `EXTI9_5` (`DIR` edge) highest preemption priority `0x00` (`0` jitter direction flip)
         // and `TIM1_UP` (`28.571 kHz` FOC ISR) priority `0x20`.
@@ -835,11 +888,11 @@ impl Ch32FocHal {
         );
     }
 
-    /// Number of `35 µs` active-rate ticks elapsed per standby `TIM1_UP` wakeup (`32` @ `144 MHz`, `96` @ `12 MHz`).
+    /// Number of `35 µs` active-rate ticks elapsed per standby `TIM1_UP` wakeup (`32` @ `144 MHz`, `384` @ `6 MHz`).
     #[inline(always)]
     pub fn standby_tick_equiv(&self) -> u32 {
-        if self.clock_scaled_12mhz {
-            STANDBY_12MHZ_TICK_EQUIV
+        if self.clock_scaled_6mhz {
+            STANDBY_6MHZ_TICK_EQUIV
         } else {
             STANDBY_TICK_EQUIV
         }
@@ -854,6 +907,30 @@ impl Ch32FocHal {
             let _ = io.read_u32(RCC_BASE + RCC_APB2PCENR_OFF);
         } else {
             io.write_u32(RCC_BASE + RCC_APB2PCENR_OFF, cur & !mask);
+        }
+    }
+
+    /// Park or restore the `PC13` status LED pin: parking sets `PC13` to `GPIO_MODE_AIN` (Hi-Z,
+    /// polarity-agnostic zero current) and gates `IOPCEN` off during non-faulted standby; restoring
+    /// ungates `IOPCEN` and returns `PC13` to `OUT_PP_50MHZ` for active heartbeat or fault blink.
+    #[inline]
+    fn set_pc13_led_parked<IO: ChipIo>(&mut self, io: &mut IO, park: bool) {
+        if park == self.pc13_led_parked {
+            return;
+        }
+        if park {
+            let pc_cfghr = io.read_u32(GPIOC_BASE + GPIO_CFGHR_OFF) & !(0xF << 20);
+            io.write_u32(GPIOC_BASE + GPIO_CFGHR_OFF, pc_cfghr | (GPIO_MODE_AIN << 20));
+            self.set_apb2_periph_clocks(io, RCC_APB2_IOPCEN, false);
+            self.pc13_led_parked = true;
+        } else {
+            self.set_apb2_periph_clocks(io, RCC_APB2_IOPCEN, true);
+            let pc_cfghr = io.read_u32(GPIOC_BASE + GPIO_CFGHR_OFF) & !(0xF << 20);
+            io.write_u32(
+                GPIOC_BASE + GPIO_CFGHR_OFF,
+                pc_cfghr | (GPIO_MODE_OUT_PP_50MHZ << 20),
+            );
+            self.pc13_led_parked = false;
         }
     }
 
@@ -897,27 +974,30 @@ impl Ch32FocHal {
 
     /// Enter low-power disabled standby (`MOE = 0`, `PB9 = LOW`, `ADC` powered down, `TIM1->RPTCR = 63`
     /// -> `892.9 Hz` / `1.12 ms` wakeup cadence so the main loop spends `> 99%` of time in `WFE`).
-    pub fn enter_standby_sleep<IO: ChipIo>(&mut self, io: &mut IO) {
+    /// Parks `PC13` LED Hi-Z (`GPIO_MODE_AIN`, `IOPCEN = 0`) when `!faulted`.
+    pub fn enter_standby_sleep<IO: ChipIo>(&mut self, io: &mut IO, faulted: bool) {
         self.standby_sleep_active = true;
         self.standby_poll_div = 0;
         self.slow_adc_pending = false;
         self.adc_warmup_ticks = 0;
         self.adc_power_down(io);
+        self.set_pc13_led_parked(io, !faulted);
+        io.write_u32(TIM1_BASE + TIM_PSC_OFF, TIM1_PSC_ACTIVE);
         io.write_u32(TIM1_BASE + TIM_RPTCR_OFF, TIM1_RPTCR_STANDBY);
         io.write_u32(TIM1_BASE + TIM_SWEVGR_OFF, TIM_SWEVGR_UG);
         io.write_u32(TIM1_BASE + TIM_INTFR_OFF, 0);
         io.write_u32(PFIC_BASE + PFIC_IPRR2_OFF, 1u32 << (IRQN_TIM1_UP - 32));
     }
 
-    /// Deepen confirmed disabled standby from `144 MHz PLL` down to `12 MHz HSE` (`PLLON = 0`):
-    /// - Keeps `USART3` `UE|RE|TE` solidly active (`0` `PB10` TX glitch) and updates `BRR = 52`
-    ///   (`0x0034`, `+0.16%` quartz-accurate `230,769 baud` at `PCLK1 = 12 MHz`) so RS-485 polls
-    ///   are serviced directly at `12 MHz` without waking the `144 MHz` PLL!
+    /// Deepen confirmed disabled standby from `144 MHz PLL` down to `6 MHz HSE` (`HPRE = /2`, `PLLON = 0`):
+    /// - Keeps `USART3` `UE|RE|TE` solidly active (`0` `PB10` TX glitch) and updates `BRR = 26`
+    ///   (`0x001A`, `+0.16%` quartz-accurate `230,769 baud` at `PCLK1 = 6 MHz`) so RS-485 polls
+    ///   are serviced directly at `6 MHz` without waking the `144 MHz` PLL!
     /// - Keeps `PPRE1 <= 72 MHz` across every intermediate register write.
-    /// - Gates `ADC1/ADC2/SPI1` APB2 peripheral clocks off between `9.30 Hz` (`3.36 ms`, `RPTCR=15`) polls.
-    pub fn enter_clock_scaled_12mhz<IO: ChipIo>(&mut self, io: &mut IO) -> bool {
+    /// - Gates `ADC1/ADC2/SPI1` APB2 peripheral clocks off between `4.65 Hz` (`13.44 ms`, `PSC = 7`, `RPTCR = 3`) polls.
+    pub fn enter_clock_scaled_6mhz<IO: ChipIo>(&mut self, io: &mut IO) -> bool {
         if !self.standby_sleep_active
-            || self.clock_scaled_12mhz
+            || self.clock_scaled_6mhz
             || self.dfu_reset_pending
             || !self.is_rs485_bus_quiescent_for_clock_switch(io)
         {
@@ -952,33 +1032,34 @@ impl Ch32FocHal {
             guard -= 1;
         }
 
-        // 3. Configure PPRE1=/1 (12 MHz USART3), ADCPRE=/2 (6 MHz ADC), keep PLLSRC_HSE|PLLMUL12,
-        //    and reprogram USART3->BRR = 52 (230,769 baud) with UE=0 & PB10 held OUT_PP HIGH!
-        io.write_u32(RCC_BASE + RCC_CFGR0_OFF, CFGR0_12MHZ_HSE);
-        self.update_usart3_brr_glitch_free(io, USART3_BRR_230400_AT_12MHZ);
+        // 3. Configure HPRE=/2 (6 MHz HCLK), PPRE1=/1 (6 MHz USART3), ADCPRE=/2 (3 MHz ADC),
+        //    preserve PLLSRC_HSE|PLLMUL12, and reprogram USART3->BRR = 26 (230,769 baud) glitch-free!
+        io.write_u32(RCC_BASE + RCC_CFGR0_OFF, CFGR0_6MHZ_HSE);
+        self.update_usart3_brr_glitch_free(io, USART3_BRR_230400_AT_6MHZ);
 
-        // 4. Gate off unused ADC1/ADC2/SPI1 APB2 peripheral clocks & rescale TIM1 to 3.36 ms (RPTCR=15)
+        // 4. Gate off unused ADC1/ADC2/SPI1 APB2 clocks & rescale TIM1 to 13.44 ms (PSC=7, RPTCR=3)
         self.set_apb2_periph_clocks(io, RCC_APB2_STANDBY_GATE_MASK, false);
-        io.write_u32(TIM1_BASE + TIM_RPTCR_OFF, TIM1_RPTCR_STANDBY_12MHZ);
+        io.write_u32(TIM1_BASE + TIM_PSC_OFF, TIM1_PSC_STANDBY_6MHZ);
+        io.write_u32(TIM1_BASE + TIM_RPTCR_OFF, TIM1_RPTCR_STANDBY_6MHZ);
         io.write_u32(TIM1_BASE + TIM_SWEVGR_OFF, TIM_SWEVGR_UG);
         io.write_u32(TIM1_BASE + TIM_INTFR_OFF, 0);
         io.write_u32(PFIC_BASE + PFIC_IPRR2_OFF, 1u32 << (IRQN_TIM1_UP - 32));
 
-        self.clock_scaled_12mhz = true;
+        self.clock_scaled_6mhz = true;
         self.clock_scale_entries = self.clock_scale_entries.saturating_add(1);
         true
     }
 
-    /// Restore `144 MHz PLL`, `PPRE1 = /2`, `USART3->BRR = 313`, and `ADC1/ADC2/SPI1` APB2 clocks
-    /// on motor enable (`~100–200 µs` PLL lock while `TIM3` keeps counting every `PB4` step pulse).
-    pub fn restore_clocks_144mhz_from_12mhz<IO: ChipIo>(&mut self, io: &mut IO) {
-        if !self.clock_scaled_12mhz {
+    /// Restore `144 MHz PLL`, `HPRE = /1`, `PPRE1 = /2`, `USART3->BRR = 313`, and `ADC1/ADC2/SPI1`
+    /// APB2 clocks on motor enable (`~100–200 µs` PLL lock while `TIM3` keeps counting every `PB4` step).
+    pub fn restore_clocks_144mhz_from_6mhz<IO: ChipIo>(&mut self, io: &mut IO) {
+        if !self.clock_scaled_6mhz {
             return;
         }
         // 1. Re-enable ADC1/ADC2/SPI1 APB2 peripheral clocks (+ readback barrier)
         self.set_apb2_periph_clocks(io, RCC_APB2_STANDBY_GATE_MASK, true);
 
-        // 2. Program PPRE1=/2, ADCPRE=/8, PLLSRC=HSE, PLLMUL=12 while PLLON==0 (still on 12 MHz HSE),
+        // 2. Program HPRE=/1, PPRE1=/2, ADCPRE=/8, PLLSRC=HSE, PLLMUL=12 while PLLON==0 (still on 12 MHz HSE),
         //    then relock 144 MHz PLL (~100-200 us while hardware TIM3 counts every PB4 step pulse!)
         io.write_u32(RCC_BASE + RCC_CFGR0_OFF, CFGR0_144MHZ_BASE | RCC_CFGR0_SW_HSE);
         let ctlr = io.read_u32(RCC_BASE + RCC_CTLR_OFF) | RCC_CTLR_HSEON | RCC_CTLR_PLLON;
@@ -1000,19 +1081,22 @@ impl Ch32FocHal {
         // 4. Reprogram USART3->BRR = 313 cleanly via UE=0 with PB10 held OUT_PP HIGH so silicon
         //    latches the 72 MHz fractional baud divider without glitching shared /dev/ttyS5!
         self.update_usart3_brr_glitch_free(io, USART3_BRR_230400_AT_72MHZ);
-        self.clock_scaled_12mhz = false;
+        self.clock_scaled_6mhz = false;
     }
 
-    /// Exit disabled standby immediately (`< 1 µs` from `144 MHz`, `~150 µs` PLL relock from `12 MHz`):
-    /// restores `144 MHz PLL` + `ADC1/ADC2/SPI1` clocks, `TIM1->RPTCR = 1` (`28.571 kHz`), powers
-    /// `ADC1/ADC2` back on with a `70 µs` (`2`-tick) `t_STAB` warmup guard, and fires `TIM1->SWEVGR = UG`.
+    /// Exit disabled standby immediately (`< 1 µs` from `144 MHz`, `~150 µs` PLL relock from `6 MHz`):
+    /// restores `144 MHz PLL` + `ADC1/ADC2/SPI1/IOPC` clocks, `PC13 = OUT_PP_50MHZ`, `TIM1->PSC = 0`,
+    /// `TIM1->RPTCR = 1` (`28.571 kHz`), powers `ADC1/ADC2` on with a `70 µs` (`2`-tick) `t_STAB` guard,
+    /// and fires `TIM1->SWEVGR = UG`.
     pub fn exit_standby_sleep_fast<IO: ChipIo>(&mut self, io: &mut IO) {
-        self.restore_clocks_144mhz_from_12mhz(io);
+        self.restore_clocks_144mhz_from_6mhz(io);
+        self.set_pc13_led_parked(io, false);
         self.standby_sleep_active = false;
         self.slow_adc_pending = false;
         self.adc_warmup_ticks = ADC_WAKE_WARMUP_TICKS;
         self.adc_power_on(io);
         self.select_adc_fast_currents(io);
+        io.write_u32(TIM1_BASE + TIM_PSC_OFF, TIM1_PSC_ACTIVE);
         io.write_u32(TIM1_BASE + TIM_RPTCR_OFF, TIM1_RPTCR_ACTIVE);
         io.write_u32(TIM1_BASE + TIM_SWEVGR_OFF, TIM_SWEVGR_UG);
     }
@@ -1026,29 +1110,31 @@ impl Ch32FocHal {
         self.select_adc_fast_currents(io);
     }
 
-    /// Decimated standby telemetry & heartbeat service (`13.95 Hz` @ `144 MHz` / `9.30 Hz` @ `12 MHz`):
-    /// power-cycles `ADC1/2` (and gates `ADC1/2` + `SPI1` APB2 clocks when in `12 MHz HSE` standby),
+    /// Decimated standby telemetry & fault-LED service (`13.95 Hz` @ `144 MHz` / `4.65 Hz` @ `6 MHz`):
+    /// keeps `PC13` parked Hi-Z (`IOPCEN = 0`) when non-faulted, blinks `PC13` at `4 Hz` when faulted,
+    /// and power-cycles `ADC1/2` (plus gates `ADC1/2` + `SPI1` APB2 clocks in `6 MHz HSE` standby),
     /// returning `true` when fresh `(Vbus, Temp, Encoder)` telemetry was captured.
     pub fn service_standby_slow_telemetry<IO: ChipIo>(&mut self, io: &mut IO, faulted: bool) -> bool {
         let phase = self.standby_poll_div;
-        let poll_mask = if self.clock_scaled_12mhz { 31 } else { 63 };
+        let poll_mask = if self.clock_scaled_6mhz { 15 } else { 63 };
         self.standby_poll_div = phase.wrapping_add(1) & poll_mask;
 
-        // Keep heartbeat LED blinking at the same wall-clock cadence (`~1 Hz` normal, `~4 Hz` faulted)
-        let tick_equiv = self.standby_tick_equiv() as u16;
-        self.heartbeat_div = self.heartbeat_div.wrapping_add(tick_equiv);
-        let blink_mask = if faulted { 0x0FFF } else { 0x3FFF };
-        if (self.heartbeat_div & blink_mask) < tick_equiv {
-            if (io.read_u32(GPIOC_BASE + GPIO_OUTDR_OFF) & (1 << 13)) != 0 {
-                io.write_u32(GPIOC_BASE + GPIO_BCR_OFF, 1 << 13);
-            } else {
-                io.write_u32(GPIOC_BASE + GPIO_BSHR_OFF, 1 << 13);
+        self.set_pc13_led_parked(io, !faulted);
+        if faulted {
+            let tick_equiv = self.standby_tick_equiv() as u16;
+            self.heartbeat_div = self.heartbeat_div.wrapping_add(tick_equiv);
+            if (self.heartbeat_div & 0x0FFF) < tick_equiv {
+                if (io.read_u32(GPIOC_BASE + GPIO_OUTDR_OFF) & (1 << 13)) != 0 {
+                    io.write_u32(GPIOC_BASE + GPIO_BCR_OFF, 1 << 13);
+                } else {
+                    io.write_u32(GPIOC_BASE + GPIO_BSHR_OFF, 1 << 13);
+                }
             }
         }
 
         match phase {
             0 => {
-                if self.clock_scaled_12mhz {
+                if self.clock_scaled_6mhz {
                     self.set_apb2_periph_clocks(io, RCC_APB2_ADC1EN | RCC_APB2_ADC2EN, true);
                 }
                 self.adc_power_on(io);
@@ -1062,14 +1148,14 @@ impl Ch32FocHal {
             2 => {
                 self.poll_slow_adc_vbus_and_temp(io);
                 self.adc_power_down(io);
-                if self.clock_scaled_12mhz {
+                if self.clock_scaled_6mhz {
                     self.set_apb2_periph_clocks(io, RCC_APB2_ADC1EN | RCC_APB2_ADC2EN, false);
                     self.set_apb2_periph_clocks(io, RCC_APB2_SPI1EN, true);
                 }
                 if let Some(enc) = self.read_mt6826s_15b(io) {
                     self.last_encoder_15b = enc;
                 }
-                if self.clock_scaled_12mhz {
+                if self.clock_scaled_6mhz {
                     self.set_apb2_periph_clocks(io, RCC_APB2_SPI1EN, false);
                 }
                 true
@@ -1423,7 +1509,7 @@ impl Ch32FocHal {
         if wire.is_empty() {
             return false;
         }
-        io.delay_cycles(if self.clock_scaled_12mhz { 720 } else { 8_640 }); // 60 us RX->TX turnaround for nozzle_mcu software DE
+        io.delay_cycles(if self.clock_scaled_6mhz { 360 } else { 8_640 }); // 60 us RX->TX turnaround for nozzle_mcu software DE
         io.write_u32(GPIOA_BASE + GPIO_BCR_OFF, 1 << 0); // Ensure PA0 stays strictly LOW
         let saved_ctlr1 = io.read_u32(USART3_BASE + USART_CTLR1_OFF);
         io.write_u32(USART3_BASE + USART_CTLR1_OFF, saved_ctlr1 & !USART_CTLR1_RE);
@@ -1439,7 +1525,7 @@ impl Ch32FocHal {
         if ok && !io.usart3_wait_tc() {
             ok = false;
         }
-        io.delay_cycles(if self.clock_scaled_12mhz { 300 } else { 3_600 }); // 25 us bus release guard
+        io.delay_cycles(if self.clock_scaled_6mhz { 150 } else { 3_600 }); // 25 us bus release guard
         io.usart3_clear_error_flags();
         let post_statr = io.read_u32(USART3_BASE + USART_STATR_OFF);
         if (post_statr & (USART_STATR_RXNE | USART_STATR_ORE)) != 0 {
@@ -1773,36 +1859,63 @@ mod tests {
         th.enter_factory_rs485_bootloader(&mut tio);
         assert!(th.dfu_reset_pending);
 
-        // Cover `enter_clock_scaled_12mhz` & `restore_clocks_144mhz_from_12mhz` fail-safe guards!
+        // Cover `enter_clock_scaled_6mhz` & `restore_clocks_144mhz_from_6mhz` fail-safe guards!
         let mut guard_io = SimCh32v303Io::new();
         let mut guard_hal = Ch32FocHal::new();
         guard_hal.init_hardware(&mut guard_io, 1.0);
-        guard_hal.restore_clocks_144mhz_from_12mhz(&mut guard_io); // Early return when not scaled
-        assert!(!guard_hal.enter_clock_scaled_12mhz(&mut guard_io)); // Not in standby yet
-        guard_hal.enter_standby_sleep(&mut guard_io);
+        // Verify HSION=0, IOPDEN=0, AFIOEN=0, and VTF channels 0 & 1 configured post-init
+        assert_eq!(guard_io.rcc_ctlr & RCC_CTLR_HSION, 0);
+        assert_eq!(guard_io.rcc_apb2pcenr & (RCC_APB2_IOPDEN | RCC_APB2_AFIOEN), 0);
+        assert_eq!(
+            guard_io.pfic_vtfidr,
+            (IRQN_EXTI9_5 as u32) | ((IRQN_TIM1_UP as u32) << 8)
+        );
+        assert_ne!(guard_io.pfic_vtfaddr[0] & PFIC_VTFADDRR_EN, 0);
+        assert_ne!(guard_io.pfic_vtfaddr[1] & PFIC_VTFADDRR_EN, 0);
+        guard_hal.restore_clocks_144mhz_from_6mhz(&mut guard_io); // Early return when not scaled
+        assert!(!guard_hal.enter_clock_scaled_6mhz(&mut guard_io)); // Not in standby yet
+        guard_hal.enter_standby_sleep(&mut guard_io, false);
+        assert!(guard_hal.pc13_led_parked);
+        assert_eq!(guard_io.rcc_apb2pcenr & RCC_APB2_IOPCEN, 0);
+        assert_eq!((guard_io.gpioc_cfghr >> 20) & 0xF, GPIO_MODE_AIN);
         guard_io.rcc_ctlr &= !RCC_CTLR_HSEON; // HSE crystal not ready -> refuse downclock!
-        assert!(!guard_hal.enter_clock_scaled_12mhz(&mut guard_io));
-        assert!(!guard_hal.clock_scaled_12mhz);
+        assert!(!guard_hal.enter_clock_scaled_6mhz(&mut guard_io));
+        assert!(!guard_hal.clock_scaled_6mhz);
+
+        // Exercise faulted standby LED unpark & 4 Hz blink toggles (both BSHR & BCR paths)
+        let mut led_toggles = 0u32;
+        let mut prev_led = (guard_io.gpioc_outdr & (1 << 13)) != 0;
+        for _ in 0..300 {
+            guard_hal.service_standby_slow_telemetry(&mut guard_io, true);
+            let now_led = (guard_io.gpioc_outdr & (1 << 13)) != 0;
+            if now_led != prev_led {
+                led_toggles += 1;
+                prev_led = now_led;
+            }
+        }
+        assert!(!guard_hal.pc13_led_parked);
+        assert!(led_toggles >= 2);
+        assert!(!guard_io.gated_periph_access_violation);
 
         // SWS stuck on PLL -> fail-safe abort back to PLL
         let mut stuck_hal = Ch32FocHal::new();
         stuck_hal.init_hardware(&mut tio.inner, 1.0);
-        stuck_hal.enter_standby_sleep(&mut tio.inner);
+        stuck_hal.enter_standby_sleep(&mut tio.inner, false);
         tio.rcc_ctlr_val = RCC_CTLR_HSEON | RCC_CTLR_HSERDY | RCC_CTLR_PLLON | RCC_CTLR_PLLRDY;
         tio.rcc_cfgr0_val = CFGR0_144MHZ_BASE | RCC_CFGR0_SWS_PLL;
-        assert!(!stuck_hal.enter_clock_scaled_12mhz(&mut tio));
-        assert!(!stuck_hal.clock_scaled_12mhz);
+        assert!(!stuck_hal.enter_clock_scaled_6mhz(&mut tio));
+        assert!(!stuck_hal.clock_scaled_6mhz);
         assert_eq!(tio.inner.rcc_cfgr0 & RCC_CFGR0_SW_MASK, RCC_CFGR0_SW_PLL);
 
         // SWS switches to HSE while PLLRDY stays stuck 1 -> bounded PLLRDY==0 timeout loop
-        tio.rcc_cfgr0_val = CFGR0_12MHZ_HSE | RCC_CFGR0_SWS_HSE;
-        assert!(stuck_hal.enter_clock_scaled_12mhz(&mut tio));
-        assert!(stuck_hal.clock_scaled_12mhz);
+        tio.rcc_cfgr0_val = CFGR0_6MHZ_HSE | RCC_CFGR0_SWS_HSE;
+        assert!(stuck_hal.enter_clock_scaled_6mhz(&mut tio));
+        assert!(stuck_hal.clock_scaled_6mhz);
 
         // Restore with PLLRDY stuck 0 & SWS stuck HSE -> bounded timeout loops
         tio.rcc_ctlr_val = RCC_CTLR_HSEON | RCC_CTLR_HSERDY;
-        stuck_hal.restore_clocks_144mhz_from_12mhz(&mut tio);
-        assert!(!stuck_hal.clock_scaled_12mhz);
+        stuck_hal.restore_clocks_144mhz_from_6mhz(&mut tio);
+        assert!(!stuck_hal.clock_scaled_6mhz);
     }
 
     #[test]

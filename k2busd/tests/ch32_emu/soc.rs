@@ -104,7 +104,7 @@ pub struct Ch32v303Soc {
     pub periph_clock_gate_violation: bool,
     pub usart3_ue_glitch_count: u32,
     pub pll_off_ticks: u64,
-    pub clock_12mhz_ticks: u64,
+    pub clock_6mhz_ticks: u64,
 
     // RCC / FLASH
     pub rcc_ctlr: u32,
@@ -182,12 +182,18 @@ pub struct Ch32v303Soc {
     pub spi1_tx_bytes: u64,
     pub adc_jswstart_count: u64,
 
-    // USART3 + DMA1_CH3
+    // USART3 + DMA1_CH2 (TX) + DMA1_CH3 (RX)
     pub usart3_statr: u32,
     pub usart3_brr: u32,
     pub usart3_ctlr1: u32,
     pub usart3_ctlr3: u32,
     pub usart3_tx_fifo: VecDeque<u8>,
+    pub dma1_intfr: u32,
+    pub dma1_ch2_cfgr: u32,
+    pub dma1_ch2_cntr: u32,
+    pub dma1_ch2_paddr: u32,
+    pub dma1_ch2_maddr: u32,
+    pub dma1_ch2_tx_bytes: u64,
     pub dma1_ch3_cfgr: u32,
     pub dma1_ch3_cntr: u32,
     pub dma1_ch3_paddr: u32,
@@ -195,6 +201,8 @@ pub struct Ch32v303Soc {
 
     // PFIC / STK
     pub pfic_ithresdr: u32,
+    pub pfic_vtfidr: u32,
+    pub pfic_vtfaddr: [u32; 4],
     pub pfic_sctlr: u32,
     pub pfic_ienr: [u32; 4],
     pub pfic_iprior: [u8; 128],
@@ -237,7 +245,7 @@ impl Ch32v303Soc {
             periph_clock_gate_violation: false,
             usart3_ue_glitch_count: 0,
             pll_off_ticks: 0,
-            clock_12mhz_ticks: 0,
+            clock_6mhz_ticks: 0,
             rcc_ctlr: 0x03, // HSI ready
             rcc_cfgr0: 0,
             pll_lock_polls: 0,
@@ -307,11 +315,19 @@ impl Ch32v303Soc {
             usart3_ctlr1: 0,
             usart3_ctlr3: 0,
             usart3_tx_fifo: VecDeque::new(),
+            dma1_intfr: 0,
+            dma1_ch2_cfgr: 0,
+            dma1_ch2_cntr: 0,
+            dma1_ch2_paddr: 0,
+            dma1_ch2_maddr: 0,
+            dma1_ch2_tx_bytes: 0,
             dma1_ch3_cfgr: 0,
             dma1_ch3_cntr: 0,
             dma1_ch3_paddr: 0,
             dma1_ch3_maddr: 0,
             pfic_ithresdr: 0,
+            pfic_vtfidr: 0,
+            pfic_vtfaddr: [0; 4],
             pfic_sctlr: 0x0000_000C, // Dirty boot reset value to verify firmware clears SCTLR = 0
             pfic_ienr: [0; 4],
             pfic_iprior: [0xFF; 128],
@@ -338,7 +354,7 @@ impl Ch32v303Soc {
         self.periph_clock_gate_violation = false;
         self.usart3_ue_glitch_count = 0;
         self.pll_off_ticks = 0;
-        self.clock_12mhz_ticks = 0;
+        self.clock_6mhz_ticks = 0;
         self.rcc_ctlr = 0x03;
         self.rcc_cfgr0 = 0;
         self.pll_lock_polls = 0;
@@ -378,8 +394,16 @@ impl Ch32v303Soc {
         self.usart3_ctlr1 = 0;
         self.usart3_ctlr3 = 0;
         self.usart3_tx_fifo.clear();
+        self.dma1_intfr = 0;
+        self.dma1_ch2_cfgr = 0;
+        self.dma1_ch2_cntr = 0;
+        self.dma1_ch2_paddr = 0;
+        self.dma1_ch2_maddr = 0;
+        self.dma1_ch2_tx_bytes = 0;
         self.dma1_ch3_cfgr = 0;
         self.dma1_ch3_cntr = 0;
+        self.pfic_vtfidr = 0;
+        self.pfic_vtfaddr = [0; 4];
         self.pfic_ienr = [0; 4];
         self.pending_irq39 = false;
         self.pending_irq41 = false;
@@ -472,27 +496,90 @@ impl Ch32v303Soc {
     }
 
     #[inline]
-    pub fn pclk1_hz(&self) -> u32 {
+    pub fn hclk_hz(&self) -> u32 {
         let sys = self.sysclk_hz();
+        let hpre = (self.rcc_cfgr0 >> 4) & 0x0F;
+        match hpre {
+            0..=7 => sys,
+            8 => sys / 2,
+            9 => sys / 4,
+            10 => sys / 8,
+            11 => sys / 16,
+            12 => sys / 64,
+            13 => sys / 128,
+            14 => sys / 256,
+            _ => sys / 512,
+        }
+    }
+
+    #[inline]
+    pub fn pclk1_hz(&self) -> u32 {
+        let hclk = self.hclk_hz();
         match (self.rcc_cfgr0 >> 8) & 0x7 {
-            0..=3 => sys,
-            4 => sys / 2,
-            5 => sys / 4,
-            6 => sys / 8,
-            _ => sys / 16,
+            0..=3 => hclk,
+            4 => hclk / 2,
+            5 => hclk / 4,
+            6 => hclk / 8,
+            _ => hclk / 16,
         }
     }
 
     #[inline]
     pub fn pclk2_hz(&self) -> u32 {
-        let sys = self.sysclk_hz();
+        let hclk = self.hclk_hz();
         match (self.rcc_cfgr0 >> 11) & 0x7 {
-            0..=3 => sys,
-            4 => sys / 2,
-            5 => sys / 4,
-            6 => sys / 8,
-            _ => sys / 16,
+            0..=3 => hclk,
+            4 => hclk / 2,
+            5 => hclk / 4,
+            6 => hclk / 8,
+            _ => hclk / 16,
         }
+    }
+
+    /// Execute `DMA1_Channel2` (`USART3_TX`) transfer when `DMA1_CH2.EN=1`, `DIR=Mem->Periph`,
+    /// `USART3_CTLR3.DMAT=1`, `PADDR==USART3_DATAR`, and `CNTR > 0`.
+    fn maybe_run_dma1_ch2_tx(&mut self) {
+        let en = (self.dma1_ch2_cfgr & 1) != 0;
+        let dir_m2p = (self.dma1_ch2_cfgr & (1 << 4)) != 0;
+        let minc = (self.dma1_ch2_cfgr & (1 << 7)) != 0;
+        let dmat = (self.usart3_ctlr3 & (1 << 7)) != 0;
+        let te = (self.usart3_ctlr1 & (1 << 3)) != 0;
+        let ue = (self.usart3_ctlr1 & (1 << 13)) != 0;
+        if !en
+            || !dir_m2p
+            || !dmat
+            || !te
+            || !ue
+            || self.dma1_ch2_cntr == 0
+            || self.dma1_ch2_paddr != USART3_BASE + 0x04
+        {
+            return;
+        }
+        if (self.rcc_ahbpcenr & ((1 << 0) | (1 << 2))) != ((1 << 0) | (1 << 2)) {
+            self.periph_clock_gate_violation = true;
+            return;
+        }
+        if !self.usart3_baud_ok() {
+            self.usart3_baud_violation = true;
+        }
+        let count = self.dma1_ch2_cntr as usize;
+        let maddr = self.dma1_ch2_maddr;
+        if (SRAM_BASE..SRAM_BASE + SRAM_SIZE as u32).contains(&maddr) {
+            let base_off = (maddr - SRAM_BASE) as usize;
+            for i in 0..count {
+                let off = if minc { base_off + i } else { base_off };
+                if off < self.sram.len() {
+                    let b = self.sram[off];
+                    if self.usart3_baud_ok() {
+                        self.usart3_tx_fifo.push_back(b);
+                    }
+                    self.dma1_ch2_tx_bytes += 1;
+                }
+            }
+        }
+        self.dma1_ch2_cntr = 0;
+        self.dma1_intfr |= (1 << 4) | (1 << 5); // GIF2 | TCIF2
+        self.usart3_statr |= 0xC0; // TXE | TC
     }
 
     #[inline]
@@ -601,17 +688,18 @@ impl Ch32v303Soc {
     }
 
     /// Advance physical plant + STK + IWDG by one `35 µs` wall-clock interval, scaling `STK` and
-    /// `TIM1` rates accurately to live `SYSCLK` / `PCLK2` (`144 MHz` vs `12 MHz HSE`)!
+    /// `TIM1` (`PCLK2` + `PSC` + `RPTCR`) accurately to live `HCLK` (`144 MHz` vs `6 MHz HSE`)!
     pub fn tick_35us(&mut self) {
-        let sysclk_mhz_div12 = (self.sysclk_hz() / 12_000_000).max(1) as u64;
+        let hclk = self.hclk_hz();
         if (self.stk_ctlr & 1) != 0 {
-            self.stk_cycles = self.stk_cycles.wrapping_add(420 * sysclk_mhz_div12);
+            let stk_inc = ((hclk as u64) * 35) / 1_000_000;
+            self.stk_cycles = self.stk_cycles.wrapping_add(stk_inc.max(1));
         }
         if (self.rcc_ctlr & (1 << 24)) == 0 {
             self.pll_off_ticks += 1;
         }
-        if self.sysclk_hz() == 12_000_000 {
-            self.clock_12mhz_ticks += 1;
+        if hclk == 6_000_000 {
+            self.clock_6mhz_ticks += 1;
         }
         self.advance_iwdg_ticks(1);
 
@@ -666,13 +754,21 @@ impl Ch32v303Soc {
             self.theta_mech_rad += self.omega_mech_rad_s * dt;
             self.refresh_adc_and_encoder_from_plant();
 
-            // Clock-accurate Center-Aligned Mode 1 `RPTCR` decimation:
-            // At `144 MHz` `pclk2_scale=12` (1 carrier period / `35 us`), at `12 MHz` `pclk2_scale=1`
-            // (1 carrier period / `420 us` -> `RPTCR=15` fires `UIF` every `8 * 420 us = 3.36 ms`)!
-            let pclk2_scale = (self.pclk2_hz() / 12_000_000).max(1);
-            self.tim1_sub_ticks += pclk2_scale;
-            while self.tim1_sub_ticks >= 12 {
-                self.tim1_sub_ticks -= 12;
+            // Clock-accurate Center-Aligned Mode 1 `PSC` + `RPTCR` decimation:
+            // - At `144 MHz`, `PSC=0`: `tim1_clk_35us = 5,040`, `cycle_clks = 5,040` -> 1 cycle / `35 us`
+            // - At `6 MHz`, `PSC=7`, `RPTCR=3`: `tim1_clk_35us = 210`, `cycle_clks = 8 * 5,040 = 40,320`
+            //   -> 192 ticks/cycle * 2 cycles = 384 ticks = `13.44 ms` (`74.40 Hz`)!
+            let ppre2 = (self.rcc_cfgr0 >> 11) & 0x7;
+            let tim1_clk = if ppre2 < 4 {
+                self.pclk2_hz()
+            } else {
+                self.pclk2_hz().saturating_mul(2)
+            };
+            let tim1_clk_35us = (((tim1_clk as u64) * 35) / 1_000_000).max(1) as u32;
+            let cycle_clks = (self.tim1_psc & 0xFFFF).saturating_add(1).saturating_mul(5_040);
+            self.tim1_sub_ticks = self.tim1_sub_ticks.saturating_add(tim1_clk_35us);
+            while self.tim1_sub_ticks >= cycle_clks {
+                self.tim1_sub_ticks -= cycle_clks;
                 if self.tim1_rptcr_rem > 0 {
                     self.tim1_rptcr_rem -= 1;
                 } else {
@@ -944,8 +1040,19 @@ impl MemoryBus for Ch32v303Soc {
                 _ => 0,
             },
             a if (DMA1_BASE..DMA1_BASE + 0x80).contains(&a) => {
+                let ch2 = DMA1_BASE + 0x08 + 20;
                 let ch3 = DMA1_BASE + 0x08 + 2 * 20;
-                if (ch3..ch3 + 20).contains(&a) {
+                if a == DMA1_BASE {
+                    self.dma1_intfr
+                } else if (ch2..ch2 + 20).contains(&a) {
+                    match a - ch2 {
+                        0x00 => self.dma1_ch2_cfgr,
+                        0x04 => self.dma1_ch2_cntr,
+                        0x08 => self.dma1_ch2_paddr,
+                        0x0C => self.dma1_ch2_maddr,
+                        _ => 0,
+                    }
+                } else if (ch3..ch3 + 20).contains(&a) {
                     match a - ch3 {
                         0x00 => self.dma1_ch3_cfgr,
                         0x04 => self.dma1_ch3_cntr,
@@ -979,6 +1086,8 @@ impl MemoryBus for Ch32v303Soc {
                 let off = a - PFIC_BASE;
                 match off {
                     0x040 => self.pfic_ithresdr,
+                    0x050 => self.pfic_vtfidr,
+                    0x060..=0x06C => self.pfic_vtfaddr[((off - 0x060) / 4) as usize],
                     0x100..=0x10C => self.pfic_ienr[((off - 0x100) / 4) as usize],
                     _ => 0,
                 }
@@ -1082,9 +1191,24 @@ impl MemoryBus for Ch32v303Soc {
             },
 
             // AFIO / EXTI / GPIO
-            a if a == AFIO_BASE + 0x04 => self.afio_pcfr1 = val,
-            a if a == AFIO_BASE + 0x0C => self.afio_exticr2 = val,
-            a if a == AFIO_BASE + 0x10 => self.afio_exticr3 = val,
+            a if a == AFIO_BASE + 0x04 => {
+                if self.rcc_apb2pcenr != 0 && (self.rcc_apb2pcenr & (1 << 0)) == 0 {
+                    self.periph_clock_gate_violation = true;
+                }
+                self.afio_pcfr1 = val;
+            }
+            a if a == AFIO_BASE + 0x0C => {
+                if self.rcc_apb2pcenr != 0 && (self.rcc_apb2pcenr & (1 << 0)) == 0 {
+                    self.periph_clock_gate_violation = true;
+                }
+                self.afio_exticr2 = val;
+            }
+            a if a == AFIO_BASE + 0x10 => {
+                if self.rcc_apb2pcenr != 0 && (self.rcc_apb2pcenr & (1 << 0)) == 0 {
+                    self.periph_clock_gate_violation = true;
+                }
+                self.afio_exticr3 = val;
+            }
             a if a == EXTI_BASE => self.exti_intenr = val,
             a if a == EXTI_BASE + 0x04 => self.exti_evenr = val,
             a if a == EXTI_BASE + 0x08 => self.exti_rtenr = val,
@@ -1101,6 +1225,9 @@ impl MemoryBus for Ch32v303Soc {
                 Self::write_gpio_reg(&mut self.gpiob, a - GPIOB_BASE, val);
             }
             a if (GPIOC_BASE..GPIOC_BASE + 0x20).contains(&a) => {
+                if self.rcc_apb2pcenr != 0 && (self.rcc_apb2pcenr & (1 << 4)) == 0 {
+                    self.periph_clock_gate_violation = true;
+                }
                 Self::write_gpio_reg(&mut self.gpioc, a - GPIOC_BASE, val);
             }
             a if (GPIOD_BASE..GPIOD_BASE + 0x20).contains(&a) => {
@@ -1233,13 +1360,18 @@ impl MemoryBus for Ch32v303Soc {
                 }
             }
 
-            // USART3 + DMA1_CH3
+            // USART3 + DMA1_CH2 (TX) + DMA1_CH3 (RX)
             a if (USART3_BASE..USART3_BASE + 0x20).contains(&a) => match a - USART3_BASE {
+                0x00 => {
+                    // rc_w0 for TC (bit 6) and RXNE (bit 5)
+                    self.usart3_statr &= val | !0x60;
+                }
                 0x04 => {
                     if !self.usart3_baud_ok() {
                         self.usart3_baud_violation = true;
                     } else {
                         self.usart3_tx_fifo.push_back((val & 0xFF) as u8);
+                        self.usart3_statr |= 0xC0;
                     }
                 }
                 0x08 => {
@@ -1263,12 +1395,34 @@ impl MemoryBus for Ch32v303Soc {
                     }
                     self.usart3_ctlr1 = val;
                 }
-                0x14 => self.usart3_ctlr3 = val,
+                0x14 => {
+                    self.usart3_ctlr3 = val;
+                    self.maybe_run_dma1_ch2_tx();
+                }
                 _ => {}
             },
             a if (DMA1_BASE..DMA1_BASE + 0x80).contains(&a) => {
+                let ch2 = DMA1_BASE + 0x08 + 20;
                 let ch3 = DMA1_BASE + 0x08 + 2 * 20;
-                if (ch3..ch3 + 20).contains(&a) {
+                if a == DMA1_BASE + 0x04 {
+                    // INTFCR: clear GIF/TCIF/HTIF/TEIF bits
+                    if (val & (1 << 4)) != 0 {
+                        self.dma1_intfr &= !(0xF << 4);
+                    } else {
+                        self.dma1_intfr &= !val;
+                    }
+                } else if (ch2..ch2 + 20).contains(&a) {
+                    match a - ch2 {
+                        0x00 => {
+                            self.dma1_ch2_cfgr = val;
+                            self.maybe_run_dma1_ch2_tx();
+                        }
+                        0x04 => self.dma1_ch2_cntr = val & 0xFFFF,
+                        0x08 => self.dma1_ch2_paddr = val,
+                        0x0C => self.dma1_ch2_maddr = val,
+                        _ => {}
+                    }
+                } else if (ch3..ch3 + 20).contains(&a) {
                     match a - ch3 {
                         0x00 => self.dma1_ch3_cfgr = val,
                         0x04 => self.dma1_ch3_cntr = val,
@@ -1312,6 +1466,8 @@ impl MemoryBus for Ch32v303Soc {
                 let off = a - PFIC_BASE;
                 match off {
                     0x040 => self.pfic_ithresdr = val,
+                    0x050 => self.pfic_vtfidr = val,
+                    0x060..=0x06C => self.pfic_vtfaddr[((off - 0x060) / 4) as usize] = val,
                     0x100..=0x10C => self.pfic_ienr[((off - 0x100) / 4) as usize] |= val,
                     0x180..=0x18C => self.pfic_ienr[((off - 0x180) / 4) as usize] &= !val,
                     0x280..=0x28C => {
@@ -1359,6 +1515,17 @@ impl MemoryBus for Ch32v303Soc {
         {
             self.pending_irq41 = false;
             return Some(41);
+        }
+        None
+    }
+
+    fn vtf_target(&self, irq: u32) -> Option<u32> {
+        for ch in 0..4usize {
+            let id = (self.pfic_vtfidr >> (ch * 8)) & 0xFF;
+            let addr = self.pfic_vtfaddr[ch];
+            if (addr & 1) != 0 && id == irq {
+                return Some(addr & !1);
+            }
         }
         None
     }

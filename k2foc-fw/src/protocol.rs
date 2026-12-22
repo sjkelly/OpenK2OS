@@ -16,8 +16,9 @@ use crate::cal_flash::LoadedCalibration;
 use crate::hal::{Ch32FocHal, ShuntProbeStatus};
 use crate::pac::{
     ChipIo, BOOTLOADER_MAGIC_NORMAL_APP, BOOTLOADER_MAGIC_SRAM_ADDR, RCC_APB2PCENR_OFF,
-    RCC_APB2_STANDBY_GATE_MASK, RCC_BASE, RCC_CFGR0_OFF, RCC_CFGR0_SWS_HSE, RCC_CFGR0_SWS_MASK,
-    RCC_CTLR_OFF, RCC_CTLR_PLLRDY, USART3_BASE, USART3_BRR_230400_AT_12MHZ, USART_BRR_OFF,
+    RCC_APB2_STANDBY_GATE_MASK, RCC_BASE, RCC_CFGR0_HPRE_DIV2, RCC_CFGR0_HPRE_MASK, RCC_CFGR0_OFF,
+    RCC_CFGR0_SWS_HSE, RCC_CFGR0_SWS_MASK, RCC_CTLR_HSION, RCC_CTLR_OFF, RCC_CTLR_PLLRDY,
+    USART3_BASE, USART3_BRR_230400_AT_6MHZ, USART_BRR_OFF,
 };
 
 pub const FUNC_CONTROL: u8 = 0x05;
@@ -998,25 +999,29 @@ impl Rs485Server {
             0xFB => put_i16(hal.shunt_probe_avg_ib_ma, out),
             0xFC => put_i16(hal.shunt_probe_avg_id1_ma, out),
             // Read-only power/clock standby diagnostics (`0xFD`, never writable):
-            // b0=standby_sleep_active, b1=clock_scaled_12mhz, b2=zazen_pwm_parked,
-            // b3=(SWS==HSE), b4=(PLLRDY==0), b5=(USART3_BRR==52), b6=(ADC1/2+SPI1 gated),
-            // b8..15=clock_scale_entries.min(255)
+            // b0=standby_sleep_active, b1=clock_scaled_6mhz, b2=zazen_pwm_parked,
+            // b3=(SWS==HSE), b4=(PLLRDY==0), b5=(USART3_BRR==26), b6=(ADC1/2+SPI1 gated),
+            // b7=(HSION==0 && HPRE==/2), b8..15=clock_scale_entries.min(255)
             0xFD => {
-                let sws_hse = (io.read_u32(RCC_BASE + RCC_CFGR0_OFF) & RCC_CFGR0_SWS_MASK)
-                    == RCC_CFGR0_SWS_HSE;
-                let pll_off = (io.read_u32(RCC_BASE + RCC_CTLR_OFF) & RCC_CTLR_PLLRDY) == 0;
-                let brr_12m = (io.read_u32(USART3_BASE + USART_BRR_OFF) & 0xFFFF)
-                    == USART3_BRR_230400_AT_12MHZ;
+                let cfgr0 = io.read_u32(RCC_BASE + RCC_CFGR0_OFF);
+                let ctlr = io.read_u32(RCC_BASE + RCC_CTLR_OFF);
+                let sws_hse = (cfgr0 & RCC_CFGR0_SWS_MASK) == RCC_CFGR0_SWS_HSE;
+                let pll_off = (ctlr & RCC_CTLR_PLLRDY) == 0;
+                let brr_6m = (io.read_u32(USART3_BASE + USART_BRR_OFF) & 0xFFFF)
+                    == USART3_BRR_230400_AT_6MHZ;
                 let apb2_gated = (io.read_u32(RCC_BASE + RCC_APB2PCENR_OFF)
                     & RCC_APB2_STANDBY_GATE_MASK)
                     == 0;
+                let hsi_off_hpre2 = (ctlr & RCC_CTLR_HSION) == 0
+                    && (cfgr0 & RCC_CFGR0_HPRE_MASK) == RCC_CFGR0_HPRE_DIV2;
                 let flags = (hal.standby_sleep_active as u16)
-                    | ((hal.clock_scaled_12mhz as u16) << 1)
+                    | ((hal.clock_scaled_6mhz as u16) << 1)
                     | ((foc.zazen_pwm_parked as u16) << 2)
                     | ((sws_hse as u16) << 3)
                     | ((pll_off as u16) << 4)
-                    | ((brr_12m as u16) << 5)
+                    | ((brr_6m as u16) << 5)
                     | ((apb2_gated as u16) << 6)
+                    | ((hsi_off_hpre2 as u16) << 7)
                     | (hal.clock_scale_entries.min(255) << 8);
                 put_u16(flags, out)
             }

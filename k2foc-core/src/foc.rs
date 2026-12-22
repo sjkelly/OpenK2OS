@@ -13,24 +13,24 @@ use crate::board::{
     STEPPER_POLE_PAIRS, STEP_PULSES_PER_REV, TIM1_PWM_ARR,
 };
 use crate::math::{
-    abs_f32, clamp_f32, copysign_f32, hypot_f32, max_f32, min_f32, sin_cos_f32, sqrt_f32,
-    wrap_angle_2pi_f32, wrap_angle_pi_f32,
+    abs_f32, clamp_f32, copysign_f32, fmadd_f32, fmsub_f32, hypot_f32, max_f32, min_f32,
+    sin_cos_f32, sqrt_f32, wrap_angle_2pi_f32, wrap_angle_pi_f32,
 };
 use crate::trace_proto::{TraceRing512, TraceSample8};
 
 /// 2-phase orthogonal Park transform (`i_\alpha = i_a`, `i_\beta = i_b` -> `(i_d, i_q)`).
 #[inline(always)]
 pub fn park_2phase(ia: f32, ib: f32, sin_e: f32, cos_e: f32) -> (f32, f32) {
-    let id = ia * cos_e + ib * sin_e;
-    let iq = -ia * sin_e + ib * cos_e;
+    let id = fmadd_f32(ia, cos_e, ib * sin_e);
+    let iq = fmsub_f32(ib, cos_e, ia * sin_e);
     (id, iq)
 }
 
 /// 2-phase orthogonal Inverse Park transform (`(v_d, v_q)` -> `(v_a, v_b)`).
 #[inline(always)]
 pub fn inv_park_2phase(vd: f32, vq: f32, sin_e: f32, cos_e: f32) -> (f32, f32) {
-    let va = vd * cos_e - vq * sin_e;
-    let vb = vd * sin_e + vq * cos_e;
+    let va = fmsub_f32(vd, cos_e, vq * sin_e);
+    let vb = fmadd_f32(vd, sin_e, vq * cos_e);
     (va, vb)
 }
 
@@ -1439,9 +1439,13 @@ impl FocController {
             // (`3.3–4.0 Ω` on `023`) never overdrive `vq_ff` into a standstill negative-resistance
             // limit cycle (`probation_vmax_v()` still uses `r_loop_eff_ohm`).
             let r = self.spec.effective_loop_r_ohm();
-            let l = self.spec.l_phase_h;
-            vd_ff = r * self.id_ref_a - we * l * self.iq_ref_a;
-            vq_ff = r * self.iq_ref_a + we * l * self.id_ref_a + self.spec.ke_v_s_rad * wm_ff;
+            let wl = we * self.spec.l_phase_h;
+            vd_ff = fmsub_f32(r, self.id_ref_a, wl * self.iq_ref_a);
+            vq_ff = fmadd_f32(
+                r,
+                self.iq_ref_a,
+                fmadd_f32(wl, self.id_ref_a, self.spec.ke_v_s_rad * wm_ff),
+            );
         }
 
         let raw_vmax = max_f32(vbus_v * 0.96, 1.0);
@@ -1453,8 +1457,8 @@ impl FocController {
         self.cur_d_i_v = clamp_f32(self.cur_d_i_v, -vmax, vmax);
         self.cur_q_i_v = clamp_f32(self.cur_q_i_v, -vmax, vmax);
 
-        let vd_raw = self.cur_kp * eff_err_d + self.cur_d_i_v + vd_ff;
-        let vq_raw = self.cur_kp * eff_err_q + self.cur_q_i_v + vq_ff;
+        let vd_raw = fmadd_f32(self.cur_kp, eff_err_d, self.cur_d_i_v + vd_ff);
+        let vq_raw = fmadd_f32(self.cur_kp, eff_err_q, self.cur_q_i_v + vq_ff);
         if !vd_raw.is_finite() || !vq_raw.is_finite() {
             self.probation_trip_reason = 4;
             self.error_bits |= ERR_BIT_PHASE_RUNAWAY;
@@ -1485,13 +1489,18 @@ impl FocController {
         }
 
         self.v_utilization = v_util;
-        self.last_v_cmd_v = hypot_f32(vd, vq);
+        // Exact identity: `clamp_voltage_disk` clamped `|(vd, vq)|` to `vmax` (`>= 1.0`) and
+        // returned `v_util = mag_raw / vmax`, eliminating a redundant second `hypot_f32`!
+        self.last_v_cmd_v = min_f32(v_util, 1.0) * vmax;
 
         // Compensate `1.5 * INNER_LOOP_DT_S` (`52.5 us`) `TIM1` center-aligned shadow-register +
         // ZOH voltage application delay in Inverse Park so high-speed `100-200 rad/s` (`500-800 mm/s`
         // diagonal) commutation stays strictly orthogonal to the rotor `d`-axis (zero change at 0 rad/s).
-        let elec_pwm_rad = elec_rad
-            + (1.5 * INNER_LOOP_DT_S) * ((STEPPER_POLE_PAIRS as f32) * self.spd_fdb_rad_s);
+        let elec_pwm_rad = fmadd_f32(
+            (1.5 * INNER_LOOP_DT_S) * (STEPPER_POLE_PAIRS as f32),
+            self.spd_fdb_rad_s,
+            elec_rad,
+        );
         let (sin_pwm, cos_pwm) = sin_cos_f32(elec_pwm_rad);
         let (va, vb_rot) = inv_park_2phase(vd, vq, sin_pwm, cos_pwm);
         let vb = vb_rot * phase_sign;
@@ -1507,8 +1516,8 @@ impl FocController {
                 crate::board::BoardVariant::Nema17Axis023 => 1.0,
             };
             (
-                va + v_dt * clamp_f32(va * dt_slope, -1.0, 1.0),
-                vb + v_dt * clamp_f32(vb * dt_slope, -1.0, 1.0),
+                fmadd_f32(v_dt, clamp_f32(va * dt_slope, -1.0, 1.0), va),
+                fmadd_f32(v_dt, clamp_f32(vb * dt_slope, -1.0, 1.0), vb),
             )
         } else {
             (va, vb)

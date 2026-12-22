@@ -19,19 +19,20 @@ use crate::protocol::Rs485Server;
 /// DFU bootloader so a mute build can never brick an in-printer board without SWD.
 pub const BOOT_COMMS_DEADMAN_TICKS: u32 = 1_285_714;
 
-/// Keep main loop out of `WFE` for `30.0 ms` (`857` `35 µs` ticks) after any RS-485 RX byte so
-/// multi-frame bursts (`0x08` telemetry, `0x17` trace downloads, `0x0B` DFU) incur zero wake lag.
-pub const RS485_STAY_AWAKE_TICKS: u32 = 857;
+/// Keep main loop out of `WFE` for `42.0 ms` (`1,200` `35 µs` ticks > `3 × 13.44 ms` `6 MHz`
+/// standby wakeups) after any RS-485 RX byte so multi-frame bursts (`0x08` telemetry, `0x17` trace
+/// downloads, `0x0B` DFU) incur zero wake lag.
+pub const RS485_STAY_AWAKE_TICKS: u32 = 1_200;
 
-/// Short `8.96 ms` (`256` `35 µs` ticks > `2 × 3.36 ms` `12 MHz` standby `TIM1_UP` ticks and
-/// `> 200` byte times @ `230,400 baud`) awake window armed when `EXTI11` (`PB11` `USART3_RX`
+/// Short `35.84 ms` (`1,024` `35 µs` ticks > `2.6 × 13.44 ms` `6 MHz` standby `TIM1_UP` ticks and
+/// `> 800` byte times @ `230,400 baud`) awake window armed when `EXTI11` (`PB11` `USART3_RX`
 /// falling start-bit Event) wakes `WFE` before byte 0 finishes, preventing any `ORE` overrun even
 /// if `TIM1_UP` fires immediately after byte 0!
-pub const RS485_STARTBIT_WAKE_TICKS: u32 = 256;
+pub const RS485_STARTBIT_WAKE_TICKS: u32 = 1_024;
 
 /// Quiet standby dwell (`250.0 ms` = `7,143` `35 µs` ticks) before deepening standby from
-/// `144 MHz PLL` down to `12 MHz HSE` (`PLLON = 0`) so active `MOTOR_INIT` / autotune bursts stay
-/// at `144 MHz` while idle periods drop to `12 MHz HSE`.
+/// `144 MHz PLL` down to `6 MHz HSE` (`HPRE = /2`, `PLLON = 0`) so active `MOTOR_INIT` / autotune
+/// bursts stay at `144 MHz` while idle periods drop to `6 MHz HSE`.
 pub const DEEP_CLOCK_IDLE_TICKS: u32 = 7_143;
 
 pub struct FocFirmwareNode<IO: ChipIo> {
@@ -41,10 +42,17 @@ pub struct FocFirmwareNode<IO: ChipIo> {
     pub cal: LoadedCalibration,
     pub rs485: Rs485Server,
     pub isr_ticks: u32,
+    pub exti_irq_count: u32,
     pub boot_confirmed: bool,
     pub rs485_stay_awake_ticks: u32,
     pub deep_clock_idle_ticks: u32,
     last_iwdg_isr_ticks: u32,
+    #[cfg(target_arch = "riscv32")]
+    wfi_wake_pending: bool,
+    #[cfg(target_arch = "riscv32")]
+    wfi_snap_isr_ticks: u32,
+    #[cfg(target_arch = "riscv32")]
+    wfi_snap_exti_ticks: u32,
 }
 
 impl<IO: ChipIo> FocFirmwareNode<IO> {
@@ -73,10 +81,17 @@ impl<IO: ChipIo> FocFirmwareNode<IO> {
             },
             rs485: Rs485Server::new_const(0x81, version_tag, &spec),
             isr_ticks: 0,
+            exti_irq_count: 0,
             boot_confirmed: false,
             rs485_stay_awake_ticks: 0,
             deep_clock_idle_ticks: DEEP_CLOCK_IDLE_TICKS,
             last_iwdg_isr_ticks: 0,
+            #[cfg(target_arch = "riscv32")]
+            wfi_wake_pending: false,
+            #[cfg(target_arch = "riscv32")]
+            wfi_snap_isr_ticks: 0,
+            #[cfg(target_arch = "riscv32")]
+            wfi_snap_exti_ticks: 0,
         }
     }
 
@@ -118,9 +133,16 @@ impl<IO: ChipIo> FocFirmwareNode<IO> {
             self.hal.set_pb3_stall_pin(&mut self.io, true);
         }
         self.boot_confirmed = false;
+        self.exti_irq_count = 0;
         self.rs485_stay_awake_ticks = 0;
         self.deep_clock_idle_ticks = DEEP_CLOCK_IDLE_TICKS;
         self.last_iwdg_isr_ticks = 0;
+        #[cfg(target_arch = "riscv32")]
+        {
+            self.wfi_wake_pending = false;
+            self.wfi_snap_isr_ticks = 0;
+            self.wfi_snap_exti_ticks = 0;
+        }
         // Multi-drop `023` axes boot at `0xFE` (matching stock `0x0802_2C04`) so 4 unstrapped
         // motors never collide on `0x81` before `0xFE 0x0E 0x01` wake strapping; point-to-point
         // `022` extruder boots directly at `0x81` on `nozzle_mcu`.
@@ -132,9 +154,10 @@ impl<IO: ChipIo> FocFirmwareNode<IO> {
 
     /// `EXTI9_5_IRQHandler` (`PB8` `DIR` edge & `PB5` `~EN` falling-edge wakeup): flips
     /// `TIM3->CTLR1.DIR` in silicon (`< 0.25 µs`) and latches `TIM3` step anchor BEFORE any
-    /// `12 MHz -> 144 MHz` PLL relock so early `PB4` steps are preserved with zero loss.
+    /// `6 MHz -> 144 MHz` PLL relock so early `PB4` steps are preserved with zero loss.
     #[inline]
     pub fn on_dir_exti8_irq(&mut self) {
+        self.exti_irq_count = self.exti_irq_count.wrapping_add(1);
         let (pre_step_total, _) = self.hal.sample_tim3_steps_and_stk(&self.io);
         if self.hal.on_exti8_dir_irq(&mut self.io) {
             self.foc.latch_pre_enable_step_anchor(pre_step_total);
@@ -142,26 +165,27 @@ impl<IO: ChipIo> FocFirmwareNode<IO> {
         }
     }
 
-    /// Returns `true` when the node is in confirmed disabled standby with quiet RS-485 bus so the
-    /// bare-metal main loop can execute `wfi` (`WFE` sleep, `mstatus.MIE == 1`) until the next
-    /// `TIM1_UP` (`1.12 ms` / `3.36 ms`), `EXTI5` (`PB5`), or `EXTI11` (`PB11` start bit) wakeup.
+    /// Returns `true` whenever boot is confirmed and the RS-485 bus is quiet — in BOTH active
+    /// `28.571 kHz` FOC mode (sleeping the 144 MHz core across the ~80% idle gap of every `35 µs`
+    /// PWM period) AND disabled standby (`1.12 ms` / `13.44 ms` cadence), waking immediately on
+    /// `TIM1_UP`, `EXTI9_5` (`PB8`/`PB5`), or `EXTI11` (`PB11` RS-485 start-bit Event).
     #[inline]
     pub fn should_enter_wfi(&self, rs485_idle: bool) -> bool {
         self.boot_confirmed
-            && self.hal.standby_sleep_active
             && !self.hal.dfu_reset_pending
             && rs485_idle
             && self.rs485_stay_awake_ticks == 0
     }
 
-    /// Deepen confirmed disabled standby from `144 MHz PLL` down to `12 MHz HSE` (`PLLON = 0`)
+    /// Deepen confirmed disabled standby from `144 MHz PLL` down to `6 MHz HSE` (`HPRE = /2`, `PLLON = 0`)
     /// once `DEEP_CLOCK_IDLE_TICKS` (`250 ms`) of quiet standby have elapsed with quiescent RS-485.
     /// Must be called with interrupts masked on bare-metal `riscv32` so `EXTI5` cannot preempt
     /// mid-clock-switch.
     #[inline]
     pub fn maybe_enter_deep_clock_standby(&mut self, rs485_idle: bool) -> bool {
-        if !self.should_enter_wfi(rs485_idle)
-            || self.hal.clock_scaled_12mhz
+        if !self.hal.standby_sleep_active
+            || !self.should_enter_wfi(rs485_idle)
+            || self.hal.clock_scaled_6mhz
             || self.deep_clock_idle_ticks > 0
         {
             return false;
@@ -170,7 +194,7 @@ impl<IO: ChipIo> FocFirmwareNode<IO> {
         if pb5_en_low && self.foc.error_bits == 0 {
             return false;
         }
-        self.hal.enter_clock_scaled_12mhz(&mut self.io)
+        self.hal.enter_clock_scaled_6mhz(&mut self.io)
     }
 
     /// `TIM1_UP_IRQHandler` (`28.571 kHz`, `35.0 µs` hard real-time FOC ISR):
@@ -201,13 +225,14 @@ impl<IO: ChipIo> FocFirmwareNode<IO> {
                 self.isr_ticks = self.isr_ticks.wrapping_add(1);
                 self.rs485_stay_awake_ticks = self.rs485_stay_awake_ticks.saturating_sub(1);
                 self.deep_clock_idle_ticks = DEEP_CLOCK_IDLE_TICKS;
-                self.hal.enter_standby_sleep(&mut self.io);
+                self.hal
+                    .enter_standby_sleep(&mut self.io, self.foc.error_bits != 0);
             } else {
                 let tick_equiv = self.hal.standby_tick_equiv();
                 self.isr_ticks = self.isr_ticks.wrapping_add(tick_equiv);
                 self.rs485_stay_awake_ticks =
                     self.rs485_stay_awake_ticks.saturating_sub(tick_equiv);
-                if !self.hal.clock_scaled_12mhz {
+                if !self.hal.clock_scaled_6mhz {
                     self.deep_clock_idle_ticks =
                         self.deep_clock_idle_ticks.saturating_sub(tick_equiv);
                 }
@@ -430,7 +455,7 @@ impl<IO: ChipIo> FocFirmwareNode<IO> {
         let saw_rx = self.hal.rx_dma_read_idx != prev_idx || self.rs485.rx_frames_ok != prev_rx;
         if saw_rx {
             self.rs485_stay_awake_ticks = RS485_STAY_AWAKE_TICKS;
-            if !self.hal.clock_scaled_12mhz {
+            if !self.hal.clock_scaled_6mhz {
                 self.deep_clock_idle_ticks = DEEP_CLOCK_IDLE_TICKS;
             }
         }
@@ -444,14 +469,25 @@ impl FocFirmwareNode<crate::pac::RealCh32v303Io> {
     /// Aliasing-free background RS485 + watchdog poll for bare-metal `riscv32imafc`:
     /// - Never holds `&mut FocFirmwareNode` while `mstatus.MIE == 1`, eliminating all LLVM
     ///   `noalias` hoisting and ISR/main-loop torn-struct races (`i64` steps, `LESO` gains, faults).
-    /// - Performs multi-millisecond `230,400`-baud `USART3` TX with `MIE == 1` via volatile MMIO
-    ///   so `28.571 kHz` `TIM1_UP` FOC interrupts run with `< 1.5 us` max jitter!
-    /// - Executes `wfi` (standard Sleep, `PFIC_SCTLR == 0`, `mstatus.MIE == 1`) when in confirmed
-    ///   disabled standby with quiet RS-485 bus (`> 99%` CPU sleep between `1.12 ms` `TIM1_UP` ticks).
+    /// - Uses a single coalesced `with_irqs_masked` critical section on the common idle path so
+    ///   each `35 µs` active `TIM1_UP` wakeup re-enters `WFE` Sleep immediately (`~80%` core sleep!).
+    /// - Performs `230,400`-baud `USART3` TX via `DMA1_Channel2` (`DMAT = 1`) with `MIE == 1` so
+    ///   `28.571 kHz` `TIM1_UP` FOC interrupts run with zero jitter while the core sleeps in `WFE`!
     pub unsafe fn poll_background_from_raw_ptr(node_ptr: *mut Self) {
         let mut tx_wire = [0u8; 100];
-        let (tx_len, enter_dfu, saw_rx) = crate::riscv_rt::with_irqs_masked(|| {
+        let (tx_len, enter_dfu, can_wfi) = crate::riscv_rt::with_irqs_masked(|| {
             let node = &mut *node_ptr;
+            // If a prior `WFE` woke without either `TIM1_UP` or `EXTI9_5` firing, `EXTI11`
+            // (`PB11` RS-485 start bit Event) woke the core `< 100 ns` into byte 0: keep the
+            // polling loop awake so the full frame arrives via `DMA1_Channel3` with zero `ORE`!
+            if node.wfi_wake_pending {
+                node.wfi_wake_pending = false;
+                if node.isr_ticks == node.wfi_snap_isr_ticks
+                    && node.exti_irq_count == node.wfi_snap_exti_ticks
+                {
+                    node.rs485_stay_awake_ticks = RS485_STARTBIT_WAKE_TICKS;
+                }
+            }
             let ticks = node.isr_ticks;
             let prev_idx = node.hal.rx_dma_read_idx;
             let frame = node.rs485.drain_and_pop_next_frame(
@@ -463,7 +499,7 @@ impl FocFirmwareNode<crate::pac::RealCh32v303Io> {
             let saw_rx = node.hal.rx_dma_read_idx != prev_idx || frame.is_some();
             if saw_rx {
                 node.rs485_stay_awake_ticks = RS485_STAY_AWAKE_TICKS;
-                if !node.hal.clock_scaled_12mhz {
+                if !node.hal.clock_scaled_6mhz {
                     node.deep_clock_idle_ticks = DEEP_CLOCK_IDLE_TICKS;
                 }
             }
@@ -476,42 +512,44 @@ impl FocFirmwareNode<crate::pac::RealCh32v303Io> {
                     &frame_buf[..total_len],
                     &mut tx_wire,
                 );
-                (len, dfu, true)
-            } else {
-                (0, false, saw_rx)
+                if len > 0 || dfu {
+                    return (len, dfu, false);
+                }
             }
-        });
-
-        let tx_ok = if tx_len > 0 {
-            crate::pac::RealCh32v303Io::transmit_rs485_mmio_direct(&tx_wire[..tx_len])
-        } else {
-            false
-        };
-
-        let (can_wfi, ticks_before_wfi) = crate::riscv_rt::with_irqs_masked(|| {
-            let node = &mut *node_ptr;
-            if tx_ok {
-                node.hal.tx_frames_ok = node.hal.tx_frames_ok.wrapping_add(1);
-            }
-            if enter_dfu {
-                node.hal.enter_factory_rs485_bootloader(&mut node.io);
-            }
+            // Fast coalesced path (`tx_len == 0 && !enter_dfu`): finish IWDG + deep-standby + WFE
+            // decision inside the same single critical section!
             node.supervise_watchdog_and_boot_deadman();
-            let rs485_idle = !saw_rx && tx_len == 0 && !enter_dfu;
+            let rs485_idle = !saw_rx;
             let _ = node.maybe_enter_deep_clock_standby(rs485_idle);
-            (node.should_enter_wfi(rs485_idle), node.isr_ticks)
+            let wfi = node.should_enter_wfi(rs485_idle);
+            if wfi {
+                node.wfi_wake_pending = true;
+                node.wfi_snap_isr_ticks = node.isr_ticks;
+                node.wfi_snap_exti_ticks = node.exti_irq_count;
+            }
+            (0, false, wfi)
         });
 
         if can_wfi {
             crate::riscv_rt::wait_for_interrupt();
-            // If `WFE` woke without `TIM1_UP` advancing `isr_ticks`, `EXTI11` (`PB11` RS-485 start
-            // bit) woke the core `< 100 ns` into byte 0: keep `DMA1_Channel3` awake for `2.24 ms`
-            // so the full frame arrives with zero `USART3` `ORE` overrun!
+            return;
+        }
+
+        if tx_len > 0 || enter_dfu {
+            let tx_ok = if tx_len > 0 {
+                crate::pac::RealCh32v303Io::transmit_rs485_mmio_direct(&tx_wire[..tx_len])
+            } else {
+                false
+            };
             crate::riscv_rt::with_irqs_masked(|| {
                 let node = &mut *node_ptr;
-                if node.isr_ticks == ticks_before_wfi && node.hal.standby_sleep_active {
-                    node.rs485_stay_awake_ticks = RS485_STARTBIT_WAKE_TICKS;
+                if tx_ok {
+                    node.hal.tx_frames_ok = node.hal.tx_frames_ok.wrapping_add(1);
                 }
+                if enter_dfu {
+                    node.hal.enter_factory_rs485_bootloader(&mut node.io);
+                }
+                node.supervise_watchdog_and_boot_deadman();
             });
         }
     }
@@ -1908,9 +1946,13 @@ mod tests {
         assert!(!rig.node.should_enter_wfi(true)); // 30 ms RS-485 burst keepalive active!
 
         // 3. First disabled tick after boot_confirmed enters standby immediately:
-        //    MOE=0, PB9=LOW, ADON=0, RPTCR=63 (892.9 Hz / 1.12 ms)
+        //    MOE=0, PB9=LOW, ADON=0, RPTCR=63 (892.9 Hz / 1.12 ms), PC13 parked Hi-Z (IOPCEN=0)
         rig.step_35us_no_speed_gen();
         assert!(rig.node.hal.standby_sleep_active);
+        assert!(rig.node.hal.pc13_led_parked);
+        assert_eq!(rig.node.io.rcc_apb2pcenr & RCC_APB2_IOPCEN, 0);
+        assert_eq!((rig.node.io.gpioc_cfghr >> 20) & 0xF, GPIO_MODE_AIN);
+        assert_eq!(rig.node.io.tim1_psc, crate::hal::TIM1_PSC_ACTIVE);
         assert_eq!(rig.node.io.tim1_rptcr, crate::hal::TIM1_RPTCR_STANDBY);
         assert_eq!(rig.node.io.tim1_bdtr, 0);
         assert!(!rig.node.io.pb9_bridge_gate_high());
@@ -1926,8 +1968,6 @@ mod tests {
         let adc_before = rig.node.io.adc_trigger_count;
         let iwdg_before = rig.node.io.iwdg_reload_count;
         let mut adc_off_ticks = 0u32;
-        let mut led_toggles = 0u32;
-        let mut last_led = (rig.node.io.gpioc_outdr & (1 << 13)) != 0;
         for _ in 0..180 {
             rig.sync_analog_and_encoder_mmio();
             let ccr = rig.node.on_tim1_up_foc_isr_28k57();
@@ -1935,14 +1975,9 @@ mod tests {
             if (rig.node.io.adc1_ctlr2 & ADC_CTLR2_ADON) == 0 {
                 adc_off_ticks += 1;
             }
-            let led_now = (rig.node.io.gpioc_outdr & (1 << 13)) != 0;
-            if led_now != last_led {
-                led_toggles += 1;
-                last_led = led_now;
-            }
             rig.node.poll_background_rs485();
         }
-        assert!(!rig.node.hal.clock_scaled_12mhz, "must stay at 144 MHz during 250 ms quiet dwell");
+        assert!(!rig.node.hal.clock_scaled_6mhz, "must stay at 144 MHz during 250 ms quiet dwell");
         assert_eq!(rig.node.io.tim1_rptcr, crate::hal::TIM1_RPTCR_STANDBY);
         assert_eq!(rig.node.io.usart3_brr, USART3_BRR_230400_AT_72MHZ);
         assert!(rig.node.should_enter_wfi(true));
@@ -1957,8 +1992,8 @@ mod tests {
         }
         assert_eq!(rig.node.deep_clock_idle_ticks, 0);
         assert!(
-            !rig.node.hal.clock_scaled_12mhz,
-            "PB11 == LOW must block 144 -> 12 MHz clock switch!"
+            !rig.node.hal.clock_scaled_6mhz,
+            "PB11 == LOW must block 144 -> 6 MHz clock switch!"
         );
         rig.node.io.set_pb11_rx_idle_high(true);
         // If PB5 asserts LOW right before critical-section downclock, refuse downclock!
@@ -1967,29 +2002,27 @@ mod tests {
         rig.node.io.set_pb5_enable_active_low(false);
         rig.node.io.exti_intfr = 0;
 
-        // Next quiet poll enters Phase-2 12 MHz HSE deep standby (`PLLON=0`, `PPRE1=/1`, `BRR=52`,
-        // `RPTCR=15`, `ADC1/2+SPI1` clocks gated off)!
+        // Next quiet poll enters Phase-2 6 MHz HSE deep standby (`PLLON=0`, `HPRE=/2`, `PPRE1=/1`,
+        // `BRR=26`, `PSC=7`, `RPTCR=3`, `ADC1/2+SPI1+IOPC` clocks gated off)!
         rig.node.poll_background_rs485();
-        assert!(rig.node.hal.clock_scaled_12mhz);
+        assert!(rig.node.hal.clock_scaled_6mhz);
         assert_eq!(rig.node.hal.clock_scale_entries, 1);
         assert_eq!(rig.node.io.rcc_cfgr0 & RCC_CFGR0_SW_MASK, RCC_CFGR0_SW_HSE);
-        assert_eq!(rig.node.io.rcc_ctlr & RCC_CTLR_PLLON, 0);
-        assert_eq!(rig.node.io.usart3_brr, USART3_BRR_230400_AT_12MHZ);
-        assert_eq!(rig.node.io.tim1_rptcr, crate::hal::TIM1_RPTCR_STANDBY_12MHZ);
+        assert_eq!(rig.node.io.rcc_cfgr0 & RCC_CFGR0_HPRE_MASK, RCC_CFGR0_HPRE_DIV2);
+        assert_eq!(rig.node.io.rcc_ctlr & (RCC_CTLR_PLLON | RCC_CTLR_HSION), 0);
+        assert_eq!(rig.node.io.usart3_brr, USART3_BRR_230400_AT_6MHZ);
+        assert_eq!(rig.node.io.tim1_psc, crate::hal::TIM1_PSC_STANDBY_6MHZ);
+        assert_eq!(rig.node.io.tim1_rptcr, crate::hal::TIM1_RPTCR_STANDBY_6MHZ);
         assert_eq!(rig.node.io.rcc_apb2pcenr & RCC_APB2_STANDBY_GATE_MASK, 0);
+        assert_eq!(rig.node.io.rcc_apb2pcenr & RCC_APB2_IOPCEN, 0);
 
-        // Run 300 ticks in 12 MHz HSE deep standby (`300 x 3.36 ms = 1.008 s` wall clock)
-        for _ in 0..300 {
+        // Run 100 ticks in 6 MHz HSE deep standby (`100 x 13.44 ms = 1.344 s` wall clock)
+        for _ in 0..100 {
             rig.sync_analog_and_encoder_mmio();
             let ccr = rig.node.on_tim1_up_foc_isr_28k57();
             assert_eq!(ccr, NEUTRAL_DUTIES_4PWM);
             if (rig.node.io.adc1_ctlr2 & ADC_CTLR2_ADON) == 0 {
                 adc_off_ticks += 1;
-            }
-            let led_now = (rig.node.io.gpioc_outdr & (1 << 13)) != 0;
-            if led_now != last_led {
-                led_toggles += 1;
-                last_led = led_now;
             }
             rig.node.poll_background_rs485();
         }
@@ -2001,45 +2034,44 @@ mod tests {
         let adc_delta = rig.node.io.adc_trigger_count - adc_before;
         let iwdg_delta = rig.node.io.iwdg_reload_count - iwdg_before;
         assert!(
-            (10..=16).contains(&spi_delta),
-            "expected ~12-13 SPI reads across 144 MHz + 12 MHz standby, got {spi_delta}"
+            (8..=13).contains(&spi_delta),
+            "expected ~9-10 SPI reads across 144 MHz + 6 MHz standby, got {spi_delta}"
         );
         assert!(
-            (10..=16).contains(&adc_delta),
-            "expected ~12-13 ADC scans across 144 MHz + 12 MHz standby, got {adc_delta}"
+            (8..=13).contains(&adc_delta),
+            "expected ~9-10 ADC scans across 144 MHz + 6 MHz standby, got {adc_delta}"
         );
         assert!(
-            adc_off_ticks >= 445,
-            "expected ADC ADON=0 on >=92% of standby ticks, got {adc_off_ticks}/480"
+            adc_off_ticks >= 250,
+            "expected ADC ADON=0 on >=89% of standby ticks, got {adc_off_ticks}/280"
         );
         assert!(
             iwdg_delta >= 50,
-            "expected IWDG petted every ~20 ms across 1.27 s standby, got {iwdg_delta}"
+            "expected IWDG petted every ~27 ms across 1.6 s standby, got {iwdg_delta}"
         );
-        assert!(led_toggles >= 1, "expected PC13 heartbeat toggle during standby");
         assert!((rig.node.foc.vbus_v - 25.2).abs() < 0.25);
         assert!((rig.node.foc.mcu_temp_c - 28.0).abs() < 1.5);
         assert!((rig.node.foc.pos_fdb_unwrapped_rad - 1.25).abs() < 0.01);
 
-        // RS-485 0x08 telemetry & 0x06 0xFD live clock diag answer DIRECTLY at 12 MHz HSE
+        // RS-485 0x08 telemetry & 0x06 0xFD live clock diag answer DIRECTLY at 6 MHz HSE
         // WITHOUT waking the 144 MHz PLL!
         let telem = rig.transact_rs485(0x81, &[0x00, FUNC_GET, 0x01, 0x02]);
         assert!(decode_frame_no_alloc(&telem).is_some());
         let diag_fd = rig.transact_rs485(0x81, &[0x00, FUNC_SYS_PARAM, SYS_PARAM_READ, 0xFD]);
         let diag_val = u16::from_le_bytes(decode_frame_no_alloc(&diag_fd).unwrap().3.try_into().unwrap());
         assert_eq!(
-            diag_val & 0x007B,
-            0x007B,
-            "0xFD diag must prove standby+12MHz+SWS_HSE+PLLOFF+BRR52+APB2_GATED, got 0x{diag_val:04x}"
+            diag_val & 0x00FB,
+            0x00FB,
+            "0xFD diag must prove standby+6MHz+SWS_HSE+PLLOFF+BRR26+APB2_GATED+HSIOFF_HPRE2, got 0x{diag_val:04x}"
         );
         assert_eq!(diag_val >> 8, 1);
-        assert!(rig.node.hal.clock_scaled_12mhz, "RS-485 polls must keep PLL powered down!");
+        assert!(rig.node.hal.clock_scaled_6mhz, "RS-485 polls must keep PLL powered down!");
         assert!(!rig.node.io.usart3_baud_mismatch_during_tx);
         assert_eq!(rig.node.rs485_stay_awake_ticks, RS485_STAY_AWAKE_TICKS);
         assert!(!rig.node.should_enter_wfi(true));
 
-        // 4. Hardware PB5 falling edge wakes via EXTI5 directly out of 12 MHz HSE:
-        //    restores 144 MHz PLL + BRR=313 + APB2 clocks + RPTCR=1 + ADON=1,
+        // 4. Hardware PB5 falling edge wakes via EXTI5 directly out of 6 MHz HSE:
+        //    restores 144 MHz PLL + BRR=313 + APB2 clocks + PC13 OUT_PP + PSC=0 + RPTCR=1 + ADON=1,
         //    runs 2-tick (70 µs) ADC warmup while preserving early TIM3 steps!
         let th_wake_start = rig.plant.theta_mech_rad;
         rig.node.io.set_pb5_enable_active_low(true);
@@ -2047,20 +2079,30 @@ mod tests {
         rig.node.on_dir_exti8_irq();
         assert_eq!(rig.node.io.exti_intfr & EXTI_LINE5_PB5_EN, 0);
         assert!(!rig.node.hal.standby_sleep_active);
-        assert!(!rig.node.hal.clock_scaled_12mhz);
+        assert!(!rig.node.hal.clock_scaled_6mhz);
+        assert!(!rig.node.hal.pc13_led_parked);
+        assert_eq!((rig.node.io.gpioc_cfghr >> 20) & 0xF, GPIO_MODE_OUT_PP_50MHZ);
+        assert_ne!(rig.node.io.rcc_apb2pcenr & RCC_APB2_IOPCEN, 0);
         assert_eq!(rig.node.io.rcc_cfgr0 & RCC_CFGR0_SW_MASK, RCC_CFGR0_SW_PLL);
+        assert_eq!(rig.node.io.rcc_cfgr0 & RCC_CFGR0_HPRE_MASK, 0);
         assert_ne!(rig.node.io.rcc_ctlr & RCC_CTLR_PLLON, 0);
         assert_eq!(rig.node.io.usart3_brr, USART3_BRR_230400_AT_72MHZ);
         assert_eq!(
             rig.node.io.rcc_apb2pcenr & RCC_APB2_STANDBY_GATE_MASK,
             RCC_APB2_STANDBY_GATE_MASK
         );
+        assert_eq!(rig.node.io.tim1_psc, crate::hal::TIM1_PSC_ACTIVE);
         assert_eq!(rig.node.io.tim1_rptcr, crate::hal::TIM1_RPTCR_ACTIVE);
         assert_ne!(rig.node.io.adc1_ctlr2 & ADC_CTLR2_ADON, 0);
         assert_ne!(rig.node.io.adc2_ctlr2 & ADC_CTLR2_ADON, 0);
         assert_eq!(rig.node.hal.adc_warmup_ticks, crate::hal::ADC_WAKE_WARMUP_TICKS);
         assert!(!rig.node.io.apb1_overclock_violation);
         assert!(!rig.node.io.gated_periph_access_violation);
+
+        // Active-mode WFE sleep is enabled once RS-485 keepalive expires while motor stays active (never downclocks!)
+        rig.node.rs485_stay_awake_ticks = 0;
+        assert!(rig.node.should_enter_wfi(true));
+        assert!(!rig.node.maybe_enter_deep_clock_standby(true));
 
         // First 2 ticks: warmup guard (no bridge power yet, early steps preserved via anchor!)
         rig.step_35us_no_speed_gen();
@@ -2138,7 +2180,7 @@ mod tests {
         assert_eq!(rig.node.foc.error_bits, 0);
         rig.plant.external_load_torque_nm = 0.0;
 
-        // 5. Software 0x05 disable (`0x01`) -> 144 MHz standby -> 12 MHz HSE standby ->
+        // 5. Software 0x05 disable (`0x01`) -> 144 MHz standby -> 6 MHz HSE standby ->
         //    0x05 re-enable (`0x02`) fallback (without a new PB5 edge!) restores 144 MHz PLL!
         let _ = rig.transact_rs485(0x81, &[0x00, FUNC_CONTROL, 0x01]);
         rig.step_35us_no_speed_gen();
@@ -2149,14 +2191,16 @@ mod tests {
             let _ = rig.node.on_tim1_up_foc_isr_28k57();
             rig.node.poll_background_rs485();
         }
-        assert!(rig.node.hal.clock_scaled_12mhz);
+        assert!(rig.node.hal.clock_scaled_6mhz);
         assert_eq!(rig.node.hal.clock_scale_entries, 2);
         let _ = rig.transact_rs485(0x81, &[0x00, FUNC_CONTROL, 0x02]);
         rig.step_35us_no_speed_gen(); // hits fallback exit_standby_sleep_fast + 1st warmup tick
         assert!(!rig.node.hal.standby_sleep_active);
-        assert!(!rig.node.hal.clock_scaled_12mhz);
+        assert!(!rig.node.hal.clock_scaled_6mhz);
+        assert!(!rig.node.hal.pc13_led_parked);
         assert_eq!(rig.node.io.rcc_cfgr0 & RCC_CFGR0_SW_MASK, RCC_CFGR0_SW_PLL);
         assert_eq!(rig.node.io.usart3_brr, USART3_BRR_230400_AT_72MHZ);
+        assert_eq!(rig.node.io.tim1_psc, crate::hal::TIM1_PSC_ACTIVE);
         assert_eq!(rig.node.io.tim1_rptcr, crate::hal::TIM1_RPTCR_ACTIVE);
         for _ in 0..500 {
             rig.step_35us_no_speed_gen();

@@ -35,28 +35,93 @@ pub fn min_f32(a: f32, b: f32) -> f32 {
     if a < b { a } else { b }
 }
 
-/// Exact (`<= 1 ULP`) `no_std` IEEE-754 `f32` square root via bit-halving initial
-/// estimate followed by 3 Newton-Raphson `f32` refinements (compiles cleanly on targets
-/// without `std` or `libm`).
+/// Fused single-precision multiply-add (`a * b + c`): emits a single hardware `fmadd.s`
+/// instruction on `RV32IMAFC` (`QingKe V4F`), falling back to `a * b + c` on host targets.
+#[inline(always)]
+pub fn fmadd_f32(a: f32, b: f32, c: f32) -> f32 {
+    #[cfg(target_arch = "riscv32")]
+    {
+        let out: f32;
+        unsafe {
+            core::arch::asm!(
+                "fmadd.s {out}, {a}, {b}, {c}",
+                a = in(freg) a,
+                b = in(freg) b,
+                c = in(freg) c,
+                out = lateout(freg) out,
+                options(pure, nomem, nostack),
+            );
+        }
+        out
+    }
+    #[cfg(not(target_arch = "riscv32"))]
+    {
+        a * b + c
+    }
+}
+
+/// Fused single-precision multiply-subtract (`a * b - c`): emits a single hardware `fmsub.s`
+/// instruction on `RV32IMAFC` (`QingKe V4F`), falling back to `a * b - c` on host targets.
+#[inline(always)]
+pub fn fmsub_f32(a: f32, b: f32, c: f32) -> f32 {
+    #[cfg(target_arch = "riscv32")]
+    {
+        let out: f32;
+        unsafe {
+            core::arch::asm!(
+                "fmsub.s {out}, {a}, {b}, {c}",
+                a = in(freg) a,
+                b = in(freg) b,
+                c = in(freg) c,
+                out = lateout(freg) out,
+                options(pure, nomem, nostack),
+            );
+        }
+        out
+    }
+    #[cfg(not(target_arch = "riscv32"))]
+    {
+        a * b - c
+    }
+}
+
+/// Exact (`<= 0.5 ULP` hardware `fsqrt.s` on `RV32IMAFC`, `<= 1 ULP` Newton-Raphson fallback on
+/// host `no_std`) IEEE-754 `f32` square root.
 #[inline]
 pub fn sqrt_f32(x: f32) -> f32 {
-    if !(x > 0.0) {
-        return if x == 0.0 { 0.0 } else { f32::NAN };
+    #[cfg(target_arch = "riscv32")]
+    {
+        let out: f32;
+        unsafe {
+            core::arch::asm!(
+                "fsqrt.s {out}, {x}",
+                x = in(freg) x,
+                out = lateout(freg) out,
+                options(pure, nomem, nostack),
+            );
+        }
+        out
     }
-    if !x.is_finite() {
-        return x;
+    #[cfg(not(target_arch = "riscv32"))]
+    {
+        if !(x > 0.0) {
+            return if x == 0.0 { 0.0 } else { f32::NAN };
+        }
+        if !x.is_finite() {
+            return x;
+        }
+        // Initial IEEE-754 exponent-halving guess (`~3.5%` max error across normal range)
+        let mut y = f32::from_bits((x.to_bits() >> 1) + 0x1fc0_0000);
+        y = 0.5 * (y + x / y);
+        y = 0.5 * (y + x / y);
+        y = 0.5 * (y + x / y);
+        y
     }
-    // Initial IEEE-754 exponent-halving guess (`~3.5%` max error across normal range)
-    let mut y = f32::from_bits((x.to_bits() >> 1) + 0x1fc0_0000);
-    y = 0.5 * (y + x / y);
-    y = 0.5 * (y + x / y);
-    y = 0.5 * (y + x / y);
-    y
 }
 
 #[inline(always)]
 pub fn hypot_f32(x: f32, y: f32) -> f32 {
-    sqrt_f32(x * x + y * y)
+    sqrt_f32(fmadd_f32(x, x, y * y))
 }
 
 /// Wrap any angle in radians into `[0, 2\pi)` in strictly bounded `O(1)` time (zero `while` loops),
@@ -118,16 +183,36 @@ pub fn sin_cos_f32(angle_rad: f32) -> (f32, f32) {
     let u = wrapped - (q as f32) * FRAC_PI_2;
     let u2 = u * u;
 
-    // Odd minimax polynomial for `sin(u)` on `[-pi/4, pi/4]`
-    let sin_u = u
-        * (1.0
-            + u2 * (-0.166_666_67
-                + u2 * (0.008_333_331_0 + u2 * (-0.000_198_408_74 + u2 * 2.752_556_2e-6))));
+    // Odd minimax polynomial for `sin(u)` on `[-pi/4, pi/4]` (fused `fmadd.s` Horner chain)
+    let sin_poly = fmadd_f32(
+        u2,
+        fmadd_f32(
+            u2,
+            fmadd_f32(
+                u2,
+                fmadd_f32(u2, 2.752_556_2e-6, -0.000_198_408_74),
+                0.008_333_331_0,
+            ),
+            -0.166_666_67,
+        ),
+        1.0,
+    );
+    let sin_u = u * sin_poly;
 
-    // Even minimax polynomial for `cos(u)` on `[-pi/4, pi/4]`
-    let cos_u = 1.0
-        + u2 * (-0.5
-            + u2 * (0.041_666_664 + u2 * (-0.001_388_886_7 + u2 * 2.480_060_1e-5)));
+    // Even minimax polynomial for `cos(u)` on `[-pi/4, pi/4]` (fused `fmadd.s` Horner chain)
+    let cos_u = fmadd_f32(
+        u2,
+        fmadd_f32(
+            u2,
+            fmadd_f32(
+                u2,
+                fmadd_f32(u2, 2.480_060_1e-5, -0.001_388_886_7),
+                0.041_666_664,
+            ),
+            -0.5,
+        ),
+        1.0,
+    );
 
     match q & 3 {
         0 => (sin_u, cos_u),
@@ -185,5 +270,8 @@ mod tests {
         let max_below_tau = f32::from_bits(TAU.to_bits() - 1);
         assert!((0.0..TAU).contains(&wrap_angle_2pi_f32(-1.0e-9)));
         assert!((0.0..TAU).contains(&wrap_angle_2pi_f32(max_below_tau + 100.0 * TAU)));
+        assert!((fmadd_f32(3.0, 4.0, 5.0) - 17.0).abs() < 1.0e-6);
+        assert!((fmsub_f32(3.0, 4.0, 5.0) - 7.0).abs() < 1.0e-6);
+        assert!((hypot_f32(3.0, 4.0) - 5.0).abs() < 1.0e-6);
     }
 }

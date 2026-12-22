@@ -18,6 +18,10 @@ pub trait MemoryBus {
     fn write_u16(&mut self, addr: u32, val: u16) -> Result<(), BusFault>;
     fn write_u32(&mut self, addr: u32, val: u32) -> Result<(), BusFault>;
     fn take_pending_irq(&mut self) -> Option<u32>;
+    /// Optional QingKe V4 PFIC Vector-Table-Free (VTF) direct handler address for `irq`.
+    fn vtf_target(&self, _irq: u32) -> Option<u32> {
+        None
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,6 +60,7 @@ pub struct Rv32Cpu {
     pub waiting_for_irq: bool,
     pub trap_count: u64,
     pub irq_count: u64,
+    pub vtf_dispatch_count: u64,
 }
 
 impl Rv32Cpu {
@@ -78,6 +83,7 @@ impl Rv32Cpu {
             waiting_for_irq: false,
             trap_count: 0,
             irq_count: 0,
+            vtf_dispatch_count: 0,
         }
     }
 
@@ -104,6 +110,14 @@ impl Rv32Cpu {
         let mie = (self.mstatus >> 3) & 1;
         // Clear MIE (bit 3), set MPIE (bit 7) to previous MIE, set MPP = 3
         self.mstatus = (self.mstatus & !(1 << 3) & !(1 << 7)) | (mie << 7) | 0x0000_1800;
+
+        if is_irq {
+            if let Some(vtf_addr) = bus.vtf_target(vector_slot) {
+                self.vtf_dispatch_count += 1;
+                self.pc = vtf_addr & !0x1;
+                return true;
+            }
+        }
 
         let mode = self.mtvec & 0x3;
         let base = self.mtvec & !0x3;

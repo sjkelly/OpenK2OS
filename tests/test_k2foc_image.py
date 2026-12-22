@@ -332,18 +332,37 @@ class TestK2FocImageAndVerifier(unittest.TestCase):
     322c: auipc sp, 0x1ffff
 00003280 <_k2foc_default_irq>:
     3280: j 0x3290 <_k2foc_fault_trap>
+000032a0 <_k2foc_exti9_5_trampoline>:
+    32a0: addi sp, sp, -64
+    32a4: auipc ra, 0
+    32a8: jalr 0x1c(ra)
+    32ac: addi sp, sp, 64
+    32b0: mret
+000032c0 <_k2foc_rust_exti9_5_isr>:
+    32c0: lw a0, 0(a1)
+    32c4: ret
 00003300 <_k2foc_tim1_up_trampoline>:
     3300: addi sp, sp, -160
 00003400 <_k2foc_rust_tim1_up_isr>:
     3400: addi sp, sp, -256
+    3404: fadd.s fa0, fa1, fa2
+    3408: fmadd.s fa0, fa1, fa2, fa3
+    340c: fsqrt.s fa0, fa0
 """
         self.assertEqual(verifier.audit_disassembly(clean), [])
-        self.assertTrue(verifier.audit_disassembly(clean + "    3404: fadd.d fa0, fa1, fa2\n"))
-        self.assertTrue(verifier.audit_disassembly(clean + "    3404: lui a0, 0x40022\n"))
+        self.assertTrue(verifier.audit_disassembly(clean + "    3410: fadd.d fa0, fa1, fa2\n"))
+        self.assertTrue(verifier.audit_disassembly(clean + "    3410: lui a0, 0x40022\n"))
         self.assertTrue(verifier.audit_disassembly(clean.replace("jr t0", "auipc t1, 0\n    jr t0")))
         self.assertTrue(verifier.audit_disassembly(clean.replace("-256", "-1200")))
         self.assertTrue(verifier.audit_disassembly(clean.replace("-160", "-1000").replace("-256", "-1100")))
         self.assertTrue(verifier.audit_disassembly(clean.replace("j 0x3290 <_k2foc_fault_trap>", "mret")))
+        # Lean integer EXTI9_5 guard: any RV32F instruction or indirect call inside EXTI9_5 must FAIL!
+        self.assertTrue(verifier.audit_disassembly(clean.replace("lw a0, 0(a1)", "fsw ft0, 0(sp)")))
+        self.assertTrue(verifier.audit_disassembly(clean.replace("lw a0, 0(a1)", "fadd.s fa0, fa1, fa2")))
+        self.assertTrue(verifier.audit_disassembly(clean.replace("lw a0, 0(a1)", "jalr ra, a0")))
+        # Hardware FPU guard: FOC binary with fadd.s missing fsqrt.s or fmadd.s must FAIL!
+        self.assertTrue(verifier.audit_disassembly(clean.replace("340c: fsqrt.s fa0, fa0\n", "")))
+        self.assertTrue(verifier.audit_disassembly(clean.replace("3408: fmadd.s fa0, fa1, fa2, fa3\n", "")))
 
 
 if __name__ == "__main__":

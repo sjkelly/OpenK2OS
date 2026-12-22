@@ -54,14 +54,89 @@ _F64_INSN_RE = re.compile(
     r"fmadd\.d|fmsub\.d|fnmadd\.d|fnmsub\.d|fcvt\.(?:d\.|[a-z0-9_]+\.d)|"
     r"feq\.d|flt\.d|fle\.d|fsgnj[nx]?\.d|fmv\.d(?:\.x)?|fclass\.d)\b"
 )
+_RV32F_BODY_RE = re.compile(
+    r"^(?:(?:c\.)?f(?:lw|sw|ld|sd)(?:sp)?\b|"
+    r"f(?:add|sub|mul|div|sqrt|madd|msub|nmadd|nmsub|min|max|sgnj[nx]?|eq|lt|le|class|cvt|mv|neg|abs)\.[a-z0-9_.]+\b|"
+    r"f(?:rcsr|scsr|rrm|srm|rflags|sflags)\b|"
+    r"csr[rwcs]i?\s+[^#]*\b(?:fcsr|frm|fflags)\b)"
+)
 _FLASH_CTRL_RE = re.compile(r"\b0x40022(?:[0-9a-fA-F]*)?\b", re.IGNORECASE)
 _STACK_ALLOC_RE = re.compile(
     r"\b(?:c\.addi16sp|addi)\s+(?:sp\s*,\s*)+(-?(?:0x[0-9a-fA-F]+|\d+))\b"
 )
+_BRANCH_CALL_TARGET_RE = re.compile(
+    r"^(?:(?:c\.)?(?:j|jal|beqz|bnez)|call|tail|b(?:eq|ne|lt|ge|ltu|geu|lez|gez|ltz|gtz))\b.*\b(0x[0-9a-fA-F]+)\b"
+)
+_UNCOND_TERM_RE = re.compile(r"^(?:(?:c\.)?(?:j|jr)|ret|mret|tail|ebreak)\b")
+_AUIPC_RE = re.compile(r"^auipc\s+([a-z0-9]+)\s*,\s*(0x[0-9a-fA-F]+|-?\d+)\b")
+_JALR_OFF_RE = re.compile(
+    r"^(?:c\.)?(?:jalr|jr)\s+(?:([a-z0-9]+)\s*,\s*)?(-?(?:0x[0-9a-fA-F]+|\d+))\(([a-z0-9]+)\)"
+)
+_INDIRECT_CALL_RE = re.compile(r"^(?:c\.jalr\b|jalr\s+(?!zero\b))")
 
 
 def _parse_int_imm(raw: str) -> int:
     return int(raw, 0)
+
+
+def _walk_reachable_from(
+    start_addr: int,
+    insn_lines: list[tuple[int, str]],
+    addr_to_idx: dict[int, int],
+) -> tuple[list[tuple[int, str]], list[tuple[int, str]]]:
+    """Walk all statically reachable instructions from `start_addr` via branches & calls."""
+    visited: set[int] = set()
+    queue: list[int] = [start_addr]
+    reached: list[tuple[int, str]] = []
+    indirect_calls: list[tuple[int, str]] = []
+
+    while queue:
+        cur = queue.pop()
+        if cur in visited or cur not in addr_to_idx:
+            continue
+        idx = addr_to_idx[cur]
+        auipc_regs: dict[str, int] = {}
+        while idx < len(insn_lines):
+            addr, body = insn_lines[idx]
+            if addr in visited:
+                break
+            visited.add(addr)
+            reached.append((addr, body))
+
+            auipc_m = _AUIPC_RE.match(body)
+            if auipc_m:
+                auipc_regs[auipc_m.group(1)] = (
+                    addr + (_parse_int_imm(auipc_m.group(2)) << 12)
+                ) & 0xFFFF_FFFF
+                idx += 1
+                continue
+
+            jalr_m = _JALR_OFF_RE.match(body)
+            if jalr_m:
+                rd, off_s, rs1 = jalr_m.group(1), jalr_m.group(2), jalr_m.group(3)
+                if rs1 in auipc_regs:
+                    tgt = (auipc_regs[rs1] + _parse_int_imm(off_s)) & 0xFFFF_FFFF
+                    if tgt not in visited and tgt in addr_to_idx:
+                        queue.append(tgt)
+                    auipc_regs.clear()
+                    if body.startswith(("jr ", "c.jr ")) or rd == "zero":
+                        break
+                    idx += 1
+                    continue
+
+            if _INDIRECT_CALL_RE.match(body):
+                indirect_calls.append((addr, body))
+            tgt_m = _BRANCH_CALL_TARGET_RE.match(body)
+            if tgt_m:
+                tgt = int(tgt_m.group(1), 16)
+                if tgt not in visited and tgt in addr_to_idx:
+                    queue.append(tgt)
+            if _UNCOND_TERM_RE.match(body):
+                break
+            auipc_regs.clear()
+            idx += 1
+
+    return reached, indirect_calls
 
 
 def audit_disassembly(
@@ -71,11 +146,16 @@ def audit_disassembly(
     errors: list[str] = []
     cur_func = "<unknown>"
     funcs: dict[str, list[str]] = {}
+    func_first_addr: dict[str, int] = {}
     func_stack_bytes: dict[str, int] = {}
     insn_lines: list[tuple[int, str]] = []
     insn_by_addr: dict[int, str] = {}
+    addr_to_idx: dict[int, int] = {}
     prev_was_auipc_sp = False
     mret_addrs: list[int] = []
+    has_f32_arith = False
+    fsqrt_count = 0
+    fma_count = 0
 
     for line in disasm.splitlines():
         sym_m = re.match(r"^[0-9a-fA-F]+\s+<([^>]+)>:\s*$", line)
@@ -92,10 +172,19 @@ def audit_disassembly(
         if addr_m:
             addr = int(addr_m.group(1), 16)
             asm_body = addr_m.group(2).strip()
+            if cur_func not in func_first_addr:
+                func_first_addr[cur_func] = addr
+            addr_to_idx[addr] = len(insn_lines)
             insn_lines.append((addr, asm_body))
             insn_by_addr[addr] = asm_body
             if re.match(r"^mret\b", asm_body):
                 mret_addrs.append(addr)
+            if re.match(r"^(?:fadd|fmul)\.s\b", asm_body):
+                has_f32_arith = True
+            elif re.match(r"^fsqrt\.s\b", asm_body):
+                fsqrt_count += 1
+            elif re.match(r"^f(?:n)?m(?:add|sub)\.s\b", asm_body):
+                fma_count += 1
 
         if _F64_INSN_RE.search(line):
             errors.append(
@@ -200,6 +289,36 @@ def audit_disassembly(
                 "_k2foc_reset must canonicalize PC via lui+addi+jr to 0x0000_3xxx BEFORE any auipc"
             )
 
+    # Statically enforce zero RV32F floating-point instructions across the lean integer-only
+    # EXTI9_5 ISR trampoline + its entire reachable call graph (both unstripped and stripped ELFs).
+    exti_entries: list[int] = []
+    for sym in ("_k2foc_exti9_5_trampoline", "_k2foc_rust_exti9_5_isr"):
+        if sym in func_first_addr:
+            exti_entries.append(func_first_addr[sym])
+    if not exti_entries and vectors is not None and len(vectors) > 39:
+        vec39 = vectors[39]
+        if vec39 in addr_to_idx:
+            exti_entries.append(vec39)
+    for entry in exti_entries:
+        reached, indirect_calls = _walk_reachable_from(entry, insn_lines, addr_to_idx)
+        for addr, body in indirect_calls:
+            errors.append(
+                f"Forbidden indirect call inside lean integer EXTI9_5 ISR at 0x{addr:x}: {body}"
+            )
+        for addr, body in reached:
+            if _RV32F_BODY_RE.match(body):
+                errors.append(
+                    f"Forbidden RV32F instruction inside lean integer EXTI9_5 ISR at 0x{addr:x}: {body}"
+                )
+
+    # For full FOC binaries containing single-precision FP math, verify hardware fsqrt.s & fmadd/fmsub.s
+    # are actively emitted (catching accidental software-sqrt or FMA regressions).
+    if has_f32_arith:
+        if fsqrt_count == 0:
+            errors.append("Expected hardware fsqrt.s instruction in RV32IMAFC FOC binary (found 0)")
+        if fma_count == 0:
+            errors.append("Expected hardware fmadd.s/fmsub.s instruction in RV32IMAFC FOC binary (found 0)")
+
     return errors
 
 
@@ -214,7 +333,9 @@ def verify_pair(elf_path: Path, bin_path: Path, expected_tag: str) -> int:
 
     hdr = run(["readelf", "-h", str(elf_path)])
     secs_raw = run(["readelf", "-SW", str(elf_path)])
-    disasm_raw = run(["llvm-objdump", "-d", "--no-show-raw-insn", str(elf_path)])
+    disasm_raw = run(
+        ["llvm-objdump", "-d", "--mattr=+m,+a,+f,+c", "--no-show-raw-insn", str(elf_path)]
+    )
 
     if not re.search(r"Class:\s+ELF32\b", hdr):
         errors.append("Expected ELF32 binary")
