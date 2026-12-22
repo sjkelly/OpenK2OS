@@ -146,6 +146,8 @@ fn mcu0_dfu_boot_clocks_identify_stepgen_trsync_zalign_fancheck_tmcuart_adc_and_
     let boot_frames = host.pump_frames(&mut mcu, 60_000, 10);
     assert_eq!(mcu.soc.scb_vtor, 0x0800_3000, "VTOR relocated to 0x08003000");
     assert!(mcu.soc.pll_120mhz_locked(), "120 MHz HXTAL/2*30 PLL locked");
+    assert!(mcu.soc.apb2_120mhz_and_adc_10mhz(), "APB2 = 120 MHz, APB1 = 60 MHz, ADCCLK = 10.0 MHz");
+    assert!(mcu.soc.irc8m_and_pmu_gated_off(), "IRC8M oscillator & PMU APB1 clock gated off post-PLL");
     assert!(mcu.soc.pmu_high_drive_active(), "GD32F303 PMU High-Drive engaged");
     assert!(mcu.soc.swj_jtag_disabled_swd_enabled(), "AFIO SWJ_CFG = 0b010");
     assert!(mcu.soc.dwt_cyccnt_active(), "CoreDebug TRCENA + DWT CYCCNT active");
@@ -191,7 +193,7 @@ fn mcu0_dfu_boot_clocks_identify_stepgen_trsync_zalign_fancheck_tmcuart_adc_and_
         "emulated mcu0 identify zlib must match MAIN_IDENTIFY_ZLIB byte-for-byte"
     );
 
-    // 5. Verify `get_config` (move_count == 3360) and `query_gpio_status` (reads OCTL)!
+    // 5. Verify `get_config` (move_count == 4096) and `query_gpio_status` (reads OCTL)!
     host.send_msg(&mut mcu, &MsgBuilder::new(cmd::GET_CONFIG));
     let frames = host.pump_frames(&mut mcu, 25_000, 10);
     let (f, mut pos) = KlipperHostSession::find_resp(&frames, resp::CONFIG).expect("config resp");
@@ -200,7 +202,19 @@ fn mcu0_dfu_boot_clocks_identify_stepgen_trsync_zalign_fancheck_tmcuart_adc_and_
     let is_shutdown = vlq_decode_u8(f, &mut pos).unwrap();
     let move_count = vlq_decode_u16(f, &mut pos).unwrap();
     assert_eq!(is_shutdown, 0);
-    assert_eq!(move_count, 3360);
+    assert_eq!(move_count, 4096);
+    assert!(
+        mcu.soc.dma0_rx_bytes > 0 && mcu.soc.dma0_tx_bytes > 0,
+        "USART2 host link must use DMA0_CH5 RX and DMA0_CH6 TX"
+    );
+    assert_eq!(
+        mcu.soc.usart2_rxne_irqs, 0,
+        "DMA0_CH5 must eliminate per-byte USART2 RXNE interrupts"
+    );
+    assert!(
+        mcu.soc.usart2_idle_irqs > 0 && mcu.soc.dma0_ch6_irqs > 0,
+        "USART2 IDLEF & DMA0_CH6 TX complete IRQs must drive host framing"
+    );
 
     let mut gq = MsgBuilder::new(cmd::QUERY_GPIO_STATUS);
     gq.push_u8(0);
@@ -535,6 +549,13 @@ fn noz0_dfu_boot_32k_sram_prtouch_cs1237_lis2dw_transparent_usart3_and_hardfault
     let mut host = KlipperHostSession::new();
     let boot_frames = host.pump_frames(&mut mcu, 60_000, 10);
     assert!(mcu.soc.pll_120mhz_locked());
+    assert!(mcu.soc.apb2_120mhz_and_adc_10mhz());
+    assert!(mcu.soc.irc8m_and_pmu_gated_off());
+    assert_eq!(
+        mcu.soc.rcu_apb2en & (1 << 5),
+        0,
+        "48-pin GD32F303CBT6 noz0 must keep unused GPIOD clock gated off"
+    );
     assert!(mcu.soc.pmu_high_drive_active());
     assert!(mcu.soc.swj_jtag_disabled_swd_enabled());
     assert!(mcu.soc.dwt_cyccnt_active());
@@ -573,14 +594,14 @@ fn noz0_dfu_boot_32k_sram_prtouch_cs1237_lis2dw_transparent_usart3_and_hardfault
     }
     assert_eq!(dict_zlib.as_slice(), NOZZLE_IDENTIFY_ZLIB);
 
-    // Verify `move_count == 1408`
+    // Verify `move_count == 1792`
     host.send_msg(&mut mcu, &MsgBuilder::new(cmd::GET_CONFIG));
     let frames = host.pump_frames(&mut mcu, 25_000, 10);
     let (f, mut pos) = KlipperHostSession::find_resp(&frames, resp::CONFIG).expect("config");
     let _ = vlq_decode_u8(f, &mut pos).unwrap();
     let _ = vlq_decode_u32(f, &mut pos).unwrap();
     let _ = vlq_decode_u8(f, &mut pos).unwrap();
-    assert_eq!(vlq_decode_u16(f, &mut pos).unwrap(), 1408);
+    assert_eq!(vlq_decode_u16(f, &mut pos).unwrap(), 1792);
 
     // 4. Configure `nozzle_mcu` peripherals:
     //    oid 0: hotend heater PB8 (value=1, default=0)
@@ -649,6 +670,11 @@ fn noz0_dfu_boot_32k_sram_prtouch_cs1237_lis2dw_transparent_usart3_and_hardfault
     assert_eq!(vlq_decode_u8(f, &mut pos).unwrap(), 1);
     let rdata = vlq_decode_bytes(f, &mut pos).unwrap();
     assert_eq!(rdata, &[0xFF, 0x44], "LIS2DW WHO_AM_I must be 0x44");
+    assert!(
+        mcu.soc.spi0_transfers >= 2,
+        "PA5/PA6/PA7 SPI must auto-promote to hardware SPI0 peripheral (transfers={})",
+        mcu.soc.spi0_transfers
+    );
 
     // 6. Verify `transparent_send` over real GD32F303 `USART3` (`PB10/PB11`)!
     //    Send RS485 `022` version probe (`0xF7 0x85 0x03 0x00 0x0F ...`) and inject reply!
@@ -670,6 +696,10 @@ fn noz0_dfu_boot_32k_sram_prtouch_cs1237_lis2dw_transparent_usart3_and_hardfault
         .expect("transparent_response");
     assert_eq!(vlq_decode_u8(f, &mut pos).unwrap(), 3);
     assert_eq!(vlq_decode_bytes(f, &mut pos).unwrap(), &rx_022);
+    assert!(
+        mcu.soc.usart3_irqs > 0,
+        "noz0 transparent bridge must run interrupt-driven via USART3 IRQ 39"
+    );
 
     // 7. Verify `prtouch_pres` CS1237 config write/readback + `lmt_dead` + `PA15` LOW trigger!
     let mut cs_samples = vec![10_000i32; 72];
@@ -891,10 +921,13 @@ fn mcu0_enter_boot_klipper_warm_reflash_and_iwdg_watchdog_dfu_recovery() {
         "RCU_RSTSCK must record SWRSTF (0x1000_0000) after warm Klipper reset, got 0x{rstsck:08x}"
     );
 
-    // 2. Simulate CPU hang (disable IRQs / skip watchdog feeds for > 500 ms) -> real IWDG auto-reset into bootloader!
+    // 2. Simulate CPU hang (disable timer wakeups / skip watchdog feeds for > 500 ms) -> real IWDG auto-reset into bootloader!
     assert!(mcu.soc.iwdg_armed, "500 ms hardware IWDG must be armed");
     mcu.cpu.in_wfi = true;
     mcu.cpu.primask = 1; // Stuck with IRQs masked so main loop cannot feed IWDG
+    mcu.soc.systick_ctrl &= !2;
+    mcu.soc.systick_pending = false;
+    mcu.soc.timer1_dmainten = 0;
     let out = mcu.run_steps(650, 100_000).expect("IWDG timeout step");
     assert_eq!(out, StepOutcome::SystemReset);
     assert!(mcu.soc.iwdg_reset_triggered, "IWDG must fire after 500 ms without feed");
@@ -1286,4 +1319,121 @@ fn dual_arm_cross_board_prtouch_pa15_to_pc7_hardware_stop_simulation() {
         .expect("noz0 must return delta-zip prtouch_pres trace");
     assert_eq!(vlq_decode_u8(pf, &mut ppos).unwrap(), 0);
     assert_ne!(vlq_decode_u8(pf, &mut ppos).unwrap(), 0, "tri_chxs must be non-zero");
+    assert!(
+        noz.soc.exti_irqs > 0 && main.soc.exti_irqs > 0,
+        "both noz0 CS1237 DRDY (PB14) and mcu0 PRTouch swap (PC7) must fire hardware EXTI IRQs"
+    );
+}
+
+#[test]
+fn mcu0_optimized_unstep_500ns_timer1_and_high_rpm_exti_tachometer() {
+    let bin = load_k2mcu_bin(McuTarget::Mcu0).expect("load k2mcu-main-gd32f303xe.bin");
+    let mut mcu = VirtualGd32Mcu::new(McuTarget::Mcu0, McuRunMode::Bootloader);
+    mcu.boot_app_bin(&bin).expect("boot mcu0");
+    let mut host = KlipperHostSession::new();
+    let _ = host.pump_frames(&mut mcu, 60_000, 10);
+
+    // Configure 2 CoreXY steppers with `step_pulse_ticks = 60` (`500 ns`, activates `SF_OPT_UNSTEP`
+    // single-ISR stepping + `120 MHz TIMER1` hardware compare!) and 1 EXTI pulse counter on `PA12` (`IRQ 40`).
+    let mut alloc = MsgBuilder::new(cmd::ALLOCATE_OIDS);
+    alloc.push_u8(4);
+    host.send_msg(&mut mcu, &alloc);
+
+    for (oid, step_pin, dir_pin) in [(0u8, PB8, PB7), (1u8, PB10, PB9)] {
+        let mut cs = MsgBuilder::new(cmd::CONFIG_STEPPER);
+        cs.push_u8(oid);
+        cs.push_u8(step_pin);
+        cs.push_u8(dir_pin);
+        cs.push_i32(1);
+        cs.push_u32(60); // 500 ns -> single-ISR SF_OPT_UNSTEP!
+        host.send_msg(&mut mcu, &cs);
+    }
+
+    let mut cpc = MsgBuilder::new(cmd::CONFIG_COUNTER);
+    cpc.push_u8(2);
+    cpc.push_u8(PA12);
+    cpc.push_u8(1);
+    host.send_msg(&mut mcu, &cpc);
+
+    let mut fin = MsgBuilder::new(cmd::FINALIZE_CONFIG);
+    fin.push_u32(0x5000_0500);
+    host.send_msg(&mut mcu, &fin);
+    host.pump_frames(&mut mcu, 90_000, 10);
+
+    // 1. 64 kHz (`800 mm/s` @ 80 steps/mm = 1,875 ticks/step) simultaneous CoreXY burst (50 steps each)!
+    //    Verify `TIMER1` hardware compare fires and `SF_OPT_UNSTEP` halves timer ISRs vs 2-ISR mode!
+    let t1_before = mcu.soc.timer1_irqs;
+    let x0 = mcu.soc.gpio_total_edges(PB8);
+    let y0 = mcu.soc.gpio_total_edges(PB10);
+    let base_clk = mcu.soc.dwt_cyccnt.wrapping_add(250_000);
+    for oid in [0u8, 1u8] {
+        let mut rsc = MsgBuilder::new(cmd::RESET_STEP_CLOCK);
+        rsc.push_u8(oid);
+        rsc.push_u32(base_clk);
+        host.send_msg(&mut mcu, &rsc);
+        let mut sd = MsgBuilder::new(cmd::SET_NEXT_STEP_DIR);
+        sd.push_u8(oid);
+        sd.push_u8(1);
+        host.send_msg(&mut mcu, &sd);
+        let mut qs = MsgBuilder::new(cmd::QUEUE_STEP);
+        qs.push_u8(oid);
+        qs.push_u32(1_875); // 64 kHz!
+        qs.push_u16(50);
+        qs.push_i16(0);
+        host.send_msg(&mut mcu, &qs);
+    }
+    let frames = host.pump_frames(&mut mcu, 260_000, 4);
+    assert!(
+        KlipperHostSession::find_resp(&frames, resp::SHUTDOWN).is_none(),
+        "64 kHz simultaneous CoreXY burst with 500 ns SF_OPT_UNSTEP must not fault: {frames:02x?}"
+    );
+    assert_eq!(mcu.soc.gpio_total_edges(PB8) - x0, 100, "50 pulses = 100 edges on PB8");
+    assert_eq!(mcu.soc.gpio_total_edges(PB10) - y0, 100, "50 pulses = 100 edges on PB10");
+    let t1_irqs = mcu.soc.timer1_irqs - t1_before;
+    assert!(
+        t1_irqs >= 40 && t1_irqs <= 75,
+        "SF_OPT_UNSTEP must service 50 simultaneous 64 kHz steps in ~50 TIMER1 IRQs (got {t1_irqs})"
+    );
+
+    // 2. High-RPM (`16,000 RPM` = `533.3 Hz` tach square wave -> 1,066.7 edges/s, far above old
+    //    333 Hz Nyquist limit of 1.5 ms polling!) hardware EXTI12 pulse counter test on `PA12`!
+    mcu.soc.fan_tachs.push(VirtualFanTach {
+        pin: PA12,
+        half_period_ticks: 112_500, // 120 MHz / (2 * 112,500) = 533.33 Hz = 16,000 RPM!
+    });
+    let exti_before = mcu.soc.exti_irqs;
+    let qclk = mcu.soc.dwt_cyccnt.wrapping_add(50_000);
+    let mut qc = MsgBuilder::new(cmd::QUERY_COUNTER);
+    qc.push_u8(2);
+    qc.push_u32(qclk);
+    qc.push_u32(180_000); // poll_ticks = 1.5 ms (would alias badly without EXTI!)
+    qc.push_u32(1_200_000); // sample_ticks = 10 ms (~10.67 edges per 10 ms!)
+    host.send_msg(&mut mcu, &qc);
+
+    let mut counts = Vec::new();
+    for _ in 0..30 {
+        let frames = host.pump_frames(&mut mcu, 60_000, 10);
+        if let Some((f, mut pos)) = KlipperHostSession::find_resp(&frames, resp::COUNTER_STATE) {
+            let _oid = vlq_decode_u8(f, &mut pos).unwrap();
+            let _clk = vlq_decode_u32(f, &mut pos).unwrap();
+            let cnt = vlq_decode_u32(f, &mut pos).unwrap();
+            counts.push(cnt);
+            if counts.len() >= 2 {
+                break;
+            }
+        }
+    }
+    assert!(
+        counts.len() >= 2,
+        "must receive >= 2 counter_state reports from EXTI12 tachometer (got {counts:?})"
+    );
+    let delta = counts[1].wrapping_sub(counts[0]);
+    assert!(
+        (9..=12).contains(&delta),
+        "16,000 RPM (533 Hz = 10.67 edges / 10 ms) EXTI12 counter must have zero aliasing (got delta={delta})"
+    );
+    assert!(
+        mcu.soc.exti_irqs > exti_before,
+        "PA12 tachometer must be counted in hardware EXTI15_10 ISR"
+    );
 }

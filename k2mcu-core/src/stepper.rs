@@ -110,13 +110,21 @@ impl<const CAP: usize> Default for MovePool<CAP> {
     }
 }
 
-/// Per-stepper state flags matching upstream Klipper `src/stepper.c`.
-const SF_LAST_DIR: u8 = 1 << 0;
+/// Per-stepper state flags (cached GPIO levels eliminate `OCTL` reads & `BASEPRI` toggling in ISR).
+const SF_CUR_DIR: u8 = 1 << 0;
 const SF_NEXT_DIR: u8 = 1 << 1;
 const SF_INVERT_STEP: u8 = 1 << 2;
 const SF_NEED_RESET: u8 = 1 << 3;
 const SF_SINGLE_SCHED: u8 = 1 << 4;
-const SF_HAVE_ADD: u8 = 1 << 5;
+/// Single-ISR optimized unstep (`STEPPER_OPTIMIZED_UNSTEP`): asserts active edge, overlaps next-step
+/// arithmetic with the short pulse (`<= 80` ticks = `667 ns`), then de-asserts in the same ISR!
+const SF_OPT_UNSTEP: u8 = 1 << 5;
+const SF_STEP_HIGH: u8 = 1 << 6;
+
+/// Maximum pulse width (`80` ticks = `667 ns` at `120 MHz`) eligible for single-ISR optimized unstep.
+/// Covers `step_pulse_duration: 0.0000005` (`60` ticks = `500 ns`, `6x` above `k2foc`/`mot2` 83 ns filter)
+/// while keeping legacy `2.0 us` (`240` ticks) pulses on 2-ISR scheduled unstep.
+pub const OPT_UNSTEP_MAX_TICKS: u32 = 80;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Stepper {
@@ -130,7 +138,7 @@ pub struct Stepper {
     pub step_pulse_ticks: u32,
     pub interval: u32,
     pub add: i16,
-    /// Remaining half-step edges (`2 * steps`) in normal mode, or remaining edges (`steps`) in `both_edge` mode.
+    /// Remaining half-step edges (`2 * steps`) in 2-ISR mode, or remaining steps in `both_edge`/`opt_unstep`.
     pub count: u32,
     pub next_step_time: u32,
     /// Instantaneous signed step position (`+1` when `dir=1`, `-1` when `dir=0`).
@@ -160,6 +168,11 @@ impl Stepper {
         }
     }
 
+    #[inline(always)]
+    pub const fn cur_dir(&self) -> bool {
+        (self.flags & SF_CUR_DIR) != 0
+    }
+
     pub fn configure<H: McuHardware>(
         &mut self,
         hw: &mut H,
@@ -175,10 +188,12 @@ impl Stepper {
         self.step_pulse_ticks = step_pulse_ticks;
         let inv = invert_step > 0;
         if inv {
-            self.flags |= SF_INVERT_STEP;
+            self.flags |= SF_INVERT_STEP | SF_STEP_HIGH;
         }
         if step_pulse_ticks == 0 && invert_step < 0 {
             self.flags |= SF_SINGLE_SCHED;
+        } else if step_pulse_ticks > 0 && step_pulse_ticks <= OPT_UNSTEP_MAX_TICKS {
+            self.flags |= SF_OPT_UNSTEP;
         }
         hw.gpio_config_output(step_pin, inv);
         hw.gpio_config_output(dir_pin, false);
@@ -219,11 +234,6 @@ impl Stepper {
         let idx = pool.alloc().ok_or(ShutdownReason::MoveQueueOverflow)?;
         let next_dir = (self.flags & SF_NEXT_DIR) != 0;
         let mflags = if next_dir { MF_DIR } else { 0 };
-        if next_dir {
-            self.flags |= SF_LAST_DIR;
-        } else {
-            self.flags &= !SF_LAST_DIR;
-        }
         {
             let node = pool.get_mut(idx);
             node.interval = interval;
@@ -265,18 +275,22 @@ impl Stepper {
         }
         pool.free(idx);
 
-        hw.gpio_write(self.dir_pin, (node.flags & MF_DIR) != 0);
+        let new_dir = (node.flags & MF_DIR) != 0;
+        let cur_dir = (self.flags & SF_CUR_DIR) != 0;
+        if new_dir != cur_dir {
+            if new_dir {
+                self.flags |= SF_CUR_DIR;
+            } else {
+                self.flags &= !SF_CUR_DIR;
+            }
+            hw.gpio_write(self.dir_pin, new_dir);
+        }
 
         self.interval = node.interval;
         self.add = node.add;
-        if node.add != 0 {
-            self.flags |= SF_HAVE_ADD;
-        } else {
-            self.flags &= !SF_HAVE_ADD;
-        }
         self.next_step_time = self.next_step_time.wrapping_add(node.interval);
         self.waketime = self.next_step_time;
-        if (self.flags & SF_SINGLE_SCHED) != 0 {
+        if (self.flags & (SF_SINGLE_SCHED | SF_OPT_UNSTEP)) != 0 {
             self.count = node.count as u32;
         } else {
             self.count = (node.count as u32) * 2;
@@ -286,6 +300,7 @@ impl Stepper {
     }
 
     /// Execute one scheduled stepper timer wakeup. Returns `Err(StepperTooFarInPast)` on overrun.
+    #[inline]
     pub fn on_timer<H: McuHardware, const CAP: usize>(
         &mut self,
         hw: &mut H,
@@ -296,15 +311,57 @@ impl Stepper {
             return Ok(());
         }
 
-        let dir_fwd = hw.gpio_read_output(self.dir_pin);
-        if (self.flags & SF_SINGLE_SCHED) != 0 {
-            // `both_edge` mode: every edge is one full step.
-            hw.gpio_toggle(self.step_pin);
-            if dir_fwd {
-                self.position = self.position.wrapping_add(1);
-            } else {
-                self.position = self.position.wrapping_sub(1);
+        let dir_fwd = (self.flags & SF_CUR_DIR) != 0;
+
+        // Fast path A: Single-ISR optimized unstep (`0 < step_pulse_ticks <= 80`, e.g. 500 ns).
+        // Overlaps next-step math with the active pulse width and halves stepper IRQ rate!
+        if (self.flags & SF_OPT_UNSTEP) != 0 {
+            let active_high = (self.flags & SF_INVERT_STEP) == 0;
+            hw.gpio_write(self.step_pin, active_high);
+            let pulse_end = hw.clock_ticks().wrapping_add(self.step_pulse_ticks);
+            self.position = self.position.wrapping_add(if dir_fwd { 1 } else { -1 });
+            self.count -= 1;
+
+            if self.count != 0 {
+                self.interval = self.interval.wrapping_add(self.add as i32 as u32);
+                self.next_step_time = self.next_step_time.wrapping_add(self.interval);
+                hw.wait_until(pulse_end);
+                hw.gpio_write(self.step_pin, !active_high);
+                let min_next = hw.clock_ticks().wrapping_add(self.step_pulse_ticks);
+                self.waketime = if time_is_before(self.next_step_time, min_next) {
+                    min_next
+                } else {
+                    self.next_step_time
+                };
+                return Ok(());
             }
+
+            // End of move: always de-assert STEP BEFORE load_next() can change DIR!
+            hw.wait_until(pulse_end);
+            hw.gpio_write(self.step_pin, !active_high);
+            if !self.load_next(hw, pool) {
+                return Ok(());
+            }
+            let min_next = hw.clock_ticks().wrapping_add(self.step_pulse_ticks);
+            let diff = self.waketime.wrapping_sub(min_next) as i32;
+            if diff < 0 {
+                if diff < STEPPER_TOO_FAR_IN_PAST {
+                    self.timer_active = false;
+                    return Err(ShutdownReason::StepperTooFarInPast);
+                }
+                self.waketime = min_next;
+            }
+            return Ok(());
+        }
+
+        // Lockless direct BOP/BC toggle using cached `SF_STEP_HIGH` (zero OCTL read, zero BASEPRI!).
+        let next_high = (self.flags & SF_STEP_HIGH) == 0;
+        self.flags ^= SF_STEP_HIGH;
+        hw.gpio_write(self.step_pin, next_high);
+
+        // Fast path B: `both_edge` mode: every edge is one full step.
+        if (self.flags & SF_SINGLE_SCHED) != 0 {
+            self.position = self.position.wrapping_add(if dir_fwd { 1 } else { -1 });
             self.count -= 1;
             let loaded_next = if self.count == 0 {
                 if !self.load_next(hw, pool) {
@@ -331,17 +388,13 @@ impl Stepper {
             return Ok(());
         }
 
-        // Standard 2-edge pulse mode: odd `count` after decrement = active edge, even = unstep edge.
-        hw.gpio_toggle(self.step_pin);
+        // Standard 2-edge pulse mode (`step_pulse_ticks > 80`, e.g. 2.0 us):
+        // odd `count` after decrement = active edge, even = unstep edge.
         self.count -= 1;
         let min_next = hw.clock_ticks().wrapping_add(self.step_pulse_ticks);
         if (self.count & 1) == 1 {
             // Active step edge just emitted — count step and schedule unstep edge.
-            if dir_fwd {
-                self.position = self.position.wrapping_add(1);
-            } else {
-                self.position = self.position.wrapping_sub(1);
-            }
+            self.position = self.position.wrapping_add(if dir_fwd { 1 } else { -1 });
             self.waketime = min_next;
             return Ok(());
         }
@@ -388,9 +441,14 @@ impl Stepper {
         }
         self.tail = MOVE_NULL;
         self.flags |= SF_NEED_RESET;
-        // Return step pin to inactive level in 2-edge mode.
+        // Return step pin to inactive level in 2-edge / opt-unstep mode.
         if (self.flags & SF_SINGLE_SCHED) == 0 {
             let inv = (self.flags & SF_INVERT_STEP) != 0;
+            if inv {
+                self.flags |= SF_STEP_HIGH;
+            } else {
+                self.flags &= !SF_STEP_HIGH;
+            }
             hw.gpio_write(self.step_pin, inv);
         }
     }

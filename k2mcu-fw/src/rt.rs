@@ -1,11 +1,14 @@
 //! Cortex-M4 startup runtime, `+0x200` Creality bootloader header, bootloader-handoff
-//! interrupt cleanup, `120 MHz` GD32F303 PLL + PMU High-Drive init, and heater-safe fault traps.
+//! interrupt cleanup, `120 MHz` GD32F303 PLL (`APB2 = 120 MHz`, `ADCCLK = APB2/12 = 10 MHz`,
+//! `CK_TIMER1 = 120 MHz`, `IRC8M` gated off) + PMU High-Drive init, and heater-safe fault traps.
 
 use crate::pac::{
-    gpio_force_output, rd32, wr32, wr8, AFIO_PCF0, COREDEBUG_DEMCR, DWT_CTRL, DWT_CYCCNT,
-    IWDG_CTL, IWDG_PSC, IWDG_RLD, IWDG_STAT, NVIC_ICER, NVIC_ICPR, NVIC_IP, NVIC_ISER, PMU_CS,
-    PMU_CTL, RCU_APB1EN, RCU_APB2EN, RCU_CFG0, RCU_CTL, RCU_RSTSCK, SCB_AIRCR, SCB_CFSR, SCB_ICSR,
-    SCB_SHPR, SCB_VTOR, SYSTICK_CTRL, SYSTICK_LOAD, SYSTICK_VAL, USART2_IRQN,
+    gpio_force_output, rd32, wr32, wr8, AFIO_PCF0, COREDEBUG_DEMCR, DMA0_CH5_IRQN, DMA0_CH6_IRQN,
+    DWT_CTRL, DWT_CYCCNT, EXTI15_10_IRQN, EXTI9_5_IRQN, IWDG_CTL, IWDG_PSC, IWDG_RLD, IWDG_STAT,
+    NVIC_ICER, NVIC_ICPR, NVIC_IP, NVIC_ISER, PMU_CS, PMU_CTL, RCU_APB1EN, RCU_APB2EN, RCU_CFG0,
+    RCU_CTL, RCU_RSTSCK, SCB_AIRCR, SCB_CFSR, SCB_ICSR, SCB_SHPR, SCB_VTOR, SYSTICK_CTRL,
+    SYSTICK_LOAD, SYSTICK_VAL, TIMER1_CAR, TIMER1_CNT, TIMER1_CTL0, TIMER1_DMAINTEN, TIMER1_INTF,
+    TIMER1_IRQN, TIMER1_PSC, TIMER1_SWEVG, TIMER_CTL0_CEN, TIMER_SWEVG_UPG, USART2_IRQN,
 };
 use k2mcu_core::BoardProfile;
 
@@ -60,17 +63,29 @@ pub struct VectorTable {
 }
 
 impl VectorTable {
+    #[allow(clippy::too_many_arguments)]
     pub const fn new(
         initial_sp: u32,
         reset: unsafe extern "C" fn(),
-        systick: unsafe extern "C" fn(),
+        timer_isr: unsafe extern "C" fn(),
+        dma0_ch5: unsafe extern "C" fn(),
+        dma0_ch6: unsafe extern "C" fn(),
+        exti9_5: unsafe extern "C" fn(),
         usart2: unsafe extern "C" fn(),
+        usart3: unsafe extern "C" fn(),
+        exti15_10: unsafe extern "C" fn(),
         fault: unsafe extern "C" fn(),
     ) -> Self {
         let mut v = [fault; 63];
         v[0] = reset; // Exception 1: Reset_Handler
-        v[14] = systick; // Exception 15: SysTick_Handler
-        v[53] = usart2; // Exception 54: IRQ 38 = USART2_IRQHandler
+        v[14] = timer_isr; // Exception 15: SysTick_Handler (long-sleep timer > 250 us)
+        v[31] = dma0_ch5; // Exception 32: IRQ 16 = DMA0_Channel5 (USART2 RX HTF/FTF)
+        v[32] = dma0_ch6; // Exception 33: IRQ 17 = DMA0_Channel6 (USART2 TX TC)
+        v[38] = exti9_5; // Exception 39: IRQ 23 = EXTI9_5 (PC6 tach / PC7 PRTouch)
+        v[43] = timer_isr; // Exception 44: IRQ 28 = TIMER1 (120 MHz CH0CV stepper compare)
+        v[53] = usart2; // Exception 54: IRQ 38 = USART2_IRQHandler (IDLE frame wakeup)
+        v[54] = usart3; // Exception 55: IRQ 39 = USART3_IRQHandler (`fault` on mcu0, aux RS485 on noz0)
+        v[55] = exti15_10; // Exception 56: IRQ 40 = EXTI15_10 (PA12/PC13 tach / PB14 CS1237 DRDY)
         Self {
             initial_sp,
             vectors: v,
@@ -104,8 +119,8 @@ pub fn restore_irqs(primask: u32) {
     }
 }
 
-/// Mask `SysTick` (priority `0x20`) and lower-priority interrupts via Cortex-M4 `BASEPRI`,
-/// keeping `USART2_IRQHandler` (priority `0x00`) 100% unmasked so host RX never overruns!
+/// Mask `TIMER1`/`SysTick` (priority `0x20`) and `USART3` (`0x30`) via Cortex-M4 `BASEPRI`,
+/// keeping `USART2`/`DMA0` (`0x00`) and `EXTI` (`0x10`) 100% unmasked!
 #[inline(always)]
 pub fn mask_timer_irqs() -> u32 {
     #[cfg(all(target_arch = "arm", target_os = "none"))]
@@ -190,16 +205,23 @@ pub unsafe fn fault_cutoff_and_reset(profile: BoardProfile) -> ! {
     fault_cutoff_and_reset_tagged(profile, RESET_TAG_FAULT)
 }
 
-/// Perform full GD32F303 bare-metal reset initialization matching stock `armcm_main`:
+#[inline(always)]
+unsafe fn nvic_enable_irq(irqn: usize, prio: u8) {
+    wr8(NVIC_IP + irqn, prio);
+    wr32(NVIC_ISER + (irqn / 32) * 4, 1u32 << (irqn % 32));
+}
+
+/// Perform full GD32F303 bare-metal reset initialization:
 /// 1. Bootloader handoff interrupt cleanup (disable/clear NVIC, SysTick, SCB pending bits, set VTOR).
 /// 2. Copy `.data` and zero `.bss`.
 /// 3. Apply `INITIAL_PINS` immediately (before clocks/IWDG/UART) so heaters are forced OFF within µs.
 /// 4. Step down bootloader clocks via `IRC8M`, bring up `8 MHz HXTAL / 2 * 30 = 120 MHz` PLL +
-///    GD32F303 `PMU` High-Drive (`LDOVS=11`, `HDEN`/`HDRF`, `HDS`/`HDSRF`), `APB1=60 MHz`,
-///    `APB2=60 MHz`, `ADCCLK=10 MHz`.
+///    GD32F303 `PMU` High-Drive (`LDOVS=11`, `HDEN`/`HDRF`, `HDS`/`HDSRF`), `APB1 = 60 MHz`,
+///    **`APB2 = 120 MHz`** (Datasheet Table 4-3 max!), **`ADCCLK = APB2 / 12 = 10.0 MHz`**,
+///    and gate off `IRC8M` + `PMU` APB1 clock + unused `GPIOD` on 48-pin `noz0`.
 /// 5. Configure `AFIO_PCF0.SWJ_CFG = 0b010` (free `PA15`/`PB3`/`PB4`, keep SWD active).
-/// 6. Enable `CoreDebug->DEMCR.TRCENA` + `DWT->CYCCNT` (`120 MHz` master clock).
-/// 7. Set NVIC priorities (`USART2 = 0x00`, `SysTick = 0x20`) and enable `USART2_IRQn`.
+/// 6. Enable `CoreDebug->DEMCR.TRCENA` + `DWT->CYCCNT` (`120 MHz`) + free-running `TIMER1` (`120 MHz`).
+/// 7. Set NVIC priorities (`USART2/DMA0 = 0x00`, `EXTI = 0x10`, `TIMER1/SysTick = 0x20`).
 /// 8. Arm `500 ms` `IWDG` (`PR=1 /8 = 5 kHz`, `RLR=2500`).
 pub unsafe fn gd32f303_boot_init(profile: BoardProfile) {
     let _ = disable_irqs();
@@ -265,8 +287,12 @@ pub unsafe fn gd32f303_boot_init(profile: BoardProfile) {
     core::ptr::write_volatile(diag_mut.add(2), prev_cfsr);
     core::ptr::write_volatile(diag_mut.add(3), prev_ipsr);
 
-    // 3. Enable AFIO + GPIOA..D clocks, free JTAG pins while keeping SWD active, apply INITIAL_PINS.
-    wr32(RCU_APB2EN, rd32(RCU_APB2EN) | 0x0000_003D); // AFEN | PAEN | PBEN | PCEN | PDEN
+    // 3. Enable AFIO + bonded GPIO clocks (gate GPIOD off on 48-pin `noz0`), free JTAG, apply INITIAL_PINS.
+    let gpio_en_mask = match profile {
+        BoardProfile::MainGd32f303xe => 0x0000_003D, // AFEN | PAEN | PBEN | PCEN | PDEN
+        BoardProfile::NozzleGd32f303xb => 0x0000_001D, // AFEN | PAEN | PBEN | PCEN (48-pin)
+    };
+    wr32(RCU_APB2EN, rd32(RCU_APB2EN) | gpio_en_mask);
     let pcf0 = rd32(AFIO_PCF0) & !0x0700_0000;
     wr32(AFIO_PCF0, pcf0 | 0x0200_0000); // SWJ_CFG = 0b010 (JTAG off, SWD on)
     for p in profile.initial_pins() {
@@ -299,13 +325,15 @@ pub unsafe fn gd32f303_boot_init(profile: BoardProfile) {
     wr32(PMU_CTL, rd32(PMU_CTL) | 0x0000_C000);
 
     // Configure PLL: HXTAL / 2 (PREDV0=1) * 30 (PLLMF=0b11101 -> bit27 | 0x0034_0000),
-    // AHB=/1, APB1=/2 (0x400), APB2=/2 (0x2000), ADCCLK=APB2/6 (0x8000).
+    // AHB = /1 (120 MHz), APB1 = /2 (60 MHz, CK_TIMERx = 120 MHz),
+    // APB2 = /1 (120 MHz — GD32F303 Table 4-3 max, 2x faster GPIO/SPI0/EXTI!),
+    // ADCCLK = APB2 / 12 (ADCPSC[2:0] = 0b101 -> bit28 | bit14 = 0x1000_4000 -> 10.0 MHz exact!).
     let pll_cfg = (1 << 16) // PLLSEL = HXTAL
         | (1 << 17)         // PREDV0 = /2 -> 4 MHz
         | 0x0834_0000       // PLLMF = x30 -> 120 MHz
         | 0x0000_0400       // APB1 = HCLK / 2 = 60 MHz
-        | 0x0000_2000       // APB2 = HCLK / 2 = 60 MHz
-        | 0x0000_8000;      // ADCPSC = APB2 / 6 = 10 MHz
+        | 0x0000_0000       // APB2 = HCLK / 1 = 120 MHz
+        | 0x1000_4000;      // ADCPSC = APB2 / 12 = 10.0 MHz
     wr32(RCU_CFG0, pll_cfg);
 
     // Start PLL & wait PLLSTB.
@@ -322,15 +350,36 @@ pub unsafe fn gd32f303_boot_init(profile: BoardProfile) {
     wr32(RCU_CFG0, (rd32(RCU_CFG0) & !0x03) | 0x02);
     while (rd32(RCU_CFG0) & 0x0C) != 0x08 {}
 
-    // 5. Enable CoreDebug TRCENA and DWT->CYCCNT (`120 MHz` master timer).
+    // Gate off unused IRC8M oscillator and PMU APB1 interface clock now that PLL + HD are locked.
+    wr32(RCU_CTL, rd32(RCU_CTL) & !0x01);
+    wr32(RCU_APB1EN, rd32(RCU_APB1EN) & !(1 << 28));
+
+    // 5. Enable CoreDebug TRCENA + DWT->CYCCNT (`120 MHz` master timer) & free-running `TIMER1` (`120 MHz`).
     wr32(COREDEBUG_DEMCR, rd32(COREDEBUG_DEMCR) | (1 << 24));
     wr32(DWT_CYCCNT, 0);
     wr32(DWT_CTRL, rd32(DWT_CTRL) | 1);
 
-    // 6. Configure interrupt priorities: USART2 = 0x00 (highest), SysTick = 0x20.
-    wr8(NVIC_IP + USART2_IRQN, 0x00);
+    wr32(RCU_APB1EN, rd32(RCU_APB1EN) | (1 << 0)); // TIMER1EN
+    wr32(TIMER1_CTL0, 0);
+    wr32(TIMER1_PSC, 0); // CK_TIMER1 / 1 = 120 MHz
+    wr32(TIMER1_CAR, 0xFFFF);
+    wr32(TIMER1_SWEVG, TIMER_SWEVG_UPG); // Load PSC & CAR shadows immediately
+    wr32(TIMER1_INTF, 0);
+    wr32(TIMER1_DMAINTEN, 0);
+    wr32(TIMER1_CNT, 0);
+    wr32(TIMER1_CTL0, TIMER_CTL0_CEN);
+
+    // 6. Configure interrupt priorities:
+    //    0x00: USART2 (IDLE), DMA0_CH5 (RX HTF/FTF), DMA0_CH6 (TX TC)
+    //    0x10: EXTI9_5, EXTI15_10 (fan tachs & PRTouch hardware edges)
+    //    0x20: TIMER1 (120 MHz compare), SysTick (24-bit long-sleep timer)
+    nvic_enable_irq(USART2_IRQN, 0x00);
+    nvic_enable_irq(DMA0_CH5_IRQN, 0x00);
+    nvic_enable_irq(DMA0_CH6_IRQN, 0x00);
+    nvic_enable_irq(EXTI9_5_IRQN, 0x10);
+    nvic_enable_irq(EXTI15_10_IRQN, 0x10);
+    nvic_enable_irq(TIMER1_IRQN, 0x20);
     wr8(SCB_SHPR + 11, 0x20); // SHPR[11] = SysTick (Exception 15 - 4)
-    wr32(NVIC_ISER + (USART2_IRQN / 32) * 4, 1u32 << (USART2_IRQN % 32));
 
     // 7. Arm 500 ms hardware watchdog (`IWDG`: PR=1 (/8 = 5 kHz), RLR=2500).
     wr32(IWDG_CTL, 0x5555);

@@ -74,6 +74,65 @@ pub trait McuHardware {
         let _ = addr;
         0
     }
+
+    /// Attempt to accelerate software-SPI pin tuple `(miso, mosi, sclk)` via a hardware SPI peripheral.
+    /// Returns `Some(bus_id)` on hardware promotion, or `None` to use software bit-banging.
+    fn spi_hw_configure(
+        &mut self,
+        _miso: u8,
+        _mosi: u8,
+        _sclk: u8,
+        _mode: u8,
+        _rate: u32,
+    ) -> Option<u8> {
+        None
+    }
+
+    /// Configure a named hardware SPI bus (`bus = 0` -> GD32 `SPI0`). Returns `false` if unsupported.
+    fn spi_hw_configure_bus(&mut self, _bus: u8, _mode: u8, _rate: u32) -> bool {
+        false
+    }
+
+    /// Execute full-duplex byte slice transfer on hardware SPI `bus` (CS handled by caller).
+    fn spi_hw_transfer(&mut self, _bus: u8, _data: &mut [u8], _receive: bool) {}
+
+    /// True if auxiliary `USART3` uses asynchronous IRQ-driven TX/RX rings instead of timer polling.
+    fn aux_uart_irq_driven(&self) -> bool {
+        false
+    }
+
+    /// Enqueue a complete `transparent_send` payload for asynchronous `USART3` IRQ transmission.
+    fn aux_uart_start_tx(&mut self, _bytes: &[u8]) {}
+
+    /// Stop/abort any active `USART3` IRQ transmission and clear pending RX bytes.
+    fn aux_uart_stop(&mut self) {}
+
+    /// Attach a hardware both-edge `EXTI` line to `PulseCounter` slot `counter_idx`.
+    /// Returns `true` when accelerated in hardware (eliminates periodic polling and high-RPM aliasing).
+    fn exti_attach_counter(&mut self, _pin: u8, _counter_idx: u8) -> bool {
+        false
+    }
+
+    /// Detach all hardware `EXTI` lines (called on config reset and shutdown).
+    fn exti_reset_all(&mut self) {}
+
+    /// Read `(edge_count, last_edge_dwt_clock)` captured by hardware `EXTI` for `counter_idx`.
+    fn exti_read_counter(&self, _counter_idx: u8) -> (u32, u32) {
+        (0, 0)
+    }
+
+    /// Arm a falling-edge hardware `EXTI` wakeup for PRTouch (`mcu0:PC7` swap or `noz0:PB14` CS1237 DRDY).
+    fn exti_arm_prtouch_falling(&mut self, _pin: u8) -> bool {
+        false
+    }
+
+    /// Disarm PRTouch falling-edge `EXTI` (used around CS1237 clocking and on stop/shutdown).
+    fn exti_disarm_prtouch(&mut self, _pin: u8) {}
+
+    /// Take and clear a pending PRTouch `EXTI` falling-edge timestamp, if one fired.
+    fn exti_take_prtouch_event(&mut self) -> Option<u32> {
+        None
+    }
 }
 
 /// Signed modular 32-bit tick comparison: returns `true` iff `a` is strictly before `b`.

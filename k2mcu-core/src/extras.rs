@@ -712,6 +712,21 @@ impl TransparentBridge {
             .wrapping_mul(CLOCK_FREQ_HZ)
             .wrapping_add(rem_ms.wrapping_mul(CLOCK_FREQ_HZ / 1000));
         self.deadline = now.wrapping_add(TRANSPARENT_START_DELAY_TICKS).wrapping_add(timeout_ticks);
+
+        // Hardware IRQ-driven `USART3` (`nozzle_mcu` bare metal): transmit asynchronously via
+        // `USART3_IRQHandler` (`TXEIE`/`RBNEIE`) and arm ONE single deadline timer instead of
+        // polling at 46 kHz (`21.67 us`) in the real-time timer ISR!
+        if hw.aux_uart_irq_driven() {
+            if !write.is_empty() {
+                while hw.aux_uart_read_byte().is_some() {}
+                hw.aux_uart_start_tx(write);
+            }
+            self.phase = TransparentPhase::Rx;
+            self.waketime = self.deadline;
+            self.timer_active = true;
+            return Ok(());
+        }
+
         self.waketime = now.wrapping_add(TRANSPARENT_START_DELAY_TICKS);
         if write.is_empty() {
             // Empty-write flush (`k2klippy enter-022-boot`) enters RX phase immediately.
@@ -725,9 +740,52 @@ impl TransparentBridge {
         Ok(())
     }
 
-    /// Timer callback advancing TX/RX state machine (`21.67 us` cadence on `nozzle_mcu`).
+    #[inline]
+    fn ingest_rx_bytes<H: McuHardware>(&mut self, hw: &mut H) -> bool {
+        while let Some(b) = hw.aux_uart_read_byte() {
+            if self.rx_pos < TRANSPARENT_MAX_LEN {
+                self.rx_buf[self.rx_pos] = b;
+                self.rx_pos += 1;
+                if self.rx_pos == 3 && self.rx_buf[0] == 0xF7 {
+                    // RS485/022 frame `[0xF7, addr, LEN, payload..., crc8]` -> total `LEN + 3`.
+                    let exp = (self.rx_buf[2] as usize).saturating_add(3);
+                    self.expected_len = exp.clamp(3, TRANSPARENT_MAX_LEN);
+                }
+                if self.rx_pos >= self.expected_len {
+                    self.phase = TransparentPhase::Idle;
+                    self.timer_active = false;
+                    self.ready_reply = true;
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Background drain for IRQ-driven `USART3` (`poll_background`): finishes immediately on complete `0xF7` frame.
+    pub fn poll_irq_rx<H: McuHardware>(&mut self, hw: &mut H) -> bool {
+        if self.phase != TransparentPhase::Rx || !hw.aux_uart_irq_driven() {
+            return false;
+        }
+        self.ingest_rx_bytes(hw)
+    }
+
+    /// Timer callback advancing TX/RX state machine (`21.67 us` cadence in polling mode, or single deadline in IRQ mode).
     pub fn on_timer<H: McuHardware>(&mut self, hw: &mut H) {
         if !self.timer_active {
+            return;
+        }
+        if hw.aux_uart_irq_driven() {
+            if self.phase == TransparentPhase::Rx && !self.ingest_rx_bytes(hw) {
+                let now = hw.clock_ticks();
+                if (now.wrapping_sub(self.deadline) as i32) >= 0 {
+                    self.phase = TransparentPhase::Idle;
+                    self.timer_active = false;
+                    self.ready_reply = true;
+                } else {
+                    self.waketime = self.deadline;
+                }
+            }
             return;
         }
         match self.phase {
@@ -756,22 +814,8 @@ impl TransparentBridge {
                 }
             }
             TransparentPhase::Rx => {
-                while let Some(b) = hw.aux_uart_read_byte() {
-                    if self.rx_pos < TRANSPARENT_MAX_LEN {
-                        self.rx_buf[self.rx_pos] = b;
-                        self.rx_pos += 1;
-                        if self.rx_pos == 3 && self.rx_buf[0] == 0xF7 {
-                            // RS485/022 frame `[0xF7, addr, LEN, payload..., crc8]` -> total `LEN + 3`.
-                            let exp = (self.rx_buf[2] as usize).saturating_add(3);
-                            self.expected_len = exp.clamp(3, TRANSPARENT_MAX_LEN);
-                        }
-                        if self.rx_pos >= self.expected_len {
-                            self.phase = TransparentPhase::Idle;
-                            self.timer_active = false;
-                            self.ready_reply = true;
-                            return;
-                        }
-                    }
+                if self.ingest_rx_bytes(hw) {
+                    return;
                 }
                 let now = hw.clock_ticks();
                 if (now.wrapping_sub(self.deadline) as i32) >= 0 {

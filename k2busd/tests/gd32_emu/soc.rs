@@ -46,11 +46,15 @@ impl VirtualCs1237 {
         }
     }
 
-    pub fn on_pin_change(&mut self, clk: bool, sdo_out: bool, _sdo_is_out: bool, now: u32) {
+    pub fn tick(&mut self, now: u32) {
         if self.clk_count >= 27 && now.wrapping_sub(self.last_clk_tick) > 5_000 {
             self.clk_count = 0;
             self.sdo_level = false;
         }
+    }
+
+    pub fn on_pin_change(&mut self, clk: bool, sdo_out: bool, _sdo_is_out: bool, now: u32) {
+        self.tick(now);
         if clk && !self.prev_clk {
             self.last_clk_tick = now;
             if self.clk_count == 0 {
@@ -211,6 +215,31 @@ impl VirtualLis2dw {
         }
         self.prev_sclk = sclk;
     }
+
+    /// Full-duplex byte exchange for hardware `SPI0` (`PA5/PA6/PA7`) while `PA4` CS is driven LOW.
+    pub fn transfer_byte(&mut self, cs: bool, tx: u8) -> u8 {
+        if cs {
+            return 0xFF;
+        }
+        if self.prev_cs {
+            self.prev_cs = false;
+            self.bit_idx = 0;
+            self.byte_idx = 0;
+            self.tx_shift = 0xFF;
+        }
+        let rx = self.tx_shift;
+        if self.byte_idx == 0 {
+            self.is_read = (tx & 0x80) != 0;
+            self.cmd_reg = tx & 0x3F;
+        }
+        self.byte_idx += 1;
+        if self.is_read {
+            self.tx_shift = self.next_read_byte();
+        } else {
+            self.tx_shift = 0x00;
+        }
+        rx
+    }
 }
 
 /// Virtual single-wire half-duplex `TMC2208` UART slave (`PC1` on K2 `F021`).
@@ -352,20 +381,58 @@ impl GpioPort {
     }
 }
 
+#[derive(Default, Clone, Copy)]
+pub struct DmaChannel {
+    pub ctl: u32,
+    pub cnt: u32,
+    pub reload_cnt: u32,
+    pub paddr: u32,
+    pub maddr: u32,
+}
+
 pub struct Gd32F303Soc {
     pub target: McuTarget,
     pub flash: Vec<u8>,
     pub sram: Vec<u8>,
 
-    // RCU / PMU / AFIO
+    // RCU / PMU / AFIO / EXTI
     pub rcu_ctl: u32,
     pub rcu_cfg0: u32,
+    pub rcu_ahben: u32,
     pub rcu_apb2en: u32,
     pub rcu_apb1en: u32,
     pub rcu_rstsck: u32,
     pub pmu_ctl: u32,
     pub pmu_cs: u32,
     pub afio_pcf0: u32,
+    pub afio_extiss: [u32; 4],
+    pub exti_inten: u32,
+    pub exti_even: u32,
+    pub exti_rten: u32,
+    pub exti_ften: u32,
+    pub exti_pd: u32,
+    exti_prev_levels: u16,
+
+    // DMA0 (7 channels: Ch5 = USART2 RX, Ch6 = USART2 TX)
+    pub dma0_intf: u32,
+    pub dma0_ch: [DmaChannel; 7],
+    usart2_rx_dma_budget: u32,
+    usart2_last_rx: u8,
+
+    // TIMER1 (16-bit free-running 120 MHz stepper compare, IRQ 28 = Exception 44)
+    pub timer1_ctl0: u32,
+    pub timer1_dmainten: u32,
+    pub timer1_intf: u32,
+    pub timer1_cnt: u16,
+    pub timer1_psc: u32,
+    pub timer1_car: u32,
+    pub timer1_ch0cv: u16,
+
+    // SPI0 (APB2 120 MHz, PA5/PA6/PA7)
+    pub spi0_ctl0: u32,
+    pub spi0_ctl1: u32,
+    pub spi0_stat: u32,
+    pub spi0_rx_byte: u8,
 
     // GPIOA..D (ports 0..4)
     pub gpio: [GpioPort; 4],
@@ -375,16 +442,31 @@ pub struct Gd32F303Soc {
     pub usart2_ctl1: u32,
     pub usart2_ctl2: u32,
     pub usart2_baud: u32,
+    pub usart2_idlef: bool,
+    usart2_stat_read_with_idle: bool,
     pub host_to_mcu: VecDeque<u8>,
     pub mcu_to_host: VecDeque<u8>,
 
-    // USART3 (nozzle_mcu <-> 022 extruder bridge)
+    // USART3 (nozzle_mcu <-> 022 extruder bridge, IRQ 39 = Exception 55)
     pub usart3_ctl0: u32,
     pub usart3_ctl1: u32,
     pub usart3_ctl2: u32,
     pub usart3_baud: u32,
     pub aux_tx: VecDeque<u8>,
     pub aux_rx: VecDeque<u8>,
+
+    // Telemetry counters for performance/hardware offload verification
+    pub dma0_rx_bytes: u64,
+    pub dma0_tx_bytes: u64,
+    pub dma0_ch5_irqs: u32,
+    pub dma0_ch6_irqs: u32,
+    pub usart2_idle_irqs: u32,
+    pub usart2_rxne_irqs: u32,
+    pub usart3_irqs: u32,
+    pub spi0_transfers: u32,
+    pub timer1_irqs: u32,
+    pub systick_irqs: u32,
+    pub exti_irqs: u32,
 
     // ADC1
     pub adc_stat: u32,
@@ -443,17 +525,42 @@ impl Gd32F303Soc {
             // Reset state simulates bootloader handoff (IRC8M ready + stale NVIC/USART2 state!)
             rcu_ctl: 0x0000_0083, // IRC8MEN | IRC8MSTB
             rcu_cfg0: 0,
+            rcu_ahben: 0x0000_0014,
             rcu_apb2en: 0,
             rcu_apb1en: 0,
             rcu_rstsck: 0x0400_0000, // EPRSTF (external pin reset)
             pmu_ctl: 0,
             pmu_cs: 0,
             afio_pcf0: 0,
+            afio_extiss: [0; 4],
+            exti_inten: 0,
+            exti_even: 0,
+            exti_rten: 0,
+            exti_ften: 0,
+            exti_pd: 0,
+            exti_prev_levels: 0,
+            dma0_intf: 0,
+            dma0_ch: [DmaChannel::default(); 7],
+            usart2_rx_dma_budget: 0,
+            usart2_last_rx: 0,
+            timer1_ctl0: 0,
+            timer1_dmainten: 0,
+            timer1_intf: 0,
+            timer1_cnt: 0,
+            timer1_psc: 0,
+            timer1_car: 0xFFFF,
+            timer1_ch0cv: 0,
+            spi0_ctl0: 0,
+            spi0_ctl1: 0,
+            spi0_stat: 0x02, // TBE=1
+            spi0_rx_byte: 0,
             gpio: Default::default(),
             usart2_ctl0: 0x202C, // Bootloader leaves USART2 enabled!
             usart2_ctl1: 0,
             usart2_ctl2: 0,
             usart2_baud: 0x0104,
+            usart2_idlef: false,
+            usart2_stat_read_with_idle: false,
             host_to_mcu: VecDeque::new(),
             mcu_to_host: VecDeque::new(),
             usart3_ctl0: 0,
@@ -462,6 +569,17 @@ impl Gd32F303Soc {
             usart3_baud: 0,
             aux_tx: VecDeque::new(),
             aux_rx: VecDeque::new(),
+            dma0_rx_bytes: 0,
+            dma0_tx_bytes: 0,
+            dma0_ch5_irqs: 0,
+            dma0_ch6_irqs: 0,
+            usart2_idle_irqs: 0,
+            usart2_rxne_irqs: 0,
+            usart3_irqs: 0,
+            spi0_transfers: 0,
+            timer1_irqs: 0,
+            systick_irqs: 0,
+            exti_irqs: 0,
             adc_stat: 0,
             adc_ctl0: 0,
             adc_ctl1: 0,
@@ -541,6 +659,17 @@ impl Gd32F303Soc {
         pll_on && hxtal_on && scss_pll && pllsel_hxtal && predv0_div2 && pllmf_30
     }
 
+    pub fn apb2_120mhz_and_adc_10mhz(&self) -> bool {
+        let apb2_div1 = (self.rcu_cfg0 & 0x0000_3800) == 0;
+        let apb1_div2 = (self.rcu_cfg0 & 0x0000_0700) == 0x0000_0400;
+        let adc_div12 = (self.rcu_cfg0 & 0x1000_C000) == 0x1000_4000;
+        apb2_div1 && apb1_div2 && adc_div12
+    }
+
+    pub fn irc8m_and_pmu_gated_off(&self) -> bool {
+        (self.rcu_ctl & 1) == 0 && (self.rcu_apb1en & (1 << 28)) == 0
+    }
+
     pub fn pmu_high_drive_active(&self) -> bool {
         (self.pmu_ctl & 0x0003_C000) == 0x0003_C000 && (self.pmu_cs & 0x0003_0000) == 0x0003_0000
     }
@@ -583,12 +712,141 @@ impl Gd32F303Soc {
         } else {
             self.gpio[p].ext_in_val &= !m;
         }
+        self.sync_exti_lines(true);
     }
 
     pub fn clear_ext_input(&mut self, pin: u8) {
         let p = (pin >> 4) as usize;
         let m = 1u16 << (pin & 0xF);
         self.gpio[p].ext_in_mask &= !m;
+        self.sync_exti_lines(true);
+    }
+
+    #[inline(always)]
+    fn read_gpio_pin_level(&self, port: usize, b: u8) -> bool {
+        let g = &self.gpio[port];
+        let pin = ((port as u8) << 4) | b;
+        if g.pin_is_output(b) {
+            (g.octl & (1 << b)) != 0
+        } else if let Some(cs) = &self.cs1237 {
+            if pin == cs.sdo_pin {
+                cs.sdo_level
+            } else {
+                self.read_external_pin(port, b, pin)
+            }
+        } else {
+            self.read_external_pin(port, b, pin)
+        }
+    }
+
+    fn sync_exti_lines(&mut self, emit_edges: bool) {
+        let active_mask = (self.exti_rten | self.exti_ften) & 0xFFFF;
+        if active_mask == 0 {
+            return;
+        }
+        let mut bits = active_mask;
+        while bits != 0 {
+            let line = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            let port = ((self.afio_extiss[line >> 2] >> ((line & 3) * 4)) & 0xF) as usize;
+            if port >= 4 {
+                continue;
+            }
+            let cur = self.read_gpio_pin_level(port, line as u8);
+            let m16 = 1u16 << line;
+            let prev = (self.exti_prev_levels & m16) != 0;
+            if cur != prev {
+                if cur {
+                    self.exti_prev_levels |= m16;
+                    if emit_edges && (self.exti_rten & (1 << line)) != 0 {
+                        self.exti_pd |= 1 << line;
+                    }
+                } else {
+                    self.exti_prev_levels &= !m16;
+                    if emit_edges && (self.exti_ften & (1 << line)) != 0 {
+                        self.exti_pd |= 1 << line;
+                    }
+                }
+            }
+        }
+    }
+
+    fn step_dma(&mut self, cycles: u32) {
+        if (self.rcu_ahben & 1) == 0 {
+            return;
+        }
+        let usart2_on = (self.usart2_ctl0 & (1 << 13)) != 0;
+        // DMA0_CH5: USART2 RX (P2M circular)
+        if usart2_on
+            && (self.usart2_ctl0 & (1 << 2)) != 0
+            && (self.usart2_ctl2 & (1 << 6)) != 0
+            && (self.dma0_ch[5].ctl & 1) != 0
+            && self.dma0_ch[5].reload_cnt > 0
+        {
+            if !self.host_to_mcu.is_empty() {
+                self.usart2_rx_dma_budget = self.usart2_rx_dma_budget.saturating_add(cycles);
+                let mut transferred = 0usize;
+                while self.usart2_rx_dma_budget >= 200 {
+                    let Some(b) = self.host_to_mcu.pop_front() else {
+                        break;
+                    };
+                    self.usart2_rx_dma_budget -= 200;
+                    self.usart2_last_rx = b;
+                    let ch = &mut self.dma0_ch[5];
+                    let idx = ch.reload_cnt.saturating_sub(ch.cnt);
+                    let dst = ch.maddr.wrapping_add(idx);
+                    if dst >= SRAM_BASE {
+                        let off = (dst - SRAM_BASE) as usize;
+                        if off < self.sram.len() {
+                            self.sram[off] = b;
+                        }
+                    }
+                    self.dma0_rx_bytes += 1;
+                    transferred += 1;
+                    ch.cnt = ch.cnt.saturating_sub(1);
+                    if ch.cnt == ch.reload_cnt / 2 {
+                        self.dma0_intf |= (1 << 22) | (1 << 20); // HTFIF5 | GIF5
+                    }
+                    if ch.cnt == 0 {
+                        self.dma0_intf |= (1 << 21) | (1 << 20); // FTFIF5 | GIF5
+                        if (ch.ctl & (1 << 5)) != 0 {
+                            ch.cnt = ch.reload_cnt; // Circular reload
+                        } else {
+                            ch.ctl &= !1;
+                            break;
+                        }
+                    }
+                }
+                if transferred > 0 && self.host_to_mcu.is_empty() {
+                    self.usart2_idlef = true;
+                    self.usart2_rx_dma_budget = 0;
+                }
+            } else {
+                self.usart2_rx_dma_budget = 0;
+            }
+        }
+        // DMA0_CH6: USART2 TX (M2P linear burst)
+        if usart2_on
+            && (self.usart2_ctl0 & (1 << 3)) != 0
+            && (self.usart2_ctl2 & (1 << 7)) != 0
+            && (self.dma0_ch[6].ctl & 1) != 0
+            && self.dma0_ch[6].cnt > 0
+        {
+            let maddr = self.dma0_ch[6].maddr;
+            let count = self.dma0_ch[6].cnt;
+            for i in 0..count {
+                let src = maddr.wrapping_add(i);
+                let byte = if src >= SRAM_BASE {
+                    self.sram.get((src - SRAM_BASE) as usize).copied().unwrap_or(0)
+                } else {
+                    0
+                };
+                self.mcu_to_host.push_back(byte);
+            }
+            self.dma0_tx_bytes += count as u64;
+            self.dma0_ch[6].cnt = 0;
+            self.dma0_intf |= (1 << 25) | (1 << 24); // FTFIF6 | GIF6
+        }
     }
 
     fn read_gpio_istat(&self, port: usize) -> u32 {
@@ -656,9 +914,14 @@ impl Gd32F303Soc {
         }
         if let Some(mut lis) = self.lis2dw.take() {
             let cs = self.gpio_octl(lis.cs_pin);
-            let sclk = self.gpio_octl(lis.sclk_pin);
-            let mosi = self.gpio_octl(lis.mosi_pin);
-            lis.on_pins(cs, sclk, mosi);
+            if (self.spi0_ctl0 & (1 << 6)) != 0 {
+                // Hardware SPI0 owns PA5/PA7; only propagate CS transitions to VirtualLis2dw.
+                lis.on_pins(cs, true, false);
+            } else {
+                let sclk = self.gpio_octl(lis.sclk_pin);
+                let mosi = self.gpio_octl(lis.mosi_pin);
+                lis.on_pins(cs, sclk, mosi);
+            }
             self.lis2dw = Some(lis);
         }
         if let Some(mut tmc) = self.tmcuart.take() {
@@ -681,12 +944,16 @@ impl Gd32F303Soc {
             }
         }
         self.z_endstops = zends;
+        self.sync_exti_lines(true);
     }
 
     fn usart2_stat(&self) -> u32 {
         let mut s = 0x00C0u32; // TXE | TC always ready in virtual UART
-        if !self.host_to_mcu.is_empty() {
-            s |= 0x0020; // RXNE
+        if self.usart2_idlef {
+            s |= 0x0010; // IDLEF
+        }
+        if !self.host_to_mcu.is_empty() && (self.usart2_ctl2 & (1 << 6)) == 0 {
+            s |= 0x0020; // RXNE (CPU mode only; DMA drains RDR automatically)
         }
         s
     }
@@ -701,9 +968,56 @@ impl Gd32F303Soc {
 
     fn usart2_irq_asserted(&self) -> bool {
         let en = (self.usart2_ctl0 & (1 << 13)) != 0;
-        let rx_irq = (self.usart2_ctl0 & (1 << 5)) != 0 && !self.host_to_mcu.is_empty();
+        let rx_irq = (self.usart2_ctl0 & (1 << 5)) != 0
+            && (self.usart2_ctl2 & (1 << 6)) == 0
+            && !self.host_to_mcu.is_empty();
         let tx_irq = (self.usart2_ctl0 & (1 << 7)) != 0;
+        let idle_irq = (self.usart2_ctl0 & (1 << 4)) != 0 && self.usart2_idlef;
+        en && (rx_irq || tx_irq || idle_irq)
+    }
+
+    fn usart3_irq_asserted(&self) -> bool {
+        if self.target == McuTarget::Mcu0 {
+            return false;
+        }
+        let en = (self.usart3_ctl0 & (1 << 13)) != 0;
+        let rx_irq = (self.usart3_ctl0 & (1 << 5)) != 0 && !self.aux_rx.is_empty();
+        let tx_irq = (self.usart3_ctl0 & (1 << 7)) != 0;
         en && (rx_irq || tx_irq)
+    }
+
+    #[inline(always)]
+    fn dma0_ch5_irq_asserted(&self) -> bool {
+        let ctl = self.dma0_ch[5].ctl;
+        ((ctl & (1 << 2)) != 0 && (self.dma0_intf & (1 << 22)) != 0)
+            || ((ctl & (1 << 1)) != 0 && (self.dma0_intf & (1 << 21)) != 0)
+    }
+
+    #[inline(always)]
+    fn dma0_ch6_irq_asserted(&self) -> bool {
+        (self.dma0_ch[6].ctl & (1 << 1)) != 0 && (self.dma0_intf & (1 << 25)) != 0
+    }
+
+    #[inline(always)]
+    fn timer1_irq_asserted(&self) -> bool {
+        (self.timer1_dmainten & (1 << 1)) != 0 && (self.timer1_intf & (1 << 1)) != 0
+    }
+
+    #[inline(always)]
+    fn exti9_5_irq_asserted(&self) -> bool {
+        (self.exti_pd & self.exti_inten & 0x03E0) != 0
+    }
+
+    #[inline(always)]
+    fn exti15_10_irq_asserted(&self) -> bool {
+        (self.exti_pd & self.exti_inten & 0xFC00) != 0
+    }
+
+    #[inline(always)]
+    fn irq_pending(&self, irqn: usize, hw_asserted: bool) -> bool {
+        let w = irqn / 32;
+        let b = 1u32 << (irqn % 32);
+        (self.nvic_iser[w] & b) != 0 && (hw_asserted || (self.nvic_ispr[w] & b) != 0)
     }
 
     fn mmio_read32(&mut self, addr: u32) -> Result<u32, BusFault> {
@@ -717,14 +1031,62 @@ impl Gd32F303Soc {
             // RCU
             0x4002_1000 => self.rcu_ctl,
             0x4002_1004 => self.rcu_cfg0,
+            0x4002_1014 => self.rcu_ahben,
             0x4002_1018 => self.rcu_apb2en,
             0x4002_101C => self.rcu_apb1en,
             0x4002_1024 => self.rcu_rstsck, // RCU_RSTSCK
+            // DMA0 (0x4002_0000..0x4002_0093)
+            0x4002_0000 => self.dma0_intf,
+            0x4002_0004 => 0,
+            0x4002_0008..=0x4002_0093 => {
+                let rel = (addr - 0x4002_0008) as usize;
+                let ch = rel / 0x14;
+                let off = rel % 0x14;
+                if ch < 7 {
+                    match off {
+                        0x00 => self.dma0_ch[ch].ctl,
+                        0x04 => self.dma0_ch[ch].cnt,
+                        0x08 => self.dma0_ch[ch].paddr,
+                        0x0C => self.dma0_ch[ch].maddr,
+                        _ => 0,
+                    }
+                } else {
+                    0
+                }
+            }
             // PMU
             0x4000_7000 => self.pmu_ctl,
             0x4000_7004 => self.pmu_cs,
             // AFIO
             0x4001_0004 => self.afio_pcf0,
+            0x4001_0008 => self.afio_extiss[0],
+            0x4001_000C => self.afio_extiss[1],
+            0x4001_0010 => self.afio_extiss[2],
+            0x4001_0014 => self.afio_extiss[3],
+            // EXTI
+            0x4001_0400 => self.exti_inten,
+            0x4001_0404 => self.exti_even,
+            0x4001_0408 => self.exti_rten,
+            0x4001_040C => self.exti_ften,
+            0x4001_0410 => 0,
+            0x4001_0414 => self.exti_pd,
+            // TIMER1 (120 MHz 16-bit free-running stepper compare)
+            0x4000_0000 => self.timer1_ctl0,
+            0x4000_000C => self.timer1_dmainten,
+            0x4000_0010 => self.timer1_intf,
+            0x4000_0014 => 0,
+            0x4000_0024 => self.timer1_cnt as u32,
+            0x4000_0028 => self.timer1_psc,
+            0x4000_002C => self.timer1_car,
+            0x4000_0034 => self.timer1_ch0cv as u32,
+            // SPI0
+            0x4001_3000 => self.spi0_ctl0,
+            0x4001_3004 => self.spi0_ctl1,
+            0x4001_3008 => self.spi0_stat,
+            0x4001_300C => {
+                self.spi0_stat &= !0x01; // Clear RBNE on read
+                self.spi0_rx_byte as u32
+            }
             // IWDG
             0x4000_3000 => 0,
             0x4000_3004 => self.iwdg_psc,
@@ -743,8 +1105,24 @@ impl Gd32F303Soc {
                 }
             }
             // USART2
-            0x4000_4400 => self.usart2_stat(),
-            0x4000_4404 => self.host_to_mcu.pop_front().unwrap_or(0) as u32,
+            0x4000_4400 => {
+                let s = self.usart2_stat();
+                if self.usart2_idlef {
+                    self.usart2_stat_read_with_idle = true;
+                }
+                s
+            }
+            0x4000_4404 => {
+                if self.usart2_stat_read_with_idle {
+                    self.usart2_idlef = false;
+                    self.usart2_stat_read_with_idle = false;
+                }
+                if (self.usart2_ctl2 & (1 << 6)) != 0 {
+                    self.usart2_last_rx as u32
+                } else {
+                    self.host_to_mcu.pop_front().unwrap_or(0) as u32
+                }
+            }
             0x4000_4408 => self.usart2_baud,
             0x4000_440C => self.usart2_ctl0,
             0x4000_4410 => self.usart2_ctl1,
@@ -826,12 +1204,43 @@ impl Gd32F303Soc {
                 let scs = val & 0x3;
                 self.rcu_cfg0 = (val & !0x0C) | (scs << 2); // SCSS mirrors SCS immediately
             }
+            0x4002_1014 => self.rcu_ahben = val,
             0x4002_1018 => self.rcu_apb2en = val,
             0x4002_101C => self.rcu_apb1en = val,
             0x4002_1024 => {
                 if (val & (1 << 24)) != 0 {
                     // RSTFC clears reset flags (bits 26..31)
                     self.rcu_rstsck &= 0x03FF_FFFF;
+                }
+            }
+            // DMA0 (0x4002_0000..0x4002_0093)
+            0x4002_0000 => {}
+            0x4002_0004 => {
+                let mut clr = val;
+                for c in 0..7usize {
+                    if (val & (1 << (4 * c))) != 0 {
+                        clr |= 0xFu32 << (4 * c);
+                    }
+                }
+                self.dma0_intf &= !clr;
+            }
+            0x4002_0008..=0x4002_0093 => {
+                let rel = (addr - 0x4002_0008) as usize;
+                let ch = rel / 0x14;
+                let off = rel % 0x14;
+                if ch < 7 {
+                    match off {
+                        0x00 => self.dma0_ch[ch].ctl = val,
+                        0x04 => {
+                            self.dma0_ch[ch].cnt = val & 0xFFFF;
+                            if (self.dma0_ch[ch].ctl & 1) == 0 {
+                                self.dma0_ch[ch].reload_cnt = val & 0xFFFF;
+                            }
+                        }
+                        0x08 => self.dma0_ch[ch].paddr = val,
+                        0x0C => self.dma0_ch[ch].maddr = val,
+                        _ => {}
+                    }
                 }
             }
             // PMU
@@ -847,6 +1256,59 @@ impl Gd32F303Soc {
             0x4000_7004 => self.pmu_cs = (self.pmu_cs & 0x0003_0000) | (val & !0x0003_0000),
             // AFIO
             0x4001_0004 => self.afio_pcf0 = val,
+            0x4001_0008..=0x4001_0014 => {
+                let idx = ((addr - 0x4001_0008) / 4) as usize;
+                self.afio_extiss[idx] = val;
+                self.sync_exti_lines(false);
+            }
+            // EXTI
+            0x4001_0400 => self.exti_inten = val,
+            0x4001_0404 => self.exti_even = val,
+            0x4001_0408 => {
+                self.exti_rten = val;
+                self.sync_exti_lines(false);
+            }
+            0x4001_040C => {
+                self.exti_ften = val;
+                self.sync_exti_lines(false);
+            }
+            0x4001_0410 => self.exti_pd |= val & 0xFFFF,
+            0x4001_0414 => self.exti_pd &= !val,
+            // TIMER1
+            0x4000_0000 => self.timer1_ctl0 = val,
+            0x4000_000C => self.timer1_dmainten = val,
+            0x4000_0010 => self.timer1_intf &= val, // rc_w0
+            0x4000_0014 => {
+                if (val & (1 << 0)) != 0 {
+                    self.timer1_cnt = 0;
+                    self.timer1_intf |= 1 << 0; // UPIF
+                }
+                if (val & (1 << 1)) != 0 {
+                    self.timer1_intf |= 1 << 1; // CH0IF
+                }
+            }
+            0x4000_0024 => self.timer1_cnt = (val & 0xFFFF) as u16,
+            0x4000_0028 => self.timer1_psc = val & 0xFFFF,
+            0x4000_002C => self.timer1_car = val & 0xFFFF,
+            0x4000_0034 => self.timer1_ch0cv = (val & 0xFFFF) as u16,
+            // SPI0
+            0x4001_3000 => self.spi0_ctl0 = val,
+            0x4001_3004 => self.spi0_ctl1 = val,
+            0x4001_3008 => {}
+            0x4001_300C => {
+                let tx = (val & 0xFF) as u8;
+                let rx = if let Some(mut lis) = self.lis2dw.take() {
+                    let cs = self.gpio_octl(lis.cs_pin);
+                    let r = lis.transfer_byte(cs, tx);
+                    self.lis2dw = Some(lis);
+                    r
+                } else {
+                    0xFF
+                };
+                self.spi0_rx_byte = rx;
+                self.spi0_stat = 0x03; // TBE | RBNE, TRANS=0
+                self.spi0_transfers += 1;
+            }
             // IWDG
             0x4000_3000 => match val & 0xFFFF {
                 0x5555 => self.iwdg_unlocked = true,
@@ -1076,6 +1538,19 @@ impl ArmBus for Gd32F303Soc {
         if self.dwt_cyccnt_active() {
             self.dwt_cyccnt = self.dwt_cyccnt.wrapping_add(cycles);
         }
+        if let Some(cs) = &mut self.cs1237 {
+            cs.tick(self.dwt_cyccnt);
+        }
+        if (self.timer1_ctl0 & 1) != 0 && self.timer1_psc == 0 && cycles > 0 {
+            let old = self.timer1_cnt;
+            let dist = self.timer1_ch0cv.wrapping_sub(old) as u32;
+            if (dist >= 1 && dist <= cycles) || cycles >= 65_536 {
+                self.timer1_intf |= 1 << 1; // CH0IF
+            }
+            self.timer1_cnt = old.wrapping_add(cycles as u16);
+        }
+        self.step_dma(cycles);
+        self.sync_exti_lines(true);
         if self.iwdg_armed && !self.reset_requested {
             if (cycles as u64) >= self.iwdg_countdown_cycles {
                 self.iwdg_countdown_cycles = 0;
@@ -1114,7 +1589,7 @@ impl ArmBus for Gd32F303Soc {
         let cur_prio: u16 = match current_ipsr {
             0 => 256,
             15 => self.scb_shpr[11] as u16,
-            54 => self.nvic_ip[38] as u16,
+            16..=255 => self.nvic_ip[(current_ipsr - 16) as usize] as u16,
             _ => 0,
         };
         let eff_prio = if (basepri & 0xFF) != 0 {
@@ -1123,29 +1598,64 @@ impl ArmBus for Gd32F303Soc {
             cur_prio
         };
 
-        // Check USART2 (IRQ 38 = Exception 54, word 1 bit 6)
-        let usart2_enabled = (self.nvic_iser[1] & (1 << 6)) != 0;
-        let usart2_pend = usart2_enabled && (self.usart2_irq_asserted() || (self.nvic_ispr[1] & (1 << 6)) != 0);
-        let usart2_prio = self.nvic_ip[38] as u16;
-
-        // Check SysTick (Exception 15)
-        let systick_pend = self.systick_pending;
-        let systick_prio = self.scb_shpr[11] as u16;
+        let candidates: [(u32, bool, u16); 8] = [
+            (15, self.systick_pending, self.scb_shpr[11] as u16),
+            (32, self.irq_pending(16, self.dma0_ch5_irq_asserted()), self.nvic_ip[16] as u16),
+            (33, self.irq_pending(17, self.dma0_ch6_irq_asserted()), self.nvic_ip[17] as u16),
+            (39, self.irq_pending(23, self.exti9_5_irq_asserted()), self.nvic_ip[23] as u16),
+            (44, self.irq_pending(28, self.timer1_irq_asserted()), self.nvic_ip[28] as u16),
+            (54, self.irq_pending(38, self.usart2_irq_asserted()), self.nvic_ip[38] as u16),
+            (55, self.irq_pending(39, self.usart3_irq_asserted()), self.nvic_ip[39] as u16),
+            (56, self.irq_pending(40, self.exti15_10_irq_asserted()), self.nvic_ip[40] as u16),
+        ];
 
         let mut best: Option<(u32, u16)> = None;
-        if usart2_pend && usart2_prio < eff_prio {
-            best = Some((54, usart2_prio));
-        }
-        if systick_pend && systick_prio < eff_prio {
-            if best.map_or(true, |(_, p)| systick_prio < p) {
-                best = Some((15, systick_prio));
+        for (exc, pend, prio) in candidates {
+            if pend && prio < eff_prio {
+                if best.map_or(true, |(_, bp)| prio < bp) {
+                    best = Some((exc, prio));
+                }
             }
         }
         if let Some((exc, _)) = best {
-            if exc == 15 {
-                self.systick_pending = false;
-            } else if exc == 54 {
-                self.nvic_ispr[1] &= !(1 << 6);
+            match exc {
+                15 => {
+                    self.systick_pending = false;
+                    self.systick_irqs += 1;
+                }
+                32 => {
+                    self.nvic_ispr[0] &= !(1 << 16);
+                    self.dma0_ch5_irqs += 1;
+                }
+                33 => {
+                    self.nvic_ispr[0] &= !(1 << 17);
+                    self.dma0_ch6_irqs += 1;
+                }
+                39 => {
+                    self.nvic_ispr[0] &= !(1 << 23);
+                    self.exti_irqs += 1;
+                }
+                44 => {
+                    self.nvic_ispr[0] &= !(1 << 28);
+                    self.timer1_irqs += 1;
+                }
+                54 => {
+                    self.nvic_ispr[1] &= !(1 << 6);
+                    if self.usart2_idlef {
+                        self.usart2_idle_irqs += 1;
+                    } else if !self.host_to_mcu.is_empty() {
+                        self.usart2_rxne_irqs += 1;
+                    }
+                }
+                55 => {
+                    self.nvic_ispr[1] &= !(1 << 7);
+                    self.usart3_irqs += 1;
+                }
+                56 => {
+                    self.nvic_ispr[1] &= !(1 << 8);
+                    self.exti_irqs += 1;
+                }
+                _ => {}
             }
             return Some(exc);
         }
@@ -1153,10 +1663,14 @@ impl ArmBus for Gd32F303Soc {
     }
 
     fn has_wakeup_irq(&self) -> bool {
-        let usart2_enabled = (self.nvic_iser[1] & (1 << 6)) != 0;
-        let usart2_pend = usart2_enabled
-            && (self.usart2_irq_asserted() || (self.nvic_ispr[1] & (1 << 6)) != 0);
-        usart2_pend || self.systick_pending
+        self.systick_pending
+            || self.irq_pending(16, self.dma0_ch5_irq_asserted())
+            || self.irq_pending(17, self.dma0_ch6_irq_asserted())
+            || self.irq_pending(23, self.exti9_5_irq_asserted())
+            || self.irq_pending(28, self.timer1_irq_asserted())
+            || self.irq_pending(38, self.usart2_irq_asserted())
+            || self.irq_pending(39, self.usart3_irq_asserted())
+            || self.irq_pending(40, self.exti15_10_irq_asserted())
     }
 
     fn is_reset_requested(&self) -> bool {

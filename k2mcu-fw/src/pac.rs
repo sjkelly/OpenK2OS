@@ -15,7 +15,14 @@ pub const NVIC_ISER: usize = NVIC_BASE;
 pub const NVIC_ICER: usize = NVIC_BASE + 0x80;
 pub const NVIC_ICPR: usize = NVIC_BASE + 0x180;
 pub const NVIC_IP: usize = NVIC_BASE + 0x300;
-pub const USART2_IRQN: usize = 38;
+
+pub const DMA0_CH5_IRQN: usize = 16; // Vector 32: USART1_RX (pac USART2_RX) DMA
+pub const DMA0_CH6_IRQN: usize = 17; // Vector 33: USART1_TX (pac USART2_TX) DMA
+pub const EXTI9_5_IRQN: usize = 23; // Vector 39: PC6 tach / PC7 PRTouch
+pub const TIMER1_IRQN: usize = 28; // Vector 44: 120 MHz free-running stepper compare
+pub const USART2_IRQN: usize = 38; // Vector 54: GD32 USART1 (host Klipper link)
+pub const USART3_IRQN: usize = 39; // Vector 55: GD32 USART2 (noz0 022 RS485 ONLY)
+pub const EXTI15_10_IRQN: usize = 40; // Vector 56: PA12/PC13 tach / PB14 CS1237 DRDY
 
 pub const SCB_BASE: usize = 0xE000_ED00;
 pub const SCB_ICSR: usize = SCB_BASE + 0x04;
@@ -31,9 +38,45 @@ pub const COREDEBUG_DEMCR: usize = 0xE000_EDFC;
 pub const RCU_BASE: usize = 0x4002_1000;
 pub const RCU_CTL: usize = RCU_BASE;
 pub const RCU_CFG0: usize = RCU_BASE + 0x04;
+pub const RCU_AHBEN: usize = RCU_BASE + 0x14;
 pub const RCU_APB2EN: usize = RCU_BASE + 0x18;
 pub const RCU_APB1EN: usize = RCU_BASE + 0x1C;
 pub const RCU_RSTSCK: usize = RCU_BASE + 0x24;
+
+// GD32F303 DMA0 (7 channels, AHB `RCU_AHBEN` bit 0)
+// UM Table 10-3: Ch5 = USART1_RX (host), Ch6 = USART1_TX (host).
+pub const DMA0_BASE: usize = 0x4002_0000;
+pub const DMA0_INTF: usize = DMA0_BASE + 0x00;
+pub const DMA0_INTC: usize = DMA0_BASE + 0x04;
+
+pub const DMA_CTL_CHEN: u32 = 1 << 0;
+pub const DMA_CTL_FTFIE: u32 = 1 << 1;
+pub const DMA_CTL_HTFIE: u32 = 1 << 2;
+pub const DMA_CTL_DIR_M2P: u32 = 1 << 4;
+pub const DMA_CTL_CMEN: u32 = 1 << 5;
+pub const DMA_CTL_MNAGA: u32 = 1 << 7;
+pub const DMA_CTL_PRIO_MED: u32 = 1 << 12;
+pub const DMA_CTL_PRIO_HIGH: u32 = 2 << 12;
+
+pub const DMA_INTC_GIFC5: u32 = 1 << 20;
+pub const DMA_INTC_GIFC6: u32 = 1 << 24;
+
+#[inline(always)]
+pub const fn dma0_ch_ctl(ch: usize) -> usize {
+    DMA0_BASE + 0x08 + 0x14 * ch
+}
+#[inline(always)]
+pub const fn dma0_ch_cnt(ch: usize) -> usize {
+    DMA0_BASE + 0x0C + 0x14 * ch
+}
+#[inline(always)]
+pub const fn dma0_ch_paddr(ch: usize) -> usize {
+    DMA0_BASE + 0x10 + 0x14 * ch
+}
+#[inline(always)]
+pub const fn dma0_ch_maddr(ch: usize) -> usize {
+    DMA0_BASE + 0x14 + 0x14 * ch
+}
 
 // GD32F303 PMU (Power Management Unit — High-Drive required for 120 MHz)
 pub const PMU_BASE: usize = 0x4000_7000;
@@ -43,8 +86,16 @@ pub const PMU_CS: usize = PMU_BASE + 0x04;
 // GD32F303 AFIO (Alternate Function I/O)
 pub const AFIO_BASE: usize = 0x4001_0000;
 pub const AFIO_PCF0: usize = AFIO_BASE + 0x04;
+pub const AFIO_EXTISS0: usize = AFIO_BASE + 0x08;
 
-// GD32F303 GPIOA..GPIOD
+// GD32F303 EXTI (External Interrupt / Event Controller)
+pub const EXTI_BASE: usize = 0x4001_0400;
+pub const EXTI_INTEN: usize = EXTI_BASE + 0x00;
+pub const EXTI_RTEN: usize = EXTI_BASE + 0x08;
+pub const EXTI_FTEN: usize = EXTI_BASE + 0x0C;
+pub const EXTI_PD: usize = EXTI_BASE + 0x14;
+
+// GD32F303 GPIOA..GPIOD (120 MHz APB2!)
 pub const GPIOA_BASE: usize = 0x4001_0800;
 pub const GPIO_STRIDE: usize = 0x0400;
 pub const GPIO_CTL0_OFF: usize = 0x00;
@@ -53,6 +104,33 @@ pub const GPIO_ISTAT_OFF: usize = 0x08;
 pub const GPIO_OCTL_OFF: usize = 0x0C;
 pub const GPIO_BOP_OFF: usize = 0x10;
 pub const GPIO_BC_OFF: usize = 0x14;
+
+// GD32F303 TIMER1 (16-bit general timer @ 120 MHz CK_TIMER1 = 2 * APB1, APB1EN bit 0)
+pub const TIMER1_BASE: usize = 0x4000_0000;
+pub const TIMER1_CTL0: usize = TIMER1_BASE + 0x00;
+pub const TIMER1_DMAINTEN: usize = TIMER1_BASE + 0x0C;
+pub const TIMER1_INTF: usize = TIMER1_BASE + 0x10;
+pub const TIMER1_SWEVG: usize = TIMER1_BASE + 0x14;
+pub const TIMER1_CNT: usize = TIMER1_BASE + 0x24;
+pub const TIMER1_PSC: usize = TIMER1_BASE + 0x28;
+pub const TIMER1_CAR: usize = TIMER1_BASE + 0x2C;
+pub const TIMER1_CH0CV: usize = TIMER1_BASE + 0x34;
+
+pub const TIMER_CTL0_CEN: u32 = 1 << 0;
+pub const TIMER_DMAINTEN_CH0IE: u32 = 1 << 1;
+pub const TIMER_SWEVG_UPG: u32 = 1 << 0;
+pub const TIMER_SWEVG_CH0G: u32 = 1 << 1;
+
+// GD32F303 SPI0 (APB2 120 MHz, APB2EN bit 12; default pins PA5=SCK, PA6=MISO, PA7=MOSI)
+pub const SPI0_BASE: usize = 0x4001_3000;
+pub const SPI0_CTL0: usize = SPI0_BASE + 0x00;
+pub const SPI0_CTL1: usize = SPI0_BASE + 0x04;
+pub const SPI0_STAT: usize = SPI0_BASE + 0x08;
+pub const SPI0_DATA: usize = SPI0_BASE + 0x0C;
+
+pub const SPI_STAT_RBNE: u32 = 1 << 0;
+pub const SPI_STAT_TBE: u32 = 1 << 1;
+pub const SPI_STAT_TRANS: u32 = 1 << 7;
 
 // GD32F303 USART2 (Host Klipper Link, PA2/PA3) & USART3 (Aux RS485, PB10/PB11, noz0 only)
 pub const USART2_BASE: usize = 0x4000_4400;
@@ -65,17 +143,22 @@ pub const USART_CTL1_OFF: usize = 0x10;
 pub const USART_CTL2_OFF: usize = 0x14;
 
 pub const USART_STAT_ORE: u32 = 1 << 3;
+pub const USART_STAT_IDLE: u32 = 1 << 4;
 pub const USART_STAT_RXNE: u32 = 1 << 5;
 pub const USART_STAT_TC: u32 = 1 << 6;
 pub const USART_STAT_TXE: u32 = 1 << 7;
 
 pub const USART_CTL0_RE: u32 = 1 << 2;
 pub const USART_CTL0_TE: u32 = 1 << 3;
+pub const USART_CTL0_IDLEIE: u32 = 1 << 4;
 pub const USART_CTL0_RXNEIE: u32 = 1 << 5;
 pub const USART_CTL0_TXEIE: u32 = 1 << 7;
 pub const USART_CTL0_UE: u32 = 1 << 13;
 
-// GD32F303 ADC1 (Single-conversion software trigger, 10 MHz ADCCLK)
+pub const USART_CTL2_DENR: u32 = 1 << 6;
+pub const USART_CTL2_DENT: u32 = 1 << 7;
+
+// GD32F303 ADC1 (Single-conversion software trigger, 10 MHz ADCCLK = APB2 / 12)
 pub const ADC1_BASE: usize = 0x4001_2400;
 pub const ADC_STAT: usize = ADC1_BASE;
 pub const ADC_CTL0: usize = ADC1_BASE + 0x04;

@@ -131,18 +131,21 @@ flowchart LR
    - Enable `AFIOEN` (`RCU_APB2EN |= 1`).
    - Set `AFIO_PCF0` (`MAPR`, `+0x04`) `SWJ_CFG = 0b010` (`0x0200_0000`): disables JTAG so **`PA15`**, **`PB3`**, and **`PB4`** operate as normal GPIOs while keeping **2-wire SWD (`PA13` SWDIO / `PA14` SWCLK) unlocked**.
 
-### Minimal 2-IRQ Real-Time Architecture
+### Minimal 2-IRQ Stock Architecture vs. `k2mcu-fw` Hardware-Offload Architecture
 
-The entire stock Klipper firmware uses **only two hardware interrupts** and **zero hardware `TIMx` or `SPIx` peripherals**:
+The stock Creality Klipper firmware uses **only two hardware interrupts** (`USART2` per-byte RXNE/TXE + `SysTick`) and **zero hardware `DMA`, `TIMx`, `SPIx`, or `EXTI` peripherals** (keeping `APB2 = 60 MHz`). `k2mcu-fw` retains full wire-protocol and DFU compatibility while activating the unused GD32F303 hardware peripherals (`opt-level = 3`, `-C target-cpu=cortex-m4`):
 
-| Peripheral / Core Unit | Base Address | Configuration & Timing |
-| :--- | :--- | :--- |
-| **`DWT->CYCCNT`** | `0xE000_1004` | Free-running `32-bit` `120.000 MHz` (`8.333 ns/tick`, wraps every `35.79 s`) master Klipper clock. **Requires `CoreDebug->DEMCR` (`0xE000_EDFC`) `TRCENA` (`1 << 24`) enabled first** before setting `DWT->CTRL.CYCCNTENA = 1`, or `CYCCNT` remains stuck at `0`. |
-| **`SysTick`** | `0xE000_E010` | **Priority `0x20`** (lower than `USART2`). Dynamically reprogrammed in one-shot fashion to the next scheduled Klipper timer `waketime - DWT->CYCCNT` (capped at `24-bit` `SysTick->LOAD`), driving step pulses, software PWM, `ADC1` polls, `trsync`, `fancheck`, `z_align`, and `transparent_send`. |
-| **`USART2` (Host Klipper Link)** | `0x4000_4400` | **IRQ 38 (`vec[54]`), Priority `0x00` (highest)**. `PA2` (`AF_PP 50 MHz` TX), `PA3` (`IN_FLOATING` RX), `BRR = 0x0104` (`60 MHz / 260 = 230,769 baud`, `+0.16%` vs `230,400`), 8N1, `RXNEIE` always on, `TXEIE` enabled while TX ring non-empty. |
-| **`USART3` (`transparent_send`)** | `0x4000_4800` | **No IRQ** (polled via Klipper timer). `PB10` (`AF_PP 50 MHz` TX), `PB11` (`IN_FLOATING` RX), auto-direction RS485 (no GPIO `DE/~RE` pin). `noz0`: `BRR = 0x0104` (`230,400`, poll `2,600` cyc = `21.67 µs`); `mcu0`: `BRR = 0x0082` (`460,800`, poll `1,300` cyc = `10.83 µs`). **Never initialized on `mcu` during printing** (see `PB10`/`PB11` pin conflict below). |
-| **`ADC1`** | `0x4001_2400` | Single-conversion software trigger (`SWSTART`), `10 MHz` `ADCCLK`, `7.5`-cycle channel sample time (`0b001`), `20 µs` (`2,400` ticks) poll delay, `RSTCAL` + `CAL` at init. Sets `TSVREFE` (`CTL1` bit 23) when reading pin `0xFE` (`ADC_TEMPERATURE`, channel 16). |
-| **`IWDG`** | `0x4000_3000` | `KEY = 0x5555`, `PSC = 1` (`/8` → `5 kHz`), `RLD = 0x09C4` (`2,500` → **`500 ms`**), `KEY = 0xCCCC` start; reloaded (`0xAAAA`) in `sched_main`. |
+| Peripheral / Core Unit | Base Address | Stock Creality Firmware | `k2mcu-fw` Hardware-Offload Implementation |
+| :--- | :--- | :--- | :--- |
+| **`RCU` Clock Tree** | `0x4002_1000` | `APB1 = 60 MHz`, `APB2 = 60 MHz`, `ADCPSC = /6` (`10 MHz`), `IRC8M`/`PMU` left on | **`APB2 = 120 MHz`** (Datasheet Table 4-3 max — 2× faster GPIO/SPI0/EXTI), **`ADCPSC = /12`** (`10.0 MHz` exact), `IRC8M` + `PMU` APB1 clock + unused `GPIOD` (`noz0`) gated off post-PLL |
+| **`DWT->CYCCNT`** | `0xE000_1004` | Free-running `32-bit` `120.000 MHz` (`8.333 ns/tick`) master Klipper clock (`CoreDebug->DEMCR.TRCENA` required first) | Same (`120.000 MHz` master clock) |
+| **`TIMER1` + `SysTick`** | `0x4000_0000` / `0xE000_E010` | `SysTick`-only (`prio 0x20`), stopped & reloaded on every timer event | **Dual-tier scheduler (`prio 0x20`):** free-running `120 MHz` **`TIMER1_CH0CV`** (IRQ 28, Vec 44) for `<= 250 µs` motion intervals (`8.33 ns` resolution, zero counter-stop drift) + `24-bit SysTick` for `> 250 µs` (`100 ms` idle `WFI` heartbeat), with `SF_OPT_UNSTEP` single-ISR stepping at `step_pulse_duration: 0.0000005` (`500 ns`) |
+| **`USART2` + `DMA0_CH5/6`** | `0x4000_4400` / `0x4002_0000` | IRQ 38 (`vec[54]`, `prio 0x00`), per-byte `RXNEIE`/`TXEIE` (`~46k` IRQs/s at `230,400` baud) | **`DMA0_CH5` (Vec 32) circular `256 B` RX + `USART2 IDLEIE` (Vec 54)** + **`DMA0_CH6` (Vec 33) linear burst TX** (`prio 0x00`, zero per-byte RX/TX IRQs, zero `dmb sy` barriers) |
+| **`SPI0` (`nozzle_mcu`)** | `0x4001_3000` | 100% GPIO bit-banged (`PA5/PA6/PA7`) | **Auto-promoted hardware `SPI0`** on `PA5/PA6/PA7` (`120 MHz / 32 = 3.75 MHz` hardware shift register for `LIS2DW` 1600 Hz FIFO reads) |
+| **`EXTI9_5` / `EXTI15_10`** | `0x4001_0400` | Software `1.5 ms` timer polling (`333 Hz` Nyquist — aliases above `10,000 RPM`!) & busy `poll_background` | **Hardware `EXTI` (`prio 0x10`, Vec 39 & Vec 56)** for fan tachometers (`PC6`, `PA12`, `PC13`, zero high-RPM aliasing) and `PRTouch` falling-edge wakeups (`PC7` on `mcu`, `PB14` CS1237 DRDY on `nozzle_mcu`) |
+| **`USART3` (`transparent_send`)** | `0x4000_4800` | Polled at `46.15 kHz` (`21.67 µs` timer) on `noz0`; compiled into `mcu0` | **Interrupt-driven `USART3` (IRQ 39, Vec 55, `prio 0x30` below step timer)** + single deadline timer on `noz0`; **100% dead-stripped & Vector[55] trapped to `_k2mcu_fault_trap` on `mcu0`** (protects `PB10`/`PB11`) |
+| **`ADC1`** | `0x4001_2400` | Single-conversion `SWSTART`, `10 MHz` `ADCCLK`, `TSVREFE` on `0xFE` | Single-conversion `SWSTART`, `10 MHz` `ADCCLK`, `239.5`-cycle sample (`23.95 µs >= 17.1 µs`), `ADCON=1` preserves calibration, `TSVREN` enabled on-demand only for `PIN_ADC_TEMPERATURE` |
+| **`IWDG`** | `0x4000_3000` | `KEY = 0x5555`, `PSC = 1` (`/8` → `5 kHz`), `RLD = 2,500` (`500 ms`) | Same (`500 ms` hardware watchdog fed in `poll_background`) |
 
 ### Boot-Time `INITIAL_PINS` Safety Ordering & `nozzle_mcu:PB15` Polarity Quirk
 
@@ -386,10 +389,10 @@ K2-OpenKlipper/
 
 Every `nix build '.?submodules=1#k2mcu-fw'` artifact must pass automated ELF + `.bin` auditing before it can ever be flashed:
 1. **Zero Flash Controller Access:** Disassembly contains zero references to `0x4002_2xxx` (`FMC`) — the `12 KiB` bootloader at `0x0800_0000..0x0800_2FFF` is structurally unwritable.
-2. **Board-Specific CRC-16 & Memory Bounds:** `k2mcu-main-gd32f303xe.bin` validated with `CRC-16/XMODEM`, `MSP = 0x2001_0000`, `<= 96 KiB`; `k2mcu-noz-gd32f303xb.bin` validated with `CRC-16/BUYPASS`, `MSP = 0x2000_8000`, `<= 96 KiB`; static RAM leaves `>= 8 KiB` stack/move-pool headroom.
-3. **Fault/Panic Heater-Cutoff Proof:** `NMI`, `HardFault`, `MemManage`, `BusFault`, `UsageFault`, and `#[panic_handler]` all branch directly to a single naked trap that clears `PC8`, `PC12`, `PB8`, `PB6`, and sets `PA9`/`PB2` HIGH (disabling heaters & motors) before triggering `NVIC_SystemReset()` into DFU.
-4. **No Accidental `USART3` on `mcu`:** `k2mcu_main_gd32f303xe` contains zero `0x4000_4800` (`USART3`) register accesses, structurally eliminating the `PB10`/`PB11` Y-step/X-endstop conflict.
-5. **ISR Stack & Latency Budget:** `USART2_IRQHandler` (`prio 0x00`) and `SysTick_Handler` (`prio 0x20`) stay under strict stack bounds (`<= 512 B` each) with zero heap allocation or blocking loops inside ISRs.
+2. **Board-Specific CRC-16, Specialization & Memory Bounds:** `k2mcu-main-gd32f303xe.bin` (`MainBoardSpec`, `4,096` move slots, `61.20 KiB` Flash, `.data = 0 B`, `53.39 KiB` SRAM, `10.61 KiB` stack headroom) is validated with `CRC-16/XMODEM`, `MSP = 0x2001_0000`, `<= 96 KiB`; `k2mcu-noz-gd32f303xb.bin` (`NozzleBoardSpec`, `1,792` move slots, `67.99 KiB` Flash, `.data = 0 B`, `25.93 KiB` SRAM, `6.07 KiB` stack headroom) is validated with `CRC-16/BUYPASS`, `MSP = 0x2000_8000`, `<= 96 KiB`.
+3. **Fault/Panic Heater-Cutoff Proof:** `NMI`, `HardFault`, `MemManage`, `BusFault`, `UsageFault`, every unused vector, and `#[panic_handler]` all branch directly to a single trap that clears `PC8`, `PC12`, `PB8`, `PB6`, and sets `PA9`/`PB2` HIGH (disabling heaters & motors) before triggering `NVIC_SystemReset()` into DFU.
+4. **No Accidental `USART3` on `mcu`:** `k2mcu_main_gd32f303xe` contains zero `0x4000_4800` (`USART3`) register accesses and traps Vector[55] (`USART3`) to `_k2mcu_fault_trap`, structurally eliminating the `PB10`/`PB11` Y-step/X-endstop conflict.
+5. **ISR Stack & Latency Budget:** All active ISRs (`USART2`, `DMA0_CH5`, `DMA0_CH6`, `EXTI9_5`, `EXTI15_10`, `TIMER1`/`SysTick`, and `USART3` on `noz0`) stay under strict stack bounds (`<= 512 B` each) with zero heap allocation, zero `dmb` barriers, zero `u64_div_rem`, and zero blocking loops inside ISRs.
 
 ### 6.3 Virtual-First 4-Layer Simulation & Testing Strategy
 

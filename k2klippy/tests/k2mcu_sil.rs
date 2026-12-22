@@ -198,6 +198,22 @@ impl McuHardware for SocketMcuHal {
         if prev != high {
             self.gpio_out[i] = high;
             self.tel.edge_counts[i].fetch_add(1, Ordering::AcqRel);
+            // Count rising edges (`high && !prev`) for physical CoreXY/Z step position!
+            if high {
+                let mut p = self.tel.plant.lock().unwrap();
+                if p.enabled {
+                    if pin == PB8 {
+                        let dir = self.gpio_out[k2mcu_core::board::PB7 as usize];
+                        p.a_steps += if dir { 1 } else { -1 };
+                    } else if pin == PB10 {
+                        let dir = self.gpio_out[k2mcu_core::board::PB9 as usize];
+                        p.b_steps += if dir { 1 } else { -1 };
+                    } else if pin == PB6 {
+                        let dir = self.gpio_out[k2mcu_core::board::PB5 as usize];
+                        p.z_steps += if dir { 1 } else { -1 };
+                    }
+                }
+            }
         }
         self.tel.octl[i].store(high, Ordering::Release);
         if self.lis_enabled {
@@ -240,27 +256,8 @@ impl McuHardware for SocketMcuHal {
     }
 
     fn gpio_toggle(&mut self, pin: u8) {
-        let i = (pin as usize) & 63;
-        let next = !self.gpio_out[i];
-        self.gpio_out[i] = next;
-        self.tel.octl[i].store(next, Ordering::Release);
-        self.tel.edge_counts[i].fetch_add(1, Ordering::AcqRel);
-        // On 2-edge mode, count rising edges (`next == true`) for physical step position!
-        if next {
-            let mut p = self.tel.plant.lock().unwrap();
-            if p.enabled {
-                if pin == PB8 {
-                    let dir = self.gpio_out[k2mcu_core::board::PB7 as usize];
-                    p.a_steps += if dir { 1 } else { -1 };
-                } else if pin == PB10 {
-                    let dir = self.gpio_out[k2mcu_core::board::PB9 as usize];
-                    p.b_steps += if dir { 1 } else { -1 };
-                } else if pin == PB6 {
-                    let dir = self.gpio_out[k2mcu_core::board::PB5 as usize];
-                    p.z_steps += if dir { 1 } else { -1 };
-                }
-            }
-        }
+        let next = !self.gpio_out[(pin as usize) & 63];
+        self.gpio_write(pin, next);
     }
 
     fn gpio_read_input(&self, pin: u8) -> bool {
@@ -598,13 +595,13 @@ fn k2klippy_boots_homes_prints_and_shuts_down_real_k2mcu_core_dual_mcus() {
     let mcu_sock = tmp_dir.join("mcu.sock");
     let noz_sock = tmp_dir.join("nozzle_mcu.sock");
 
-    let mcu = LiveK2McuServer::spawn::<3360>(
+    let mcu = LiveK2McuServer::spawn::<4096>(
         mcu_sock.clone(),
         BoardProfile::MainGd32f303xe,
         60.0,
         true,
     );
-    let noz = LiveK2McuServer::spawn::<1408>(
+    let noz = LiveK2McuServer::spawn::<1792>(
         noz_sock.clone(),
         BoardProfile::NozzleGd32f303xb,
         215.0,
@@ -1211,7 +1208,7 @@ fn k2klippy_load_filament_m109_long_wait_and_purge_never_hits_stepper_too_far_in
         0.0,
     );
     // Inject +400 ppm oscillator skew on nozzle_mcu so stale SecondarySync would drift visibly.
-    let noz = LiveK2McuServer::spawn_with_skew::<1408>(
+    let noz = LiveK2McuServer::spawn_with_skew::<1792>(
         noz_sock.clone(),
         BoardProfile::NozzleGd32f303xb,
         88.0,

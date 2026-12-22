@@ -22,11 +22,11 @@ pub fn filter_closest_prev(buf: &mut [i32]) {
     if buf.len() < 2 {
         return;
     }
-    let anchor = buf[0] as i64;
-    let mut best_diff: u64 = u64::MAX;
+    let anchor = buf[0];
+    let mut best_diff: u32 = u32::MAX;
     let mut best_val = buf[1];
     for &v in &buf[1..] {
-        let d = (v as i64 - anchor).unsigned_abs();
+        let d = v.abs_diff(anchor);
         if d < best_diff {
             best_diff = d;
             best_val = v;
@@ -44,12 +44,12 @@ pub fn filter_closest(slice: &[i32]) -> i32 {
     if slice.len() == 1 {
         return slice[0];
     }
-    let mut best_diff: u64 = u64::MAX;
+    let mut best_diff: u32 = u32::MAX;
     let mut best_a = slice[0];
     let mut best_b = slice[1];
     for i in 0..slice.len() {
         for j in (i + 1)..slice.len() {
-            let d = (slice[i] as i64 - slice[j] as i64).unsigned_abs();
+            let d = slice[i].abs_diff(slice[j]);
             if d < best_diff {
                 best_diff = d;
                 best_a = slice[i];
@@ -57,7 +57,8 @@ pub fn filter_closest(slice: &[i32]) -> i32 {
             }
         }
     }
-    (((best_a as i64) + (best_b as i64)) / 2) as i32
+    let sum = (best_a as i64) + (best_b as i64);
+    (sum / 2) as i32
 }
 
 /// Chipsea `CS1237` 24-bit sigma-delta ADC bit-bang driver (`clk_pin = PB13`, `sdo_pin = PB14`).
@@ -153,6 +154,10 @@ impl Cs1237 {
     }
 }
 
+const PRTOUCH_BUF_MASK: usize = PRTOUCH_BUF_LEN - 1;
+const HF_RING_LEN: usize = 32;
+const HF_RING_MASK: usize = HF_RING_LEN - 1;
+
 #[derive(Clone)]
 pub struct PrtouchChannel {
     pub configured: bool,
@@ -162,10 +167,14 @@ pub struct PrtouchChannel {
     pub cfg_step: u32,
     pub cfg_readback: u8,
     pub sample_cnt: u32,
+    /// Circular ring head: logical index `i` (`0`=oldest .. `63`=newest) lives at `(head + i) & 63`.
+    pub head: u8,
+    pub hf_head: u8,
     pub ticks: [u32; PRTOUCH_BUF_LEN],
     pub src: [i32; PRTOUCH_BUF_LEN],
     pub flt: [i32; PRTOUCH_BUF_LEN],
-    pub hf_hist: [i32; 21],
+    /// Circular ring for 21-sample delayed baseline history (oldest at `hf_head`, newest at `(hf_head + 20) & 31`).
+    pub hf_hist: [i32; HF_RING_LEN],
     pub stream_ticks: DeltaZipEncoder,
     pub stream_datas: DeltaZipEncoder,
 }
@@ -180,10 +189,12 @@ impl PrtouchChannel {
             cfg_step: 0,
             cfg_readback: 0,
             sample_cnt: 0,
+            head: 0,
+            hf_head: 0,
             ticks: [0; PRTOUCH_BUF_LEN],
             src: [0; PRTOUCH_BUF_LEN],
             flt: [0; PRTOUCH_BUF_LEN],
-            hf_hist: [0; 21],
+            hf_hist: [0; HF_RING_LEN],
             stream_ticks: DeltaZipEncoder::new(),
             stream_datas: DeltaZipEncoder::new(),
         }
@@ -193,12 +204,24 @@ impl PrtouchChannel {
         self.cfg_step = 0;
         self.cfg_readback = 0;
         self.sample_cnt = 0;
+        self.head = 0;
+        self.hf_head = 0;
         self.ticks = [0; PRTOUCH_BUF_LEN];
         self.src = [0; PRTOUCH_BUF_LEN];
         self.flt = [0; PRTOUCH_BUF_LEN];
-        self.hf_hist = [0; 21];
+        self.hf_hist = [0; HF_RING_LEN];
         self.stream_ticks.reset();
         self.stream_datas.reset();
+    }
+
+    #[inline(always)]
+    fn ring_idx(&self, logical: usize) -> usize {
+        (self.head as usize + logical) & PRTOUCH_BUF_MASK
+    }
+
+    #[inline(always)]
+    fn hf_idx(&self, logical: usize) -> usize {
+        (self.hf_head as usize + logical) & HF_RING_MASK
     }
 }
 
@@ -220,44 +243,49 @@ pub struct PrtouchPresPacket {
     pub datas_len: usize,
 }
 
-pub struct PrtouchPres {
+pub struct PrtouchPres<const CH: usize = PRTOUCH_MAX_CH> {
     pub configured: bool,
     pub oid: u8,
     pub swp_pin: u8,
     pub num_channels: usize,
-    pub channels: [PrtouchChannel; PRTOUCH_MAX_CH],
+    pub channels: [PrtouchChannel; CH],
     pub cfg_regs: u8,
     pub acq_tick: u32,
     pub last_tick: u32,
     pub ned_tftr: u8,
     pub ned_hftr: u8,
     pub ned_lftr: u32,
+    /// Precomputed Q15 IIR alpha (`round(ned_lftr * 32768 / 1000)`) — eliminates 64-bit division per sample!
+    pub lftr_q15: u32,
     pub min_hold: i32,
     pub max_hold: i32,
     pub add_hold: i32,
     pub lmt_dead: u32,
     pub tri_chxs: u8,
+    pub exti_armed: bool,
 }
 
-impl PrtouchPres {
+impl<const CH: usize> PrtouchPres<CH> {
     pub const fn new() -> Self {
         Self {
             configured: false,
             oid: 0,
             swp_pin: 0,
             num_channels: 0,
-            channels: [PrtouchChannel::new(), PrtouchChannel::new()],
+            channels: [const { PrtouchChannel::new() }; CH],
             cfg_regs: 0,
             acq_tick: 0,
             last_tick: 0,
             ned_tftr: 0,
             ned_hftr: 0,
             ned_lftr: 0,
+            lftr_q15: 0,
             min_hold: 0,
             max_hold: 0,
             add_hold: 0,
             lmt_dead: 0,
             tri_chxs: 0,
+            exti_armed: false,
         }
     }
 
@@ -276,7 +304,7 @@ impl PrtouchPres {
         hw.gpio_config_output(swp_pin, true); // Idle HIGH (untriggered)
 
         let ch_i = idx as usize;
-        if ch_i >= PRTOUCH_MAX_CH {
+        if ch_i >= CH {
             return 1;
         }
         let is_adc = clk_pin == sdo_pin;
@@ -320,6 +348,7 @@ impl PrtouchPres {
         self.ned_tftr = ned_tftr;
         self.ned_hftr = ned_hftr;
         self.ned_lftr = ned_lftr;
+        self.lftr_q15 = ((ned_lftr.min(1000) << 15) + 500) / 1000;
         self.min_hold = min_hold;
         self.max_hold = max_hold;
         self.add_hold = add_hold;
@@ -330,6 +359,12 @@ impl PrtouchPres {
         }
         // Release swap pin HIGH on arming.
         hw.gpio_write(self.swp_pin, true);
+        // Arm falling-edge EXTI on CS1237 DRDY (`PB14`) so the CPU can WFI-sleep between 1280 Hz samples!
+        self.exti_armed = if self.num_channels == 1 && !self.channels[0].is_adc {
+            hw.exti_arm_prtouch_falling(self.channels[0].sdo_pin)
+        } else {
+            false
+        };
     }
 
     #[inline]
@@ -337,7 +372,20 @@ impl PrtouchPres {
         self.configured && self.acq_tick != 0 && self.num_channels > 0
     }
 
+    /// True when the background loop can safely enter `WFI` without missing a CS1237 DRDY transition.
+    #[inline]
+    pub fn can_sleep<H: McuHardware>(&self, hw: &H) -> bool {
+        if !self.is_active() {
+            return true;
+        }
+        self.exti_armed && self.num_channels > 0 && hw.gpio_read_input(self.channels[0].sdo_pin)
+    }
+
     pub fn stop<H: McuHardware>(&mut self, hw: &mut H, sta_swap: u8) {
+        if self.exti_armed && self.num_channels > 0 {
+            hw.exti_disarm_prtouch(self.channels[0].sdo_pin);
+            self.exti_armed = false;
+        }
         self.acq_tick = 0;
         hw.gpio_write(self.swp_pin, sta_swap != 0);
     }
@@ -382,6 +430,17 @@ impl PrtouchPres {
                     None => continue,
                 }
             } else {
+                // Consume any latched EXTI DRDY wakeup and check actual DRDY pin level.
+                if self.exti_armed {
+                    let _ = hw.exti_take_prtouch_event();
+                }
+                if hw.gpio_read_input(ch.sdo_pin) {
+                    continue;
+                }
+                // Temporarily mask EXTI on `sdo_pin` while shifting bits so data transitions don't fire IRQ!
+                if self.exti_armed {
+                    hw.exti_disarm_prtouch(ch.sdo_pin);
+                }
                 // CS1237 config handshake: alternate write (0x65) / read (0x56) until readback == cfg_regs.
                 if ch.cfg_readback != self.cfg_regs {
                     let do_write = (ch.cfg_step & 1) == 0;
@@ -393,9 +452,15 @@ impl PrtouchPres {
                         }
                         ch.cfg_step = ch.cfg_step.wrapping_add(1);
                     }
+                    if self.exti_armed {
+                        let _ = hw.exti_arm_prtouch_falling(ch.sdo_pin);
+                    }
                     continue;
                 }
                 let v = Cs1237::read_sample(hw, ch.clk_pin, ch.sdo_pin);
+                if self.exti_armed {
+                    let _ = hw.exti_arm_prtouch_falling(ch.sdo_pin);
+                }
                 if v == CS1237_NOT_READY {
                     continue;
                 }
@@ -432,46 +497,70 @@ impl PrtouchPres {
             // Seed history on sample 0 to eliminate startup DC-step transient from non-zero load-cell offset.
             if ch.sample_cnt == 0 {
                 ch.src = [raw; PRTOUCH_BUF_LEN];
-                ch.hf_hist = [raw; 21];
+                ch.hf_hist = [raw; HF_RING_LEN];
+                ch.head = 0;
+                ch.hf_head = 0;
             }
-            // Trigger mode: shift 64-entry rolling buffers left by 1.
-            ch.ticks.copy_within(1..PRTOUCH_BUF_LEN, 0);
-            ch.src.copy_within(1..PRTOUCH_BUF_LEN, 0);
-            ch.flt.copy_within(1..PRTOUCH_BUF_LEN, 0);
-            ch.ticks[PRTOUCH_BUF_LEN - 1] = sample_tick;
-            ch.src[PRTOUCH_BUF_LEN - 1] = raw;
+            // O(1) ring advance (zero `memmove`!): old oldest slot becomes new logical index 63.
+            let wr = ch.head as usize;
+            ch.head = (ch.head + 1) & (PRTOUCH_BUF_MASK as u8);
+            ch.ticks[wr] = sample_tick;
+            ch.src[wr] = raw;
 
             let mut filtered = raw;
             // High-pass delayed baseline removal (`ned_hftr != 0`):
-            // Shift 21-sample `hf_hist` left, feed `src[20]` (43 samples behind `raw`) into
-            // `hf_hist[20]`, compute 16-sample mean over already-cleaned `hf_hist[0..16]`
-            // (~55-sample total baseline delay, ~43 ms at 1280 Hz), then spike-filter
-            // `hf_hist[16]` against `hf_hist[15]` over `hf_hist[16..21]` before it shifts in.
+            // Advance 21-sample `hf_hist` ring, feed logical `src[20]` into `hf_hist[20]`,
+            // compute 16-sample mean over `hf_hist[0..16]` in `i32` (fits 24-bit x 16 with 16x margin!),
+            // then spike-filter `hf_hist[16]` against `hf_hist[15]` over `hf_hist[16..21]`.
             if self.ned_hftr != 0 {
-                ch.hf_hist.copy_within(1..21, 0);
-                ch.hf_hist[20] = ch.src[20];
-                let mut sum: i64 = 0;
-                for &v in &ch.hf_hist[0..16] {
-                    sum += v as i64;
+                ch.hf_head = (ch.hf_head + 1) & (HF_RING_MASK as u8);
+                let src20 = ch.src[ch.ring_idx(20)];
+                let hf20 = ch.hf_idx(20);
+                ch.hf_hist[hf20] = src20;
+                let mut sum: i32 = 0;
+                for k in 0..16 {
+                    sum = sum.wrapping_add(ch.hf_hist[ch.hf_idx(k)]);
                 }
-                filter_closest_prev(&mut ch.hf_hist[15..21]);
-                let avg16 = (sum / 16) as i32;
+                let mut hwin = [
+                    ch.hf_hist[ch.hf_idx(15)],
+                    ch.hf_hist[ch.hf_idx(16)],
+                    ch.hf_hist[ch.hf_idx(17)],
+                    ch.hf_hist[ch.hf_idx(18)],
+                    ch.hf_hist[ch.hf_idx(19)],
+                    ch.hf_hist[ch.hf_idx(20)],
+                ];
+                filter_closest_prev(&mut hwin);
+                let hf16 = ch.hf_idx(16);
+                ch.hf_hist[hf16] = hwin[1];
+                let avg16 = sum / 16;
                 filtered = raw.wrapping_sub(avg16);
             }
-            ch.flt[PRTOUCH_BUF_LEN - 1] = filtered;
+            ch.flt[wr] = filtered;
 
             // 5-point lookahead spike rejection (`ned_tftr != 0`):
-            // smooth `flt[59]` against `flt[58]` over `flt[59..64]`.
+            // smooth logical `flt[59]` against `flt[58]` over `flt[59..64]`.
+            let i58 = ch.ring_idx(58);
+            let i59 = ch.ring_idx(59);
             if self.ned_tftr != 0 {
-                filter_closest_prev(&mut ch.flt[58..64]);
+                let mut twin = [
+                    ch.flt[i58],
+                    ch.flt[i59],
+                    ch.flt[ch.ring_idx(60)],
+                    ch.flt[ch.ring_idx(61)],
+                    ch.flt[ch.ring_idx(62)],
+                    ch.flt[wr],
+                ];
+                filter_closest_prev(&mut twin);
+                ch.flt[i59] = twin[1];
             }
 
-            // 1st-order IIR low-pass (`ned_lftr != 0`, `alpha = ned_lftr / 1000`, integer fixed-point).
+            // 1st-order IIR low-pass (`ned_lftr != 0`, Q15 fixed-point — zero 64-bit software division!).
             if self.ned_lftr != 0 && ch.sample_cnt > 5 {
-                let a = self.ned_lftr.min(1000) as i64;
-                let prev = ch.flt[58] as i64;
-                let cur = ch.flt[59] as i64;
-                ch.flt[59] = (((1000 - a) * prev + a * cur) / 1000) as i32;
+                let prev = ch.flt[i58];
+                let cur = ch.flt[i59];
+                let delta = (cur as i64) - (prev as i64);
+                let step = (delta * (self.lftr_q15 as i64)) >> 15;
+                ch.flt[i59] = prev.wrapping_add(step as i32);
             }
 
             ch.sample_cnt = ch.sample_cnt.wrapping_add(1);
@@ -482,20 +571,25 @@ impl PrtouchPres {
             // Evaluate hardware trigger rule.
             let triggered = if ch.is_adc {
                 let n = self.min_hold.clamp(1, PRTOUCH_BUF_LEN as i32) as usize;
-                ch.flt[PRTOUCH_BUF_LEN - n..PRTOUCH_BUF_LEN]
-                    .iter()
-                    .all(|&v| v >= self.max_hold)
+                let mut ok = true;
+                for k in (PRTOUCH_BUF_LEN - n)..PRTOUCH_BUF_LEN {
+                    if ch.flt[ch.ring_idx(k)] < self.max_hold {
+                        ok = false;
+                        break;
+                    }
+                }
+                ok
             } else {
                 let mut w = [
-                    ch.flt[59],
-                    ch.flt[60],
-                    ch.flt[61],
-                    ch.flt[62],
-                    ch.flt[63],
+                    ch.flt[i59],
+                    ch.flt[ch.ring_idx(60)],
+                    ch.flt[ch.ring_idx(61)],
+                    ch.flt[ch.ring_idx(62)],
+                    ch.flt[wr],
                 ];
                 filter_closest_prev(&mut w[0..4]);
                 filter_closest_prev(&mut w[1..5]);
-                let negated = ch.flt[0] > ch.flt[63];
+                let negated = ch.flt[ch.ring_idx(0)] > ch.flt[wr];
                 if negated {
                     for v in &mut w {
                         *v = v.wrapping_neg();
@@ -509,9 +603,10 @@ impl PrtouchPres {
                 if over_max {
                     true
                 } else if mono && ladder {
-                    // Historical dominance check across `flt[0..=60]`.
+                    // Historical dominance check across logical `flt[0..=60]`.
                     let mut dom = true;
-                    for &h in &ch.flt[0..=60] {
+                    for k in 0..=60 {
+                        let h = ch.flt[ch.ring_idx(k)];
                         let hv = if negated { h.wrapping_neg() } else { h };
                         if hv > w[2] {
                             dom = false;
@@ -531,6 +626,10 @@ impl PrtouchPres {
 
         if self.tri_chxs != 0 {
             // Pull `PA15` LOW and freeze capture immediately.
+            if self.exti_armed && self.num_channels > 0 {
+                hw.exti_disarm_prtouch(self.channels[0].sdo_pin);
+                self.exti_armed = false;
+            }
             hw.gpio_write(self.swp_pin, false);
             self.acq_tick = 0;
         }
@@ -550,15 +649,16 @@ impl PrtouchPres {
         let mut t_out = [0u8; 64];
         let mut d_out = [0u8; 64];
 
-        if ch_idx >= PRTOUCH_MAX_CH || idx >= PRTOUCH_BUF_LEN {
+        if ch_idx >= CH || idx >= PRTOUCH_BUF_LEN {
             return (0, t_out, 0, d_out, 0);
         }
         let ch = &self.channels[ch_idx];
         let end = (idx + len).min(PRTOUCH_BUF_LEN);
         let mut sent = 0u8;
         for i in idx..end {
-            let tl = t_zip.push(ch.ticks[i] as i32).unwrap_or(64);
-            let val = if is_src { ch.src[i] } else { ch.flt[i] };
+            let p = ch.ring_idx(i);
+            let tl = t_zip.push(ch.ticks[p] as i32).unwrap_or(64);
+            let val = if is_src { ch.src[p] } else { ch.flt[p] };
             let dl = d_zip.push(val).unwrap_or(64);
             sent += 1;
             if tl + dl > 41 {
@@ -571,13 +671,14 @@ impl PrtouchPres {
     }
 }
 
-impl Default for PrtouchPres {
+impl<const CH: usize> Default for PrtouchPres<CH> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-/// Mainboard `prtouch_step`: records `(DWT->CYCCNT, z_pos)` and freezes immediately on `!PC7` LOW.
+/// Mainboard `prtouch_step`: records `(DWT->CYCCNT, z_pos)` in an `O(1)` ring buffer and freezes
+/// immediately on `!PC7` LOW (accelerated by hardware falling-edge `EXTI7` on GD32F303).
 pub struct PrtouchStep {
     pub configured: bool,
     pub oid: u8,
@@ -587,6 +688,11 @@ pub struct PrtouchStep {
     pub swp_pin: u8,
     pub acq_tick: u32,
     pub last_tick: u32,
+    pub timer_active: bool,
+    pub waketime: u32,
+    pub pending_sample: bool,
+    pub exti_armed: bool,
+    pub head: u8,
     pub ticks: [u32; PRTOUCH_BUF_LEN],
     pub z_pos: [i32; PRTOUCH_BUF_LEN],
 }
@@ -602,6 +708,11 @@ impl PrtouchStep {
             swp_pin: 0,
             acq_tick: 0,
             last_tick: 0,
+            timer_active: false,
+            waketime: 0,
+            pending_sample: false,
+            exti_armed: false,
+            head: 0,
             ticks: [0; PRTOUCH_BUF_LEN],
             z_pos: [0; PRTOUCH_BUF_LEN],
         }
@@ -623,14 +734,28 @@ impl PrtouchStep {
         self.oid_zstp = oid_zstp;
         self.swp_pin = swp_pin;
         self.acq_tick = 0;
+        self.timer_active = false;
+        self.pending_sample = false;
+        self.exti_armed = false;
+        self.head = 0;
         hw.gpio_config_input(swp_pin, 1);
     }
 
     pub fn start<H: McuHardware>(&mut self, hw: &mut H, aqc_tick: u32) {
         self.acq_tick = aqc_tick;
-        self.last_tick = hw.clock_ticks();
+        let now = hw.clock_ticks();
+        self.last_tick = now;
+        self.head = 0;
         self.ticks = [0; PRTOUCH_BUF_LEN];
         self.z_pos = [0; PRTOUCH_BUF_LEN];
+        self.pending_sample = false;
+        self.exti_armed = hw.exti_arm_prtouch_falling(self.swp_pin);
+        if aqc_tick != 0 {
+            self.waketime = now.wrapping_add(aqc_tick);
+            self.timer_active = true;
+        } else {
+            self.timer_active = false;
+        }
     }
 
     #[inline]
@@ -638,31 +763,70 @@ impl PrtouchStep {
         self.configured && self.acq_tick != 0
     }
 
+    #[inline]
+    pub fn can_sleep(&self) -> bool {
+        !self.is_active() || self.exti_armed
+    }
+
+    #[inline]
+    pub fn on_timer(&mut self) {
+        if !self.timer_active || self.acq_tick == 0 {
+            self.timer_active = false;
+            return;
+        }
+        self.waketime = self.waketime.wrapping_add(self.acq_tick);
+        self.pending_sample = true;
+    }
+
+    #[inline]
+    pub fn latest_z_pos(&self) -> i32 {
+        let newest = (self.head as usize).wrapping_sub(1) & PRTOUCH_BUF_MASK;
+        self.z_pos[newest]
+    }
+
     pub fn stop<H: McuHardware>(&mut self, hw: &mut H) -> u8 {
+        if self.exti_armed {
+            hw.exti_disarm_prtouch(self.swp_pin);
+            self.exti_armed = false;
+        }
         self.acq_tick = 0;
+        self.timer_active = false;
+        self.pending_sample = false;
         hw.gpio_read_input(self.swp_pin) as u8
     }
 
-    /// Poll in `sched_main`: samples periodically at `acq_tick`, and immediately snapshots & freezes on `swp_pin == LOW`.
+    /// Poll in `sched_main`: samples periodically at `acq_tick`, and immediately snapshots & freezes
+    /// on `EXTI` falling edge or `swp_pin == LOW`.
     pub fn poll<H: McuHardware>(&mut self, hw: &mut H, z_position: i32) {
         if !self.configured || self.acq_tick == 0 {
             return;
         }
-        let now = hw.clock_ticks();
-        let swp_low = !hw.gpio_read_input(self.swp_pin);
-        let due = now.wrapping_sub(self.last_tick) >= self.acq_tick;
+        let exti_ts = if self.exti_armed {
+            hw.exti_take_prtouch_event()
+        } else {
+            None
+        };
+        let now = exti_ts.unwrap_or_else(|| hw.clock_ticks());
+        let swp_low = exti_ts.is_some() || !hw.gpio_read_input(self.swp_pin);
+        let due = self.pending_sample || now.wrapping_sub(self.last_tick) >= self.acq_tick;
         if !due && !swp_low {
             return;
         }
+        self.pending_sample = false;
         if due {
             self.last_tick = now;
         }
-        self.ticks.copy_within(1..PRTOUCH_BUF_LEN, 0);
-        self.z_pos.copy_within(1..PRTOUCH_BUF_LEN, 0);
-        self.ticks[PRTOUCH_BUF_LEN - 1] = now;
-        self.z_pos[PRTOUCH_BUF_LEN - 1] = z_position;
+        let wr = self.head as usize;
+        self.head = (self.head + 1) & (PRTOUCH_BUF_MASK as u8);
+        self.ticks[wr] = now;
+        self.z_pos[wr] = z_position;
         if swp_low || !hw.gpio_read_input(self.swp_pin) {
+            if self.exti_armed {
+                hw.exti_disarm_prtouch(self.swp_pin);
+                self.exti_armed = false;
+            }
             self.acq_tick = 0;
+            self.timer_active = false;
         }
     }
 
@@ -677,8 +841,9 @@ impl PrtouchStep {
         let end = (idx + len).min(PRTOUCH_BUF_LEN);
         let mut sent = 0u8;
         for i in idx..end {
-            let tl = t_zip.push(self.ticks[i] as i32).unwrap_or(64);
-            let dl = d_zip.push(self.z_pos[i]).unwrap_or(64);
+            let p = (self.head as usize + i) & PRTOUCH_BUF_MASK;
+            let tl = t_zip.push(self.ticks[p] as i32).unwrap_or(64);
+            let dl = d_zip.push(self.z_pos[p]).unwrap_or(64);
             sent += 1;
             if tl + dl > 41 {
                 break;
@@ -761,13 +926,13 @@ impl PrtouchApax {
         self.acq_tick = 0;
     }
 
-    pub fn poll<H: McuHardware>(
+    pub fn poll<H: McuHardware, const CH: usize>(
         &mut self,
         hw: &mut H,
-        pres: &mut PrtouchPres,
+        pres: &mut PrtouchPres<CH>,
         estp_signed_interval: i32,
     ) -> Option<PrtouchApaxPacket> {
-        if !self.configured || self.acq_tick == 0 || pres.num_channels == 0 {
+        if !self.configured || self.acq_tick == 0 || pres.num_channels == 0 || CH == 0 {
             return None;
         }
         let ch = &mut pres.channels[0];
