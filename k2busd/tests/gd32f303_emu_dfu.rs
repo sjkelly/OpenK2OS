@@ -17,9 +17,9 @@ use k2busd::dfu::{
 };
 use k2busd::proto::{build_frame, parse_frame, FUNC_RS485_ADDR, FUNC_VERSION};
 use k2mcu_core::board::{
-    MAIN_IDENTIFY_ZLIB, MAIN_INITIAL_PINS, NOZZLE_IDENTIFY_ZLIB, NOZZLE_INITIAL_PINS, PA12, PA15,
-    PA4, PA5, PA6, PA7, PA9, PB0, PB1, PB10, PB11, PB13, PB14, PB15, PB2, PB3, PB5, PB6, PB7, PB8,
-    PB9, PC1, PC12, PC4, PC6, PC7, PC8,
+    MAIN_IDENTIFY_ZLIB, MAIN_INITIAL_PINS, NOZZLE_IDENTIFY_ZLIB, NOZZLE_INITIAL_PINS, PA0, PA12,
+    PA15, PA4, PA5, PA6, PA7, PA9, PB0, PB1, PB10, PB11, PB13, PB14, PB15, PB2, PB3, PB4, PB5,
+    PB6, PB7, PB8, PB9, PC1, PC12, PC4, PC6, PC7, PC8,
 };
 use k2mcu_core::proto::{
     check_frame, cmd, encode_frame, resp, vlq_decode_bytes, vlq_decode_i32, vlq_decode_u16,
@@ -151,6 +151,7 @@ fn mcu0_dfu_boot_clocks_identify_stepgen_trsync_zalign_fancheck_tmcuart_adc_and_
     assert!(mcu.soc.pmu_high_drive_active(), "GD32F303 PMU High-Drive engaged");
     assert!(mcu.soc.swj_jtag_disabled_swd_enabled(), "AFIO SWJ_CFG = 0b010");
     assert!(mcu.soc.dwt_cyccnt_active(), "CoreDebug TRCENA + DWT CYCCNT active");
+    assert_eq!(mcu.soc.usart2_baud, 0x0060, "USART2 must boot at 625,000 bps (BRR = 0x0060 = 60 MHz / 96)");
     assert!(mcu.soc.iwdg_armed && mcu.soc.iwdg_feeds > 0, "500 ms IWDG armed and fed");
     for p in MAIN_INITIAL_PINS {
         assert_eq!(
@@ -1440,4 +1441,127 @@ fn mcu0_optimized_unstep_500ns_timer1_and_high_rpm_exti_tachometer() {
         mcu.soc.exti_irqs > exti_before,
         "PA12 tachometer must be counted in hardware EXTI15_10 ISR"
     );
+}
+
+#[test]
+fn mcu0_and_noz0_hardware_timer_pwm_offload_and_shutdown_safety() {
+    // 1. Verify `mcu0` hardware timer PWM on PA0 (TIMER4_CH0), PB4 (TIMER2_CH0 partial remap),
+    //    PB0 (TIMER2_CH2), and PB14 (TIMER0_CH1_ON), while heater PC8 (max_duration > 0) stays GPIO!
+    let main_bin = load_k2mcu_bin(McuTarget::Mcu0).expect("load mcu0 bin");
+    let mut main = VirtualGd32Mcu::new(McuTarget::Mcu0, McuRunMode::Bootloader);
+    main.boot_app_bin(&main_bin).expect("boot mcu0");
+    let mut mh = KlipperHostSession::new();
+    let _ = mh.pump_frames(&mut main, 60_000, 10);
+
+    let mut alloc = MsgBuilder::new(cmd::ALLOCATE_OIDS);
+    alloc.push_u8(6);
+    mh.send_msg(&mut main, &alloc);
+    for (oid, pin, init, def, md) in [
+        (0u8, PA0, 0u8, 0u8, 0u32),
+        (1, PB4, 0, 0, 0),
+        (2, PB0, 1, 0, 0),
+        (3, PB14, 1, 1, 0),
+        (4, PC8, 0, 0, 120_000_000), // heater: max_duration != 0 -> MUST NOT use hw PWM!
+    ] {
+        let mut cdo = MsgBuilder::new(cmd::CONFIG_DIGITAL_OUT);
+        cdo.push_u8(oid);
+        cdo.push_u32(pin as u32);
+        cdo.push_u8(init);
+        cdo.push_u8(def);
+        cdo.push_u32(md);
+        mh.send_msg(&mut main, &cdo);
+        let mut cyc = MsgBuilder::new(cmd::SET_DIGITAL_OUT_PWM_CYCLE);
+        cyc.push_u8(oid);
+        cyc.push_u32(1_200_000); // 100 Hz (cycle_time = 0.010 s)
+        mh.send_msg(&mut main, &cyc);
+    }
+    let mut fin = MsgBuilder::new(cmd::FINALIZE_CONFIG);
+    fin.push_u32(0x1122_3344);
+    mh.send_msg(&mut main, &fin);
+    mh.pump_frames(&mut main, 100_000, 10);
+
+    // Check TIMER4 (PA0), TIMER2 (PB4 + PB0 with partial remap), TIMER0 (PB14 CH1N + POEN)!
+    assert_ne!(main.soc.pwm_timers[3].ctl0 & 1, 0, "TIMER4 CEN active for PA0 exhaust fan");
+    assert_ne!(main.soc.pwm_timers[3].chctl2 & 1, 0, "TIMER4 CH0EN active for PA0");
+    assert_eq!((main.soc.afio_pcf0 >> 10) & 3, 2, "TIMER2 partial remap enabled for PB4");
+    assert_ne!(main.soc.pwm_timers[1].ctl0 & 1, 0, "TIMER2 CEN active for PB4/PB0");
+    assert_ne!(main.soc.pwm_timers[1].chctl2 & (1 | (1 << 8)), 0, "TIMER2 CH0EN & CH2EN active");
+    assert_ne!(main.soc.pwm_timers[0].cchp & (1 << 15), 0, "TIMER0 POEN set for PB14");
+    assert_ne!(main.soc.pwm_timers[0].chctl2 & (1 << 6), 0, "TIMER0 CH1NEN active for PB14");
+    assert_eq!(main.soc.pwm_timers[0].chcv[1], main.soc.pwm_timers[0].car + 1, "PB14 initial HIGH = 100%");
+
+    // Queue 50% duty on PA0 & PB14 -> verify exact half-period compare values!
+    let t_cmd = main.soc.dwt_cyccnt.wrapping_add(100_000);
+    for (oid, on) in [(0u8, 600_000u32), (3, 600_000)] {
+        let mut qdo = MsgBuilder::new(cmd::QUEUE_DIGITAL_OUT);
+        qdo.push_u8(oid);
+        qdo.push_u32(t_cmd);
+        qdo.push_u32(on);
+        mh.send_msg(&mut main, &qdo);
+    }
+    mh.pump_frames(&mut main, 100_000, 10);
+    let half = (main.soc.pwm_timers[3].car + 1) / 2;
+    assert!(
+        main.soc.pwm_timers[3].chcv[0].abs_diff(half) <= 1,
+        "PA0 50% duty expected ~{half}, got {}",
+        main.soc.pwm_timers[3].chcv[0]
+    );
+    assert!(
+        main.soc.pwm_timers[0].chcv[1].abs_diff(half) <= 1,
+        "PB14 50% duty expected ~{half}, got {}",
+        main.soc.pwm_timers[0].chcv[1]
+    );
+
+    // Emergency shutdown MUST disable TIMER0 POEN & detach hardware timers cleanly!
+    mh.send_msg(&mut main, &MsgBuilder::new(cmd::EMERGENCY_STOP));
+    mh.pump_frames(&mut main, 60_000, 10);
+    assert_eq!(main.soc.pwm_timers[0].cchp, 0, "EMERGENCY_STOP must clear TIMER0 POEN");
+    assert_eq!(main.soc.pwm_timers[3].ctl0, 0, "EMERGENCY_STOP must stop TIMER4");
+    assert!(!main.soc.gpio_octl(PA0), "PA0 returned to safe LOW default");
+    assert!(main.soc.gpio_octl(PB14), "PB14 returned to safe HIGH (active-low OFF) default");
+
+    // 2. Verify `noz0` hardware timer PWM on PB15 (TIMER0_CH2_ON, 25 kHz ultrasonic!) & PB7 (TIMER3_CH1)!
+    let noz_bin = load_k2mcu_bin(McuTarget::Noz0).expect("load noz0 bin");
+    let mut noz = VirtualGd32Mcu::new(McuTarget::Noz0, McuRunMode::Bootloader);
+    noz.boot_app_bin(&noz_bin).expect("boot noz0");
+    let mut nh = KlipperHostSession::new();
+    let _ = nh.pump_frames(&mut noz, 60_000, 10);
+    assert_eq!(noz.soc.usart2_baud, 0x0060, "noz0 USART2 must boot at 625,000 bps");
+
+    let mut nalloc = MsgBuilder::new(cmd::ALLOCATE_OIDS);
+    nalloc.push_u8(4);
+    nh.send_msg(&mut noz, &nalloc);
+    for (oid, pin, init, def, cyc_ticks) in [
+        (0u8, PB15, 1u8, 1u8, 4_800u32),    // 25 kHz ultrasonic test on TIMER0_CH2_ON!
+        (1, PB7, 0, 0, 1_200_000),          // 100 Hz on TIMER3_CH1!
+    ] {
+        let mut cdo = MsgBuilder::new(cmd::CONFIG_DIGITAL_OUT);
+        cdo.push_u8(oid);
+        cdo.push_u32(pin as u32);
+        cdo.push_u8(init);
+        cdo.push_u8(def);
+        cdo.push_u32(0);
+        nh.send_msg(&mut noz, &cdo);
+        let mut cyc = MsgBuilder::new(cmd::SET_DIGITAL_OUT_PWM_CYCLE);
+        cyc.push_u8(oid);
+        cyc.push_u32(cyc_ticks);
+        nh.send_msg(&mut noz, &cyc);
+    }
+    let mut nfin = MsgBuilder::new(cmd::FINALIZE_CONFIG);
+    nfin.push_u32(0x5566_7788);
+    nh.send_msg(&mut noz, &nfin);
+    nh.pump_frames(&mut noz, 100_000, 10);
+
+    assert_eq!(noz.soc.pwm_timers[0].psc, 0, "25 kHz PWM must use PSC=0 (120 MHz)");
+    assert_eq!(noz.soc.pwm_timers[0].car, 4_799, "25 kHz PWM must use CAR=4799 (exact 25.000 kHz)");
+    assert_ne!(noz.soc.pwm_timers[0].chctl2 & (1 << 10), 0, "TIMER0 CH2NEN active for PB15");
+    assert_ne!(noz.soc.pwm_timers[0].cchp & (1 << 15), 0, "TIMER0 POEN set for PB15");
+    assert_ne!(noz.soc.pwm_timers[2].ctl0 & 1, 0, "TIMER3 CEN active for PB7 hotend fan");
+    assert_ne!(noz.soc.pwm_timers[2].chctl2 & (1 << 4), 0, "TIMER3 CH1EN active for PB7");
+
+    // HardFault on `noz0` MUST clear TIMER0_CCHP = 0 immediately!
+    noz.cpu.enter_exception(3, &mut noz.soc).expect("inject HardFault");
+    let out = noz.run_steps(20_000, 10).expect("HardFault trap");
+    assert_eq!(out, StepOutcome::SystemReset);
+    assert_eq!(noz.soc.pwm_timers[0].cchp, 0, "HardFault trap MUST kill TIMER0 POEN");
 }

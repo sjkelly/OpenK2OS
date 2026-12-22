@@ -11,24 +11,29 @@ use core::ptr::{addr_of, addr_of_mut, read_volatile, write_volatile};
 use crate::pac::{
     dma0_ch_cnt, dma0_ch_ctl, dma0_ch_maddr, dma0_ch_paddr, gpio_base, rd32, wr32, wr8, ADC_CTL0,
     ADC_CTL1, ADC_RDATA, ADC_RSQ0, ADC_RSQ2, ADC_SAMPT0, ADC_SAMPT1, ADC_STAT, AFIO_EXTISS0,
-    DMA0_INTC, DMA_CTL_CHEN, DMA_CTL_CMEN, DMA_CTL_DIR_M2P, DMA_CTL_FTFIE, DMA_CTL_HTFIE,
-    DMA_CTL_MNAGA, DMA_CTL_PRIO_HIGH, DMA_CTL_PRIO_MED, DMA_INTC_GIFC5, DMA_INTC_GIFC6, DWT_CYCCNT,
-    EXTI_FTEN, EXTI_INTEN, EXTI_PD, EXTI_RTEN, GPIO_BC_OFF, GPIO_BOP_OFF, GPIO_CTL0_OFF,
-    GPIO_CTL1_OFF, GPIO_ISTAT_OFF, GPIO_OCTL_OFF, IWDG_CTL, NVIC_IP, NVIC_ISER, RCU_AHBEN,
-    RCU_APB1EN, RCU_APB2EN, SPI0_CTL0, SPI0_CTL1, SPI0_DATA, SPI0_STAT, SPI_STAT_RBNE,
-    SPI_STAT_TBE, SPI_STAT_TRANS, SYSTICK_CTRL, SYSTICK_LOAD, SYSTICK_VAL, TIMER1_CH0CV,
-    TIMER1_CNT, TIMER1_DMAINTEN, TIMER1_INTF, TIMER1_SWEVG, TIMER_DMAINTEN_CH0IE, TIMER_SWEVG_CH0G,
-    USART2_BASE, USART3_BASE, USART3_IRQN, USART_BAUD_OFF, USART_CTL0_OFF,
-    USART_CTL0_RE, USART_CTL0_RXNEIE, USART_CTL0_TE, USART_CTL0_TXEIE, USART_CTL0_UE,
-    USART_CTL1_OFF, USART_CTL2_DENR, USART_CTL2_DENT, USART_CTL2_OFF, USART_DATA_OFF,
-    USART_STAT_IDLE, USART_STAT_OFF, USART_STAT_ORE, USART_STAT_RXNE, USART_STAT_TC,
-    USART_STAT_TXE,
+    AFIO_PCF0, DMA0_INTC, DMA_CTL_CHEN, DMA_CTL_CMEN, DMA_CTL_DIR_M2P, DMA_CTL_FTFIE,
+    DMA_CTL_HTFIE, DMA_CTL_MNAGA, DMA_CTL_PRIO_HIGH, DMA_CTL_PRIO_MED, DMA_INTC_GIFC5,
+    DMA_INTC_GIFC6, DWT_CYCCNT, EXTI_FTEN, EXTI_INTEN, EXTI_PD, EXTI_RTEN, GPIO_BC_OFF,
+    GPIO_BOP_OFF, GPIO_CTL0_OFF, GPIO_CTL1_OFF, GPIO_ISTAT_OFF, GPIO_OCTL_OFF, IWDG_CTL, NVIC_IP,
+    NVIC_ISER, RCU_AHBEN, RCU_APB1EN, RCU_APB2EN, SPI0_CTL0, SPI0_CTL1, SPI0_DATA, SPI0_STAT,
+    SPI_STAT_RBNE, SPI_STAT_TBE, SPI_STAT_TRANS, SYSTICK_CTRL, SYSTICK_LOAD, SYSTICK_VAL,
+    TIMER0_BASE, TIMER1_CH0CV, TIMER1_CNT, TIMER1_DMAINTEN, TIMER1_INTF, TIMER1_SWEVG, TIMER2_BASE,
+    TIMER3_BASE, TIMER4_BASE, TIMER_CAR_OFF, TIMER_CCHP_OFF, TIMER_CCHP_POEN, TIMER_CH0CV_OFF,
+    TIMER_CHCTL0_OFF, TIMER_CHCTL1_OFF, TIMER_CHCTL2_OFF, TIMER_CNT_OFF, TIMER_CTL0_ARSE,
+    TIMER_CTL0_CEN, TIMER_CTL0_OFF, TIMER_DMAINTEN_CH0IE, TIMER_PSC_OFF, TIMER_SWEVG_CH0G,
+    TIMER_SWEVG_OFF, TIMER_SWEVG_UPG, USART2_BASE, USART3_BASE, USART3_IRQN, USART_BAUD_OFF,
+    USART_CTL0_OFF, USART_CTL0_RE, USART_CTL0_RXNEIE, USART_CTL0_TE, USART_CTL0_TXEIE,
+    USART_CTL0_UE, USART_CTL1_OFF, USART_CTL2_DENR, USART_CTL2_DENT, USART_CTL2_OFF,
+    USART_DATA_OFF, USART_STAT_IDLE, USART_STAT_OFF, USART_STAT_ORE, USART_STAT_RXNE,
+    USART_STAT_TC, USART_STAT_TXE,
 };
 use crate::rt::{
     disable_irqs, fault_cutoff_and_reset_tagged, mask_timer_irqs, read_reset_diag, restore_irqs,
     restore_timer_irqs, RESET_TAG_CMD,
 };
-use k2mcu_core::board::{BoardProfile, PA5, PA6, PA7, PIN_ADC_TEMPERATURE};
+use k2mcu_core::board::{
+    BoardProfile, PA0, PA5, PA6, PA7, PB0, PB1, PB14, PB15, PB4, PB7, PIN_ADC_TEMPERATURE,
+};
 use k2mcu_core::McuHardware;
 
 // ============================================================================
@@ -39,15 +44,31 @@ const USART2_DMA_RX_LEN: usize = 256; // Power of 2 (>= RECEIVE_WINDOW 192 + 64)
 const USART2_DMA_RX_MASK: usize = USART2_DMA_RX_LEN - 1;
 const USART2_TX_RING_LEN: usize = 256; // Power of 2
 const USART2_TX_RING_MASK: usize = USART2_TX_RING_LEN - 1;
-/// Hold CPU awake for `100 us` (~2.3 UART byte times @ 230,400 baud) after PA3 start-bit wakeup
-/// or any popped RX byte so the final `0x7E` frame byte is dispatched within `< 1 us` of stop bit
-/// without EVER reading `USART2_DATA` from CPU (100% exclusive `DMA0_CH5` RX ownership!).
-const USART2_RX_WAKE_HOLD_TICKS: u32 = 12_000;
+/// Primary host UART baud (`60 MHz / 96 = 625,000.000 bps` — exact `0.000%` error on GD32F303 & T113-i!).
+const USART2_BRR_625K: u32 = 0x0060;
+/// Legacy host UART baud (`60 MHz / 260 = 230,769 bps`, `+0.16%`) for backward-compat auto-baud.
+const USART2_BRR_230K4: u32 = 0x0104;
+/// Hold CPU awake after PA3 start-bit wakeup or any popped RX byte so the final `0x7E` frame byte
+/// is dispatched within `< 1 us` of stop bit without EVER reading `USART2_DATA` from CPU:
+/// `50 us` (~3.1 byte times @ `625,000` bps) or `100 us` (~2.3 byte times @ `230,400` bps).
+const USART2_RX_WAKE_HOLD_FAST: u32 = 6_000;
+const USART2_RX_WAKE_HOLD_LEGACY: u32 = 12_000;
 
 static mut G_USART2_RX_BUF: [u8; USART2_DMA_RX_LEN] = [0; USART2_DMA_RX_LEN];
 static mut G_USART2_RX_TAIL: usize = 0;
 static mut G_USART2_RX_ACTIVE_UNTIL: u32 = 0;
 static mut G_USART2_RX_HOLD_ACTIVE: bool = false;
+/// `false` = primary `625,000` bps (`0x0060`), `true` = legacy `230,400` bps (`0x0104`) (zero-init `.bss`).
+static mut G_USART2_BAUD_LEGACY: bool = false;
+
+#[inline(always)]
+unsafe fn usart2_rx_wake_hold_ticks() -> u32 {
+    if read_volatile(addr_of!(G_USART2_BAUD_LEGACY)) {
+        USART2_RX_WAKE_HOLD_LEGACY
+    } else {
+        USART2_RX_WAKE_HOLD_FAST
+    }
+}
 
 static mut G_USART2_TX_BUF: [u8; USART2_TX_RING_LEN] = [0; USART2_TX_RING_LEN];
 static mut G_USART2_TX_HEAD: usize = 0;
@@ -107,6 +128,7 @@ pub unsafe fn usart2_init() {
     write_volatile(addr_of_mut!(G_USART2_RX_TAIL), 0);
     write_volatile(addr_of_mut!(G_USART2_RX_ACTIVE_UNTIL), 0);
     write_volatile(addr_of_mut!(G_USART2_RX_HOLD_ACTIVE), false);
+    write_volatile(addr_of_mut!(G_USART2_BAUD_LEGACY), false);
     write_volatile(addr_of_mut!(G_USART2_TX_HEAD), 0);
     write_volatile(addr_of_mut!(G_USART2_TX_TAIL), 0);
     write_volatile(addr_of_mut!(G_USART2_TX_DMA_LEN), 0);
@@ -132,7 +154,7 @@ pub unsafe fn usart2_init() {
     // Leave DMA0_CH6 idle until first `serial_tx_push`.
     wr32(dma0_ch_ctl(6), 0);
 
-    wr32(USART2_BASE + USART_BAUD_OFF, 0x0104); // 60 MHz / 260 = 230,769 baud (+0.16%)
+    wr32(USART2_BASE + USART_BAUD_OFF, USART2_BRR_625K); // 60 MHz / 96 = 625,000.000 baud (0.000%!)
     wr32(USART2_BASE + USART_CTL2_OFF, USART_CTL2_DENR | USART_CTL2_DENT);
     // Keep IDLEIE/RXNEIE disabled: DMA0_CH5 has 100% exclusive ownership of USART2_DATA!
     wr32(
@@ -142,14 +164,14 @@ pub unsafe fn usart2_init() {
 }
 
 /// `EXTI3` (`PA3` `USART2_RX` start-bit) wakeup handler (priority `0x00`): disarms itself immediately
-/// and holds the CPU awake for `100 us` so `DMA0_CH5` completes the frame with ZERO CPU reads of `USART2_DATA`!
+/// and holds the CPU awake so `DMA0_CH5` completes the frame with ZERO CPU reads of `USART2_DATA`!
 #[inline(always)]
 pub unsafe fn exti3_irq_handler() {
     wr32(EXTI_INTEN, rd32(EXTI_INTEN) & !(1 << 3));
     wr32(EXTI_PD, 1 << 3);
     write_volatile(
         addr_of_mut!(G_USART2_RX_ACTIVE_UNTIL),
-        rd32(DWT_CYCCNT).wrapping_add(USART2_RX_WAKE_HOLD_TICKS),
+        rd32(DWT_CYCCNT).wrapping_add(usart2_rx_wake_hold_ticks()),
     );
     write_volatile(addr_of_mut!(G_USART2_RX_HOLD_ACTIVE), true);
 }
@@ -663,7 +685,7 @@ impl<const ALLOW_USART3: bool> McuHardware for Gd32F303Hal<ALLOW_USART3> {
             );
             write_volatile(
                 addr_of_mut!(G_USART2_RX_ACTIVE_UNTIL),
-                rd32(DWT_CYCCNT).wrapping_add(USART2_RX_WAKE_HOLD_TICKS),
+                rd32(DWT_CYCCNT).wrapping_add(usart2_rx_wake_hold_ticks()),
             );
             write_volatile(addr_of_mut!(G_USART2_RX_HOLD_ACTIVE), true);
             Some(b)
@@ -991,5 +1013,360 @@ impl<const ALLOW_USART3: bool> McuHardware for Gd32F303Hal<ALLOW_USART3> {
 
     fn debug_read_diag(&self, addr: u32) -> u32 {
         read_reset_diag(addr)
+    }
+
+    fn serial_cycle_baud(&mut self) {
+        let pm = disable_irqs();
+        unsafe {
+            let next_legacy = !read_volatile(addr_of!(G_USART2_BAUD_LEGACY));
+            write_volatile(addr_of_mut!(G_USART2_BAUD_LEGACY), next_legacy);
+            let brr = if next_legacy {
+                USART2_BRR_230K4
+            } else {
+                USART2_BRR_625K
+            };
+            // Pause USART2 + DMA0_CH5/6 briefly to apply new BRR cleanly with empty RX ring.
+            wr32(USART2_BASE + USART_CTL0_OFF, 0);
+            wr32(dma0_ch_ctl(5), 0);
+            wr32(dma0_ch_ctl(6), 0);
+            wr32(DMA0_INTC, DMA_INTC_GIFC5 | DMA_INTC_GIFC6);
+            write_volatile(addr_of_mut!(G_USART2_RX_TAIL), 0);
+            write_volatile(addr_of_mut!(G_USART2_RX_HOLD_ACTIVE), false);
+            write_volatile(addr_of_mut!(G_USART2_TX_HEAD), 0);
+            write_volatile(addr_of_mut!(G_USART2_TX_TAIL), 0);
+            write_volatile(addr_of_mut!(G_USART2_TX_DMA_LEN), 0);
+            wr32(dma0_ch_cnt(5), USART2_DMA_RX_LEN as u32);
+            wr32(
+                dma0_ch_ctl(5),
+                DMA_CTL_PRIO_HIGH
+                    | DMA_CTL_MNAGA
+                    | DMA_CTL_CMEN
+                    | DMA_CTL_HTFIE
+                    | DMA_CTL_FTFIE
+                    | DMA_CTL_CHEN,
+            );
+            wr32(USART2_BASE + USART_BAUD_OFF, brr);
+            wr32(
+                USART2_BASE + USART_CTL0_OFF,
+                USART_CTL0_UE | USART_CTL0_TE | USART_CTL0_RE,
+            );
+        }
+        restore_irqs(pm);
+    }
+
+    fn hw_pwm_attach(&mut self, pin: u8, cycle_ticks: u32, initial_high: bool) -> bool {
+        let Some(slot) = hw_pwm_lookup(ALLOW_USART3, pin) else {
+            return false;
+        };
+        if cycle_ticks < 2 {
+            return false;
+        }
+        let pm = disable_irqs();
+        let ok = unsafe {
+            let tidx = slot.timer_idx as usize;
+            let cur_cycle = read_volatile(addr_of!(G_HW_PWM_CYCLE).cast::<u32>().add(tidx));
+            let cur_mask = read_volatile(addr_of!(G_HW_PWM_MASK).cast::<u8>().add(tidx));
+            if cur_mask != 0 && cur_cycle != cycle_ticks {
+                // Another channel on the same timer owns a different PWM period -> fall back cleanly to soft PWM.
+                false
+            } else {
+                // Enable timer peripheral clock (all run at 120.000 MHz: APB2=120M, APB1 timers=2*60M).
+                if slot.on_apb2 {
+                    wr32(RCU_APB2EN, rd32(RCU_APB2EN) | (1u32 << slot.rcu_bit));
+                } else {
+                    wr32(RCU_APB1EN, rd32(RCU_APB1EN) | (1u32 << slot.rcu_bit));
+                }
+                if slot.remap_timer2_partial {
+                    let pcf = rd32(AFIO_PCF0) & !(0x3u32 << 10);
+                    wr32(AFIO_PCF0, pcf | (0x2u32 << 10)); // TIMER2 partial remap: PB4/PB5/PB0/PB1
+                }
+
+                // Compute exact 16-bit prescaler & ARR so `arr_plus_1 <= 65_535` (true 0% and 100% glitch-free!).
+                let div = cycle_ticks.saturating_add(65_534) / 65_535;
+                let psc = div.saturating_sub(1);
+                let arr_plus_1 = ((cycle_ticks + (div >> 1)) / div).clamp(2, 65_535);
+                let car = arr_plus_1 - 1;
+
+                if cur_mask == 0 {
+                    wr32(slot.base + TIMER_CTL0_OFF, 0);
+                    wr32(slot.base + TIMER_PSC_OFF, psc);
+                    wr32(slot.base + TIMER_CAR_OFF, car);
+                    wr32(slot.base + TIMER_CNT_OFF, 0);
+                    write_volatile(
+                        addr_of_mut!(G_HW_PWM_CYCLE).cast::<u32>().add(tidx),
+                        cycle_ticks,
+                    );
+                    write_volatile(
+                        addr_of_mut!(G_HW_PWM_DIV).cast::<u32>().add(tidx),
+                        div,
+                    );
+                    write_volatile(
+                        addr_of_mut!(G_HW_PWM_ARR).cast::<u32>().add(tidx),
+                        arr_plus_1,
+                    );
+                }
+
+                // Configure channel for PWM mode 0 (`0b110`) + shadow preload (`CHxCOMSEN=1`) -> `0x68`.
+                let chctl_off = if slot.ch < 2 {
+                    TIMER_CHCTL0_OFF
+                } else {
+                    TIMER_CHCTL1_OFF
+                };
+                let ch_shift = ((slot.ch & 1) as u32) * 8;
+                let chctl = rd32(slot.base + chctl_off) & !(0xFFu32 << ch_shift);
+                wr32(slot.base + chctl_off, chctl | (0x68u32 << ch_shift));
+
+                // Pre-load initial compare value BEFORE enabling output pin (zero startup glitch!).
+                let init_ccr = if initial_high { arr_plus_1 } else { 0 };
+                wr32(
+                    slot.base + TIMER_CH0CV_OFF + (slot.ch as usize) * 4,
+                    init_ccr,
+                );
+                // Mirror initial state in GPIO OCTL for `query_gpio_status`.
+                let gbase = gpio_base(pin >> 4);
+                let gbit = pin & 0x0F;
+                if initial_high {
+                    wr32(gbase + GPIO_BOP_OFF, 1u32 << gbit);
+                } else {
+                    wr32(gbase + GPIO_BC_OFF, 1u32 << gbit);
+                }
+
+                // Force UPG to latch PSC/CAR/CHxCV shadows if timer is starting fresh.
+                if cur_mask == 0 {
+                    wr32(slot.base + TIMER_SWEVG_OFF, TIMER_SWEVG_UPG);
+                }
+
+                // Enable channel output bit (`CHxNEN` for TIMER0 complementary pins, `CHxEN` for TIMER2/3/4).
+                // Per GD32F30x UM Table 16-2: `POEN=1, CHxEN=0, CHxNEN=1, CHxNP=0` -> `CHx_ON = OxCPRE` (active-HIGH).
+                let chctl2 = rd32(slot.base + TIMER_CHCTL2_OFF);
+                let en_bit = if slot.complementary {
+                    1u32 << (slot.ch * 4 + 2) // CHxNEN (bit 6 for CH1N, bit 10 for CH2N)
+                } else {
+                    1u32 << (slot.ch * 4) // CHxEN
+                };
+                let pol_clr = 0xFu32 << (slot.ch * 4);
+                wr32(slot.base + TIMER_CHCTL2_OFF, (chctl2 & !pol_clr) | en_bit);
+
+                if slot.complementary {
+                    wr32(slot.base + TIMER_CCHP_OFF, TIMER_CCHP_POEN);
+                }
+                if cur_mask == 0 {
+                    wr32(
+                        slot.base + TIMER_CTL0_OFF,
+                        TIMER_CTL0_ARSE | TIMER_CTL0_CEN,
+                    );
+                }
+                write_volatile(
+                    addr_of_mut!(G_HW_PWM_MASK).cast::<u8>().add(tidx),
+                    cur_mask | (1u8 << slot.ch),
+                );
+                // Switch GPIO pin to Alternate Function Push-Pull 50 MHz (`0xB`).
+                Self::configure_gpio_mode(pin, 0xB);
+                true
+            }
+        };
+        restore_irqs(pm);
+        ok
+    }
+
+    #[inline(always)]
+    fn hw_pwm_set_duty(&mut self, pin: u8, on_ticks: u32, cycle_ticks: u32) {
+        let Some(slot) = hw_pwm_lookup(ALLOW_USART3, pin) else {
+            return;
+        };
+        unsafe {
+            let tidx = slot.timer_idx as usize;
+            let div = read_volatile(addr_of!(G_HW_PWM_DIV).cast::<u32>().add(tidx)).max(1);
+            let arr_plus_1 = read_volatile(addr_of!(G_HW_PWM_ARR).cast::<u32>().add(tidx));
+            let ccr = if on_ticks == 0 {
+                0
+            } else if on_ticks >= cycle_ticks {
+                arr_plus_1
+            } else {
+                ((on_ticks + (div >> 1)) / div).min(arr_plus_1)
+            };
+            wr32(slot.base + TIMER_CH0CV_OFF + (slot.ch as usize) * 4, ccr);
+            // Mirror active state in GPIO OCTL for `query_gpio_status`.
+            let gbase = gpio_base(pin >> 4);
+            let gbit = pin & 0x0F;
+            if on_ticks > 0 {
+                wr32(gbase + GPIO_BOP_OFF, 1u32 << gbit);
+            } else {
+                wr32(gbase + GPIO_BC_OFF, 1u32 << gbit);
+            }
+        }
+    }
+
+    fn hw_pwm_detach(&mut self, pin: u8) {
+        let Some(slot) = hw_pwm_lookup(ALLOW_USART3, pin) else {
+            return;
+        };
+        let pm = disable_irqs();
+        unsafe {
+            let tidx = slot.timer_idx as usize;
+            let cur_mask = read_volatile(addr_of!(G_HW_PWM_MASK).cast::<u8>().add(tidx));
+            if (cur_mask & (1u8 << slot.ch)) != 0 {
+                let clr_mask = 0xFu32 << (slot.ch * 4);
+                wr32(
+                    slot.base + TIMER_CHCTL2_OFF,
+                    rd32(slot.base + TIMER_CHCTL2_OFF) & !clr_mask,
+                );
+                let next_mask = cur_mask & !(1u8 << slot.ch);
+                write_volatile(
+                    addr_of_mut!(G_HW_PWM_MASK).cast::<u8>().add(tidx),
+                    next_mask,
+                );
+                if next_mask == 0 {
+                    if slot.complementary {
+                        wr32(slot.base + TIMER_CCHP_OFF, 0);
+                    }
+                    wr32(slot.base + TIMER_CTL0_OFF, 0);
+                    write_volatile(addr_of_mut!(G_HW_PWM_CYCLE).cast::<u32>().add(tidx), 0);
+                }
+            }
+        }
+        restore_irqs(pm);
+    }
+
+    fn hw_pwm_reset_all(&mut self) {
+        let pm = disable_irqs();
+        unsafe {
+            for (tidx, &(base, on_apb2, rcu_bit, has_cchp)) in HW_PWM_TIMERS.iter().enumerate() {
+                let mask = read_volatile(addr_of!(G_HW_PWM_MASK).cast::<u8>().add(tidx));
+                if mask != 0 {
+                    let enabled = if on_apb2 {
+                        (rd32(RCU_APB2EN) & (1u32 << rcu_bit)) != 0
+                    } else {
+                        (rd32(RCU_APB1EN) & (1u32 << rcu_bit)) != 0
+                    };
+                    if enabled {
+                        if has_cchp {
+                            wr32(base + TIMER_CCHP_OFF, 0);
+                        }
+                        wr32(base + TIMER_CHCTL2_OFF, 0);
+                        wr32(base + TIMER_CTL0_OFF, 0);
+                    }
+                    write_volatile(addr_of_mut!(G_HW_PWM_MASK).cast::<u8>().add(tidx), 0);
+                    write_volatile(addr_of_mut!(G_HW_PWM_CYCLE).cast::<u32>().add(tidx), 0);
+                    write_volatile(addr_of_mut!(G_HW_PWM_DIV).cast::<u32>().add(tidx), 0);
+                    write_volatile(addr_of_mut!(G_HW_PWM_ARR).cast::<u32>().add(tidx), 0);
+                }
+            }
+        }
+        restore_irqs(pm);
+    }
+}
+
+// ============================================================================
+// 4. GD32F303 Hardware Timer PWM Table (`TIMER0`/`TIMER2`/`TIMER3`/`TIMER4`)
+// ============================================================================
+
+#[derive(Clone, Copy)]
+struct HwPwmSlot {
+    timer_idx: u8,
+    base: usize,
+    ch: u8,
+    rcu_bit: u8,
+    on_apb2: bool,
+    complementary: bool,
+    remap_timer2_partial: bool,
+}
+
+const HW_PWM_TIMERS: [(usize, bool, u8, bool); 4] = [
+    (TIMER0_BASE, true, 11, true),   // idx 0: TIMER0 (APB2EN bit 11, CCHP.POEN)
+    (TIMER2_BASE, false, 1, false),  // idx 1: TIMER2 (APB1EN bit 1)
+    (TIMER3_BASE, false, 2, false),  // idx 2: TIMER3 (APB1EN bit 2)
+    (TIMER4_BASE, false, 3, false),  // idx 3: TIMER4 (APB1EN bit 3, mcu0 RET6)
+];
+
+static mut G_HW_PWM_CYCLE: [u32; 4] = [0; 4];
+static mut G_HW_PWM_DIV: [u32; 4] = [0; 4];
+static mut G_HW_PWM_ARR: [u32; 4] = [0; 4];
+static mut G_HW_PWM_MASK: [u8; 4] = [0; 4];
+
+#[inline(always)]
+const fn hw_pwm_lookup(is_nozzle: bool, pin: u8) -> Option<HwPwmSlot> {
+    if is_nozzle {
+        // `nozzle_mcu` (`GD32F303CBT6` 48-pin): fan PWM pins only (never hotend heater PB8!)
+        match pin {
+            PB15 => Some(HwPwmSlot {
+                timer_idx: 0,
+                base: TIMER0_BASE,
+                ch: 2,
+                rcu_bit: 11,
+                on_apb2: true,
+                complementary: true, // TIMER0_CH2_ON (`[fan]` part-cooling blower)
+                remap_timer2_partial: false,
+            }),
+            PB7 => Some(HwPwmSlot {
+                timer_idx: 2,
+                base: TIMER3_BASE,
+                ch: 1,
+                rcu_bit: 2,
+                on_apb2: false,
+                complementary: false, // TIMER3_CH1 (`[heater_fan hotend_fan]`)
+                remap_timer2_partial: false,
+            }),
+            PB1 => Some(HwPwmSlot {
+                timer_idx: 1,
+                base: TIMER2_BASE,
+                ch: 3,
+                rcu_bit: 1,
+                on_apb2: false,
+                complementary: false, // TIMER2_CH3 (`[output_pin extruder_fan]`)
+                remap_timer2_partial: false,
+            }),
+            _ => None,
+        }
+    } else {
+        // `mcu` (`GD32F303RET6` 64-pin): fan & chamber LED PWM pins only (never heaters PC8/PC12!)
+        match pin {
+            PB14 => Some(HwPwmSlot {
+                timer_idx: 0,
+                base: TIMER0_BASE,
+                ch: 1,
+                rcu_bit: 11,
+                on_apb2: true,
+                complementary: true, // TIMER0_CH1_ON (`[heater_fan ptc_fan]`)
+                remap_timer2_partial: false,
+            }),
+            PA0 => Some(HwPwmSlot {
+                timer_idx: 3,
+                base: TIMER4_BASE,
+                ch: 0,
+                rcu_bit: 3,
+                on_apb2: false,
+                complementary: false, // TIMER4_CH0 (`[fan_generic exhaust_fan]`)
+                remap_timer2_partial: false,
+            }),
+            PB4 => Some(HwPwmSlot {
+                timer_idx: 1,
+                base: TIMER2_BASE,
+                ch: 0,
+                rcu_bit: 1,
+                on_apb2: false,
+                complementary: false, // TIMER2_CH0 partial remap (`[fan_generic auxiliary_fan]`)
+                remap_timer2_partial: true,
+            }),
+            PB0 => Some(HwPwmSlot {
+                timer_idx: 1,
+                base: TIMER2_BASE,
+                ch: 2,
+                rcu_bit: 1,
+                on_apb2: false,
+                complementary: false, // TIMER2_CH2 (`[output_pin chamber_led]`)
+                remap_timer2_partial: false,
+            }),
+            PB1 => Some(HwPwmSlot {
+                timer_idx: 1,
+                base: TIMER2_BASE,
+                ch: 3,
+                rcu_bit: 1,
+                on_apb2: false,
+                complementary: false, // TIMER2_CH3 (`[heater_fan hotend_fan]` board)
+                remap_timer2_partial: false,
+            }),
+            _ => None,
+        }
     }
 }

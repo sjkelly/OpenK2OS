@@ -1520,11 +1520,11 @@ fn test_simulated_dev_null_pid_calibrate_autotune_gd32_fan_tach_and_watchdog() {
     th.move_to([50.0, 50.0, 1.0, 0.0], 200.0).unwrap();
     th.flush_step_generation().unwrap();
 
-    // 2. Simulate 250 Hz tachometer pulses on 2-PPR K2 fan -> 250 * 60 / 2 == 7500 RPM!
+    // 2. Simulate 250 Hz tachometer pulses (500 edges/s, both rising+falling) on 2-PPR K2 fan -> 500 * 30 / 2 == 7500 RPM!
     let mp = sim_mcu.serial.msgparser.read().unwrap().clone();
     let ctr_fmt = mp.get_message_by_name("counter_state").unwrap();
     let poll_ticks = (0.001 * 120_000_000.0) as u32;
-    for (sample_idx, (clk_s, count)) in [(1.0f64, 100u32), (2.0f64, 350u32)].into_iter().enumerate() {
+    for (sample_idx, (clk_s, count)) in [(1.0f64, 100u32), (2.0f64, 600u32)].into_iter().enumerate() {
         let clk_ticks = (clk_s * 120_000_000.0) as u32;
         let next_ticks = clk_ticks.wrapping_add(poll_ticks);
         let payload = ctr_fmt

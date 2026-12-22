@@ -7,8 +7,9 @@ use crate::pac::{
     DWT_CTRL, DWT_CYCCNT, EXTI15_10_IRQN, EXTI3_IRQN, EXTI9_5_IRQN, IWDG_CTL, IWDG_PSC, IWDG_RLD,
     IWDG_STAT, NVIC_ICER, NVIC_ICPR, NVIC_IP, NVIC_ISER, PMU_CS, PMU_CTL, RCU_APB1EN, RCU_APB2EN,
     RCU_CFG0, RCU_CTL, RCU_RSTSCK, SCB_AIRCR, SCB_CFSR, SCB_ICSR, SCB_SHPR, SCB_VTOR, SYSTICK_CTRL,
-    SYSTICK_LOAD, SYSTICK_VAL, TIMER1_CAR, TIMER1_CNT, TIMER1_CTL0, TIMER1_DMAINTEN, TIMER1_INTF,
-    TIMER1_IRQN, TIMER1_PSC, TIMER1_SWEVG, TIMER_CTL0_CEN, TIMER_SWEVG_UPG, USART2_IRQN,
+    SYSTICK_LOAD, SYSTICK_VAL, TIMER0_BASE, TIMER1_CAR, TIMER1_CNT, TIMER1_CTL0, TIMER1_DMAINTEN,
+    TIMER1_INTF, TIMER1_IRQN, TIMER1_PSC, TIMER1_SWEVG, TIMER_CCHP_OFF, TIMER_CTL0_CEN,
+    TIMER_SWEVG_UPG, USART2_IRQN,
 };
 use k2mcu_core::BoardProfile;
 
@@ -177,6 +178,10 @@ pub fn dsb_isb() {
 #[inline(never)]
 pub unsafe fn fault_cutoff_and_reset_tagged(profile: BoardProfile, tag: u32) -> ! {
     let _ = disable_irqs();
+    // Immediately kill TIMER0 primary output if active before forcing pins to safe GPIO push-pull.
+    if (rd32(RCU_APB2EN) & (1 << 11)) != 0 {
+        wr32(TIMER0_BASE + TIMER_CCHP_OFF, 0);
+    }
     for p in profile.fault_safe_pins() {
         gpio_force_output(p.pin, p.high);
     }

@@ -511,6 +511,9 @@ pub struct McuEngine<H: McuHardware, const MOVE_CAP: usize, S: BoardSpec = FullB
     rx_tail: usize,
     need_sync: bool,
     receive_seq: u8,
+    baud_locked: bool,
+    last_rx_frame_tick: u32,
+    last_baud_cycle_tick: u32,
 
     // Configuration & shutdown state
     is_config: bool,
@@ -574,6 +577,9 @@ impl<H: McuHardware, const MOVE_CAP: usize, S: BoardSpec> McuEngine<H, MOVE_CAP,
             rx_tail: 0,
             need_sync: false,
             receive_seq: 0,
+            baud_locked: false,
+            last_rx_frame_tick: 0,
+            last_baud_cycle_tick: 0,
             is_config: false,
             config_crc: 0,
             is_shutdown: false,
@@ -654,6 +660,8 @@ impl<H: McuHardware, const MOVE_CAP: usize, S: BoardSpec> McuEngine<H, MOVE_CAP,
         }
         let now = self.hw.clock_ticks();
         self.last_clock = now;
+        self.last_rx_frame_tick = now;
+        self.last_baud_cycle_tick = now;
         self.next_stats_tick = now.wrapping_add(STATS_PERIOD_TICKS);
         let msg = MsgBuilder::new(resp::STARTING);
         self.send_msg(&msg);
@@ -730,6 +738,7 @@ impl<H: McuHardware, const MOVE_CAP: usize, S: BoardSpec> McuEngine<H, MOVE_CAP,
             pa.acq_tick = 0;
         }
         self.hw.exti_reset_all();
+        self.hw.hw_pwm_reset_all();
         // Unconditionally enforce board fault-safe pins (heaters OFF, enables HIGH).
         for p in self.active_profile().fault_safe_pins() {
             self.hw.gpio_config_output(p.pin, p.high);
@@ -794,6 +803,7 @@ impl<H: McuHardware, const MOVE_CAP: usize, S: BoardSpec> McuEngine<H, MOVE_CAP,
         self.prtouch_step.reset_slot();
         self.prtouch_apax.reset_slot();
         self.hw.exti_reset_all();
+        self.hw.hw_pwm_reset_all();
     }
 
     fn assign_oid(&mut self, oid: u8, kind: OidKind, idx: u8) -> Result<(), ShutdownReason> {
@@ -1116,6 +1126,8 @@ impl<H: McuHardware, const MOVE_CAP: usize, S: BoardSpec> McuEngine<H, MOVE_CAP,
                 }
                 FrameCheck::Valid { seq, len } => {
                     did_work = true;
+                    self.baud_locked = true;
+                    self.last_rx_frame_tick = now;
                     let mut payload = [0u8; MESSAGE_MAX];
                     let pay_len = len - MESSAGE_HEADER_SIZE - MESSAGE_TRAILER_SIZE;
                     let pay_start = self.rx_head + MESSAGE_HEADER_SIZE;
@@ -1134,6 +1146,28 @@ impl<H: McuHardware, const MOVE_CAP: usize, S: BoardSpec> McuEngine<H, MOVE_CAP,
                         self.dispatch_payload(&payload[..pay_len]);
                     }
                 }
+            }
+        }
+
+        // Auto-baud negotiation (`625,000` <-> `230,400` bps) ONLY while unconfigured (`!is_config`)
+        // so both new `625,000` configs and legacy `230,400` hosts connect seamlessly without reflashing.
+        if !self.is_config && !self.is_shutdown {
+            const BAUD_CYCLE_TICKS: u32 = CLOCK_FREQ_HZ / 4; // 250 ms
+            const BAUD_UNLOCK_IDLE_TICKS: u32 = CLOCK_FREQ_HZ * 3; // 3.0 s
+            if self.baud_locked
+                && now.wrapping_sub(self.last_rx_frame_tick) >= BAUD_UNLOCK_IDLE_TICKS
+            {
+                self.baud_locked = false;
+                self.last_baud_cycle_tick = now;
+            }
+            if !self.baud_locked
+                && now.wrapping_sub(self.last_baud_cycle_tick) >= BAUD_CYCLE_TICKS
+            {
+                self.last_baud_cycle_tick = now;
+                self.rx_head = 0;
+                self.rx_tail = 0;
+                self.need_sync = false;
+                self.hw.serial_cycle_baud();
             }
         }
 
@@ -1655,7 +1689,7 @@ impl<H: McuHardware, const MOVE_CAP: usize, S: BoardSpec> McuEngine<H, MOVE_CAP,
                 let oid = vlq_decode_u8(buf, pos).ok_or(parse_err)?;
                 let cycle_ticks = vlq_decode_u32(buf, pos).ok_or(parse_err)?;
                 let idx = self.lookup_oid(oid, OidKind::DigitalOut)?;
-                self.digital_outs.as_mut()[idx].set_pwm_cycle(cycle_ticks)?;
+                self.digital_outs.as_mut()[idx].set_pwm_cycle(&mut self.hw, cycle_ticks)?;
             }
             cmd::UPDATE_DIGITAL_OUT => {
                 let oid = vlq_decode_u8(buf, pos).ok_or(parse_err)?;

@@ -6,8 +6,10 @@ pub const CLOCK_FREQ_HZ: u32 = 120_000_000;
 pub const ADC_MAX: u16 = 4095;
 /// Klipper serial host receive window.
 pub const RECEIVE_WINDOW: usize = 192;
-/// Host `USART2` baud rate (`BRR = 0x0104` at `60 MHz` APB1).
-pub const HOST_SERIAL_BAUD: u32 = 230_400;
+/// Primary host `USART2` baud rate (`BRR = 0x0060` at `60 MHz` APB1 = exact `0.000%` error on GD32F303 & T113-i).
+pub const HOST_SERIAL_BAUD: u32 = 625_000;
+/// Legacy host `USART2` fallback baud rate (`BRR = 0x0104` at `60 MHz` APB1, auto-detected before first valid frame).
+pub const HOST_SERIAL_BAUD_LEGACY: u32 = 230_400;
 /// Klipper internal die-temperature ADC pseudo-pin (`ADC1_IN16`).
 pub const PIN_ADC_TEMPERATURE: u8 = 254;
 /// Klipper `stepper.c` `STEPPER_TOO_FAR_IN_PAST` (`-1.0 ms` at `120 MHz`).

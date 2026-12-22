@@ -390,6 +390,19 @@ pub struct DmaChannel {
     pub maddr: u32,
 }
 
+#[derive(Default, Clone, Copy)]
+pub struct PwmTimerRegs {
+    pub ctl0: u32,
+    pub chctl0: u32,
+    pub chctl1: u32,
+    pub chctl2: u32,
+    pub cnt: u32,
+    pub psc: u32,
+    pub car: u32,
+    pub chcv: [u32; 4],
+    pub cchp: u32,
+}
+
 pub struct Gd32F303Soc {
     pub target: McuTarget,
     pub flash: Vec<u8>,
@@ -427,6 +440,9 @@ pub struct Gd32F303Soc {
     pub timer1_psc: u32,
     pub timer1_car: u32,
     pub timer1_ch0cv: u16,
+
+    // Hardware PWM timers: [0]=TIMER0, [1]=TIMER2, [2]=TIMER3, [3]=TIMER4
+    pub pwm_timers: [PwmTimerRegs; 4],
 
     // SPI0 (APB2 120 MHz, PA5/PA6/PA7)
     pub spi0_ctl0: u32,
@@ -551,6 +567,7 @@ impl Gd32F303Soc {
             timer1_psc: 0,
             timer1_car: 0xFFFF,
             timer1_ch0cv: 0,
+            pwm_timers: [PwmTimerRegs::default(); 4],
             spi0_ctl0: 0,
             spi0_ctl1: 0,
             spi0_stat: 0x02, // TBE=1
@@ -1097,6 +1114,31 @@ impl Gd32F303Soc {
             0x4000_0028 => self.timer1_psc,
             0x4000_002C => self.timer1_car,
             0x4000_0034 => self.timer1_ch0cv as u32,
+            // Hardware PWM timers: TIMER0 (0x4001_2C00), TIMER2 (0x4000_0400), TIMER3 (0x4000_0800), TIMER4 (0x4000_0C00)
+            0x4001_2C00..=0x4001_2C47 | 0x4000_0400..=0x4000_0447 | 0x4000_0800..=0x4000_0847 | 0x4000_0C00..=0x4000_0C47 => {
+                let tidx = match addr & !0xFF {
+                    0x4001_2C00 => 0,
+                    0x4000_0400 => 1,
+                    0x4000_0800 => 2,
+                    _ => 3,
+                };
+                let t = &self.pwm_timers[tidx];
+                match addr & 0xFF {
+                    0x00 => t.ctl0,
+                    0x18 => t.chctl0,
+                    0x1C => t.chctl1,
+                    0x20 => t.chctl2,
+                    0x24 => t.cnt,
+                    0x28 => t.psc,
+                    0x2C => t.car,
+                    0x34 => t.chcv[0],
+                    0x38 => t.chcv[1],
+                    0x3C => t.chcv[2],
+                    0x40 => t.chcv[3],
+                    0x44 => t.cchp,
+                    _ => 0,
+                }
+            }
             // SPI0
             0x4001_3000 => self.spi0_ctl0,
             0x4001_3004 => self.spi0_ctl1,
@@ -1309,6 +1351,36 @@ impl Gd32F303Soc {
             0x4000_0028 => self.timer1_psc = val & 0xFFFF,
             0x4000_002C => self.timer1_car = val & 0xFFFF,
             0x4000_0034 => self.timer1_ch0cv = (val & 0xFFFF) as u16,
+            // Hardware PWM timers: TIMER0, TIMER2, TIMER3, TIMER4
+            0x4001_2C00..=0x4001_2C47 | 0x4000_0400..=0x4000_0447 | 0x4000_0800..=0x4000_0847 | 0x4000_0C00..=0x4000_0C47 => {
+                let tidx = match addr & !0xFF {
+                    0x4001_2C00 => 0,
+                    0x4000_0400 => 1,
+                    0x4000_0800 => 2,
+                    _ => 3,
+                };
+                let t = &mut self.pwm_timers[tidx];
+                match addr & 0xFF {
+                    0x00 => t.ctl0 = val,
+                    0x14 => {
+                        if (val & 1) != 0 {
+                            t.cnt = 0;
+                        }
+                    }
+                    0x18 => t.chctl0 = val,
+                    0x1C => t.chctl1 = val,
+                    0x20 => t.chctl2 = val,
+                    0x24 => t.cnt = val & 0xFFFF,
+                    0x28 => t.psc = val & 0xFFFF,
+                    0x2C => t.car = val & 0xFFFF,
+                    0x34 => t.chcv[0] = val & 0xFFFF,
+                    0x38 => t.chcv[1] = val & 0xFFFF,
+                    0x3C => t.chcv[2] = val & 0xFFFF,
+                    0x40 => t.chcv[3] = val & 0xFFFF,
+                    0x44 => t.cchp = val,
+                    _ => {}
+                }
+            }
             // SPI0
             0x4001_3000 => self.spi0_ctl0 = val,
             0x4001_3004 => self.spi0_ctl1 = val,

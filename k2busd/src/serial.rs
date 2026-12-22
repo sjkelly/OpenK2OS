@@ -201,7 +201,17 @@ pub trait BusTransport {
 }
 
 pub fn baud_to_speed(baud: u32) -> io::Result<libc::speed_t> {
-    let speed = match baud {
+    match baud_to_std_speed(baud) {
+        Some(speed) => Ok(speed),
+        None => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("unsupported baud rate: {baud}"),
+        )),
+    }
+}
+
+fn baud_to_std_speed(baud: u32) -> Option<libc::speed_t> {
+    Some(match baud {
         9600 => libc::B9600,
         19200 => libc::B19200,
         38400 => libc::B38400,
@@ -220,14 +230,18 @@ pub fn baud_to_speed(baud: u32) -> io::Result<libc::speed_t> {
         3000000 => libc::B3000000,
         3500000 => libc::B3500000,
         4000000 => libc::B4000000,
-        _ => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("unsupported baud rate: {baud}"),
-            ));
-        }
-    };
-    Ok(speed)
+        _ => return None,
+    })
+}
+
+fn validate_baud(baud: u32) -> io::Result<()> {
+    if baud_to_std_speed(baud).is_some() || matches!(baud, 250_000 | 625_000 | 1_250_000) {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("unsupported baud rate: {baud}"),
+    ))
 }
 
 pub struct SerialPort {
@@ -236,7 +250,7 @@ pub struct SerialPort {
 
 impl SerialPort {
     pub fn open(path: &str, baud: u32) -> io::Result<Self> {
-        let speed = baud_to_speed(baud)?;
+        validate_baud(baud)?;
         let c_path = CString::new(path).map_err(|_| {
             io::Error::new(io::ErrorKind::InvalidInput, "serial path contains NUL byte")
         })?;
@@ -270,7 +284,7 @@ impl SerialPort {
             }
         }
 
-        port.configure_raw(speed)?;
+        port.configure_raw_baud(baud)?;
         let _ = try_enable_tty_low_latency(port.fd);
         if is_tty_s5_path(path) || fd_resolves_to_tty_s5(port.fd) {
             let _ = try_steer_uart5_irq_cpu0();
@@ -279,7 +293,7 @@ impl SerialPort {
         Ok(port)
     }
 
-    fn configure_raw(&self, speed: libc::speed_t) -> io::Result<()> {
+    fn configure_raw_baud(&self, baud: u32) -> io::Result<()> {
         let mut tio: libc::termios = unsafe { std::mem::zeroed() };
         if unsafe { libc::tcgetattr(self.fd, &mut tio) } != 0 {
             return Err(io::Error::last_os_error());
@@ -303,14 +317,50 @@ impl SerialPort {
         tio.c_cc[libc::VMIN] = 0;
         tio.c_cc[libc::VTIME] = 0;
 
-        if unsafe { libc::cfsetispeed(&mut tio, speed) } != 0 {
-            return Err(io::Error::last_os_error());
+        if let Some(speed) = baud_to_std_speed(baud) {
+            if unsafe { libc::cfsetispeed(&mut tio, speed) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if unsafe { libc::cfsetospeed(&mut tio, speed) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if unsafe { libc::tcsetattr(self.fd, libc::TCSANOW, &tio) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            return Ok(());
         }
-        if unsafe { libc::cfsetospeed(&mut tio, speed) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
+
+        // Non-POSIX exact-divisor baud (e.g. 625,000 bps on T113-i 100 MHz UART): use Linux `TCSETS2` (`BOTHER`).
         if unsafe { libc::tcsetattr(self.fd, libc::TCSANOW, &tio) } != 0 {
             return Err(io::Error::last_os_error());
+        }
+        #[repr(C)]
+        struct Termios2 {
+            c_iflag: u32,
+            c_oflag: u32,
+            c_cflag: u32,
+            c_lflag: u32,
+            c_line: u8,
+            c_cc: [u8; 19],
+            c_ispeed: u32,
+            c_ospeed: u32,
+        }
+        const CBAUD_MASK: u32 = 0o010017;
+        const BOTHER_FLAG: u32 = 0o010000;
+        const TCGETS2_REQ: libc::c_ulong = 0x802c_542a;
+        const TCSETS2_REQ: libc::c_ulong = 0x402c_542b;
+        unsafe {
+            let mut tio2: Termios2 = std::mem::zeroed();
+            if libc::ioctl(self.fd, TCGETS2_REQ as _, &mut tio2) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            tio2.c_cflag &= !CBAUD_MASK;
+            tio2.c_cflag |= BOTHER_FLAG;
+            tio2.c_ispeed = baud;
+            tio2.c_ospeed = baud;
+            if libc::ioctl(self.fd, TCSETS2_REQ as _, &tio2) != 0 {
+                return Err(io::Error::last_os_error());
+            }
         }
         Ok(())
     }
@@ -320,8 +370,8 @@ impl SerialPort {
     }
 
     pub fn set_baud(&mut self, baud: u32) -> io::Result<()> {
-        let speed = baud_to_speed(baud)?;
-        self.configure_raw(speed)?;
+        validate_baud(baud)?;
+        self.configure_raw_baud(baud)?;
         let _ = self.reset_input_buffer();
         Ok(())
     }

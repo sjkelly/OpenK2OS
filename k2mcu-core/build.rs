@@ -118,7 +118,7 @@ fn build_dict_json(is_nozzle: bool) -> String {
             r#""MCU":"{mcu_name}","#,
             r#""RECEIVE_WINDOW":192,"#,
             r#""RESERVE_PINS_serial":"PA2,PA3","#,
-            r#""SERIAL_BAUD":230400,"#,
+            r#""SERIAL_BAUD":625000,"#,
             r#""STATS_SUMSQ_BASE":256,"#,
             r#""STEPPER_BOTH_EDGE":1"#,
             r#"}},"#,

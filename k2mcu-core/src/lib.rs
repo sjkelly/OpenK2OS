@@ -139,6 +139,9 @@ mod tests {
         enable_hw_accel: bool,
         hw_spi_transfers: u32,
         hw_exti_counts: [(u32, u32); 6],
+        baud_cycles: u32,
+        hw_pwm_duties: [(u32, u32); 64],
+        hw_pwm_attached: [bool; 64],
         adc_val: [u16; 256],
         adc_active_pin: u8,
         adc_ready: bool,
@@ -181,6 +184,9 @@ mod tests {
                 enable_hw_accel: false,
                 hw_spi_transfers: 0,
                 hw_exti_counts: [(0, 0); 6],
+                baud_cycles: 0,
+                hw_pwm_duties: [(0, 0); 64],
+                hw_pwm_attached: [false; 64],
                 adc_val: [2048; 256],
                 adc_active_pin: 0,
                 adc_ready: false,
@@ -418,6 +424,31 @@ mod tests {
         }
         fn exti_read_counter(&self, counter_idx: u8) -> (u32, u32) {
             self.hw_exti_counts[counter_idx as usize]
+        }
+        fn serial_cycle_baud(&mut self) {
+            self.baud_cycles += 1;
+        }
+        fn hw_pwm_attach(&mut self, pin: u8, cycle_ticks: u32, initial_high: bool) -> bool {
+            if !self.enable_hw_accel || (pin as usize) >= 64 {
+                return false;
+            }
+            self.hw_pwm_attached[pin as usize] = true;
+            self.hw_pwm_duties[pin as usize] = (if initial_high { cycle_ticks } else { 0 }, cycle_ticks);
+            true
+        }
+        fn hw_pwm_set_duty(&mut self, pin: u8, on_ticks: u32, cycle_ticks: u32) {
+            if (pin as usize) < 64 {
+                self.hw_pwm_duties[pin as usize] = (on_ticks, cycle_ticks);
+                self.gpio_out[pin as usize] = on_ticks > 0;
+            }
+        }
+        fn hw_pwm_detach(&mut self, pin: u8) {
+            if (pin as usize) < 64 {
+                self.hw_pwm_attached[pin as usize] = false;
+            }
+        }
+        fn hw_pwm_reset_all(&mut self) {
+            self.hw_pwm_attached = [false; 64];
         }
     }
 
@@ -2061,7 +2092,7 @@ mod tests {
         dhw.clock = 1000;
         let mut dout = DigitalOut::empty();
         dout.configure(&mut dhw, PC8, true, true, 500_000);
-        dout.set_pwm_cycle(1_000).unwrap();
+        dout.set_pwm_cycle(&mut dhw, 1_000).unwrap();
         dout.queue_update(&mut dhw, 2_000, 400).unwrap();
         dout.queue_update(&mut dhw, 5_000, 1_000).unwrap(); // back to default high
         dhw.clock = 2_000;
@@ -2471,5 +2502,77 @@ mod tests {
         cz.push_u8(2);
         send_host_cmd(&mut noz_eng, &mut nseq, &cz);
         assert_eq!(noz_eng.shutdown_reason(), ShutdownReason::InvalidCommand as u16);
+    }
+
+    #[test]
+    fn auto_baud_negotiation_and_hw_pwm_digital_out_promotion() {
+        let mut hw = SimHw::new();
+        hw.enable_hw_accel = true;
+        let mut eng: McuEngine<SimHw, 4096, MainBoardSpec> =
+            McuEngine::new_const(hw, BoardProfile::MainGd32f303xe);
+        eng.boot_init();
+        let _ = drain_host_responses(&mut eng);
+
+        // Before first valid frame, advancing >= 250 ms cycles baud (`625k <-> 230.4k`).
+        eng.hw.clock = eng.hw.clock.wrapping_add(30_000_000);
+        eng.poll_background();
+        assert_eq!(eng.hw.baud_cycles, 1);
+
+        // Once a valid frame arrives, baud locks and stops cycling!
+        let mut seq = 0u8;
+        let mut alloc = MsgBuilder::new(cmd::ALLOCATE_OIDS);
+        alloc.push_u8(4);
+        send_host_cmd(&mut eng, &mut seq, &alloc);
+        eng.hw.clock = eng.hw.clock.wrapping_add(60_000_000);
+        eng.poll_background();
+        assert_eq!(eng.hw.baud_cycles, 1, "valid CRC frame must lock baud");
+
+        // Fan pin (max_duration=0) auto-promotes to hardware PWM with zero periodic timer wakeups;
+        // heater pin (max_duration>0) stays software PWM.
+        let mut cfan = MsgBuilder::new(cmd::CONFIG_DIGITAL_OUT);
+        cfan.push_u8(0);
+        cfan.push_u32(PA0 as u32);
+        cfan.push_u8(0);
+        cfan.push_u8(0);
+        cfan.push_u32(0);
+        send_host_cmd(&mut eng, &mut seq, &cfan);
+        let mut cyc = MsgBuilder::new(cmd::SET_DIGITAL_OUT_PWM_CYCLE);
+        cyc.push_u8(0);
+        cyc.push_u32(1_200_000);
+        send_host_cmd(&mut eng, &mut seq, &cyc);
+        assert!(eng.digital_outs[0].hw_pwm && eng.hw.hw_pwm_attached[PA0 as usize]);
+
+        let t0 = eng.hw.clock.wrapping_add(50_000);
+        let mut qf = MsgBuilder::new(cmd::QUEUE_DIGITAL_OUT);
+        qf.push_u8(0);
+        qf.push_u32(t0);
+        qf.push_u32(600_000); // 50% duty
+        send_host_cmd(&mut eng, &mut seq, &qf);
+        eng.hw.clock = t0;
+        eng.on_timer_isr();
+        assert_eq!(eng.hw.hw_pwm_duties[PA0 as usize], (600_000, 1_200_000));
+        assert!(
+            !eng.digital_outs[0].timer_active,
+            "hardware PWM must not arm periodic software toggle timers"
+        );
+
+        // Heater with max_duration > 0 MUST NOT attach to hardware PWM.
+        let mut cheater = MsgBuilder::new(cmd::CONFIG_DIGITAL_OUT);
+        cheater.push_u8(1);
+        cheater.push_u32(PC8 as u32);
+        cheater.push_u8(0);
+        cheater.push_u8(0);
+        cheater.push_u32(600_000_000);
+        send_host_cmd(&mut eng, &mut seq, &cheater);
+        let mut cych = MsgBuilder::new(cmd::SET_DIGITAL_OUT_PWM_CYCLE);
+        cych.push_u8(1);
+        cych.push_u32(12_000_000);
+        send_host_cmd(&mut eng, &mut seq, &cych);
+        assert!(!eng.digital_outs[1].hw_pwm);
+
+        // Shutdown detaches hardware PWM cleanly and returns PA0 to default_value.
+        eng.trigger_shutdown(ShutdownReason::CommandRequest);
+        assert!(!eng.digital_outs[0].hw_pwm);
+        assert!(!eng.hw.hw_pwm_attached[PA0 as usize]);
     }
 }

@@ -117,10 +117,29 @@ pub const TIMER1_PSC: usize = TIMER1_BASE + 0x28;
 pub const TIMER1_CAR: usize = TIMER1_BASE + 0x2C;
 pub const TIMER1_CH0CV: usize = TIMER1_BASE + 0x34;
 
+// Hardware PWM Timers (all clocked @ 120 MHz: TIMER0 on APB2, TIMER2/3/4 on 2 * APB1)
+pub const TIMER0_BASE: usize = 0x4001_2C00; // APB2EN bit 11 (advanced: requires CCHP.POEN)
+pub const TIMER2_BASE: usize = 0x4000_0400; // APB1EN bit 1
+pub const TIMER3_BASE: usize = 0x4000_0800; // APB1EN bit 2
+pub const TIMER4_BASE: usize = 0x4000_0C00; // APB1EN bit 3 (mcu0 GD32F303RET6)
+
+pub const TIMER_CTL0_OFF: usize = 0x00;
+pub const TIMER_SWEVG_OFF: usize = 0x14;
+pub const TIMER_CHCTL0_OFF: usize = 0x18;
+pub const TIMER_CHCTL1_OFF: usize = 0x1C;
+pub const TIMER_CHCTL2_OFF: usize = 0x20;
+pub const TIMER_CNT_OFF: usize = 0x24;
+pub const TIMER_PSC_OFF: usize = 0x28;
+pub const TIMER_CAR_OFF: usize = 0x2C;
+pub const TIMER_CH0CV_OFF: usize = 0x34;
+pub const TIMER_CCHP_OFF: usize = 0x44; // TIMER0 only
+
 pub const TIMER_CTL0_CEN: u32 = 1 << 0;
+pub const TIMER_CTL0_ARSE: u32 = 1 << 7;
 pub const TIMER_DMAINTEN_CH0IE: u32 = 1 << 1;
 pub const TIMER_SWEVG_UPG: u32 = 1 << 0;
 pub const TIMER_SWEVG_CH0G: u32 = 1 << 1;
+pub const TIMER_CCHP_POEN: u32 = 1 << 15;
 
 // GD32F303 SPI0 (APB2 120 MHz, APB2EN bit 12; default pins PA5=SCK, PA6=MISO, PA7=MOSI)
 pub const SPI0_BASE: usize = 0x4001_3000;

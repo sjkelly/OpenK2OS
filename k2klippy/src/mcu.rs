@@ -1790,6 +1790,12 @@ impl Mcu {
         } else {
             self.command_timeout.min(Duration::from_millis(1500))
         };
+        let configured_uart_baud = match &self.transport {
+            McuTransport::Uart { path, baud } if path != "/dev/null" => Some(*baud),
+            _ => None,
+        };
+        let mut active_uart_baud = configured_uart_baud;
+        let mut attempt_idx: usize = 0;
 
         let zlib_data: Vec<u8> = loop {
             let mut buf: Vec<u8> = Vec::with_capacity(4096);
@@ -1826,14 +1832,29 @@ impl Mcu {
                     if budget.is_zero() || Instant::now() >= session_deadline {
                         return Err(err);
                     }
+                    attempt_idx += 1;
                     // Stop `serialqueue` retransmits immediately and give real GD32F303 UART
                     // bootloaders 500 ms of complete TX silence before reopening the session.
                     self.serial.disconnect();
-                    if matches!(self.transport, McuTransport::Uart { ref path, .. } if path != "/dev/null")
-                    {
-                        thread::sleep(Duration::from_millis(500));
-                    }
-                    if let Err(re_err) = self.serial.reset_session(&self.transport) {
+                    let retry_transport = match &self.transport {
+                        McuTransport::Uart { path, baud } if path != "/dev/null" => {
+                            thread::sleep(Duration::from_millis(500));
+                            // When configured for high-speed UART (e.g. 625,000 bps), alternate
+                            // with legacy 230,400 bps on retries so stock/unflashed MCUs still connect.
+                            let next_baud = if *baud != 230_400 && (attempt_idx % 2 == 1) {
+                                230_400
+                            } else {
+                                *baud
+                            };
+                            active_uart_baud = Some(next_baud);
+                            McuTransport::Uart {
+                                path: path.clone(),
+                                baud: next_baud,
+                            }
+                        }
+                        other => other.clone(),
+                    };
+                    if let Err(re_err) = self.serial.reset_session(&retry_transport) {
                         if Instant::now() >= session_deadline {
                             return Err(re_err);
                         }
@@ -1849,9 +1870,10 @@ impl Mcu {
             .unwrap()
             .process_identify(&zlib_data, true)?;
 
-        // Configure `serialqueue` wire frequency & receive window from MCU dictionary
-        let wire_freq = self
-            .get_constant_f64("CANBUS_FREQUENCY")
+        // Configure `serialqueue` wire frequency & receive window from active link or MCU dictionary
+        let wire_freq = active_uart_baud
+            .map(|b| b as f64)
+            .or_else(|| self.get_constant_f64("CANBUS_FREQUENCY"))
             .or_else(|| self.get_constant_f64("SERIAL_BAUD"))
             .or_else(|| match &self.transport {
                 McuTransport::Uart { baud, .. } => Some(*baud as f64),
@@ -3188,7 +3210,9 @@ impl McuPulseCounter {
     }
 
     pub fn rpm(&self) -> f64 {
-        self.frequency_hz() * 60.0 / (self.ppr as f64)
+        // `pulse_counter` counts BOTH rising and falling edges (2 edges per pulse),
+        // matching upstream Klipper `klippy/extras/fan.py:FanTachometer` (`freq * 30.0 / ppr`).
+        self.frequency_hz() * 30.0 / (self.ppr as f64)
     }
 }
 

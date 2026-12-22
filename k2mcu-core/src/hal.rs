@@ -133,6 +133,25 @@ pub trait McuHardware {
     fn exti_take_prtouch_event(&mut self) -> Option<u32> {
         None
     }
+
+    /// Cycle host `USART2` between primary (`625,000` bps) and legacy (`230,400` bps) baud rates
+    /// prior to locking onto the first valid CRC-16 Klipper frame.
+    fn serial_cycle_baud(&mut self) {}
+
+    /// Attempt to promote a `DigitalOut` PWM pin (`max_duration == 0`) to a native GD32F303 hardware
+    /// timer channel (`TIMER0`/`TIMER2`/`TIMER3`/`TIMER4`), eliminating periodic software PWM IRQs.
+    fn hw_pwm_attach(&mut self, _pin: u8, _cycle_ticks: u32, _initial_high: bool) -> bool {
+        false
+    }
+
+    /// Update hardware timer PWM compare register for `pin` (`0` = 0%, `>= cycle_ticks` = 100%).
+    fn hw_pwm_set_duty(&mut self, _pin: u8, _on_ticks: u32, _cycle_ticks: u32) {}
+
+    /// Detach `pin` from hardware timer PWM and restore normal GPIO push-pull output control.
+    fn hw_pwm_detach(&mut self, _pin: u8) {}
+
+    /// Disable all hardware PWM timer channels (called on config reset and shutdown).
+    fn hw_pwm_reset_all(&mut self) {}
 }
 
 /// Signed modular 32-bit tick comparison: returns `true` iff `a` is strictly before `b`.

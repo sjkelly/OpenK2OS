@@ -27,6 +27,7 @@ pub struct DigitalOut {
     pub cycle_ticks: u32,
     pub on_ticks: u32,
     pub current_state: bool,
+    pub hw_pwm: bool,
     pub timer_active: bool,
     pub waketime: u32,
     pub end_time: u32,
@@ -46,6 +47,7 @@ impl DigitalOut {
             cycle_ticks: 0,
             on_ticks: 0,
             current_state: false,
+            hw_pwm: false,
             timer_active: false,
             waketime: 0,
             end_time: 0,
@@ -76,11 +78,22 @@ impl DigitalOut {
         hw.gpio_config_output(pin, value);
     }
 
-    pub fn set_pwm_cycle(&mut self, cycle_ticks: u32) -> Result<(), ShutdownReason> {
+    pub fn set_pwm_cycle<H: McuHardware>(
+        &mut self,
+        hw: &mut H,
+        cycle_ticks: u32,
+    ) -> Result<(), ShutdownReason> {
         if self.q_len > 0 {
             return Err(ShutdownReason::SoftPwmCycleWhilePending);
         }
         self.cycle_ticks = cycle_ticks;
+        if cycle_ticks >= 2 && self.max_duration == 0 {
+            self.hw_pwm = hw.hw_pwm_attach(self.pin, cycle_ticks, self.current_state);
+        } else if self.hw_pwm {
+            hw.hw_pwm_detach(self.pin);
+            hw.gpio_config_output(self.pin, self.current_state);
+            self.hw_pwm = false;
+        }
         Ok(())
     }
 
@@ -93,7 +106,13 @@ impl DigitalOut {
             return Err(ShutdownReason::UpdateDigitalOutActiveQueue);
         }
         self.current_state = value;
-        hw.gpio_write(self.pin, value);
+        if self.hw_pwm {
+            let on = if value { self.cycle_ticks } else { 0 };
+            self.on_ticks = on;
+            hw.hw_pwm_set_duty(self.pin, on, self.cycle_ticks);
+        } else {
+            hw.gpio_write(self.pin, value);
+        }
         Ok(())
     }
 
@@ -123,7 +142,13 @@ impl DigitalOut {
             self.q_len = 0;
             self.on_ticks = 0;
             self.current_state = self.default_value;
-            hw.gpio_write(self.pin, self.default_value);
+            if self.hw_pwm {
+                hw.hw_pwm_detach(self.pin);
+                hw.gpio_config_output(self.pin, self.default_value);
+                self.hw_pwm = false;
+            } else {
+                hw.gpio_write(self.pin, self.default_value);
+            }
         }
     }
 
@@ -146,7 +171,11 @@ impl DigitalOut {
                 upd.on_ticks > 0
             };
             self.current_state = active_state;
-            hw.gpio_write(self.pin, active_state);
+            if self.hw_pwm {
+                hw.hw_pwm_set_duty(self.pin, upd.on_ticks, self.cycle_ticks);
+            } else {
+                hw.gpio_write(self.pin, active_state);
+            }
 
             // Track `max_duration` whenever driven away from `default_value`.
             let non_default = if self.cycle_ticks == 0 {
@@ -164,6 +193,16 @@ impl DigitalOut {
                 self.end_time = end;
             } else {
                 self.end_time = 0;
+            }
+
+            // Hardware timer owns the carrier wave: ZERO periodic software PWM wakeups!
+            if self.hw_pwm {
+                if let Some(next_t) = self.next_non_pwm_wakeup() {
+                    self.waketime = next_t;
+                } else {
+                    self.timer_active = false;
+                }
+                return Ok(());
             }
 
             if self.cycle_ticks > 0 && upd.on_ticks > 0 && upd.on_ticks < self.cycle_ticks {

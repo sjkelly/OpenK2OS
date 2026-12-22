@@ -1454,38 +1454,52 @@ fn find_klipper_ack_seq(rx: &[u8]) -> Option<u8> {
     fallback
 }
 
-/// Request a live Klipper GD32F303 MCU (`mcu0` or `noz0`) at `app_baud` (`230,400`) to jump
-/// cleanly into its `12 KiB` factory UART bootloader via Klipper `reset` (cmd ID `72`), then
-/// switch the same open serial descriptor to `dfu_baud` (`115,200`) for `0x75` DFU sync.
+/// Request a live Klipper GD32F303 MCU (`mcu0` or `noz0`) by probing each candidate baud rate in
+/// `app_bauds` (e.g., `&[625_000, 230_400]`), issuing Klipper `reset` (cmd ID `72`), and switching
+/// the same open serial descriptor to `dfu_baud` (`115,200`) for `0x75` DFU sync.
 ///
 /// Returns `Ok(Some(seq))` when a live Klipper MCU acknowledged and was reset, or `Ok(None)`
 /// when no Klipper ACK arrived (e.g., MCU was already in its `115,200` bootloader).
-pub fn enter_mcu_boot_klipper<P: DfuPort>(
+pub fn enter_mcu_boot_klipper_bauds<P: DfuPort>(
     port: &mut P,
-    app_baud: u32,
+    app_bauds: &[u32],
     dfu_baud: u32,
 ) -> Result<Option<u8>, String> {
     const KLIPPER_CMD_RESET: u8 = 72;
-    port.set_baud(app_baud)?;
-    port.reset_input()?;
+    let mut learned_seq = None;
+    for &app_baud in app_bauds {
+        port.set_baud(app_baud)?;
+        port.reset_input()?;
 
-    // Two empty frames ensure that even if the MCU is in `need_sync`, the second frame produces
-    // a clean 5-byte ACK carrying its expected `receive_seq`.
-    let mut probe = encode_klipper_frame(0, &[]);
-    probe.extend_from_slice(&encode_klipper_frame(0, &[]));
-    port.write_all(&probe)?;
+        // Two empty frames ensure that even if the MCU is in `need_sync`, the second frame produces
+        // a clean 5-byte ACK carrying its expected `receive_seq`.
+        let mut probe = encode_klipper_frame(0, &[]);
+        probe.extend_from_slice(&encode_klipper_frame(0, &[]));
+        port.write_all(&probe)?;
 
-    let rx = read_burst_022(port, 80, 25)?;
-    let learned_seq = find_klipper_ack_seq(&rx);
-    if let Some(seq) = learned_seq {
-        let reset_frame = encode_klipper_frame(seq, &[KLIPPER_CMD_RESET]);
-        port.write_all(&reset_frame)?;
-        port.sleep_ms(80);
+        let rx = read_burst_022(port, 80, 25)?;
+        if let Some(seq) = find_klipper_ack_seq(&rx) {
+            let reset_frame = encode_klipper_frame(seq, &[KLIPPER_CMD_RESET]);
+            port.write_all(&reset_frame)?;
+            port.sleep_ms(80);
+            learned_seq = Some(seq);
+            break;
+        }
     }
 
     port.set_baud(dfu_baud)?;
     port.reset_input()?;
     Ok(learned_seq)
+}
+
+/// Request a live Klipper GD32F303 MCU (`mcu0` or `noz0`) at `app_baud` to jump cleanly into its
+/// `12 KiB` factory UART bootloader via Klipper `reset` (cmd ID `72`), then switch to `dfu_baud`.
+pub fn enter_mcu_boot_klipper<P: DfuPort>(
+    port: &mut P,
+    app_baud: u32,
+    dfu_baud: u32,
+) -> Result<Option<u8>, String> {
+    enter_mcu_boot_klipper_bauds(port, &[app_baud], dfu_baud)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -1585,7 +1599,7 @@ pub fn flash_mcu_uart<P: DfuPort>(
     }
 
     if opts.enter_boot {
-        enter_mcu_boot_klipper(port, 230_400, 115_200)?;
+        enter_mcu_boot_klipper_bauds(port, &[625_000, 230_400], 115_200)?;
     }
 
     let probe = probe_mcu_uart(port, opts.target, opts.wait_boot_ms, false)?;
@@ -2012,9 +2026,9 @@ pub fn run_dfu_cli(args: &[String]) -> Result<serde_json::Value, String> {
                 i += 1;
             }
             let dev = serial.unwrap_or_else(|| target.default_serial().to_string());
-            let mut port = LinuxDfuPort::open(&dev, if enter_boot { 230_400 } else { baud })?;
+            let mut port = LinuxDfuPort::open(&dev, if enter_boot { 625_000 } else { baud })?;
             if enter_boot {
-                enter_mcu_boot_klipper(&mut port, 230_400, baud)?;
+                enter_mcu_boot_klipper_bauds(&mut port, &[625_000, 230_400], baud)?;
             }
             let probe = probe_mcu_uart(&mut port, target, wait_boot_ms, exit_to_app)?;
             Ok(serde_json::json!({ "ok": true, "probe": probe }))
@@ -2106,7 +2120,7 @@ pub fn run_dfu_cli(args: &[String]) -> Result<serde_json::Value, String> {
                 Ok(serde_json::to_value(report).map_err(|e| e.to_string())?)
             } else {
                 let dev = serial.unwrap_or_else(|| target.default_serial().to_string());
-                let mut port = LinuxDfuPort::open(&dev, if enter_boot { 230_400 } else { baud })?;
+                let mut port = LinuxDfuPort::open(&dev, if enter_boot { 625_000 } else { baud })?;
                 let report = flash_mcu_uart(&mut port, &data, &opts)?;
                 Ok(serde_json::to_value(report).map_err(|e| e.to_string())?)
             }
@@ -3362,6 +3376,13 @@ mod tests {
         let mut p_already = MockMcuUartPort::new(b"mcu0_140_G32-mcu0_022_000", false, 0);
         assert_eq!(enter_mcu_boot_klipper(&mut p_already, 230_400, 115_200).unwrap(), None);
         assert_eq!(p_already.baud_history, vec![230_400, 115_200]);
+
+        let mut p_dual = MockMcuUartPort::new(b"mcu0_140_G32-mcu0_022_000", false, 0);
+        assert_eq!(
+            enter_mcu_boot_klipper_bauds(&mut p_dual, &[625_000, 230_400], 115_200).unwrap(),
+            None
+        );
+        assert_eq!(p_dual.baud_history, vec![625_000, 230_400, 115_200]);
 
         // 4. flash_mcu_uart with enter_boot=true + split 2-byte and 3-byte final ACK,
         //    corrupt final ACK, short probe replies, and wrong-target bootloader refusal!
