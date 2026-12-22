@@ -449,6 +449,53 @@ struct AckWaitTable {
 /// Configure a raw Linux UART file descriptor (`CS8 | CLOCAL | CREAD`, non-blocking, `O_CLOEXEC`)
 /// supporting standard bauds (`9600`..`1000000`, incl. `230400`) and custom Linux `termios2`
 /// `BOTHER` bauds (such as `250000`).
+/// Extract an integer counter (e.g. `bytes_invalid`) from Klipper's `serialqueue_get_stats` line.
+pub(crate) fn parse_serial_stat_u64(stats: &str, key: &str) -> u64 {
+    stats
+        .split_whitespace()
+        .find_map(|tok| tok.strip_prefix(key)?.strip_prefix('=')?.parse().ok())
+        .unwrap_or(0)
+}
+
+/// Choose the UART baud rate for an `identify` retry attempt.
+///
+/// Creality GD32F303 (`mcu0_140_G32` / `noz0_130_G30`) UART bootloaders stay silent for up to
+/// ~16 s after `reset` (`SCB_AIRCR`), during which `identify` probes time out with `0` RX bytes.
+/// Dropping to legacy `230,400` on attempt 1 causes `mcu0` to exit its bootloader straight into a
+/// `230,400` probe and permanently lock auto-baud down to `230,400`.
+///
+/// Therefore, keep the configured high-speed baud across the entire bootloader window
+/// (`min(18 s, budget - 7 s)`) whenever the link is silent (`bytes_invalid < 64`), and only step
+/// through lower fallback tiers (`[625k, 230.4k]` then back to `configured_baud`) either:
+/// - immediately when a continuous wrong-baud RX stream (`bytes_invalid >= 64`) proves an
+///   already-running warm/legacy MCU is actively transmitting, or
+/// - once the bootloader hold window expires with still no high-speed response.
+pub(crate) fn select_identify_retry_baud(
+    configured_baud: u32,
+    fallback_step: usize,
+    elapsed: Duration,
+    budget: Duration,
+    saw_warm_rx_stream: bool,
+) -> (u32, bool) {
+    if configured_baud == 230_400 {
+        return (230_400, false);
+    }
+    let fallback_after = budget
+        .saturating_sub(Duration::from_secs(7))
+        .min(Duration::from_secs(18));
+    if !saw_warm_rx_stream && elapsed < fallback_after {
+        return (configured_baud, false);
+    }
+    let mut fallback_cycle = Vec::with_capacity(3);
+    if configured_baud > 625_000 {
+        fallback_cycle.push(625_000);
+    }
+    fallback_cycle.push(230_400);
+    fallback_cycle.push(configured_baud);
+    let next = fallback_cycle[fallback_step % fallback_cycle.len()];
+    (next, true)
+}
+
 pub fn open_raw_uart(path: &str, baud: u32) -> Result<i32, McuError> {
     let c_path =
         CString::new(path).map_err(|_| McuError::Io(format!("invalid UART path '{path}'")))?;
@@ -1784,7 +1831,8 @@ impl Mcu {
         // retrying with a fresh `SerialQueue` session on `identify` timeout when `identify_retry_budget > 0`
         // so `nozzle_mcu` GD32F303XB survives its ~2.5-3.5s UART bootloader window after `reset`.
         let budget = self.identify_retry_budget();
-        let session_deadline = Instant::now() + budget;
+        let session_start = Instant::now();
+        let session_deadline = session_start + budget;
         let per_session_timeout = if budget.is_zero() {
             self.command_timeout
         } else {
@@ -1795,7 +1843,7 @@ impl Mcu {
             _ => None,
         };
         let mut active_uart_baud = configured_uart_baud;
-        let mut attempt_idx: usize = 0;
+        let mut fallback_step: usize = 0;
 
         let zlib_data: Vec<u8> = loop {
             let mut buf: Vec<u8> = Vec::with_capacity(4096);
@@ -1832,24 +1880,27 @@ impl Mcu {
                     if budget.is_zero() || Instant::now() >= session_deadline {
                         return Err(err);
                     }
-                    attempt_idx += 1;
+                    // Inspect RX invalid-byte stream BEFORE disconnecting `SerialQueue`:
+                    // a silent bootloader sends 0 bytes (`< 64`), whereas a warm MCU still
+                    // streaming telemetry at a legacy baud produces hundreds of `bytes_invalid`.
+                    let saw_warm_rx_stream =
+                        parse_serial_stat_u64(&self.serial.stats_string(), "bytes_invalid") >= 64;
                     // Stop `serialqueue` retransmits immediately and give real GD32F303 UART
                     // bootloaders 500 ms of complete TX silence before reopening the session.
                     self.serial.disconnect();
                     let retry_transport = match &self.transport {
                         McuTransport::Uart { path, baud } if path != "/dev/null" => {
                             thread::sleep(Duration::from_millis(500));
-                            // When configured for high-speed UART (e.g. 1,250,000 or 625,000 bps),
-                            // cycle cleanly through fallback tiers (`[baud, 625k, 230.4k]`) so any
-                            // older/stock MCU firmware still connects without intervention.
-                            let mut tiers = vec![*baud];
-                            if *baud != 625_000 && *baud > 625_000 {
-                                tiers.push(625_000);
+                            let (next_baud, used_fallback) = select_identify_retry_baud(
+                                *baud,
+                                fallback_step,
+                                session_start.elapsed(),
+                                budget,
+                                saw_warm_rx_stream,
+                            );
+                            if used_fallback {
+                                fallback_step += 1;
                             }
-                            if *baud != 230_400 {
-                                tiers.push(230_400);
-                            }
-                            let next_baud = tiers[attempt_idx % tiers.len()];
                             active_uart_baud = Some(next_baud);
                             McuTransport::Uart {
                                 path: path.clone(),
@@ -5836,6 +5887,78 @@ mod tests {
         assert!(
             (t_noz - 250.0).abs() <= 0.5,
             "expected hotend to settle within +-0.5 C of 250.0 C, ended at {t_noz:.3} C (snap={sim_snap:?})"
+        );
+    }
+
+    #[test]
+    fn identify_retry_baud_stays_high_speed_through_bootloader_and_falls_back_on_warm_or_legacy_mcu() {
+        let budget = Duration::from_secs(25);
+
+        // 1. Silent GD32F303 bootloader window (0..18 s): MUST stay on configured 625k / 1.25M
+        //    so `mcu0` never exits its ~15.8 s bootloader straight into a legacy 230.4k probe.
+        for secs in [1u64, 3, 6, 10, 14, 17] {
+            assert_eq!(
+                select_identify_retry_baud(625_000, 0, Duration::from_secs(secs), budget, false),
+                (625_000, false),
+                "625k must stay sticky during silent bootloader at t={secs}s"
+            );
+            assert_eq!(
+                select_identify_retry_baud(1_250_000, 0, Duration::from_secs(secs), budget, false),
+                (1_250_000, false),
+                "1.25M must stay sticky during silent bootloader at t={secs}s"
+            );
+        }
+
+        // 2. After the 18 s bootloader window expires on a silent stock/legacy 230.4k MCU:
+        //    immediately step into fallback tiers (`230.4k` first for `625k`; `625k -> 230.4k` for `1.25M`).
+        assert_eq!(
+            select_identify_retry_baud(625_000, 0, Duration::from_secs(18), budget, false),
+            (230_400, true)
+        );
+        assert_eq!(
+            select_identify_retry_baud(625_000, 1, Duration::from_secs(20), budget, false),
+            (625_000, true)
+        );
+        assert_eq!(
+            select_identify_retry_baud(1_250_000, 0, Duration::from_secs(18), budget, false),
+            (625_000, true)
+        );
+        assert_eq!(
+            select_identify_retry_baud(1_250_000, 1, Duration::from_secs(20), budget, false),
+            (230_400, true)
+        );
+        assert_eq!(
+            select_identify_retry_baud(1_250_000, 2, Duration::from_secs(22), budget, false),
+            (1_250_000, true)
+        );
+
+        // 3. Warm already-configured legacy MCU streaming telemetry (`bytes_invalid >= 64`):
+        //    immediately step down on retry #0 (t = 1.5 s) so warm-boot reset happens fast.
+        assert_eq!(
+            select_identify_retry_baud(625_000, 0, Duration::from_millis(1500), budget, true),
+            (230_400, true)
+        );
+        assert_eq!(
+            select_identify_retry_baud(1_250_000, 0, Duration::from_millis(1500), budget, true),
+            (625_000, true)
+        );
+        assert_eq!(
+            select_identify_retry_baud(1_250_000, 1, Duration::from_millis(3500), budget, true),
+            (230_400, true)
+        );
+
+        // 4. Legacy 230.4k config never changes baud, and stats parser extracts `bytes_invalid`.
+        assert_eq!(
+            select_identify_retry_baud(230_400, 0, Duration::from_secs(20), budget, true),
+            (230_400, false)
+        );
+        assert_eq!(
+            parse_serial_stat_u64("bytes_write=100 bytes_read=0 bytes_invalid=248 rto=0.025", "bytes_invalid"),
+            248
+        );
+        assert_eq!(
+            parse_serial_stat_u64("bytes_write=100 bytes_read=0 bytes_invalid=3", "bytes_invalid"),
+            3
         );
     }
 }
