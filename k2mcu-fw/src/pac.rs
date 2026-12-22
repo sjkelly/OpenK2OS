@@ -16,6 +16,7 @@ pub const NVIC_ICER: usize = NVIC_BASE + 0x80;
 pub const NVIC_ICPR: usize = NVIC_BASE + 0x180;
 pub const NVIC_IP: usize = NVIC_BASE + 0x300;
 
+pub const EXTI3_IRQN: usize = 9; // Vector 25: PA3 (USART2_RX) WFI start-bit wakeup
 pub const DMA0_CH5_IRQN: usize = 16; // Vector 32: USART1_RX (pac USART2_RX) DMA
 pub const DMA0_CH6_IRQN: usize = 17; // Vector 33: USART1_TX (pac USART2_TX) DMA
 pub const EXTI9_5_IRQN: usize = 23; // Vector 39: PC6 tach / PC7 PRTouch

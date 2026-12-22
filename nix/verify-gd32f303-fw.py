@@ -266,6 +266,7 @@ def verify_one(elf_path: Path, bin_path: Path, target: str, expected_tag: str) -
         active_vecs: dict[int, str] = {
             1: "Reset",
             15: "SysTick",
+            25: "EXTI3",
             32: "DMA0_CH5",
             33: "DMA0_CH6",
             39: "EXTI9_5",

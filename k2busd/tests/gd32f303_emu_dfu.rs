@@ -211,9 +211,13 @@ fn mcu0_dfu_boot_clocks_identify_stepgen_trsync_zalign_fancheck_tmcuart_adc_and_
         mcu.soc.usart2_rxne_irqs, 0,
         "DMA0_CH5 must eliminate per-byte USART2 RXNE interrupts"
     );
+    assert_eq!(
+        mcu.soc.usart2_idle_irqs, 0,
+        "EXTI3 wakeup must keep USART2 IDLEIE off so CPU never reads USART2_DATA"
+    );
     assert!(
-        mcu.soc.usart2_idle_irqs > 0 && mcu.soc.dma0_ch6_irqs > 0,
-        "USART2 IDLEF & DMA0_CH6 TX complete IRQs must drive host framing"
+        mcu.soc.exti3_irqs > 0 && mcu.soc.dma0_ch6_irqs > 0,
+        "EXTI3 PA3 start-bit wakeup & DMA0_CH6 TX complete IRQs must drive host framing"
     );
 
     let mut gq = MsgBuilder::new(cmd::QUERY_GPIO_STATUS);

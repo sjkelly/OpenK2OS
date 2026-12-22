@@ -462,6 +462,7 @@ pub struct Gd32F303Soc {
     pub dma0_ch6_irqs: u32,
     pub usart2_idle_irqs: u32,
     pub usart2_rxne_irqs: u32,
+    pub exti3_irqs: u32,
     pub usart3_irqs: u32,
     pub spi0_transfers: u32,
     pub timer1_irqs: u32,
@@ -575,6 +576,7 @@ impl Gd32F303Soc {
             dma0_ch6_irqs: 0,
             usart2_idle_irqs: 0,
             usart2_rxne_irqs: 0,
+            exti3_irqs: 0,
             usart3_irqs: 0,
             spi0_transfers: 0,
             timer1_irqs: 0,
@@ -784,6 +786,10 @@ impl Gd32F303Soc {
             && self.dma0_ch[5].reload_cnt > 0
         {
             if !self.host_to_mcu.is_empty() {
+                if (self.exti_ften & (1 << 3)) != 0 {
+                    // PA3 (USART2_RX) start bit falling edge latches EXTI3 pending bit!
+                    self.exti_pd |= 1 << 3;
+                }
                 self.usart2_rx_dma_budget = self.usart2_rx_dma_budget.saturating_add(cycles);
                 let mut transferred = 0usize;
                 while self.usart2_rx_dma_budget >= 200 {
@@ -873,6 +879,13 @@ impl Gd32F303Soc {
     }
 
     fn read_external_pin(&self, port: usize, b: u8, pin: u8) -> bool {
+        // PA3 (USART2_RX) idles HIGH when UART RX is enabled and pulls LOW while bytes are arriving.
+        if pin == 3
+            && (self.usart2_ctl0 & (1 << 13)) != 0
+            && (self.usart2_ctl0 & (1 << 2)) != 0
+        {
+            return self.host_to_mcu.is_empty();
+        }
         if let Some(lis) = &self.lis2dw {
             if pin == lis.miso_pin {
                 return lis.miso_level;
@@ -1001,6 +1014,11 @@ impl Gd32F303Soc {
     #[inline(always)]
     fn timer1_irq_asserted(&self) -> bool {
         (self.timer1_dmainten & (1 << 1)) != 0 && (self.timer1_intf & (1 << 1)) != 0
+    }
+
+    #[inline(always)]
+    fn exti3_irq_asserted(&self) -> bool {
+        (self.exti_pd & self.exti_inten & (1 << 3)) != 0
     }
 
     #[inline(always)]
@@ -1598,8 +1616,9 @@ impl ArmBus for Gd32F303Soc {
             cur_prio
         };
 
-        let candidates: [(u32, bool, u16); 8] = [
+        let candidates: [(u32, bool, u16); 9] = [
             (15, self.systick_pending, self.scb_shpr[11] as u16),
+            (25, self.irq_pending(9, self.exti3_irq_asserted()), self.nvic_ip[9] as u16),
             (32, self.irq_pending(16, self.dma0_ch5_irq_asserted()), self.nvic_ip[16] as u16),
             (33, self.irq_pending(17, self.dma0_ch6_irq_asserted()), self.nvic_ip[17] as u16),
             (39, self.irq_pending(23, self.exti9_5_irq_asserted()), self.nvic_ip[23] as u16),
@@ -1622,6 +1641,10 @@ impl ArmBus for Gd32F303Soc {
                 15 => {
                     self.systick_pending = false;
                     self.systick_irqs += 1;
+                }
+                25 => {
+                    self.nvic_ispr[0] &= !(1 << 9);
+                    self.exti3_irqs += 1;
                 }
                 32 => {
                     self.nvic_ispr[0] &= !(1 << 16);
@@ -1664,6 +1687,7 @@ impl ArmBus for Gd32F303Soc {
 
     fn has_wakeup_irq(&self) -> bool {
         self.systick_pending
+            || self.irq_pending(9, self.exti3_irq_asserted())
             || self.irq_pending(16, self.dma0_ch5_irq_asserted())
             || self.irq_pending(17, self.dma0_ch6_irq_asserted())
             || self.irq_pending(23, self.exti9_5_irq_asserted())

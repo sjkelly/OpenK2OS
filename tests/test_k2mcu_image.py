@@ -35,6 +35,7 @@ def _make_synthetic_gd32_raw_bin(
     reset_vec = 0x0800_3221
     fault_vec = 0x0800_3241
     timer_vec = 0x0800_3281
+    exti3_vec = 0x0800_3289
     dma_rx_vec = 0x0800_3291
     dma_tx_vec = 0x0800_32A1
     exti9_5_vec = 0x0800_32B1
@@ -46,6 +47,7 @@ def _make_synthetic_gd32_raw_bin(
         struct.pack_into("<I", buf, idx * 4, fault_vec)
     struct.pack_into("<I", buf, 1 * 4, reset_vec)
     struct.pack_into("<I", buf, 15 * 4, timer_vec)
+    struct.pack_into("<I", buf, 25 * 4, exti3_vec)
     struct.pack_into("<I", buf, 32 * 4, dma_rx_vec)
     struct.pack_into("<I", buf, 33 * 4, dma_tx_vec)
     struct.pack_into("<I", buf, 39 * 4, exti9_5_vec)

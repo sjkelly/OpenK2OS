@@ -4,9 +4,9 @@
 
 use crate::pac::{
     gpio_force_output, rd32, wr32, wr8, AFIO_PCF0, COREDEBUG_DEMCR, DMA0_CH5_IRQN, DMA0_CH6_IRQN,
-    DWT_CTRL, DWT_CYCCNT, EXTI15_10_IRQN, EXTI9_5_IRQN, IWDG_CTL, IWDG_PSC, IWDG_RLD, IWDG_STAT,
-    NVIC_ICER, NVIC_ICPR, NVIC_IP, NVIC_ISER, PMU_CS, PMU_CTL, RCU_APB1EN, RCU_APB2EN, RCU_CFG0,
-    RCU_CTL, RCU_RSTSCK, SCB_AIRCR, SCB_CFSR, SCB_ICSR, SCB_SHPR, SCB_VTOR, SYSTICK_CTRL,
+    DWT_CTRL, DWT_CYCCNT, EXTI15_10_IRQN, EXTI3_IRQN, EXTI9_5_IRQN, IWDG_CTL, IWDG_PSC, IWDG_RLD,
+    IWDG_STAT, NVIC_ICER, NVIC_ICPR, NVIC_IP, NVIC_ISER, PMU_CS, PMU_CTL, RCU_APB1EN, RCU_APB2EN,
+    RCU_CFG0, RCU_CTL, RCU_RSTSCK, SCB_AIRCR, SCB_CFSR, SCB_ICSR, SCB_SHPR, SCB_VTOR, SYSTICK_CTRL,
     SYSTICK_LOAD, SYSTICK_VAL, TIMER1_CAR, TIMER1_CNT, TIMER1_CTL0, TIMER1_DMAINTEN, TIMER1_INTF,
     TIMER1_IRQN, TIMER1_PSC, TIMER1_SWEVG, TIMER_CTL0_CEN, TIMER_SWEVG_UPG, USART2_IRQN,
 };
@@ -68,6 +68,7 @@ impl VectorTable {
         initial_sp: u32,
         reset: unsafe extern "C" fn(),
         timer_isr: unsafe extern "C" fn(),
+        exti3: unsafe extern "C" fn(),
         dma0_ch5: unsafe extern "C" fn(),
         dma0_ch6: unsafe extern "C" fn(),
         exti9_5: unsafe extern "C" fn(),
@@ -79,6 +80,7 @@ impl VectorTable {
         let mut v = [fault; 63];
         v[0] = reset; // Exception 1: Reset_Handler
         v[14] = timer_isr; // Exception 15: SysTick_Handler (long-sleep timer > 250 us)
+        v[24] = exti3; // Exception 25: IRQ 9 = EXTI3 (PA3 USART2_RX WFI wakeup)
         v[31] = dma0_ch5; // Exception 32: IRQ 16 = DMA0_Channel5 (USART2 RX HTF/FTF)
         v[32] = dma0_ch6; // Exception 33: IRQ 17 = DMA0_Channel6 (USART2 TX TC)
         v[38] = exti9_5; // Exception 39: IRQ 23 = EXTI9_5 (PC6 tach / PC7 PRTouch)
@@ -373,6 +375,7 @@ pub unsafe fn gd32f303_boot_init(profile: BoardProfile) {
     //    0x00: USART2 (IDLE), DMA0_CH5 (RX HTF/FTF), DMA0_CH6 (TX TC)
     //    0x10: EXTI9_5, EXTI15_10 (fan tachs & PRTouch hardware edges)
     //    0x20: TIMER1 (120 MHz compare), SysTick (24-bit long-sleep timer)
+    nvic_enable_irq(EXTI3_IRQN, 0x00);
     nvic_enable_irq(USART2_IRQN, 0x00);
     nvic_enable_irq(DMA0_CH5_IRQN, 0x00);
     nvic_enable_irq(DMA0_CH6_IRQN, 0x00);

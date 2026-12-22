@@ -12,9 +12,9 @@ mod fw_target {
     use k2mcu_core::{BoardProfile, MainBoardSpec, McuEngine};
     use k2mcu_fw::{
         dma0_ch5_irq_handler, dma0_ch6_irq_handler, enable_irqs, exti15_10_irq_handler,
-        exti9_5_irq_handler, fault_cutoff_and_reset_tagged, gd32f303_boot_init, timer_isr_ack,
-        usart2_init, usart2_irq_handler, Gd32F303Hal, PackedBootImageHeader, VectorTable,
-        RESET_TAG_FAULT, RESET_TAG_PANIC,
+        exti3_irq_handler, exti9_5_irq_handler, fault_cutoff_and_reset_tagged, gd32f303_boot_init,
+        timer_isr_ack, usart2_init, usart2_irq_handler, Gd32F303Hal, PackedBootImageHeader,
+        VectorTable, RESET_TAG_FAULT, RESET_TAG_PANIC,
     };
 
     const PROFILE: BoardProfile = BoardProfile::MainGd32f303xe;
@@ -27,6 +27,7 @@ mod fw_target {
         MAIN_STACK_TOP,
         _k2mcu_reset,
         _k2mcu_timer_isr,
+        _k2mcu_exti3_isr,
         _k2mcu_dma0_ch5_isr,
         _k2mcu_dma0_ch6_isr,
         _k2mcu_exti9_5_isr,
@@ -55,6 +56,11 @@ mod fw_target {
     #[panic_handler]
     fn panic(_info: &PanicInfo) -> ! {
         unsafe { fault_cutoff_and_reset_tagged(PROFILE, RESET_TAG_PANIC) }
+    }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn _k2mcu_exti3_isr() {
+        exti3_irq_handler();
     }
 
     #[no_mangle]

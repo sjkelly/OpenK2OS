@@ -18,7 +18,7 @@ use crate::pac::{
     RCU_APB1EN, RCU_APB2EN, SPI0_CTL0, SPI0_CTL1, SPI0_DATA, SPI0_STAT, SPI_STAT_RBNE,
     SPI_STAT_TBE, SPI_STAT_TRANS, SYSTICK_CTRL, SYSTICK_LOAD, SYSTICK_VAL, TIMER1_CH0CV,
     TIMER1_CNT, TIMER1_DMAINTEN, TIMER1_INTF, TIMER1_SWEVG, TIMER_DMAINTEN_CH0IE, TIMER_SWEVG_CH0G,
-    USART2_BASE, USART3_BASE, USART3_IRQN, USART_BAUD_OFF, USART_CTL0_IDLEIE, USART_CTL0_OFF,
+    USART2_BASE, USART3_BASE, USART3_IRQN, USART_BAUD_OFF, USART_CTL0_OFF,
     USART_CTL0_RE, USART_CTL0_RXNEIE, USART_CTL0_TE, USART_CTL0_TXEIE, USART_CTL0_UE,
     USART_CTL1_OFF, USART_CTL2_DENR, USART_CTL2_DENT, USART_CTL2_OFF, USART_DATA_OFF,
     USART_STAT_IDLE, USART_STAT_OFF, USART_STAT_ORE, USART_STAT_RXNE, USART_STAT_TC,
@@ -39,9 +39,15 @@ const USART2_DMA_RX_LEN: usize = 256; // Power of 2 (>= RECEIVE_WINDOW 192 + 64)
 const USART2_DMA_RX_MASK: usize = USART2_DMA_RX_LEN - 1;
 const USART2_TX_RING_LEN: usize = 256; // Power of 2
 const USART2_TX_RING_MASK: usize = USART2_TX_RING_LEN - 1;
+/// Hold CPU awake for `100 us` (~2.3 UART byte times @ 230,400 baud) after PA3 start-bit wakeup
+/// or any popped RX byte so the final `0x7E` frame byte is dispatched within `< 1 us` of stop bit
+/// without EVER reading `USART2_DATA` from CPU (100% exclusive `DMA0_CH5` RX ownership!).
+const USART2_RX_WAKE_HOLD_TICKS: u32 = 12_000;
 
 static mut G_USART2_RX_BUF: [u8; USART2_DMA_RX_LEN] = [0; USART2_DMA_RX_LEN];
 static mut G_USART2_RX_TAIL: usize = 0;
+static mut G_USART2_RX_ACTIVE_UNTIL: u32 = 0;
+static mut G_USART2_RX_HOLD_ACTIVE: bool = false;
 
 static mut G_USART2_TX_BUF: [u8; USART2_TX_RING_LEN] = [0; USART2_TX_RING_LEN];
 static mut G_USART2_TX_HEAD: usize = 0;
@@ -99,9 +105,18 @@ pub unsafe fn usart2_init() {
 
     // Reset ring cursors.
     write_volatile(addr_of_mut!(G_USART2_RX_TAIL), 0);
+    write_volatile(addr_of_mut!(G_USART2_RX_ACTIVE_UNTIL), 0);
+    write_volatile(addr_of_mut!(G_USART2_RX_HOLD_ACTIVE), false);
     write_volatile(addr_of_mut!(G_USART2_TX_HEAD), 0);
     write_volatile(addr_of_mut!(G_USART2_TX_TAIL), 0);
     write_volatile(addr_of_mut!(G_USART2_TX_DMA_LEN), 0);
+
+    // Configure PA3 (USART2_RX) -> EXTI3 falling-edge wakeup (armed ONLY inside `cpu_idle()`).
+    wr32(EXTI_INTEN, rd32(EXTI_INTEN) & !(1 << 3));
+    wr32(AFIO_EXTISS0, rd32(AFIO_EXTISS0) & !0x0000_F000); // EXTI3 = Port A (0b0000)
+    wr32(EXTI_RTEN, rd32(EXTI_RTEN) & !(1 << 3));
+    wr32(EXTI_FTEN, rd32(EXTI_FTEN) | (1 << 3));
+    wr32(EXTI_PD, 1 << 3);
 
     // Configure DMA0_CH5 for continuous circular P2M RX from USART2->DATA.
     wr32(dma0_ch_ctl(5), 0);
@@ -119,15 +134,27 @@ pub unsafe fn usart2_init() {
 
     wr32(USART2_BASE + USART_BAUD_OFF, 0x0104); // 60 MHz / 260 = 230,769 baud (+0.16%)
     wr32(USART2_BASE + USART_CTL2_OFF, USART_CTL2_DENR | USART_CTL2_DENT);
+    // Keep IDLEIE/RXNEIE disabled: DMA0_CH5 has 100% exclusive ownership of USART2_DATA!
     wr32(
         USART2_BASE + USART_CTL0_OFF,
-        USART_CTL0_UE | USART_CTL0_TE | USART_CTL0_RE | USART_CTL0_IDLEIE,
+        USART_CTL0_UE | USART_CTL0_TE | USART_CTL0_RE,
     );
 }
 
-/// `USART2` `IDLEF` interrupt handler (priority `0x00`): fires ONCE per host burst, waits a few
-/// AHB cycles for `DMA0_CH5` to drain any just-arrived `RBNE` byte so the CPU never steals a byte
-/// from DMA, clears `IDLEF` via `STAT0` -> `DATA` read sequence (UM §17.4.1), and wakes `WFI`!
+/// `EXTI3` (`PA3` `USART2_RX` start-bit) wakeup handler (priority `0x00`): disarms itself immediately
+/// and holds the CPU awake for `100 us` so `DMA0_CH5` completes the frame with ZERO CPU reads of `USART2_DATA`!
+#[inline(always)]
+pub unsafe fn exti3_irq_handler() {
+    wr32(EXTI_INTEN, rd32(EXTI_INTEN) & !(1 << 3));
+    wr32(EXTI_PD, 1 << 3);
+    write_volatile(
+        addr_of_mut!(G_USART2_RX_ACTIVE_UNTIL),
+        rd32(DWT_CYCCNT).wrapping_add(USART2_RX_WAKE_HOLD_TICKS),
+    );
+    write_volatile(addr_of_mut!(G_USART2_RX_HOLD_ACTIVE), true);
+}
+
+/// `USART2` fallback handler (normally silent since `IDLEIE`/`RXNEIE` stay off under `DMA0_CH5` + `EXTI3`).
 #[inline(always)]
 pub unsafe fn usart2_irq_handler() {
     let stat = rd32(USART2_BASE + USART_STAT_OFF);
@@ -385,6 +412,14 @@ impl<const ALLOW_USART3: bool> McuHardware for Gd32F303Hal<ALLOW_USART3> {
         unsafe {
             let pm = disable_irqs();
             let host_rx_empty = usart2_rx_head() == read_volatile(addr_of!(G_USART2_RX_TAIL));
+            let mut rx_hold_expired = !read_volatile(addr_of!(G_USART2_RX_HOLD_ACTIVE));
+            if !rx_hold_expired {
+                let now = rd32(DWT_CYCCNT);
+                if now.wrapping_sub(read_volatile(addr_of!(G_USART2_RX_ACTIVE_UNTIL))) as i32 >= 0 {
+                    write_volatile(addr_of_mut!(G_USART2_RX_HOLD_ACTIVE), false);
+                    rx_hold_expired = true;
+                }
+            }
             let aux_rx_empty = if ALLOW_USART3 {
                 read_volatile(addr_of!(G_USART3_RX_HEAD))
                     == read_volatile(addr_of!(G_USART3_RX_TAIL))
@@ -392,8 +427,21 @@ impl<const ALLOW_USART3: bool> McuHardware for Gd32F303Hal<ALLOW_USART3> {
                 true
             };
             let exti_idle = !read_volatile(addr_of!(G_EXTI_PRTOUCH_FIRED));
-            if host_rx_empty && aux_rx_empty && exti_idle {
-                core::arch::asm!("dsb sy", "wfi", options(nomem, nostack));
+            if host_rx_empty && rx_hold_expired && aux_rx_empty && exti_idle {
+                // Arm PA3 falling-edge EXTI3 start-bit wakeup ONLY while sleeping in WFI.
+                wr32(EXTI_PD, 1 << 3);
+                wr32(EXTI_INTEN, rd32(EXTI_INTEN) | (1 << 3));
+                let pa3_idle_high = (rd32(gpio_base(0) + GPIO_ISTAT_OFF) & (1 << 3)) != 0;
+                if pa3_idle_high && usart2_rx_head() == read_volatile(addr_of!(G_USART2_RX_TAIL)) {
+                    core::arch::asm!("dsb sy", "wfi", options(nomem, nostack));
+                }
+                restore_irqs(pm);
+                // Any pending EXTI3 ISR has now run, disarmed EXTI3, and armed the 100 us hold.
+                // Also disarm EXTI3 in case TIMER1/SysTick/DMA woke WFI instead.
+                let pm2 = disable_irqs();
+                wr32(EXTI_INTEN, rd32(EXTI_INTEN) & !(1 << 3));
+                restore_irqs(pm2);
+                return;
             }
             restore_irqs(pm);
         }
@@ -613,6 +661,11 @@ impl<const ALLOW_USART3: bool> McuHardware for Gd32F303Hal<ALLOW_USART3> {
                 addr_of_mut!(G_USART2_RX_TAIL),
                 (tail + 1) & USART2_DMA_RX_MASK,
             );
+            write_volatile(
+                addr_of_mut!(G_USART2_RX_ACTIVE_UNTIL),
+                rd32(DWT_CYCCNT).wrapping_add(USART2_RX_WAKE_HOLD_TICKS),
+            );
+            write_volatile(addr_of_mut!(G_USART2_RX_HOLD_ACTIVE), true);
             Some(b)
         }
     }
@@ -836,10 +889,12 @@ impl<const ALLOW_USART3: bool> McuHardware for Gd32F303Hal<ALLOW_USART3> {
     fn exti_reset_all(&mut self) {
         let pm = disable_irqs();
         unsafe {
-            wr32(EXTI_INTEN, 0);
-            wr32(EXTI_RTEN, 0);
-            wr32(EXTI_FTEN, 0);
-            wr32(EXTI_PD, 0xFFFF);
+            // Preserve line 3 (`PA3` USART2_RX WFI wakeup) while clearing user lines 5..=15.
+            const USER_LINES: u32 = 0xFFE0;
+            wr32(EXTI_INTEN, rd32(EXTI_INTEN) & !USER_LINES);
+            wr32(EXTI_RTEN, rd32(EXTI_RTEN) & !USER_LINES);
+            wr32(EXTI_FTEN, rd32(EXTI_FTEN) & !USER_LINES);
+            wr32(EXTI_PD, USER_LINES);
             for i in 0..16usize {
                 write_volatile(addr_of_mut!(G_EXTI_OWNER).cast::<u8>().add(i), 0);
             }
