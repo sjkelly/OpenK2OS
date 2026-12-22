@@ -606,7 +606,9 @@ pub fn render_smart_flow_frame(
     img
 }
 
-/// Render a full single-frame Zone B smart 3-pair nested-hairpin non-linear PA & flow-droop image.
+/// Render a full single-frame Zone B smart nested-hairpin non-linear PA & flow-droop image
+/// supporting both legacy 3-pair (`pair_k0_high_mid == None`) and 4-pair hybrid v2 layouts,
+/// complete with vertical U-turn bars and optional camera `(dx_mm, dy_mm)` offset drift.
 #[allow(clippy::too_many_arguments)]
 pub fn render_smart_pa_frame(
     width: usize,
@@ -620,87 +622,158 @@ pub fn render_smart_pa_frame(
     fil_rgb: [f64; 3],
     seed: u64,
 ) -> RgbImage {
+    render_smart_pa_frame_shifted(
+        width,
+        height,
+        cfg,
+        true_k0,
+        true_exponent,
+        true_droop_beta,
+        true_px_per_mm,
+        0.0,
+        0.0,
+        bed_rgb,
+        fil_rgb,
+        seed,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_smart_pa_frame_shifted(
+    width: usize,
+    height: usize,
+    cfg: &crate::smart_prime::SmartPaFrameConfig,
+    true_k0: f64,
+    true_exponent: f64,
+    true_droop_beta: f64,
+    true_px_per_mm: f64,
+    x_shift_mm: f64,
+    y_shift_mm: f64,
+    bed_rgb: [f64; 3],
+    fil_rgb: [f64; 3],
+    seed: u64,
+) -> RgbImage {
     let mut img = make_pei_bed(width, height, bed_rgb, 6.0, seed);
-    let cx = (width as f64) * 0.5;
-    let cy = (height as f64) * 0.5;
+    let cx = (width as f64) * 0.5 + x_shift_mm * true_px_per_mm;
+    let cy = (height as f64) * 0.5 + y_shift_mm * true_px_per_mm;
     let half_pair_px = 0.5 * cfg.pair_spacing_mm * true_px_per_mm;
     let pitch_px = cfg.pair_pitch_y_mm * true_px_per_mm;
     let half_fast = 0.5 * cfg.fast_len_mm;
+    let half_total = half_fast + cfg.slow_len_mm.max(3.0);
     let area = cfg.filament_area_mm2;
     let v_slow = cfg.q_slow_mm3_s / area;
+    let y_dir = if cfg.flip_y { 1.0 } else { -1.0 };
 
-    // 3 pairs: Top (+Y_bed -> cy - pitch_px when !flip_y), Mid (cy), Bot (-Y_bed -> cy + pitch_px)
-    let pair_specs = [
-        (
-            if cfg.flip_y { cy + pitch_px } else { cy - pitch_px },
-            cfg.pair_k0_values[0],
-            cfg.q_high_mm3_s,
-        ),
-        (cy, cfg.pair_k0_values[1], cfg.q_mid_mm3_s),
-        (
-            if cfg.flip_y { cy - pitch_px } else { cy + pitch_px },
-            cfg.pair_k0_values[2],
-            cfg.q_high_mm3_s,
-        ),
-    ];
+    let pair_specs: Vec<(f64, f64, f64)> = if let Some(k_hm) = cfg.pair_k0_high_mid {
+        vec![
+            (cy + y_dir * 1.5 * pitch_px, cfg.pair_k0_values[0], cfg.q_high_mm3_s),
+            (cy + y_dir * 0.5 * pitch_px, k_hm, cfg.q_high_mm3_s),
+            (cy - y_dir * 0.5 * pitch_px, cfg.pair_k0_values[1], cfg.q_mid_mm3_s),
+            (cy - y_dir * 1.5 * pitch_px, cfg.pair_k0_values[2], cfg.q_high_mm3_s),
+        ]
+    } else {
+        vec![
+            (cy + y_dir * pitch_px, cfg.pair_k0_values[0], cfg.q_high_mm3_s),
+            (cy, cfg.pair_k0_values[1], cfg.q_mid_mm3_s),
+            (cy - y_dir * pitch_px, cfg.pair_k0_values[2], cfg.q_high_mm3_s),
+        ]
+    };
+
+    let hw_bar_px = 0.5 * 0.52 * true_px_per_mm;
+    // Precompute vertical bar spans matching real continuous hairpin G-code:
+    // right bars bridge `[yc - half_pair_px .. yc + half_pair_px]` inside every pair;
+    // left bars bridge consecutive pairs across `prev_y_hi .. next_y_lo`.
+    let mut sorted_ycs: Vec<f64> = pair_specs.iter().map(|p| p.0).collect();
+    sorted_ycs.sort_by(f64::total_cmp);
 
     for y in 0..height {
         for x in 0..width {
             let dx_px = (x as f64) - cx;
             let x_mm = dx_px / true_px_per_mm;
-            if x_mm.abs() > half_fast + 4.4 {
+            if x_mm.abs() > half_total + 0.55 {
                 continue;
             }
             let mut max_a = 0.0f64;
-            for &(yc_pair, cmd_k0, q_fast) in &pair_specs {
-                let v_fast = q_fast / area;
-                let true_sec = crate::smart_prime::carreau_secant_factor(
-                    v_slow,
-                    v_fast,
-                    true_exponent,
-                    cfg.pa_ref_vel,
-                );
-                let cmd_sec = crate::smart_prime::carreau_secant_factor(
-                    v_slow,
-                    v_fast,
-                    cfg.prior_pa_exponent,
-                    cfg.pa_ref_vel,
-                );
-                let true_keff = true_k0 * true_sec;
-                let cmd_keff = cmd_k0 * cmd_sec;
-                let step_scale = ((v_fast - v_slow) / ((cfg.q_high_mm3_s / area) - v_slow).max(1e-3))
-                    .clamp(0.25, 1.0);
-                let err = ((true_keff - cmd_keff) / 0.032) * step_scale;
-
-                // Steady width droop in the fast central zone: w_fast = w_nom * (1 - beta * Q^2)
-                let in_fast_env =
-                    1.0 / (1.0 + ((x_mm.abs() - half_fast) / 0.65).clamp(-12.0, 12.0).exp());
-                let droop_mult = 1.0 - (true_droop_beta * q_fast * q_fast * in_fast_env).clamp(0.0, 0.22);
-                let hw_nom = 0.5 * 0.48 * droop_mult * true_px_per_mm;
-
-                for is_top in [true, false] {
-                    let y_line = if is_top {
-                        yc_pair - half_pair_px
-                    } else {
-                        yc_pair + half_pair_px
-                    };
-                    let dy = ((y as f64) - y_line).abs();
-                    if dy > 2.6 * hw_nom {
-                        continue;
+            // Vertical right U-turn bars inside each pair
+            let dx_r = (x_mm - half_total).abs() * true_px_per_mm;
+            if dx_r <= hw_bar_px + 2.0 {
+                for &yc_pair in &sorted_ycs {
+                    if (y as f64) >= yc_pair - half_pair_px && (y as f64) <= yc_pair + half_pair_px {
+                        let a = smooth_edge(dx_r - hw_bar_px, 1.6);
+                        if a > max_a {
+                            max_a = a;
+                        }
                     }
-                    let moves_pos_x = if cfg.flip_y { is_top } else { !is_top };
-                    let (x_acc, x_dec) = if moves_pos_x {
-                        (-half_fast + 0.6, half_fast + 1.0)
-                    } else {
-                        (half_fast - 0.6, -half_fast - 1.0)
-                    };
-                    let g_acc = (-((x_mm - x_acc) / 1.05).powi(2)).exp();
-                    let g_dec = (-((x_mm - x_dec) / 1.05).powi(2)).exp();
-                    let scale = (1.0 + 0.45 * err * g_dec - 0.35 * err * g_acc).max(0.10);
-                    let hw = hw_nom * scale;
-                    let a = smooth_edge(dy - hw, 1.6);
-                    if a > max_a {
-                        max_a = a;
+                }
+            }
+            // Vertical left connector bars between consecutive pairs
+            let dx_l = (x_mm + half_total).abs() * true_px_per_mm;
+            if dx_l <= hw_bar_px + 2.0 {
+                for win in sorted_ycs.windows(2) {
+                    let y0 = win[0] + half_pair_px;
+                    let y1 = win[1] - half_pair_px;
+                    if (y as f64) >= y0 && (y as f64) <= y1 {
+                        let a = smooth_edge(dx_l - hw_bar_px, 1.6);
+                        if a > max_a {
+                            max_a = a;
+                        }
+                    }
+                }
+            }
+
+            if x_mm.abs() <= half_total + 0.1 {
+                for &(yc_pair, cmd_k0, q_fast) in &pair_specs {
+                    let v_fast = q_fast / area;
+                    let true_sec = crate::smart_prime::carreau_secant_factor(
+                        v_slow,
+                        v_fast,
+                        true_exponent,
+                        cfg.pa_ref_vel,
+                    );
+                    let cmd_sec = crate::smart_prime::carreau_secant_factor(
+                        v_slow,
+                        v_fast,
+                        cfg.prior_pa_exponent,
+                        cfg.pa_ref_vel,
+                    );
+                    let true_keff = true_k0 * true_sec;
+                    let cmd_keff = cmd_k0 * cmd_sec;
+                    let step_scale = ((v_fast - v_slow)
+                        / ((cfg.q_high_mm3_s / area) - v_slow).max(1e-3))
+                    .clamp(0.25, 1.0);
+                    let err = ((true_keff - cmd_keff) / 0.032) * step_scale;
+
+                    // Steady width droop in the fast central zone: w_fast = w_nom * (1 - beta * Q^2)
+                    let in_fast_env =
+                        1.0 / (1.0 + ((x_mm.abs() - half_fast) / 0.65).clamp(-12.0, 12.0).exp());
+                    let droop_mult =
+                        1.0 - (true_droop_beta * q_fast * q_fast * in_fast_env).clamp(0.0, 0.22);
+                    let hw_nom = 0.5 * 0.50 * droop_mult * true_px_per_mm;
+
+                    for is_top in [true, false] {
+                        let y_line = if is_top {
+                            yc_pair - half_pair_px
+                        } else {
+                            yc_pair + half_pair_px
+                        };
+                        let dy = ((y as f64) - y_line).abs();
+                        if dy > 2.6 * hw_nom {
+                            continue;
+                        }
+                        let moves_pos_x = if cfg.flip_y { is_top } else { !is_top };
+                        let (x_acc, x_dec) = if moves_pos_x {
+                            (-half_fast + 0.6, half_fast + 1.0)
+                        } else {
+                            (half_fast - 0.6, -half_fast - 1.0)
+                        };
+                        let g_acc = (-((x_mm - x_acc) / 1.05).powi(2)).exp();
+                        let g_dec = (-((x_mm - x_dec) / 1.05).powi(2)).exp();
+                        let scale = (1.0 + 0.45 * err * g_dec - 0.35 * err * g_acc).max(0.10);
+                        let hw = hw_nom * scale;
+                        let a = smooth_edge(dy - hw, 1.6);
+                        if a > max_a {
+                            max_a = a;
+                        }
                     }
                 }
             }
@@ -708,7 +781,8 @@ pub fn render_smart_pa_frame(
                 // Deliberate vertical + horizontal illumination gradient to verify symmetric cancellation
                 let nx = (x as f64) / (width as f64) - 0.5;
                 let ny = (y as f64) / (height as f64) - 0.5;
-                let shade = (1.0 - 0.22 * nx - 0.20 * ny - 0.35 * (nx * nx + ny * ny)).clamp(0.50, 1.12);
+                let shade =
+                    (1.0 - 0.22 * nx - 0.28 * ny - 0.35 * (nx * nx + ny * ny)).clamp(0.40, 1.12);
                 blend_pixel(&mut img, x, y, fil_rgb, max_a, shade);
             }
         }

@@ -4147,6 +4147,80 @@ impl K2NozzleCamDriver {
         Ok(res)
     }
 
+    /// Capture and analyze Frame 1 (Zone A: Flow + First-Layer Z), routing around the clear east
+    /// perimeter of Zone A (`x = cx_a + 10.5`, south to `cam_ay`, then west to `cam_ax`) so the
+    /// nozzle never crosses the printed pitch lines or micro-patches.
+    /// Set `keep_power_on = true` when Zone B will be printed and imaged immediately afterward so
+    /// the USB camera stays enumerated without re-warmup overhead.
+    #[allow(clippy::too_many_arguments)]
+    pub fn capture_and_analyze_smart_flow_with_move<FMove>(
+        &mut self,
+        source: &mut dyn NozzleCamFrameSource,
+        zone_a_center: (f64, f64),
+        flow_cfg: &SmartFlowFrameConfig,
+        z_mm: Option<f64>,
+        exposure: Option<i32>,
+        prewarmed: bool,
+        keep_power_on: bool,
+        mut move_to_cam_xyz: FMove,
+    ) -> Result<SmartFlowFrameResult, String>
+    where
+        FMove: FnMut(f64, f64, f64) -> Result<(), String>,
+    {
+        let z_cap = z_mm.unwrap_or(self.cfg.capture_z);
+        let _power = self.acquire_power_guard(keep_power_on)?;
+
+        let (cam_ax, cam_ay) = self.camera_nozzle_xy(zone_a_center.0, zone_a_center.1);
+        let clear_x = (zone_a_center.0 + 10.5).min(self.cfg.bed_max_x);
+        move_to_cam_xyz(clear_x, cam_ay, z_cap)?;
+        move_to_cam_xyz(cam_ax, cam_ay, z_cap)?;
+
+        let flow_jpg = self.cfg.output_dir.join("smart_prime_flow.jpg");
+        let _ = prewarmed; // prewarmed skips 1.2s USB hub enumeration; V4L2 AE still needs warmup_frames after STREAMON
+        let opts_a = self.capture_opts(Some(self.cfg.warmup_frames.max(8)), exposure);
+        let img_a =
+            source.capture_rgb_at(zone_a_center.0, zone_a_center.1, z_cap, &opts_a, Some(&flow_jpg))?;
+        let mut ov_a = img_a.clone();
+        let flow_res = analyze_flow_smart_frame(&img_a, flow_cfg, Some(&mut ov_a));
+        let _ = ov_a.save_png(self.cfg.output_dir.join("smart_prime_flow_overlay.png"));
+        Ok(flow_res)
+    }
+
+    /// Capture and analyze Frame 2 (Zone B: Non-Linear PA + Flow Droop), routing straight south
+    /// along the bare corridor west of Zone B (`x = cx_b - half_total - 2.0`) to `cam_by` before
+    /// moving east to `cam_bx` so the nozzle never passes over any hairpin track.
+    #[allow(clippy::too_many_arguments)]
+    pub fn capture_and_analyze_smart_pa_with_move<FMove>(
+        &mut self,
+        source: &mut dyn NozzleCamFrameSource,
+        zone_b_center: (f64, f64),
+        pa_cfg: &SmartPaFrameConfig,
+        z_mm: Option<f64>,
+        exposure: Option<i32>,
+        keep_power_on: bool,
+        mut move_to_cam_xyz: FMove,
+    ) -> Result<SmartPaFrameResult, String>
+    where
+        FMove: FnMut(f64, f64, f64) -> Result<(), String>,
+    {
+        let z_cap = z_mm.unwrap_or(self.cfg.capture_z);
+        let _power = self.acquire_power_guard(keep_power_on)?;
+
+        let (cam_bx, cam_by) = self.camera_nozzle_xy(zone_b_center.0, zone_b_center.1);
+        let clear_x = (zone_b_center.0 - 0.5 * pa_cfg.total_len_mm() - 2.0).max(self.cfg.bed_min_x);
+        move_to_cam_xyz(clear_x, cam_by, z_cap)?;
+        move_to_cam_xyz(cam_bx, cam_by, z_cap)?;
+
+        let pa_jpg = self.cfg.output_dir.join("smart_prime_pa.jpg");
+        let opts_b = self.capture_opts(Some(4), exposure);
+        let img_b =
+            source.capture_rgb_at(zone_b_center.0, zone_b_center.1, z_cap, &opts_b, Some(&pa_jpg))?;
+        let mut ov_b = img_b.clone();
+        let pa_res = analyze_pa_smart_frame(&img_b, pa_cfg, Some(&mut ov_b));
+        let _ = ov_b.save_png(self.cfg.output_dir.join("smart_prime_pa_overlay.png"));
+        Ok(pa_res)
+    }
+
     /// Capture Frame 1 (Zone A: Flow + First-Layer Z) and Frame 2 (Zone B: Non-Linear PA + Flow Droop)
     /// under a single RAII `PF2` (`gpio162`) power guard so the camera LED/USB rail is guaranteed
     /// to turn OFF on completion or any motion/V4L2 error.
@@ -4170,6 +4244,12 @@ impl K2NozzleCamDriver {
         let _power = self.acquire_power_guard(false)?;
 
         let (cam_ax, cam_ay) = self.camera_nozzle_xy(zone_a_center.0, zone_a_center.1);
+        // Route around the clear left perimeter at `z_cap` (`-X` above both zones, `-Y` left of
+        // both zones, then `+X` below Zone A) so the nozzle never trails ooze across Zone B or Zone A.
+        let clear_x = (zone_a_center.0 - 12.0).max(self.cfg.bed_min_x);
+        let clear_y = (zone_b_center.1 + 10.5).min(self.cfg.bed_max_y);
+        move_to_cam_xyz(clear_x, clear_y, z_cap)?;
+        move_to_cam_xyz(clear_x, cam_ay, z_cap)?;
         move_to_cam_xyz(cam_ax, cam_ay, z_cap)?;
         let flow_jpg = self.cfg.output_dir.join("smart_prime_flow.jpg");
         let _ = prewarmed; // prewarmed skips 1.2s USB hub enumeration; V4L2 AE still needs warmup_frames after STREAMON
@@ -4201,8 +4281,8 @@ impl K2NozzleCamDriver {
 
 // ---- Pre-Print 2-Stage Smart Prime (`SMART_PRIME_PLAN` / `SMART_PRIME_CAL`) -
 
-pub const SMART_PRIME_STRIP_W_MM: f64 = 42.0;
-pub const SMART_PRIME_STRIP_H_MM: f64 = 16.0;
+pub const SMART_PRIME_STRIP_W_MM: f64 = 50.0;
+pub const SMART_PRIME_STRIP_H_MM: f64 = 20.0;
 pub const SMART_PRIME_CLEARANCE_MM: f64 = 4.0;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -4219,7 +4299,7 @@ pub struct SmartPrimePlan {
     pub mesh_area_arg: String,
 }
 
-/// Plan an `ExcludeObject`-aware `42 x 16 mm` optical calibration strip on an unused bed margin
+/// Plan an `ExcludeObject`-aware `50 x 20 mm` optical calibration strip on an unused bed margin
 /// (`Y_bed >= 26.5 mm` so `camera_nozzle_xy` never clamps at `bed_min_y = 5.0`) and compute the
 /// `_MESH_ATTEMPT` `area` argument covering `objects U prime_tower U smart_prime_zone`.
 #[allow(clippy::too_many_arguments)]
@@ -4367,22 +4447,22 @@ pub fn plan_smart_prime_zone(
                 zx1 = round_n(zx0 + SMART_PRIME_STRIP_W_MM, 2);
                 zy1 = round_n(zy0 + SMART_PRIME_STRIP_H_MM, 2);
             } else {
-                reason = Some("full bed plate: no collision-free 42x16 mm optical zone".into());
+                reason = Some("full bed plate: no collision-free 50x20 mm optical zone".into());
             }
         } else {
-            reason = Some("bed/camera bounds too narrow for 42x16 mm optical zone".into());
+            reason = Some("bed/camera bounds too narrow for 50x20 mm optical zone".into());
         }
     } else {
         reason = Some("nozzle camera not configured (Stage-1 load-cell only)".into());
     }
 
     let zone_a_center = if optical {
-        (round_n(zx0 + 10.5, 2), round_n(zy0 + 8.0, 2))
+        (round_n(zx0 + 10.5, 2), round_n(zy0 + 10.0, 2))
     } else {
         (0.0, 0.0)
     };
     let zone_b_center = if optical {
-        (round_n(zx0 + 31.5, 2), round_n(zy0 + 8.0, 2))
+        (round_n(zx0 + 36.5, 2), round_n(zy0 + 10.0, 2))
     } else {
         (0.0, 0.0)
     };
@@ -4615,16 +4695,25 @@ pub fn build_smart_prime_zone_a_gcode(
             dir_up = !dir_up;
         }
     }
-    cmds.push("G1 E-0.35000 F2400".to_string());
-    cmds.push("G1 Z2.000 F1500".to_string());
+    // Anti-ooze retract + outward wipe-detach away from Patch 3 + brief tip-freeze blast before
+    // lifting to Z=12 mm so Zone A can be imaged cleanly with zero lift string before Zone B prints.
+    let nd_est = (cfg.target_l1_width_mm / 1.12).clamp(0.2, 1.0);
+    let cam_ret = smart_prime_camera_retract_mm(nd_est);
+    let x_wipe_a = cx_a + 10.2;
+    let y_wipe_a = cy_a + 6.4;
+    cmds.push(format!("G1 E-{cam_ret:.5} F2400"));
+    cmds.push(format!("G1 X{x_wipe_a:.3} Y{y_wipe_a:.3} F9000"));
+    cmds.push("M106 S255".to_string());
+    cmds.push("G4 P350".to_string());
+    cmds.push("G1 Z12.000 F3000".to_string());
     cmds.push("M106 S0".to_string());
     cmds
 }
 
-/// Build Zone B G-code (`21 x 16 mm` right half of Smart Prime strip):
-/// 3 stacked counter-propagating zero-retract nested speed-change hairpin pairs printed
-/// bottom-to-top in bed `Y` (`Bot = pair[2] @ cy_b - pitch_y`, `Mid = pair[1] @ cy_b`,
-/// `Top = pair[0] @ cy_b + pitch_y`) driven by the firmware's own non-linear PA engine.
+/// Build Zone B G-code (`27 x 20 mm` right portion of Smart Prime strip):
+/// 4 stacked (or legacy 3 stacked) counter-propagating zero-retract nested speed-change hairpin
+/// pairs printed bottom-to-top in bed `Y` using high-adhesion `0.52*d x 1.35*d` (`2.6x` squish
+/// aspect ratio) opaque beads driven by the firmware's non-linear PA engine at laminar `Q_high`.
 pub fn build_smart_prime_zone_b_gcode(
     zone_b_center: (f64, f64),
     cfg: &SmartPaFrameConfig,
@@ -4634,47 +4723,71 @@ pub fn build_smart_prime_zone_b_gcode(
 ) -> Vec<String> {
     let (cx_b, cy_b) = zone_b_center;
     let nd = nozzle_d.clamp(0.2, 1.0);
-    let h1 = round_n((0.50 * nd).clamp(0.16, 0.32), 3);
-    let w_line = round_n((1.15 * nd).max(0.48), 3);
-    let bead_area = extrusion_area(w_line, h1).max(0.04);
+    let h1 = round_n((0.52 * nd).clamp(0.18, 0.32), 3);
+    let w_line = round_n((1.35 * nd).max(0.54), 3);
+    let bead_area = extrusion_area(w_line, h1).max(0.05);
     let e_mm = line_e_per_mm(w_line, h1, flow_ratio.clamp(0.85, 1.15));
 
-    let f_slow = ((cfg.q_slow_mm3_s / bead_area).clamp(12.0, 45.0) * 60.0).round() as i32;
-    let f_mid = ((cfg.q_mid_mm3_s / bead_area).clamp(30.0, 200.0) * 60.0).round() as i32;
-    let f_high = ((cfg.q_high_mm3_s / bead_area).clamp(50.0, 280.0) * 60.0).round() as i32;
+    let f_slow = ((cfg.q_slow_mm3_s / bead_area).clamp(10.0, 45.0) * 60.0).round() as i32;
+    let f_mid = ((cfg.q_mid_mm3_s / bead_area).clamp(25.0, 200.0) * 60.0).round() as i32;
+    let f_high = ((cfg.q_high_mm3_s / bead_area).clamp(40.0, 280.0) * 60.0).round() as i32;
 
+    let l_slow = cfg.slow_len_mm.max(3.0);
     let half_fast = 0.5 * cfg.fast_len_mm;
-    let half_total = half_fast + 4.3; // 8.8 mm -> 17.6 mm width inside 21 mm half-strip
-    let l_slow = half_total - half_fast;
+    let half_total = half_fast + l_slow;
     let l_fast = cfg.fast_len_mm;
     let x_l = cx_b - half_total;
     let x_fl = cx_b - half_fast;
     let x_fr = cx_b + half_fast;
     let x_r = cx_b + half_total;
 
-    // Print bottom-to-top in bed Y (`-pitch_y -> 0 -> +pitch_y`) so zero travel crosses any pair:
-    // - `cy_b - pitch_y` corresponds to image Bottom pair (`pair_k0_values[2]`, `Q_high`)
-    // - `cy_b`           corresponds to image Middle pair (`pair_k0_values[1]`, `Q_mid`)
-    // - `cy_b + pitch_y` corresponds to image Top pair    (`pair_k0_values[0]`, `Q_high`)
-    let ordered_pairs = [
-        (
-            cy_b - cfg.pair_pitch_y_mm,
-            cfg.pair_k0_values[2],
-            f_high,
-        ),
-        (cy_b, cfg.pair_k0_values[1], f_mid),
-        (
-            cy_b + cfg.pair_pitch_y_mm,
-            cfg.pair_k0_values[0],
-            f_high,
-        ),
-    ];
+    // Print bottom-to-top in bed Y so zero travel ever crosses any printed pair:
+    // - 4-pair mode (`pair_k0_high_mid = Some(k_hm)`):
+    //   `[-1.5*pitch: k_hi @ Q_high, -0.5*pitch: k_mid @ Q_mid, +0.5*pitch: k_hm @ Q_high, +1.5*pitch: k_lo @ Q_high]`
+    // - Legacy 3-pair mode (`None`):
+    //   `[-1.0*pitch: k_hi @ Q_high, 0.0: k_mid @ Q_mid, +1.0*pitch: k_lo @ Q_high]`
+    let ordered_pairs: Vec<(f64, f64, i32)> = if let Some(k_hm) = cfg.pair_k0_high_mid {
+        vec![
+            (
+                cy_b - 1.5 * cfg.pair_pitch_y_mm,
+                cfg.pair_k0_values[2],
+                f_high,
+            ),
+            (
+                cy_b - 0.5 * cfg.pair_pitch_y_mm,
+                cfg.pair_k0_values[1],
+                f_mid,
+            ),
+            (cy_b + 0.5 * cfg.pair_pitch_y_mm, k_hm, f_high),
+            (
+                cy_b + 1.5 * cfg.pair_pitch_y_mm,
+                cfg.pair_k0_values[0],
+                f_high,
+            ),
+        ]
+    } else {
+        vec![
+            (
+                cy_b - cfg.pair_pitch_y_mm,
+                cfg.pair_k0_values[2],
+                f_high,
+            ),
+            (cy_b, cfg.pair_k0_values[1], f_mid),
+            (
+                cy_b + cfg.pair_pitch_y_mm,
+                cfg.pair_k0_values[0],
+                f_high,
+            ),
+        ]
+    };
 
     let first_y_lo = ordered_pairs[0].0 - 0.5 * cfg.pair_spacing_mm;
-    // Keep a wide bare-PEI moat (`>= 1.85 * w_line`, e.g. `1.62 mm` on a `0.8 mm` nozzle -> `0.70 mm`
-    // clear gap) between the lead-in line and `first_y_lo` so `bot_pair` never fuses with the lead-in!
-    let y_p1 = (first_y_lo - (1.85 * w_line).max(1.45)).max(cy_b - 7.90);
+    // Keep a wide bare-PEI moat (`>= 1.85 * w_line`, e.g. `1.45 mm` on 0.4mm, `1.75 mm` on 0.8mm)
+    // between the bottom lead-in prime bar and `first_y_lo` inside the 20 mm strip (`cy_b +- 10 mm`).
+    let y_p1 = (first_y_lo - (1.85 * w_line).max(1.45)).max(cy_b - 9.50);
     let st = smooth_time.clamp(0.010, 0.120);
+    let cam_ret = smart_prime_camera_retract_mm(nd);
+    let lead_deretract = round_n(cam_ret + 0.25, 3);
 
     let mut cmds = vec![
         "G90".to_string(),
@@ -4686,10 +4799,11 @@ pub fn build_smart_prime_zone_b_gcode(
         ),
         format!("G1 X{x_r:.3} Y{y_p1:.3} F15000"),
         format!("G1 Z{h1:.3} F900"),
-        "G1 E0.45000 F1800".to_string(),
+        // Refill Zone A's full anti-ooze camera retract + dwell ooze and pressurize along the lead-in bar!
+        format!("G1 E{lead_deretract:.5} F1800"),
         format!(
             "G1 X{x_l:.3} Y{y_p1:.3} E{:.5} F1500",
-            (2.0 * half_total) * e_mm * 1.08
+            (2.0 * half_total) * e_mm * 1.12
         ),
         format!(
             "G1 X{x_l:.3} Y{first_y_lo:.3} E{:.5} F{f_slow}",
@@ -4746,12 +4860,16 @@ pub fn build_smart_prime_zone_b_gcode(
     }
 
     let cam_ret = smart_prime_camera_retract_mm(nd);
-    // Anti-ooze pull + 1.5 mm wipe-detach + tip-freeze cooling puff before lifting to Z=12 mm
-    // for the 2-frame camera inspection so no molten strand drools onto the strip or part.
+    // Anti-ooze pull + outward wipe-detach AWAY from Zone B + tip-freeze cooling blast/dwell
+    // before lifting to Z=12 mm so no molten strand drags across the PA transition tracks.
+    let x_wipe = (x_l - 2.0).max(5.0);
+    let y_wipe = prev_y_hi + 1.5;
     cmds.push(format!("G1 E-{cam_ret:.5} F2400"));
-    cmds.push(format!("G1 X{:.3} Y{prev_y_hi:.3} F9000", x_l + 1.5));
-    cmds.push("M106 S180".to_string());
-    cmds.push("G1 Z3.000 F1800".to_string());
+    cmds.push(format!("G1 X{x_wipe:.3} Y{y_wipe:.3} F9000"));
+    cmds.push("M106 S255".to_string());
+    cmds.push("G4 P500".to_string());
+    cmds.push("G1 Z12.000 F3000".to_string());
+    cmds.push("M106 S0".to_string());
     cmds
 }
 
@@ -4860,10 +4978,28 @@ pub fn fuse_smart_prime_results(
         0.040
     };
 
-    let (stage1_ok, s1_exp, s1_vc, s1_bed_k0, melt_ceiling, wet_warn, pop_cnt, raw_chute_k0) =
+    let (stage1_ok, s1_exp, s1_vc, s1_bed_k0, melt_ceiling, wet_warn, pop_cnt, raw_chute_k0, s1_ve_w) =
         if let Some(s1) = stage1 {
             if s1.ok && s1.confidence >= 0.35 {
-                let k_bed = (s1.chute_pa_k0 * scale_prior).clamp(0.010, 0.160);
+                // Seed on-bed PA from total Maxwell viscoelastic capacitance when step-down
+                // decompression `tau_decay_s >= chute_pa_k0` with a meaningful slow VE tail
+                // (`ve_slow_weight >= 0.08`), so fast-elastic step-up rises (e.g. Run 4's 0.031s vs
+                // 0.053s decay at 34% VE) never under-seed Zone B below the polymer's real PA!
+                let s1_tau_seed = {
+                    let ck = s1.chute_pa_k0;
+                    let td = s1.tau_decay_s.unwrap_or(ck);
+                    if td >= ck - 1.0e-4 && s1.ve_slow_weight >= 0.08 {
+                        let tau_mean = if let Some(ve_st) = s1.ve_slow_smooth_s {
+                            (1.0 - s1.ve_slow_weight) * ck + s1.ve_slow_weight * (ve_st / 1.38)
+                        } else {
+                            td
+                        };
+                        ck.max(td).max(tau_mean)
+                    } else {
+                        ck
+                    }
+                };
+                let k_bed = (s1_tau_seed * scale_prior).clamp(0.010, 0.160);
                 (
                     true,
                     s1.pa_exponent.clamp(0.45, 1.0),
@@ -4872,7 +5008,8 @@ pub fn fuse_smart_prime_results(
                     s1.melt_ceiling_mm3_s,
                     s1.wet_filament_warning,
                     s1.moisture_pop_count,
-                    Some(s1.chute_pa_k0),
+                    Some(s1_tau_seed),
+                    s1.ve_slow_weight.clamp(0.0, 0.45),
                 )
             } else {
                 let exp_fb = if prior.prior_pa_exponent >= 0.45 {
@@ -4894,6 +5031,7 @@ pub fn fuse_smart_prime_results(
                     s1.wet_filament_warning,
                     s1.moisture_pop_count,
                     None,
+                    0.0,
                 )
             }
         } else {
@@ -4916,6 +5054,7 @@ pub fn fuse_smart_prime_results(
                 false,
                 0,
                 None,
+                0.0,
             )
         };
 
@@ -4941,16 +5080,29 @@ pub fn fuse_smart_prime_results(
         };
 
     // Frame 2: Non-Linear PA + High-Flow Droop
+    let stage1_high_r2 = stage1.is_some_and(|s| s.ok && s.r_squared >= 0.90);
     let (stage2_pa_ok, app_k0, app_exp, app_vc, app_droop, learned_scale) =
         if let Some(p2) = stage2_pa {
-            if p2.ok && p2.confidence >= 0.45 {
+            // Allow up to 1.95x chute-to-bed ratio when Zone B produced a clean bracketed high-conf
+            // zero-crossing (e.g. fresh PETG spool where `prior_pa_scale = 1.13` under-predicts
+            // true on-bed PA ~1.7x chute tau), while keeping tight 1.60x gating on lower-conf fits.
+            let max_optical_ratio = if p2.confidence >= 0.78 { 1.95 } else { 1.60 };
+            let optical_outlier = stage1_ok
+                && stage1_high_r2
+                && s1_bed_k0 > 0.010
+                && (p2.best_pa_k0 > max_optical_ratio * s1_bed_k0
+                    || p2.best_pa_k0 < 0.40 * s1_bed_k0);
+            if p2.ok && p2.confidence >= 0.45 && !optical_outlier {
                 let k0 = round_n(p2.best_pa_k0.clamp(0.008, 0.180), 4);
                 let exp = round_n(p2.best_pa_exponent.clamp(0.45, 1.0), 3);
                 let vc = round_n(p2.pa_ref_vel.clamp(0.5, 10.0), 3);
-                let droop = if p2.confidence >= 0.50 {
-                    round_n(p2.flow_droop_beta.clamp(0.0, 0.0012), 7)
+                let droop = if p2.confidence >= 0.72 {
+                    // Subtract finite-segment slow viscoelastic transient center lag (`~0.00075 * ve_w`)
+                    // so polymer melt lag over a 12.5 mm hairpin never masquerades as steady gear slip!
+                    let ve_bias = if stage1_ok { 0.00075 * s1_ve_w } else { 0.0 };
+                    round_n((p2.flow_droop_beta - ve_bias).clamp(0.0, 0.00025), 7)
                 } else {
-                    round_n(prior.prior_flow_droop.clamp(0.0, 0.0012), 7)
+                    round_n(prior.prior_flow_droop.clamp(0.0, 0.00025), 7)
                 };
                 let new_scale = if let Some(chute_k) = raw_chute_k0.filter(|&ck| ck > 0.005) {
                     let emp = (k0 / chute_k).clamp(0.55, 1.85);
@@ -5928,6 +6080,9 @@ pub struct ExtrusionHealthMonitor {
     pub rest_raw_counts: Option<f64>,
     pub force_polarity: f64,
     pub force_k_counts: f64,
+    /// Unadapted Stage-1 open-air chute force scale `K` (never inflated by layer-squeeze
+    /// adaptation) used as a conservative floor when checking true air-print collapse.
+    pub open_air_force_k_counts: f64,
     pub pa_exponent: f64,
     pub noise_counts: f64,
     /// Calibrated Extruder FOC motor torque current model: `|iq|_hat(Q) = iq_rest_a + iq_k_a * Q^pa_exponent`.
@@ -5979,6 +6134,7 @@ impl ExtrusionHealthMonitor {
             rest_raw_counts: None,
             force_polarity: -1.0,
             force_k_counts: 0.0,
+            open_air_force_k_counts: 0.0,
             pa_exponent: 0.68,
             noise_counts: 200.0,
             iq_rest_a: 0.08,
@@ -6028,6 +6184,7 @@ impl ExtrusionHealthMonitor {
         }
         if s1.ok && s1.force_k_counts > 10.0 {
             self.force_k_counts = s1.force_k_counts;
+            self.open_air_force_k_counts = s1.force_k_counts;
             self.pa_exponent = s1.pa_exponent.clamp(0.45, 1.0);
             self.layer_squeeze_adapt_remaining = 4;
             self.layer_squeeze_adapted = false;
@@ -6063,6 +6220,10 @@ impl ExtrusionHealthMonitor {
             if self.force_k_counts > 10.0 {
                 let scale_12 = 12.0_f64.powf(de);
                 self.force_k_counts *= scale_12;
+            }
+            if self.open_air_force_k_counts > 10.0 {
+                let scale_12 = 12.0_f64.powf(de);
+                self.open_air_force_k_counts *= scale_12;
             }
             self.pa_exponent = clamped;
         }
@@ -6321,9 +6482,24 @@ impl ExtrusionHealthMonitor {
                 _ => false,
             };
 
+        let slip_exp = self.pa_exponent.min(0.70);
+        let base_slip_k = if self.open_air_force_k_counts > 10.0 {
+            self.open_air_force_k_counts
+        } else {
+            self.force_k_counts
+        };
+        let open_air_ef = if base_slip_k > 10.0 {
+            (base_slip_k * flow_mm3_s.powf(slip_exp)).max(8.0 * self.noise_counts)
+        } else {
+            0.0
+        };
+        let force_collapsed = nozzle_force.is_some_and(|nf| {
+            open_air_ef <= 0.0 || nf <= (0.35 * open_air_ef).max(12.0 * self.noise_counts)
+        });
         let is_slip = !is_tangle
             && !is_clog
             && flow_mm3_s >= self.cfg.min_eval_flow_mm3_s.max(4.5)
+            && force_collapsed
             && match (force_ratio, iq_ratio) {
                 (Some(rf), Some(riq)) => rf <= self.cfg.grind_force_ratio && riq <= 0.48,
                 (Some(rf), None) => rf <= self.cfg.grind_force_ratio * 0.80,
@@ -9081,8 +9257,8 @@ mod tests {
         );
         assert!(plan.optical);
         assert!(plan.zone_y0 >= 26.5);
-        assert!((plan.zone_x1 - plan.zone_x0 - 42.0).abs() < 1e-6);
-        assert!((plan.zone_y1 - plan.zone_y0 - 16.0).abs() < 1e-6);
+        assert!((plan.zone_x1 - plan.zone_x0 - 50.0).abs() < 1e-6);
+        assert!((plan.zone_y1 - plan.zone_y0 - 20.0).abs() < 1e-6);
         assert!(plan.mesh_area_arg.starts_with("MESH_MIN="));
         assert!(plan.mesh_area_arg.contains("PROBE_COUNT="));
 
@@ -9134,14 +9310,43 @@ mod tests {
         // 4. Verify Zone A & Zone B G-code builders + 2-frame synthetic capture & Stage 1+2 fusion
         let flow_cfg = SmartFlowFrameConfig::for_nozzle_and_prior(0.4, 0.98, 48.5);
         let pa_cfg = SmartPaFrameConfig::for_prior(0.044, 0.72, 2.0, 0.4, Some(21.0), 48.5, false);
+        assert!(pa_cfg.pair_k0_high_mid.is_some());
+        assert!((pa_cfg.accel_mm_s2 - 2200.0).abs() < 1e-6);
         let gcode_a = build_smart_prime_zone_a_gcode(plan.zone_a_center, &flow_cfg);
         let gcode_b = build_smart_prime_zone_b_gcode(plan.zone_b_center, &pa_cfg, 0.4, 1.00, 0.025);
         assert!(gcode_a.len() > 25);
+        assert!(gcode_a.iter().any(|l| l == "G1 E-2.40000 F2400"));
+        assert!(gcode_a.iter().any(|l| l == "G1 Z12.000 F3000"));
         assert!(gcode_b
             .iter()
             .any(|l| l.contains("EXPONENT=0.7200") && l.contains("REF_VELOCITY=2.000")));
+        let pa_cmd_cnt = gcode_b
+            .iter()
+            .filter(|l| l.starts_with("SET_PRESSURE_ADVANCE "))
+            .count();
+        assert_eq!(pa_cmd_cnt, 5, "4-pair Zone B should emit initial + 4 pair PA commands");
+        assert!(gcode_b.iter().any(|l| l == "G1 Z0.208 F900"));
+        assert!(gcode_b.iter().any(|l| l == "G1 E2.65000 F1800"));
         assert!(gcode_b.iter().any(|l| l == "G1 E-2.40000 F2400"));
-        assert!(gcode_b.iter().any(|l| l == "M106 S180"));
+        assert!(gcode_b.iter().any(|l| l == "M106 S255"));
+        assert!(gcode_b.iter().any(|l| l == "G4 P500"));
+        assert!(gcode_b.iter().any(|l| l == "G1 Z12.000 F3000"));
+        assert!(gcode_b.iter().any(|l| l == "M106 S0"));
+        let x_l = plan.zone_b_center.0 - 0.5 * pa_cfg.total_len_mm();
+        let wipe_line = gcode_b
+            .iter()
+            .find(|l| l.ends_with("F9000"))
+            .expect("expected outward wipe move");
+        let wipe_x: f64 = wipe_line
+            .split_whitespace()
+            .find_map(|tok| tok.strip_prefix('X'))
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(
+            wipe_x < x_l,
+            "wipe move {wipe_line:?} must move outward (< x_l={x_l:.3}) away from PA tracks"
+        );
         assert!((smart_prime_camera_retract_mm(0.8) - 3.0).abs() < 1e-6);
         assert!((smart_prime_post_camera_prime_mm(0.8, true) - 3.90).abs() < 1e-6);
         assert!((smart_prime_post_camera_prime_mm(0.8, false) - 2.80).abs() < 1e-6);
@@ -9178,8 +9383,8 @@ mod tests {
             77,
         );
         let img2 = render_smart_pa_frame(
-            1200,
-            760,
+            1280,
+            960,
             &pa_cfg,
             0.047,
             0.68,
@@ -9190,7 +9395,7 @@ mod tests {
             88,
         );
         let mut src = TwoFrameSynthSource {
-            frames: vec![img1, img2],
+            frames: vec![img1.clone(), img2.clone()],
             idx: 0,
         };
         let tmp_out = std::env::temp_dir().join("k2klippy_smart_prime_test");
@@ -9213,12 +9418,64 @@ mod tests {
                 },
             )
             .unwrap();
-        assert_eq!(visited.len(), 2);
+        assert_eq!(visited.len(), 4);
+        let clear_x = (plan.zone_a_center.0 - 12.0).max(drv.cfg.bed_min_x);
+        let clear_y = (plan.zone_b_center.1 + 10.5).min(drv.cfg.bed_max_y);
+        let (cam_ax, cam_ay) = drv.camera_nozzle_xy(plan.zone_a_center.0, plan.zone_a_center.1);
+        assert!((visited[0].0 - clear_x).abs() < 1e-6 && (visited[0].1 - clear_y).abs() < 1e-6);
+        assert!((visited[1].0 - clear_x).abs() < 1e-6 && (visited[1].1 - cam_ay).abs() < 1e-6);
+        assert!((visited[2].0 - cam_ax).abs() < 1e-6 && (visited[2].1 - cam_ay).abs() < 1e-6);
         assert!(f_res.ok);
         assert!(p_res.ok);
 
-        let st_plan = build_smart_staircase_plan(90.0, 5.0, 0.4, 0.0);
-        assert!((st_plan.total_extrude_mm - 95.0).abs() < 1e-6);
+        // Also verify decoupled Zone A -> Zone B capture helpers route around clear east/west corridors!
+        let mut src_split = TwoFrameSynthSource {
+            frames: vec![img1, img2],
+            idx: 0,
+        };
+        let mut split_moves_a = Vec::new();
+        let f_split = drv
+            .capture_and_analyze_smart_flow_with_move(
+                &mut src_split,
+                plan.zone_a_center,
+                &flow_cfg,
+                Some(12.0),
+                None,
+                true,
+                true,
+                |x, y, z| {
+                    split_moves_a.push((x, y, z));
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert!(f_split.ok);
+        assert_eq!(split_moves_a.len(), 2);
+        assert!(split_moves_a[0].0 > plan.zone_a_center.0 + 10.0);
+        assert!((split_moves_a[1].0 - cam_ax).abs() < 1e-6);
+
+        let mut split_moves_b = Vec::new();
+        let p_split = drv
+            .capture_and_analyze_smart_pa_with_move(
+                &mut src_split,
+                plan.zone_b_center,
+                &pa_cfg,
+                Some(12.0),
+                None,
+                false,
+                |x, y, z| {
+                    split_moves_b.push((x, y, z));
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert!(p_split.ok);
+        assert_eq!(split_moves_b.len(), 2);
+        assert!(split_moves_b[0].0 < plan.zone_b_center.0 - 0.5 * pa_cfg.total_len_mm());
+
+        let st_plan = build_smart_staircase_plan(120.0, 5.0, 0.4, 0.0);
+        assert_eq!(st_plan.segments.len(), 11);
+        assert!((st_plan.total_extrude_mm - 125.0).abs() < 1e-6);
 
         let prior = SmartPrimePrior {
             material: "PLA".into(),
@@ -9261,6 +9518,100 @@ mod tests {
         let fallback_only = fuse_smart_prime_results(&fresh_prior, None, None, None);
         assert!((fallback_only.applied_pa_k0 - 0.040).abs() < 1e-6);
         assert!((fallback_only.learned_pa_k0 - 0.040).abs() < 1e-6);
+
+        // Stage-1 high-R^2 sanity gate rejects 2.2x optical PA outlier (e.g. dragged strand 0.1253 s).
+        let s1_clean = StaircaseRheologyResult {
+            ok: true,
+            reason: None,
+            chute_pa_k0: 0.050,
+            pa_exponent: 0.80,
+            pa_ref_vel: 2.0,
+            tau_high_s: Some(0.050),
+            tau_decay_s: Some(0.04),
+            ve_slow_smooth_s: Some(0.16),
+            ve_slow_weight: 0.194,
+            ve_lead_s: 0.0,
+            r_squared: 0.993,
+            confidence: 0.95,
+            drift_rate_counts_per_s: 0.0,
+            rest_raw_counts: 0.0,
+            force_polarity: 1.0,
+            force_k_counts: 1000.0,
+            max_clean_flow_mm3_s: 24.0,
+            cold_core_knee_mm3_s: None,
+            melt_ceiling_mm3_s: None,
+            wet_filament_warning: false,
+            moisture_pop_count: 0,
+            noise_counts: 100.0,
+            steps: Vec::new(),
+        };
+        let mut p_outlier = p_res.clone();
+        p_outlier.ok = true;
+        p_outlier.confidence = 0.70;
+        p_outlier.best_pa_k0 = 0.1253;
+        let petg_prior = SmartPrimePrior {
+            material: "PETG".into(),
+            nozzle_d: 0.4,
+            prior_flow_ratio: 0.95,
+            prior_pa_k0: 0.0,
+            prior_pa_exponent: 0.0,
+            prior_pa_ref_vel: 2.0,
+            prior_flow_droop: 0.0,
+            prior_pa_scale: 1.0,
+        };
+        let gated = fuse_smart_prime_results(&petg_prior, Some(&s1_clean), Some(&f_res), Some(&p_outlier));
+        assert!(!gated.stage2_pa_ok, "2.5x optical PA outlier must be rejected");
+        assert!(
+            (gated.applied_pa_k0 - 0.050).abs() < 1e-4,
+            "expected fallback to Stage-1 s1_bed_k0=0.050, got {}",
+            gated.applied_pa_k0
+        );
+        // Clean bracketed high-confidence (0.88) fresh PETG optical solve at 1.65x Stage-1 chute
+        // prior (`0.0825 s` vs `0.050 s`) MUST be accepted so the slot learns its true `pa_scale`!
+        let mut p_fresh_petg = p_res.clone();
+        p_fresh_petg.ok = true;
+        p_fresh_petg.confidence = 0.88;
+        p_fresh_petg.best_pa_k0 = 0.0825;
+        let accepted =
+            fuse_smart_prime_results(&petg_prior, Some(&s1_clean), Some(&f_res), Some(&p_fresh_petg));
+        assert!(
+            accepted.stage2_pa_ok,
+            "high-confidence bracketed 1.65x fresh PETG optical PA should be accepted"
+        );
+        assert!((accepted.applied_pa_k0 - 0.0825).abs() < 1e-4);
+        assert!(accepted.learned_pa_scale > 1.25);
+
+        // Run-4 high-VE PETG regression (`tau_rise=0.0312s << tau_decay=0.053s, ve_w=0.342, ve_st=0.16s`):
+        // Stage-1 PA seed MUST use total Maxwell capacitance (~0.060s -> s1_bed_k0 ~ 0.068s, NOT 0.035s!),
+        // and VE transient center lag MUST be subtracted from optical `flow_droop_beta`!
+        let s1_run4 = StaircaseRheologyResult {
+            chute_pa_k0: 0.0312,
+            tau_decay_s: Some(0.053),
+            ve_slow_smooth_s: Some(0.16),
+            ve_slow_weight: 0.342,
+            ve_lead_s: 0.0065,
+            pa_exponent: 1.0,
+            r_squared: 0.988,
+            ..s1_clean.clone()
+        };
+        let r4_seed = fuse_smart_prime_results(&fresh_prior, Some(&s1_run4), None, None);
+        assert!(
+            r4_seed.applied_pa_k0 >= 0.064 && r4_seed.applied_pa_k0 <= 0.072,
+            "expected Maxwell viscoelastic PA seed ~0.068s on Run-4 PETG, got {}",
+            r4_seed.applied_pa_k0
+        );
+        let mut p_ve_droop = p_res.clone();
+        p_ve_droop.ok = true;
+        p_ve_droop.confidence = 0.88;
+        p_ve_droop.best_pa_k0 = 0.082;
+        p_ve_droop.flow_droop_beta = 0.00024;
+        let ve_fused =
+            fuse_smart_prime_results(&fresh_prior, Some(&s1_run4), Some(&f_res), Some(&p_ve_droop));
+        assert!(
+            ve_fused.applied_flow_droop_beta < 0.00005,
+            "VE transient center lag (~0.00026) should cancel fake flow_droop_beta, got {}",
+            ve_fused.applied_flow_droop_beta
+        );
         let _ = fs::remove_dir_all(&tmp_out);
     }
 
@@ -9740,6 +10091,70 @@ mod tests {
                 }
             ),
             "genuine high-torque 0.72A clog must pause: {d_real_jam:?}"
+        );
+    }
+
+    #[test]
+    fn extrusion_health_layer148_bed_squeeze_healthy_force_does_not_false_pause() {
+        // Reproduces the exact L148 false-positive pause on the 3DBenchy PETG print:
+        // Stage-1 chute K ~ 18,000 at n=1.0 -> startup bed-squeeze adapts force_k_counts to ~40,508
+        // -> linear extrapolation at Q=10.03 predicts 406,115 counts, so healthy F=83,857 (rf=0.206)
+        // with low iq=0.033 A MUST NOT trip FilamentSlip; only true collapse (F=1,500) trips!
+        let mut mon = ExtrusionHealthMonitor::new(ExtrusionHealthConfig::default());
+        let s1 = StaircaseRheologyResult {
+            ok: true,
+            reason: None,
+            pa_exponent: 1.0,
+            pa_ref_vel: 1.996,
+            chute_pa_k0: 0.0568,
+            tau_high_s: Some(0.05),
+            tau_decay_s: Some(0.0455),
+            ve_slow_smooth_s: Some(0.16),
+            ve_slow_weight: 0.182,
+            ve_lead_s: 0.0,
+            melt_ceiling_mm3_s: None,
+            cold_core_knee_mm3_s: Some(23.4),
+            max_clean_flow_mm3_s: 24.0,
+            r_squared: 0.971,
+            confidence: 0.95,
+            drift_rate_counts_per_s: 0.0,
+            rest_raw_counts: -2_753_695.0,
+            force_polarity: 1.0,
+            force_k_counts: 18_000.0,
+            noise_counts: 200.0,
+            moisture_pop_count: 0,
+            wet_filament_warning: false,
+            steps: Vec::new(),
+        };
+        mon.seed_from_stage1(&s1, Some((0.10, 12.0, -0.50)));
+        mon.on_print_state(true);
+        mon.force_k_counts = 40_507.68;
+        mon.iq_k_a = 0.1075;
+        mon.layer_squeeze_adapt_remaining = 0;
+        let rest = -2_753_695.0;
+
+        for t in [6915.0, 6917.5, 6919.5, 6921.5] {
+            let dec = mon.evaluate_observation(t, 10.03, 10.03, Some(rest + 83_857.0), Some(0.033));
+            assert_eq!(
+                dec,
+                ExtrusionHealthDecision::Healthy,
+                "healthy melt force F=83,857 must not false-pause on bed-squeeze extrapolation: {dec:?}"
+            );
+        }
+
+        // True air-print / filament grind: F=1,500 counts (~7.5x noise, well below open-air floor)
+        let _ = mon.evaluate_observation(6930.0, 10.03, 10.03, Some(rest + 1_500.0), Some(0.033));
+        let _ = mon.evaluate_observation(6932.0, 10.03, 10.03, Some(rest + 1_500.0), Some(0.033));
+        let d_air = mon.evaluate_observation(6934.0, 10.03, 10.03, Some(rest + 1_500.0), Some(0.033));
+        assert!(
+            matches!(
+                d_air,
+                ExtrusionHealthDecision::PausePrint {
+                    fault: ExtrusionFaultKind::FilamentSlip,
+                    ..
+                }
+            ),
+            "true collapsed melt force F=1,500 must still pause with FilamentSlip: {d_air:?}"
         );
     }
 

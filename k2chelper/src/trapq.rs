@@ -875,6 +875,73 @@ impl TrapQ {
 
         (net_dx, horizon_end)
     }
+
+    /// Return `true` if any moving segment overlapping `[start_time, end_time]` (across both
+    /// active `moves` and `history`) commands a negative retraction (`axes_r.x < 0`) OR a peak
+    /// filament speed exceeding `max_normal_e_vel` (e.g., pure `40 mm/s` unretract bursts).
+    pub fn has_retract_or_burst_x(
+        &self,
+        start_time: f64,
+        end_time: f64,
+        max_normal_e_vel: f64,
+    ) -> bool {
+        if !(end_time > start_time) {
+            return false;
+        }
+        let seg_is_transient = |m: &MoveSeg| -> bool {
+            if !m.is_moving() || m.axes_r.x == 0.0 {
+                return false;
+            }
+            if m.axes_r.x < 0.0 {
+                return true;
+            }
+            let ax = m.axes_r.x.abs();
+            let v0 = (m.c1 * ax).abs();
+            let v1 = ((m.c1 + (2.0 * m.c2 + 3.0 * m.c3 * m.move_t) * m.move_t) * ax).abs();
+            let mut v_peak = v0.max(v1);
+            if m.c3 != 0.0 {
+                let t_crit = -m.c2 / (3.0 * m.c3);
+                if t_crit > 0.0 && t_crit < m.move_t {
+                    let vm = ((m.c1 + (2.0 * m.c2 + 3.0 * m.c3 * t_crit) * t_crit) * ax).abs();
+                    v_peak = v_peak.max(vm);
+                }
+            }
+            v_peak > max_normal_e_vel
+        };
+
+        let tail_idx = self.moves.len().saturating_sub(1);
+        for idx in 1..tail_idx {
+            let m = self.moves.get(idx);
+            let m_start = m.print_time;
+            if m_start >= end_time {
+                break;
+            }
+            let m_end = m_start + m.move_t;
+            if m_end <= start_time {
+                continue;
+            }
+            if seg_is_transient(m) {
+                return true;
+            }
+        }
+
+        let mut h_idx = self.history.len();
+        while h_idx > 0 {
+            h_idx -= 1;
+            let m = self.history.get(h_idx);
+            let m_end = m.print_time + m.move_t;
+            if m_end <= start_time {
+                break;
+            }
+            if m.print_time >= end_time {
+                continue;
+            }
+            if seg_is_transient(m) {
+                return true;
+            }
+        }
+        false
+    }
 }
 
 /// Update `TrapQ` sentinels before step generation.
@@ -1003,6 +1070,19 @@ pub unsafe extern "C" fn trapq_integrate_axis_x(
         *out_horizon_end = horizon;
     }
     dx
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn trapq_has_retract_or_burst_x(
+    tq: *mut TrapQ,
+    start_time: f64,
+    end_time: f64,
+    max_normal_e_vel: f64,
+) -> i32 {
+    if tq.is_null() {
+        return 0;
+    }
+    i32::from((*tq).has_retract_or_burst_x(start_time, end_time, max_normal_e_vel))
 }
 
 #[cfg(test)]
@@ -1345,6 +1425,38 @@ mod tests {
             assert!((s4.start_pos.x - 100.0).abs() < 1e-12);
             assert!(!s4.is_moving());
 
+            trapq_free(tq);
+        }
+    }
+
+    #[test]
+    fn test_trapq_has_retract_or_burst_x() {
+        unsafe {
+            assert_eq!(
+                trapq_has_retract_or_burst_x(core::ptr::null_mut(), 0.0, 1.0, 15.0),
+                0
+            );
+            let tq = trapq_alloc();
+            // Normal steady extrusion at 4 mm/s over [10.0, 11.0]
+            trapq_append(tq, 10.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 4.0, 4.0, 0.0);
+            // Negative retraction at 40 mm/s over [11.2, 11.22]
+            trapq_append(tq, 11.2, 0.0, 0.02, 0.0, 4.0, 0.0, 0.0, -1.0, 0.0, 0.0, 40.0, 40.0, 0.0);
+            // Pure unretract burst at 40 mm/s over [11.5, 11.52]
+            trapq_append(tq, 11.5, 0.0, 0.02, 0.0, 3.2, 0.0, 0.0, 1.0, 0.0, 0.0, 40.0, 40.0, 0.0);
+            // Normal extrusion again over [11.6, 12.6]
+            trapq_append(tq, 11.6, 0.0, 1.0, 0.0, 4.0, 0.0, 0.0, 1.0, 0.0, 0.0, 5.0, 5.0, 0.0);
+
+            assert_eq!(trapq_has_retract_or_burst_x(tq, 10.1, 10.9, 15.0), 0);
+            assert_eq!(trapq_has_retract_or_burst_x(tq, 11.0, 11.3, 15.0), 1);
+            assert_eq!(trapq_has_retract_or_burst_x(tq, 11.4, 11.6, 15.0), 1);
+            assert_eq!(trapq_has_retract_or_burst_x(tq, 11.7, 12.5, 15.0), 0);
+
+            // Finalize retraction + unretract into history and verify history scan too
+            trapq_finalize_moves(tq, 11.8, 5.0);
+            assert_eq!(trapq_has_retract_or_burst_x(tq, 10.1, 10.9, 15.0), 0);
+            assert_eq!(trapq_has_retract_or_burst_x(tq, 11.1, 11.3, 15.0), 1);
+            assert_eq!(trapq_has_retract_or_burst_x(tq, 11.4, 11.55, 15.0), 1);
+            assert_eq!(trapq_has_retract_or_burst_x(tq, 11.7, 12.5, 15.0), 0);
             trapq_free(tq);
         }
     }

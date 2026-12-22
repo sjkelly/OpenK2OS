@@ -76,25 +76,45 @@ pub fn plan_staircase_flush(cfg: &StaircasePlanConfig) -> StaircaseFlushPlan {
     } else {
         (24.0 * area_scale).min(36.0)
     };
-    let base_q = (2.4 * area_scale.sqrt()).min(0.45 * max_q).max(0.8);
+    let (base_q, pulse_qs, anchor_frac, pulse_fracs, dwell_frac): (
+        f64,
+        Vec<f64>,
+        f64,
+        Vec<f64>,
+        f64,
+    ) = if total_flush >= 105.0 {
+        // 5-pulse extended laminar staircase (`120 mm` default): guarantees 3-4 clean laminar
+        // plateaus below typical PETG cold-core knees (~15-18 mm^3/s), a long post-M109 ooze
+        // refill anchor (~22 mm with PRE=5), and generous settled return dwells (~2.6 s each)
+        // for unbiased low-flow anchoring and clean bi-exponential Maxwell tails.
+        // Fractions sum strictly to 1.000000:
+        //   0.140 + (0.115 + 0.140 + 0.155 + 0.175 + 0.185) + 5 * 0.018 = 0.140 + 0.770 + 0.090 = 1.00!
+        let bq = (2.0 * area_scale.sqrt()).min(0.45 * max_q).max(0.8);
+        let pqs = vec![
+            (bq + 0.15 * (max_q - bq)).max(bq + 0.4),
+            (bq + 0.31 * (max_q - bq)).max(bq + 0.8),
+            (bq + 0.49 * (max_q - bq)).max(bq + 1.2),
+            (bq + 0.71 * (max_q - bq)).max(bq + 1.6),
+            max_q.max(bq + 2.0),
+        ];
+        (bq, pqs, 0.140, vec![0.115, 0.140, 0.155, 0.175, 0.185], 0.018)
+    } else {
+        // Compact 4-pulse zero-extra-waste staircase (`90 mm` legacy budget):
+        //   0.12 + (0.14 + 0.20 + 0.22 + 0.26) + 4 * 0.015 = 0.12 + 0.82 + 0.06 = 1.00!
+        let bq = (2.4 * area_scale.sqrt()).min(0.45 * max_q).max(0.8);
+        let pqs = vec![
+            (bq + 0.22 * (max_q - bq)).max(bq + 0.4),
+            (bq + 0.48 * (max_q - bq)).max(bq + 0.8),
+            (bq + 0.74 * (max_q - bq)).max(bq + 1.2),
+            max_q.max(bq + 1.6),
+        ];
+        (bq, pqs, 0.120, vec![0.14, 0.20, 0.22, 0.26], 0.015)
+    };
 
-    // 4 progressive pulse tiers spanning `[0.25 * max_q .. max_q]`
-    let pulse_qs = [
-        (base_q + 0.22 * (max_q - base_q)).max(base_q + 0.4),
-        (base_q + 0.48 * (max_q - base_q)).max(base_q + 0.8),
-        (base_q + 0.74 * (max_q - base_q)).max(base_q + 1.2),
-        max_q.max(base_q + 1.6),
-    ];
+    let anchor_len = pre + anchor_frac * total_flush;
+    let dwell_len = dwell_frac * total_flush;
 
-    // Fixed fractions of `total_flush` summing strictly to `1.000000`:
-    //   anchor: 0.12 (15.8 mm with PRE=5, refilling ~14 mm post-wipe/M109 ooze cavity before pulse_1),
-    //   p1=0.14, d1=0.015, p2=0.20, d2=0.015, p3=0.22, d3=0.015, p4=0.26, d4=0.015
-    //   0.12 + (0.14 + 0.20 + 0.22 + 0.26) + 4 * 0.015 = 0.12 + 0.82 + 0.06 = 1.00!
-    let anchor_len = pre + 0.12 * total_flush;
-    let pulse_fracs = [0.14, 0.20, 0.22, 0.26];
-    let dwell_len = 0.015 * total_flush;
-
-    let mut segments = Vec::with_capacity(9);
+    let mut segments = Vec::with_capacity(1 + 2 * pulse_qs.len());
     let mut push_seg = |label: String, len: f64, q: f64, is_pulse: bool| {
         let spd = (q / area).max(0.1);
         let dur = len / spd;
@@ -579,7 +599,9 @@ pub fn analyze_staircase_flush(input: &StaircaseAnalyzeInput) -> StaircaseRheolo
     let noise_floor = noise_sd.max(1.0);
     let mut summaries = Vec::with_capacity(input.windows.len());
     let mut fit_points: Vec<(f64, f64)> = Vec::new(); // (Q, steady_force)
-    let mut has_low_anchor = false;
+    let mut base_anchor_pt: Option<(f64, f64)> = None;
+    // Settled post-pulse return plateaus: `(q_return, steady_force, preceding_pulse_q)`
+    let mut return_anchor_pts: Vec<(f64, f64, f64)> = Vec::new();
     let mut tau_lows: Vec<f64> = Vec::new();
     let mut tau_highs: Vec<f64> = Vec::new();
     // Candidate step-down relaxation windows: `(q_prev, y0_high, y1_low, sanitized_pts, single_exp_tau)`
@@ -702,6 +724,7 @@ pub fn analyze_staircase_flush(input: &StaircaseAnalyzeInput) -> StaircaseRheolo
         }
 
         // Fit exponential rise time constant `\tau` on step-up pulses and step-down relaxation on `return_*` dwells
+        let mut decay_prev_q: Option<f64> = None;
         let tau_s = if win.is_step_pulse && !step_released && steady_force > prev_steady_force + 4.0 * noise_floor {
             let rise_end = (win.t_start + 0.90).min(win.t_end);
             let raw_rise_pts: Vec<(f64, f64)> = detrended
@@ -725,6 +748,7 @@ pub fn analyze_staircase_flush(input: &StaircaseAnalyzeInput) -> StaircaseRheolo
             }
         } else if !win.is_step_pulse {
             if let Some((q_prev, f_prev)) = last_clean_pulse.take() {
+                decay_prev_q = Some(q_prev);
                 if f_prev > steady_force + 6.0 * noise_floor {
                     let decay_end = (win.t_start + 0.95).min(win.t_end - 0.01);
                     let raw_decay_pts: Vec<(f64, f64)> = detrended
@@ -776,9 +800,12 @@ pub fn analyze_staircase_flush(input: &StaircaseAnalyzeInput) -> StaircaseRheolo
             }
         } else {
             last_clean_pulse = None;
-            if steady_force > 1.8 * noise_floor && !has_low_anchor {
-                fit_points.push((win.flow_mm3_s, steady_force));
-                has_low_anchor = true;
+            if steady_force > 1.8 * noise_floor {
+                if let Some(q_prev) = decay_prev_q {
+                    return_anchor_pts.push((win.flow_mm3_s, steady_force, q_prev));
+                } else if base_anchor_pt.is_none() {
+                    base_anchor_pt = Some((win.flow_mm3_s, steady_force));
+                }
             }
             prev_steady_force = steady_force.max(0.0);
             if prev_clean_q == 0.0 {
@@ -799,6 +826,37 @@ pub fn analyze_staircase_flush(input: &StaircaseAnalyzeInput) -> StaircaseRheolo
             step_released,
             pop_spikes,
         });
+    }
+
+    // Prefer a settled post-pulse `return_*` plateau (guaranteed 100% refilled nozzle, free of
+    // post-M109 ooze cavity starvation that often depresses `base_anchor`!) while selecting the
+    // lowest-force laminar return so unrelaxed cold-core returns (`pulse_3..5`) cannot bias low-Q.
+    let chosen_low_anchor = if !return_anchor_pts.is_empty() {
+        let lam_rets: Vec<(f64, f64)> = return_anchor_pts
+            .iter()
+            .filter(|&&(_, _, q_prev)| q_prev <= 15.0)
+            .map(|&(q, f, _)| (q, f))
+            .collect();
+        let pool: Vec<(f64, f64)> = if !lam_rets.is_empty() {
+            lam_rets
+        } else {
+            return_anchor_pts.iter().map(|&(q, f, _)| (q, f)).collect()
+        };
+        // Guard against any single unrelaxed return following a cold-core pulse: take the minimum
+        // when values diverge > 35%, otherwise median of clean settled laminar returns.
+        let mut fs: Vec<f64> = pool.iter().map(|p| p.1).collect();
+        fs.sort_by(f64::total_cmp);
+        let f_anchor = if fs.len() >= 2 && fs[fs.len() - 1] > 1.35 * fs[0] {
+            fs[0]
+        } else {
+            median(&fs)
+        };
+        Some((pool[0].0, f_anchor))
+    } else {
+        base_anchor_pt
+    };
+    if let Some(low_pt) = chosen_low_anchor {
+        fit_points.push(low_pt);
     }
 
     fit_points.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -856,10 +914,12 @@ pub fn analyze_staircase_flush(input: &StaircaseAnalyzeInput) -> StaircaseRheolo
     let Some((mut ln_k_fit, mut raw_n, mut r2)) = fit_log_log(&fit_points) else {
         return fail("non-increasing force vs flow in chute staircase".into());
     };
-    // Above ~20 mm^3/s, unmelted cold-core filament entering the melt zone bends F(Q) upward
+    let mut final_fit_pts_count = fit_points.len();
+    // Above ~15-20 mm^3/s, unmelted cold-core filament entering the melt zone bends F(Q) upward
     // super-linearly (`n_raw > 1.0`, matching `hark_flow_cal.py` `fit_max_flow`); prefer the
-    // laminar fully-molten subset (`Q <= 20 mm^3/s`) for shear-thinning `n` and detect the
-    // cold-core knee where F(Q) exceeds laminar `K * Q^n` by > 35%.
+    // laminar fully-molten subset (`Q <= 20 mm^3/s`, refining to `Q <= 15` / lowest 3 points
+    // before ever touching a 2-point fallback) and detect the cold-core knee where F(Q) exceeds
+    // laminar `K * Q^n` by > 35%.
     let mut cold_core_knee: Option<f64> = None;
     let mut laminar_pts: Vec<(f64, f64)> = fit_points
         .iter()
@@ -868,8 +928,40 @@ pub fn analyze_staircase_flush(input: &StaircaseAnalyzeInput) -> StaircaseRheolo
         .collect();
     if laminar_pts.len() >= 2 {
         if let Some((mut lam_ln_k, mut lam_n, mut lam_r2)) = fit_log_log(&laminar_pts) {
-            // Right after a cold-to-hot `M109`, unmelted core can already bend `pulse_2` (`~19 mm^3/s`)
-            // super-linearly (`lam_n > 1.15`). Refine on the lowest-flow pair (`Q <= 14 mm^3/s`) when available.
+            // Peel off any high-flow point (`Q > 14 mm^3/s`) that already sits >25% above the
+            // lower `>= 3`-point laminar power-law fit (early cold-core knee around `15-18 mm^3/s`,
+            // e.g. PETG @ 250 C on a 0.4 mm nozzle, which otherwise inflates `lam_n` from 0.71 -> 0.85!).
+            while laminar_pts.len() >= 4 && laminar_pts[laminar_pts.len() - 1].0 > 14.0 {
+                let (q_top, f_top) = laminar_pts[laminar_pts.len() - 1];
+                let sub = &laminar_pts[..laminar_pts.len() - 1];
+                if let Some((sub_ln_k, sub_n, sub_r2)) = fit_log_log(sub) {
+                    let sub_exp = sub_n.clamp(0.45, 1.0);
+                    let f_pred_top = (sub_ln_k.exp() * q_top.powf(sub_exp)).max(noise_floor);
+                    let excess_top = (f_top - f_pred_top) / f_pred_top;
+                    if sub_r2 >= 0.90 && excess_top > 0.25 && sub_n < lam_n {
+                        laminar_pts.pop();
+                        lam_ln_k = sub_ln_k;
+                        lam_n = sub_n;
+                        lam_r2 = sub_r2;
+                        continue;
+                    }
+                }
+                break;
+            }
+            // Right after a cold-to-hot `M109`, unmelted core can already bend `Q ~ 17-19 mm^3/s`
+            // super-linearly (`lam_n > 1.15`). Prefer a genuine `>= 3`-point laminar sub-subset
+            // (`Q <= 15.0`) before ever falling back to 2 points!
+            if lam_n > 1.15 && laminar_pts.len() >= 4 {
+                let sub3 = &laminar_pts[..3];
+                if let Some((s3_ln_k, s3_n, s3_r2)) = fit_log_log(sub3) {
+                    if s3_r2 >= 0.70 && s3_n <= lam_n {
+                        laminar_pts.truncate(3);
+                        lam_ln_k = s3_ln_k;
+                        lam_n = s3_n;
+                        lam_r2 = s3_r2;
+                    }
+                }
+            }
             if lam_n > 1.15 && laminar_pts.len() >= 3 {
                 let sub_low = &laminar_pts[..2];
                 if let Some((sub_ln_k, sub_n, sub_r2)) = fit_log_log(sub_low) {
@@ -933,9 +1025,15 @@ pub fn analyze_staircase_flush(input: &StaircaseAnalyzeInput) -> StaircaseRheolo
                     ln_k_fit = anchored_k.max(1.0e-6).ln();
                     raw_n = lam_n;
                     r2 = lam_r2;
+                    final_fit_pts_count = laminar_pts.len();
                 }
             }
         }
+    }
+    // A 2-point log-log line always yields algebraic `R^2 = 1.000` with zero degrees of freedom;
+    // cap reported `r2 <= 0.80` so downstream fusion never treats a 2-point fallback as high-R^2!
+    if final_fit_pts_count < 3 {
+        r2 = r2.min(0.80);
     }
     let pa_exponent = py_round(raw_n.clamp(0.45, 1.0), 4);
     // Re-anchor force scale `K` against the non-cold-core subset at clamped `pa_exponent`
@@ -1004,18 +1102,20 @@ pub fn analyze_staircase_flush(input: &StaircaseAnalyzeInput) -> StaircaseRheolo
     };
     let tau_decay_s = tau_decay_raw.map(|t| py_round(t, 4));
 
-    // Reject ooze-headspace refill outliers on `pulse_1`: after a cold-to-hot `M109`, `pulse_1`
-    // can spend 150-280 ms refilling thermal-ooze headspace while subsequent full-nozzle pulses
-    // (`tau_high_med`) and step-down relaxations (`tau_decay_raw`, guaranteed 100% full orifice)
-    // relax in ~30-60 ms.
-    let full_nozzle_ref_tau = match (tau_high_med, tau_decay_raw) {
-        (Some(th), Some(td)) => Some(th.min(td)),
-        (Some(th), None) => Some(th),
-        (None, Some(td)) => Some(td),
-        (None, None) => None,
-    };
-    let clean_tau_lows: Vec<f64> = if let Some(ref_tau) = full_nozzle_ref_tau {
-        let max_plausible_rise = (1.85 * ref_tau).max(ref_tau + 0.035);
+    // Reject ooze-headspace & mechanical step-up backlash outliers on `tau_lows`:
+    // Physically, polymer decompression (`tau_decay_raw`, guaranteed 100% full orifice and free
+    // of extruder backlash/headspace slack) is at least as slow as elastic step-up compression.
+    // A step-up rise > 1.25x `tau_decay_raw` (e.g. Run 3's 0.0782s rise vs 0.046s decay = 1.70x)
+    // reflects backlash or cavity refill and must fall back cleanly to full-nozzle `tau_decay_raw`!
+    let clean_tau_lows: Vec<f64> = if let Some(td) = tau_decay_raw {
+        let max_plausible_rise = (1.25 * td).min(td + 0.018);
+        tau_lows
+            .iter()
+            .copied()
+            .filter(|&tl| tl <= max_plausible_rise)
+            .collect()
+    } else if let Some(th) = tau_high_med {
+        let max_plausible_rise = (1.85 * th).max(th + 0.035);
         tau_lows
             .iter()
             .copied()
@@ -1027,14 +1127,11 @@ pub fn analyze_staircase_flush(input: &StaircaseAnalyzeInput) -> StaircaseRheolo
 
     let chute_pa_k0 = if !clean_tau_lows.is_empty() {
         median(&clean_tau_lows)
-    } else if let Some(th) = tau_high_med {
-        if let Some(td) = tau_decay_raw {
-            (th * 1.15).min(1.25 * td)
-        } else {
-            th * 1.15
-        }
     } else if let Some(td) = tau_decay_raw {
-        0.92 * td
+        // Guaranteed full-nozzle decompression compliance (integrates total fast+slow melt capacitance)
+        td
+    } else if let Some(th) = tau_high_med {
+        th * 1.15
     } else {
         0.040
     };
@@ -1709,5 +1806,196 @@ mod tests {
             res.ve_lead_s
         );
         assert!(res.ve_slow_weight >= 0.10, "ve_slow_weight={}", res.ve_slow_weight);
+    }
+
+    #[test]
+    fn staircase_120mm_5pulse_recovers_petg_laminar_n_and_rejects_backlash_inflated_rise_tau() {
+        // Reproduces real K2 Plus Run 3 Generic PETG @ 250 C conditions under the SmartPrime v2
+        // 120 mm (+5 mm PRE) 5-pulse staircase:
+        // - Post-M109 14.5 mm thermal ooze cavity depresses `base_anchor` to ~30% of steady force
+        // - Laminar shear-thinning PETG (`n = 0.71`) with cold-core knee at `15.5 mm^3/s`
+        // - Mechanical step-up backlash (`tau_rise = 0.078 s` = 1.70x full-nozzle `tau_decay = 0.046 s`)
+        // - Periodic 58 ms PRTouch polling gaps!
+        let cfg = StaircasePlanConfig {
+            total_length_mm: 120.0,
+            pre_extrude_mm: 5.0,
+            nozzle_diameter_mm: 0.4,
+            ..StaircasePlanConfig::default()
+        };
+        let plan = plan_staircase_flush(&cfg);
+        assert_eq!(plan.segments.len(), 11, "expected 5-pulse 11-segment plan");
+        assert!(
+            (plan.total_extrude_mm - 125.0).abs() < 1.0e-9,
+            "expected exact 125.0 mm budget, got {}",
+            plan.total_extrude_mm
+        );
+
+        let mut windows = Vec::new();
+        let mut t_cur = 1.0_f64;
+        for seg in &plan.segments {
+            windows.push(StaircaseStepWindow {
+                label: seg.label.clone(),
+                flow_mm3_s: seg.flow_mm3_s,
+                t_start: t_cur,
+                t_end: t_cur + seg.duration_s,
+                is_step_pulse: seg.is_step_pulse,
+            });
+            t_cur += seg.duration_s;
+        }
+        let t_post_end = t_cur + 0.96;
+
+        let true_n = 0.71_f64;
+        let k_scale = 1450.0_f64;
+        let q_knee = 15.5_f64;
+        let alpha = 0.22_f64;
+        let tau_fast = 0.036_f64;
+        let tau_slow = 0.125_f64;
+        let rest_base = -2_810_000.0_f64;
+
+        let mut samples = Vec::new();
+        let dt = 0.005_f64;
+        let mut t = 0.25_f64;
+        let mut f_fast = 0.0_f64;
+        let mut f_slow = 0.0_f64;
+        let mut idx = 0usize;
+        while t <= t_post_end {
+            let active = windows.iter().find(|w| t >= w.t_start && t < w.t_end);
+            let target = match active {
+                Some(w) if w.label == "base_anchor" => {
+                    // Depressed by post-M109 ooze cavity refill during early anchor
+                    0.30 * k_scale * w.flow_mm3_s.powf(true_n)
+                }
+                Some(w) => {
+                    let lam = k_scale * w.flow_mm3_s.powf(true_n);
+                    if w.flow_mm3_s > q_knee {
+                        lam * (1.0 + 0.14 * (w.flow_mm3_s - q_knee).powf(1.35))
+                    } else {
+                        lam
+                    }
+                }
+                None => 0.0,
+            };
+            let stepping_up = target > (f_fast + f_slow);
+            // Step-up carries mechanical gear/headspace backlash (`0.078 s`), while step-down
+            // decompression reflects the true full-nozzle viscoelastic capacitance (`~0.046 s`).
+            let (tf, ts) = if stepping_up {
+                (0.078, 0.078)
+            } else {
+                (tau_fast, tau_slow)
+            };
+            // Periodic 55 ms PRTouch burst gap (11 skipped 5 ms ticks every 160 ticks)
+            if idx % 160 >= 11 {
+                let noise = ((t * 179.0).sin()) * 42.0;
+                samples.push((t, rest_base - (f_fast + f_slow) + noise));
+            }
+            f_fast += ((1.0 - alpha) * target - f_fast) * (1.0 - (-dt / tf).exp());
+            f_slow += (alpha * target - f_slow) * (1.0 - (-dt / ts).exp());
+            t += dt;
+            idx += 1;
+        }
+
+        let res = analyze_staircase_flush(&StaircaseAnalyzeInput {
+            samples,
+            windows,
+            rest_before: Some((0.30, 0.92)),
+            rest_after: Some((t_cur + 0.58, t_cur + 0.94)),
+            filament_area_mm2: cfg.filament_area_mm2,
+            ref_flow_mm3_s: 4.8,
+        });
+
+        assert!(res.ok, "120mm 5-pulse solve failed: {:?}", res.reason);
+        assert!(
+            (res.pa_exponent - true_n).abs() < 0.05,
+            "expected laminar PETG n~{true_n}, got {} (r2={}, knee={:?})",
+            res.pa_exponent,
+            res.r_squared,
+            res.cold_core_knee_mm3_s
+        );
+        assert!(
+            res.r_squared >= 0.96,
+            "expected >=3-point high R^2 >= 0.96, got {}",
+            res.r_squared
+        );
+        assert!(
+            res.chute_pa_k0 <= 0.058,
+            "expected backlash-inflated 0.078s rise tau to be rejected in favor of full-nozzle tau_decay ({:?}), got {}",
+            res.tau_decay_s,
+            res.chute_pa_k0
+        );
+        let knee = res
+            .cold_core_knee_mm3_s
+            .expect("expected cold-core knee near 15.5 mm^3/s");
+        assert!(
+            (13.5..=20.0).contains(&knee),
+            "unexpected cold_core_knee_mm3_s={knee}"
+        );
+    }
+
+    #[test]
+    fn staircase_2point_fallback_never_reports_fake_r2_one() {
+        // When an early cold-core knee forces a 4-pulse staircase down to only 2 laminar points,
+        // algebraic `R^2 = 1.000` has zero degrees of freedom and MUST be capped <= 0.80 so
+        // Stage-2 fusion never treats a 2-point fallback as a high-R^2 ground-truth sanity gate!
+        let cfg = StaircasePlanConfig {
+            total_length_mm: 90.0,
+            pre_extrude_mm: 5.0,
+            nozzle_diameter_mm: 0.8,
+            ..StaircasePlanConfig::default()
+        };
+        let plan = plan_staircase_flush(&cfg);
+        let mut windows = Vec::new();
+        let mut t_cur = 1.0_f64;
+        for seg in &plan.segments {
+            windows.push(StaircaseStepWindow {
+                label: seg.label.clone(),
+                flow_mm3_s: seg.flow_mm3_s,
+                t_start: t_cur,
+                t_end: t_cur + seg.duration_s,
+                is_step_pulse: seg.is_step_pulse,
+            });
+            t_cur += seg.duration_s;
+        }
+        let target_by_label = |lbl: &str| -> f64 {
+            match lbl {
+                "base_anchor" => 665.0,
+                "pulse_1" => 4_265.0,
+                "return_1" => 1_499.0,
+                "pulse_2" => 21_476.0,
+                "return_2" => 5_811.0,
+                "pulse_3" => 71_634.0,
+                "return_3" => 9_879.0,
+                "pulse_4" => 149_004.0,
+                "return_4" => 22_039.0,
+                _ => 0.0,
+            }
+        };
+        let rest_base = -3_157_000.0_f64;
+        let mut samples = Vec::new();
+        let mut t = 0.2_f64;
+        while t <= t_cur + 1.0 {
+            let mut f = 0.0_f64;
+            for w in &windows {
+                if t >= w.t_start && t <= w.t_end {
+                    f = target_by_label(&w.label);
+                    break;
+                }
+            }
+            samples.push((t, rest_base - f + (t * 151.0).sin() * 120.0));
+            t += 0.005;
+        }
+        let res = analyze_staircase_flush(&StaircaseAnalyzeInput {
+            samples,
+            windows,
+            rest_before: Some((0.25, 0.90)),
+            rest_after: Some((t_cur + 0.60, t_cur + 0.94)),
+            filament_area_mm2: cfg.filament_area_mm2,
+            ref_flow_mm3_s: 4.8,
+        });
+        assert!(res.ok, "expected fallback solve to succeed: {:?}", res.reason);
+        assert!(
+            res.r_squared <= 0.80,
+            "2-point fallback must cap R^2 <= 0.80, got {}",
+            res.r_squared
+        );
     }
 }

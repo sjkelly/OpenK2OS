@@ -4584,3 +4584,176 @@ fn k2plus_foc_servo_autotune_synced_pa_time_offset_and_fault_rollback() {
     drop(client);
     runtime.shutdown().expect("clean shutdown");
 }
+
+#[test]
+fn k2plus_benchy_overhang_m106_burst_zero_stalls_and_fast_macros() {
+    let dir = TempDirGuard::new("benchy_m106_burst");
+    let cfg_dir = dir.path.join("config");
+    let gcodes_dir = dir.path.join("gcodes");
+    let uds_path = dir.path.join("klippy_uds");
+    let log_path = dir.path.join("klippy.log");
+    let mcu_sock = dir.path.join("mcu.sock");
+    let nozzle_sock = dir.path.join("nozzle_mcu.sock");
+    let busd_sock = dir.path.join("k2busd.sock");
+
+    fs::create_dir_all(&cfg_dir).unwrap();
+    fs::create_dir_all(&gcodes_dir).unwrap();
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root");
+    fs::copy(
+        repo_root.join("config/mainline_stage2_k2plus.cfg"),
+        cfg_dir.join("mainline_stage2_k2plus.cfg"),
+    )
+    .unwrap();
+    let overrides_tpl = fs::read_to_string(repo_root.join("config/k2plus-overrides.example.cfg"))
+        .expect("read k2plus-overrides.example.cfg");
+    let rendered = overrides_tpl
+        .replace("__CUT_X__", "-7.0")
+        .replace("__PULL__", "10")
+        .replace("__CFS_FITTED__", "False")
+        .replace("__CFS_UNIID__", "");
+    fs::write(
+        cfg_dir.join("printer-overrides.cfg"),
+        format!(
+            "{rendered}\n\
+             [mcu]\n\
+             serial: {}\n\
+             [mcu nozzle_mcu]\n\
+             serial: {}\n\
+             [virtual_sdcard]\n\
+             path: {}\n\
+             [k2_motor_bus]\n\
+             bus_socket: {}\n\
+             wake_delay: 0.02\n",
+            mcu_sock.display(),
+            nozzle_sock.display(),
+            gcodes_dir.display(),
+            busd_sock.display(),
+        ),
+    )
+    .unwrap();
+    fs::write(
+        cfg_dir.join("printer.cfg"),
+        "[include mainline_stage2_k2plus.cfg]\n[include printer-overrides.cfg]\n",
+    )
+    .unwrap();
+
+    let fake_mcu = FakeMcuSocketServer::spawn(mcu_sock, "gd32f303xe");
+    let fake_nozzle = FakeMcuSocketServer::spawn(nozzle_sock, "gd32f303xb");
+    let _mock_busd = MockK2BusdServer::spawn(busd_sock);
+
+    let runtime = spawn_klippy_runtime(CliOptions {
+        config_path: cfg_dir.join("printer.cfg"),
+        api_server_uds: Some(uds_path.clone()),
+        logfile: Some(log_path),
+        input_tty: None,
+        verbose: false,
+        realtime: false,
+    })
+    .expect("boot full K2 Plus runtime for Benchy overhang burst test");
+
+    let mut client = UdsClient::connect(&uds_path);
+    let (pre_resp, _) = client.call(
+        "gcode/script",
+        json!({
+            "script": "M104 S250\nSET_KINEMATIC_POSITION X=175 Y=175 Z=22.0\nG90\nM83\n"
+        }),
+    );
+    assert_eq!(pre_resp["result"], json!({}));
+
+    // 1. Measure 120 rapid M106/SET_PRINT_STATS_INFO/TIMELAPSE_TAKE_FRAME macro calls
+    //    against the full 170-section K2 Plus config (proving lazy printer lookup eliminated
+    //    the ~80 ms/call `configfile` snapshot churn).
+    let mut burst_script = String::new();
+    for i in 0..40 {
+        let s = if i % 2 == 0 { 229 } else { 201 };
+        burst_script.push_str(&format!(
+            "M106 S{s}\nSET_PRINT_STATS_INFO CURRENT_LAYER={}\nTIMELAPSE_TAKE_FRAME\n",
+            100 + i
+        ));
+    }
+    let t0 = Instant::now();
+    let (burst_resp, _) = client.call("gcode/script", json!({"script": burst_script}));
+    let burst_elapsed = t0.elapsed();
+    assert_eq!(burst_resp["result"], json!({}), "macro burst failed: {burst_resp}");
+    assert!(
+        burst_elapsed < Duration::from_secs(3),
+        "120 macro calls took {burst_elapsed:?}; expected < 3s with lazy printer lookup"
+    );
+
+    // 2. Stream a synthetic Benchy Layer 142/143 overhang G-code job with short (<0.5 mm)
+    //    G1 moves interleaved with 32-call M106 S229/S201 bursts, SET_VELOCITY_LIMIT,
+    //    SET_PRINT_STATS_INFO, and TIMELAPSE_TAKE_FRAME.
+    let mut overhang_gcode = String::from(
+        "G90\nM83\nG92 E0\n\
+         SET_PRINT_STATS_INFO TOTAL_LAYER=144 CURRENT_LAYER=142\n\
+         TIMELAPSE_TAKE_FRAME\n\
+         SET_VELOCITY_LIMIT ACCEL=5000 SQUARE_CORNER_VELOCITY=7\n\
+         G1 X165.0 Y165.0 Z22.72 F12000\n",
+    );
+    for layer in 142..=144 {
+        overhang_gcode.push_str(&format!(
+            "SET_PRINT_STATS_INFO CURRENT_LAYER={layer}\nTIMELAPSE_TAKE_FRAME\n"
+        ));
+        for i in 0..160 {
+            let ang = (i as f64) * 0.04;
+            let x = 175.0 + 10.0 * ang.cos();
+            let y = 175.0 + 10.0 * ang.sin();
+            overhang_gcode.push_str(&format!("G1 X{x:.3} Y{y:.3} E0.015 F3000\n"));
+            if i % 5 == 0 {
+                let s = if (i / 5) % 2 == 0 { 229 } else { 201 };
+                overhang_gcode.push_str(&format!("M106 S{s}\n"));
+            }
+            if i % 20 == 0 {
+                let acc = if (i / 20) % 2 == 0 { 5000 } else { 12000 };
+                overhang_gcode.push_str(&format!("SET_VELOCITY_LIMIT ACCEL={acc}\n"));
+            }
+        }
+    }
+    overhang_gcode.push_str("M107\nM400\n");
+    fs::write(gcodes_dir.join("benchy_overhang_burst.gcode"), &overhang_gcode).unwrap();
+
+    let (sd_start, _) = client.call(
+        "gcode/script",
+        json!({"script": "SDCARD_PRINT_FILE FILENAME=benchy_overhang_burst.gcode"}),
+    );
+    assert_eq!(sd_start["result"], json!({}));
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let (q, _) = client.call(
+            "objects/query",
+            json!({"objects": {"print_stats": null, "toolhead": ["stalls"]}}),
+        );
+        let st = q["result"]["status"]["print_stats"]["state"]
+            .as_str()
+            .unwrap_or("");
+        let stalls = q["result"]["status"]["toolhead"]["stalls"]
+            .as_u64()
+            .unwrap_or(99);
+        assert_eq!(stalls, 0, "unexpected toolhead buffer underrun stall during Benchy overhang burst!");
+        if st == "complete" {
+            break;
+        }
+        assert_ne!(st, "error", "overhang burst print errored: {}", q["result"]["status"]);
+        assert!(Instant::now() < deadline, "timed out waiting for benchy_overhang_burst.gcode");
+        thread::sleep(Duration::from_millis(25));
+    }
+
+    let mcu_min_lead = fake_mcu.telemetry.min_step_lead_ticks.load(Ordering::Acquire);
+    let noz_min_lead = fake_nozzle.telemetry.min_step_lead_ticks.load(Ordering::Acquire);
+    assert!(
+        mcu_min_lead > 0 && mcu_min_lead < i32::MAX,
+        "expected positive queue_step clock lead on mcu, got {mcu_min_lead}"
+    );
+    assert!(
+        noz_min_lead > 0 && noz_min_lead < i32::MAX,
+        "expected positive queue_step clock lead on nozzle_mcu, got {noz_min_lead}"
+    );
+
+    let _ = client.call("gcode/script", json!({"script": "TURN_OFF_HEATERS"}));
+    drop(client);
+    runtime.shutdown().expect("clean shutdown after overhang burst test");
+}

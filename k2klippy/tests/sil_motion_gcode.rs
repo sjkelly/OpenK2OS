@@ -675,13 +675,17 @@ struct SilPrinter {
     tmp_dir: PathBuf,
 }
 
-impl SilPrinter {
-    fn boot(initial_hotend_temp_c: f64) -> Self {
-        Self::boot_with_extra_cfg(initial_hotend_temp_c, "")
-    }
-
-    fn boot_with_extra_cfg(initial_hotend_temp_c: f64, extra_cfg: &str) -> Self {
-        let id = NEXT_SIL_DIR_ID.fetch_add(1, Ordering::Relaxed);
+fn spawn_sil_host(
+    initial_hotend_temp_c: f64,
+    extra_cfg: &str,
+) -> (
+    GCodeHost,
+    SilMcuServer,
+    SilMcuServer,
+    Arc<Mutex<Vec<String>>>,
+    PathBuf,
+) {
+    let id = NEXT_SIL_DIR_ID.fetch_add(1, Ordering::Relaxed);
         let tmp_dir = std::env::temp_dir().join(format!(
             "k2klippy_sil_{}_{}",
             std::process::id(),
@@ -844,6 +848,17 @@ impl SilPrinter {
             thread::sleep(Duration::from_millis(10));
         }
 
+    (host, mcu, nozzle_mcu, output, tmp_dir)
+}
+
+impl SilPrinter {
+    fn boot(initial_hotend_temp_c: f64) -> Self {
+        Self::boot_with_extra_cfg(initial_hotend_temp_c, "")
+    }
+
+    fn boot_with_extra_cfg(initial_hotend_temp_c: f64, extra_cfg: &str) -> Self {
+        let (host, mcu, nozzle_mcu, output, tmp_dir) =
+            spawn_sil_host(initial_hotend_temp_c, extra_cfg);
         Self {
             host,
             mcu,
@@ -1801,6 +1816,205 @@ max_y = 290.0
     assert!(
         !th_homed.contains('x'),
         "failed G28 X left toolhead homed_axes={th_homed:?} containing 'x'"
+    );
+    p.assert_invariants();
+}
+
+// ============================================================================
+// SIL Test 14: Active SD Streaming Stall Accounting & Diagnostic Emission
+// ============================================================================
+
+#[test]
+fn sil_toolhead_stall_accounting_and_continuous_m106_streaming() {
+    let id = NEXT_SIL_DIR_ID.fetch_add(1, Ordering::Relaxed);
+    let sd_dir = std::env::temp_dir().join(format!("k2klippy_sil_stall_{}_{}", std::process::id(), id));
+    let _ = fs::remove_dir_all(&sd_dir);
+    fs::create_dir_all(&sd_dir).unwrap();
+
+    // 1. Continuous streaming with interleaved M106 + SET_VELOCITY_LIMIT stays at stalls == 0
+    let mut smooth = String::from("G90\nM83\nG1 X50 Y50 Z0.2 F6000\n");
+    for i in 1..=60 {
+        let x = 50.0 + (i as f64) * 1.5;
+        smooth.push_str(&format!("G1 X{x:.2} Y50.0 E0.05 F3000\n"));
+        if i % 4 == 0 {
+            smooth.push_str(&format!("M106 S{}\n", if (i / 4) % 2 == 0 { 229 } else { 201 }));
+            smooth.push_str(&format!(
+                "SET_VELOCITY_LIMIT ACCEL={}\n",
+                if (i / 4) % 2 == 0 { 3000 } else { 5000 }
+            ));
+        }
+    }
+    smooth.push_str("M107\nM400\n");
+    fs::write(sd_dir.join("smooth.gcode"), &smooth).unwrap();
+
+    // 2. Deliberate host starvation: 300 slow extrusion moves (~15 s total) so step_virtual_sdcard
+    //    stops early at `primed_enough` (still printing, NOT EOF), then tick `periodic_hardware_tick()`
+    //    without stepping SD until the buffer drains past `aggr_sg_time - BGFLUSH_LOW_TIME`.
+    let mut starve = String::from("G90\nM83\nG1 X50 Y60 Z0.2 F6000\n");
+    for i in 1..=300 {
+        let row = i / 40;
+        let col = if row % 2 == 0 { i % 40 } else { 39 - (i % 40) };
+        let x = 50.0 + (col as f64) * 2.5;
+        let y = 60.0 + (row as f64) * 3.0;
+        starve.push_str(&format!("G1 X{x:.2} Y{y:.2} E0.08 F3000\n"));
+    }
+    fs::write(sd_dir.join("starve.gcode"), &starve).unwrap();
+
+    let extra = format!(
+        "[virtual_sdcard]\npath: {}\n\n[fan]\npin: PB11\n",
+        sd_dir.display()
+    );
+    let (host, _mcu, _nozzle_mcu, output, tmp_dir) = spawn_sil_host(220.0, &extra);
+    let host_arc = Arc::new(Mutex::new(host));
+    let mut reactor = k2klippy::reactor::Reactor::new().unwrap();
+    GCodeHost::attach_reactor(&host_arc, &mut reactor);
+    host_arc
+        .lock()
+        .unwrap()
+        .run_script("SET_KINEMATIC_POSITION X=50 Y=50 Z=0.2")
+        .unwrap();
+
+    host_arc
+        .lock()
+        .unwrap()
+        .run_script("SDCARD_PRINT_FILE FILENAME=smooth.gcode")
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        let mut h = host_arc.lock().unwrap();
+        let _ = h.step_virtual_sdcard();
+        let ps = h.query_object_status("print_stats", 0.0).unwrap();
+        drop(h);
+        if ps["state"] == "complete" {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    let th_smooth = host_arc
+        .lock()
+        .unwrap()
+        .query_object_status("toolhead", 0.0)
+        .unwrap();
+    assert_eq!(
+        th_smooth["stalls"].as_u64().unwrap(),
+        0,
+        "continuous M106/SET_VELOCITY_LIMIT streaming must produce 0 stalls: {th_smooth}"
+    );
+
+    // Prime `starve.gcode` into continuous streaming (`special_queuing_state_active == 0`),
+    // verify it did not hit EOF, then run `periodic_hardware_tick()` without stepping SD until
+    // the lookahead buffer drains past `aggr_sg_time - BGFLUSH_LOW_TIME` (proving stall accounting + logging).
+    output.lock().unwrap().clear();
+    host_arc
+        .lock()
+        .unwrap()
+        .run_script("SDCARD_PRINT_FILE FILENAME=starve.gcode")
+        .unwrap();
+    let ps_primed = {
+        let mut h = host_arc.lock().unwrap();
+        let _ = h.step_virtual_sdcard();
+        h.query_object_status("print_stats", 0.0).unwrap()
+    };
+    assert_eq!(
+        ps_primed["state"], "printing",
+        "expected starve.gcode to remain active/printing after initial prime: {ps_primed}"
+    );
+    let starve_deadline = Instant::now() + Duration::from_secs(6);
+    let mut th_starved = host_arc
+        .lock()
+        .unwrap()
+        .query_object_status("toolhead", 0.0)
+        .unwrap();
+    while Instant::now() < starve_deadline {
+        {
+            let mut h = host_arc.lock().unwrap();
+            h.periodic_hardware_tick(k2klippy::reactor::monotonic_sec());
+            th_starved = h.query_object_status("toolhead", 0.0).unwrap();
+        }
+        if th_starved["stalls"].as_u64().unwrap_or(0) >= 1 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    let stalls = th_starved["stalls"].as_u64().unwrap_or(0);
+    assert!(
+        stalls >= 1,
+        "expected deliberate SD starvation to increment toolhead.stalls >= 1, got {th_starved}"
+    );
+    let out_lines = output.lock().unwrap().clone();
+    assert!(
+        out_lines
+            .iter()
+            .any(|l| l.contains("Toolhead buffer underrun stall #1")),
+        "expected stall diagnostic emitted to log output, got: {out_lines:?}"
+    );
+
+    {
+        let mut h = host_arc.lock().unwrap();
+        let _ = h.run_script("SDCARD_RESET_FILE");
+        h.shutdown_hardware(false);
+    }
+    let _ = fs::remove_dir_all(&sd_dir);
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+// ============================================================================
+// SIL Test 15: Extrusion Health Retract/Unretract Transient Filtering
+// ============================================================================
+
+#[test]
+fn sil_extrusion_health_filters_cabin_pillar_retract_unretract_bursts() {
+    let mut p = SilPrinter::boot(250.0);
+    p.set_homed_origin(160.0, 160.0, 22.0);
+    p.run_ok("G90\nM83\nG92 E0\nG1 X160 Y160 Z22.0 F6000");
+    p.flush_moves();
+    let t0 = p.host.query_object_status("toolhead", 0.0).unwrap()["print_time"].as_f64().unwrap();
+
+    // 1. Steady extrusion wall (~4.0 mm^3/s: E = 1.66 mm/s * 2.405 = 4.0 mm^3/s over 2.0 s)
+    p.run_ok("G1 X200 Y160 E3.32 F1200");
+    p.flush_moves();
+    let t_wall_end = p.host.query_object_status("toolhead", 0.0).unwrap()["print_time"].as_f64().unwrap();
+    let t_steady_mid = 0.5 * (t0 + t_wall_end);
+
+    // 2. Rapid Benchy cabin-pillar hops: 0.8 mm retract @ F2400 -> travel -> 0.8 mm unretract @ F2400
+    //    -> tiny pillar extrusion (~0.18 s) repeated 3x (~0.30 s apart)
+    let mut hops = String::new();
+    let mut x = 200.0;
+    for _ in 0..3 {
+        let nx = if x > 180.0 { 165.0 } else { 200.0 };
+        hops.push_str(&format!(
+            "G1 E-0.8 F2400\nG1 X{nx:.1} Y160 F18000\nG1 E0.8 F2400\nG1 X{:.1} Y162 E0.10 F1200\n",
+            nx + 2.0
+        ));
+        x = nx;
+    }
+    p.run_ok(&hops);
+    p.flush_moves();
+    let t_hops_end = p.host.query_object_status("toolhead", 0.0).unwrap()["print_time"].as_f64().unwrap();
+    let t_hop_sample = t_wall_end + 0.35;
+    assert!(t_hop_sample < t_hops_end);
+
+    let (q_steady, pq_steady, rt_steady) = p
+        .host
+        .steady_print_flow_at_print_time(t_steady_mid)
+        .expect("toolhead present");
+    assert!(
+        q_steady > 3.0 && pq_steady > 3.0,
+        "expected steady wall Q > 3 mm^3/s, got q={q_steady:.2} prev={pq_steady:.2}"
+    );
+    assert!(
+        !rt_steady,
+        "steady wall extrusion must not flag retract_transient (q={q_steady:.2}, prev={pq_steady:.2})"
+    );
+
+    let (q_hop, _pq_hop, rt_hop) = p
+        .host
+        .steady_print_flow_at_print_time(t_hop_sample)
+        .expect("toolhead present");
+    assert!(
+        rt_hop,
+        "rapid pillar-hop retract/unretract burst must flag retract_transient=true (q={q_hop:.2})"
     );
     p.assert_invariants();
 }

@@ -76,13 +76,31 @@ use crate::motion::{
 use crate::msgproto::ParamValue;
 use crate::reactor::{monotonic_sec, Reactor, ReactorWaker, TimerId, NEVER, NOW};
 use crate::template::{
-    parse_python_literal, CompiledTemplate, EvalContext, TemplateActions, TemplateError,
-    TemplateValue,
+    parse_python_literal, CompiledTemplate, EvalContext, PrinterObjectResolver, TemplateActions,
+    TemplateError, TemplateValue,
 };
+
+struct HostPrinterResolver<'a> {
+    host: &'a GCodeHost,
+    now: f64,
+}
+
+impl PrinterObjectResolver for HostPrinterResolver<'_> {
+    fn get_object(&self, name: &str) -> Option<TemplateValue> {
+        self.host
+            .query_object_status(name, self.now)
+            .map(|v| TemplateValue::from_json(&v))
+    }
+
+    fn list_object_names(&self) -> Vec<String> {
+        self.host.list_objects()
+    }
+}
 
 const MAX_MACRO_CALL_DEPTH: usize = 32;
 const SDCARD_LINES_PER_TICK: usize = 256;
 const SDCARD_LIVE_MAX_LINES_PER_TURN: usize = 1024;
+const SDCARD_LIVE_MAX_TURN_SEC: f64 = 0.040;
 const SDCARD_READ_BUF_BYTES: usize = 64 * 1024;
 const SDCARD_FADV_STRIDE_BYTES: u64 = 256 * 1024;
 const SDCARD_TRAPQ_TARGET_SEC: f64 = 1.75;
@@ -1997,6 +2015,13 @@ impl GCodeHost {
             .and_then(|hw| hw.heater_mgr.heaters.get(name).cloned())
     }
 
+    pub fn steady_print_flow_at_print_time(&self, t_sample: f64) -> Option<(f64, f64, bool)> {
+        self.hw
+            .as_ref()
+            .and_then(|hw| hw.toolhead.as_ref())
+            .map(|th| th.steady_print_flow_at_print_time(t_sample))
+    }
+
     /// Attach an in-process `k2busd` `BusController` before calling `assemble_hardware`
     /// so `K2MotorBus` / `K2Cfs` / `HarkSafety` execute directly in-memory with zero UDS I/O.
     pub fn set_inprocess_bus(&mut self, bus: Option<Arc<BusController<LazySerial>>>) {
@@ -2218,7 +2243,7 @@ impl GCodeHost {
                     th.primary_mcu
                         .estimated_print_time(k2chelper::get_monotonic()),
                     mask,
-                    0u64,
+                    th.stalls,
                     pa,
                     st,
                     exp,
@@ -2796,11 +2821,11 @@ impl GCodeHost {
         if !self.idle_expired {
             self.idle_expired = true;
             let enter_cpu_idle = self.print_stats.state != "paused";
-            let printer_val = self.build_template_printer_snapshot();
             let mut actions = HostActions::new();
             let rendered_res = {
-                let mut eval_ctx = EvalContext::new(
-                    printer_val,
+                let resolver = HostPrinterResolver { host: self, now };
+                let mut eval_ctx = EvalContext::new_lazy(
+                    &resolver,
                     TemplateValue::dict(Vec::new()),
                     "",
                     &mut actions,
@@ -3067,10 +3092,16 @@ impl GCodeHost {
             })),
             "toolhead" => {
                 let (pt, est_pt, pos, homed) = self.live_toolhead_timing_and_pos(now);
+                let stalls = self
+                    .hw
+                    .as_ref()
+                    .and_then(|h| h.toolhead.as_ref())
+                    .map(|t| t.stalls)
+                    .unwrap_or(0);
                 Some(json!({
                     "homed_axes": homed,
                     "print_time": pt,
-                    "stalls": 0,
+                    "stalls": stalls,
                     "estimated_print_time": est_pt,
                     "extruder": "extruder",
                     "position": pos,
@@ -3209,13 +3240,13 @@ impl GCodeHost {
         status
     }
 
+    #[cfg(test)]
+    #[allow(dead_code)]
     fn build_template_printer_snapshot(&self) -> TemplateValue {
         let now = monotonic_sec();
         let all_names = self.list_objects();
         let mut entries = Vec::with_capacity(all_names.len());
         for name in all_names {
-            // Skip materializing `configfile` (huge) unless needed? Even with 150 sections it's fast,
-            // and macros like `_CLIENT_VARIABLE` inspect `printer.configfile.settings`!
             if let Some(val) = self.query_object_status(&name, now) {
                 entries.push((name, TemplateValue::from_json(&val)));
             }
@@ -3243,18 +3274,23 @@ impl GCodeHost {
             .cloned()
             .ok_or_else(|| GCodeError::new(format!("Unknown macro {}", cmd_upper)))?;
 
-        let printer_val = self.build_template_printer_snapshot();
         let params_entries: Vec<(String, TemplateValue)> = gcmd
             .params
             .iter()
             .map(|(k, v)| (k.clone(), TemplateValue::Str(v.clone())))
             .collect();
         let params_val = TemplateValue::dict(params_entries);
+        let now = monotonic_sec();
 
         let mut actions = HostActions::new();
         let rendered_res = {
-            let mut eval_ctx =
-                EvalContext::new(printer_val, params_val, gcmd.rawparams.clone(), &mut actions);
+            let resolver = HostPrinterResolver { host: self, now };
+            let mut eval_ctx = EvalContext::new_lazy(
+                &resolver,
+                params_val,
+                gcmd.rawparams.clone(),
+                &mut actions,
+            );
             // In Klipper `gcode_macro`, `variable_*` fields are also bound in the template root scope!
             for (k, v) in entry.variables.lock().unwrap().iter() {
                 eval_ctx.set_global(k.clone(), v.clone());
@@ -3289,11 +3325,12 @@ impl GCodeHost {
         let Some(entry) = self.delayed_gcodes.get(id_upper).cloned() else {
             return;
         };
-        let printer_val = self.build_template_printer_snapshot();
+        let now = monotonic_sec();
         let mut actions = HostActions::new();
         let rendered_res = {
-            let mut eval_ctx = EvalContext::new(
-                printer_val,
+            let resolver = HostPrinterResolver { host: self, now };
+            let mut eval_ctx = EvalContext::new_lazy(
+                &resolver,
                 TemplateValue::dict(Vec::new()),
                 "",
                 &mut actions,
@@ -4504,6 +4541,7 @@ impl GCodeHost {
         } else {
             SDCARD_LIVE_MAX_LINES_PER_TURN
         };
+        let turn_start = monotonic_sec();
         let mut line_buf = std::mem::take(&mut self.sdcard.line_scratch);
         for line_idx in 0..max_lines {
             if !self.sdcard.is_active || self.state != PrinterState::Ready {
@@ -4512,6 +4550,9 @@ impl GCodeHost {
                 return NEVER;
             }
             if !sim && (line_idx & 15) == 0 {
+                if line_idx > 0 && (monotonic_sec() - turn_start) >= SDCARD_LIVE_MAX_TURN_SEC {
+                    break;
+                }
                 let primed_enough = self
                     .hw
                     .as_ref()
@@ -4566,12 +4607,23 @@ impl GCodeHost {
                     }
 
                     self.sdcard.cmd_from_sd = true;
+                    let mut is_move_cmd = false;
                     let exec_res = match parse_gcode_line(&line_buf) {
-                        Ok(Some(gcmd)) => self.dispatch_command(&gcmd),
+                        Ok(Some(gcmd)) => {
+                            is_move_cmd = matches!(gcmd.command.as_str(), "G0" | "G1");
+                            self.dispatch_command(&gcmd)
+                        }
                         Ok(None) => Ok(()),
                         Err(e) => Err(e),
                     };
                     self.sdcard.cmd_from_sd = false;
+                    if !sim && !is_move_cmd && (monotonic_sec() - turn_start) >= 0.015 {
+                        if let Some(ref mut hw) = self.hw {
+                            if let Some(ref mut th) = hw.toolhead {
+                                let _ = th.advance_active_streaming_steps();
+                            }
+                        }
+                    }
 
                     if let Err(err) = exec_res {
                         line_buf.clear();
@@ -4616,19 +4668,26 @@ impl GCodeHost {
         let mut trapq_ahead_sec = 0.0f64;
         let mut total_ahead_sec = 0.0f64;
         let mut step_err: Option<String> = None;
+        let mut stall_diag: Option<String> = None;
         if let Some(ref mut hw) = self.hw {
             if let Some(ref mut th) = hw.toolhead {
                 if let Err(e) = th.note_lookahead_step_generation(false) {
                     step_err = Some(e.to_string());
-                } else if !sim {
-                    let est_pt = th
-                        .primary_mcu
-                        .estimated_print_time(k2chelper::get_monotonic());
-                    let (ta, rt, _) = th.buffered_ahead_split(est_pt);
-                    trapq_ahead_sec = ta;
-                    total_ahead_sec = ta + rt;
+                } else {
+                    stall_diag = th.take_stall_diag();
+                    if !sim {
+                        let est_pt = th
+                            .primary_mcu
+                            .estimated_print_time(k2chelper::get_monotonic());
+                        let (ta, rt, _) = th.buffered_ahead_split(est_pt);
+                        trapq_ahead_sec = ta;
+                        total_ahead_sec = ta + rt;
+                    }
                 }
             }
+        }
+        if let Some(diag) = stall_diag {
+            self.respond_info(&diag);
         }
         if let Some(msg) = step_err {
             self.sdcard.is_active = false;
@@ -7758,6 +7817,7 @@ impl GCodeHost {
         }
         let mut thermal_fault: Option<String> = None;
         let mut stepgen_fault: Option<String> = None;
+        let mut stall_diag: Option<String> = None;
         let mut runout_actions: Vec<(bool, Option<String>)> = Vec::new();
         let mut filament_swap_detected = false;
         let cfs_owns_toolhead = self
@@ -7837,6 +7897,8 @@ impl GCodeHost {
                         if msg.contains("steppersyncmgr_gen_steps") {
                             stepgen_fault = Some(msg);
                         }
+                    } else {
+                        stall_diag = th.take_stall_diag();
                     }
                 }
                 let part_fan = hw.fans.get("fan").map(|f| f.speed()).unwrap_or(0.0);
@@ -7856,6 +7918,9 @@ impl GCodeHost {
         if let Some(reason) = thermal_fault.or(stepgen_fault) {
             self.trigger_emergency_stop(&reason);
             return;
+        }
+        if let Some(diag) = stall_diag {
+            self.respond_info(&diag);
         }
         if filament_swap_detected && !cfs_owns_toolhead {
             self.invalidate_slot_smart_prime("E", true, "filament sensor swap");
@@ -9646,17 +9711,22 @@ impl GCodeHost {
         template: &CompiledTemplate,
         gcmd: &GCodeCommand,
     ) -> Result<(), GCodeError> {
-        let printer_val = self.build_template_printer_snapshot();
         let params_entries: Vec<(String, TemplateValue)> = gcmd
             .params
             .iter()
             .map(|(k, v)| (k.clone(), TemplateValue::Str(v.clone())))
             .collect();
         let params_val = TemplateValue::dict(params_entries);
+        let now = monotonic_sec();
         let mut actions = HostActions::new();
         let rendered_res = {
-            let mut ctx =
-                EvalContext::new(printer_val, params_val, gcmd.rawparams.clone(), &mut actions);
+            let resolver = HostPrinterResolver { host: self, now };
+            let mut ctx = EvalContext::new_lazy(
+                &resolver,
+                params_val,
+                gcmd.rawparams.clone(),
+                &mut actions,
+            );
             template.render(&mut ctx)
         };
         for line in &actions.outputs {
@@ -13548,6 +13618,7 @@ impl GCodeHost {
             .map(|th| th.input_shaper.clone());
 
         let mut strip_printed = false;
+        let mut zone_a_z_applied = false;
         let post_flush_res = (|| -> Result<
             (Option<k2vision::smart_prime::SmartFlowFrameResult>, Option<k2vision::smart_prime::SmartPaFrameResult>),
             GCodeError,
@@ -13590,8 +13661,21 @@ impl GCodeHost {
                 }
                 if s1.ok {
                     let total_n: usize = s1.steps.iter().map(|st| st.sample_count).sum();
+                    let step_diag: Vec<String> = s1
+                        .steps
+                        .iter()
+                        .map(|st| {
+                            format!(
+                                "{}@{:.1}:{:.0}{}",
+                                st.label,
+                                st.flow_mm3_s,
+                                st.steady_force,
+                                st.tau_s.map(|t| format!("({t:.3}s)")).unwrap_or_default()
+                            )
+                        })
+                        .collect();
                     self.respond_info(&format!(
-                        "SmartPrime Stage 1: chute_k0={:.4}s tau_decay={:?}s ve_w={:.3} ve_st={:?}s ve_lead={:+.4}s n={:.3} R^2={:.3} max_clean_Q={:.1} mm^3/s knee={:?} ({} samples)",
+                        "SmartPrime Stage 1: chute_k0={:.4}s tau_decay={:?}s ve_w={:.3} ve_st={:?}s ve_lead={:+.4}s n={:.3} R^2={:.3} max_clean_Q={:.1} mm^3/s knee={:?} ({} samples; steps=[{}])",
                         s1.chute_pa_k0,
                         s1.tau_decay_s,
                         s1.ve_slow_weight,
@@ -13601,7 +13685,8 @@ impl GCodeHost {
                         s1.r_squared,
                         s1.max_clean_flow_mm3_s,
                         s1.cold_core_knee_mm3_s.or(applied_dynamic_cap),
-                        total_n
+                        total_n,
+                        step_diag.join(", ")
                     ));
                 } else if let Some(ref reason) = s1.reason {
                     let step_diag: Vec<String> = s1
@@ -13664,7 +13749,7 @@ impl GCodeHost {
                 .map(|s| s.max_clean_flow_mm3_s);
             let flow_cfg =
                 SmartFlowFrameConfig::for_nozzle_and_prior(nozzle_d, prior.prior_flow_ratio, cam_ppm);
-            let pa_cfg = SmartPaFrameConfig::for_prior(
+            let mut pa_cfg = SmartPaFrameConfig::for_prior(
                 stage1_probe.applied_pa_k0,
                 stage1_probe.applied_pa_exponent,
                 stage1_probe.applied_pa_ref_vel,
@@ -13679,56 +13764,129 @@ impl GCodeHost {
                 self.run_script("SET_INPUT_SHAPER SHAPER_FREQ_X=0 SHAPER_FREQ_Y=0")?;
             }
 
+            // Stage 2A: Print Zone A -> immediately capture & analyze Flow + First-Layer Z while
+            // keeping `PF2` powered ON so Zone B prints with calibrated Flow, Z-height, and px/mm!
             let gcode_a = build_smart_prime_zone_a_gcode(plan.zone_a_center, &flow_cfg);
             self.run_script(&gcode_a.join("\n"))?;
-            let gcode_b = build_smart_prime_zone_b_gcode(
-                plan.zone_b_center,
-                &pa_cfg,
-                nozzle_d,
-                prior.prior_flow_ratio,
-                smooth_time,
-            );
-            self.run_script(&gcode_b.join("\n"))?;
             self.run_script("M400")?;
             strip_printed = true;
 
-            let Some(mut nc) = self.hw.as_mut().and_then(|h| h.nozzle_cam.take()) else {
-                return Ok((None, None));
-            };
             let mut src = V4l2NozzleCamSource {
                 gpio_value_path: gpio_p,
                 v4l_by_id_dir: by_id_dir,
                 explicit_device: explicit_dev,
             };
-            let cap_res = nc.capture_and_analyze_smart_prime_with_move(
-                &mut src,
-                plan.zone_a_center,
-                plan.zone_b_center,
-                &flow_cfg,
-                &pa_cfg,
-                Some(cam_z),
-                exposure,
-                prewarmed_cam,
-                |cx, cy, cz| -> Result<(), String> {
-                    self.move_xy_at_safe_z(cx, cy, cz, 180.0)
-                        .map_err(|e| e.0)?;
-                    if (self.live_toolhead_position()[2] - cz).abs() > 0.02 {
-                        self.run_script(&format!("G90\nG1 Z{cz:.3} F600"))
+            let flow_cap_res = {
+                let Some(mut nc) = self.hw.as_mut().and_then(|h| h.nozzle_cam.take()) else {
+                    return Ok((None, None));
+                };
+                let res = nc.capture_and_analyze_smart_flow_with_move(
+                    &mut src,
+                    plan.zone_a_center,
+                    &flow_cfg,
+                    Some(cam_z),
+                    exposure,
+                    prewarmed_cam,
+                    true, // keep PF2 powered ON across Zone B print & capture
+                    |cx, cy, cz| -> Result<(), String> {
+                        self.move_xy_at_safe_z(cx, cy, cz, 180.0)
                             .map_err(|e| e.0)?;
-                    }
-                    self.wait_moves().map_err(|e| e.0)
-                },
-            );
-            if let Some(ref mut hw) = self.hw {
-                hw.nozzle_cam = Some(nc);
-            }
-            match cap_res {
-                Ok((f_res, p_res)) => Ok((Some(f_res), Some(p_res))),
+                        if (self.live_toolhead_position()[2] - cz).abs() > 0.02 {
+                            self.run_script(&format!("G90\nG1 Z{cz:.3} F600"))
+                                .map_err(|e| e.0)?;
+                        }
+                        self.wait_moves().map_err(|e| e.0)
+                    },
+                );
+                if let Some(ref mut hw) = self.hw {
+                    hw.nozzle_cam = Some(nc);
+                }
+                res
+            };
+            let f_res = match flow_cap_res {
+                Ok(res) => res,
                 Err(err) => {
                     self.respond_info(&format!(
-                        "SmartPrime: optical capture failed ({err}); using Stage-1 rheology"
+                        "SmartPrime: Zone A optical capture failed ({err}); using Stage-1 rheology"
                     ));
-                    Ok((None, None))
+                    return Ok((None, None));
+                }
+            };
+
+            let mut flow_for_b = prior.prior_flow_ratio;
+            if f_res.ok && f_res.confidence >= 0.45 {
+                flow_for_b = f_res.best_flow_ratio.clamp(0.75, 1.25);
+                if (20.0..=120.0).contains(&f_res.px_per_mm) {
+                    pa_cfg.nominal_px_per_mm = f_res.px_per_mm;
+                }
+                let z_adj_a = if f_res.confidence >= 0.50 {
+                    (f_res.recommended_z_adjust_mm.clamp(-0.035, 0.035) * 10_000.0).round()
+                        / 10_000.0
+                } else {
+                    0.0
+                };
+                if z_adj_a.abs() >= 0.003 {
+                    self.run_script(&format!(
+                        "SET_GCODE_OFFSET Z_ADJUST={z_adj_a:.4} MOVE=0"
+                    ))?;
+                    zone_a_z_applied = true;
+                }
+                self.respond_info(&format!(
+                    "SmartPrime Zone A: flow={flow_for_b:.4} Z_err={:+.3}mm Z_adjust={z_adj_a:+.4}mm ppm={:.2} -> printing Zone B at ACCEL={:.0}",
+                    f_res.est_z_error_mm,
+                    pa_cfg.nominal_px_per_mm,
+                    pa_cfg.accel_mm_s2
+                ));
+            }
+
+            // Stage 2B: Print 4-pair laminar Zone B at calibrated Flow & Z-height, then image Zone B!
+            self.run_script(&format!(
+                "SET_VELOCITY_LIMIT ACCEL={:.0} SQUARE_CORNER_VELOCITY=2.0 MINIMUM_CRUISE_RATIO=0.0",
+                pa_cfg.accel_mm_s2
+            ))?;
+            let gcode_b = build_smart_prime_zone_b_gcode(
+                plan.zone_b_center,
+                &pa_cfg,
+                nozzle_d,
+                flow_for_b,
+                smooth_time,
+            );
+            self.run_script(&gcode_b.join("\n"))?;
+            self.run_script("M400")?;
+
+            let pa_cap_res = {
+                let Some(mut nc) = self.hw.as_mut().and_then(|h| h.nozzle_cam.take()) else {
+                    return Ok((Some(f_res), None));
+                };
+                let res = nc.capture_and_analyze_smart_pa_with_move(
+                    &mut src,
+                    plan.zone_b_center,
+                    &pa_cfg,
+                    Some(cam_z),
+                    exposure,
+                    false, // release PF2 power after Zone B capture
+                    |cx, cy, cz| -> Result<(), String> {
+                        self.move_xy_at_safe_z(cx, cy, cz, 180.0)
+                            .map_err(|e| e.0)?;
+                        if (self.live_toolhead_position()[2] - cz).abs() > 0.02 {
+                            self.run_script(&format!("G90\nG1 Z{cz:.3} F600"))
+                                .map_err(|e| e.0)?;
+                        }
+                        self.wait_moves().map_err(|e| e.0)
+                    },
+                );
+                if let Some(ref mut hw) = self.hw {
+                    hw.nozzle_cam = Some(nc);
+                }
+                res
+            };
+            match pa_cap_res {
+                Ok(p_res) => Ok((Some(f_res), Some(p_res))),
+                Err(err) => {
+                    self.respond_info(&format!(
+                        "SmartPrime: Zone B optical capture failed ({err}); keeping Zone A Flow+Z and Stage-1 PA"
+                    ));
+                    Ok((Some(f_res), None))
                 }
             }
         })();
@@ -13813,7 +13971,7 @@ impl GCodeHost {
         if (summary.active_m221_pct - 100.0).abs() >= 0.4 {
             self.run_script(&format!("M221 S{:.1}", summary.active_m221_pct))?;
         }
-        if summary.z_adjust_mm.abs() >= 0.003 {
+        if !zone_a_z_applied && summary.z_adjust_mm.abs() >= 0.003 {
             self.run_script(&format!(
                 "SET_GCODE_OFFSET Z_ADJUST={:.4} MOVE=0",
                 summary.z_adjust_mm
@@ -14134,12 +14292,26 @@ impl GCodeHost {
             let pt_med = pts[pts.len() / 2];
             let raw_med = vals[vals.len() / 2];
 
-            let (flow_q, prev_q) = self
+            let (flow_q, prev_q, retract_transient, now_q) = self
                 .hw
                 .as_ref()
                 .and_then(|h| h.toolhead.as_ref())
-                .map(|th| (th.flow_at_print_time(pt_med), th.flow_at_print_time(pt_med - 0.30)))
-                .unwrap_or((0.0, 0.0));
+                .map(|th| {
+                    let (fq, pq, rt) = th.steady_print_flow_at_print_time(pt_med);
+                    let est_now = th
+                        .primary_mcu
+                        .estimated_print_time(k2chelper::get_monotonic());
+                    let nq = th.flow_at_print_time(est_now);
+                    (fq, pq, rt, nq)
+                })
+                .unwrap_or((0.0, 0.0, false, 0.0));
+            let flow_dropped_before_iq = flow_q >= min_flow && now_q < 0.60 * flow_q;
+            let eval_prev_q = if retract_transient || flow_dropped_before_iq {
+                0.0
+            } else {
+                prev_q
+            };
+            let skip_travel_retract = (retract_transient || flow_dropped_before_iq) && flow_q <= 0.20;
 
             let foc_iq = if flow_q <= 0.20 || flow_q >= min_flow {
                 self.read_motor_iq_amps("e")
@@ -14173,13 +14345,17 @@ impl GCodeHost {
                 .hw
                 .as_mut()
                 .map(|hw| {
-                    let dec = hw.extrusion_health.evaluate_observation(
-                        pt_med,
-                        flow_q,
-                        prev_q,
-                        Some(raw_med),
-                        foc_iq,
-                    );
+                    let dec = if skip_travel_retract {
+                        ExtrusionHealthDecision::Healthy
+                    } else {
+                        hw.extrusion_health.evaluate_observation(
+                            pt_med,
+                            flow_q,
+                            eval_prev_q,
+                            Some(raw_med),
+                            foc_iq,
+                        )
+                    };
                     let (pos, eff_acc, zt_start) = hw
                         .toolhead
                         .as_ref()
@@ -14242,7 +14418,7 @@ impl GCodeHost {
                     hw.extrusion_health.record_print_telemetry(
                         pt_med,
                         flow_q,
-                        prev_q,
+                        eval_prev_q,
                         Some(raw_med),
                         foc_iq,
                         &ctx,
@@ -14355,6 +14531,7 @@ impl GCodeHost {
         if gcmd.get_int_or("RELEARN", 0)? != 0 {
             hw.extrusion_health.force_polarity = -1.0;
             hw.extrusion_health.force_k_counts = 0.0;
+            hw.extrusion_health.open_air_force_k_counts = 0.0;
             hw.extrusion_health.iq_k_a = 0.0;
             hw.extrusion_health.layer_squeeze_adapt_remaining = 0;
             hw.extrusion_health.learn_force_samples.clear();

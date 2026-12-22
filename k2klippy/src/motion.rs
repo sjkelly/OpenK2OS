@@ -31,7 +31,8 @@ use k2chelper::{
     steppersyncmgr_alloc_steppersync, steppersyncmgr_free, steppersyncmgr_gen_steps,
     syncemitter_get_stepcompress, syncemitter_queue_msg, syncemitter_set_stepper_kinematics,
     trapq_alloc, trapq_append, trapq_append_segs, trapq_finalize_moves, trapq_free,
-    trapq_integrate_axis_x, trapq_set_position, trdispatch_alloc, trdispatch_mcu_alloc,
+    trapq_has_retract_or_burst_x, trapq_integrate_axis_x, trapq_set_position, trdispatch_alloc,
+    trdispatch_mcu_alloc,
     trdispatch_mcu_setup, trdispatch_start, trdispatch_stop, MoveSeg, PullHistorySteps,
     StepCompress, StepperKinematics, StepperSync, StepperSyncMgr, SyncEmitter, TrDispatch,
     TrDispatchMcu, TrapQ,
@@ -1569,6 +1570,9 @@ pub struct Toolhead {
     pub last_step_gen_time: f64,
     pub need_flush_time: f64,
     pub need_step_gen_time: f64,
+    pub stalls: u64,
+    pub last_stall_print_time: f64,
+    pending_stall_diag: Option<String>,
     pub last_drip_max_jerk: f64,
     last_clock_calibrate_mono: f64,
     active_drip: Arc<Mutex<Option<Arc<DripAbortHandle>>>>,
@@ -1623,6 +1627,9 @@ impl Toolhead {
                 last_step_gen_time: 0.0,
                 need_flush_time: 0.0,
                 need_step_gen_time: 0.0,
+                stalls: 0,
+                last_stall_print_time: 0.0,
+                pending_stall_diag: None,
                 last_drip_max_jerk: 0.0,
                 last_clock_calibrate_mono: 0.0,
                 active_drip: Arc::new(Mutex::new(None)),
@@ -2548,6 +2555,11 @@ impl Toolhead {
         Ok(())
     }
 
+    /// Drain the latest rate-limited buffer-underrun stall diagnostic message, if any.
+    pub fn take_stall_diag(&mut self) -> Option<String> {
+        self.pending_stall_diag.take()
+    }
+
     /// Background lookahead & step-generation supervisor (`motion_queuing.py:_flush_handler` +
     /// `toolhead.py:_handle_step_flush` + `_priming_handler`):
     /// - Never prematurely flushes `< BUFFER_TIME_HIGH` (`2.0 s`) unprimed moves while `virtual_sdcard`
@@ -2602,6 +2614,16 @@ impl Toolhead {
             // Buffer running low or G-code input paused (`toolhead.py:_handle_step_flush`):
             // decelerate remaining lookahead ring smoothly to `v = 0` and re-enter `"NeedPrime"`
             // (`special_queuing_state_active = 1`) before generating steps into the `kin_flush_delay` tail!
+            if !is_idle_tick {
+                self.stalls = self.stalls.saturating_add(1);
+                self.last_stall_print_time = est_pt;
+                if self.stalls <= 20 || self.stalls % 10 == 0 {
+                    self.pending_stall_diag = Some(format!(
+                        "Toolhead buffer underrun stall #{}: est_pt={est_pt:.3}s print_time={:.3}s aggr_sg={aggr_sg_time:.3}s kin_flush={:.3}s ring_n={ring_n}",
+                        self.stalls, st.print_time, self.kin_flush_delay
+                    ));
+                }
+            }
             self.flush_lookahead(false)?;
             let want_flush = (est_pt + 1.000).min(self.need_step_gen_time);
             let want_sg = (est_pt + 1.250).min(self.need_step_gen_time);
@@ -2849,6 +2871,31 @@ impl Toolhead {
             trapq_integrate_axis_x(self.ext_trapq, t_sample - 0.14, t_sample + 0.06, &mut horizon)
         };
         (dx / 0.20).max(0.0) * area
+    }
+
+    /// Return `true` if `ext_trapq` contains a retraction or high-speed unretract burst
+    /// exceeding `max_normal_e_vel` (mm/s of filament) within `[start_time, end_time]`.
+    pub fn ext_trapq_has_retract_or_burst(
+        &self,
+        start_time: f64,
+        end_time: f64,
+        max_normal_e_vel: f64,
+    ) -> bool {
+        if self.ext_trapq.is_null() {
+            return false;
+        }
+        unsafe { trapq_has_retract_or_burst_x(self.ext_trapq, start_time, end_time, max_normal_e_vel) != 0 }
+    }
+
+    /// Return `(flow_q, prev_q, retract_transient)` at `t_sample`, flagging windows that overlap
+    /// retractions or pure unretract bursts so `extrusion_health` never mistakes pillar hops for
+    /// steady extrusion.
+    pub fn steady_print_flow_at_print_time(&self, t_sample: f64) -> (f64, f64, bool) {
+        let flow_q = self.flow_at_print_time(t_sample);
+        let prev_q = self.flow_at_print_time(t_sample - 0.30);
+        let retract_transient =
+            self.ext_trapq_has_retract_or_burst(t_sample - 0.45, t_sample + 0.15, 15.0);
+        (flow_q, prev_q, retract_transient)
     }
 
     /// Sample `(current_flow_mm3_s, predicted_flow_mm3_s)` across `ext_trapq` and `k2fast`'s

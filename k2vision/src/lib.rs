@@ -478,6 +478,7 @@ fn cmd_analyze_smart_pa(args: &[String]) -> Result<(), String> {
     let mut nozzle_d = 0.4f64;
     let mut px_per_mm = 48.5f64;
     let mut flip_y = false;
+    let mut legacy_3pair = false;
     let mut overlay_path: Option<String> = None;
 
     let mut i = 0;
@@ -510,6 +511,7 @@ fn cmd_analyze_smart_pa(args: &[String]) -> Result<(), String> {
                     .map_err(|_| "invalid --px-per-mm")?
             }
             "--flip-y" => flip_y = true,
+            "--legacy-3pair" => legacy_3pair = true,
             "--overlay" => overlay_path = Some(next_arg(args, &mut i, "--overlay")?),
             other => return Err(format!("unknown analyze-smart-pa flag: {other}")),
         }
@@ -517,8 +519,15 @@ fn cmd_analyze_smart_pa(args: &[String]) -> Result<(), String> {
     }
     let path = image_path.ok_or("analyze-smart-pa requires --image PATH")?;
     let img = load_image(&path).map_err(|e| format!("load {path}: {e}"))?;
-    let cfg =
-        SmartPaFrameConfig::for_prior(prior_k0, prior_n, ref_vel, nozzle_d, None, px_per_mm, flip_y);
+    let cfg = if legacy_3pair {
+        SmartPaFrameConfig::legacy_3pair_for_prior(
+            prior_k0, prior_n, ref_vel, nozzle_d, None, px_per_mm, flip_y,
+        )
+    } else {
+        SmartPaFrameConfig::for_prior(
+            prior_k0, prior_n, ref_vel, nozzle_d, None, px_per_mm, flip_y,
+        )
+    };
     let mut ov = overlay_path.as_ref().map(|_| img.clone());
     let res = analyze_pa_smart_frame(&img, &cfg, ov.as_mut());
     if let (Some(op), Some(ov_img)) = (overlay_path, ov) {
@@ -1172,8 +1181,10 @@ mod tests {
         );
         assert!(
             (res.best_pa_exponent - true_n).abs() < 0.10,
-            "expected n~{true_n:.3}, got {:.3}",
-            res.best_pa_exponent
+            "expected n~{true_n:.3}, got {:.3} (k0={:.4} pairs={:?})",
+            res.best_pa_exponent,
+            res.best_pa_k0,
+            res.pairs
         );
         assert!(
             res.flow_droop_beta > 5.0e-5 && res.flow_droop_beta < 3.2e-4,
@@ -1181,5 +1192,404 @@ mod tests {
             res.flow_droop_beta,
             res.high_to_mid_width_ratio
         );
+    }
+
+    #[test]
+    fn smart_pa_single_frame_rejects_ooze_strand_on_left_moat_and_both_moats() {
+        let cfg = SmartPaFrameConfig::for_prior(0.044, 0.72, 2.0, 0.40, Some(22.0), 48.5, false);
+        let true_k0 = 0.045;
+        let true_n = 0.72;
+        let ppm = 49.0;
+        let mut img = crate::synth::render_smart_pa_frame(
+            1280,
+            960,
+            &cfg,
+            true_k0,
+            true_n,
+            0.0,
+            ppm,
+            [12.0, 12.0, 14.0],
+            [225.0, 222.0, 218.0],
+            1610,
+        );
+        crate::synth::inject_pei_specular_glints(&mut img, 1611, 55.0);
+
+        // Paint a thick white PETG ooze strand diagonally across the LEFT transition zone of all 6 lines.
+        let paint_strand = |im: &mut RgbImage, x_mm_top: f64, x_mm_bot: f64| {
+            let w = im.width as f64;
+            let h = im.height as f64;
+            for y in 40..(im.height.saturating_sub(40)) {
+                let frac = (y as f64) / h;
+                let xc = 0.5 * w + (x_mm_top + (x_mm_bot - x_mm_top) * frac) * ppm;
+                let x0 = (xc - 8.0).round().max(0.0) as usize;
+                let x1 = (xc + 8.0).round().min((im.width - 1) as f64) as usize;
+                for x in x0..=x1 {
+                    let off = (y * im.width + x) * 3;
+                    im.data[off] = 235;
+                    im.data[off + 1] = 232;
+                    im.data[off + 2] = 228;
+                }
+            }
+        };
+
+        let mut left_dirty = img.clone();
+        paint_strand(&mut left_dirty, -5.2, -6.5);
+        let res_left = analyze_pa_smart_frame(&left_dirty, &cfg, None);
+        assert!(
+            res_left.ok,
+            "left-only ooze strand should fall back to clean right side: {:?}",
+            res_left.reason
+        );
+        assert!(
+            (res_left.best_pa_k0 - true_k0).abs() <= 0.008,
+            "left ooze strand biased PA to {:.4} (expected ~{true_k0:.4})",
+            res_left.best_pa_k0
+        );
+
+        let mut both_dirty = left_dirty;
+        paint_strand(&mut both_dirty, 5.2, 6.5);
+        let res_both = analyze_pa_smart_frame(&both_dirty, &cfg, None);
+        assert!(
+            !res_both.ok,
+            "double-sided ooze contamination must be rejected, got ok=true k0={:.4}",
+            res_both.best_pa_k0
+        );
+    }
+
+    #[test]
+    fn smart_pa_clean_glinting_black_pei_with_dark_moat_patches_does_not_false_reject() {
+        let cfg = SmartPaFrameConfig::for_prior(0.060, 1.0, 2.0, 0.40, Some(22.0), 48.5, false);
+        let true_k0 = 0.058;
+        let ppm = 49.0;
+        let mut img = crate::synth::render_smart_pa_frame(
+            1280,
+            960,
+            &cfg,
+            true_k0,
+            1.0,
+            0.0,
+            ppm,
+            [10.0, 10.0, 12.0],
+            [215.0, 215.0, 220.0],
+            1710,
+        );
+        // Simulate textured black PEI with heavy specular glints outside the moats and
+        // glint-free pitch-black pockets inside the left/right moat bands (which previously
+        // tripped `filament_contrast` `dark_map` as fake foreign strands!).
+        crate::synth::inject_pei_specular_glints(&mut img, 1711, 95.0);
+        let cx = (img.width as f64) * 0.5;
+        let cy = (img.height as f64) * 0.5;
+        for &mult in &[-1.5, -0.5, 0.5, 1.5] {
+            let yc = cy + mult * cfg.pair_pitch_y_mm * ppm;
+            let y0 = (yc - 10.0).round().max(0.0) as usize;
+            let y1 = (yc + 10.0).round().min((img.height - 1) as f64) as usize;
+            for &(x_lo_mm, x_hi_mm) in &[(-8.2, -4.6), (4.6, 8.2)] {
+                let x0 = (cx + x_lo_mm * ppm).round().max(0.0) as usize;
+                let x1 = (cx + x_hi_mm * ppm).round().min((img.width - 1) as f64) as usize;
+                for y in y0..=y1 {
+                    for x in x0..=x1 {
+                        let off = (y * img.width + x) * 3;
+                        img.data[off] = 2;
+                        img.data[off + 1] = 2;
+                        img.data[off + 2] = 3;
+                    }
+                }
+            }
+        }
+        let res = analyze_pa_smart_frame(&img, &cfg, None);
+        assert!(
+            res.ok,
+            "glint-free dark PEI pockets in moats must not false-reject clean frame: {:?} pairs={:?}",
+            res.reason,
+            res.pairs
+        );
+        assert!(
+            (res.best_pa_k0 - true_k0).abs() <= 0.008,
+            "expected k0~{true_k0:.4}, got {:.4}",
+            res.best_pa_k0
+        );
+    }
+
+    #[test]
+    fn smart_flow_detects_translucent_l1_pitch_lines_beside_bright_l2_patches() {
+        let cfg = SmartFlowFrameConfig::for_nozzle_and_prior(0.40, 0.95, 48.5);
+        let true_flow = 0.95;
+        let true_ppm = 48.8;
+        let mut img = crate::synth::render_smart_flow_frame(
+            1200,
+            900,
+            &cfg,
+            true_flow,
+            0.0,
+            true_ppm,
+            0.0,
+            [10.0, 10.0, 12.0],
+            [225.0, 225.0, 228.0],
+            1810,
+        );
+        // Dim the isolated Layer-1 pitch-line region (`x < line3 + 0.8 mm`) to ~45% luminance to
+        // match real translucent single-layer PETG lines next to opaque bright 2-layer patches.
+        let x_split = ((img.width as f64) * 0.5 + (cfg.line3_x_rel_mm + 0.8) * true_ppm)
+            .round()
+            .clamp(0.0, img.width as f64) as usize;
+        for y in 0..img.height {
+            for x in 0..x_split {
+                let off = (y * img.width + x) * 3;
+                for c in 0..3 {
+                    let v = img.data[off + c] as f64;
+                    img.data[off + c] = (10.0 + 0.43 * (v - 10.0).max(0.0)).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+        crate::synth::inject_pei_specular_glints(&mut img, 1811, 70.0);
+
+        let res = analyze_flow_smart_frame(&img, &cfg, None);
+        assert!(
+            res.ok,
+            "expected translucent Layer-1 pitch lines to be recovered via pre-patch rescan: {:?}",
+            res.reason
+        );
+        assert!(
+            (res.px_per_mm - true_ppm).abs() < 1.2,
+            "px_per_mm={:.3} vs {true_ppm}",
+            res.px_per_mm
+        );
+        assert!(
+            (res.best_flow_ratio - true_flow).abs() < 0.03,
+            "best_flow_ratio={:.4} vs {true_flow}",
+            res.best_flow_ratio
+        );
+    }
+
+    #[test]
+    fn smart_pa_4pair_recovers_pa_under_camera_shift_bad_prior_and_outer_pair_contamination() {
+        let cfg = SmartPaFrameConfig::for_prior(0.060, 0.72, 2.0, 0.40, Some(22.0), 48.5, false);
+        let ppm = 49.0;
+
+        // 1. Wrong prior (+37%: prior 0.060 vs true 0.082), -1.15 mm camera X shift, +0.45 mm Y shift,
+        //    heavy textured-PEI glints, AND 2.5x vertical coaxial-LED illumination falloff!
+        let true_k0_hi = 0.082;
+        let mut img_hi = crate::synth::render_smart_pa_frame_shifted(
+            1600,
+            1200,
+            &cfg,
+            true_k0_hi,
+            0.68,
+            1.8e-4,
+            ppm,
+            -1.15,
+            0.45,
+            [12.0, 12.0, 14.0],
+            [225.0, 222.0, 218.0],
+            1901,
+        );
+        // Apply strong vertical coaxial-LED illumination falloff (top bright, bottom dim)
+        for y in 0..img_hi.height {
+            let gain = 1.0 - 0.58 * (y as f64 / img_hi.height as f64);
+            for x in 0..img_hi.width {
+                let off = (y * img_hi.width + x) * 3;
+                for c in 0..3 {
+                    img_hi.data[off + c] =
+                        ((img_hi.data[off + c] as f64) * gain).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+        crate::synth::inject_pei_specular_glints(&mut img_hi, 1902, 40.0);
+        let res_hi = analyze_pa_smart_frame(&img_hi, &cfg, None);
+        assert!(
+            res_hi.ok,
+            "4-pair shifted + LED-falloff frame failed: {:?} pairs={:?}",
+            res_hi.reason,
+            res_hi.pairs
+        );
+        assert!(
+            (res_hi.best_pa_k0 - true_k0_hi).abs() < 0.008,
+            "expected k0~{true_k0_hi:.4}, got {:.4} (pairs={:?})",
+            res_hi.best_pa_k0,
+            res_hi.pairs
+        );
+
+        // 2. Wipe out the entire bottom outer pair (`high_q_high_pa`) with a double-sided ooze glob:
+        //    the remaining two clean high-Q pairs (`high_q_low_pa=0.027`, `high_q_mid_pa=0.057`)
+        //    must still cleanly bracket and solve `true_k0 = 0.044` with zero loss!
+        let true_k0_mid = 0.044;
+        let mut img_mid = crate::synth::render_smart_pa_frame_shifted(
+            1600,
+            1200,
+            &cfg,
+            true_k0_mid,
+            0.72,
+            0.0,
+            ppm,
+            1.25,
+            -0.35,
+            [12.0, 12.0, 14.0],
+            [225.0, 222.0, 218.0],
+            1910,
+        );
+        let cy_bot = 0.5 * (img_mid.height as f64) + (-0.35 + 1.5 * cfg.pair_pitch_y_mm) * ppm;
+        let y0 = (cy_bot - 55.0).round().max(0.0) as usize;
+        let y1 = (cy_bot + 55.0).round().min((img_mid.height - 1) as f64) as usize;
+        let x0 = (0.5 * (img_mid.width as f64) - 8.5 * ppm).round().max(0.0) as usize;
+        let x1 = (0.5 * (img_mid.width as f64) + 10.5 * ppm)
+            .round()
+            .min((img_mid.width - 1) as f64) as usize;
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                let off = (y * img_mid.width + x) * 3;
+                img_mid.data[off] = 235;
+                img_mid.data[off + 1] = 233;
+                img_mid.data[off + 2] = 228;
+            }
+        }
+        let res_mid = analyze_pa_smart_frame(&img_mid, &cfg, None);
+        assert!(
+            res_mid.ok,
+            "4-pair frame must survive complete bottom-pair contamination: {:?} pairs={:?}",
+            res_mid.reason,
+            res_mid.pairs
+        );
+        assert!(
+            (res_mid.best_pa_k0 - true_k0_mid).abs() < 0.006,
+            "expected k0~{true_k0_mid:.4} despite dead outer pair, got {:.4}",
+            res_mid.best_pa_k0
+        );
+    }
+
+    #[test]
+    fn smart_pa_legacy_3pair_self_registers_x_center_and_solves_pa() {
+        let cfg = SmartPaFrameConfig::legacy_3pair_for_prior(
+            0.050,
+            0.75,
+            2.0,
+            0.40,
+            Some(22.0),
+            48.5,
+            false,
+        );
+        let true_k0 = 0.054;
+        let mut img = crate::synth::render_smart_pa_frame_shifted(
+            1600,
+            1200,
+            &cfg,
+            true_k0,
+            0.75,
+            1.4e-4,
+            49.0,
+            -1.05,
+            -0.30,
+            [12.0, 12.0, 14.0],
+            [220.0, 218.0, 214.0],
+            1950,
+        );
+        crate::synth::inject_pei_specular_glints(&mut img, 1951, 70.0);
+        let res = analyze_pa_smart_frame(&img, &cfg, None);
+        assert!(
+            res.ok,
+            "legacy 3-pair shifted frame failed: {:?} pairs={:?}",
+            res.reason,
+            res.pairs
+        );
+        assert!(
+            (res.best_pa_k0 - true_k0).abs() < 0.007,
+            "expected legacy 3-pair k0~{true_k0:.4}, got {:.4}",
+            res.best_pa_k0
+        );
+    }
+
+    #[test]
+    fn smart_flow_recovers_wide_hollow_core_translucent_petg_pitch_lines() {
+        // Reproduces live K2 Plus Run 4 white PETG Zone A capture:
+        // wide squished (~55 px) Layer-1 pitch lines with bright side menisci and a 38% darker
+        // translucent core right next to opaque bright 2-layer patches + textured-PEI glints.
+        let cfg = SmartFlowFrameConfig::for_nozzle_and_prior(0.40, 0.95, 48.5);
+        let true_flow = 0.935;
+        let true_ppm = 49.5;
+        let mut img = crate::synth::render_smart_flow_frame(
+            1600,
+            1200,
+            &cfg,
+            true_flow,
+            -0.045,
+            true_ppm,
+            -1.0,
+            [10.0, 10.0, 12.0],
+            [225.0, 224.0, 220.0],
+            2010,
+        );
+        // Carve realistic Run-4 hollow-core translucent center & wider meniscus halo on all 3
+        // Layer-1 pitch lines (`x_rel = -8.6, -6.8, -5.0 mm` shifted by `-1.0 mm`).
+        let cx = (img.width as f64) * 0.5 - 1.0 * true_ppm;
+        let cy = (img.height as f64) * 0.5;
+        let y0 = (cy - 4.4 * true_ppm).round().max(0.0) as usize;
+        let y1 = (cy + 4.4 * true_ppm).round().min((img.height - 1) as f64) as usize;
+        for (k, x_rel) in [-8.6_f64, -6.8, -5.0].iter().enumerate() {
+            let lx = cx + x_rel * true_ppm;
+            let hw = (26.0 + 2.0 * (k as f64)) as f64; // 52..60 px wide optical halo!
+            let x0 = (lx - hw - 4.0).round().max(0.0) as usize;
+            let x1 = (lx + hw + 4.0).round().min((img.width - 1) as f64) as usize;
+            for y in y0..=y1 {
+                for x in x0..=x1 {
+                    let dx = ((x as f64) - lx).abs();
+                    let body = 1.0 / (1.0 + ((dx - hw) / 2.0).clamp(-12.0, 12.0).exp());
+                    let dip = 1.0 - 0.38 * (-((dx / (0.45 * hw)).powi(2))).exp();
+                    let lum = (10.0 + (115.0 + 18.0 * (k as f64)) * body * dip)
+                        .round()
+                        .clamp(0.0, 255.0) as u8;
+                    let off = (y * img.width + x) * 3;
+                    img.data[off] = lum;
+                    img.data[off + 1] = lum;
+                    img.data[off + 2] = lum;
+                }
+            }
+        }
+        crate::synth::inject_pei_specular_glints(&mut img, 2011, 80.0);
+
+        let res = analyze_flow_smart_frame(&img, &cfg, None);
+        assert!(
+            res.ok,
+            "wide hollow-core translucent PETG pitch lines must not split into half-pitch: {:?}",
+            res.reason
+        );
+        assert!(
+            (res.px_per_mm - true_ppm).abs() < 1.8,
+            "expected px_per_mm~{true_ppm:.2}, got {:.2}",
+            res.px_per_mm
+        );
+        assert!(
+            (res.best_flow_ratio - true_flow).abs() < 0.035,
+            "expected best_flow_ratio~{true_flow:.3}, got {:.4}",
+            res.best_flow_ratio
+        );
+    }
+
+    #[test]
+    fn smart_pa_rejects_missed_bracket_and_gates_droop_on_unbalanced_or_peeled_tracks() {
+        // 1. Reproduces Run-4 missed PA bracket (`prior=0.035` -> `[0.016..0.061]` vs true `0.095`):
+        //    all high-Q pairs stay heavily under-PA (`bulge >> 0.16`), so analyzer MUST reject
+        //    cleanly (`ok = false`, `flow_droop_beta = 0.0`) instead of accepting bogus `0.037`!
+        let cfg_miss = SmartPaFrameConfig::for_prior(0.035, 1.0, 2.0, 0.40, Some(24.0), 48.5, false);
+        let img_miss = crate::synth::render_smart_pa_frame_shifted(
+            1600,
+            1200,
+            &cfg_miss,
+            0.095,
+            1.0,
+            0.0,
+            49.0,
+            -1.0,
+            0.0,
+            [10.0, 10.0, 12.0],
+            [215.0, 215.0, 218.0],
+            2020,
+        );
+        let res_miss = analyze_pa_smart_frame(&img_miss, &cfg_miss, None);
+        assert!(
+            !res_miss.ok,
+            "severely under-PA missed bracket must be rejected, got ok=true k0={:.4} pairs={:?}",
+            res_miss.best_pa_k0,
+            res_miss.pairs
+        );
+        assert!((res_miss.flow_droop_beta - 0.0).abs() < 1e-9);
     }
 }

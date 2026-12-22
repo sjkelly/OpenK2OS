@@ -56,6 +56,9 @@ pub enum TemplateValue {
     Tuple(Vec<TemplateValue>),
     Dict(Arc<Mutex<Vec<(String, TemplateValue)>>>),
     Namespace(Arc<Mutex<Vec<(String, TemplateValue)>>>),
+    /// Zero-allocation handle to the live printer object namespace; resolved lazily
+    /// per-object via [`PrinterObjectResolver`] inside [`EvalContext`].
+    LazyPrinter,
 }
 
 impl fmt::Debug for TemplateValue {
@@ -71,6 +74,7 @@ impl fmt::Debug for TemplateValue {
             TemplateValue::Tuple(t) => write!(f, "Tuple({t:?})"),
             TemplateValue::Dict(d) => write!(f, "Dict({:?})", d.lock().unwrap()),
             TemplateValue::Namespace(n) => write!(f, "Namespace({:?})", n.lock().unwrap()),
+            TemplateValue::LazyPrinter => write!(f, "LazyPrinter"),
         }
     }
 }
@@ -112,7 +116,7 @@ impl TemplateValue {
             TemplateValue::List(l) => !l.lock().unwrap().is_empty(),
             TemplateValue::Tuple(t) => !t.is_empty(),
             TemplateValue::Dict(d) => !d.lock().unwrap().is_empty(),
-            TemplateValue::Namespace(_) => true,
+            TemplateValue::Namespace(_) | TemplateValue::LazyPrinter => true,
         }
     }
 
@@ -157,6 +161,7 @@ impl TemplateValue {
                         .is_some_and(|(_, vb)| v.values_equal(vb))
                 })
             }
+            (TemplateValue::LazyPrinter, TemplateValue::LazyPrinter) => true,
             _ => false,
         }
     }
@@ -203,7 +208,7 @@ impl TemplateValue {
             TemplateValue::Str(_) => "str",
             TemplateValue::List(_) => "list",
             TemplateValue::Tuple(_) => "tuple",
-            TemplateValue::Dict(_) => "dict",
+            TemplateValue::Dict(_) | TemplateValue::LazyPrinter => "dict",
             TemplateValue::Namespace(_) => "namespace",
         }
     }
@@ -252,6 +257,7 @@ impl TemplateValue {
                     .collect();
                 format!("namespace({})", inner.join(", "))
             }
+            TemplateValue::LazyPrinter => "{...}".to_string(),
         }
     }
 
@@ -347,6 +353,7 @@ impl TemplateValue {
                 }
                 JsonValue::Object(map)
             }
+            TemplateValue::LazyPrinter => JsonValue::Object(JsonMap::new()),
         }
     }
 }
@@ -399,9 +406,24 @@ impl TemplateActions for CollectedActions {
     }
 }
 
+/// Lazy resolver backing `printer.<obj>` / `printer['<obj>']` inside macros so
+/// fast macros (e.g. `M106`, `SET_PRINT_STATS_INFO`, `TIMELAPSE_TAKE_FRAME`) only
+/// materialize the exact objects they touch instead of cloning `configfile` on every call.
+pub trait PrinterObjectResolver {
+    fn get_object(&self, name: &str) -> Option<TemplateValue>;
+    fn list_object_names(&self) -> Vec<String>;
+}
+
+struct LazyPrinterState<'a> {
+    resolver: &'a dyn PrinterObjectResolver,
+    cache: FxHashMap<String, Option<TemplateValue>>,
+    all_keys: Option<Vec<String>>,
+}
+
 /// Evaluation context supplied when rendering a [`CompiledTemplate`].
 pub struct EvalContext<'a> {
     scopes: Vec<FxHashMap<String, TemplateValue>>,
+    lazy_printer: Option<LazyPrinterState<'a>>,
     pub actions: &'a mut dyn TemplateActions,
 }
 
@@ -418,6 +440,28 @@ impl<'a> EvalContext<'a> {
         root.insert("rawparams".to_string(), TemplateValue::Str(rawparams.into()));
         Self {
             scopes: vec![root],
+            lazy_printer: None,
+            actions,
+        }
+    }
+
+    pub fn new_lazy(
+        resolver: &'a dyn PrinterObjectResolver,
+        params: TemplateValue,
+        rawparams: impl Into<String>,
+        actions: &'a mut dyn TemplateActions,
+    ) -> Self {
+        let mut root = FxHashMap::default();
+        root.insert("printer".to_string(), TemplateValue::LazyPrinter);
+        root.insert("params".to_string(), params);
+        root.insert("rawparams".to_string(), TemplateValue::Str(rawparams.into()));
+        Self {
+            scopes: vec![root],
+            lazy_printer: Some(LazyPrinterState {
+                resolver,
+                cache: FxHashMap::default(),
+                all_keys: None,
+            }),
             actions,
         }
     }
@@ -425,8 +469,46 @@ impl<'a> EvalContext<'a> {
     pub fn empty(actions: &'a mut dyn TemplateActions) -> Self {
         Self {
             scopes: vec![FxHashMap::default()],
+            lazy_printer: None,
             actions,
         }
+    }
+
+    fn lookup_printer_object(&mut self, name: &str) -> TemplateValue {
+        let Some(ref mut lp) = self.lazy_printer else {
+            return TemplateValue::Undefined;
+        };
+        if let Some(cached) = lp.cache.get(name) {
+            return cached.clone().unwrap_or(TemplateValue::Undefined);
+        }
+        let resolved = lp.resolver.get_object(name);
+        let out = resolved.clone().unwrap_or(TemplateValue::Undefined);
+        lp.cache.insert(name.to_string(), resolved);
+        out
+    }
+
+    fn list_printer_keys(&mut self) -> Vec<String> {
+        let Some(ref mut lp) = self.lazy_printer else {
+            return Vec::new();
+        };
+        if let Some(ref keys) = lp.all_keys {
+            return keys.clone();
+        }
+        let keys = lp.resolver.list_object_names();
+        lp.all_keys = Some(keys.clone());
+        keys
+    }
+
+    fn materialize_printer_entries(&mut self) -> Vec<(String, TemplateValue)> {
+        let keys = self.list_printer_keys();
+        let mut entries = Vec::with_capacity(keys.len());
+        for k in keys {
+            let v = self.lookup_printer_object(&k);
+            if v.is_defined() {
+                entries.push((k, v));
+            }
+        }
+        entries
     }
 
     pub fn set_global(&mut self, key: impl Into<String>, value: TemplateValue) {
@@ -2151,7 +2233,7 @@ fn exec_stmts(
                 else_body,
             } => {
                 let iter_val = eval_expr(iter, ctx)?;
-                let raw_items = value_to_iterable(&iter_val)?;
+                let raw_items = value_to_iterable_ctx(&iter_val, ctx)?;
                 let mut filtered_items = Vec::with_capacity(raw_items.len());
                 if let Some(fexpr) = filter {
                     ctx.push_scope();
@@ -2246,7 +2328,7 @@ fn bind_targets(
         ctx.set_var(targets[0].clone(), val);
         return Ok(());
     }
-    let items = value_to_iterable(&val)?;
+    let items = value_to_iterable_ctx(&val, ctx)?;
     if items.len() != targets.len() {
         return Err(TemplateError::Runtime {
             message: format!(
@@ -2262,6 +2344,20 @@ fn bind_targets(
     Ok(())
 }
 
+fn value_to_iterable_ctx(
+    val: &TemplateValue,
+    ctx: &mut EvalContext<'_>,
+) -> Result<Vec<TemplateValue>, TemplateError> {
+    if matches!(val, TemplateValue::LazyPrinter) {
+        return Ok(ctx
+            .list_printer_keys()
+            .into_iter()
+            .map(TemplateValue::Str)
+            .collect());
+    }
+    value_to_iterable(val)
+}
+
 fn value_to_iterable(val: &TemplateValue) -> Result<Vec<TemplateValue>, TemplateError> {
     match val {
         TemplateValue::Undefined | TemplateValue::None => Ok(Vec::new()),
@@ -2273,6 +2369,7 @@ fn value_to_iterable(val: &TemplateValue) -> Result<Vec<TemplateValue>, Template
             .iter()
             .map(|(k, _)| TemplateValue::Str(k.clone()))
             .collect()),
+        TemplateValue::LazyPrinter => Ok(Vec::new()),
         TemplateValue::Str(s) => Ok(s
             .chars()
             .map(|c| TemplateValue::Str(c.to_string()))
@@ -2356,14 +2453,19 @@ fn eval_expr(expr: &Expr, ctx: &mut EvalContext<'_>) -> Result<TemplateValue, Te
             _ => {
                 let l = eval_expr(lhs, ctx)?;
                 let r = eval_expr(rhs, ctx)?;
-                eval_binary_op(*op, l, r)
+                if *op == BinOp::Mod && matches!(r, TemplateValue::LazyPrinter) {
+                    let mat = TemplateValue::dict(ctx.materialize_printer_entries());
+                    eval_binary_op(*op, l, mat)
+                } else {
+                    eval_binary_op(*op, l, r)
+                }
             }
         },
         Expr::Compare { first, rest } => {
             let mut prev = eval_expr(first, ctx)?;
             for (op, rhs_expr) in rest {
                 let next = eval_expr(rhs_expr, ctx)?;
-                let ok = eval_cmp_op(*op, &prev, &next)?;
+                let ok = eval_cmp_op(*op, &prev, &next, ctx)?;
                 if !ok {
                     return Ok(TemplateValue::Bool(false));
                 }
@@ -2382,7 +2484,7 @@ fn eval_expr(expr: &Expr, ctx: &mut EvalContext<'_>) -> Result<TemplateValue, Te
             for a in args {
                 eval_args.push(eval_expr(a, ctx)?);
             }
-            let res = eval_test(&v, name, &eval_args)?;
+            let res = eval_test(&v, name, &eval_args, ctx)?;
             Ok(TemplateValue::Bool(if *negated { !res } else { res }))
         }
         Expr::Cond {
@@ -2398,7 +2500,7 @@ fn eval_expr(expr: &Expr, ctx: &mut EvalContext<'_>) -> Result<TemplateValue, Te
         }
         Expr::GetAttr { target, attr } => {
             let obj = eval_expr(target, ctx)?;
-            Ok(lookup_attr(&obj, attr))
+            Ok(lookup_attr_ctx(&obj, attr, ctx))
         }
         Expr::GetItem { target, sub } => {
             let obj = eval_expr(target, ctx)?;
@@ -2605,7 +2707,12 @@ fn numeric_f64(v: &TemplateValue) -> Option<f64> {
     }
 }
 
-fn eval_cmp_op(op: CmpOp, l: &TemplateValue, r: &TemplateValue) -> Result<bool, TemplateError> {
+fn eval_cmp_op(
+    op: CmpOp,
+    l: &TemplateValue,
+    r: &TemplateValue,
+    ctx: &mut EvalContext<'_>,
+) -> Result<bool, TemplateError> {
     match op {
         CmpOp::Eq => Ok(l.values_equal(r)),
         CmpOp::Ne => Ok(!l.values_equal(r)),
@@ -2613,12 +2720,16 @@ fn eval_cmp_op(op: CmpOp, l: &TemplateValue, r: &TemplateValue) -> Result<bool, 
         CmpOp::Le => Ok(l.compare_ord(r)? != Ordering::Greater),
         CmpOp::Gt => Ok(l.compare_ord(r)? == Ordering::Greater),
         CmpOp::Ge => Ok(l.compare_ord(r)? != Ordering::Less),
-        CmpOp::In => value_contains(r, l),
-        CmpOp::NotIn => Ok(!value_contains(r, l)?),
+        CmpOp::In => value_contains(r, l, ctx),
+        CmpOp::NotIn => Ok(!value_contains(r, l, ctx)?),
     }
 }
 
-fn value_contains(container: &TemplateValue, needle: &TemplateValue) -> Result<bool, TemplateError> {
+fn value_contains(
+    container: &TemplateValue,
+    needle: &TemplateValue,
+    ctx: &mut EvalContext<'_>,
+) -> Result<bool, TemplateError> {
     match container {
         TemplateValue::Undefined | TemplateValue::None => Ok(false),
         TemplateValue::Str(haystack) => {
@@ -2631,6 +2742,10 @@ fn value_contains(container: &TemplateValue, needle: &TemplateValue) -> Result<b
             let key = needle.to_render_string();
             Ok(d.lock().unwrap().iter().any(|(k, _)| k == &key))
         }
+        TemplateValue::LazyPrinter => {
+            let key = needle.to_render_string();
+            Ok(ctx.lookup_printer_object(&key).is_defined())
+        }
         other => Err(TemplateError::Runtime {
             message: format!("'in' test not supported on {}", other.type_name()),
         }),
@@ -2641,6 +2756,7 @@ fn eval_test(
     val: &TemplateValue,
     name: &str,
     args: &[TemplateValue],
+    ctx: &mut EvalContext<'_>,
 ) -> Result<bool, TemplateError> {
     match name {
         "defined" => Ok(val.is_defined()),
@@ -2655,13 +2771,14 @@ fn eval_test(
         "string" => Ok(matches!(val, TemplateValue::Str(_))),
         "mapping" => Ok(matches!(
             val,
-            TemplateValue::Dict(_) | TemplateValue::Namespace(_)
+            TemplateValue::Dict(_) | TemplateValue::Namespace(_) | TemplateValue::LazyPrinter
         )),
         "sequence" | "iterable" => Ok(matches!(
             val,
             TemplateValue::List(_)
                 | TemplateValue::Tuple(_)
                 | TemplateValue::Dict(_)
+                | TemplateValue::LazyPrinter
                 | TemplateValue::Str(_)
         )),
         "odd" => Ok(val.to_i64().is_some_and(|i| i % 2 != 0)),
@@ -2676,7 +2793,7 @@ fn eval_test(
                     message: "'is in' test requires a sequence argument".to_string(),
                 });
             };
-            value_contains(seq, val)
+            value_contains(seq, val, ctx)
         }
         "eq" | "equalto" | "sameas" => Ok(args.first().is_some_and(|other| val.values_equal(other))),
         "ne" => Ok(args.first().is_some_and(|other| !val.values_equal(other))),
@@ -2684,6 +2801,13 @@ fn eval_test(
             message: format!("Unknown Jinja2 test '{}'", other),
         }),
     }
+}
+
+fn lookup_attr_ctx(obj: &TemplateValue, attr: &str, ctx: &mut EvalContext<'_>) -> TemplateValue {
+    if matches!(obj, TemplateValue::LazyPrinter) {
+        return ctx.lookup_printer_object(attr);
+    }
+    lookup_attr(obj, attr)
 }
 
 fn lookup_attr(obj: &TemplateValue, attr: &str) -> TemplateValue {
@@ -2750,6 +2874,10 @@ fn eval_subscript(
                         .find(|(ek, _)| ek == &k)
                         .map(|(_, v)| v.clone())
                         .unwrap_or(TemplateValue::Undefined))
+                }
+                TemplateValue::LazyPrinter => {
+                    let k = key.to_render_string();
+                    Ok(ctx.lookup_printer_object(&k))
                 }
                 TemplateValue::List(l) => {
                     let guard = l.lock().unwrap();
@@ -2946,7 +3074,7 @@ fn eval_call(
 
     if let Expr::GetAttr { target, attr } = callee {
         let receiver = eval_expr(target, ctx)?;
-        return eval_method_call(receiver, attr, &pos_args, &kw_args);
+        return eval_method_call(receiver, attr, &pos_args, &kw_args, ctx);
     }
 
     if let Expr::Name(func_name) = callee {
@@ -3038,20 +3166,20 @@ fn eval_builtin_function(
         }
         "len" => {
             let v = pos.first().cloned().unwrap_or(TemplateValue::Undefined);
-            filter_length(&v)
+            filter_length(&v, ctx)
         }
         "min" => {
             if pos.len() == 1 {
-                filter_min_max(&pos[0], false)
+                filter_min_max(&pos[0], false, ctx)
             } else {
-                filter_min_max(&TemplateValue::Tuple(pos.to_vec()), false)
+                filter_min_max(&TemplateValue::Tuple(pos.to_vec()), false, ctx)
             }
         }
         "max" => {
             if pos.len() == 1 {
-                filter_min_max(&pos[0], true)
+                filter_min_max(&pos[0], true, ctx)
             } else {
-                filter_min_max(&TemplateValue::Tuple(pos.to_vec()), true)
+                filter_min_max(&TemplateValue::Tuple(pos.to_vec()), true, ctx)
             }
         }
         "round" => {
@@ -3070,11 +3198,10 @@ fn eval_builtin_function(
         }
         "dict" => Ok(TemplateValue::dict(kw.to_vec())),
         "list" => {
-            let items = pos
-                .first()
-                .map(value_to_iterable)
-                .transpose()?
-                .unwrap_or_default();
+            let items = match pos.first() {
+                Some(v) => value_to_iterable_ctx(v, ctx)?,
+                None => Vec::new(),
+            };
             Ok(TemplateValue::list(items))
         }
         "action_respond_info" => {
@@ -3119,6 +3246,7 @@ fn eval_method_call(
     method: &str,
     pos: &[TemplateValue],
     kw: &[(String, TemplateValue)],
+    ctx: &mut EvalContext<'_>,
 ) -> Result<TemplateValue, TemplateError> {
     match receiver {
         TemplateValue::Str(ref s) => match method {
@@ -3264,6 +3392,48 @@ fn eval_method_call(
                 message: format!("Unknown str method '{}'", other),
             }),
         },
+        TemplateValue::LazyPrinter => match method {
+            "get" => {
+                let key = pos
+                    .first()
+                    .map(|v| v.to_render_string())
+                    .unwrap_or_default();
+                let default = pos.get(1).cloned().unwrap_or(TemplateValue::None);
+                let found = ctx.lookup_printer_object(&key);
+                Ok(if found.is_defined() { found } else { default })
+            }
+            "keys" => {
+                let keys = ctx
+                    .list_printer_keys()
+                    .into_iter()
+                    .map(TemplateValue::Str)
+                    .collect();
+                Ok(TemplateValue::list(keys))
+            }
+            "values" => {
+                let vals = ctx
+                    .materialize_printer_entries()
+                    .into_iter()
+                    .map(|(_, v)| v)
+                    .collect();
+                Ok(TemplateValue::list(vals))
+            }
+            "items" => {
+                let items = ctx
+                    .materialize_printer_entries()
+                    .into_iter()
+                    .map(|(k, v)| TemplateValue::Tuple(vec![TemplateValue::Str(k), v]))
+                    .collect();
+                Ok(TemplateValue::list(items))
+            }
+            "copy" => Ok(TemplateValue::dict(ctx.materialize_printer_entries())),
+            "update" => Err(TemplateError::Runtime {
+                message: "Cannot mutate read-only printer status mapping".to_string(),
+            }),
+            other => Err(TemplateError::Runtime {
+                message: format!("Unknown dict method '{}'", other),
+            }),
+        },
         TemplateValue::Dict(ref d) | TemplateValue::Namespace(ref d) => match method {
             "get" => {
                 let key = pos
@@ -3346,7 +3516,7 @@ fn eval_method_call(
             }
             "extend" => {
                 if let Some(v) = pos.first() {
-                    let extra = value_to_iterable(v)?;
+                    let extra = value_to_iterable_ctx(v, ctx)?;
                     l.lock().unwrap().extend(extra);
                 }
                 Ok(TemplateValue::None)
@@ -3498,13 +3668,13 @@ fn eval_filter(
         "capitalize" => Ok(TemplateValue::Str(capitalize_str(&val.to_render_string()))),
         "title" => Ok(TemplateValue::Str(title_str(&val.to_render_string()))),
         "trim" => Ok(TemplateValue::Str(val.to_render_string().trim().to_string())),
-        "length" | "count" => filter_length(&val),
+        "length" | "count" => filter_length(&val, ctx),
         "first" => {
-            let items = value_to_iterable(&val)?;
+            let items = value_to_iterable_ctx(&val, ctx)?;
             Ok(items.into_iter().next().unwrap_or(TemplateValue::Undefined))
         }
         "last" => {
-            let items = value_to_iterable(&val)?;
+            let items = value_to_iterable_ctx(&val, ctx)?;
             Ok(items.into_iter().last().unwrap_or(TemplateValue::Undefined))
         }
         "join" => {
@@ -3515,11 +3685,11 @@ fn eval_filter(
                 .map(|v| v.to_render_string())
                 .unwrap_or_default();
             let attr = pos.get(1).cloned().or_else(|| find_kw(&kw, "attribute"));
-            let items = value_to_iterable(&val)?;
+            let items = value_to_iterable_ctx(&val, ctx)?;
             let mut strs = Vec::with_capacity(items.len());
             for item in items {
                 let target = if let Some(ref a) = attr {
-                    lookup_attr(&item, &a.to_render_string())
+                    lookup_attr_ctx(&item, &a.to_render_string(), ctx)
                 } else {
                     item
                 };
@@ -3564,8 +3734,8 @@ fn eval_filter(
                 .unwrap_or_else(|| "common".to_string());
             filter_round(&val, prec, &method)
         }
-        "min" => filter_min_max(&val, false),
-        "max" => filter_min_max(&val, true),
+        "min" => filter_min_max(&val, false, ctx),
+        "max" => filter_min_max(&val, true, ctx),
         "sum" => {
             let attr = pos.first().cloned().or_else(|| find_kw(&kw, "attribute"));
             let start = pos
@@ -3573,11 +3743,11 @@ fn eval_filter(
                 .cloned()
                 .or_else(|| find_kw(&kw, "start"))
                 .unwrap_or(TemplateValue::Int(0));
-            let items = value_to_iterable(&val)?;
+            let items = value_to_iterable_ctx(&val, ctx)?;
             let mut acc = start;
             for item in items {
                 let v = match attr {
-                    Some(ref a) if !a.is_none() => lookup_attr(&item, &a.to_render_string()),
+                    Some(ref a) if !a.is_none() => lookup_attr_ctx(&item, &a.to_render_string(), ctx),
                     _ => item,
                 };
                 acc = eval_binary_op(BinOp::Add, acc, v)?;
@@ -3585,14 +3755,14 @@ fn eval_filter(
             Ok(acc)
         }
         "map" => {
-            let items = value_to_iterable(&val)?;
+            let items = value_to_iterable_ctx(&val, ctx)?;
             if let Some(attr_val) = find_kw(&kw, "attribute") {
                 let attr_name = attr_val.to_render_string();
                 let default_val = find_kw(&kw, "default").unwrap_or(TemplateValue::Undefined);
                 let mapped: Vec<TemplateValue> = items
                     .into_iter()
                     .map(|it| {
-                        let got = lookup_attr(&it, &attr_name);
+                        let got = lookup_attr_ctx(&it, &attr_name, ctx);
                         if got.is_defined() {
                             got
                         } else {
@@ -3619,7 +3789,7 @@ fn eval_filter(
             Ok(TemplateValue::list(mapped))
         }
         "list" => {
-            let items = value_to_iterable(&val)?;
+            let items = value_to_iterable_ctx(&val, ctx)?;
             Ok(TemplateValue::list(items))
         }
         "format" => {
@@ -3655,13 +3825,17 @@ fn filter_abs(val: TemplateValue) -> Result<TemplateValue, TemplateError> {
     }
 }
 
-fn filter_length(val: &TemplateValue) -> Result<TemplateValue, TemplateError> {
+fn filter_length(
+    val: &TemplateValue,
+    ctx: &mut EvalContext<'_>,
+) -> Result<TemplateValue, TemplateError> {
     let n = match val {
         TemplateValue::Undefined | TemplateValue::None => 0,
         TemplateValue::Str(s) => s.chars().count(),
         TemplateValue::List(l) => l.lock().unwrap().len(),
         TemplateValue::Tuple(t) => t.len(),
         TemplateValue::Dict(d) | TemplateValue::Namespace(d) => d.lock().unwrap().len(),
+        TemplateValue::LazyPrinter => ctx.list_printer_keys().len(),
         other => {
             return Err(TemplateError::Runtime {
                 message: format!("length unsupported on {}", other.type_name()),
@@ -3690,8 +3864,12 @@ fn filter_round(
     Ok(TemplateValue::Float(result))
 }
 
-fn filter_min_max(val: &TemplateValue, is_max: bool) -> Result<TemplateValue, TemplateError> {
-    let items = value_to_iterable(val)?;
+fn filter_min_max(
+    val: &TemplateValue,
+    is_max: bool,
+    ctx: &mut EvalContext<'_>,
+) -> Result<TemplateValue, TemplateError> {
+    let items = value_to_iterable_ctx(val, ctx)?;
     let mut iter = items.into_iter();
     let Some(mut best) = iter.next() else {
         return Ok(TemplateValue::Undefined);
@@ -4799,5 +4977,94 @@ mod tests {
         assert!(eval("{{ 1 // 0 }}", json!({})).is_err());
         assert!(eval("{{ 1 % 0 }}", json!({})).is_err());
         assert!(eval("{{ range(0, 5, 0) }}", json!({})).is_err());
+    }
+
+    #[test]
+    fn lazy_printer_resolver_queries_only_touched_objects_and_caches() {
+        use std::cell::{Cell, RefCell};
+
+        struct CountingResolver {
+            objects: FxHashMap<String, JsonValue>,
+            queries: RefCell<Vec<String>>,
+            list_calls: Cell<usize>,
+        }
+        impl PrinterObjectResolver for CountingResolver {
+            fn get_object(&self, name: &str) -> Option<TemplateValue> {
+                self.queries.borrow_mut().push(name.to_string());
+                self.objects.get(name).map(TemplateValue::from_json)
+            }
+            fn list_object_names(&self) -> Vec<String> {
+                self.list_calls.set(self.list_calls.get() + 1);
+                let mut keys: Vec<String> = self.objects.keys().cloned().collect();
+                keys.sort();
+                keys
+            }
+        }
+
+        let mut objects = FxHashMap::default();
+        objects.insert("hark_fans".to_string(), json!({"min_duty": 0.15}));
+        objects.insert(
+            "gcode_macro _FIRST_LAYER_PAUSE".to_string(),
+            json!({"enabled": 0, "done": 0}),
+        );
+        objects.insert("configfile".to_string(), json!({"settings": {"huge": 1}}));
+        objects.insert("system_stats".to_string(), json!({"cputime": 12.3}));
+        let res = CountingResolver {
+            objects,
+            queries: RefCell::new(Vec::new()),
+            list_calls: Cell::new(0),
+        };
+
+        // 1. M106-style macro touches ONLY `hark_fans` once even when referenced twice,
+        //    never `configfile`, `system_stats`, or `list_object_names()`.
+        let m106_tpl = CompiledTemplate::compile(
+            "{% set md = printer.hark_fans.min_duty if 'hark_fans' in printer and printer.hark_fans is defined else 0 %}{{ md }}|{{ printer.get('missing', 'fb') }}",
+        )
+        .unwrap();
+        let mut actions = CollectedActions::default();
+        let mut ctx = EvalContext::new_lazy(&res, TemplateValue::dict(Vec::new()), "", &mut actions);
+        assert_eq!(m106_tpl.render(&mut ctx).unwrap(), "0.15|fb");
+        assert_eq!(
+            *res.queries.borrow(),
+            vec!["hark_fans".to_string(), "missing".to_string()]
+        );
+        assert_eq!(res.list_calls.get(), 0);
+
+        // 2. TIMELAPSE_TAKE_FRAME with enable=False touches 0 printer objects!
+        res.queries.borrow_mut().clear();
+        let tl_tpl = CompiledTemplate::compile(
+            "{% if enable %}{{ printer.toolhead.position }}{% else %}noop{% endif %}",
+        )
+        .unwrap();
+        let mut ctx = EvalContext::new_lazy(&res, TemplateValue::dict(Vec::new()), "", &mut actions);
+        ctx.set_global("enable", TemplateValue::Bool(false));
+        assert_eq!(tl_tpl.render(&mut ctx).unwrap(), "noop");
+        assert!(res.queries.borrow().is_empty());
+        assert_eq!(res.list_calls.get(), 0);
+
+        // 3. SET_PRINT_STATS_INFO-style bracket lookup touches only its macro object.
+        let fl_tpl = CompiledTemplate::compile(
+            "{% set fl = printer['gcode_macro _FIRST_LAYER_PAUSE'] %}{{ fl.enabled }}",
+        )
+        .unwrap();
+        let mut ctx = EvalContext::new_lazy(&res, TemplateValue::dict(Vec::new()), "", &mut actions);
+        assert_eq!(fl_tpl.render(&mut ctx).unwrap(), "0");
+        assert_eq!(
+            *res.queries.borrow(),
+            vec!["gcode_macro _FIRST_LAYER_PAUSE".to_string()]
+        );
+        assert_eq!(res.list_calls.get(), 0);
+
+        // 4. Iteration, keys(), length, mapping/defined tests work when explicitly requested.
+        let iter_tpl = CompiledTemplate::compile(
+            "{{ printer is mapping }}|{{ printer is defined }}|{{ printer|length }}|{{ printer.keys()|join(',') }}|{% for k in printer %}{{ k }}{% if not loop.last %};{% endif %}{% endfor %}",
+        )
+        .unwrap();
+        let mut ctx = EvalContext::new_lazy(&res, TemplateValue::dict(Vec::new()), "", &mut actions);
+        assert_eq!(
+            iter_tpl.render(&mut ctx).unwrap(),
+            "True|True|4|configfile,gcode_macro _FIRST_LAYER_PAUSE,hark_fans,system_stats|configfile;gcode_macro _FIRST_LAYER_PAUSE;hark_fans;system_stats"
+        );
+        assert_eq!(res.list_calls.get(), 1);
     }
 }

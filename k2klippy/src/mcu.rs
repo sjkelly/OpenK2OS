@@ -4434,19 +4434,28 @@ impl HeaterFlowFeedforwardConfig {
         if q <= 0.0 && fan <= 0.0 {
             return 0.0;
         }
-        // Taper to 0 between `target + 0.5 C` and `target + 2.0 C` so feedforward can never
-        // drive overshoot if the heater block is already above setpoint.
+        // Separate flow-burst taper from steady-state part-fan convective feedforward so
+        // `d(ff_fan)/dT == 0` throughout the operating band (`target +- 3.5 C`), preventing
+        // a steep negative gain cliff right above setpoint from driving a limit cycle.
         let overshoot_c = current_temp - target_temp;
-        if overshoot_c >= 2.0 {
-            return 0.0;
-        }
-        let taper = if overshoot_c <= 0.5 {
+        let flow_taper = if overshoot_c <= 1.0 {
             1.0
+        } else if overshoot_c >= 4.0 {
+            0.0
         } else {
-            ((2.0 - overshoot_c) / 1.5).clamp(0.0, 1.0)
+            ((4.0 - overshoot_c) / 3.0).clamp(0.0, 1.0)
+        };
+        let fan_taper = if overshoot_c <= 3.5 {
+            1.0
+        } else if overshoot_c >= 6.5 {
+            0.0
+        } else {
+            ((6.5 - overshoot_c) / 3.0).clamp(0.0, 1.0)
         };
         let dt_scale = ((target_temp - AMBIENT_TEMP) / 195.0).clamp(0.35, 1.85);
-        let raw = (self.gain_pwm_per_mm3_s * q + self.fan_gain_pwm * fan) * dt_scale * taper;
+        let raw =
+            (self.gain_pwm_per_mm3_s * q * flow_taper + self.fan_gain_pwm * fan * fan_taper)
+                * dt_scale;
         raw.clamp(0.0, self.max_pwm_boost.min(max_power).max(0.0))
     }
 }
@@ -4568,6 +4577,7 @@ pub struct Heater {
     predicted_flow_bits: AtomicU64,
     current_flow_bits: AtomicU64,
     part_fan_speed_bits: AtomicU64,
+    last_telemetry_mono_bits: AtomicU64,
     last_ff_pwm_bits: AtomicU64,
 }
 
@@ -4617,6 +4627,7 @@ impl Heater {
             predicted_flow_bits: AtomicU64::new(0.0_f64.to_bits()),
             current_flow_bits: AtomicU64::new(0.0_f64.to_bits()),
             part_fan_speed_bits: AtomicU64::new(0.0_f64.to_bits()),
+            last_telemetry_mono_bits: AtomicU64::new(0.0_f64.to_bits()),
             last_ff_pwm_bits: AtomicU64::new(0.0_f64.to_bits()),
         })
     }
@@ -4690,6 +4701,8 @@ impl Heater {
         };
         self.current_flow_bits.store(cq.to_bits(), Ordering::Relaxed);
         self.predicted_flow_bits.store(pq.to_bits(), Ordering::Relaxed);
+        self.last_telemetry_mono_bits
+            .store(crate::reactor::monotonic_sec().to_bits(), Ordering::Relaxed);
     }
 
     /// Lock-free update of instantaneous/predicted volumetric flow (`mm^3/s`) AND active
@@ -4863,7 +4876,15 @@ impl Heater {
 
             let target = st.target_temp;
             let cur_q = f64::from_bits(self.current_flow_bits.load(Ordering::Relaxed));
-            let pred_q = f64::from_bits(self.predicted_flow_bits.load(Ordering::Relaxed));
+            let last_telem_mono =
+                f64::from_bits(self.last_telemetry_mono_bits.load(Ordering::Relaxed));
+            let flow_stale = last_telem_mono > 0.0
+                && (crate::reactor::monotonic_sec() - last_telem_mono) > 0.6;
+            let pred_q = if flow_stale {
+                0.0
+            } else {
+                f64::from_bits(self.predicted_flow_bits.load(Ordering::Relaxed))
+            };
             let fan_spd = f64::from_bits(self.part_fan_speed_bits.load(Ordering::Relaxed));
             let ff_pwm = if target > 0.0 && matches!(st.control, HeaterControl::Pid(_)) {
                 st.flow_ff.compute_pwm_boost_with_fan(
@@ -4939,11 +4960,18 @@ impl Heater {
                         st.thermal_tracker.high_flow_count += 1;
                     }
 
-                    // Gentle online gain adaptation when PWM is unsaturated and error is within +-6 C
-                    let unsaturated =
-                        desired_pwm > 0.02 && desired_pwm < (self.max_power - 0.02).max(0.10);
-                    if st.flow_ff.adaptive && unsaturated && time_diff > 0.0 && err_c.abs() <= 6.0 {
-                        let under_temp = -err_c;
+                    // Direction-aware online gain adaptation:
+                    // - Freeze during large transients (`|err_c| > 2.5 C`).
+                    // - Only adapt UPWARD when below upper PWM saturation.
+                    // - Always allow DOWNWARD adaptation on overshoot (even at `desired_pwm <= 0.02`)
+                    //   so overshoot cycles unwind the gains instead of ratcheting upward.
+                    let under_temp = -err_c;
+                    let can_adapt = if under_temp > 0.0 {
+                        desired_pwm < (self.max_power - 0.02).max(0.10)
+                    } else {
+                        true
+                    };
+                    if st.flow_ff.adaptive && can_adapt && time_diff > 0.0 && err_c.abs() <= 2.5 {
                         let base_fg = st.thermal_tracker.base_flow_gain;
                         if base_fg > 0.0 && cur_q >= 4.0 {
                             let dq_weight = (cur_q / 25.0).clamp(0.15, 1.0);
@@ -4957,7 +4985,7 @@ impl Heater {
                             let next_fan = st.flow_ff.fan_gain_pwm
                                 + 0.00015 * time_diff * under_temp * fan_spd;
                             st.flow_ff.fan_gain_pwm =
-                                next_fan.clamp(0.40 * base_fan, (1.80 * base_fan).max(0.08));
+                                next_fan.clamp(0.50 * base_fan, 1.40 * base_fan);
                         }
                     }
                 }
@@ -5429,8 +5457,14 @@ mod tests {
         // At 280 C (dt = 255 K) -> scaled by 255/195 = 1.3077x -> ~0.2125 PWM boost
         let boost_280 = ff_cfg.compute_pwm_boost(25.0, 280.0, 280.0, 1.0);
         assert!(boost_280 > boost_220 * 1.25);
-        // Overshoot guard: +2.1 C above target -> 0.0 boost!
-        assert_eq!(ff_cfg.compute_pwm_boost(25.0, 222.1, 220.0, 1.0), 0.0);
+        // Overshoot guard: flow boost tapers 1.0 -> 0.0 across +1.0..+4.0 C above target.
+        let boost_mid = ff_cfg.compute_pwm_boost(25.0, 222.5, 220.0, 1.0);
+        assert!(boost_mid > 0.0 && boost_mid < boost_220, "boost_mid={boost_mid}");
+        assert_eq!(ff_cfg.compute_pwm_boost(25.0, 224.1, 220.0, 1.0), 0.0);
+        // Steady-state part-fan FF remains flat across +2.5 C (no limit-cycle cliff), tapers by +6.5 C.
+        let fan_flat = ff_cfg.compute_pwm_boost_with_fan(0.0, 1.0, 222.5, 220.0, 1.0);
+        assert!((fan_flat - 0.045).abs() < 1.0e-6, "fan_flat={fan_flat}");
+        assert_eq!(ff_cfg.compute_pwm_boost_with_fan(0.0, 1.0, 226.6, 220.0, 1.0), 0.0);
 
         let mut pid_ff = ControlPid::new(1.0, 1.0, 14.296, 1.271, 40.206, 280.0, None);
         // Exact setpoint (error = 0, deriv = 0 after smooth_time=1.0s): pure PID outputs 0.0, with feedforward outputs 0.1625!
@@ -5638,5 +5672,142 @@ mod tests {
         fs.note_filament_present(false);
         assert!(fs.runout_triggered.load(Ordering::Acquire));
         assert!(fs.swap_detected.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn closed_loop_hotend_ff_no_limit_cycle_no_ratchet_and_stale_flow_expiry() {
+        // 1. Stale volumetric-flow telemetry expires after 0.6 s while fan speed stays latched.
+        let ff_cfg = HeaterFlowFeedforwardConfig::for_k2_extruder_default();
+        let h_stale = Heater::new(
+            "extruder",
+            "T0",
+            0.0,
+            350.0,
+            170.0,
+            1.0,
+            1.0,
+            0.1,
+            None,
+            Box::new(
+                LinearAdcTemperature::from_adc_points(vec![(0.0, 0.0), (1.0, 350.0)]).unwrap(),
+            ),
+            HeaterControl::Pid(ControlPid::new(1.0, 1.0, 21.547, 1.866, 62.217, 280.0, None)),
+            None,
+        );
+        h_stale.set_flow_feedforward_config(ff_cfg);
+        h_stale.set_temp(250.0).unwrap();
+        h_stale.set_thermal_load_telemetry(14.0, 14.0, 0.80);
+        let _ = h_stale.handle_temperature_sample(1.0, 250.0).unwrap();
+        let (_, _, ff_fresh) = h_stale.volumetric_flow_telemetry();
+        let dt_scale = (250.0 - AMBIENT_TEMP) / 195.0;
+        let expected_fresh = (0.0065 * 14.0 + 0.045 * 0.80) * dt_scale;
+        assert!(
+            (ff_fresh - expected_fresh).abs() < 1.0e-5,
+            "fresh ff={ff_fresh:.5} vs {expected_fresh:.5}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(650));
+        let _ = h_stale.handle_temperature_sample(1.65, 250.0).unwrap();
+        let (_, _, ff_expired) = h_stale.volumetric_flow_telemetry();
+        let expected_fan_only = (0.045 * 0.80) * dt_scale;
+        assert!(
+            (ff_expired - expected_fan_only).abs() < 1.0e-5,
+            "stale pred_q should expire to fan-only ff={expected_fan_only:.5}, got {ff_expired:.5}"
+        );
+
+        // 2. Overshoot at desired_pwm == 0.0 unwinds adapted gains instead of ratcheting upward.
+        let h_ratchet = Heater::new(
+            "extruder",
+            "T0",
+            0.0,
+            350.0,
+            170.0,
+            1.0,
+            1.0,
+            0.1,
+            None,
+            Box::new(
+                LinearAdcTemperature::from_adc_points(vec![(0.0, 0.0), (1.0, 350.0)]).unwrap(),
+            ),
+            HeaterControl::Pid(ControlPid::new(1.0, 1.0, 21.547, 1.866, 62.217, 280.0, None)),
+            None,
+        );
+        h_ratchet.set_flow_feedforward_config(ff_cfg);
+        h_ratchet.set_temp(250.0).unwrap();
+        h_ratchet.set_thermal_load_telemetry(10.0, 10.0, 0.80);
+        let _ = h_ratchet.handle_temperature_sample(1.0, 250.0).unwrap();
+        for i in 1..=30 {
+            let _ = h_ratchet
+                .handle_temperature_sample(1.0 + i as f64 * 0.1, 248.5)
+                .unwrap();
+        }
+        let after_under = h_ratchet.thermal_model_snapshot().active_fan_gain;
+        assert!(after_under > ff_cfg.fan_gain_pwm);
+        for i in 31..=70 {
+            let _ = h_ratchet
+                .handle_temperature_sample(1.0 + i as f64 * 0.1, 252.0)
+                .unwrap();
+        }
+        let after_over = h_ratchet.thermal_model_snapshot().active_fan_gain;
+        assert!(
+            after_over < after_under,
+            "overshoot (desired_pwm ~ 0) must unwind K_fan: before={after_under:.5} after={after_over:.5}"
+        );
+
+        // 3. Closed-loop 2nd-order hotend thermal plant at 250 C with K2 Plus PID gains,
+        //    80% part fan, and 0 <-> 14 mm^3/s flow steps: no sustained limit cycle, K_fan bounded.
+        let h_sim = Heater::new(
+            "extruder",
+            "T0",
+            0.0,
+            350.0,
+            170.0,
+            1.0,
+            1.0,
+            0.1,
+            None,
+            Box::new(
+                LinearAdcTemperature::from_adc_points(vec![(0.0, 0.0), (1.0, 350.0)]).unwrap(),
+            ),
+            HeaterControl::Pid(ControlPid::new(1.0, 1.0, 21.547, 1.866, 62.217, 280.0, None)),
+            None,
+        );
+        h_sim.set_flow_feedforward_config(ff_cfg);
+        h_sim.set_temp(250.0).unwrap();
+        // 2-state plant: heater core temperature `t_core` -> nozzle sensor `t_noz` (thermal lag).
+        let mut t_core = 250.0_f64;
+        let mut t_noz = 250.0_f64;
+        let dt = 0.1_f64;
+        let mut t = 1.0_f64;
+        let mut pwm = 0.30_f64;
+        for step in 0..1600 {
+            let flow = if (200..400).contains(&step) || (600..800).contains(&step) {
+                14.0
+            } else {
+                0.0
+            };
+            let fan = 0.80_f64;
+            h_sim.set_thermal_load_telemetry(flow, flow, fan);
+            // Heat loss: ambient conduction + fan convection + polymer melt load
+            let p_heat = pwm * 65.0; // W
+            let p_loss = 0.068 * (t_core - AMBIENT_TEMP)
+                + 2.8 * fan * ((t_core - AMBIENT_TEMP) / 195.0)
+                + 0.48 * flow * ((t_core - AMBIENT_TEMP) / 195.0);
+            t_core += ((p_heat - p_loss) / 14.0) * dt;
+            // First-order thermistor lag (tau = 2.0 s)
+            t_noz += ((t_core - t_noz) / 2.0) * dt;
+            let _ = h_sim.handle_temperature_sample(t, t_noz).unwrap();
+            pwm = h_sim.last_pwm();
+            t += dt;
+        }
+        let sim_snap = h_sim.thermal_model_snapshot();
+        assert!(
+            sim_snap.active_fan_gain <= ff_cfg.fan_gain_pwm * 1.40 + 1.0e-9,
+            "K_fan exceeded 1.40x bound: {}",
+            sim_snap.active_fan_gain
+        );
+        assert!(
+            (t_noz - 250.0).abs() <= 0.5,
+            "expected hotend to settle within +-0.5 C of 250.0 C, ended at {t_noz:.3} C (snap={sim_snap:?})"
+        );
     }
 }
