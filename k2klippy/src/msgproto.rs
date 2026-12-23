@@ -237,7 +237,9 @@ impl BaseParamType {
 
     #[inline]
     pub fn is_signed(self) -> bool {
-        matches!(self, Self::Int32 | Self::Int16)
+        // Klipper `%c` (`PT_byte`) carries both `0..=255` (encoded positive in VLQ) and
+        // signed negative values such as `pull_up=-1` (`~pin` pulldown).
+        matches!(self, Self::Int32 | Self::Int16 | Self::Byte)
     }
 
     #[inline]

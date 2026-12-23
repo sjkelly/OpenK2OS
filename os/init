@@ -384,6 +384,10 @@ if [ -f /tmp/k2splash-status ]; then
 fi
 rm -rf /run/service/*
 cp -a /etc/s6/services/. /run/service/
+# Background once-per-OS-build open-source MCU firmware self-healer (no-op once stamped)
+if [ -x /usr/libexec/k2-fleet-autoheal ]; then
+    /usr/libexec/k2-fleet-autoheal </dev/null >/dev/null 2>&1 &
+fi
 # Ensure s6-svscan runs with clean stdio on the active console
 log "Handing PID 1 to s6-svscan (/run/service)"
 exec /bin/s6-svscan /run/service

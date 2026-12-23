@@ -30,7 +30,7 @@ pub const BAUD_CODE_1250000: u8 = 0x02;
 pub const STATUS_OK: u8 = 0x00;
 pub const STATUS_CRC_ERR: u8 = 0x02;
 
-pub const FW_TAG: [u8; 12] = *b"k2r0_010_003";
+pub const FW_TAG: [u8; 12] = *b"k2r0_010_004";
 pub const MAX_FRAME_BYTES: usize = 80;
 pub const SPOOL_RECORD_LEN: usize = 40;
 pub const VERSION_REPLY_LEN: usize = 27;

@@ -91,38 +91,51 @@ pub struct PinState {
 pub struct ThermalZoneSpec {
     pub heater_pin: u8,
     pub therm_pin: u8,
-    /// Maximum sustained high-duty (`>= 85%`) milliseconds allowed without an NTC ADC drop.
+    /// ADC count dividing the cold warm-up regime (`adc > cold_threshold_lsb`) from the hot
+    /// steady-state regime (`adc <= cold_threshold_lsb`). Set `high_duty_timeout_ms = 0` to
+    /// disable cold no-rise checks (e.g. self-limiting watermark PTC chamber heater).
+    pub cold_threshold_lsb: u16,
+    /// Maximum sustained high-duty (`>= 85.7%`) ms allowed in the cold regime without an NTC drop.
     pub high_duty_timeout_ms: u32,
     /// Minimum 12-bit averaged NTC ADC drop (`LSB`, NTC drops as temp rises) proving real heating.
     pub min_drop_lsb: u16,
-    /// Below this 12-bit ADC count (near high-temp NTC saturation), disable slope check so
-    /// high-temperature steady-state never false-trips (`min_value`/`max_value` + step-jump remain active).
-    pub hot_saturation_lsb: u16,
+    /// In the hot working regime (`adc <= cold_threshold_lsb`), holding flat at `100%` duty under
+    /// heavy print load is allowed; trip if NTC ADC *rises* (cooling while blasting `>= 85.7%`
+    /// duty — detached thermistor / failed cartridge) by `>= hot_fall_lsb` for `hot_fall_timeout_ms`.
+    /// Set `0` to disable hot-fall checks on open-door-sensitive PTC air heaters.
+    pub hot_fall_lsb: u16,
+    pub hot_fall_timeout_ms: u32,
 }
 
 pub const MAIN_THERMAL_ZONES: &[ThermalZoneSpec] = &[
     ThermalZoneSpec {
         heater_pin: PC8,  // Bed heater (AC SSR)
-        therm_pin: PC4,   // Bed NTC thermistor (EPCOS 100K)
+        therm_pin: PC4,   // Bed NTC thermistor (EPCOS 100K: 65 C ~ 3315 LSB, 110 C ~ 2052 LSB)
+        cold_threshold_lsb: 3300,
         high_duty_timeout_ms: 120_000,
         min_drop_lsb: 6,
-        hot_saturation_lsb: 400,
+        hot_fall_lsb: 250, // ~9 C cooling while blasting >= 85.7% AC bed
+        hot_fall_timeout_ms: 30_000,
     },
     ThermalZoneSpec {
-        heater_pin: PC12, // Chamber PTC heater
-        therm_pin: PC5,   // Chamber NTC thermistor (EPCOS 100K)
-        high_duty_timeout_ms: 600_000,
-        min_drop_lsb: 4,
-        hot_saturation_lsb: 1500,
+        heater_pin: PC12, // Chamber PTC heater (self-limiting watermark control)
+        therm_pin: PC5,   // Chamber NTC thermistor (EPCOS 100K: 60 C ~ 3428 LSB)
+        cold_threshold_lsb: 0,
+        high_duty_timeout_ms: 0, // Unmonitored + broken-wire step jump remain strictly enforced
+        min_drop_lsb: 0,
+        hot_fall_lsb: 0,
+        hot_fall_timeout_ms: 0,
     },
 ];
 
 pub const NOZZLE_THERMAL_ZONES: &[ThermalZoneSpec] = &[ThermalZoneSpec {
     heater_pin: PB8, // Hotend ceramic heater
-    therm_pin: PA0,  // Hotend NTC thermistor (k2_nozzle_thermistor)
+    therm_pin: PA0,  // Hotend NTC (k2_nozzle_thermistor: 160 C ~ 1490 LSB, 250 C ~ 341 LSB)
+    cold_threshold_lsb: 1500,
     high_duty_timeout_ms: 25_000,
     min_drop_lsb: 8,
-    hot_saturation_lsb: 220,
+    hot_fall_lsb: 120, // ~10..20 C drop while blasting >= 85.7% ceramic hotend
+    hot_fall_timeout_ms: 15_000,
 }];
 
 /// Stock `mcu0_140` `INITIAL_PINS = "!PB1,!PB2,!PB3,!PB4,!PA0,PB0,PA12,!PC8,!PC12"`.

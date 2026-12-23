@@ -264,8 +264,8 @@
               runHook preInstall
               mkdir -p "$out/share/k2mcu"
               for spec in \
-                "k2mcu_main_gd32f303xe:k2mcu-main-gd32f303xe.bin:mcu0:k2mc_001_001" \
-                "k2mcu_noz_gd32f303xb:k2mcu-noz-gd32f303xb.bin:noz0:k2nz_001_001"; do
+                "k2mcu_main_gd32f303xe:k2mcu-main-gd32f303xe.bin:mcu0:k2mc_001_002" \
+                "k2mcu_noz_gd32f303xb:k2mcu-noz-gd32f303xb.bin:noz0:k2nz_001_002"; do
                 IFS=":" read -r bin_name out_bin target tag <<< "$spec"
                 elf_src="target/thumbv7em-none-eabi/release/$bin_name"
                 elf_dst="$out/share/k2mcu/''${bin_name}.elf"
@@ -403,8 +403,8 @@
 
               install -Dm644 "$elf_src" "$elf_dst"
               llvm-objcopy -O binary "$elf_src" "$raw_bin"
-              python3 ${./tools/rfid/k2rfid_image.py} stamp "$raw_bin" "$stamped_bin" --tag k2r0_010_003
-              python3 ${./nix/verify-gd32e230-fw.py} "$elf_dst" "$stamped_bin" k2r0_010_003
+              python3 ${./tools/rfid/k2rfid_image.py} stamp "$raw_bin" "$stamped_bin" --tag k2r0_010_004
+              python3 ${./nix/verify-gd32e230-fw.py} "$elf_dst" "$stamped_bin" k2r0_010_004
               python3 ${./tools/rfid/k2rfid_image.py} inspect "$stamped_bin" --require-stamped --json > "$out/share/k2rfid/k2rfid-gd32e230.manifest.json"
               runHook postInstall
             '';
@@ -661,6 +661,7 @@
               ${./os/bin/get_sn_mac.sh} \
               ${./os/bin/k2-flash-mcu} \
               ${./os/bin/k2-flash-fleet} \
+              ${./os/bin/k2-fleet-autoheal} \
               ${./os/bin/k2-power} \
               ${./os/bin/k2-usb-mount} \
               ${./os/bin/k2-v4l-hotplug} \

@@ -313,6 +313,7 @@ pkgs.stdenvNoCC.mkDerivation {
     install -Dm755 "${osDir}/bin/get_sn_mac.sh" "$ROOT/usr/bin/get_sn_mac.sh"
     install -Dm755 "${osDir}/bin/k2-flash-mcu" "$ROOT/usr/bin/k2-flash-mcu"
     install -Dm755 "${osDir}/bin/k2-flash-fleet" "$ROOT/usr/bin/k2-flash-fleet"
+    install -Dm755 "${osDir}/bin/k2-fleet-autoheal" "$ROOT/usr/libexec/k2-fleet-autoheal"
 
     # Default Moonraker config
     install -Dm644 "${osDir}/etc/moonraker.conf" "$ROOT/etc/moonraker.conf"

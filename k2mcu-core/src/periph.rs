@@ -1047,8 +1047,12 @@ impl PulseCounter {
 pub struct ButtonsGroup {
     pub active: bool,
     pub oid: u8,
+    pub group_idx: u8,
     pub count: usize,
     pub pins: [u8; MAX_BUTTONS_PER_GROUP],
+    pub exti_mask: u8,
+    pub hw_exti_all: bool,
+    pub query_active: bool,
     pub timer_active: bool,
     pub waketime: u32,
     pub rest_ticks: u32,
@@ -1067,8 +1071,12 @@ impl ButtonsGroup {
         Self {
             active: false,
             oid: 0,
+            group_idx: 0,
             count: 0,
             pins: [0; MAX_BUTTONS_PER_GROUP],
+            exti_mask: 0,
+            hw_exti_all: false,
+            query_active: false,
             timer_active: false,
             waketime: 0,
             rest_ticks: 0,
@@ -1083,13 +1091,14 @@ impl ButtonsGroup {
         }
     }
 
-    pub fn configure(&mut self, oid: u8, button_count: u8) -> Result<(), ShutdownReason> {
+    pub fn configure(&mut self, oid: u8, button_count: u8, group_idx: u8) -> Result<(), ShutdownReason> {
         if button_count as usize > MAX_BUTTONS_PER_GROUP {
             return Err(ShutdownReason::MaxOf8Buttons);
         }
         *self = Self::empty();
         self.active = true;
         self.oid = oid;
+        self.group_idx = group_idx;
         self.count = button_count as usize;
         Ok(())
     }
@@ -1107,6 +1116,9 @@ impl ButtonsGroup {
         }
         hw.gpio_config_input(pin, pull_up);
         self.pins[idx] = pin;
+        if hw.exti_attach_button(pin, self.group_idx) {
+            self.exti_mask |= 1 << idx;
+        }
         Ok(())
     }
 
@@ -1128,7 +1140,16 @@ impl ButtonsGroup {
         // pin level so `buttons_state` reports raw pin bits and immediately detects active-at-boot pins.
         self.last_bits = invert;
         self.waketime = clock;
-        self.timer_active = rest_ticks != 0;
+        self.query_active = rest_ticks != 0;
+        let full_mask = if self.count >= 8 {
+            0xFF
+        } else {
+            ((1u16 << self.count) - 1) as u8
+        };
+        self.hw_exti_all = self.query_active && self.count > 0 && self.exti_mask == full_mask;
+        // Schedule one initial sample at `clock` (active-at-boot check); if `hw_exti_all` is true
+        // and no unacked events remain, the timer parks itself at 0 Hz until a hardware EXTI fires!
+        self.timer_active = self.query_active;
         Ok(())
     }
 
@@ -1140,8 +1161,41 @@ impl ButtonsGroup {
             self.ack_count = self.ack_count.wrapping_add(n as u8);
             if self.unacked_len == 0 {
                 self.retransmit_timer = 0;
+                if self.hw_exti_all {
+                    self.timer_active = false;
+                }
             }
         }
+    }
+
+    /// Sample all pins in this group on either a hardware `EXTI` edge (zero polling!) or timer tick.
+    /// Returns `Some(waketime)` when `hw_exti_all` needs its retransmit timer armed.
+    pub fn on_exti_event<H: McuHardware>(&mut self, hw: &mut H) -> Option<u32> {
+        if !self.query_active {
+            return None;
+        }
+        let mut bits = 0u8;
+        for i in 0..self.count {
+            if hw.gpio_read_input(self.pins[i]) {
+                bits |= 1 << i;
+            }
+        }
+        if bits != self.last_bits {
+            self.last_bits = bits;
+            if self.unacked_len < self.unacked.len() {
+                self.unacked[self.unacked_len] = bits;
+                self.unacked_len += 1;
+            }
+            self.retransmit_timer = self.retransmit_count;
+            self.pending_send = true;
+            if self.hw_exti_all && self.retransmit_count > 0 && !self.timer_active {
+                let wt = hw.clock_ticks().wrapping_add(self.rest_ticks);
+                self.waketime = wt;
+                self.timer_active = true;
+                return Some(wt);
+            }
+        }
+        None
     }
 
     pub fn on_timer<H: McuHardware>(&mut self, hw: &mut H) {
@@ -1170,6 +1224,9 @@ impl ButtonsGroup {
             } else {
                 self.retransmit_timer -= 1;
             }
+        } else if self.hw_exti_all && self.unacked_len == 0 {
+            // All pins are EXTI-accelerated and no retransmits are pending -> park polling timer!
+            self.timer_active = false;
         }
     }
 }
@@ -1199,6 +1256,9 @@ struct ThermalGuardZone {
     high_duty_active: bool,
     window_start_adc: u16,
     high_duty_ms: u32,
+    hot_guard_active: bool,
+    hot_min_adc: u16,
+    hot_fall_ms: u32,
 }
 
 impl ThermalGuardZone {
@@ -1214,6 +1274,9 @@ impl ThermalGuardZone {
             high_duty_active: false,
             window_start_adc: 0,
             high_duty_ms: 0,
+            hot_guard_active: false,
+            hot_min_adc: 0,
+            hot_fall_ms: 0,
         }
     }
 }
@@ -1304,12 +1367,20 @@ impl McuThermalGuard {
                 z.prev_adc = med;
             }
             if z.high_duty_active {
-                if z.prev_adc <= spec.hot_saturation_lsb {
+                if z.prev_adc <= spec.cold_threshold_lsb {
                     z.high_duty_active = false;
                     z.high_duty_ms = 0;
                 } else if z.prev_adc <= z.window_start_adc.saturating_sub(spec.min_drop_lsb) {
                     z.window_start_adc = z.prev_adc;
                     z.high_duty_ms = 0;
+                }
+            }
+            if z.hot_guard_active {
+                if z.prev_adc < z.hot_min_adc {
+                    z.hot_min_adc = z.prev_adc;
+                    z.hot_fall_ms = 0;
+                } else if z.prev_adc < z.hot_min_adc.saturating_add(spec.hot_fall_lsb) {
+                    z.hot_fall_ms = 0;
                 }
             }
         }
@@ -1388,7 +1459,18 @@ impl McuThermalGuard {
                 z.unmonitored_ms = 0;
             }
 
-            if high_duty && z.has_sample && z.prev_adc > spec.hot_saturation_lsb {
+            // Two-regime high-duty thermal runaway protection:
+            //   1. Cold regime (`adc > cold_threshold_lsb`): sustained >= 85.7% duty must drop ADC.
+            //   2. Hot steady-state regime (`adc <= cold_threshold_lsb`): holding flat at 100% duty
+            //      under heavy print flow/cold-room load is allowed; trip if temperature *falls*
+            //      (ADC rises by `hot_fall_lsb` for `hot_fall_timeout_ms` — detached thermistor!).
+            if high_duty
+                && z.has_sample
+                && spec.high_duty_timeout_ms > 0
+                && z.prev_adc > spec.cold_threshold_lsb
+            {
+                z.hot_guard_active = false;
+                z.hot_fall_ms = 0;
                 if !z.high_duty_active {
                     z.high_duty_active = true;
                     z.window_start_adc = z.prev_adc;
@@ -1399,9 +1481,31 @@ impl McuThermalGuard {
                         return Err(ShutdownReason::AdcOutOfRange);
                     }
                 }
+            } else if high_duty
+                && z.has_sample
+                && spec.hot_fall_lsb > 0
+                && spec.hot_fall_timeout_ms > 0
+                && z.prev_adc <= spec.cold_threshold_lsb
+            {
+                z.high_duty_active = false;
+                z.high_duty_ms = 0;
+                if !z.hot_guard_active {
+                    z.hot_guard_active = true;
+                    z.hot_min_adc = z.prev_adc;
+                    z.hot_fall_ms = 0;
+                } else if z.prev_adc >= z.hot_min_adc.saturating_add(spec.hot_fall_lsb) {
+                    z.hot_fall_ms = z.hot_fall_ms.saturating_add(dt_ms);
+                    if z.hot_fall_ms >= spec.hot_fall_timeout_ms {
+                        return Err(ShutdownReason::AdcOutOfRange);
+                    }
+                } else {
+                    z.hot_fall_ms = 0;
+                }
             } else {
                 z.high_duty_active = false;
                 z.high_duty_ms = 0;
+                z.hot_guard_active = false;
+                z.hot_fall_ms = 0;
             }
         }
         Ok(())

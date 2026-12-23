@@ -21,8 +21,10 @@ static mut RX_LAST_MS: u32 = 0;
 /// `10.0 s` (`10,000 ms`) bus-silence deadman auto-revert to `230,400 bps`.
 const BAUD_DEADMAN_MS: u32 = 10_000;
 
-/// Monotonic `1.000 ms` counter incremented by `TIMER5_IRQ`.
+/// Monotonic millisecond counter incremented by `TIMER5_IRQ` (`1 ms` active, `10 ms` idle WFI).
 static mut MILLIS: u32 = 0;
+/// Active `TIMER5` increment step (`0` or `1` => `1 ms` `CAR=999`; `10` => `10 ms` `CAR=9999`, 10x fewer WFI wakeups).
+static mut TIMER5_STEP_MS: u8 = 0;
 
 /// Cached PA6 (`not_pin` -> `mcu:PA5`) output state.
 static mut PA6_STATE: u8 = 0;
@@ -148,10 +150,30 @@ pub unsafe fn notify_pin_is_high() -> bool {
 }
 
 #[inline(always)]
+unsafe fn timer5_set_step_ms(step_ms: u8) {
+    let want = if step_ms >= 10 { 10u8 } else { 1u8 };
+    let cur = core::ptr::read_volatile(core::ptr::addr_of!(TIMER5_STEP_MS));
+    if (cur == 0 && want == 1) || cur == want {
+        return;
+    }
+    wr32(TIMER5_CTL0, 0);
+    wr32(TIMER5_DMAINTEN, 0);
+    wr32(TIMER5_CAR, if want >= 10 { 9999 } else { 999 });
+    wr32(TIMER5_CNT, 0);
+    wr32(TIMER5_SWEVG, 1);
+    wr32(TIMER5_INTF, 0);
+    core::ptr::write_volatile(core::ptr::addr_of_mut!(TIMER5_STEP_MS), want);
+    wr32(TIMER5_DMAINTEN, 1);
+    wr32(TIMER5_CTL0, 1);
+}
+
+#[inline(always)]
 pub unsafe fn timer5_irq_handler() {
     wr32(TIMER5_INTF, 0);
+    let step = core::ptr::read_volatile(core::ptr::addr_of!(TIMER5_STEP_MS));
+    let inc = if step >= 10 { 10u32 } else { 1u32 };
     let ms = core::ptr::read_volatile(core::ptr::addr_of!(MILLIS));
-    core::ptr::write_volatile(core::ptr::addr_of_mut!(MILLIS), ms.wrapping_add(1));
+    core::ptr::write_volatile(core::ptr::addr_of_mut!(MILLIS), ms.wrapping_add(inc));
 }
 
 /// `USART0` ISR (`vec[43]`): wakes Cortex-M23 `WFI` on `IDLEF` frame completion and clears
@@ -504,6 +526,12 @@ impl Fm175xxBus for Gd32E230RfidIo {
     }
 
     fn delay_ms(&mut self, ms: u32) {
+        let low_rate = ms >= 20;
+        if low_rate {
+            // Relax TIMER5 from 1 kHz to 100 Hz (10 ms) during idle WFI sleeps: 10x fewer core
+            // wakeups while USART0 IDLEIE still wakes Cortex-M23 in <10 us on any RS-485 frame!
+            unsafe { timer5_set_step_ms(10) };
+        }
         let start = unsafe { millis() };
         loop {
             unsafe { feed_fwdgt() };
@@ -512,13 +540,16 @@ impl Fm175xxBus for Gd32E230RfidIo {
                 break;
             }
             // Cortex-M23 Sleep (`SLEEPDEEP=0`, `WFI`) stops only the CPU core clock while AHB,
-            // SRAM, `DMA_CH2`, `USART0` (`IDLEIE`), and `TIMER5` (`1 ms`) stay continuously active!
+            // SRAM, `DMA_CH2`, `USART0` (`IDLEIE`), and `TIMER5` stay continuously active!
             #[cfg(all(target_arch = "arm", target_os = "none"))]
             unsafe {
                 if rx_ring_is_empty() {
                     core::arch::asm!("wfi", options(nomem, nostack));
                 }
             }
+        }
+        if low_rate {
+            unsafe { timer5_set_step_ms(1) };
         }
     }
 }

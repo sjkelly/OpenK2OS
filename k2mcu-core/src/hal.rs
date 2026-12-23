@@ -141,6 +141,17 @@ pub trait McuHardware {
         None
     }
 
+    /// Attach a hardware both-edge `EXTI` line to `ButtonsGroup` slot `group_idx`.
+    /// Returns `true` when accelerated in hardware (eliminates `500 Hz` idle button polling!).
+    fn exti_attach_button(&mut self, _pin: u8, _group_idx: u8) -> bool {
+        false
+    }
+
+    /// Take and clear a pending hardware `EXTI` edge event for `ButtonsGroup` `group_idx`.
+    fn exti_take_button_dirty(&mut self, _group_idx: u8) -> bool {
+        false
+    }
+
     /// Cycle host `USART2` between primary (`625,000` bps) and legacy (`230,400` bps) baud rates
     /// prior to locking onto the first valid CRC-16 Klipper frame.
     fn serial_cycle_baud(&mut self) {}

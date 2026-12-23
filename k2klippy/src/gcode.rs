@@ -1033,6 +1033,8 @@ pub struct GCodeHost {
     sys_led_trigger_path: PathBuf,
     sys_led_idle_active: bool,
     busd_monitor_idle_active: bool,
+    cold_boot_thermal_checked: bool,
+    thermal_sanity_warning: Option<String>,
 
     gcode_move: GCodeMoveState,
     print_stats: PrintStatsState,
@@ -1262,6 +1264,7 @@ pub struct FastTelemetrySnapshot {
     pub eventtime: f64,
     pub state: PrinterState,
     pub state_message: Arc<str>,
+    pub thermal_sanity_warning: Option<Arc<str>>,
     pub gcode_move: GCodeMoveFastSnap,
     pub toolhead: ToolheadFastSnap,
     pub pause_resume_is_paused: bool,
@@ -1287,6 +1290,7 @@ impl Default for FastTelemetrySnapshot {
             eventtime: 0.0,
             state: PrinterState::Startup,
             state_message: Arc::from("Printer is initializing"),
+            thermal_sanity_warning: None,
             gcode_move: GCodeMoveFastSnap::default(),
             toolhead: ToolheadFastSnap::default(),
             pause_resume_is_paused: false,
@@ -1463,6 +1467,7 @@ impl HostTelemetryBridge {
                     "state": fast.state.as_str(),
                     "state_message": &*fast.state_message,
                     "can_force_stop_homing": true,
+                    "thermal_sanity_warning": fast.thermal_sanity_warning.as_deref(),
                 }));
             }
             "system_stats" => {
@@ -1664,9 +1669,12 @@ impl HostTelemetryBridge {
                 }));
             }
             if let Some(f) = hw.fans.get(object_name) {
-                let mut map = JsonMap::with_capacity(4);
+                let mut map = JsonMap::with_capacity(5);
                 map.insert("speed".to_string(), json!(f.speed()));
                 map.insert("rpm".to_string(), json!(f.rpm()));
+                if f.tachometer.is_some() {
+                    map.insert("rpm_mode".to_string(), json!(f.rpm_mode()));
+                }
                 if let Some(trpm) = f.target_rpm() {
                     map.insert("target_rpm".to_string(), json!(trpm));
                     map.insert("rpm_stalled".to_string(), json!(f.rpm_stalled()));
@@ -1922,6 +1930,8 @@ impl GCodeHost {
             sys_led_trigger_path: PathBuf::from("/sys/class/leds/sys-led/trigger"),
             sys_led_idle_active: false,
             busd_monitor_idle_active: false,
+            cold_boot_thermal_checked: false,
+            thermal_sanity_warning: None,
             gcode_move: gm,
             print_stats: PrintStatsState::default(),
             sdcard,
@@ -2345,6 +2355,10 @@ impl GCodeHost {
             eventtime: now,
             state: self.state,
             state_message: reuse_str(&prev.state_message, &self.state_message),
+            thermal_sanity_warning: reuse_opt_str(
+                &prev.thermal_sanity_warning,
+                self.thermal_sanity_warning.as_deref(),
+            ),
             gcode_move: GCodeMoveFastSnap {
                 speed_factor: self.gcode_move.speed_factor,
                 speed: self.gcode_move.speed,
@@ -3148,6 +3162,7 @@ impl GCodeHost {
                 "state": self.state.as_str(),
                 "state_message": self.state_message,
                 "can_force_stop_homing": true,
+                "thermal_sanity_warning": self.thermal_sanity_warning,
             })),
             "configfile" => Some(self.config.get_status()),
             "gcode_move" => Some(json!({
@@ -3873,6 +3888,20 @@ impl GCodeHost {
                 let fan = gcmd.get_str_or("FAN", "fan").to_string();
                 let rpm = gcmd.get_f64_or("RPM", 0.0)?;
                 host.exec_set_fan_rpm(&fan, rpm)
+            },
+        );
+        self.register_command(
+            "SET_FAN_RPM_MODE",
+            "Map standard M106/SET_FAN_SPEED linearly to closed-loop target RPM (ENABLE=1|0, optional MAX_RPM)",
+            |host, gcmd| {
+                let fan = gcmd.get_str_or("FAN", "fan").to_string();
+                let enable = gcmd.get_int_or("ENABLE", 1)? != 0;
+                let max_rpm = if gcmd.params.contains_key("MAX_RPM") {
+                    Some(gcmd.get_f64("MAX_RPM")?)
+                } else {
+                    None
+                };
+                host.exec_set_fan_rpm_mode(&fan, enable, max_rpm)
             },
         );
         self.register_command("SET_PIN", "Set the value of an output pin", |host, gcmd| {
@@ -6111,6 +6140,10 @@ impl GCodeHost {
                     .get_f64_or(&sec, "rpm_stall_timeout", def_rpm.stall_timeout_s)
                     .map_err(|e| e.to_string())?
                     .max(0.5),
+                rpm_mode: self
+                    .config
+                    .get_bool_or(&sec, "rpm_mode", def_rpm.rpm_mode)
+                    .map_err(|e| e.to_string())?,
             };
 
             let fan = CoolingFan::new_with_rpm_cfg(
@@ -8144,6 +8177,7 @@ impl GCodeHost {
         for w in rpm_warns {
             self.emit_output(&w);
         }
+        self.maybe_check_cold_boot_thermal_sanity();
         let eh_delay = self.tick_extrusion_health(now);
             self.refresh_telemetry_snapshot(now, false);
             return eh_delay.unwrap_or(0.25).clamp(0.055, 0.25);
@@ -8198,6 +8232,7 @@ impl GCodeHost {
         for w in rpm_warns {
             self.emit_output(&w);
         }
+        self.maybe_check_cold_boot_thermal_sanity();
         let eh_delay = self.tick_extrusion_health(now);
         // Event-driven side-spool RFID tap (`PA6 -> mcu:PA5` via `McuButtons`): zero periodic
         // RS-485 traffic until the hardware notify line actually rises on a physical spool tap!
@@ -8911,10 +8946,17 @@ impl GCodeHost {
         }
 
         if let Some(fan) = hw.fans.get(object_name) {
-            return Some(json!({
-                "speed": fan.speed(),
-                "rpm": fan.rpm(),
-            }));
+            let mut map = JsonMap::with_capacity(5);
+            map.insert("speed".to_string(), json!(fan.speed()));
+            map.insert("rpm".to_string(), json!(fan.rpm()));
+            if fan.tachometer.is_some() {
+                map.insert("rpm_mode".to_string(), json!(fan.rpm_mode()));
+            }
+            if let Some(trpm) = fan.target_rpm() {
+                map.insert("target_rpm".to_string(), json!(trpm));
+                map.insert("rpm_stalled".to_string(), json!(fan.rpm_stalled()));
+            }
+            return Some(JsonValue::Object(map));
         }
 
         if let Some(pin) = hw.output_pins.get(object_name) {
@@ -10356,8 +10398,8 @@ impl GCodeHost {
                         .map(|m| m.estimated_print_time(k2chelper::get_monotonic()) + 0.1)
                         .unwrap_or(0.1)
                 };
-                fan.set_speed(pt, clamped)
-                    .map_err(|e| GCodeError::new(e.to_string()))?;
+                fan.set_speed_or_rpm(pt, clamped)
+                    .map_err(GCodeError::new)?;
                 return Ok(());
             } else if !self.is_all_mcus_simulated()
                 && !self.fans.contains_key(fan_name)
@@ -10430,6 +10472,79 @@ impl GCodeHost {
             )),
         }
         Ok(())
+    }
+
+    fn exec_set_fan_rpm_mode(
+        &mut self,
+        fan_name: &str,
+        enable: bool,
+        max_rpm: Option<f64>,
+    ) -> Result<(), GCodeError> {
+        let Some(ref hw) = self.hw else {
+            return Err(GCodeError::new(
+                "SET_FAN_RPM_MODE requires configured fan hardware with tachometer_pin",
+            ));
+        };
+        let norm = fan_name.trim().to_ascii_lowercase();
+        let heater_key = if norm.starts_with("heater_fan ") {
+            norm.clone()
+        } else {
+            format!("heater_fan {norm}")
+        };
+        if hw.heater_fans.iter().any(|hf| hf.fan.name == heater_key) {
+            return Err(GCodeError::new(format!(
+                "Fan '{heater_key}' is thermally controlled and cannot use SET_FAN_RPM_MODE"
+            )));
+        }
+        let fan = hw
+            .fans
+            .get(&norm)
+            .or_else(|| {
+                if norm == "part" || norm == "part_fan" {
+                    hw.fans.get("fan")
+                } else {
+                    None
+                }
+            })
+            .or_else(|| hw.fans.get(&format!("fan_generic {norm}")))
+            .cloned()
+            .ok_or_else(|| GCodeError::new(format!("Unknown fan '{fan_name}'")))?;
+        let eff_max = fan.set_rpm_mode(enable, max_rpm).map_err(GCodeError::new)?;
+        self.respond_info(&format!(
+            "Fan '{}' M106 RPM mode {} (max_rpm={:.0})",
+            fan.name,
+            if enable { "ENABLED" } else { "DISABLED" },
+            eff_max
+        ));
+        Ok(())
+    }
+
+    fn maybe_check_cold_boot_thermal_sanity(&mut self) {
+        if self.cold_boot_thermal_checked || self.state != PrinterState::Ready {
+            return;
+        }
+        let Some(ref hw) = self.hw else {
+            return;
+        };
+        let mut readings: Vec<(String, f64, f64)> = Vec::new();
+        for (name, h) in &hw.heater_mgr.heaters {
+            let (temp, target) = h.get_temp();
+            if temp.is_finite() && temp > -20.0 && temp != 0.0 {
+                readings.push((name.clone(), temp, target));
+            }
+        }
+        if readings.len() < 2 {
+            return;
+        }
+        self.cold_boot_thermal_checked = true;
+        let refs: Vec<(&str, f64, f64)> = readings
+            .iter()
+            .map(|(n, t, tgt)| (n.as_str(), *t, *tgt))
+            .collect();
+        if let Some(warn) = check_cold_boot_thermal_sanity(&refs) {
+            self.emit_output(&warn);
+            self.thermal_sanity_warning = Some(warn);
+        }
     }
 
     fn exec_set_pin(&mut self, pin_name: &str, value: f64) -> Result<(), GCodeError> {
@@ -17904,6 +18019,40 @@ fn collect_gcode_files(root: &Path, cur: &Path, out: &mut Vec<(String, u64)>) {
     }
 }
 
+/// Cold-boot cross-check across all heater thermistors (`(name, temp_c, target_c)`).
+/// When every heater is idle (`target == 0.0`) and cold (`< 42.0 C`), flags a `> 15.0 C`
+/// spread so a drifted or mis-seated thermistor is caught before any heater energizes.
+pub fn check_cold_boot_thermal_sanity(readings: &[(&str, f64, f64)]) -> Option<String> {
+    if readings.len() < 2 {
+        return None;
+    }
+    if readings
+        .iter()
+        .any(|(_, t, tgt)| !t.is_finite() || *tgt > 0.0 || *t <= -20.0 || *t >= 42.0)
+    {
+        return None;
+    }
+    let mut min_s = readings[0];
+    let mut max_s = readings[0];
+    for &r in &readings[1..] {
+        if r.1 < min_s.1 {
+            min_s = r;
+        }
+        if r.1 > max_s.1 {
+            max_s = r;
+        }
+    }
+    let delta = max_s.1 - min_s.1;
+    if delta > 15.0 {
+        Some(format!(
+            "!! Cold-boot thermal sanity mismatch: {}={:.1} C vs {}={:.1} C (delta={:.1} C > 15.0 C) — verify thermistor seating before heating",
+            max_s.0, max_s.1, min_s.0, min_s.1, delta
+        ))
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -19242,5 +19391,44 @@ homing_speed: 10
         assert!(rendered.contains("shaper_freq_x = 42.5"), "{rendered}");
         assert!(rendered.contains("shaper_type_y = ei"), "{rendered}");
         assert!(rendered.contains("shaper_freq_y = 38.2"), "{rendered}");
+    }
+
+    #[test]
+    fn cold_boot_thermal_sanity_flags_drift_and_ignores_post_print_cooldown() {
+        // 1. Coherent cold ambient sensors -> no warning.
+        assert!(
+            check_cold_boot_thermal_sanity(&[
+                ("extruder", 17.2, 0.0),
+                ("heater_bed", 16.5, 0.0),
+                ("heater_generic chamber_heater", 16.8, 0.0),
+            ])
+            .is_none()
+        );
+
+        // 2. Cold boot with one thermistor drifted/mis-seated by +21.7 C (> 15 C) -> warning!
+        let warn = check_cold_boot_thermal_sanity(&[
+            ("extruder", 38.2, 0.0),
+            ("heater_bed", 16.5, 0.0),
+            ("heater_generic chamber_heater", 16.8, 0.0),
+        ])
+        .expect("drifted cold thermistor must produce thermal sanity warning");
+        assert!(warn.contains("extruder=38.2"), "{warn}");
+        assert!(warn.contains("heater_bed=16.5"), "{warn}");
+
+        // 3. Post-print cooldown (hotend still 120 C > 42 C) or active target -> NO false warning!
+        assert!(
+            check_cold_boot_thermal_sanity(&[
+                ("extruder", 120.0, 0.0),
+                ("heater_bed", 25.0, 0.0),
+            ])
+            .is_none()
+        );
+        assert!(
+            check_cold_boot_thermal_sanity(&[
+                ("extruder", 38.0, 200.0),
+                ("heater_bed", 16.5, 0.0),
+            ])
+            .is_none()
+        );
     }
 }

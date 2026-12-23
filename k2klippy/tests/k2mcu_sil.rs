@@ -1150,8 +1150,8 @@ fn k2klippy_mcu_version_exposure_pause_resume_and_dense_arcs_sil() {
     // 1. Verify Moonraker `mcu` / `mcu nozzle_mcu` status exposes real top-level `identify` version & build_versions!
     let mcu_st = host.query_object_status("mcu", 0.0).unwrap();
     let noz_st = host.query_object_status("mcu nozzle_mcu", 0.0).unwrap();
-    assert_eq!(mcu_st["mcu_version"], "k2mcu-fw-0.1.1-mcu0-gd32f303xe-k2mc_001_001");
-    assert_eq!(noz_st["mcu_version"], "k2mcu-fw-0.1.1-noz0-gd32f303xb-k2nz_001_001");
+    assert_eq!(mcu_st["mcu_version"], "k2mcu-fw-0.1.2-mcu0-gd32f303xe-k2mc_001_002");
+    assert_eq!(noz_st["mcu_version"], "k2mcu-fw-0.1.2-noz0-gd32f303xb-k2nz_001_002");
     assert_eq!(mcu_st["mcu_build_versions"], "rustc k2mcu-fw thumbv7em-none-eabi");
     assert_eq!(noz_st["mcu_build_versions"], "rustc k2mcu-fw thumbv7em-none-eabi");
 

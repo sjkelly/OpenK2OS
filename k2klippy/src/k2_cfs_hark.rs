@@ -1913,6 +1913,9 @@ pub struct K2MotorBus {
     pub motors: BTreeMap<String, bool>,
     pub extruder_addr: u8,
     pub e_reported_addr: Option<u8>,
+    pub e_fw_version: Option<String>,
+    pub e_active_baud: u32,
+    pub e_last_activity: Option<std::time::Instant>,
     pub cfs_detected: Option<bool>,
     pub cfs_found_uniid: Option<[u8; 12]>,
     pub calibration_warnings: Vec<String>,
@@ -1958,6 +1961,9 @@ impl K2MotorBus {
             motors: BTreeMap::new(),
             extruder_addr,
             e_reported_addr: None,
+            e_fw_version: None,
+            e_active_baud: 230_400,
+            e_last_activity: None,
             cfs_detected: None,
             cfs_found_uniid: None,
             calibration_warnings: Vec::new(),
@@ -2072,6 +2078,20 @@ impl K2MotorBus {
         self.e_xfer_opts(transport, addr, payload, timeout_ms, true)
     }
 
+    /// Effective live `nozzle_mcu <-> 022` `USART3` baud, accounting for the mirrored `10.0 s`
+    /// bus-silence deadman in both `k2foc-fw` (`022`) and `k2mcu-core` (`TransparentBridge`).
+    pub fn effective_e_baud(&self) -> u32 {
+        if self.e_active_baud != 230_400
+            && self
+                .e_last_activity
+                .is_some_and(|t| t.elapsed() >= std::time::Duration::from_secs(10))
+        {
+            230_400
+        } else {
+            self.e_active_baud
+        }
+    }
+
     /// Transfer a single `0xF7` frame across `nozzle_mcu`'s `transparent_send` bridge, optionally
     /// skipping the `2 ms` pre-drain RPC for fast in-print single-frame telemetry/fault reads.
     fn e_xfer_opts(
@@ -2083,6 +2103,19 @@ impl K2MotorBus {
         pre_drain: bool,
     ) -> Result<(Vec<u8>, Vec<u8>), String> {
         bus_proto::validate_motor_tx_safety(addr, payload)?;
+        // Guard the `9.7 s .. 10.2 s` crystal-skew boundary around `022` / `nozzle_mcu`'s `10.0 s`
+        // silence deadman so both endpoints are guaranteed cleanly back at `230,400 bps` before TX.
+        if self.e_active_baud != 230_400 {
+            if let Some(last) = self.e_last_activity {
+                let elapsed = last.elapsed();
+                if elapsed >= std::time::Duration::from_millis(9_700) {
+                    if let Some(rem) = std::time::Duration::from_millis(10_200).checked_sub(elapsed) {
+                        std::thread::sleep(rem);
+                    }
+                    self.e_active_baud = 230_400;
+                }
+            }
+        }
         let frame = bus_proto::build_frame(addr, payload)?;
         if pre_drain {
             let _ = transport.e_transparent_send(&[], 2);
@@ -2096,6 +2129,9 @@ impl K2MotorBus {
             if let Ok(more) = transport.e_transparent_send(&[], timeout_ms) {
                 data.extend_from_slice(&more);
             }
+        }
+        if !data.is_empty() {
+            self.e_last_activity = Some(std::time::Instant::now());
         }
         Ok((frame, data))
     }
@@ -2523,6 +2559,7 @@ impl K2MotorBus {
             self.motors.insert("e".to_string(), e_ok);
             if e_ok {
                 let _ = self.read_extruder_addr(transport);
+                let _ = self.read_extruder_version(transport);
                 let r_ohm =
                     self.read_sys_param(transport, "e", 0x29, Some(ParamType::Float), 0.2)?;
                 let ke =
@@ -2574,7 +2611,7 @@ impl K2MotorBus {
         addr: u8,
     ) -> Result<bool, String> {
         let mut answered = false;
-        for _ in 0..3 {
+        for attempt in 0..3 {
             let (parsed_opt, _) =
                 self.motor_request(transport, "e", &HANDSHAKE_PAYLOAD, Some(addr), 0.2)?;
             if let Some(parsed) = parsed_opt {
@@ -2582,6 +2619,21 @@ impl K2MotorBus {
                     answered = true;
                     break;
                 }
+            }
+            if attempt == 0 {
+                // If `nozzle_mcu` just soft-reset (`FIRMWARE_RESTART` -> `USART3=230.4k`) while
+                // `022` was still inside its 10 s `1.25M`/`625k` window, switch `USART3` up via
+                // broadcast `0x0D` and immediately broadcast-demote both sides back to `230.4k`.
+                for &code in &[2u8, 1u8] {
+                    if let (Ok(up), Ok(down)) = (
+                        bus_proto::build_frame(0xFF, &[0x00, 0x0D, code, 0xA5, 0x5A]),
+                        bus_proto::build_frame(0xFF, &[0x00, 0x0D, 0x00, 0xA5, 0x5A]),
+                    ) {
+                        let _ = transport.e_transparent_send(&up, 10);
+                        let _ = transport.e_transparent_send(&down, 10);
+                    }
+                }
+                self.e_active_baud = 230_400;
             }
             host.pause(0.5);
         }
@@ -2817,18 +2869,102 @@ impl K2MotorBus {
         let out = transport.set_bus_baud(target_baud, &[], force)?;
         self.active_baud = out.baud;
         self.fast_open_source_bus = out.fast_open_source_bus;
+        // Scale `nozzle_mcu <-> 022` USART3 in lockstep when open-source `k2foc` 022 is present.
+        if transport.has_e_bridge() {
+            let _ = self.set_e_bus_baud(transport, out.baud);
+        }
         if let Some(h) = host {
             if out.baud != out.previous_baud {
                 h.respond_info(&format!(
-                    "RS-485 bus: {} -> {} bps (fast_oss={}, verified={})",
+                    "RS-485 bus: {} -> {} bps (fast_oss={}, verified={}, e_baud={})",
                     out.previous_baud,
                     out.baud,
                     out.fast_open_source_bus,
-                    out.verified_addrs.len()
+                    out.verified_addrs.len(),
+                    self.e_active_baud
                 ));
             }
         }
         Ok(out)
+    }
+
+    /// Query `022` extruder firmware version (`0x0F`) over `nozzle_mcu` `USART3` transparent bridge.
+    pub fn read_extruder_version(
+        &mut self,
+        transport: &mut dyn MotorBusTransport,
+    ) -> Result<Option<String>, String> {
+        if !transport.has_e_bridge() {
+            return Ok(None);
+        }
+        let (frame_opt, _) = self.motor_request(transport, "e", &[0x00, 0x0F], None, 0.2)?;
+        let ver = frame_opt.and_then(|f| {
+            if f.func == 0x0F && !f.payload.is_empty() {
+                let s: String = f
+                    .payload
+                    .iter()
+                    .take_while(|&&b| b != 0)
+                    .filter(|&&b| (0x21..=0x7E).contains(&b))
+                    .map(|&b| b as char)
+                    .collect();
+                if s.is_empty() { None } else { Some(s) }
+            } else {
+                None
+            }
+        });
+        if ver.is_some() {
+            self.e_fw_version = ver.clone();
+        }
+        Ok(ver)
+    }
+
+    /// Dynamically switch `nozzle_mcu <-> 022` `USART3` baud (`230,400`, `625,000`, `1,250,000`)
+    /// via unicast `0x0D <code, 0xA5, 0x5A>` (mirrored by `k2mcu-core` `TransparentBridge` with a
+    /// matching `10.0 s` deadman auto-revert to `230,400`). Refuses promotion on stock `mot*` drives.
+    pub fn set_e_bus_baud(
+        &mut self,
+        transport: &mut dyn MotorBusTransport,
+        target_baud: u32,
+    ) -> Result<u32, String> {
+        if !transport.has_e_bridge() {
+            return Ok(self.e_active_baud);
+        }
+        let baud_code = match target_baud {
+            230_400 => 0u8,
+            625_000 => 1u8,
+            1_250_000 => 2u8,
+            other => return Err(format!("unsupported extruder USART3 baud {other}")),
+        };
+        if target_baud != 230_400 {
+            if self.e_fw_version.is_none() {
+                let _ = self.read_extruder_version(transport);
+            }
+            let is_oss = self
+                .e_fw_version
+                .as_deref()
+                .is_some_and(|v| v.starts_with("k2foc"));
+            if !is_oss {
+                return Err("extruder 022 is not verified open-source k2foc (keeping 230400 bps)".to_string());
+            }
+        }
+        self.e_active_baud = self.effective_e_baud();
+        if self.e_active_baud == target_baud {
+            return Ok(self.e_active_baud);
+        }
+        let req = [0x00u8, 0x0D, baud_code, 0xA5, 0x5A];
+        let (frame_opt, _) = self.motor_request(transport, "e", &req, None, 0.15)?;
+        let acked = frame_opt.is_some_and(|f| f.func == 0x0D);
+        if !acked {
+            return Err(format!("extruder 022 did not ACK 0x0D baud switch to {target_baud}"));
+        }
+        // Verify link at the new baud via a fast 0x0F version ping (`nozzle_mcu` switched USART3
+        // right after forwarding the 0x0D reply).
+        if self.read_extruder_version(transport)?.is_some() {
+            self.e_active_baud = target_baud;
+            Ok(target_baud)
+        } else {
+            self.e_active_baud = 230_400;
+            Err(format!("extruder 022 failed post-switch 0x0F verify at {target_baud}"))
+        }
     }
 
     /// Best-effort automatic promotion to `cfg.active_baud` when all open-source nodes are awake
@@ -2838,14 +2974,16 @@ impl K2MotorBus {
         host: Option<&mut dyn HostAdapter>,
         transport: &mut dyn MotorBusTransport,
     ) {
-        if !self.motors_ready || self.cfg.active_baud == 230_400 || self.cfs_detected == Some(true)
-        {
+        if !self.motors_ready || self.cfg.active_baud == 230_400 {
             return;
         }
-        if self.active_baud == self.cfg.active_baud {
-            return;
+        if self.cfs_detected != Some(true) && self.active_baud != self.cfg.active_baud {
+            let _ = self.set_bus_baud(host, transport, self.cfg.active_baud, false);
+        } else if transport.has_e_bridge() && self.e_active_baud != self.cfg.active_baud {
+            // Even on CFS-equipped printers (where /dev/ttyS5 stays 230.4k), nozzle_mcu <-> 022
+            // is a private point-to-point USART3 link and can safely run at 1.25 Mbps!
+            let _ = self.set_e_bus_baud(transport, self.cfg.active_baud);
         }
-        let _ = self.set_bus_baud(host, transport, self.cfg.active_baud, false);
     }
 
     /// Toggle deep-idle standby monitor throttling (`fault_interval_ms=0`, `temp_interval_ms>=60000`)
@@ -2868,6 +3006,8 @@ impl K2MotorBus {
         if idle {
             if self.active_baud != self.cfg.idle_baud {
                 let _ = self.set_bus_baud(None, transport, self.cfg.idle_baud, false);
+            } else if transport.has_e_bridge() && self.e_active_baud != self.cfg.idle_baud {
+                let _ = self.set_e_bus_baud(transport, self.cfg.idle_baud);
             }
         } else {
             self.auto_promote_bus_baud(None, transport);
@@ -4727,6 +4867,8 @@ impl K2MotorBus {
             "faults": faults,
             "temps": self.temps,
             "e_reported_addr": self.e_reported_addr,
+            "e_fw_version": self.e_fw_version,
+            "e_bus_baud": self.effective_e_baud(),
             "calibration_warnings": self.calibration_warnings,
             "param_override_warnings": self.param_override_warnings,
             "stall_armed": self.stall_armed,
@@ -17941,6 +18083,8 @@ mod tests {
         trace_decimation: u8,
         trace_samples: Vec<[u8; 8]>,
         err_detail_payload: Option<Vec<u8>>,
+        fw_version: String,
+        baud: u32,
     }
 
     impl Default for SimMotorState {
@@ -17969,6 +18113,8 @@ mod tests {
                 trace_decimation: 1,
                 trace_samples: Vec::new(),
                 err_detail_payload: None,
+                fw_version: "k2foc_03_022".to_string(),
+                baud: 230_400,
             }
         }
     }
@@ -18261,6 +18407,20 @@ mod tests {
                     } else {
                         Vec::new()
                     }
+                }
+                0x0F => {
+                    let mut frame_p = vec![0x00, 0x0F];
+                    frame_p.extend_from_slice(m.fw_version.as_bytes());
+                    bus_proto::build_frame(addr, &frame_p).unwrap()
+                }
+                0x0D if payload.len() >= 5 && payload[3] == 0xA5 && payload[4] == 0x5A => {
+                    let code = payload[2];
+                    m.baud = match code {
+                        1 => 625_000,
+                        2 => 1_250_000,
+                        _ => 230_400,
+                    };
+                    bus_proto::build_frame(addr, &[0x00, 0x0D, code]).unwrap()
                 }
                 _ => Vec::new(),
             }
@@ -21516,29 +21676,43 @@ mod tests {
         bus.motors_ready = true;
         let mut host = MockHost::default();
         let mut tr = MockTransport::new();
+        bus.extruder_addr = 0x85;
 
-        // With CFS present, auto-promotion stays safely at 230,400 bps.
+        // With CFS present and stock mot* 022, BOTH /dev/ttyS5 and USART3 stay safely at 230,400 bps.
         bus.cfs_detected = Some(true);
+        tr.motors.get_mut(&0x85).unwrap().fw_version = "mot0_022_C30".to_string();
         bus.auto_promote_bus_baud(Some(&mut host), &mut tr);
         assert_eq!(bus.active_baud, 230_400);
+        assert_eq!(bus.e_active_baud, 230_400, "stock mot* 022 must NOT promote above 230.4k");
         assert!(tr.baud_history.is_empty());
 
-        // Without CFS, auto-promotion switches immediately to 1,250,000 bps.
+        // Without CFS and with open-source k2foc_03_022 on E, auto-promotion switches BOTH
+        // /dev/ttyS5 and nozzle_mcu <-> 022 USART3 to 1,250,000 bps and exposes e_fw_version!
         bus.cfs_detected = Some(false);
         tr.cfs_present = false;
+        tr.motors.get_mut(&0x85).unwrap().fw_version = "k2foc_03_022".to_string();
+        bus.e_fw_version = None;
         bus.auto_promote_bus_baud(Some(&mut host), &mut tr);
         assert_eq!(bus.active_baud, 1_250_000);
+        assert_eq!(bus.e_active_baud, 1_250_000);
+        assert_eq!(bus.e_fw_version.as_deref(), Some("k2foc_03_022"));
         assert!(bus.fast_open_source_bus);
         assert_eq!(bus.get_status()["bus_baud"], 1_250_000);
+        assert_eq!(bus.get_status()["e_bus_baud"], 1_250_000);
+        assert_eq!(bus.get_status()["e_fw_version"], "k2foc_03_022");
 
-        // Entering deep idle standby demotes back to 230,400 bps for 6 MHz HSE FOC cooling.
+        // Entering deep idle standby demotes BOTH buses back to 230,400 bps for 6 MHz HSE FOC cooling.
         assert!(bus.set_busd_monitor_idle(&mut tr, true));
         assert_eq!(bus.active_baud, 230_400);
+        assert_eq!(bus.e_active_baud, 230_400);
         assert_eq!(tr.bus_baud, 230_400);
+        assert_eq!(tr.motors[&0x85].baud, 230_400);
 
-        // Waking from idle immediately re-promotes back to 1,250,000 bps!
+        // Waking from idle immediately re-promotes BOTH buses back to 1,250,000 bps!
         assert!(bus.set_busd_monitor_idle(&mut tr, false));
         assert_eq!(bus.active_baud, 1_250_000);
+        assert_eq!(bus.e_active_baud, 1_250_000);
+        assert_eq!(tr.motors[&0x85].baud, 1_250_000);
         assert_eq!(tr.baud_history, vec![1_250_000, 230_400, 1_250_000]);
 
         // Manual MOTOR_BUS_BAUD G-code switches to 625,000 bps and updates active target.
@@ -21546,5 +21720,16 @@ mod tests {
         bus.cmd_motor_bus_baud(&mut host, &mut tr, &gcmd).unwrap();
         assert_eq!(bus.active_baud, 625_000);
         assert_eq!(bus.cfg.active_baud, 625_000);
+        assert_eq!(bus.e_active_baud, 625_000);
+
+        // Simulate > 10 s silence deadman on `nozzle_mcu <-> 022`: status honestly reports
+        // `230,400 bps` and a subsequent promotion re-engages `1,250,000 bps` cleanly!
+        bus.e_last_activity = Some(std::time::Instant::now() - std::time::Duration::from_secs(11));
+        assert_eq!(bus.effective_e_baud(), 230_400);
+        assert_eq!(bus.get_status()["e_bus_baud"], 230_400);
+        tr.motors.get_mut(&0x85).unwrap().baud = 230_400;
+        assert_eq!(bus.set_e_bus_baud(&mut tr, 1_250_000).unwrap(), 1_250_000);
+        assert_eq!(bus.effective_e_baud(), 1_250_000);
+        assert_eq!(tr.motors[&0x85].baud, 1_250_000);
     }
 }

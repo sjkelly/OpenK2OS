@@ -5282,6 +5282,9 @@ pub struct FanRpmControlConfig {
     pub ki: f64,
     pub min_duty: f64,
     pub stall_timeout_s: f64,
+    /// When `true`, slicer `M106`/`SET_FAN_SPEED` commands map `0.0..=1.0` linearly onto
+    /// closed-loop `0..=max_rpm` regulation instead of open-loop duty.
+    pub rpm_mode: bool,
 }
 
 impl Default for FanRpmControlConfig {
@@ -5294,12 +5297,15 @@ impl Default for FanRpmControlConfig {
             ki: 0.000_008,
             min_duty: 0.15,
             stall_timeout_s: 3.5,
+            rpm_mode: false,
         }
     }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
 struct FanRpmControlState {
+    rpm_mode: bool,
+    max_rpm_override: Option<f64>,
     target_rpm: Option<f64>,
     integral: f64,
     last_step_time: f64,
@@ -5357,6 +5363,7 @@ impl CoolingFan {
         off_below: f64,
         rpm_cfg: FanRpmControlConfig,
     ) -> Arc<Self> {
+        let has_tach = tachometer.is_some();
         Arc::new(Self {
             name: name.to_string(),
             max_power: max_power.clamp(0.0, 1.0),
@@ -5368,7 +5375,10 @@ impl CoolingFan {
             tachometer,
             last_speed: Mutex::new(0.0),
             last_fan_time: Mutex::new(0.0),
-            rpm_ctl: Mutex::new(FanRpmControlState::default()),
+            rpm_ctl: Mutex::new(FanRpmControlState {
+                rpm_mode: rpm_cfg.rpm_mode && has_tach,
+                ..FanRpmControlState::default()
+            }),
         })
     }
 
@@ -5453,8 +5463,12 @@ impl CoolingFan {
                 .map_err(|e| format!("fan '{}' stop failed: {e}", self.name))?;
             return Ok(None);
         }
-        let clamped_rpm = target_rpm.clamp(500.0, self.rpm_cfg.max_rpm.max(1000.0));
-        let ff_duty = (clamped_rpm / self.rpm_cfg.max_rpm.max(1000.0))
+        let eff_max_rpm = {
+            let ctl = self.rpm_ctl.lock().unwrap();
+            ctl.max_rpm_override.unwrap_or(self.rpm_cfg.max_rpm).max(1000.0)
+        };
+        let clamped_rpm = target_rpm.clamp(500.0, eff_max_rpm);
+        let ff_duty = (clamped_rpm / eff_max_rpm)
             .clamp(self.rpm_cfg.min_duty, self.max_power.max(self.rpm_cfg.min_duty));
         let seed_duty = {
             let mut ctl = self.rpm_ctl.lock().unwrap();
@@ -5462,7 +5476,7 @@ impl CoolingFan {
             let cur_duty = *self.last_speed.lock().unwrap();
             let seed = match prev_target {
                 Some(prev) if cur_duty > 0.0 => {
-                    let delta = (clamped_rpm - prev) / self.rpm_cfg.max_rpm.max(1000.0);
+                    let delta = (clamped_rpm - prev) / eff_max_rpm;
                     (cur_duty + delta).clamp(
                         self.rpm_cfg.min_duty,
                         self.max_power.max(self.rpm_cfg.min_duty),
@@ -5597,6 +5611,64 @@ impl CoolingFan {
 
     pub fn rpm_stalled(&self) -> bool {
         self.rpm_ctl.lock().unwrap().stalled
+    }
+
+    pub fn rpm_mode(&self) -> bool {
+        self.rpm_ctl.lock().unwrap().rpm_mode
+    }
+
+    pub fn effective_max_rpm(&self) -> f64 {
+        self.rpm_ctl
+            .lock()
+            .unwrap()
+            .max_rpm_override
+            .unwrap_or(self.rpm_cfg.max_rpm)
+            .max(1000.0)
+    }
+
+    /// Enable or disable slicer-transparent `M106`/`SET_FAN_SPEED` -> closed-loop RPM mapping.
+    pub fn set_rpm_mode(&self, enabled: bool, max_rpm: Option<f64>) -> Result<f64, String> {
+        if enabled && self.tachometer.is_none() {
+            return Err(format!(
+                "fan '{}' has no tachometer_pin for closed-loop RPM mode",
+                self.name
+            ));
+        }
+        if let Some(m) = max_rpm {
+            if !m.is_finite() || m < 1000.0 {
+                return Err(format!("invalid MAX_RPM {m} (expected >= 1000)"));
+            }
+        }
+        let mut ctl = self.rpm_ctl.lock().unwrap();
+        ctl.rpm_mode = enabled;
+        if let Some(m) = max_rpm {
+            ctl.max_rpm_override = Some(m);
+        }
+        if !enabled {
+            ctl.target_rpm = None;
+            ctl.integral = 0.0;
+            ctl.zero_rpm_since = None;
+            ctl.stalled = false;
+            ctl.stall_warned = false;
+        }
+        Ok(ctl.max_rpm_override.unwrap_or(self.rpm_cfg.max_rpm).max(1000.0))
+    }
+
+    /// Slicer-transparent setter: uses closed-loop RPM mapping when `rpm_mode` is enabled,
+    /// otherwise standard deterministic open-loop duty (`set_speed`).
+    pub fn set_speed_or_rpm(&self, print_time: f64, value: f64) -> Result<(), String> {
+        let clamped = value.clamp(0.0, 1.0);
+        if self.rpm_mode() && self.tachometer.is_some() {
+            if clamped <= 0.0 {
+                self.set_target_rpm(print_time, 0.0)?;
+            } else {
+                let target = (clamped * self.effective_max_rpm()).max(500.0);
+                self.set_target_rpm(print_time, target)?;
+            }
+            Ok(())
+        } else {
+            self.set_speed(print_time, clamped).map_err(|e| e.to_string())
+        }
     }
 
     pub fn speed(&self) -> f64 {
@@ -6311,5 +6383,18 @@ mod tests {
         assert_eq!(fan.target_rpm(), None);
         assert!(!fan.rpm_stalled());
         assert!((fan.speed() - 0.5).abs() < 1e-6);
+
+        // Slicer-transparent RPM mode (`SET_FAN_RPM_MODE ENABLE=1`): M106 S128 (~50.2%) maps
+        // linearly to ~6,174 RPM @ max_rpm=12,300, M107 stops cleanly while preserving rpm_mode!
+        assert_eq!(fan.set_rpm_mode(true, Some(12_300.0)).unwrap(), 12_300.0);
+        assert!(fan.rpm_mode());
+        fan.set_speed_or_rpm(now + 0.2, 128.0 / 255.0).unwrap();
+        let trpm = fan.target_rpm().expect("M106 in rpm_mode must set target_rpm");
+        assert!((trpm - 6174.1).abs() < 10.0, "got {trpm}");
+        fan.set_speed_or_rpm(now + 0.4, 0.0).unwrap();
+        assert_eq!(fan.target_rpm(), None);
+        assert!(fan.rpm_mode(), "M107 must keep rpm_mode enabled for next M106");
+        fan.set_rpm_mode(false, None).unwrap();
+        assert!(!fan.rpm_mode());
     }
 }

@@ -799,7 +799,7 @@ heating_gain: 1.0
 # K2 Plus side-spool RFID reader (0x11, k2rfid-fw): event-driven PA6 -> mcu:PA5
 # hardware notify line triggers zero-polling 0x02/0x15 spool reads on tap!
 [k2_side_rfid]
-notify_pin: PA5
+notify_pin: ~PA5  # Internal pull-down (pull_up=-1) prevents floating edge on 0x11 reset; EXTI5 zero-polling in k2mcu-fw
 
 # Z tilt at print start: "auto" keeps an active session tram or puts back the
 # last Z_TILT_ADJUST result via Z_TILT_APPLY_SAVED without probing (falling back

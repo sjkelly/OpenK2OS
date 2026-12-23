@@ -26,7 +26,7 @@ mod tests {
     use super::*;
     use crate::board::{
         pin, PA0, PA1, PA15, PA4, PA5, PA6, PA7, PA8, PA9, PB1, PB10, PB13, PB14, PB3, PB4, PB5,
-        PB6, PB7, PB8, PB9, PC1, PC4, PC5, PC6, PC7, PC8, PIN_ADC_TEMPERATURE,
+        PB6, PB7, PB8, PB9, PC1, PC12, PC4, PC5, PC6, PC7, PC8, PIN_ADC_TEMPERATURE,
     };
     use crate::extras::{FanCheck, FANCHECK_SAMPLES};
     use crate::proto::{
@@ -146,6 +146,7 @@ mod tests {
         hw_spi_transfers: u32,
         hw_spi_active_log: Vec<bool>,
         hw_exti_counts: [(u32, u32); 6],
+        hw_exti_button_dirty: u8,
         baud_cycles: u32,
         hw_pwm_duties: [(u32, u32); 64],
         hw_pwm_attached: [bool; 64],
@@ -193,6 +194,7 @@ mod tests {
                 hw_spi_transfers: 0,
                 hw_spi_active_log: Vec::new(),
                 hw_exti_counts: [(0, 0); 6],
+                hw_exti_button_dirty: 0,
                 baud_cycles: 0,
                 hw_pwm_duties: [(0, 0); 64],
                 hw_pwm_attached: [false; 64],
@@ -362,6 +364,9 @@ mod tests {
             true
         }
         fn adc_start_sample(&mut self, pin: u8) -> bool {
+            if self.adc_ready {
+                return false;
+            }
             self.adc_active_pin = pin;
             self.adc_ready = true;
             true
@@ -442,6 +447,18 @@ mod tests {
         }
         fn exti_read_counter(&self, counter_idx: u8) -> (u32, u32) {
             self.hw_exti_counts[counter_idx as usize]
+        }
+        fn exti_attach_button(&mut self, pin: u8, group_idx: u8) -> bool {
+            self.enable_hw_accel && (pin & 0xF) >= 5 && group_idx < 4
+        }
+        fn exti_take_button_dirty(&mut self, group_idx: u8) -> bool {
+            let bit = 1u8 << group_idx;
+            if (self.hw_exti_button_dirty & bit) != 0 {
+                self.hw_exti_button_dirty &= !bit;
+                true
+            } else {
+                false
+            }
         }
         fn serial_cycle_baud(&mut self) {
             self.baud_cycles += 1;
@@ -2827,7 +2844,7 @@ mod tests {
 
         // Heat smoothly for 36 seconds (120 * 0.3 s, crossing 32-bit DWT wraparound!) with a single EMI spike.
         for i in 0..120 {
-            cur_adc = cur_adc.saturating_sub(20).max(500);
+            cur_adc = cur_adc.saturating_sub(30).max(340);
             let sample = if i == 25 { 3900 } else { cur_adc }; // single EMI glitch > 600 LSB
             step_300ms(&mut eng, &mut seq, sample, true);
             assert!(
@@ -2836,24 +2853,115 @@ mod tests {
             );
         }
 
-        // 2. Sustained 100% heater duty with frozen NTC thermistor (fallen-out sensor!) ->
+        // 1b. Hot steady-state regime: holding 250 C (ADC = 340 <= cold_threshold 1500) at 100%
+        //     duty for 60 s under high-flow extrusion load must NEVER false-trip!
+        for _ in 0..200 {
+            step_300ms(&mut eng, &mut seq, 340, true);
+            assert!(
+                !eng.is_shutdown(),
+                "steady-state 250 C hotend at 100% duty under flow load must NEVER false-trip"
+            );
+        }
+
+        // 1c. Hot-regime detached thermistor: once hot (ADC = 340 ~ 250 C), temperature rapidly
+        //     falling (ADC rising +160 LSB to 500) while blasting 100% duty MUST trip within ~15 s!
+        let mut hot_fall_tripped = false;
+        for _ in 0..60 {
+            step_300ms(&mut eng, &mut seq, 500, true);
+            if eng.is_shutdown() {
+                hot_fall_tripped = true;
+                break;
+            }
+        }
+        assert!(
+            hot_fall_tripped,
+            "detached hotend thermistor cooling while blasting 100% duty MUST trip cutoff"
+        );
+        assert_eq!(eng.shutdown_reason(), ShutdownReason::AdcOutOfRange as u16);
+        assert!(!eng.hw.gpio_read_output(PB8), "hot-fall cutoff MUST drive PB8 LOW");
+
+        // 1d. Mainboard 110 C ABS bed (ADC = 2052 <= 3300) holding 100% duty for 180 s +
+        //     55 C chamber PTC (PC12/PC5, ADC = 3520) holding 100% watermark for 180 s -> ZERO false trips!
+        let mut meng =
+            McuEngine::<SimHw, 64>::new_const(SimHw::new(), BoardProfile::MainGd32f303xe);
+        let mut mseq = 0u8;
+        let mut mao = MsgBuilder::new(cmd::ALLOCATE_OIDS);
+        mao.push_u8(6);
+        send_host_cmd(&mut meng, &mut mseq, &mao);
+        for (oid, hpin, tpin) in [(0u8, PC8, PC4), (2u8, PC12, PC5)] {
+            let mut mcd = MsgBuilder::new(cmd::CONFIG_DIGITAL_OUT);
+            mcd.push_u8(oid);
+            mcd.push_u32(hpin as u32);
+            mcd.push_u8(0);
+            mcd.push_u8(0);
+            mcd.push_u32(CLOCK_FREQ_HZ * 5);
+            send_host_cmd(&mut meng, &mut mseq, &mcd);
+            let mut msp = MsgBuilder::new(cmd::SET_DIGITAL_OUT_PWM_CYCLE);
+            msp.push_u8(oid);
+            msp.push_u32(CLOCK_FREQ_HZ / 10);
+            send_host_cmd(&mut meng, &mut mseq, &msp);
+            let mut mca = MsgBuilder::new(cmd::CONFIG_ANALOG_IN);
+            mca.push_u8(oid + 1);
+            mca.push_u32(tpin as u32);
+            send_host_cmd(&mut meng, &mut mseq, &mca);
+            let mut mqa = MsgBuilder::new(cmd::QUERY_ANALOG_IN);
+            mqa.push_u8(oid + 1);
+            mqa.push_u32(1_100_000 + (oid as u32) * 9_000_000);
+            mqa.push_u32(120_000);
+            mqa.push_u8(4);
+            mqa.push_u32(CLOCK_FREQ_HZ * 3 / 10);
+            mqa.push_u16(10);
+            mqa.push_u16(32_700);
+            mqa.push_u8(4);
+            send_host_cmd(&mut meng, &mut mseq, &mqa);
+        }
+        send_host_cmd(&mut meng, &mut mseq, &fc);
+        meng.hw.adc_val[PC4 as usize] = 2052; // 110 C ABS bed
+        meng.hw.adc_val[PC5 as usize] = 3520; // 55 C chamber PTC
+        for _ in 0..600 {
+            let t = meng.hw.clock;
+            for oid in [0u8, 2u8] {
+                let mut mqd = MsgBuilder::new(cmd::QUEUE_DIGITAL_OUT);
+                mqd.push_u8(oid);
+                mqd.push_u32(t.wrapping_add(10_000));
+                mqd.push_u32(CLOCK_FREQ_HZ / 10);
+                send_host_cmd(&mut meng, &mut mseq, &mqd);
+            }
+            for _ in 0..30 {
+                meng.hw.clock = meng.hw.clock.wrapping_add(CLOCK_FREQ_HZ / 100);
+                meng.on_timer_isr();
+                meng.poll_background();
+            }
+            assert!(
+                !meng.is_shutdown(),
+                "steady-state 110 C ABS bed & 55 C chamber PTC at 100% duty must NEVER false-trip (reason={})",
+                meng.shutdown_reason()
+            );
+        }
+
+        // 2. Cold-regime sustained 100% heater duty with frozen NTC thermistor (ADC = 2200 > 1500) ->
         //    must trip independent on-MCU runaway cutoff at 25 s and cut PB8 LOW!
-        let frozen = 1200u16;
-        step_300ms(&mut eng, &mut seq, frozen, false); // reset window at 1200
-        // Settle baseline without >600 LSB step
-        eng.thermal_guard.reset();
-        step_300ms(&mut eng, &mut seq, frozen, true);
+        let mut eng_cold =
+            McuEngine::<SimHw, 64>::new_const(SimHw::new(), BoardProfile::NozzleGd32f303xb);
+        let mut seq_cold = 0u8;
+        send_host_cmd(&mut eng_cold, &mut seq_cold, &ao);
+        send_host_cmd(&mut eng_cold, &mut seq_cold, &cd);
+        send_host_cmd(&mut eng_cold, &mut seq_cold, &sp);
+        send_host_cmd(&mut eng_cold, &mut seq_cold, &ca);
+        send_host_cmd(&mut eng_cold, &mut seq_cold, &qa);
+        send_host_cmd(&mut eng_cold, &mut seq_cold, &fc);
+        let frozen = 2200u16;
         let mut tripped = false;
         for _ in 0..95 {
-            step_300ms(&mut eng, &mut seq, frozen, true);
-            if eng.is_shutdown() {
+            step_300ms(&mut eng_cold, &mut seq_cold, frozen, true);
+            if eng_cold.is_shutdown() {
                 tripped = true;
                 break;
             }
         }
-        assert!(tripped, "sustained 100% duty with frozen thermistor MUST trip runaway cutoff");
-        assert_eq!(eng.shutdown_reason(), ShutdownReason::AdcOutOfRange as u16);
-        assert!(!eng.hw.gpio_read_output(PB8), "runaway cutoff MUST drive PB8 LOW");
+        assert!(tripped, "cold-regime sustained 100% duty with frozen thermistor MUST trip runaway cutoff");
+        assert_eq!(eng_cold.shutdown_reason(), ShutdownReason::AdcOutOfRange as u16);
+        assert!(!eng_cold.hw.gpio_read_output(PB8), "runaway cutoff MUST drive PB8 LOW");
 
         // 3. Two consecutive >600 LSB thermistor step-discontinuity samples -> instant cutoff!
         let mut eng2 =
@@ -2891,5 +2999,78 @@ mod tests {
         assert!(eng3.is_shutdown(), "unmonitored active heater MUST trip cutoff");
         assert_eq!(eng3.shutdown_reason(), ShutdownReason::AdcOutOfRange as u16);
         assert!(!eng3.hw.gpio_read_output(PB8));
+    }
+
+    #[test]
+    fn test_buttons_group_hw_exti_zero_polling_idle_and_retransmit_rearm() {
+        let mut eng = McuEngine::<SimHw, 64>::new_const(SimHw::new(), BoardProfile::MainGd32f303xe);
+        eng.hw.enable_hw_accel = true;
+        let mut seq = 0u8;
+
+        let mut ao = MsgBuilder::new(cmd::ALLOCATE_OIDS);
+        ao.push_u8(4);
+        send_host_cmd(&mut eng, &mut seq, &ao);
+
+        let mut cb = MsgBuilder::new(cmd::CONFIG_BUTTONS);
+        cb.push_u8(0);
+        cb.push_u8(1);
+        send_host_cmd(&mut eng, &mut seq, &cb);
+
+        // Attach PA5 (EXTI5) with pull_up = -1 (pull-down)
+        let mut ba = MsgBuilder::new(cmd::BUTTONS_ADD);
+        ba.push_u8(0);
+        ba.push_u8(0);
+        ba.push_u32(PA5 as u32);
+        ba.push_i32(-1);
+        send_host_cmd(&mut eng, &mut seq, &ba);
+
+        let mut bq = MsgBuilder::new(cmd::BUTTONS_QUERY);
+        bq.push_u8(0);
+        bq.push_u32(eng.hw.clock.wrapping_add(100_000));
+        bq.push_u32(240_000); // 2 ms rest_ticks
+        bq.push_u8(50);
+        bq.push_u8(0);
+        send_host_cmd(&mut eng, &mut seq, &bq);
+
+        let mut fc = MsgBuilder::new(cmd::FINALIZE_CONFIG);
+        fc.push_u32(0xCAFE_BABE);
+        send_host_cmd(&mut eng, &mut seq, &fc);
+        let _ = drain_host_responses(&mut eng);
+
+        // Initial active-at-boot check runs once, sees PA5 == LOW (matches invert=0), and
+        // immediately parks the 500 Hz polling timer (`timer_active == false`)!
+        eng.hw.clock = eng.hw.clock.wrapping_add(150_000);
+        eng.on_timer_isr();
+        eng.poll_background();
+        assert!(eng.buttons.as_ref()[0].hw_exti_all);
+        assert!(
+            !eng.buttons.as_ref()[0].timer_active,
+            "EXTI-backed ButtonsGroup must park its 500 Hz timer at 0 Hz in idle!"
+        );
+
+        // Simulate hardware EXTI5 rising edge on PA5 (side-spool RFID tap!) -> immediate report
+        // + temporary retransmit timer armed until host sends BUTTONS_ACK.
+        eng.hw.gpio_in[PA5 as usize] = true;
+        eng.hw.hw_exti_button_dirty |= 1 << 0;
+        eng.poll_background();
+        let resps = drain_host_responses(&mut eng);
+        assert!(
+            resps.iter().any(|(id, _)| *id == resp::BUTTONS_STATE),
+            "EXTI edge must emit immediate BUTTONS_STATE without polling timer!"
+        );
+        assert!(
+            eng.buttons.as_ref()[0].timer_active,
+            "retransmit timer must arm while unacked button state awaits host ACK"
+        );
+
+        // Host ACKs the state -> timer parks back to 0 Hz zero-polling idle!
+        let mut ack = MsgBuilder::new(cmd::BUTTONS_ACK);
+        ack.push_u8(0);
+        ack.push_u8(1);
+        send_host_cmd(&mut eng, &mut seq, &ack);
+        assert!(
+            !eng.buttons.as_ref()[0].timer_active,
+            "ButtonsGroup must return to 0 Hz idle immediately after BUTTONS_ACK"
+        );
     }
 }

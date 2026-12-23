@@ -264,7 +264,9 @@ pub unsafe fn usart3_irq_handler() {
 // ============================================================================
 
 const EXTI_MAX_COUNTERS: usize = 6;
+const EXTI_MAX_BUTTON_GROUPS: usize = 4;
 const EXTI_OWNER_NONE: u8 = 0;
+const EXTI_OWNER_BUTTON_BASE: u8 = 0x80;
 const EXTI_OWNER_PRTOUCH: u8 = 0xFF;
 /// 100 us (`12,000` ticks @ 120 MHz) edge-blanking window: rejects sub-100 us open-collector
 /// pull-up chatter & PWM EMI spikes while cleanly counting tachs up to 5 kHz (`150,000 RPM` @ 2 PPR).
@@ -277,6 +279,7 @@ static mut G_EXTI_CNT: [u32; EXTI_MAX_COUNTERS] = [0; EXTI_MAX_COUNTERS];
 static mut G_EXTI_CLK: [u32; EXTI_MAX_COUNTERS] = [0; EXTI_MAX_COUNTERS];
 static mut G_EXTI_PRTOUCH_FIRED: bool = false;
 static mut G_EXTI_PRTOUCH_TICK: u32 = 0;
+static mut G_EXTI_BUTTON_DIRTY: u8 = 0;
 
 #[inline(always)]
 unsafe fn exti_dispatch_range(mask: u32) {
@@ -294,6 +297,12 @@ unsafe fn exti_dispatch_range(mask: u32) {
         if owner == EXTI_OWNER_PRTOUCH {
             write_volatile(addr_of_mut!(G_EXTI_PRTOUCH_TICK), now);
             write_volatile(addr_of_mut!(G_EXTI_PRTOUCH_FIRED), true);
+        } else if (owner & 0xF0) == EXTI_OWNER_BUTTON_BASE {
+            let gidx = (owner & 0x0F) as usize;
+            if gidx < EXTI_MAX_BUTTON_GROUPS {
+                let d = read_volatile(addr_of!(G_EXTI_BUTTON_DIRTY));
+                write_volatile(addr_of_mut!(G_EXTI_BUTTON_DIRTY), d | (1u8 << gidx));
+            }
         } else if (1..=(EXTI_MAX_COUNTERS as u8)).contains(&owner) {
             let idx = (owner - 1) as usize;
             let pin = read_volatile(addr_of!(G_EXTI_PIN).cast::<u8>().add(idx));
@@ -1039,6 +1048,7 @@ impl<const ALLOW_USART3: bool> McuHardware for Gd32F303Hal<ALLOW_USART3> {
             }
             write_volatile(addr_of_mut!(G_EXTI_PRTOUCH_FIRED), false);
             write_volatile(addr_of_mut!(G_EXTI_PRTOUCH_TICK), 0);
+            write_volatile(addr_of_mut!(G_EXTI_BUTTON_DIRTY), 0);
         }
         restore_irqs(pm);
     }
@@ -1120,6 +1130,55 @@ impl<const ALLOW_USART3: bool> McuHardware for Gd32F303Hal<ALLOW_USART3> {
         };
         restore_irqs(pm);
         res
+    }
+
+    fn exti_attach_button(&mut self, pin: u8, group_idx: u8) -> bool {
+        let line = (pin & 0x0F) as usize;
+        let gidx = group_idx as usize;
+        if line < 5 || gidx >= EXTI_MAX_BUTTON_GROUPS {
+            return false;
+        }
+        let tag = EXTI_OWNER_BUTTON_BASE | (group_idx & 0x0F);
+        let pm = disable_irqs();
+        let ok = unsafe {
+            let owner_ptr = addr_of_mut!(G_EXTI_OWNER).cast::<u8>().add(line);
+            let cur = read_volatile(owner_ptr);
+            if cur != EXTI_OWNER_NONE && cur != tag {
+                false
+            } else {
+                let bit_mask = 1u32 << line;
+                wr32(EXTI_INTEN, rd32(EXTI_INTEN) & !bit_mask);
+                Self::afio_select_exti(pin);
+                write_volatile(owner_ptr, tag);
+                wr32(EXTI_RTEN, rd32(EXTI_RTEN) | bit_mask);
+                wr32(EXTI_FTEN, rd32(EXTI_FTEN) | bit_mask);
+                wr32(EXTI_PD, bit_mask);
+                wr32(EXTI_INTEN, rd32(EXTI_INTEN) | bit_mask);
+                true
+            }
+        };
+        restore_irqs(pm);
+        ok
+    }
+
+    fn exti_take_button_dirty(&mut self, group_idx: u8) -> bool {
+        let gidx = group_idx as usize;
+        if gidx >= EXTI_MAX_BUTTON_GROUPS {
+            return false;
+        }
+        let bit = 1u8 << gidx;
+        let pm = disable_irqs();
+        let fired = unsafe {
+            let cur = read_volatile(addr_of!(G_EXTI_BUTTON_DIRTY));
+            if (cur & bit) != 0 {
+                write_volatile(addr_of_mut!(G_EXTI_BUTTON_DIRTY), cur & !bit);
+                true
+            } else {
+                false
+            }
+        };
+        restore_irqs(pm);
+        fired
     }
 
     fn debug_read_diag(&self, addr: u32) -> u32 {

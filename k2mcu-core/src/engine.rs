@@ -1278,6 +1278,17 @@ impl<H: McuHardware, const MOVE_CAP: usize, S: BoardSpec> McuEngine<H, MOVE_CAP,
         }
         let n_btn = self.buttons_used.min(self.buttons.as_ref().len());
         for i in 0..n_btn {
+            let mut exti_wt: Option<u32> = None;
+            if self.hw.exti_take_button_dirty(i as u8) {
+                let pm = self.hw.disable_irqs();
+                exti_wt = self.buttons.as_mut()[i].on_exti_event(&mut self.hw);
+                self.hw.restore_irqs(pm);
+            }
+            if exti_wt.is_some() {
+                let pm = self.hw.disable_irqs();
+                self.rearm_hardware_timer();
+                self.hw.restore_irqs(pm);
+            }
             let pm = self.hw.disable_irqs();
             let rep = {
                 let b = &mut self.buttons.as_mut()[i];
@@ -2169,7 +2180,7 @@ impl<H: McuHardware, const MOVE_CAP: usize, S: BoardSpec> McuEngine<H, MOVE_CAP,
                 }
                 let idx = self.buttons_used;
                 self.assign_oid(oid, OidKind::Buttons, idx as u8)?;
-                self.buttons.as_mut()[idx].configure(oid, button_count)?;
+                self.buttons.as_mut()[idx].configure(oid, button_count, idx as u8)?;
                 self.buttons_used += 1;
             }
             cmd::BUTTONS_ADD => {

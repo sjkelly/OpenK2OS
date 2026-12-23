@@ -525,6 +525,8 @@ struct Gd32E230Soc {
     timer5_intf: u32,
     timer5_psc: u32,
     timer5_car: u32,
+    timer5_ms_accum: u32,
+    timer5_10ms_irqs: u32,
     timer5_irq_pending: bool,
 
     fwdgt_enabled: bool,
@@ -577,6 +579,8 @@ impl Gd32E230Soc {
             timer5_intf: 0,
             timer5_psc: 0,
             timer5_car: 0,
+            timer5_ms_accum: 0,
+            timer5_10ms_irqs: 0,
             timer5_irq_pending: false,
             fwdgt_enabled: false,
             fwdgt_reloads: 0,
@@ -608,6 +612,7 @@ impl Gd32E230Soc {
         self.dma_ch2_paddr = 0;
         self.dma_ch2_maddr = 0;
         self.dma_ch2_rx_bytes = 0;
+        self.timer5_ms_accum = 0;
         self.timer5_irq_pending = false;
         self.nvic_iser = 0;
         self.scb_vtor = 0x0800_3000;
@@ -627,9 +632,17 @@ impl Gd32E230Soc {
 
     fn tick_1ms(&mut self) {
         if (self.timer5_ctl0 & 1) != 0 {
-            self.timer5_intf |= 1;
-            if (self.timer5_dmainten & 1) != 0 {
-                self.timer5_irq_pending = true;
+            let period_ms = ((self.timer5_car.saturating_add(1)) / 1000).max(1);
+            self.timer5_ms_accum += 1;
+            if self.timer5_ms_accum >= period_ms {
+                self.timer5_ms_accum = 0;
+                self.timer5_intf |= 1;
+                if period_ms >= 10 {
+                    self.timer5_10ms_irqs += 1;
+                }
+                if (self.timer5_dmainten & 1) != 0 {
+                    self.timer5_irq_pending = true;
+                }
             }
         }
     }
@@ -948,7 +961,8 @@ impl ArmBus for Gd32E230Soc {
             0x4000_1010 => {
                 self.timer5_intf = val;
                 if (val & 1) == 0 {
-                    self.timer5_irq_pending = false;
+                    self.timer5_ms_accum = 0;
+        self.timer5_irq_pending = false;
                 }
                 Ok(())
             }
@@ -959,6 +973,7 @@ impl ArmBus for Gd32E230Soc {
             }
             0x4000_102C => {
                 self.timer5_car = val;
+                self.timer5_ms_accum = 0;
                 Ok(())
             }
             0x4000_3000 => {
@@ -1020,7 +1035,8 @@ impl ArmBus for Gd32E230Soc {
             return Some(16 + 27); // Exception 43 = USART0 (RBNE or IDLEIE wake!)
         }
         if self.timer5_irq_pending && (self.nvic_iser & (1 << 17)) != 0 {
-            self.timer5_irq_pending = false;
+            self.timer5_ms_accum = 0;
+        self.timer5_irq_pending = false;
             return Some(16 + 17); // Exception 33 = TIMER5
         }
         None
@@ -1253,7 +1269,7 @@ impl DfuPort for VirtualRfidReader {
 
     fn read_some(&mut self, buf: &mut [u8], _timeout_ms: u64) -> Result<usize, String> {
         if !self.in_bootloader && self.tx_queue.is_empty() {
-            self.step_app_ms(6, 15_000);
+            self.step_app_ms(15, 25_000);
         }
         let mut n = 0;
         while n < buf.len() {
@@ -1298,7 +1314,7 @@ fn xfer_rfid(port: &mut VirtualRfidReader, func: u8, data: &[u8]) -> ParsedFrame
 fn gd32e230_rfid_dfu_bitbang_i2c_aes_spool_latch_pa6_and_rollback() {
     let img = load_k2rfid_bin().expect("load real compiled k2rfid-gd32e230.bin");
     let info = inspect_rfid_image(&img, false).expect("k2rfid image must pass strict audit");
-    assert_eq!(info.version_tag, "k2r0_010_003");
+    assert_eq!(info.version_tag, "k2r0_010_004");
     assert_eq!(info.initial_msp_hex, "0x20002000");
 
     // Live-probed K2 Plus 0x11 GD32E230 UID + realistic encrypted Creality Hyper PLA spool tag!
@@ -1412,9 +1428,10 @@ fn gd32e230_rfid_dfu_bitbang_i2c_aes_spool_latch_pa6_and_rollback() {
         "FM175XX must enter soft PowerDown (0x10) during idle/cooldown!"
     );
     assert!(
-        port.wfi_count >= 10,
-        "GD32E230 Cortex-M23 must sleep in WFI during delay_ms() waits! (wfi_count={})",
-        port.wfi_count
+        port.wfi_count >= 10 && port.soc.timer5_10ms_irqs >= 10,
+        "GD32E230 Cortex-M23 must sleep in WFI with 10 ms low-rate TIMER5 during idle waits! (wfi_count={}, t10={})",
+        port.wfi_count,
+        port.soc.timer5_10ms_irqs
     );
 
     port.soc.fm175xx.ntag_mode = true;
@@ -1484,7 +1501,7 @@ fn gd32e230_rfid_dfu_bitbang_i2c_aes_spool_latch_pa6_and_rollback() {
 
     let probed =
         probe_rfid_g21_ex(&mut port, true, DFU_ADDR_ASSIGNED_RFID_DEFAULT, true).expect("warm 0x0B probe+exit");
-    assert_eq!(probed.boot_version_ascii, "rfd0_010_G21-k2r0_010_003");
+    assert_eq!(probed.boot_version_ascii, "rfd0_010_G21-k2r0_010_004");
     assert_eq!(probed.sector_size_bytes, 128);
     assert!(probed.exited_to_app && !port.in_bootloader);
     // Allow booted app to finish gd32e230_boot_init() before issuing warm 0x0B rollback.

@@ -39,7 +39,7 @@ mod fw_target {
 
     #[used]
     #[link_section = ".k2mcu_hdr"]
-    static BOOT_HEADER: PackedBootImageHeader = PackedBootImageHeader::new(*b"k2mc_001_001");
+    static BOOT_HEADER: PackedBootImageHeader = PackedBootImageHeader::new(*b"k2mc_001_002");
 
     struct SyncEngine(UnsafeCell<McuEngine<Gd32F303Hal<false>, MAIN_MOVE_POOL, MainBoardSpec>>);
     unsafe impl Sync for SyncEngine {}

@@ -1,0 +1,18 @@
+#!/bin/sh
+# Background boot-time once-per-OS-bundle MCU self-healing runner for K2-OpenKlipper OS.
+# Launched asynchronously by /init right before s6-svscan starts; waits for k2host to
+# reach ready, then runs `k2-flash-fleet --auto` (which upgrades ONLY drifted open-source
+# k2* MCUs when idle & cold < 48 C, stamped once per bundle manifest hash to prevent loops).
+set -eu
+
+mkdir -p /tmp/okl-logs
+exec >>/tmp/okl-logs/k2-fleet-autoheal.log 2>&1
+
+echo "[$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || echo boot)] k2-fleet-autoheal starting"
+# Allow s6-svscan and k2host initial startup to settle cleanly before probing.
+sleep 8
+
+if [ -x /usr/bin/k2-flash-fleet ]; then
+    /usr/bin/k2-flash-fleet --auto || echo "k2-fleet-autoheal: exited non-zero ($?)"
+fi
+echo "[$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || echo boot)] k2-fleet-autoheal finished"
