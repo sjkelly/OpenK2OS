@@ -1,15 +1,94 @@
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::config::Config;
+use crate::config::{Config, DEFAULT_DEVICE_BY_ID, DEFAULT_DEVICE_FALLBACK, K2_CHAMBER_USB0_DEVICE};
 use crate::h264::{inspect_access_unit, prepare_frame};
 use crate::v4l2::V4l2H264Capture;
 
 const REOPEN_COOLDOWN: Duration = Duration::from_millis(1500);
+#[cfg(not(test))]
+const USB_ENUM_WAIT_TIMEOUT: Duration = Duration::from_millis(4500);
+#[cfg(test)]
+const USB_ENUM_WAIT_TIMEOUT: Duration = Duration::from_millis(80);
+const USB_ENUM_POLL_STEP: Duration = Duration::from_millis(20);
+#[cfg(not(test))]
+const USB_UNBIND_SETTLE: Duration = Duration::from_millis(150);
+#[cfg(test)]
+const USB_UNBIND_SETTLE: Duration = Duration::from_millis(5);
 const FRAME_QUEUE_CAP: usize = 4;
+
+const K2_CHAMBER_USB_CONTROLLERS: &[(&str, &str)] = &[
+    ("ehci-platform", K2_CHAMBER_USB0_DEVICE),
+    ("ohci-platform", "4101400.usb"),
+];
+
+/// On-demand USB0 host controller power gate for the K2 Plus chamber camera.
+/// Unbinding `4101000.usb` (`ehci-platform`) + `4101400.usb` (`ohci-platform`)
+/// drops `usb0-vbus` (`PF3`) to `0 mA` and gates `bus-ehci0`/`bus-ohci0`/`bus-otg`.
+#[derive(Debug, Clone)]
+pub struct UsbPowerGate {
+    sysfs_root: PathBuf,
+    enabled: bool,
+}
+
+impl UsbPowerGate {
+    pub fn from_config(cfg: &Config) -> Self {
+        let is_k2_chamber_dev = cfg.device == DEFAULT_DEVICE_BY_ID
+            || cfg.device == DEFAULT_DEVICE_FALLBACK
+            || cfg.usb_sysfs_root != crate::config::DEFAULT_USB_SYSFS_ROOT;
+        Self {
+            sysfs_root: PathBuf::from(&cfg.usb_sysfs_root),
+            enabled: cfg.power_gate && is_k2_chamber_dev,
+        }
+    }
+
+    pub fn is_available(&self) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        K2_CHAMBER_USB_CONTROLLERS.iter().any(|(driver, dev)| {
+            let drv = self.sysfs_root.join("drivers").join(driver);
+            self.sysfs_root.join("devices").join(dev).exists()
+                && drv.join("bind").exists()
+                && drv.join("unbind").exists()
+        })
+    }
+
+    fn is_bound(&self, driver: &str, dev: &str) -> bool {
+        self.sysfs_root.join("drivers").join(driver).join(dev).exists()
+    }
+
+    /// Power the chamber USB0 host controllers ON (`bind`) or OFF (`unbind`).
+    /// Returns `true` if at least one controller transitioned state.
+    pub fn set_powered(&self, on: bool) -> bool {
+        if !self.is_available() {
+            return false;
+        }
+        let mut changed = false;
+        for (driver, dev) in K2_CHAMBER_USB_CONTROLLERS {
+            let drv = self.sysfs_root.join("drivers").join(driver);
+            if !self.sysfs_root.join("devices").join(dev).exists() {
+                continue;
+            }
+            let bound = self.is_bound(driver, dev);
+            if on && !bound {
+                if fs::write(drv.join("bind"), dev).is_ok() {
+                    changed = true;
+                }
+            } else if !on && bound {
+                if fs::write(drv.join("unbind"), dev).is_ok() {
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+}
 
 #[derive(Clone)]
 pub struct Frame {
@@ -193,11 +272,40 @@ impl CameraHub {
         thread::spawn(move || hub.capture_loop())
     }
 
+    fn wait_for_device(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if Path::new(&self.cfg.device).exists() {
+                return true;
+            }
+            {
+                let st = self.state.lock().unwrap();
+                if !self.should_capture(&st, Instant::now()) {
+                    return false;
+                }
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Path::new(&self.cfg.device).exists();
+            }
+            thread::sleep(USB_ENUM_POLL_STEP.min(deadline - now));
+        }
+    }
+
     fn capture_loop(&self) {
         let mut last_close: Option<Instant> = None;
+        let power_gate = UsbPowerGate::from_config(&self.cfg);
+
+        // Start in lowest-power state when idle: cut chamber USB0 VBUS until a viewer arrives.
+        {
+            let st = self.state.lock().unwrap();
+            if !self.should_capture(&st, Instant::now()) && power_gate.set_powered(false) {
+                eprintln!("k2cam: idle at startup; power-gated chamber USB0 controller OFF");
+            }
+        }
 
         loop {
-            // 1. Sleep with zero open V4L2 fd (0 USB IRQs/s) until a viewer or snapshot request arrives.
+            // 1. Sleep with zero open V4L2 fd (0 USB IRQs/s, 0 mA usb0-vbus) until a viewer or snapshot request arrives.
             {
                 let mut st = self.state.lock().unwrap();
                 while !st.shutdown && st.subs.is_empty() && st.snap_waiters.is_empty() {
@@ -220,8 +328,32 @@ impl CameraHub {
             {
                 let st = self.state.lock().unwrap();
                 if !self.should_capture(&st, Instant::now()) {
+                    if power_gate.set_powered(false) {
+                        eprintln!("k2cam: demand cleared; power-gated chamber USB0 controller OFF");
+                    }
                     continue;
                 }
+            }
+
+            // 2b. Power on chamber USB0 host controller if gated off, and wait for V4L2 node to enumerate.
+            if power_gate.set_powered(true) {
+                eprintln!("k2cam: viewer active; powered chamber USB0 controller ON");
+            }
+            if !Path::new(&self.cfg.device).exists() && !self.wait_for_device(USB_ENUM_WAIT_TIMEOUT) {
+                eprintln!(
+                    "k2cam: timed out waiting for {} after USB0 wake; retrying",
+                    self.cfg.device
+                );
+                let still_wanted = {
+                    let st = self.state.lock().unwrap();
+                    self.should_capture(&st, Instant::now())
+                };
+                if !still_wanted {
+                    let _ = power_gate.set_powered(false);
+                } else {
+                    thread::sleep(Duration::from_secs(1));
+                }
+                continue;
             }
 
             // 3. Open V4L2 H.264 stream.
@@ -298,6 +430,16 @@ impl CameraHub {
 
             drop(cap);
             last_close = Some(Instant::now());
+
+            // Allow uvcvideo stream teardown to settle before cutting USB0 VBUS when idle.
+            thread::sleep(USB_UNBIND_SETTLE);
+            let still_wanted = {
+                let st = self.state.lock().unwrap();
+                self.should_capture(&st, Instant::now())
+            };
+            if !still_wanted && power_gate.set_powered(false) {
+                eprintln!("k2cam: power-gated chamber USB0 controller OFF (usb0-vbus disabled)");
+            }
         }
     }
 }
@@ -433,5 +575,103 @@ mod tests {
         let (tx, _rx) = mpsc::sync_channel(1);
         st.snap_waiters.push(tx);
         assert!(hub.should_capture(&st, Instant::now()));
+    }
+
+    #[test]
+    fn usb_power_gate_binds_unbinds_and_waits_for_device() {
+        let root = std::env::temp_dir().join(format!(
+            "k2cam-usb-gate-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let ehci = root.join("drivers/ehci-platform");
+        let ohci = root.join("drivers/ohci-platform");
+        let devs = root.join("devices");
+        fs::create_dir_all(&ehci).unwrap();
+        fs::create_dir_all(&ohci).unwrap();
+        fs::create_dir_all(&devs).unwrap();
+        fs::create_dir_all(devs.join("4101000.usb")).unwrap();
+        fs::create_dir_all(devs.join("4101400.usb")).unwrap();
+        fs::write(ehci.join("bind"), "").unwrap();
+        fs::write(ehci.join("unbind"), "").unwrap();
+        fs::write(ohci.join("bind"), "").unwrap();
+        fs::write(ohci.join("unbind"), "").unwrap();
+        // Start bound
+        fs::create_dir_all(ehci.join("4101000.usb")).unwrap();
+        fs::create_dir_all(ohci.join("4101400.usb")).unwrap();
+
+        let dev_node = root.join("mock_video0");
+        let cfg = Config {
+            device: dev_node.to_string_lossy().into_owned(),
+            power_gate: true,
+            usb_sysfs_root: root.to_string_lossy().into_owned(),
+            idle_timeout_secs: 0,
+            ..Config::default()
+        };
+        let gate = UsbPowerGate::from_config(&cfg);
+        assert!(gate.is_available());
+
+        // Already bound -> power ON is a no-op
+        assert!(!gate.set_powered(true));
+        // Power OFF writes both unbind files
+        assert!(gate.set_powered(false));
+        assert_eq!(fs::read_to_string(ehci.join("unbind")).unwrap(), "4101000.usb");
+        assert_eq!(fs::read_to_string(ohci.join("unbind")).unwrap(), "4101400.usb");
+
+        // Simulate kernel removing bound symlinks -> power ON writes bind files
+        fs::remove_dir_all(ehci.join("4101000.usb")).unwrap();
+        fs::remove_dir_all(ohci.join("4101400.usb")).unwrap();
+        assert!(!gate.set_powered(false));
+        assert!(gate.set_powered(true));
+        assert_eq!(fs::read_to_string(ehci.join("bind")).unwrap(), "4101000.usb");
+        assert_eq!(fs::read_to_string(ohci.join("bind")).unwrap(), "4101400.usb");
+
+        // Disabled power_gate is always a no-op
+        let mut cfg_off = cfg.clone();
+        cfg_off.power_gate = false;
+        let gate_off = UsbPowerGate::from_config(&cfg_off);
+        assert!(!gate_off.is_available());
+        assert!(!gate_off.set_powered(false));
+
+        // wait_for_device succeeds once file appears and aborts when demand drops
+        let hub = CameraHub::new(cfg.clone());
+        let sub = hub.subscribe();
+        assert!(!hub.wait_for_device(Duration::from_millis(60)));
+        let dev_node_bg = dev_node.clone();
+        let t = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(30));
+            fs::write(&dev_node_bg, b"").unwrap();
+        });
+        assert!(hub.wait_for_device(Duration::from_millis(500)));
+        t.join().unwrap();
+        drop(sub);
+
+        // Exercise capture_loop startup idle unbind -> viewer wake bind -> missing device retry -> re-unbind -> shutdown
+        let _ = fs::remove_file(&dev_node);
+        fs::create_dir_all(ehci.join("4101000.usb")).unwrap();
+        fs::create_dir_all(ohci.join("4101400.usb")).unwrap();
+        fs::write(ehci.join("unbind"), "").unwrap();
+        fs::write(ehci.join("bind"), "").unwrap();
+        let hub2 = CameraHub::new(cfg);
+        let cap_thread = hub2.spawn_capture();
+        thread::sleep(Duration::from_millis(30));
+        // Startup idle power-gated OFF
+        assert_eq!(fs::read_to_string(ehci.join("unbind")).unwrap(), "4101000.usb");
+        fs::remove_dir_all(ehci.join("4101000.usb")).unwrap();
+        fs::remove_dir_all(ohci.join("4101400.usb")).unwrap();
+
+        // Viewer wakes capture_loop -> binds USB0 -> times out waiting for missing dev -> drops -> unbinds
+        let sub2 = hub2.subscribe();
+        thread::sleep(Duration::from_millis(40));
+        assert_eq!(fs::read_to_string(ehci.join("bind")).unwrap(), "4101000.usb");
+        drop(sub2);
+        thread::sleep(Duration::from_millis(90));
+        hub2.shutdown();
+        cap_thread.join().unwrap();
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -5,6 +5,8 @@ pub const DEFAULT_CFG_PATH: &str = "/mnt/UDISK/printer_data_mainline/config/k2ca
 pub const DEFAULT_DEVICE_BY_ID: &str = "/dev/v4l/by-id/main-video0";
 pub const DEFAULT_DEVICE_FALLBACK: &str = "/dev/video0";
 pub const DEFAULT_LISTEN: &str = "127.0.0.1:8080";
+pub const DEFAULT_USB_SYSFS_ROOT: &str = "/sys/bus/platform";
+pub const K2_CHAMBER_USB0_DEVICE: &str = "4101000.usb";
 
 const ALLOWED_SIZES: &[(u32, u32)] = &[
     (640, 360),
@@ -23,6 +25,8 @@ pub struct Config {
     pub fps: u32,
     pub max_viewers: usize,
     pub idle_timeout_secs: u64,
+    pub power_gate: bool,
+    pub usb_sysfs_root: String,
 }
 
 impl Default for Config {
@@ -35,15 +39,30 @@ impl Default for Config {
             fps: 15,
             max_viewers: 2,
             idle_timeout_secs: 10,
+            power_gate: true,
+            usb_sysfs_root: DEFAULT_USB_SYSFS_ROOT.to_string(),
         }
     }
 }
 
 pub fn detect_default_device() -> String {
-    if Path::new(DEFAULT_DEVICE_BY_ID).exists() {
+    if Path::new(DEFAULT_DEVICE_BY_ID).exists()
+        || Path::new(DEFAULT_USB_SYSFS_ROOT)
+            .join("devices")
+            .join(K2_CHAMBER_USB0_DEVICE)
+            .exists()
+    {
         DEFAULT_DEVICE_BY_ID.to_string()
     } else {
         DEFAULT_DEVICE_FALLBACK.to_string()
+    }
+}
+
+fn parse_bool(val: &str) -> Option<bool> {
+    match val.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
     }
 }
 
@@ -85,6 +104,11 @@ impl Config {
                 "idle_timeout" => {
                     if let Ok(n) = val.parse::<u64>() {
                         self.idle_timeout_secs = n.min(3600);
+                    }
+                }
+                "power_gate" => {
+                    if let Some(b) = parse_bool(val) {
+                        self.power_gate = b;
                     }
                 }
                 _ => {}
@@ -174,8 +198,14 @@ impl Config {
                         .map_err(|_| "invalid --idle-timeout".to_string())?;
                     cfg.idle_timeout_secs = n.min(3600);
                 }
+                "--power-gate" => {
+                    cfg.power_gate = true;
+                }
+                "--no-power-gate" => {
+                    cfg.power_gate = false;
+                }
                 "--help" | "-h" => {
-                    return Err("usage: k2cam [--config PATH] [--device DEV] [--listen HOST:PORT] [--size WxH] [--fps N] [--max-viewers N] [--idle-timeout SECS]".to_string());
+                    return Err("usage: k2cam [--config PATH] [--device DEV] [--listen HOST:PORT] [--size WxH] [--fps N] [--max-viewers N] [--idle-timeout SECS] [--power-gate|--no-power-gate]".to_string());
                 }
                 other => return Err(format!("unknown argument: {other}")),
             }
@@ -239,13 +269,17 @@ mod tests {
              fps: 1\n\
              max_streams: 99\n\
              idle_timeout: 42\n\
-             idle_timeout: bad\n",
+             idle_timeout: bad\n\
+             power_gate: false\n",
         );
         assert_eq!(cfg.device, "/dev/video9");
         assert_eq!(cfg.listen, "0.0.0.0:9090");
         assert_eq!(cfg.fps, 5);
         assert_eq!(cfg.max_viewers, 4);
         assert_eq!(cfg.idle_timeout_secs, 42);
+        assert!(!cfg.power_gate);
+        cfg.apply_cfg_text("power_gate: on\npower_gate: invalid\n");
+        assert!(cfg.power_gate);
     }
 
     #[test]
@@ -258,6 +292,7 @@ mod tests {
         let cfg = Config::from_args(&s(&[
             "k2cam", "--config", p, "--device", "/dev/video5", "--listen", "127.0.0.1:7777",
             "--size", "1920x1080", "--fps", "25", "--max-viewers", "3", "--idle-timeout", "120",
+            "--no-power-gate",
         ])).unwrap();
         let _ = fs::remove_file(&path);
         assert_eq!(cfg.device, "/dev/video5");
@@ -266,6 +301,10 @@ mod tests {
         assert_eq!(cfg.fps, 25);
         assert_eq!(cfg.max_viewers, 3);
         assert_eq!(cfg.idle_timeout_secs, 120);
+        assert!(!cfg.power_gate);
+
+        let cfg_on = Config::from_args(&s(&["k2cam", "--no-power-gate", "--power-gate"])).unwrap();
+        assert!(cfg_on.power_gate);
 
         for bad in [
             s(&["k2cam", "--config"]),

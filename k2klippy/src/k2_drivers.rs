@@ -2770,6 +2770,7 @@ impl Lis2dwK2Driver {
         self.poll_status(backend)?;
         let stop_res = backend.send_query_lis2dw(self.oid, 0, 0);
         let _ = backend.spi_write_reg(lis2dw_proto::REG_FIFO_CTRL, 0x00);
+        let _ = backend.spi_write_reg(lis2dw_proto::REG_CTRL1, 0x00);
         let blocks = backend.drain_lis2dw_blocks();
         let samples = self.unpack_blocks(&blocks)?;
         stop_res?;
@@ -8818,6 +8819,7 @@ mod tests {
         assert_eq!(backend.queries[0].1, expected_reqclock);
         assert_eq!(backend.queries[1], (7, 0, 0));
         assert_eq!(backend.regs.get(&lis2dw_proto::REG_FIFO_CTRL), Some(&0x00));
+        assert_eq!(backend.regs.get(&lis2dw_proto::REG_CTRL1), Some(&0x00));
 
         // 2. Verified 0.20s dwell occurred (~160 samples = 20 blocks streamed) and clock_sync stayed ~1600 Hz
         assert_eq!(backend.dwells, vec![0.20]);

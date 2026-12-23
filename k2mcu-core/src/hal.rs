@@ -96,6 +96,9 @@ pub trait McuHardware {
     /// Execute full-duplex byte slice transfer on hardware SPI `bus` (CS handled by caller).
     fn spi_hw_transfer(&mut self, _bus: u8, _data: &mut [u8], _receive: bool) {}
 
+    /// Gate hardware SPI `bus` peripheral clock ON (`true`) before CS asserts and OFF (`false`) after CS deasserts.
+    fn spi_hw_set_active(&mut self, _bus: u8, _active: bool) {}
+
     /// True if auxiliary `USART3` uses asynchronous IRQ-driven TX/RX rings instead of timer polling.
     fn aux_uart_irq_driven(&self) -> bool {
         false
@@ -106,6 +109,10 @@ pub trait McuHardware {
 
     /// Stop/abort any active `USART3` IRQ transmission and clear pending RX bytes.
     fn aux_uart_stop(&mut self) {}
+
+    /// Gate auxiliary `USART3` peripheral clock ON (`true`) while a transaction is active
+    /// or OFF (`false`) while idle to reduce MCU APB1 dynamic power.
+    fn aux_uart_set_active(&mut self, _active: bool) {}
 
     /// Attach a hardware both-edge `EXTI` line to `PulseCounter` slot `counter_idx`.
     /// Returns `true` when accelerated in hardware (eliminates periodic polling and high-RPM aliasing).

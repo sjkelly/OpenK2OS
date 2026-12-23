@@ -166,6 +166,8 @@ pub trait PrtouchPresOps {
         idx: usize,
         len: usize,
     ) -> (u8, [u8; 64], usize, [u8; 64], usize);
+    fn is_active_slot(&self) -> bool;
+    fn set_power_down_slot<H: McuHardware>(&self, hw: &mut H, sleep: bool);
     fn poll_apax<H: McuHardware>(
         &mut self,
         hw: &mut H,
@@ -208,6 +210,12 @@ impl PrtouchPresOps for Disabled {
         (0, [0; 64], 0, [0; 64], 0)
     }
     #[inline(always)]
+    fn is_active_slot(&self) -> bool {
+        false
+    }
+    #[inline(always)]
+    fn set_power_down_slot<H: McuHardware>(&self, _: &mut H, _: bool) {}
+    #[inline(always)]
     fn poll_apax<H: McuHardware>(&mut self, _: &mut H, _: &mut PrtouchApax, _: i32) -> Option<PrtouchApaxPacket> {
         None
     }
@@ -229,6 +237,7 @@ impl<const CH: usize> PrtouchPresOps for PrtouchPres<CH> {
             self.exti_armed = false;
         }
         self.acq_tick = 0;
+        self.set_cs1237_power_down(hw, true);
     }
     #[inline(always)]
     fn can_sleep<H: McuHardware>(&self, hw: &H) -> bool {
@@ -286,6 +295,14 @@ impl<const CH: usize> PrtouchPresOps for PrtouchPres<CH> {
         len: usize,
     ) -> (u8, [u8; 64], usize, [u8; 64], usize) {
         PrtouchPres::read_slice(self, is_src, ch_idx, idx, len)
+    }
+    #[inline(always)]
+    fn is_active_slot(&self) -> bool {
+        PrtouchPres::is_active(self)
+    }
+    #[inline(always)]
+    fn set_power_down_slot<H: McuHardware>(&self, hw: &mut H, sleep: bool) {
+        PrtouchPres::set_cs1237_power_down(self, hw, sleep);
     }
     #[inline(always)]
     fn poll_apax<H: McuHardware>(
@@ -2588,6 +2605,7 @@ impl<H: McuHardware, const MOVE_CAP: usize, S: BoardSpec> McuEngine<H, MOVE_CAP,
                 let cfg_regs = vlq_decode_u8(buf, pos).ok_or(parse_err)?;
                 let acq_tick = vlq_decode_u32(buf, pos).ok_or(parse_err)?;
                 if let Some(pa) = self.prtouch_apax.as_mut() {
+                    self.prtouch_pres.set_power_down_slot(&mut self.hw, false);
                     pa.start(&mut self.hw, cfg_regs, acq_tick);
                 }
                 let mut m = MsgBuilder::new(resp::ACK_PRTOUCH);
@@ -2601,6 +2619,9 @@ impl<H: McuHardware, const MOVE_CAP: usize, S: BoardSpec> McuEngine<H, MOVE_CAP,
                 let oid = vlq_decode_u8(buf, pos).ok_or(parse_err)?;
                 if let Some(pa) = self.prtouch_apax.as_mut() {
                     pa.stop();
+                    if !self.prtouch_pres.is_active_slot() {
+                        self.prtouch_pres.set_power_down_slot(&mut self.hw, true);
+                    }
                 }
                 let mut m = MsgBuilder::new(resp::ACK_PRTOUCH);
                 m.push_u8(oid);

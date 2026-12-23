@@ -35,7 +35,7 @@
 
 	chosen {
 		stdout-path = "serial0:115200n8";
-		bootargs = "clk_ignore_unused console=ttyS0,115200 quiet loglevel=4 panic=10 irqaffinity=0 rcu_nocbs=1 brcmfmac.roamoff=1 root=/dev/mmcblk0p7 rootfstype=squashfs rootwait init=/init partitions=boot-resource@mmcblk0p1:env@mmcblk0p2:env-redund@mmcblk0p3:bootA@mmcblk0p4:bootB@mmcblk0p5:rootfsA@mmcblk0p6:rootfsB@mmcblk0p7:dsp0@mmcblk0p8:private@mmcblk0p9:rootfs_data@mmcblk0p10:rvA@mmcblk0p11:rvB@mmcblk0p12:rv_data@mmcblk0p13:UDISK@mmcblk0p14 cma=4M boot_type=2 gpt=1";
+		bootargs = "console=ttyS0,115200 quiet loglevel=4 panic=10 irqaffinity=0 rcu_nocbs=1 brcmfmac.roamoff=1 root=/dev/mmcblk0p7 rootfstype=squashfs rootwait init=/init partitions=boot-resource@mmcblk0p1:env@mmcblk0p2:env-redund@mmcblk0p3:bootA@mmcblk0p4:bootB@mmcblk0p5:rootfsA@mmcblk0p6:rootfsB@mmcblk0p7:dsp0@mmcblk0p8:private@mmcblk0p9:rootfs_data@mmcblk0p10:rvA@mmcblk0p11:rvB@mmcblk0p12:rv_data@mmcblk0p13:UDISK@mmcblk0p14 cma=4M boot_type=2 gpt=1";
 		#address-cells = <1>;
 		#size-cells = <1>;
 		ranges;
@@ -55,6 +55,12 @@
 			stride = <1920>;
 			format = "a8r8g8b8";
 			memory-region = <&fb_reserved>;
+			clocks = <&ccu CLK_BUS_DE>,
+				 <&ccu CLK_DE>,
+				 <&ccu CLK_BUS_DPSS_TOP>,
+				 <&ccu CLK_BUS_TCON_LCD0>,
+				 <&ccu CLK_TCON_LCD0>;
+			sunxi,tcon0-base = <0x05461000>;
 			status = "okay";
 		};
 	};
@@ -180,13 +186,20 @@
 	};
 
 	/*
-	 * T113-i CPU operating points (480..1200 MHz). Uses the conservative
-	 * worst-case stock a0 voltage envelope (900..1100 mV) so every T113-i
-	 * silicon bin runs stably at 1200 MHz without vendor nvmem bin tables.
+	 * T113-i CPU operating points (288..1200 MHz). 288 MHz is the exact
+	 * pll-cpux hardware minimum (N_min = 12 * 24 MHz HOSC). Uses the
+	 * conservative worst-case stock a0 voltage envelope (900..1100 mV) so
+	 * every T113-i silicon bin runs stably without vendor nvmem bin tables.
 	 */
 	cpu_opp_table: opp-table-cpu {
 		compatible = "operating-points-v2";
 		opp-shared;
+
+		opp-288000000 {
+			opp-hz = /bits/ 64 <288000000>;
+			opp-microvolt = <900000>;
+			clock-latency-ns = <244144>;
+		};
 
 		opp-480000000 {
 			opp-hz = /bits/ 64 <480000000>;

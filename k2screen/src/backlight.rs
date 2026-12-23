@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_BACKLIGHT_DIR: &str = "/sys/class/backlight/backlight";
+pub const DEFAULT_FB_BLANK_PATH: &str = "/sys/class/graphics/fb0/blank";
 pub const K2_PWM5_FLOOR_PCT: u8 = 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,11 +35,14 @@ pub trait BacklightControl {
     fn probe(&self) -> io::Result<BacklightProbeInfo>;
 }
 
-/// Linux `/sys/class/backlight/<name>` controller enforcing K2 `PWM5` minimum floor while active.
+/// Linux `/sys/class/backlight/<name>` controller enforcing K2 `PWM5` minimum floor while active,
+/// and optionally blanking `/sys/class/graphics/fb0/blank` to gate Allwinner TCON0/DE2 clocks on sleep.
 #[derive(Debug, Clone)]
 pub struct SysfsBacklight {
     dir: PathBuf,
     floor_pct: u8,
+    fb_blank_path: Option<PathBuf>,
+    fb_blanked: bool,
 }
 
 impl SysfsBacklight {
@@ -46,11 +50,21 @@ impl SysfsBacklight {
         Self {
             dir: dir.into(),
             floor_pct: floor_pct.clamp(1, 90),
+            fb_blank_path: None,
+            fb_blanked: false,
         }
+    }
+
+    /// Attach a framebuffer sysfs blanking control (e.g. `/sys/class/graphics/fb0/blank`)
+    /// so sleeping powers down DE2/TCON0 scanout clocks after turning off the LED backlight.
+    pub fn with_fb_blank_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.fb_blank_path = Some(path.into());
+        self
     }
 
     pub fn default_k2() -> Self {
         Self::new(DEFAULT_BACKLIGHT_DIR, K2_PWM5_FLOOR_PCT)
+            .with_fb_blank_path(DEFAULT_FB_BLANK_PATH)
     }
 
     fn read_u32(&self, file: &str) -> io::Result<u32> {
@@ -92,12 +106,32 @@ impl BacklightControl for SysfsBacklight {
 
     fn set_power(&mut self, on: bool) -> io::Result<()> {
         let bl_power_path = self.dir.join("bl_power");
-        if bl_power_path.exists() {
-            // Standard Linux FB_BLANK_UNBLANK = 0, FB_BLANK_POWERDOWN = 4
-            self.write_u32("bl_power", if on { 0 } else { 4 })?;
-        }
-        if !on {
+        if on {
+            // Unblank display pipeline BEFORE lighting backlight so one clean frame scans out first.
+            if let Some(ref fb_blank) = self.fb_blank_path {
+                if fb_blank.exists() && fs::write(fb_blank, "0\n").is_ok() {
+                    if self.fb_blanked {
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                    }
+                    self.fb_blanked = false;
+                }
+            }
+            if bl_power_path.exists() {
+                // Standard Linux FB_BLANK_UNBLANK = 0
+                self.write_u32("bl_power", 0)?;
+            }
+        } else {
+            // Cut backlight FIRST, then blank DE2/TCON0 scanout clocks (best-effort if unsupported).
+            if bl_power_path.exists() {
+                // Standard Linux FB_BLANK_POWERDOWN = 4
+                self.write_u32("bl_power", 4)?;
+            }
             self.write_u32("brightness", 0)?;
+            if let Some(ref fb_blank) = self.fb_blank_path {
+                if fb_blank.exists() && fs::write(fb_blank, "4\n").is_ok() {
+                    self.fb_blanked = true;
+                }
+            }
         }
         Ok(())
     }
@@ -327,15 +361,20 @@ mod tests {
         assert!(missing.probe().is_err());
         let _ = SysfsBacklight::default_k2();
 
-        // Power off sets bl_power=4 & brightness=0
+        // Power off sets bl_power=4 & brightness=0, and blanks fb0 when configured
+        let fb_blank = dir.join("fb_blank");
+        fs::write(&fb_blank, "0\n").unwrap();
+        let mut bl = bl.with_fb_blank_path(&fb_blank);
         bl.set_power(false).unwrap();
         assert_eq!(fs::read_to_string(dir.join("bl_power")).unwrap().trim(), "4");
         assert_eq!(fs::read_to_string(dir.join("brightness")).unwrap().trim(), "0");
+        assert_eq!(fs::read_to_string(&fb_blank).unwrap().trim(), "4");
 
         bl.set_power(true).unwrap();
         bl.set_brightness_pct(80).unwrap();
         assert_eq!(fs::read_to_string(dir.join("bl_power")).unwrap().trim(), "0");
         assert_eq!(fs::read_to_string(dir.join("brightness")).unwrap().trim(), "204");
+        assert_eq!(fs::read_to_string(&fb_blank).unwrap().trim(), "0");
 
         let _ = fs::remove_dir_all(&dir);
     }

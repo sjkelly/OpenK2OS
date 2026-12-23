@@ -313,7 +313,8 @@ impl<const CH: usize> PrtouchPres<CH> {
                 return 2;
             }
         } else {
-            hw.gpio_config_output(clk_pin, false);
+            // Park CS1237 in < 1 uA power-down (SCLK HIGH > 100 us) until `start()` wakes it.
+            hw.gpio_config_output(clk_pin, true);
             hw.gpio_config_input(sdo_pin, 1);
         }
         let ch = &mut self.channels[ch_i];
@@ -357,6 +358,8 @@ impl<const CH: usize> PrtouchPres<CH> {
         for ch in &mut self.channels[..self.num_channels] {
             ch.clear_buffers();
         }
+        // Wake CS1237 channels from power-down by pulling SCLK LOW.
+        self.set_cs1237_power_down(hw, false);
         // Release swap pin HIGH on arming.
         hw.gpio_write(self.swp_pin, true);
         // Arm falling-edge EXTI on CS1237 DRDY (`PB14`) so the CPU can WFI-sleep between 1280 Hz samples!
@@ -381,6 +384,16 @@ impl<const CH: usize> PrtouchPres<CH> {
         self.exti_armed && self.num_channels > 0 && hw.gpio_read_input(self.channels[0].sdo_pin)
     }
 
+    /// Put all configured CS1237 channels into `< 1 uA` power-down (`SCLK` HIGH `> 100 us`)
+    /// or wake them (`SCLK` LOW). No-op for on-die ADC channels.
+    pub fn set_cs1237_power_down<H: McuHardware>(&self, hw: &mut H, sleep: bool) {
+        for ch in &self.channels[..self.num_channels] {
+            if ch.configured && !ch.is_adc {
+                hw.gpio_write(ch.clk_pin, sleep);
+            }
+        }
+    }
+
     pub fn stop<H: McuHardware>(&mut self, hw: &mut H, sta_swap: u8) {
         if self.exti_armed && self.num_channels > 0 {
             hw.exti_disarm_prtouch(self.channels[0].sdo_pin);
@@ -388,6 +401,8 @@ impl<const CH: usize> PrtouchPres<CH> {
         }
         self.acq_tick = 0;
         hw.gpio_write(self.swp_pin, sta_swap != 0);
+        // Return CS1237 to < 1 uA power-down between probes.
+        self.set_cs1237_power_down(hw, true);
     }
 
     /// Background task invoked from `sched_main`. Returns an optional streaming packet to emit.

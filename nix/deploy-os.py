@@ -249,12 +249,21 @@ def parse_probe_output(raw: str) -> dict:
     if os_id == "k2os":
         ui_4409_ok = sections.get("UI_4409", "").strip() == "1"
 
-    s6_down = []
+    s6_svcs: dict[str, str] = {}
     for ln in sections.get("S6_SVCS", "").splitlines():
         ln = ln.strip()
         if not ln or ":" not in ln:
             continue
         name, st = ln.split(":", 1)
+        s6_svcs[name] = st
+
+    # net-eth0 intentionally powers down (s6-svc -d) when no Ethernet link is present
+    # and wlan0 is active (gates RTL8201F PHY + dwmac-sun8i clocks for idle power savings).
+    wlan_up = s6_svcs.get("net-wlan0", "").startswith("up ")
+    s6_down = []
+    for name, st in s6_svcs.items():
+        if name == "net-eth0" and wlan_up:
+            continue
         if not st.startswith("up "):
             s6_down.append(f"{name}:{st}")
 

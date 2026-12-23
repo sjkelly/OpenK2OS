@@ -269,7 +269,7 @@ fn handle_client(mut stream: TcpStream, hub: Arc<CameraHub>) {
                     TEST_PAGE.as_bytes(),
                 );
             } else if clean_path == "/snapshot.h264" || clean_path == "/webcam/snapshot.h264" {
-                match hub.snapshot_keyframe(Duration::from_secs(5)) {
+                match hub.snapshot_keyframe(Duration::from_secs(8)) {
                     Some(kf) => {
                         write_response(
                             &mut stream,

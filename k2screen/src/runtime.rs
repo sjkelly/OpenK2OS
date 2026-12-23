@@ -14,7 +14,7 @@ use k2raker::ui_ipc::{UiCommand, DEFAULT_UI_IPC_SOCKET};
 
 use crate::backlight::{
     BacklightControl, BacklightPolicy, BacklightState, SimBacklight, SysfsBacklight,
-    DEFAULT_BACKLIGHT_DIR, K2_PWM5_FLOOR_PCT,
+    DEFAULT_BACKLIGHT_DIR, DEFAULT_FB_BLANK_PATH, K2_PWM5_FLOOR_PCT,
 };
 use crate::client::{SimUiClient, UdsUiClient, UiClient};
 use crate::fb::{Canvas, DisplaySink, FbDevice, Rotation, SimDisplay, DEFAULT_FB_PATH};
@@ -30,6 +30,7 @@ use crate::wifi::{
 #[derive(Debug, Clone)]
 pub struct RunConfig {
     pub fb_path: PathBuf,
+    pub fb_blank_path: Option<PathBuf>,
     pub touch_path: PathBuf,
     pub backlight_dir: PathBuf,
     pub wpa_ctrl_sock: PathBuf,
@@ -49,6 +50,7 @@ impl Default for RunConfig {
     fn default() -> Self {
         Self {
             fb_path: PathBuf::from(DEFAULT_FB_PATH),
+            fb_blank_path: Some(PathBuf::from(DEFAULT_FB_BLANK_PATH)),
             touch_path: PathBuf::from(DEFAULT_TOUCH_PATH),
             backlight_dir: PathBuf::from(DEFAULT_BACKLIGHT_DIR),
             wpa_ctrl_sock: PathBuf::from(DEFAULT_WPA_CTRL_SOCK),
@@ -741,7 +743,10 @@ fn run_hardware(cfg: &RunConfig) -> i32 {
         }
     }
 
-    let sys_bl = SysfsBacklight::new(&cfg.backlight_dir, K2_PWM5_FLOOR_PCT);
+    let mut sys_bl = SysfsBacklight::new(&cfg.backlight_dir, K2_PWM5_FLOOR_PCT);
+    if let Some(ref blank_path) = cfg.fb_blank_path {
+        sys_bl = sys_bl.with_fb_blank_path(blank_path);
+    }
     let backlight: Box<dyn BacklightControl> = if sys_bl.probe().is_ok() {
         Box::new(sys_bl)
     } else {

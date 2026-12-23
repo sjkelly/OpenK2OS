@@ -1862,6 +1862,7 @@ pub struct K2MotorBus {
     pub bus_errors: BusErrorCounters,
     pub monitor_configured: bool,
     pub monitor_wanted: bool,
+    pub monitor_idle_standby: bool,
     pub monitor_fault_interval_ms: u64,
     pub monitor_cfs_addr: u8,
     pub monitor_cfs_interval_ms: u64,
@@ -1904,6 +1905,7 @@ impl K2MotorBus {
             bus_errors: BusErrorCounters::default(),
             monitor_configured: false,
             monitor_wanted: false,
+            monitor_idle_standby: false,
             monitor_fault_interval_ms: 0,
             monitor_cfs_addr: cfs_addr,
             monitor_cfs_interval_ms: 0,
@@ -2658,12 +2660,23 @@ impl K2MotorBus {
     }
 
     pub fn sync_busd_monitor(&mut self, transport: &mut dyn MotorBusTransport) -> bool {
-        let temp_interval_ms = if self.cfg.temp_poll_interval_s > 0.0 && self.motors_ready {
+        let base_temp_interval_ms = if self.cfg.temp_poll_interval_s > 0.0 && self.motors_ready {
             (self.cfg.temp_poll_interval_s * 1000.0).round() as u64
         } else {
             0
         };
-        let fault_interval_ms = self.monitor_fault_interval_ms;
+        let (fault_interval_ms, temp_interval_ms) = if self.monitor_idle_standby {
+            // Deep idle standby: pause 3 s fault wakeups on idle POWER_SAVE FOC drives and
+            // stretch motor temperature polling to >= 60 s to keep RS-485 bus quiet.
+            let idle_temp_ms = if base_temp_interval_ms > 0 {
+                base_temp_interval_ms.max(60_000)
+            } else {
+                0
+            };
+            (0, idle_temp_ms)
+        } else {
+            (self.monitor_fault_interval_ms, base_temp_interval_ms)
+        };
         let cfs_addr = self.monitor_cfs_addr;
         let cfs_interval_ms = self.monitor_cfs_interval_ms;
         let enabled = fault_interval_ms > 0
@@ -2712,6 +2725,24 @@ impl K2MotorBus {
         self.monitor_wanted = true;
         self.monitor_configured = ok && enabled;
         ok
+    }
+
+    /// Toggle deep-idle standby monitor throttling (`fault_interval_ms=0`, `temp_interval_ms>=60000`).
+    /// Restores full configured polling intervals immediately when `idle == false`.
+    pub fn set_busd_monitor_idle(
+        &mut self,
+        transport: &mut dyn MotorBusTransport,
+        idle: bool,
+    ) -> bool {
+        if self.monitor_idle_standby == idle {
+            return false;
+        }
+        self.monitor_idle_standby = idle;
+        if self.monitor_wanted || self.monitor_configured {
+            self.sync_busd_monitor(transport)
+        } else {
+            true
+        }
     }
 
     pub fn update_busd_monitor(
@@ -21239,5 +21270,32 @@ mod tests {
             .unwrap_err();
         assert!(err_5e.contains("0x5e"), "unexpected error: {err_5e}");
         assert_eq!(tr.calls, 0);
+    }
+
+    #[test]
+    fn busd_monitor_idle_standby_throttles_fault_and_stretches_temp() {
+        let mut cfg = K2MotorBusConfig::default();
+        cfg.temp_poll_interval_s = 15.0;
+        let mut bus = K2MotorBus::new(cfg);
+        bus.motors_ready = true;
+        let mut tr = MockTransport::new();
+
+        assert!(bus.update_busd_monitor(&mut tr, Some(3000), Some(1), Some(0), Some(&[])));
+        let active_cfg = tr.monitor_configs.last().unwrap().clone();
+        assert_eq!(active_cfg["fault_interval_ms"], 3000);
+        assert_eq!(active_cfg["temp_interval_ms"], 15000);
+
+        // Entering idle standby pauses 3 s fault polling and stretches temp polling to 60 s.
+        assert!(bus.set_busd_monitor_idle(&mut tr, true));
+        assert!(!bus.set_busd_monitor_idle(&mut tr, true));
+        let idle_cfg = tr.monitor_configs.last().unwrap().clone();
+        assert_eq!(idle_cfg["fault_interval_ms"], 0);
+        assert_eq!(idle_cfg["temp_interval_ms"], 60000);
+
+        // Waking immediately restores full configured polling.
+        assert!(bus.set_busd_monitor_idle(&mut tr, false));
+        let wake_cfg = tr.monitor_configs.last().unwrap().clone();
+        assert_eq!(wake_cfg["fault_interval_ms"], 3000);
+        assert_eq!(wake_cfg["temp_interval_ms"], 15000);
     }
 }

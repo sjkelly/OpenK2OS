@@ -687,6 +687,7 @@ impl TransparentBridge {
         self.oid = oid;
         self.poll_ticks = profile.transparent_poll_ticks();
         hw.aux_uart_enable(profile.transparent_baud());
+        hw.aux_uart_set_active(false);
         Ok(())
     }
 
@@ -712,6 +713,7 @@ impl TransparentBridge {
             .wrapping_mul(CLOCK_FREQ_HZ)
             .wrapping_add(rem_ms.wrapping_mul(CLOCK_FREQ_HZ / 1000));
         self.deadline = now.wrapping_add(TRANSPARENT_START_DELAY_TICKS).wrapping_add(timeout_ticks);
+        hw.aux_uart_set_active(true);
 
         // Hardware IRQ-driven `USART3` (`nozzle_mcu` bare metal): transmit asynchronously via
         // `USART3_IRQHandler` (`TXEIE`/`RBNEIE`) and arm ONE single deadline timer instead of
@@ -755,6 +757,7 @@ impl TransparentBridge {
                     self.phase = TransparentPhase::Idle;
                     self.timer_active = false;
                     self.ready_reply = true;
+                    hw.aux_uart_set_active(false);
                     return true;
                 }
             }
@@ -782,6 +785,7 @@ impl TransparentBridge {
                     self.phase = TransparentPhase::Idle;
                     self.timer_active = false;
                     self.ready_reply = true;
+                    hw.aux_uart_set_active(false);
                 } else {
                     self.waketime = self.deadline;
                 }
@@ -823,6 +827,7 @@ impl TransparentBridge {
                     self.phase = TransparentPhase::Idle;
                     self.timer_active = false;
                     self.ready_reply = true;
+                    hw.aux_uart_set_active(false);
                     return;
                 }
             }

@@ -722,15 +722,21 @@ impl SpiDev {
         if !self.sw_configured {
             return;
         }
-        if self.has_cs {
-            hw.gpio_write(self.cs_pin, self.cs_active_high);
-        }
         if let Some(bus) = self.hw_bus {
+            // Enable SPI peripheral clock BEFORE CS asserts so Mode-3 CPOL=1 SCK idles HIGH first!
+            hw.spi_hw_set_active(bus, true);
+            if self.has_cs {
+                hw.gpio_write(self.cs_pin, self.cs_active_high);
+            }
             hw.spi_hw_transfer(bus, data, receive);
             if self.has_cs {
                 hw.gpio_write(self.cs_pin, !self.cs_active_high);
             }
+            hw.spi_hw_set_active(bus, false);
             return;
+        }
+        if self.has_cs {
+            hw.gpio_write(self.cs_pin, self.cs_active_high);
         }
         let cpol = (self.mode & 2) != 0;
         let cpha = (self.mode & 1) != 0;

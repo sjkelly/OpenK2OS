@@ -1029,6 +1029,9 @@ pub struct GCodeHost {
     wifi_iface: String,
     wifi_sysfs_dir: PathBuf,
     wifi_power_save_active: bool,
+    sys_led_trigger_path: PathBuf,
+    sys_led_idle_active: bool,
+    busd_monitor_idle_active: bool,
 
     gcode_move: GCodeMoveState,
     print_stats: PrintStatsState,
@@ -1907,6 +1910,9 @@ impl GCodeHost {
             wifi_iface: "wlan0".to_string(),
             wifi_sysfs_dir: PathBuf::from("/sys/class/net"),
             wifi_power_save_active: false,
+            sys_led_trigger_path: PathBuf::from("/sys/class/leds/sys-led/trigger"),
+            sys_led_idle_active: false,
+            busd_monitor_idle_active: false,
             gcode_move: gm,
             print_stats: PrintStatsState::default(),
             sdcard,
@@ -2610,6 +2616,12 @@ impl GCodeHost {
             if self.wifi_power_save_active {
                 self.set_wifi_power_save(false);
             }
+            if self.sys_led_idle_active {
+                self.set_sys_led_idle(false);
+            }
+            if self.busd_monitor_idle_active {
+                self.set_busd_monitor_idle(false);
+            }
         }
         for raw_line in script.split('\n') {
             let Some(gcmd) = parse_gcode_line(raw_line)? else {
@@ -2757,6 +2769,44 @@ impl GCodeHost {
         true
     }
 
+    /// Toggle `sys-led` (`PG6`) heartbeat trigger (`"none"` during idle standby, `"heartbeat"` active).
+    /// Gracefully no-ops when the sysfs LED trigger file is absent or read-only.
+    pub fn set_sys_led_idle(&mut self, idle: bool) -> bool {
+        if !self.sys_led_trigger_path.exists() {
+            self.sys_led_idle_active = false;
+            return false;
+        }
+        if self.sys_led_idle_active == idle {
+            return true;
+        }
+        let trigger = if idle { "none\n" } else { "heartbeat\n" };
+        if std::fs::write(&self.sys_led_trigger_path, trigger).is_ok() {
+            self.sys_led_idle_active = idle;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Throttle `k2busd` background RS-485 monitor during deep idle standby (`fault_interval_ms=0`,
+    /// `temp_interval_ms>=60000`) to stop waking idle FOC drives every 3 s, restoring full configured
+    /// intervals immediately on wake or whenever heaters/printing are active.
+    pub fn set_busd_monitor_idle(&mut self, idle: bool) -> bool {
+        let target = idle && self.is_deep_idle_standby();
+        if self.busd_monitor_idle_active == target {
+            return false;
+        }
+        let (Some(suite), Some(transport)) = (&mut self.suite, &mut self.bus_transport) else {
+            self.busd_monitor_idle_active = false;
+            return false;
+        };
+        let ok = suite
+            .motor_bus
+            .set_busd_monitor_idle(transport.as_mut(), target);
+        self.busd_monitor_idle_active = target;
+        ok
+    }
+
     /// True when the printer is in idle-governor standby with no print, SD stream, homing, or
     /// active heater targets (`> 0.0`), allowing reactor background timers to coalesce.
     pub fn is_deep_idle_standby(&self) -> bool {
@@ -2812,6 +2862,12 @@ impl GCodeHost {
             if self.wifi_power_save_active {
                 self.set_wifi_power_save(false);
             }
+            if self.sys_led_idle_active {
+                self.set_sys_led_idle(false);
+            }
+            if self.busd_monitor_idle_active {
+                self.set_busd_monitor_idle(false);
+            }
             return now + self.idle_timeout_sec.max(0.1);
         }
         let elapsed = now - self.last_activity_time;
@@ -2857,6 +2913,8 @@ impl GCodeHost {
             if enter_cpu_idle {
                 self.set_cpu_governor_idle(true);
                 self.set_wifi_power_save(true);
+                self.set_sys_led_idle(true);
+                self.set_busd_monitor_idle(true);
             }
         }
         NEVER
@@ -3977,6 +4035,8 @@ impl GCodeHost {
                     };
                     let changed = host.set_cpu_governor_idle(idle);
                     host.set_wifi_power_save(idle);
+                    host.set_sys_led_idle(idle);
+                    host.set_busd_monitor_idle(idle);
                     if let Some((gov, mhz)) = host.read_cpu_governor_status() {
                         let freq_str = mhz
                             .map(|f| format!(" ({f} MHz)"))
@@ -18836,6 +18896,18 @@ fitted: no
 
         host.state = PrinterState::Shutdown;
         assert!(!host.is_deep_idle_standby());
+
+        // sys-led idle trigger toggles cleanly and no-ops when missing.
+        host.sys_led_trigger_path = tmp.join("sys_led_missing");
+        assert!(!host.set_sys_led_idle(true));
+        let led_file = tmp.join("sys_led_trigger");
+        fs::write(&led_file, "heartbeat\n").unwrap();
+        host.sys_led_trigger_path = led_file.clone();
+        assert!(host.set_sys_led_idle(true));
+        assert_eq!(fs::read_to_string(&led_file).unwrap().trim(), "none");
+        assert!(host.set_sys_led_idle(true));
+        assert!(host.set_sys_led_idle(false));
+        assert_eq!(fs::read_to_string(&led_file).unwrap().trim(), "heartbeat");
 
         let _ = fs::remove_dir_all(&tmp);
     }

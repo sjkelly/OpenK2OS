@@ -346,6 +346,8 @@ pub unsafe fn timer_isr_ack() {
 pub struct Gd32F303Hal<const ALLOW_USART3: bool> {
     adc_initialized: bool,
     adc_busy: bool,
+    spi0_ctl0: u32,
+    usart3_configured: bool,
 }
 
 impl<const ALLOW_USART3: bool> Gd32F303Hal<ALLOW_USART3> {
@@ -353,7 +355,32 @@ impl<const ALLOW_USART3: bool> Gd32F303Hal<ALLOW_USART3> {
         Self {
             adc_initialized: false,
             adc_busy: false,
+            spi0_ctl0: 0,
+            usart3_configured: false,
         }
+    }
+
+    #[inline(always)]
+    unsafe fn rcu_apb2_set(bits: u32) {
+        let pm = disable_irqs();
+        wr32(RCU_APB2EN, rd32(RCU_APB2EN) | bits);
+        let _ = rd32(RCU_APB2EN);
+        restore_irqs(pm);
+    }
+
+    #[inline(always)]
+    unsafe fn rcu_apb2_clear(bits: u32) {
+        let pm = disable_irqs();
+        wr32(RCU_APB2EN, rd32(RCU_APB2EN) & !bits);
+        restore_irqs(pm);
+    }
+
+    #[inline(always)]
+    unsafe fn rcu_apb1_set(bits: u32) {
+        let pm = disable_irqs();
+        wr32(RCU_APB1EN, rd32(RCU_APB1EN) | bits);
+        let _ = rd32(RCU_APB1EN);
+        restore_irqs(pm);
     }
 
     #[inline(always)]
@@ -371,7 +398,7 @@ impl<const ALLOW_USART3: bool> Gd32F303Hal<ALLOW_USART3> {
         }
         unsafe {
             // Enable ADC1 clock on APB2 (bit 9).
-            wr32(RCU_APB2EN, rd32(RCU_APB2EN) | (1 << 9));
+            Self::rcu_apb2_set(1 << 9);
             wr32(ADC_CTL0, 0);
             // EXTTRIG (1 << 20) | EXTSEL = SWSTART (0b111 << 17) | ADCON (1 << 0).
             // TSVREN (bit 23) is enabled on demand only when PIN_ADC_TEMPERATURE is configured.
@@ -389,6 +416,8 @@ impl<const ALLOW_USART3: bool> Gd32F303Hal<ALLOW_USART3> {
             while (rd32(ADC_CTL1) & (1 << 3)) != 0 {}
             wr32(ADC_CTL1, rd32(ADC_CTL1) | (1 << 2)); // CLB
             while (rd32(ADC_CTL1) & (1 << 2)) != 0 {}
+            // Gate ADC1 APB2 clock off between conversions while keeping ADCON=1 calibration latched.
+            Self::rcu_apb2_clear(1 << 9);
         }
         self.adc_busy = false;
         self.adc_initialized = true;
@@ -607,9 +636,15 @@ impl<const ALLOW_USART3: bool> McuHardware for Gd32F303Hal<ALLOW_USART3> {
         };
         self.ensure_adc_init();
         if pin == PIN_ADC_TEMPERATURE {
+            let pm = mask_timer_irqs();
             unsafe {
+                Self::rcu_apb2_set(1 << 9);
                 wr32(ADC_CTL1, rd32(ADC_CTL1) | (1 << 23)); // TSVREN
+                if !self.adc_busy {
+                    Self::rcu_apb2_clear(1 << 9);
+                }
             }
+            restore_timer_irqs(pm);
         } else {
             Self::configure_gpio_mode(pin, 0x0); // Analog input mode
         }
@@ -625,6 +660,7 @@ impl<const ALLOW_USART3: bool> McuHardware for Gd32F303Hal<ALLOW_USART3> {
         };
         self.ensure_adc_init();
         unsafe {
+            Self::rcu_apb2_set(1 << 9);
             wr32(ADC_RSQ2, (ch as u32) & 0x1F);
             let mut ctl1 = rd32(ADC_CTL1) | (1 << 22); // SWSTART
             if ch == 16 {
@@ -637,10 +673,14 @@ impl<const ALLOW_USART3: bool> McuHardware for Gd32F303Hal<ALLOW_USART3> {
     }
 
     fn adc_poll_sample(&mut self) -> Option<u16> {
+        if !self.adc_busy {
+            return None;
+        }
         unsafe {
             if (rd32(ADC_STAT) & 0x02) != 0 {
                 let val = (rd32(ADC_RDATA) & 0x0FFF) as u16;
                 self.adc_busy = false;
+                Self::rcu_apb2_clear(1 << 9);
                 Some(val)
             } else {
                 None
@@ -734,8 +774,8 @@ impl<const ALLOW_USART3: bool> McuHardware for Gd32F303Hal<ALLOW_USART3> {
         }
         let pm = mask_timer_irqs();
         unsafe {
-            // Enable SPI0 clock on 120 MHz APB2 (bit 12).
-            wr32(RCU_APB2EN, rd32(RCU_APB2EN) | (1 << 12));
+            // Enable SPI0 clock on 120 MHz APB2 (bit 12) for configuration, then gate off until transfer.
+            Self::rcu_apb2_set(1 << 12);
             // PA5 (SCK) & PA7 (MOSI) = AF_PP 50 MHz (0xB), PA6 (MISO) = Input Floating (0x4).
             Self::configure_gpio_mode(PA5, 0xB);
             Self::configure_gpio_mode(PA7, 0xB);
@@ -751,9 +791,29 @@ impl<const ALLOW_USART3: bool> McuHardware for Gd32F303Hal<ALLOW_USART3> {
             // SWNSSEN (1<<9) | SWNSS (1<<8) | SPIEN (1<<6) | PSC[2:0] | MSTMOD (1<<2) | CKPL | CKPH.
             let ctl0 = (1 << 9) | (1 << 8) | (1 << 6) | (psc << 3) | (1 << 2) | (mode as u32 & 3);
             wr32(SPI0_CTL0, ctl0);
+            self.spi0_ctl0 = ctl0;
+            Self::rcu_apb2_clear(1 << 12);
         }
         restore_timer_irqs(pm);
         true
+    }
+
+    fn spi_hw_set_active(&mut self, bus: u8, active: bool) {
+        if bus != 0 || self.spi0_ctl0 == 0 {
+            return;
+        }
+        unsafe {
+            if active {
+                Self::rcu_apb2_set(1 << 12);
+                wr32(SPI0_CTL0, self.spi0_ctl0);
+                let _ = rd32(SPI0_STAT);
+                // Allow SCK idle level (CPOL=1) to settle before caller asserts CS LOW.
+                let t0 = rd32(DWT_CYCCNT);
+                while rd32(DWT_CYCCNT).wrapping_sub(t0) < 60 {}
+            } else {
+                Self::rcu_apb2_clear(1 << 12);
+            }
+        }
     }
 
     fn spi_hw_transfer(&mut self, bus: u8, data: &mut [u8], receive: bool) {
@@ -761,6 +821,10 @@ impl<const ALLOW_USART3: bool> McuHardware for Gd32F303Hal<ALLOW_USART3> {
             return;
         }
         unsafe {
+            let was_gated = (rd32(RCU_APB2EN) & (1 << 12)) == 0;
+            if was_gated {
+                Self::rcu_apb2_set(1 << 12);
+            }
             if (rd32(SPI0_STAT) & SPI_STAT_RBNE) != 0 {
                 let _ = rd32(SPI0_DATA);
             }
@@ -774,6 +838,9 @@ impl<const ALLOW_USART3: bool> McuHardware for Gd32F303Hal<ALLOW_USART3> {
                 }
             }
             while (rd32(SPI0_STAT) & SPI_STAT_TRANS) != 0 {}
+            if was_gated {
+                Self::rcu_apb2_clear(1 << 12);
+            }
         }
     }
 
@@ -788,9 +855,10 @@ impl<const ALLOW_USART3: bool> McuHardware for Gd32F303Hal<ALLOW_USART3> {
         }
         unsafe {
             // Enable USART3 clock on APB1 (bit 18).
-            wr32(RCU_APB1EN, rd32(RCU_APB1EN) | (1 << 18));
-            // PB10 = AF_PP 50 MHz (0xB), PB11 = Input Floating (0x4).
+            Self::rcu_apb1_set(1 << 18);
+            // PB10 = AF_PP 50 MHz (0xB, OCTL=1 idle HIGH), PB11 = Input Floating (0x4).
             let pb = gpio_base(1);
+            wr32(pb + GPIO_BOP_OFF, 1 << 10);
             let ctl1 = rd32(pb + GPIO_CTL1_OFF) & !0x0000_FF00;
             wr32(pb + GPIO_CTL1_OFF, ctl1 | 0x0000_4B00);
 
@@ -814,6 +882,7 @@ impl<const ALLOW_USART3: bool> McuHardware for Gd32F303Hal<ALLOW_USART3> {
                 NVIC_ISER + (USART3_IRQN / 32) * 4,
                 1u32 << (USART3_IRQN % 32),
             );
+            self.usart3_configured = true;
         }
     }
 
@@ -824,6 +893,8 @@ impl<const ALLOW_USART3: bool> McuHardware for Gd32F303Hal<ALLOW_USART3> {
         let n = bytes.len().min(USART3_BUF_LEN);
         let pm = disable_irqs();
         unsafe {
+            wr32(RCU_APB1EN, rd32(RCU_APB1EN) | (1 << 18));
+            let _ = rd32(RCU_APB1EN);
             let dst = addr_of_mut!(G_USART3_TX_BUF).cast::<u8>();
             for (i, &b) in bytes[..n].iter().enumerate() {
                 write_volatile(dst.add(i), b);
@@ -842,12 +913,36 @@ impl<const ALLOW_USART3: bool> McuHardware for Gd32F303Hal<ALLOW_USART3> {
         }
         let pm = disable_irqs();
         unsafe {
-            let ctl0 = rd32(USART3_BASE + USART_CTL0_OFF);
-            wr32(USART3_BASE + USART_CTL0_OFF, ctl0 & !USART_CTL0_TXEIE);
+            if (rd32(RCU_APB1EN) & (1 << 18)) != 0 {
+                let ctl0 = rd32(USART3_BASE + USART_CTL0_OFF);
+                wr32(USART3_BASE + USART_CTL0_OFF, ctl0 & !USART_CTL0_TXEIE);
+            }
             write_volatile(addr_of_mut!(G_USART3_TX_LEN), 0);
             write_volatile(addr_of_mut!(G_USART3_TX_POS), 0);
             write_volatile(addr_of_mut!(G_USART3_RX_HEAD), 0);
             write_volatile(addr_of_mut!(G_USART3_RX_TAIL), 0);
+            wr32(RCU_APB1EN, rd32(RCU_APB1EN) & !(1 << 18));
+        }
+        restore_irqs(pm);
+    }
+
+    fn aux_uart_set_active(&mut self, active: bool) {
+        if !ALLOW_USART3 || !self.usart3_configured {
+            return;
+        }
+        let pm = disable_irqs();
+        unsafe {
+            if active {
+                wr32(RCU_APB1EN, rd32(RCU_APB1EN) | (1 << 18));
+                let _ = rd32(RCU_APB1EN);
+            } else if (rd32(RCU_APB1EN) & (1 << 18)) != 0 {
+                let tx_done = read_volatile(addr_of!(G_USART3_TX_POS))
+                    >= read_volatile(addr_of!(G_USART3_TX_LEN))
+                    && (rd32(USART3_BASE + USART_STAT_OFF) & USART_STAT_TC) != 0;
+                if tx_done {
+                    wr32(RCU_APB1EN, rd32(RCU_APB1EN) & !(1 << 18));
+                }
+            }
         }
         restore_irqs(pm);
     }

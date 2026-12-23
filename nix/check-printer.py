@@ -395,9 +395,15 @@ def print_report(info: dict, host: str) -> None:
 
     if info.get("is_phase3"):
         s6 = info.get("s6_services") or {}
+        wlan_up = s6.get("net-wlan0") == "up"
         up_svcs = [k for k, v in s6.items() if v == "up"]
-        down_svcs = [k for k, v in s6.items() if v != "up" and k != "tune-irq"]
+        parked_svcs = [k for k, v in s6.items() if v != "up" and k == "net-eth0" and wlan_up]
+        down_svcs = [
+            k for k, v in s6.items()
+            if v != "up" and k != "tune-irq" and k not in parked_svcs
+        ]
         print(f"  s6 Services:        {len(up_svcs)} up ({', '.join(up_svcs)})"
+              + (f" | parked: {', '.join(parked_svcs)}" if parked_svcs else "")
               + (f" | DOWN: {', '.join(down_svcs)}" if down_svcs else ""))
         print(f"  k2busd Socket:      {info.get('k2busd_ping') or 'NOT REACHABLE'}")
         if info.get("irq_affinity"):

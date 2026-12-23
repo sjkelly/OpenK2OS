@@ -55,6 +55,17 @@ impl VirtualCs1237 {
 
     pub fn on_pin_change(&mut self, clk: bool, sdo_out: bool, _sdo_is_out: bool, now: u32) {
         self.tick(now);
+        // CS1237 datasheet: holding SCLK HIGH >= 100 us (12,000 ticks @ 120 MHz) enters power-down;
+        // falling SCLK wakes cleanly with bit counter reset and DRDY ready.
+        if !clk && self.prev_clk && now.wrapping_sub(self.last_clk_tick) >= 12_000 {
+            if self.clk_count == 1 && self.sample_idx > 0 {
+                self.sample_idx -= 1;
+            }
+            self.clk_count = 0;
+            self.sdo_level = false;
+            self.prev_clk = false;
+            return;
+        }
         if clk && !self.prev_clk {
             self.last_clk_tick = now;
             if self.clk_count == 0 {

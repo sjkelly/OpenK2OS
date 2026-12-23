@@ -75,6 +75,12 @@ mod tests {
             if !self.enabled {
                 return None;
             }
+            if !clk && self.prev_clk && now.wrapping_sub(self.last_clk_tick) >= 12_000 {
+                // CS1237 exited power-down (SCLK held HIGH >= 100 us): reset bit counter cleanly.
+                self.clk_count = 0;
+                self.prev_clk = false;
+                return Some(false);
+            }
             if clk && !self.prev_clk {
                 // CS1237 resets bit counter after an idle gap (> 40 us = 4,800 ticks @ 120 MHz).
                 if self.clk_count != 0 && now.wrapping_sub(self.last_clk_tick) > 4_800 {
@@ -91,7 +97,7 @@ mod tests {
                 let sdo_val = if c <= 24 {
                     let bit = 24 - c;
                     Some((((self.cur_sample as u32) >> bit) & 1) != 0)
-                } else if c <= 27 {
+                } else if c <= 29 {
                     Some(true)
                 } else if (30..=36).contains(&c) {
                     if sdo_is_out {
@@ -138,6 +144,7 @@ mod tests {
         gpio_write_log: Vec<(u32, u8, bool)>,
         enable_hw_accel: bool,
         hw_spi_transfers: u32,
+        hw_spi_active_log: Vec<bool>,
         hw_exti_counts: [(u32, u32); 6],
         baud_cycles: u32,
         hw_pwm_duties: [(u32, u32); 64],
@@ -148,6 +155,7 @@ mod tests {
         host_rx: VecDeque<u8>,
         host_tx: Vec<u8>,
         aux_baud: u32,
+        aux_active_log: Vec<bool>,
         aux_tx: Vec<u8>,
         aux_rx: VecDeque<u8>,
         cs1237: Option<VirtualCs1237>,
@@ -183,6 +191,7 @@ mod tests {
                 gpio_write_log: Vec::new(),
                 enable_hw_accel: false,
                 hw_spi_transfers: 0,
+                hw_spi_active_log: Vec::new(),
                 hw_exti_counts: [(0, 0); 6],
                 baud_cycles: 0,
                 hw_pwm_duties: [(0, 0); 64],
@@ -193,6 +202,7 @@ mod tests {
                 host_rx: VecDeque::new(),
                 host_tx: Vec::new(),
                 aux_baud: 0,
+                aux_active_log: Vec::new(),
                 aux_tx: Vec::new(),
                 aux_rx: VecDeque::new(),
                 cs1237: None,
@@ -374,6 +384,9 @@ mod tests {
         fn aux_uart_enable(&mut self, baud: u32) {
             self.aux_baud = baud;
         }
+        fn aux_uart_set_active(&mut self, active: bool) {
+            self.aux_active_log.push(active);
+        }
         fn aux_uart_tx_ready(&self) -> bool {
             true
         }
@@ -411,6 +424,11 @@ mod tests {
         }
         fn spi_hw_configure_bus(&mut self, bus: u8, _mode: u8, _rate: u32) -> bool {
             self.enable_hw_accel && bus == 0
+        }
+        fn spi_hw_set_active(&mut self, bus: u8, active: bool) {
+            if self.enable_hw_accel && bus == 0 {
+                self.hw_spi_active_log.push(active);
+            }
         }
         fn spi_hw_transfer(&mut self, _bus: u8, data: &mut [u8], receive: bool) {
             self.hw_spi_transfers += 1;
@@ -816,6 +834,8 @@ mod tests {
         stp.push_u8(0);
         stp.push_u8(1);
         send_host_cmd(&mut eng, &mut seq, &stp);
+        // Simulate realistic >100 us idle gap while CS1237 is powered down before apax wakes it.
+        eng.hw.clock = eng.hw.clock.wrapping_add(15_000);
         assert!(eng.hw.gpio_read_output(PA15));
     }
 
@@ -1445,6 +1465,8 @@ mod tests {
         stp.push_u8(0);
         stp.push_u8(1);
         send_host_cmd(&mut eng, &mut seq, &stp);
+        // Simulate realistic >100 us idle gap while CS1237 is powered down before apax wakes it.
+        eng.hw.clock = eng.hw.clock.wrapping_add(15_000);
 
         // Read slices (is_src=true and is_src=false, plus out-of-bounds ch)
         for is_src in [0u8, 1u8] {
@@ -2574,5 +2596,120 @@ mod tests {
         eng.trigger_shutdown(ShutdownReason::CommandRequest);
         assert!(!eng.digital_outs[0].hw_pwm);
         assert!(!eng.hw.hw_pwm_attached[PA0 as usize]);
+    }
+
+    #[test]
+    fn cs1237_power_down_and_usart3_on_demand_clock_gating() {
+        let mut eng = McuEngine::<SimHw, 64, NozzleBoardSpec>::new_const(
+            SimHw::new(),
+            BoardProfile::NozzleGd32f303xb,
+        );
+        let mut seq = 0u8;
+        let mut alloc = MsgBuilder::new(cmd::ALLOCATE_OIDS);
+        alloc.push_u8(4);
+        send_host_cmd(&mut eng, &mut seq, &alloc);
+
+        // Configure prtouch_pres -> CS1237 SCLK (PB13) must park HIGH (< 1 uA power-down).
+        let mut cp = MsgBuilder::new(cmd::CONFIG_PRTOUCH_PRES);
+        cp.push_u8(0);
+        cp.push_u8(0);
+        cp.push_u32(PA15 as u32);
+        cp.push_u32(PB13 as u32);
+        cp.push_u32(PB14 as u32);
+        send_host_cmd(&mut eng, &mut seq, &cp);
+        assert!(
+            eng.hw.gpio_read_output(PB13),
+            "CS1237 SCLK (PB13) must park HIGH on config for < 1 uA power-down"
+        );
+
+        // Start prtouch_pres -> SCLK pulls LOW to wake CS1237.
+        let mut sp = MsgBuilder::new(cmd::START_PRTOUCH_PRES);
+        sp.push_u8(0);
+        sp.push_u8(0x3C);
+        sp.push_u32(150_000);
+        sp.push_u8(0);
+        sp.push_u8(0);
+        sp.push_u32(0);
+        sp.push_i32(100);
+        sp.push_i32(500);
+        sp.push_i32(50);
+        sp.push_u32(64);
+        send_host_cmd(&mut eng, &mut seq, &sp);
+        assert!(
+            !eng.hw.gpio_read_output(PB13),
+            "CS1237 SCLK (PB13) must pull LOW on start to wake ADC"
+        );
+
+        // Stop prtouch_pres -> SCLK returns HIGH to re-enter power-down.
+        let mut stop = MsgBuilder::new(cmd::STOP_PRTOUCH_PRES);
+        stop.push_u8(0);
+        stop.push_u8(1);
+        send_host_cmd(&mut eng, &mut seq, &stop);
+        assert!(
+            eng.hw.gpio_read_output(PB13),
+            "CS1237 SCLK (PB13) must return HIGH on stop for < 1 uA power-down"
+        );
+
+        // Configure transparent bridge -> USART3 gated OFF immediately on idle,
+        // enabled on send, and gated OFF again once reply frame completes.
+        let mut ct = MsgBuilder::new(cmd::CONFIG_TRANSPARENT);
+        ct.push_u8(1);
+        send_host_cmd(&mut eng, &mut seq, &ct);
+        assert_eq!(eng.hw.aux_active_log.last(), Some(&false));
+
+        let mut ts = MsgBuilder::new(cmd::TRANSPARENT_SEND);
+        ts.push_u8(1);
+        ts.push_bytes(&[0xF7, 0x81, 0x02, 0x00, 0xAA]);
+        ts.push_u32(20);
+        send_host_cmd(&mut eng, &mut seq, &ts);
+        assert_eq!(eng.hw.aux_active_log.last(), Some(&true));
+
+        // Pump TX + inject 5-byte 0xF7 reply (`LEN=2` -> 5 bytes total) -> USART3 gates OFF.
+        eng.hw.aux_rx.extend([0xF7, 0x81, 0x02, 0x01, 0x55]);
+        for _ in 0..32 {
+            eng.hw.clock = eng.hw.clock.wrapping_add(3_000);
+            eng.on_timer_isr();
+            eng.poll_background();
+        }
+        assert_eq!(
+            eng.hw.aux_active_log.last(),
+            Some(&false),
+            "USART3 must gate OFF once transparent reply finishes"
+        );
+
+        // PRTouch APAX wakes CS1237 on start and re-parks on stop when pres is inactive.
+        let mut ca = MsgBuilder::new(cmd::CONFIG_PRTOUCH_APAX);
+        ca.push_u8(2);
+        ca.push_u8(0);
+        send_host_cmd(&mut eng, &mut seq, &ca);
+        let mut sa = MsgBuilder::new(cmd::START_PRTOUCH_APAX);
+        sa.push_u8(2);
+        sa.push_u8(0x3C);
+        sa.push_u32(50_000);
+        send_host_cmd(&mut eng, &mut seq, &sa);
+        assert!(!eng.hw.gpio_read_output(PB13), "APAX start must wake CS1237");
+        let mut sta = MsgBuilder::new(cmd::STOP_PRTOUCH_APAX);
+        sta.push_u8(2);
+        send_host_cmd(&mut eng, &mut seq, &sta);
+        assert!(eng.hw.gpio_read_output(PB13), "APAX stop must park CS1237");
+
+        // Hardware SPI0 activates before CS asserts and gates off after CS deasserts.
+        eng.hw.enable_hw_accel = true;
+        let mut cspi = MsgBuilder::new(cmd::CONFIG_SPI);
+        cspi.push_u8(3);
+        cspi.push_u8(PA4);
+        cspi.push_u8(0);
+        send_host_cmd(&mut eng, &mut seq, &cspi);
+        let mut sbus = MsgBuilder::new(cmd::SPI_SET_BUS);
+        sbus.push_u8(3);
+        sbus.push_u32(0);
+        sbus.push_u32(3);
+        sbus.push_u32(5_000_000);
+        send_host_cmd(&mut eng, &mut seq, &sbus);
+        let mut tx = MsgBuilder::new(cmd::SPI_TRANSFER);
+        tx.push_u8(3);
+        tx.push_bytes(&[0x8F, 0x00]);
+        send_host_cmd(&mut eng, &mut seq, &tx);
+        assert_eq!(eng.hw.hw_spi_active_log, vec![true, false]);
     }
 }

@@ -38,5 +38,33 @@ HOST_NAME=$(tr -d ' \t\r\n' < /etc/hostname 2>/dev/null || hostname 2>/dev/null 
 [ -n "$HOST_NAME" ] || HOST_NAME=k2plus
 
 ip link set dev "$IFACE" up 2>/dev/null || ifconfig "$IFACE" up 2>/dev/null || true
+
+# Wait up to 6 s for Ethernet PHY autonegotiation and brcmfmac wlan0 probe.
+# Fast-path exits immediately (0 s) when carrier=1 (plugged-in Ethernet or QEMU).
+# When no Ethernet cable is linked AND wlan0 is present (and /etc/k2-eth0-always-up
+# is absent), power down eth0 (RTL8201F BMCR_PDOWN) and unbind dwmac-sun8i so
+# emac-25M (25 MHz) and bus-emac (200 MHz) gate completely off (~250-350 mW saved).
+if [ ! -f /etc/k2-eth0-always-up ]; then
+    w=0
+    carrier=$(cat "/sys/class/net/$IFACE/carrier" 2>/dev/null || echo 0)
+    while [ "$carrier" != "1" ] && [ "$w" -lt 6 ]; do
+        if [ "$w" -ge 4 ] && [ -d /sys/class/net/wlan0 ]; then
+            break
+        fi
+        sleep 1
+        w=$((w + 1))
+        carrier=$(cat "/sys/class/net/$IFACE/carrier" 2>/dev/null || echo 0)
+    done
+    if [ "$carrier" != "1" ] && [ -d /sys/class/net/wlan0 ]; then
+        echo "net-eth0: no link on $IFACE after ${w}s and wlan0 present; powering down $IFACE and unbinding dwmac-sun8i"
+        ip link set dev "$IFACE" down 2>/dev/null || ifconfig "$IFACE" down 2>/dev/null || true
+        if [ -w /sys/bus/platform/drivers/dwmac-sun8i/unbind ] && [ -e /sys/bus/platform/drivers/dwmac-sun8i/4500000.ethernet ]; then
+            printf '%s' "4500000.ethernet" > /sys/bus/platform/drivers/dwmac-sun8i/unbind 2>/dev/null || true
+        fi
+        s6-svc -d . 2>/dev/null || true
+        exit 0
+    fi
+fi
+
 exec taskset 0x1 /sbin/udhcpc -i "$IFACE" -p "$PIDFILE" -f -S -t 5 -T 5 \
     -x "hostname:$HOST_NAME" -s /usr/libexec/udhcpc-script
