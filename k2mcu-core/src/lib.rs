@@ -1038,6 +1038,55 @@ mod tests {
         assert_eq!(vlq_decode_u8(body, &mut p).unwrap(), 0);
         assert_eq!(vlq_decode_bytes(body, &mut p).unwrap(), &reply_frame);
 
+        // 3b. Transparent RS485 dynamic baud tracking (`0xF7 ... 0x0D <code, A5, 5A>`) + 10 s deadman revert!
+        let mut ts_625 = MsgBuilder::new(cmd::TRANSPARENT_SEND);
+        ts_625.push_u8(0);
+        ts_625.push_bytes(&[0xF7, 0x81, 0x06, 0x00, 0x0D, 0x01, 0xA5, 0x5A, 0x00]);
+        ts_625.push_u32(50);
+        send_host_cmd(&mut noz, &mut nseq, &ts_625);
+        let reply_625 = [0xF7u8, 0x81, 0x04, 0x00, 0x0D, 0x01, 0x00];
+        for tick in 0..30 {
+            noz.hw.clock = noz.hw.clock.wrapping_add(30_000);
+            if tick == 10 {
+                for &b in &reply_625 {
+                    noz.hw.aux_rx.push_back(b);
+                }
+            }
+            noz.on_timer_isr();
+            noz.poll_background();
+        }
+        assert_eq!(noz.hw.aux_baud, 625_000, "unicast 0x0D reply must switch USART3 to 625k");
+        let _ = drain_host_responses(&mut noz);
+
+        // Broadcast 1.25M (no reply -> switches on deadline!)
+        let mut ts_1250 = MsgBuilder::new(cmd::TRANSPARENT_SEND);
+        ts_1250.push_u8(0);
+        ts_1250.push_bytes(&[0xF7, 0xFF, 0x06, 0x00, 0x0D, 0x02, 0xA5, 0x5A, 0x00]);
+        ts_1250.push_u32(5);
+        send_host_cmd(&mut noz, &mut nseq, &ts_1250);
+        for _ in 0..40 {
+            noz.hw.clock = noz.hw.clock.wrapping_add(30_000);
+            noz.on_timer_isr();
+            noz.poll_background();
+        }
+        assert_eq!(noz.hw.aux_baud, 1_250_000, "broadcast 0x0D must switch USART3 to 1.25M");
+        let _ = drain_host_responses(&mut noz);
+
+        // Advance clock by > 10.0 s (1,200,000,000 ticks) and send next frame -> auto-reverts to 230.4k!
+        noz.hw.clock = noz.hw.clock.wrapping_add(1_250_000_000);
+        let mut ts_after = MsgBuilder::new(cmd::TRANSPARENT_SEND);
+        ts_after.push_u8(0);
+        ts_after.push_bytes(&[0xF7, 0x81, 0x03, 0x00, 0x0F, 0x12]);
+        ts_after.push_u32(5);
+        send_host_cmd(&mut noz, &mut nseq, &ts_after);
+        assert_eq!(noz.hw.aux_baud, 230_400, "10.0 s silence must auto-revert USART3 to 230.4k!");
+        for _ in 0..40 {
+            noz.hw.clock = noz.hw.clock.wrapping_add(30_000);
+            noz.on_timer_isr();
+            noz.poll_background();
+        }
+        let _ = drain_host_responses(&mut noz);
+
         // 4. LIS2DW software SPI WHO_AM_I & FIFO streaming on `nozzle_mcu`
         noz.hw.attach_lis2dw(PA4, PA5, PA7, PA6);
         for k in 0..8u8 {

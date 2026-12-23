@@ -7,6 +7,7 @@ pub const TIMER2_BASE: u32 = 0x4000_0400;
 pub const TIMER5_BASE: u32 = 0x4000_1000;
 pub const FWDGT_BASE: u32 = 0x4000_3000;
 pub const USART0_BASE: u32 = 0x4001_3800;
+pub const DMA_BASE: u32 = 0x4002_0000;
 pub const RCU_BASE: u32 = 0x4002_1000;
 pub const FMC_WS: u32 = 0x4002_2000;
 pub const GPIOA_BASE: u32 = 0x4800_0000;
@@ -25,6 +26,7 @@ pub const RCU_CTL_HXTALSTB: u32 = 1 << 17;
 pub const RCU_CTL_PLLEN: u32 = 1 << 24;
 pub const RCU_CTL_PLLSTB: u32 = 1 << 25;
 
+pub const RCU_AHB_DMAEN: u32 = 1 << 0;
 pub const RCU_AHB_PAEN: u32 = 1 << 17;
 pub const RCU_APB2_USART0EN: u32 = 1 << 14;
 pub const RCU_APB1_TIMER2EN: u32 = 1 << 1;
@@ -60,6 +62,7 @@ pub const USART_CTL0_TEN: u32 = 1 << 3;
 pub const USART_CTL0_RBNEIE: u32 = 1 << 5;
 pub const USART_CTL0_RTIE: u32 = 1 << 26;
 pub const USART_CTL1_RTEN: u32 = 1 << 23;
+pub const USART_CTL2_DENR: u32 = 1 << 6;
 pub const USART_STAT_FERR: u32 = 1 << 1;
 pub const USART_STAT_NERR: u32 = 1 << 2;
 pub const USART_STAT_ORERR: u32 = 1 << 3;
@@ -68,6 +71,23 @@ pub const USART_STAT_TC: u32 = 1 << 6;
 pub const USART_STAT_TBE: u32 = 1 << 7;
 pub const USART_STAT_RTF: u32 = 1 << 11;
 pub const USART_INTC_CLEAR_ALL: u32 = (1 << 1) | (1 << 2) | (1 << 3) | (1 << 6) | (1 << 11);
+
+/// `USART0` `BAUD` divisors at `72.000 MHz` PCLK2:
+/// - `230,400`: `312` (`+0.16%`)
+/// - `625,000`: `115` (`+0.17%`)
+/// - `1,250,000`: `58` (`-0.69%`)
+pub const USART0_BAUD_230400: u32 = 312;
+pub const USART0_BAUD_625000: u32 = 115;
+pub const USART0_BAUD_1250000: u32 = 58;
+
+// DMA Channel 2 (`USART0_RX` default mapping on GD32E230): `DMA_BASE + 0x08 + 2 * 20 = 0x4002_0030`
+pub const DMA_CH2_BASE: u32 = DMA_BASE + 0x08 + 2 * 20;
+pub const DMA_CH2_CTL: u32 = DMA_CH2_BASE + 0x00;
+pub const DMA_CH2_CNT: u32 = DMA_CH2_BASE + 0x04;
+pub const DMA_CH2_PADDR: u32 = DMA_CH2_BASE + 0x08;
+pub const DMA_CH2_MADDR: u32 = DMA_CH2_BASE + 0x0C;
+/// `CHEN=1 | CMEN=1 (bit 5) | MNAGA=1 (bit 7) | PRIO=High (bits 13:12 = 10)`
+pub const DMA_CTL_CIRCULAR_RX_HIGH: u32 = (1 << 0) | (1 << 5) | (1 << 7) | (0b10 << 12);
 
 // TIMER2 (PA7 AF1 muted PWM)
 pub const TIMER2_CTL0: u32 = TIMER2_BASE + 0x00;

@@ -650,6 +650,10 @@ pub struct TransparentBridge {
     expected_len: usize,
     deadline: u32,
     ready_reply: bool,
+    active_baud: u32,
+    pending_baud: u32,
+    pending_is_bcast: bool,
+    last_activity_tick: u32,
 }
 
 impl TransparentBridge {
@@ -669,6 +673,12 @@ impl TransparentBridge {
             expected_len: 0,
             deadline: 0,
             ready_reply: false,
+            // Zero-initialized so static `McuEngine` stays in `.bss` (0 Flash bytes);
+            // `config()` sets `active_baud = profile.transparent_baud()`.
+            active_baud: 0,
+            pending_baud: 0,
+            pending_is_bcast: false,
+            last_activity_tick: 0,
         }
     }
 
@@ -686,7 +696,9 @@ impl TransparentBridge {
         self.configured = true;
         self.oid = oid;
         self.poll_ticks = profile.transparent_poll_ticks();
-        hw.aux_uart_enable(profile.transparent_baud());
+        self.active_baud = profile.transparent_baud();
+        self.last_activity_tick = hw.clock_ticks();
+        hw.aux_uart_enable(self.active_baud);
         hw.aux_uart_set_active(false);
         Ok(())
     }
@@ -700,13 +712,39 @@ impl TransparentBridge {
         if write.len() > TRANSPARENT_MAX_LEN {
             return Err(ShutdownReason::DataIsTooLong);
         }
+        let now = hw.clock_ticks();
+        // Mirror `k2foc-fw`'s 10.0 s RS-485 baud deadman so `USART3` never stays out of sync with `022`.
+        if self.active_baud != 0
+            && self.active_baud != 230_400
+            && now.wrapping_sub(self.last_activity_tick) >= 10u32.wrapping_mul(CLOCK_FREQ_HZ)
+        {
+            self.active_baud = 230_400;
+            hw.aux_uart_enable(230_400);
+        }
+        self.pending_baud = 0;
+        self.pending_is_bcast = false;
+        if write.len() == 9
+            && write[0] == 0xF7
+            && write[2] == 0x06
+            && write[3] == 0x00
+            && write[4] == 0x0D
+            && write[5] <= 2
+            && write[6] == 0xA5
+            && write[7] == 0x5A
+        {
+            self.pending_baud = match write[5] {
+                1 => 625_000,
+                2 => 1_250_000,
+                _ => 230_400,
+            };
+            self.pending_is_bcast = write[1] == 0xFE || write[1] == 0xFF;
+        }
         self.tx_len = write.len();
         self.tx_pos = 0;
         self.tx_buf[..write.len()].copy_from_slice(write);
         self.rx_pos = 0;
         self.expected_len = TRANSPARENT_MAX_LEN;
         self.ready_reply = false;
-        let now = hw.clock_ticks();
         let whole_s = timeout_ms / 1000;
         let rem_ms = timeout_ms % 1000;
         let timeout_ticks = whole_s
@@ -757,6 +795,13 @@ impl TransparentBridge {
                     self.phase = TransparentPhase::Idle;
                     self.timer_active = false;
                     self.ready_reply = true;
+                    self.last_activity_tick = hw.clock_ticks();
+                    if self.pending_baud != 0 {
+                        let nb = self.pending_baud;
+                        self.pending_baud = 0;
+                        self.active_baud = nb;
+                        hw.aux_uart_enable(nb);
+                    }
                     hw.aux_uart_set_active(false);
                     return true;
                 }
@@ -785,6 +830,15 @@ impl TransparentBridge {
                     self.phase = TransparentPhase::Idle;
                     self.timer_active = false;
                     self.ready_reply = true;
+                    if self.pending_baud != 0 && self.pending_is_bcast {
+                        let nb = self.pending_baud;
+                        self.pending_baud = 0;
+                        self.active_baud = nb;
+                        self.last_activity_tick = now;
+                        hw.aux_uart_enable(nb);
+                    } else {
+                        self.pending_baud = 0;
+                    }
                     hw.aux_uart_set_active(false);
                 } else {
                     self.waketime = self.deadline;
@@ -827,6 +881,15 @@ impl TransparentBridge {
                     self.phase = TransparentPhase::Idle;
                     self.timer_active = false;
                     self.ready_reply = true;
+                    if self.pending_baud != 0 && self.pending_is_bcast {
+                        let nb = self.pending_baud;
+                        self.pending_baud = 0;
+                        self.active_baud = nb;
+                        self.last_activity_tick = now;
+                        hw.aux_uart_enable(nb);
+                    } else {
+                        self.pending_baud = 0;
+                    }
                     hw.aux_uart_set_active(false);
                     return;
                 }

@@ -192,12 +192,22 @@ pub trait BusTransport {
     fn close(&mut self);
     fn reset_input_buffer(&mut self) -> io::Result<()>;
     fn write_all_and_drain(&mut self, data: &[u8], stop_fd: Option<RawFd>) -> io::Result<()>;
+    /// Fast write without `tcdrain()` jiffy stall (Linux `8250_dw` `tcdrain()` sleeps `2 jiffies = 8.0 ms`
+    /// at `HZ=250`). Safe for half-duplex request-response frames over auto-direction RS-485 where the
+    /// following `poll_read()` inherently waits for wire completion; keep `write_all_and_drain()` for
+    /// broadcasts, baud switches, and port teardown.
+    fn write_all_fast(&mut self, data: &[u8], stop_fd: Option<RawFd>) -> io::Result<()> {
+        self.write_all_and_drain(data, stop_fd)
+    }
     fn poll_read(
         &mut self,
         dst: &mut [u8],
         deadline: Instant,
         stop_fd: Option<RawFd>,
     ) -> io::Result<PollRead>;
+    fn set_baud(&mut self, _baud: u32) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 pub fn baud_to_speed(baud: u32) -> io::Result<libc::speed_t> {
@@ -234,7 +244,7 @@ fn baud_to_std_speed(baud: u32) -> Option<libc::speed_t> {
     })
 }
 
-fn validate_baud(baud: u32) -> io::Result<()> {
+pub fn validate_baud(baud: u32) -> io::Result<()> {
     if baud_to_std_speed(baud).is_some() || matches!(baud, 250_000 | 625_000 | 1_250_000) {
         return Ok(());
     }
@@ -387,7 +397,7 @@ impl SerialPort {
         Ok(())
     }
 
-    pub fn write_all_and_drain(&mut self, data: &[u8], stop_fd: Option<RawFd>) -> io::Result<()> {
+    pub fn write_all_fast(&mut self, data: &[u8], stop_fd: Option<RawFd>) -> io::Result<()> {
         let mut offset = 0usize;
         let deadline = Instant::now() + Duration::from_secs(2);
         while offset < data.len() {
@@ -462,8 +472,13 @@ impl SerialPort {
             }
             return Err(err);
         }
+        Ok(())
+    }
 
-        // Wait until UART TX completes on the wire (like pyserial flush()).
+    pub fn write_all_and_drain(&mut self, data: &[u8], stop_fd: Option<RawFd>) -> io::Result<()> {
+        self.write_all_fast(data, stop_fd)?;
+
+        // Wait until UART TX completes on the wire (used before baud switches, broadcasts, and close).
         loop {
             let rc = unsafe { libc::tcdrain(self.fd) };
             if rc == 0 {
@@ -643,6 +658,15 @@ impl BusTransport for LazySerial {
         res
     }
 
+    fn write_all_fast(&mut self, data: &[u8], stop_fd: Option<RawFd>) -> io::Result<()> {
+        self.ensure_open()?;
+        let res = self.port.as_mut().unwrap().write_all_fast(data, stop_fd);
+        if res.is_err() {
+            self.port = None;
+        }
+        res
+    }
+
     fn poll_read(
         &mut self,
         dst: &mut [u8],
@@ -655,6 +679,15 @@ impl BusTransport for LazySerial {
             self.port = None;
         }
         res
+    }
+
+    fn set_baud(&mut self, baud: u32) -> io::Result<()> {
+        validate_baud(baud)?;
+        self.baud = baud;
+        if let Some(p) = self.port.as_mut() {
+            p.set_baud(baud)?;
+        }
+        Ok(())
     }
 }
 

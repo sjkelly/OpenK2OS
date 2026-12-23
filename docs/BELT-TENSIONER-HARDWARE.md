@@ -69,7 +69,7 @@ Identical `#pragma pack(1)` layout to `mot*_023_C30`, `noz0_130_G30`, and `rfd0_
 
 | Offset from `0x2000` | Size | Type | Field |
 | :--- | :--- | :--- | :--- |
-| `+0x200 .. +0x20B` | `12 B` | ASCII | Firmware version tag (stock: `bet0_000_001`; open-source `k2belt-fw`: `k2b0_023_001`) |
+| `+0x200 .. +0x20B` | `12 B` | ASCII | Firmware version tag (stock: `bet0_000_001`; open-source `k2belt-fw`: `k2b0_023_002`) |
 | `+0x20C .. +0x20D` | `2 B` | `u16` LE | **`CRC-16/BUYPASS`** (`poly = 0x8005`, `init = 0x0000`, MSB-first, non-reflected, `xorout = 0x0000`) computed across the entire `.bin` with `[+0x20C .. +0x212)` zeroed. Verified on stock `bet0`: `0x82ED`. |
 | `+0x20E .. +0x211` | `4 B` | `u32` LE *(unaligned)* | Exact `.bin` byte length (stock: `6560` = `0x000019A0`) |
 | `+0x212 .. +0x21F` | `14 B` | `u8[14]` | Zero padding (`0x00`) before `.text` resumes at `+0x220` |
@@ -104,8 +104,8 @@ When `func 0x04` (Write Flash) executes (`count * 4 <= 64` bytes):
 | :--- | :--- | :--- | :--- | :--- |
 | **`PA1`** | Crystal (`PA12_RM = 1`) | **`HSE OSC_IN`** | Analog | **`24.000 MHz` External Crystal** (`AFIO->PCFR1 |= 1 << 15`) |
 | **`PA2`** | Crystal (`PA12_RM = 1`) | **`HSE OSC_OUT`** | Analog | **`24.000 MHz` External Crystal** |
-| **`PC0`** | `AF_PP` (`50 MHz`) | **`USART1_TX`** (`AFIO_PCFR1 = 0x0020_0004`, Full Remap `11`) | Out | **RS-485 `230,400` 8N1 Transmit** (auto-direction RS-485 transceiver; no software `DE/~RE` pin) |
-| **`PC1`** | `IN_FLOATING` (`0x04`) | **`USART1_RX`** (`USART1_IRQn`, `vec[32]`) | In | **RS-485 `230,400` 8N1 Receive** |
+| **`PC0`** | `AF_PP` (`50 MHz`) | **`USART1_TX`** (`AFIO_PCFR1 = 0x0020_0004`, Full Remap `11`) | Out | **RS-485 `230,400` (boot) / dynamic `625,000` / `1,250,000` 8N1 Transmit** (auto-direction RS-485 transceiver; no software `DE/~RE` pin) |
+| **`PC1`** | `IN_FLOATING` (`0x04`) | **`USART1_RX`** (`DMA1_Channel5` circular ring in `k2belt-fw`; `USART1_IRQn` in stock) | In | **RS-485 `230,400` / `625,000` / `1,250,000` 8N1 Receive** (`CH32V003RM` Table 8-2 maps `USART1_RX` to `DMA1_Channel5` @ `0x4002_0058`; do **not** enter `WFI` sleep on `CH32V003` because `WFI` suspends `DMA1`) |
 | **`PC3`** | `IPU` (Pull-Up, `0x08` + `ODR=1`) | Software GPIO (boot) | In | **Hardware Address Strap:** `0` (strapped LOW) → **`0x21` (`mdlx`, X belt)**; `1` (pulled HIGH) → **`0x22` (`mdly`, Y belt)** |
 | **`PC5`** | `Out_PP` (`50 MHz`, idle `LOW`) | Software GPIO | Out | **Chipsea `CS1237` `SCLK`** (2-wire serial clock, max `1.1 MHz`; idle LOW — note: holding SCLK HIGH `> 100 µs` puts CS1237 into power-down!) |
 | **`PC6`** | Dynamic `IPU` / `Out_PP` (`50 MHz`) | Software GPIO | Bi-dir | **Chipsea `CS1237` `DOUT / ~DRDY`** (idle `IPU`; falling edge `HIGH → LOW` signals fresh 24-bit conversion ready) |
@@ -124,8 +124,9 @@ The `CS1237` boots into its hardware default configuration (`0x0C`: `REFO_OFF = 
   1. Wait for `~DRDY` (`PC6`) `HIGH → LOW` transition (fresh conversion ready at `10 Hz`).
   2. Clock `27` rising/falling `SCLK` pulses on `PC5` (`~1 µs` half-period, strictly `< 100 µs` HIGH so the CS1237 never enters sleep). Sample `PC6` while `SCLK` is HIGH on every pulse, shifting left into a 32-bit accumulator.
   3. Pulses 25..27 are update/reserved/bus-release clocks (pulse 27 forces `DOUT` HIGH). Discard the bottom 3 bits (`raw24 = acc >> 3`) and sign-extend bit 23 (`if raw24 & 0x0080_0000 != 0 { raw24 |= 0xFF00_0000 }`) to yield a signed 32-bit `i32`.
-- **Config Register Read (`0x56`, 46 `SCLK` pulses):**
-  - Wait for `~DRDY` LOW, send `29` clocks (`PC6 = IPU`), switch `PC6` to `Out_PP`, clock out 7-bit command `0x56` (`1010110`, MSB first) on pulses 30..36, send 1 turnaround clock (pulse 37), switch `PC6` back to `IPU`, read 8 config bits on pulses 38..45, and send final pulse 46.
+- **Config Register Write (`0x65`) & Read (`0x56`, 46 `SCLK` pulses):**
+  - Wait for `~DRDY` LOW, send `29` clocks (`PC6 = IPU`), switch `PC6` to `Out_PP`, clock out 7-bit command `0x65` (write) or `0x56` (read, MSB first) on pulses 30..36, send 1 turnaround clock (pulse 37), write (for `0x65`, keeping `PC6 = Out_PP`) or read (for `0x56`, switching `PC6` back to `IPU`) 8 config bits on pulses 38..45, and send final pulse 46 (leaving `PC6 = IPU`).
+  - At boot, `k2belt-fw` (`k2b0_023_002`) programs `CS1237` from `0x0C` (`10 Hz`) to **`0x1C` (`40 Hz`, PGA `128×`, `25 ms`/sample)**, reads back via `0x56` to verify (falling back cleanly to `0x0C` if readback mismatches), and filters samples through a 4-sample trimmed-mean (drop min & max, average middle 2) for `4×` faster refresh (`25 ms`), `2×` faster settling (`50 ms`), and single-sample EMI spike rejection.
   - **Safety guard:** Never run an unbounded blocking `delay_ms` wait inside the RS-485 poll loop; only read `CS1237` non-blockingly when `~DRDY` has actually transitioned `HIGH → LOW`, and keep `IWDG` fed even if the `CS1237` is disconnected or noisy.
 
 ### 4.2 `TIM2` Stepper Pulse Generator (`50 µs` ISR, `20.000 kHz`)
@@ -151,13 +152,14 @@ All frames on `/dev/ttyS5` (`230,400` 8N1) use the standard Creality RS-485 enve
 
 | `func` | Name | Request `data` | Reply `data` (`status = 0x00`) | Behavior |
 | :---: | :--- | :--- | :--- | :--- |
-| **`0x00`** | `READ_VERSION` | `[]` (`0 B`) | `4 B`: `[hw_hi, hw_lo, sw_hi, sw_lo]` | Stock returns `[0x01, 0x02, 0x03, 0x04]` (`hw=0102`, `sw=0304`). `k2belt-fw` returns `[0x01, 0x02, 0x4B, 0x01]` (`hw=0102`, `sw=4b01`, compatible with `K2BeltTensionDriver`). |
+| **`0x00`** | `READ_VERSION` | `[]` (`0 B`) | `4 B`: `[hw_hi, hw_lo, sw_hi, sw_lo]` | Stock returns `[0x01, 0x02, 0x03, 0x04]` (`hw=0102`, `sw=0304`). `k2belt-fw` returns `[0x01, 0x02, 0x4B, 0x02]` (`hw=0102`, `sw=4b02`, compatible with `K2BeltTensionDriver`). |
 | **`0x02`** | `READ_FLASH` | `[count: u8]` (`1 B`, host sends `3`) | `[count, raw_words[0..count*4]]` (`13 B` for `count=3`) | Reads `count * 4` bytes (`<= 64 B`) from `0x0800_3C00` (`place_be32`, `idle_adc_be32`, `full_adc_be32`). |
 | **`0x04`** | `WRITE_FLASH` | `[count: u8, bytes[0..count*4]]` | `[count, readback[0..count*4]]` | Erases 64-byte page at `0x0800_3C00`, programs `count * 4` bytes (`<= 64 B`), reads back and echoes. |
-| **`0x06`** | `READ_ADC` | `[]` (`0 B`) | `4 B`: `current_adc` (`i32 BE`) | Returns latest signed 24-bit (sign-extended to 32-bit) `CS1237` strain-gauge reading. |
-| **`0x08`** | `MOVE_SLIDER` | `[dir: u8, steps: u32 BE]` (`5 B`) | `[dir: u8, steps: u32 BE]` (`5 B`) | Replies immediately, then if `1 <= steps <= 0xFFFD`, drives `PD4 = LOW`, `PC7 = (dir != 0)`, and schedules `(steps << 16) / 500` `TIM2` edges. |
+| **`0x06`** | `READ_ADC` | `[]` (`0 B`) | `4 B`: `current_adc` (`i32 BE`) | Returns latest 4-sample trimmed-mean filtered 24-bit (sign-extended to 32-bit) `CS1237` strain-gauge reading (`40 Hz`). |
+| **`0x08`** | `MOVE_SLIDER` | `[dir: u8, steps: u32 BE]` (`5 B`) | `[dir: u8, steps: u32 BE]` (`5 B`) | Replies immediately; if `steps == 0`, cancels any in-flight move and immediately sets `PD4 = HIGH` (`~ENABLE` off); if `1 <= steps <= 0xFFFD`, drives `PD4 = LOW`, `PC7 = (dir != 0)`, and schedules `(steps << 16) / 500` `TIM2` edges. |
 | **`0x0B`** | `ENTER_BOOT` *(open-source addition)* | `[0x00]` (`1 B`) | *(none — immediate reset)* | Accepted on unicast `0x21`/`0x22` and broadcast `0xFF`. If stepper is idle (`edges == 0`), disables `PD4 = HIGH` and executes `PFIC->CFGR = 0xBEEF_0080` (`SYSRESET`) to enter the factory `0xFC` bootloader on demand. Ignores `data[0] != 0x00` (e.g., CFS `0xFF 00 0B 01`). |
-| **`0x0F`** | `READ_TAG` *(open-source addition)* | `[]` (`0 B`) | `12 B` ASCII (`k2b0_023_001`) | Returns the `+0x200` firmware tag string for explicit open-source identification by `k2busd`. |
+| **`0x0D`** | `SET_BAUD` *(open-source addition)* | `[baud_code, 0xA5, 0x5A]` (`3 B`) | Unicast: `[baud_code, 0xA5, 0x5A]` (sent at old baud); Broadcast `0xFF`: none | Switches `USART1` baud rate (`0 = 230,400` `BRR=208`, `1 = 625,000` `BRR=77`, `2 = 1,250,000` `BRR=38`). Always boots at `230,400` and auto-reverts to `230,400` after `10.0 s` without a valid CRC-8 `0xF7` frame. |
+| **`0x0F`** | `READ_TAG` / `DIAG` *(open-source addition)* | `[]` (`0 B`) or `[0x01]` (`1 B`) | `12 B` ASCII (`k2b0_023_002`), or `16 B` (`tag[12] + [cs1237_cfg, baud_code, flags, 0]`) when `data == [0x01]` | Returns the `+0x200` firmware tag string (and live `CS1237` config byte `0x1C`, active baud code, and DMA/filter status on `0x0F 0x01`). |
 
 ### 5.2 Factory `0xFC` / `0xF0` RS-485 Bootloader DFU Protocol
 
@@ -201,7 +203,7 @@ The `bet0_023_C03` bootloader uses the exact same `0xF0` IAP command set as the 
 ## 7. Live K2 Plus (`F008`) Commissioning Results
 
 Validated end-to-end on owned K2 Plus (`F008`, mainline Linux `6.18.64-k2plus`, `k2host`):
-- **Artifact footprint:** `k2belt-ch32v003.bin` = **`3,628 B` (`3.54 KiB`)** vs. stock `6,560 B` (`-44.7%`), leaving **`3,540 B` of guard band** below the `0x0800_3C00` calibration page; SRAM = **`260 B / 2,048 B`** (`1,788 B` stack headroom). Statically audited by `nix/verify-ch32v003-fw.py` for zero `x16..x31` registers, zero `M`/`A`/`F`/`D` instructions, and valid `RVE + RVC` ABI.
-- **Live dual-unit DFU (`k2busd dfu flash-belt`):** Both units (`0x21` X and `0x22` Y) flashed atomically over `/dev/ttyS5` in `57 × 64 B` chunks via `0xFC`/`0xF0` after `PE12` (`gpio140`) cold-boot discovery; subsequent warm `0x0B 0x00` bootloader re-entry verified `bet0_023_C03-k2b0_023_001` (`sector_size_bytes = 64`) on both boards with clean `0xF0 02` return to application.
-- **Factory calibration preservation & live strain-gauge readout:** Both units retained bit-for-bit identical `0x0800_3C00` calibration triples across DFU (`X` `place=842`, `Y` `place=834`), and Moonraker `BELT_TENSION_STATUS` reported healthy tensions (`X = 134.6 N`, `Y = 132.4 N`, `hw = 0102`, `sw = 4b01`, `calibrated = true`, `ok = true`).
-- **Bus-burst immunity proof:** Sustained 10× continuous interleaved `33 B` RFID `0x14` + `24 B` RFID `0x0F` + FOC servo background polling bursts under active `k2host` completed with **`0` bus errors, `0` retries, and `0` tensioner freezes** (stock `bet0` permanently froze on the first `>32 B` burst).
+- **Artifact footprint (`k2b0_023_002`):** `k2belt-ch32v003.bin` = **`5,128 B` (`5.01 KiB`)** vs. stock `6,560 B` (`-21.8%`), leaving **`2,040 B` of guard band** below the `0x0800_3C00` calibration page; SRAM includes the `64 B` hardware circular `DMA1_Channel5` RX ring and 4-sample trimmed-mean `CS1237` buffer. Statically audited by `nix/verify-ch32v003-fw.py` for zero `x16..x31` registers, zero `M`/`A`/`F`/`D` instructions, and valid `RVE + RVC` ABI.
+- **Live dual-unit DFU (`k2busd dfu flash-belt --verify-wake`):** Both units (`0x21` X and `0x22` Y) flashed atomically over `/dev/ttyS5` in `81 × 64 B` chunks via `0xFC`/`0xF0`, immediately verified via the `2.0 s` `--verify-wake` poll loop (`0x21:ver=01024b02,tag=k2b0_023_002` and `0x22:ver=01024b02,tag=k2b0_023_002`).
+- **Factory calibration preservation & live `40 Hz` `CS1237` noise floor:** Both units retained bit-for-bit identical `0x0800_3C00` calibration triples across DFU (`X` `place=842`, `Y` `place=834`). Extended diagnostic `0x0F 0x01` confirmed **`cs1237_cfg = 0x1C` (`40 Hz`)** on both units; Moonraker `BELT_TENSION_STATUS` reported healthy tensions (`X = 133 N`, `Y = 132 N`, `hw = 0102`, `sw = 4b02`, `ok = true`). Empirical 4-sample trimmed-mean noise floor: `X` **`0.053 N` RMS** (`0.186 N` p2p vs `0.047 N` @ `10 Hz`) and `Y` **`0.090 N` RMS** (`0.296 N` p2p vs `0.032 N` @ `10 Hz`, still `55×` finer than ±5 N belt tolerance) at `4×` faster `25 ms` refresh.
+- **High-speed `1.25 Mbps` RS-485 & bus-burst qualification:** With `DMA1_Channel5` circular RX and dynamic `0x0D` baud promotion, both tensioners sustained **`625,000 bps` (`0/803` errors, `505 fps`)** and **`1,250,000 bps` (`0/3,562` errors, `712 fps`)** interleaved across all 7 `/dev/ttyS5` nodes (including `82 B` FOC telemetry and `103`-chunk `0x17` traces) and cleanly auto-reverted to `230,400 bps` after `11.2 s` of bus silence (`SIGKILL` deadman proof).

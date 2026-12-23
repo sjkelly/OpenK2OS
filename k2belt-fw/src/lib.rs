@@ -12,4 +12,6 @@ pub mod riscv_rt;
 pub use hal::*;
 pub use pac::*;
 #[cfg(target_arch = "riscv32")]
-pub use riscv_rt::{disable_global_irqs, enable_global_irqs, PackedBootImageHeader};
+pub use riscv_rt::{
+    disable_global_irqs, enable_global_irqs, wait_for_interrupt, PackedBootImageHeader,
+};

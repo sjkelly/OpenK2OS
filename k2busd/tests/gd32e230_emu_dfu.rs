@@ -18,10 +18,11 @@ use k2busd::dfu::{
 };
 use k2busd::proto::{build_frame, find_reply, parse_frame, ParsedFrame};
 use k2rfid_core::{
-    derive_creality_key_a, encrypt_creality_block, ADDR_SIDE_RFID, CMD_MF_AUTHENT, CMD_SOFT_RESET,
-    CMD_TRANSCEIVE, FUNC_ENTER_BOOT, FUNC_READ_DIAG, FUNC_READ_TAG, FUNC_READ_VERSION, FW_TAG,
+    derive_creality_key_a, encrypt_creality_block, ADDR_SIDE_RFID, BAUD_CODE_1250000,
+    BAUD_CODE_230400, BAUD_CODE_625000, CMD_MF_AUTHENT, CMD_SOFT_RESET, CMD_TRANSCEIVE,
+    FUNC_ENTER_BOOT, FUNC_READ_DIAG, FUNC_READ_TAG, FUNC_READ_VERSION, FUNC_SET_BAUD, FW_TAG,
     REG_BIT_FRAMING, REG_COMMAND, REG_FIFO_DATA, REG_FIFO_LEVEL, REG_STATUS2, REG_TX_CONTROL,
-    REG_VERSION, STATUS_CRC_ERR,
+    REG_VERSION, SET_BAUD_MAGIC_0, SET_BAUD_MAGIC_1, STATUS_CRC_ERR,
 };
 
 const FLASH_TOTAL: usize = 64 * 1024;
@@ -449,11 +450,18 @@ struct Gd32E230Soc {
 
     usart0_ctl0: u32,
     usart0_ctl1: u32,
+    usart0_ctl2: u32,
     usart0_baud: u32,
     usart0_rt: u32,
     usart0_rx_fifo: VecDeque<u8>,
     usart0_tx_out: Vec<u8>,
     usart0_irq_pending: bool,
+    dma_ch2_ctl: u32,
+    dma_ch2_cnt: u32,
+    dma_ch2_reload: u32,
+    dma_ch2_paddr: u32,
+    dma_ch2_maddr: u32,
+    dma_ch2_rx_bytes: u64,
 
     timer2_ch1cv: u32,
     timer5_ctl0: u32,
@@ -494,11 +502,18 @@ impl Gd32E230Soc {
             gpioa_afsel1: 0,
             usart0_ctl0: 0,
             usart0_ctl1: 0,
+            usart0_ctl2: 0,
             usart0_baud: 0,
             usart0_rt: 0,
             usart0_rx_fifo: VecDeque::new(),
             usart0_tx_out: Vec::new(),
             usart0_irq_pending: false,
+            dma_ch2_ctl: 0,
+            dma_ch2_cnt: 0,
+            dma_ch2_reload: 0,
+            dma_ch2_paddr: 0,
+            dma_ch2_maddr: 0,
+            dma_ch2_rx_bytes: 0,
             timer2_ch1cv: 0,
             timer5_ctl0: 0,
             timer5_dmainten: 0,
@@ -525,9 +540,16 @@ impl Gd32E230Soc {
         self.rcu_apb1en = 0;
         self.fmc_ws = 0;
         self.gpioa_octl = 0;
+        self.usart0_ctl2 = 0;
         self.usart0_rx_fifo.clear();
         self.usart0_tx_out.clear();
         self.usart0_irq_pending = false;
+        self.dma_ch2_ctl = 0;
+        self.dma_ch2_cnt = 0;
+        self.dma_ch2_reload = 0;
+        self.dma_ch2_paddr = 0;
+        self.dma_ch2_maddr = 0;
+        self.dma_ch2_rx_bytes = 0;
         self.timer5_irq_pending = false;
         self.nvic_iser = 0;
         self.scb_vtor = 0x0800_3000;
@@ -555,6 +577,34 @@ impl Gd32E230Soc {
     }
 
     fn push_rx_byte(&mut self, b: u8) {
+        let uen = (self.usart0_ctl0 & (1 << 0)) != 0;
+        let ren = (self.usart0_ctl0 & (1 << 2)) != 0;
+        if !uen || !ren {
+            return;
+        }
+        // Hardware circular DMA_CH2 RX (`USART0_CTL2.DENR=1`, `RCU_AHBEN.DMAEN=1`, `DMA_CH2.CHEN=1`)
+        if (self.usart0_ctl2 & (1 << 6)) != 0
+            && (self.rcu_ahben & (1 << 0)) != 0
+            && (self.dma_ch2_ctl & 1) != 0
+            && self.dma_ch2_paddr == 0x4001_3824
+            && self.dma_ch2_reload > 0
+            && (0x2000_0000..0x2000_0000 + SRAM_SIZE as u32).contains(&self.dma_ch2_maddr)
+        {
+            let base_off = (self.dma_ch2_maddr - 0x2000_0000) as usize;
+            let len = self.dma_ch2_reload as usize;
+            if base_off + len <= SRAM_SIZE {
+                let rem = self.dma_ch2_cnt.clamp(1, self.dma_ch2_reload) as usize;
+                let idx = (len - rem) % len;
+                self.sram[base_off + idx] = b;
+                self.dma_ch2_cnt = if rem <= 1 {
+                    self.dma_ch2_reload
+                } else {
+                    (rem - 1) as u32
+                };
+                self.dma_ch2_rx_bytes += 1;
+                return;
+            }
+        }
         self.usart0_rx_fifo.push_back(b);
         if (self.usart0_ctl0 & (1 << 5)) != 0 {
             self.usart0_irq_pending = true;
@@ -603,6 +653,10 @@ impl ArmBus for Gd32E230Soc {
             return Err(BusFault::ForbiddenFmc(addr));
         }
         match addr {
+            0x4002_0030 => Ok(self.dma_ch2_ctl),
+            0x4002_0034 => Ok(self.dma_ch2_cnt),
+            0x4002_0038 => Ok(self.dma_ch2_paddr),
+            0x4002_003C => Ok(self.dma_ch2_maddr),
             0x4002_1000 => Ok(self.rcu_ctl),
             0x4002_1004 => Ok(self.rcu_cfg0),
             0x4002_1014 => Ok(self.rcu_ahben),
@@ -628,6 +682,8 @@ impl ArmBus for Gd32E230Soc {
             0x4800_0020 => Ok(self.gpioa_afsel0),
             0x4800_0024 => Ok(self.gpioa_afsel1),
             0x4001_3800 => Ok(self.usart0_ctl0),
+            0x4001_3808 => Ok(self.usart0_ctl2),
+            0x4001_380C => Ok(self.usart0_baud),
             0x4001_381C => {
                 let mut st = (1 << 7) | (1 << 6); // TBE | TC
                 if !self.usart0_rx_fifo.is_empty() {
@@ -686,6 +742,23 @@ impl ArmBus for Gd32E230Soc {
             return Err(BusFault::ForbiddenFmc(addr));
         }
         match addr {
+            0x4002_0030 => {
+                self.dma_ch2_ctl = val;
+                Ok(())
+            }
+            0x4002_0034 => {
+                self.dma_ch2_cnt = val & 0xFFFF;
+                self.dma_ch2_reload = val & 0xFFFF;
+                Ok(())
+            }
+            0x4002_0038 => {
+                self.dma_ch2_paddr = val;
+                Ok(())
+            }
+            0x4002_003C => {
+                self.dma_ch2_maddr = val;
+                Ok(())
+            }
             0x4002_1000 => {
                 let mut v = val;
                 if (v & (1 << 0)) != 0 {
@@ -772,7 +845,11 @@ impl ArmBus for Gd32E230Soc {
                 self.usart0_ctl1 = val;
                 Ok(())
             }
-            0x4001_3808 | 0x4001_3818 | 0x4001_3820 => Ok(()),
+            0x4001_3808 => {
+                self.usart0_ctl2 = val;
+                Ok(())
+            }
+            0x4001_3818 | 0x4001_3820 => Ok(()),
             0x4001_380C => {
                 self.usart0_baud = val;
                 Ok(())
@@ -1144,7 +1221,7 @@ fn xfer_rfid(port: &mut VirtualRfidReader, func: u8, data: &[u8]) -> ParsedFrame
 fn gd32e230_rfid_dfu_bitbang_i2c_aes_spool_latch_pa6_and_rollback() {
     let img = load_k2rfid_bin().expect("load real compiled k2rfid-gd32e230.bin");
     let info = inspect_rfid_image(&img, false).expect("k2rfid image must pass strict audit");
-    assert_eq!(info.version_tag, "k2r0_010_001");
+    assert_eq!(info.version_tag, "k2r0_010_002");
     assert_eq!(info.initial_msp_hex, "0x20002000");
 
     // Live-probed K2 Plus 0x11 GD32E230 UID + realistic encrypted Creality Hyper PLA spool tag!
@@ -1172,37 +1249,39 @@ fn gd32e230_rfid_dfu_bitbang_i2c_aes_spool_latch_pa6_and_rollback() {
     assert_eq!(report.sector_size_bytes, 128);
     assert!(!port.in_bootloader);
 
-    // 3. Verify 72 MHz HXTAL*9 PLL, FMC_WS=2, PA7 muted, PA6 LOW, FWDGT active, and real I2C talk!
+    // 3. Verify 72 MHz HXTAL*9 PLL, FMC_WS=2, DMA_CH2 circular RX, PA7 muted, PA6 LOW, FWDGT active,
+    //    AND IMMEDIATE boot FM175XX probe (`0x0F` reports `fm175xx_ok=1` BEFORE waiting 140 ms!).
     assert_eq!(port.soc.fmc_ws & 0x07, 2);
     assert_eq!(port.soc.rcu_cfg0 & 0x0C, 0x08);
+    assert_ne!(port.soc.rcu_ahben & (1 << 0), 0, "DMAEN must be enabled");
     assert_eq!(port.soc.usart0_baud, 312);
+    assert_eq!(port.soc.usart0_ctl2, 1 << 6, "USART0_CTL2.DENR must be enabled");
+    assert_eq!(port.soc.dma_ch2_ctl, 0x20A1, "DMA_CH2 circular RX high priority");
+    assert_eq!(port.soc.usart0_ctl0 & (1 << 5), 0, "RBNEIE must be 0 under circular DMA");
+    assert!(port.soc.dma_ch2_rx_bytes > 0, "RX bytes must arrive via DMA_CH2");
     assert_eq!(port.soc.timer2_ch1cv, 0, "PA7 PWM must remain muted");
     assert!(!port.soc.pa6_is_high(), "PA6 notify must boot LOW");
     assert!(port.soc.fwdgt_enabled && port.soc.fwdgt_reloads > 0);
-
-    // Run enough ms for the first Idle FM175XX I2C poll to succeed
-    port.step_app_ms(140, 15_000);
     assert!(
-        port.soc.fm175xx.soft_resets >= 1 && port.soc.fm175xx.i2c_transactions >= 10,
-        "expected real bit-banged I2C FM175XX transactions (resets={}, txns={})",
-        port.soc.fm175xx.soft_resets,
-        port.soc.fm175xx.i2c_transactions
+        port.soc.fm175xx.soft_resets >= 1 && port.soc.fm175xx.i2c_transactions >= 4,
+        "boot probe_chip() must immediately talk to FM175XX over bit-banged I2C!"
     );
 
-    // 4. Verify 0x14 (27 B "010\0k2r0_010_001..."), 0x0F diag (fm175xx_ok=1, chip=0x88), and 0x02 ("unknown")
-    let ver = xfer_rfid(&mut port, FUNC_READ_VERSION, &[]);
-    assert_eq!(ver.payload.len(), 27);
-    assert_eq!(&ver.payload[0..4], b"010\0");
-    assert_eq!(&ver.payload[4..16], &FW_TAG);
-
+    // 4. Verify IMMEDIATE boot 0x0F diag (fm175xx_ok=1, chip=0x88, i2c_err=0) BEFORE 140 ms dwell,
+    //    0x14 (27 B "010\0k2r0_010_002..."), and 0x02 ("unknown")
     let diag = xfer_rfid(&mut port, FUNC_READ_DIAG, &[]);
     assert_eq!(diag.payload.len(), 18);
     assert_eq!(&diag.payload[0..12], &FW_TAG);
-    assert_eq!(diag.payload[12], 1, "fm175xx_ok must be 1 over real bit-banged I2C!");
+    assert_eq!(diag.payload[12], 1, "immediate boot 0x0F fm175xx_ok must be 1!");
     assert_eq!(diag.payload[13], 0x88, "chip VersionReg must be 0x88!");
     assert_eq!(diag.payload[14], 0, "card_valid=0 before tap");
     assert_eq!(diag.payload[15], 0, "PA6=0 before tap");
     assert_eq!(diag.payload[17], 0, "zero I2C errors!");
+
+    let ver = xfer_rfid(&mut port, FUNC_READ_VERSION, &[]);
+    assert_eq!(ver.payload.len(), 27);
+    assert_eq!(&ver.payload[0..4], b"010\0");
+    assert_eq!(&ver.payload[4..16], &FW_TAG);
 
     let unk = xfer_rfid(&mut port, FUNC_READ_TAG, &[]);
     assert_eq!(&unk.payload, b"unknown");
@@ -1242,6 +1321,41 @@ fn gd32e230_rfid_dfu_bitbang_i2c_aes_spool_latch_pa6_and_rollback() {
     assert_eq!(tag_rep.payload.as_slice(), &spool40);
     assert!(!port.soc.pa6_is_high(), "0x02 read must clear PA6 LOW!");
 
+    // 8b. Verify dynamic RS-485 baud (`FUNC_SET_BAUD = 0x0D`):
+    //     Broadcast 625k (`BAUD=115`) -> Unicast 1.25M (`BAUD=58`) -> valid peer frame refreshes
+    //     deadman -> 10.0 s silence auto-reverts back to 230.4k (`BAUD=312`)!
+    let bcast_625 = build_frame(
+        0xFF,
+        &[0x00, FUNC_SET_BAUD, BAUD_CODE_625000, SET_BAUD_MAGIC_0, SET_BAUD_MAGIC_1],
+    )
+    .unwrap();
+    port.write_all(&bcast_625).unwrap();
+    assert_eq!(port.soc.usart0_baud, 115, "RFID must switch to 625k BAUD=115");
+    let ucast_1250 = xfer_rfid(
+        &mut port,
+        FUNC_SET_BAUD,
+        &[BAUD_CODE_1250000, SET_BAUD_MAGIC_0, SET_BAUD_MAGIC_1],
+    );
+    assert_eq!(ucast_1250.payload, vec![BAUD_CODE_1250000]);
+    assert_eq!(port.soc.usart0_baud, 58, "RFID must switch to 1.25M BAUD=58");
+
+    // Step 6.0 s, send a valid peer frame (0x81 motor) -> deadman refreshes; then >10 s silence -> 230.4k!
+    port.step_app_ms(6_000, 120);
+    port.step_app_ms(10, 15_000);
+    assert_eq!(port.soc.usart0_baud, 58, "still 1.25M at 6.0 s");
+    let peer_frame = build_frame(0x81, &[0x00, 0x08, 0x12]).unwrap();
+    port.write_all(&peer_frame).unwrap();
+    port.step_app_ms(6_000, 120);
+    port.step_app_ms(10, 15_000);
+    assert_eq!(port.soc.usart0_baud, 58, "peer frame must refresh 10 s deadman!");
+    port.step_app_ms(4_200, 120);
+    port.step_app_ms(20, 15_000);
+    assert_eq!(
+        port.soc.usart0_baud, 312,
+        "10.0 s silence MUST auto-revert RFID USART0_BAUD to 312 (230.4k)!"
+    );
+    let _ = BAUD_CODE_230400;
+
     // 9. Ignore CFS `0xFF 00 0B 01`, then verify warm `0x11 00 0B 00` re-entry into 0xFB bootloader
     //    and reversible stock rollback!
     let cfs_boot = build_frame(0xFF, &[0x00, FUNC_ENTER_BOOT, 0x01]).unwrap();
@@ -1250,7 +1364,7 @@ fn gd32e230_rfid_dfu_bitbang_i2c_aes_spool_latch_pa6_and_rollback() {
 
     let probed =
         probe_rfid_g21_ex(&mut port, true, DFU_ADDR_ASSIGNED_RFID_DEFAULT, true).expect("warm 0x0B probe+exit");
-    assert_eq!(probed.boot_version_ascii, "rfd0_010_G21-k2r0_010_001");
+    assert_eq!(probed.boot_version_ascii, "rfd0_010_G21-k2r0_010_002");
     assert_eq!(probed.sector_size_bytes, 128);
     assert!(probed.exited_to_app && !port.in_bootloader);
     // Allow booted app to finish gd32e230_boot_init() before issuing warm 0x0B rollback.

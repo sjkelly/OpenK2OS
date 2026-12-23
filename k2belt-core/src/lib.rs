@@ -19,7 +19,19 @@ pub const FUNC_WRITE_FLASH: u8 = 0x04;
 pub const FUNC_READ_ADC: u8 = 0x06;
 pub const FUNC_MOVE: u8 = 0x08;
 pub const FUNC_ENTER_BOOT: u8 = 0x0B;
+pub const FUNC_SET_BAUD: u8 = 0x0D;
 pub const FUNC_READ_TAG: u8 = 0x0F;
+
+pub const SET_BAUD_MAGIC_0: u8 = 0xA5;
+pub const SET_BAUD_MAGIC_1: u8 = 0x5A;
+pub const BAUD_CODE_230400: u8 = 0x00;
+pub const BAUD_CODE_625000: u8 = 0x01;
+pub const BAUD_CODE_1250000: u8 = 0x02;
+
+/// `CS1237` configuration register presets (`REFO_OFF=0`, `PGA=128x (0b11)`, `CH=A (0b00)`).
+pub const CS1237_CFG_10HZ: u8 = 0x0C;
+pub const CS1237_CFG_40HZ: u8 = 0x1C;
+pub const CS1237_CFG_640HZ: u8 = 0x2C;
 
 pub const STATUS_OK: u8 = 0x00;
 
@@ -32,29 +44,36 @@ pub const MAX_MOVE_STEPS: u32 = 0xFFFD;
 
 /// Hardware version `[0x01, 0x02]` matching stock `0102`.
 pub const HW_VERSION: [u8; 2] = [0x01, 0x02];
-/// Open-source software version `[0x4B, 0x01]` (`4b01`, distinguishable from stock `0304`).
-pub const SW_VERSION: [u8; 2] = [0x4B, 0x01];
+/// Open-source software version `[0x4B, 0x02]` (`4b02`, DMA + 40 Hz CS1237 + dynamic baud).
+pub const SW_VERSION: [u8; 2] = [0x4B, 0x02];
 /// Fixed 12-byte firmware tag stamped at `+0x200` and returned on `func 0x0F`.
-pub const FW_TAG: [u8; 12] = *b"k2b0_023_001";
+pub const FW_TAG: [u8; 12] = *b"k2b0_023_002";
 
 /// Maximum RS-485 frame size (`F7 addr len status func [count + 64B] crc` = `71 B`, rounded to `80 B`).
 pub const MAX_FRAME_BYTES: usize = 80;
 
+#[inline(never)]
+pub fn crc8_smbus_step(mut crc: u8, b: u8) -> u8 {
+    crc ^= b;
+    let mut bit = 0;
+    while bit < 8 {
+        if (crc & 0x80) != 0 {
+            crc = (crc << 1) ^ 0x07;
+        } else {
+            crc <<= 1;
+        }
+        bit += 1;
+    }
+    crc
+}
+
 /// Non-reflected CRC-8/SMBUS (`poly = 0x07`, `init = 0x00`) over `[len, status, func, data...]`.
+#[inline(never)]
 pub fn crc8_smbus(data: &[u8]) -> u8 {
     let mut crc: u8 = 0;
     let mut i = 0;
     while i < data.len() {
-        crc ^= data[i];
-        let mut bit = 0;
-        while bit < 8 {
-            if (crc & 0x80) != 0 {
-                crc = (crc << 1) ^ 0x07;
-            } else {
-                crc <<= 1;
-            }
-            bit += 1;
-        }
+        crc = crc8_smbus_step(crc, data[i]);
         i += 1;
     }
     crc
@@ -102,6 +121,58 @@ pub const fn cs1237_decode_27bit(raw27: u32) -> i32 {
     }
 }
 
+/// Compact 4-sample trimmed-mean load-cell filter (drops `min` and `max`, averages middle 2).
+///
+/// Paired with `40 Hz` `CS1237` sampling (`25 ms`/sample):
+/// - Rejects any single-sample `CS1237` bit-glitch / EMI spike completely,
+/// - Matches `10 Hz` noise floor while settling real tension steps in `50 ms` (`2×` faster than 1
+///   stock `10 Hz` sample) with fresh filtered updates every `25 ms`,
+/// - Zero division instructions (`>> 1`) and 20 bytes of SRAM.
+#[derive(Clone, Copy)]
+pub struct AdcTrimmedFilter {
+    ring: [i32; 4],
+    count: u8,
+    idx: u8,
+}
+
+impl AdcTrimmedFilter {
+    pub const fn new() -> Self {
+        Self {
+            ring: [0; 4],
+            count: 0,
+            idx: 0,
+        }
+    }
+
+    #[inline(never)]
+    pub fn push(&mut self, sample: i32) -> i32 {
+        self.ring[self.idx as usize] = sample;
+        self.idx = (self.idx + 1) & 3;
+        if self.count < 4 {
+            self.count += 1;
+        }
+        if self.count < 4 {
+            return sample;
+        }
+        let mut min_v = self.ring[0];
+        let mut max_v = self.ring[0];
+        let mut sum = self.ring[0];
+        let mut i = 1;
+        while i < 4 {
+            let v = self.ring[i];
+            if v < min_v {
+                min_v = v;
+            }
+            if v > max_v {
+                max_v = v;
+            }
+            sum += v;
+            i += 1;
+        }
+        (sum - min_v - max_v) >> 1
+    }
+}
+
 /// Flash calibration page abstraction (`0x0800_3C00`, 64-byte fast-erase page).
 pub trait BeltFlashStorage {
     /// Read `dst.len()` (`<= 64`) raw bytes from `0x0800_3C00`.
@@ -123,6 +194,8 @@ pub struct BeltFrameParser {
     len: usize,
     expected_total: usize,
     discarding: bool,
+    peer_crc: u8,
+    saw_valid_bus_frame: bool,
 }
 
 impl BeltFrameParser {
@@ -133,6 +206,8 @@ impl BeltFrameParser {
             len: 0,
             expected_total: 0,
             discarding: false,
+            peer_crc: 0,
+            saw_valid_bus_frame: false,
         }
     }
 
@@ -147,24 +222,39 @@ impl BeltFrameParser {
         self.my_addr
     }
 
+    /// Returns `true` (and clears flag) if any valid CRC-8 `0xF7` frame completed on the bus
+    /// (addressed to us, broadcast, or any peer node) — used to refresh the baud deadman timer.
+    #[inline]
+    pub fn take_saw_valid_bus_frame(&mut self) -> bool {
+        let v = self.saw_valid_bus_frame;
+        self.saw_valid_bus_frame = false;
+        v
+    }
+
     /// Reset parser state (called after >4 ms UART idle gap or frame completion).
     #[inline]
     pub fn reset(&mut self) {
         self.len = 0;
         self.expected_total = 0;
         self.discarding = false;
+        self.peer_crc = 0;
     }
 
     /// Feed one received UART byte. Returns `Some(frame_slice)` when a valid CRC-checked
     /// frame addressed to `my_addr` or `0xFF` completes.
     pub fn push_byte(&mut self, b: u8) -> Option<&[u8]> {
         if self.discarding {
-            // While discarding a peer's frame, keep counting bytes until its declared end
-            // (or wait for idle-gap reset if the peer's length was unknown/invalid).
+            // While discarding a peer's frame, track streaming CRC-8 until its declared end
+            // so valid peer traffic keeps the shared bus baud deadman refreshed with zero RAM.
             if self.expected_total > 0 {
                 self.len += 1;
                 if self.len >= self.expected_total {
+                    if self.peer_crc == b {
+                        self.saw_valid_bus_frame = true;
+                    }
                     self.reset();
+                } else {
+                    self.peer_crc = crc8_smbus_step(self.peer_crc, b);
                 }
             }
             return None;
@@ -186,6 +276,7 @@ impl BeltFrameParser {
                     // even if another frame follows immediately with zero idle gap!
                     self.discarding = true;
                     self.expected_total = 0;
+                    self.peer_crc = 0;
                 }
                 None
             }
@@ -216,6 +307,7 @@ impl BeltFrameParser {
                     self.len = 0;
                     self.expected_total = 0;
                     if crc_calc == crc_rx {
+                        self.saw_valid_bus_frame = true;
                         return Some(&self.buf[..total]);
                     }
                 }
@@ -225,12 +317,13 @@ impl BeltFrameParser {
     }
 
     /// Feed a byte while also supporting skipping a peer frame cleanly if we know its length.
-    /// Called by `push_byte_with_peer_skip` when bus traffic has zero idle gaps between frames.
+    /// Called by `push_byte_stream` when bus traffic has zero idle gaps between frames.
     pub fn push_byte_stream(&mut self, b: u8) -> Option<&[u8]> {
         if self.discarding && self.len == 2 && self.expected_total == 0 {
             let wire_len = b as usize;
             if wire_len >= 3 {
                 self.expected_total = wire_len + 3;
+                self.peer_crc = crc8_smbus_step(0, b);
                 self.len = 3;
             } else {
                 self.reset();
@@ -253,6 +346,11 @@ pub enum BeltAction {
         tighten: bool,
         edges: u32,
     },
+    /// Transmit `tx_buf[..len]` and halt any active stepper move (`steps == 0`).
+    StopMove { len: usize },
+    /// Optionally transmit `tx_buf[..reply_len]` (when `reply_len > 0`, unicast) at the old baud,
+    /// then switch `USART1` to `baud_code` (`0=230.4k, 1=625k, 2=1.25M`).
+    SetBaud { reply_len: usize, baud_code: u8 },
     /// Reboot cleanly into factory `0xFC` RS-485 bootloader (no reply).
     EnterBootloader,
 }
@@ -260,7 +358,10 @@ pub enum BeltAction {
 /// Core protocol & command handler for a K2 Plus belt tensioner node (`0x21` or `0x22`).
 pub struct BeltProtocol {
     my_addr: u8,
+    raw_adc: i32,
     current_adc: i32,
+    cs1237_cfg: u8,
+    baud_code: u8,
     tx_buf: [u8; MAX_FRAME_BYTES],
 }
 
@@ -268,7 +369,10 @@ impl BeltProtocol {
     pub const fn new(my_addr: u8) -> Self {
         Self {
             my_addr,
+            raw_adc: 0,
             current_adc: 0,
+            cs1237_cfg: CS1237_CFG_10HZ,
+            baud_code: BAUD_CODE_230400,
             tx_buf: [0u8; MAX_FRAME_BYTES],
         }
     }
@@ -285,12 +389,34 @@ impl BeltProtocol {
 
     #[inline]
     pub fn set_current_adc(&mut self, adc: i32) {
+        self.raw_adc = adc;
         self.current_adc = adc;
+    }
+
+    #[inline]
+    pub fn set_adc_readings(&mut self, raw: i32, filtered: i32) {
+        self.raw_adc = raw;
+        self.current_adc = filtered;
     }
 
     #[inline]
     pub fn current_adc(&self) -> i32 {
         self.current_adc
+    }
+
+    #[inline]
+    pub fn set_cs1237_cfg(&mut self, cfg: u8) {
+        self.cs1237_cfg = cfg;
+    }
+
+    #[inline]
+    pub fn set_baud_code(&mut self, baud_code: u8) {
+        self.baud_code = baud_code;
+    }
+
+    #[inline]
+    pub fn baud_code(&self) -> u8 {
+        self.baud_code
     }
 
     #[inline]
@@ -303,26 +429,36 @@ impl BeltProtocol {
         &self.tx_buf[..n]
     }
 
+    #[inline(never)]
+    fn finalize_reply(&mut self, func: u8, dlen: usize) -> usize {
+        let n = if dlen > CAL_MAX_BYTES + 1 {
+            CAL_MAX_BYTES + 1
+        } else {
+            dlen
+        };
+        self.tx_buf[0] = FRAME_HEAD;
+        self.tx_buf[1] = self.my_addr;
+        self.tx_buf[2] = (n + 3) as u8;
+        self.tx_buf[3] = STATUS_OK;
+        self.tx_buf[4] = func;
+        let crc_idx = 5 + n;
+        self.tx_buf[crc_idx] = crc8_smbus(&self.tx_buf[2..crc_idx]);
+        crc_idx + 1
+    }
+
+    #[inline(never)]
     fn build_reply(&mut self, func: u8, data: &[u8]) -> usize {
         let dlen = if data.len() > CAL_MAX_BYTES + 1 {
             CAL_MAX_BYTES + 1
         } else {
             data.len()
         };
-        let wire_len = (dlen + 3) as u8;
-        self.tx_buf[0] = FRAME_HEAD;
-        self.tx_buf[1] = self.my_addr;
-        self.tx_buf[2] = wire_len;
-        self.tx_buf[3] = STATUS_OK;
-        self.tx_buf[4] = func;
         let mut i = 0;
         while i < dlen {
             self.tx_buf[5 + i] = data[i];
             i += 1;
         }
-        let crc_idx = 5 + dlen;
-        self.tx_buf[crc_idx] = crc8_smbus(&self.tx_buf[2..crc_idx]);
-        crc_idx + 1
+        self.finalize_reply(func, dlen)
     }
 
     /// Process a validated complete `0xF7` frame (`[F7, addr, len, status, func, data..., crc]`).
@@ -332,17 +468,29 @@ impl BeltProtocol {
         flash: &mut F,
         stepper_busy: bool,
     ) -> BeltAction {
-        if frame.len() < 6 || frame[0] != FRAME_HEAD {
+        if frame.len() < 6 || frame[0] != FRAME_HEAD || frame[3] != STATUS_OK {
             return BeltAction::None;
         }
         let addr = frame[1];
         let func = frame[4];
         let data = &frame[5..frame.len() - 1];
 
-        // Broadcast `0xFF` is ONLY honored for `0x0B 0x00` bootloader entry.
+        // Broadcast `0xFF` is honored ONLY for `0x0B 0x00` (DFU) and `0x0D` (dynamic bus baud).
         if addr == ADDR_BROADCAST {
             if func == FUNC_ENTER_BOOT && !data.is_empty() && data[0] == 0x00 && !stepper_busy {
                 return BeltAction::EnterBootloader;
+            }
+            if func == FUNC_SET_BAUD
+                && data.len() == 3
+                && data[0] <= BAUD_CODE_1250000
+                && data[1] == SET_BAUD_MAGIC_0
+                && data[2] == SET_BAUD_MAGIC_1
+            {
+                self.baud_code = data[0];
+                return BeltAction::SetBaud {
+                    reply_len: 0,
+                    baud_code: data[0],
+                };
             }
             return BeltAction::None;
         }
@@ -354,41 +502,40 @@ impl BeltProtocol {
         match func {
             FUNC_VERSION => {
                 let payload = [HW_VERSION[0], HW_VERSION[1], SW_VERSION[0], SW_VERSION[1]];
-                let len = self.build_reply(FUNC_VERSION, &payload);
-                BeltAction::Reply { len }
+                BeltAction::Reply {
+                    len: self.build_reply(FUNC_VERSION, &payload),
+                }
             }
-            FUNC_READ_FLASH => {
-                let req_words = if data.is_empty() { 3usize } else { data[0] as usize };
-                let words = if req_words > 16 { 16 } else { req_words };
+            FUNC_READ_FLASH | FUNC_WRITE_FLASH => {
+                let words = if func == FUNC_WRITE_FLASH {
+                    if data.is_empty() {
+                        return BeltAction::None;
+                    }
+                    let req = data[0] as usize;
+                    let blen = req * 4;
+                    if req == 0 || blen > CAL_MAX_BYTES || data.len() < 1 + blen {
+                        return BeltAction::None;
+                    }
+                    let _ = flash.write_cal(&data[1..1 + blen]);
+                    req
+                } else {
+                    let req = if data.is_empty() { 3usize } else { data[0] as usize };
+                    if req > 16 { 16 } else { req }
+                };
                 let byte_len = words * 4;
-                let mut reply = [0u8; CAL_MAX_BYTES + 1];
-                reply[0] = words as u8;
+                self.tx_buf[5] = words as u8;
                 if byte_len > 0 {
-                    flash.read_cal(&mut reply[1..1 + byte_len]);
+                    flash.read_cal(&mut self.tx_buf[6..6 + byte_len]);
                 }
-                let len = self.build_reply(FUNC_READ_FLASH, &reply[..1 + byte_len]);
-                BeltAction::Reply { len }
-            }
-            FUNC_WRITE_FLASH => {
-                if data.is_empty() {
-                    return BeltAction::None;
+                BeltAction::Reply {
+                    len: self.finalize_reply(func, 1 + byte_len),
                 }
-                let req_words = data[0] as usize;
-                let byte_len = req_words * 4;
-                if req_words == 0 || byte_len > CAL_MAX_BYTES || data.len() < 1 + byte_len {
-                    return BeltAction::None;
-                }
-                let _ = flash.write_cal(&data[1..1 + byte_len]);
-                let mut reply = [0u8; CAL_MAX_BYTES + 1];
-                reply[0] = req_words as u8;
-                flash.read_cal(&mut reply[1..1 + byte_len]);
-                let len = self.build_reply(FUNC_WRITE_FLASH, &reply[..1 + byte_len]);
-                BeltAction::Reply { len }
             }
             FUNC_READ_ADC => {
                 let bytes = self.current_adc.to_be_bytes();
-                let len = self.build_reply(FUNC_READ_ADC, &bytes);
-                BeltAction::Reply { len }
+                BeltAction::Reply {
+                    len: self.build_reply(FUNC_READ_ADC, &bytes),
+                }
             }
             FUNC_MOVE => {
                 if data.len() < 5 {
@@ -396,8 +543,10 @@ impl BeltProtocol {
                 }
                 let dir = data[0];
                 let steps = u32::from_be_bytes([data[1], data[2], data[3], data[4]]);
-                let echo = [dir, data[1], data[2], data[3], data[4]];
-                let len = self.build_reply(FUNC_MOVE, &echo);
+                let len = self.build_reply(FUNC_MOVE, &data[..5]);
+                if steps == 0 {
+                    return BeltAction::StopMove { len };
+                }
                 let edges = steps_to_edges(steps);
                 if edges > 0 {
                     BeltAction::ReplyAndMove {
@@ -416,8 +565,43 @@ impl BeltProtocol {
                     BeltAction::None
                 }
             }
+            FUNC_SET_BAUD => {
+                if data.len() == 3
+                    && data[0] <= BAUD_CODE_1250000
+                    && data[1] == SET_BAUD_MAGIC_0
+                    && data[2] == SET_BAUD_MAGIC_1
+                {
+                    let code = data[0];
+                    self.baud_code = code;
+                    let reply_len = self.build_reply(FUNC_SET_BAUD, &[code]);
+                    BeltAction::SetBaud {
+                        reply_len,
+                        baud_code: code,
+                    }
+                } else {
+                    BeltAction::None
+                }
+            }
             FUNC_READ_TAG => {
-                let len = self.build_reply(FUNC_READ_TAG, &FW_TAG);
+                let len = if data.first().copied() == Some(0x01) {
+                    let raw_b = self.raw_adc.to_be_bytes();
+                    let filt_b = self.current_adc.to_be_bytes();
+                    let diag = [
+                        self.cs1237_cfg,
+                        self.baud_code,
+                        raw_b[0],
+                        raw_b[1],
+                        raw_b[2],
+                        raw_b[3],
+                        filt_b[0],
+                        filt_b[1],
+                        filt_b[2],
+                        filt_b[3],
+                    ];
+                    self.build_reply(FUNC_READ_TAG, &diag)
+                } else {
+                    self.build_reply(FUNC_READ_TAG, &FW_TAG)
+                };
                 BeltAction::Reply { len }
             }
             _ => BeltAction::None,
@@ -556,10 +740,99 @@ mod tests {
         let cfs_boot = make_frame(ADDR_BROADCAST, 0, FUNC_ENTER_BOOT, &[1]);
         assert_eq!(proto.handle_frame(&cfs_boot[..7], &mut flash, false), BeltAction::None);
 
-        // Unicast 0x0F tag
+        // Unicast 0x0F tag + extended 0x0F 0x01 diag
         let tag = make_frame(ADDR_BELT_X, 0, FUNC_READ_TAG, &[]);
         let act = proto.handle_frame(&tag[..6], &mut flash, false);
         assert_eq!(act, BeltAction::Reply { len: 18 });
         assert_eq!(&proto.tx_slice(18)[5..17], &FW_TAG);
+
+        proto.set_cs1237_cfg(CS1237_CFG_40HZ);
+        proto.set_adc_readings(-1199400, -1199348);
+        let diag = make_frame(ADDR_BELT_X, 0, FUNC_READ_TAG, &[0x01]);
+        assert_eq!(
+            proto.handle_frame(&diag[..7], &mut flash, false),
+            BeltAction::Reply { len: 16 }
+        );
+        assert_eq!(proto.tx_slice(16)[5], CS1237_CFG_40HZ);
+        assert_eq!(proto.tx_slice(16)[6], BAUD_CODE_230400);
+
+        // FUNC_SET_BAUD unicast + broadcast + bad magic/code + CFS 0xFF rejection
+        let sb_uni = make_frame(
+            ADDR_BELT_X,
+            0,
+            FUNC_SET_BAUD,
+            &[BAUD_CODE_625000, SET_BAUD_MAGIC_0, SET_BAUD_MAGIC_1],
+        );
+        assert_eq!(
+            proto.handle_frame(&sb_uni[..9], &mut flash, false),
+            BeltAction::SetBaud {
+                reply_len: 7,
+                baud_code: BAUD_CODE_625000
+            }
+        );
+        assert_eq!(proto.baud_code(), BAUD_CODE_625000);
+
+        let sb_bc = make_frame(
+            ADDR_BROADCAST,
+            0,
+            FUNC_SET_BAUD,
+            &[BAUD_CODE_1250000, SET_BAUD_MAGIC_0, SET_BAUD_MAGIC_1],
+        );
+        assert_eq!(
+            proto.handle_frame(&sb_bc[..9], &mut flash, false),
+            BeltAction::SetBaud {
+                reply_len: 0,
+                baud_code: BAUD_CODE_1250000
+            }
+        );
+        assert_eq!(proto.baud_code(), BAUD_CODE_1250000);
+
+        let sb_bad = make_frame(ADDR_BROADCAST, 0, FUNC_SET_BAUD, &[3, SET_BAUD_MAGIC_0, SET_BAUD_MAGIC_1]);
+        assert_eq!(proto.handle_frame(&sb_bad[..9], &mut flash, false), BeltAction::None);
+        let cfs_status = make_frame(ADDR_BROADCAST, 0xFF, FUNC_SET_BAUD, &[0, SET_BAUD_MAGIC_0, SET_BAUD_MAGIC_1]);
+        assert_eq!(proto.handle_frame(&cfs_status[..9], &mut flash, false), BeltAction::None);
+
+        // Zero-step move acts as StopMove
+        let stop = make_frame(ADDR_BELT_X, 0, FUNC_MOVE, &[0, 0, 0, 0, 0]);
+        assert_eq!(
+            proto.handle_frame(&stop[..11], &mut flash, true),
+            BeltAction::StopMove { len: 11 }
+        );
+    }
+
+    #[test]
+    fn adc_trimmed_filter_rejects_single_sample_spike_and_tracks_step() {
+        let mut f = AdcTrimmedFilter::new();
+        assert_eq!(f.push(-1_200_000), -1_200_000);
+        assert_eq!(f.push(-1_200_010), -1_200_010);
+        assert_eq!(f.push(-1_199_990), -1_199_990);
+        // 4th sample is a huge EMI spike -> dropped as max!
+        assert_eq!(f.push(5_000_000), -1_199_995);
+        // Next normal sample -> steady!
+        assert_eq!(f.push(-1_200_000), -1_199_995);
+        // Real tension step settles in 2 samples
+        let _ = f.push(-1_300_000);
+        assert_eq!(f.push(-1_300_000), -1_250_000);
+        assert_eq!(f.push(-1_300_000), -1_300_000);
+    }
+
+    #[test]
+    fn parser_tracks_valid_peer_crc_for_baud_deadman_refresh() {
+        let mut p = BeltFrameParser::new(ADDR_BELT_X);
+        // Valid motor 0x81 version frame on shared bus
+        let peer = make_frame(0x81, 0, 0x0F, &[]);
+        for &b in &peer[..6] {
+            assert!(p.push_byte_stream(b).is_none());
+        }
+        assert!(p.take_saw_valid_bus_frame());
+        assert!(!p.take_saw_valid_bus_frame());
+
+        // Corrupt peer frame does NOT refresh bus activity!
+        let mut bad_peer = peer;
+        bad_peer[5] ^= 0xFF;
+        for &b in &bad_peer[..6] {
+            assert!(p.push_byte_stream(b).is_none());
+        }
+        assert!(!p.take_saw_valid_bus_frame());
     }
 }

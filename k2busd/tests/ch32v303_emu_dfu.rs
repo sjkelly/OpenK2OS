@@ -14,9 +14,9 @@ use k2busd::dfu::{
     InspectOpts, LinuxDfuPort,
 };
 use k2busd::proto::{
-    build_frame, decode_k2foc_err_detail, find_reply, parse_frame, ParsedFrame,
-    FUNC_ERR_DETAIL, FUNC_PROTECTION, FUNC_RS485_ADDR, FUNC_SYS_PARAM, FUNC_VERSION,
-    FUNC_DEV_UUID, FUNC_GET,
+    build_frame, build_set_baud_payload, decode_k2foc_err_detail, find_reply, parse_frame,
+    ParsedFrame, FUNC_DEV_UUID, FUNC_ERR_DETAIL, FUNC_GET, FUNC_PROTECTION, FUNC_RS485_ADDR,
+    FUNC_SET_BAUD, FUNC_SYS_PARAM, FUNC_VERSION,
 };
 
 fn trimmed_ascii(b: &[u8]) -> String {
@@ -995,4 +995,118 @@ fn virtual_real_rv32_standby_sleep_wfi_2p5s_iwdg_safe_rs485_and_exti5_wake() {
     assert!(!ext.soc.usart3_baud_violation);
     assert!(!ext.soc.periph_clock_gate_violation);
     assert_eq!(ext.soc.usart3_ue_glitch_count, 0);
+}
+
+#[test]
+fn virtual_real_rv32_dynamic_rs485_baud_625k_1p25m_standby_and_deadman_revert() {
+    let fw_023 = load_k2foc_bin(Variant::Axis023).expect("load k2foc-023-axis");
+    let uuid = [0x4B, 0x32, 0x50, 0x81, 0xDE, 0xAD, 0xBE, 0xEF];
+    let (id_page, cal_page) = build_factory_flash_pages(Variant::Axis023, 296.36, uuid);
+    let mut motor = VirtualCh32Motor::new(
+        Variant::Axis023,
+        PlantConfig::axis_023(296.36),
+        [0x7788_0001, 0x7788_0002, 0x7788_0003],
+        id_page,
+        cal_page,
+        0x81,
+    );
+    let report = flash_axis_023(
+        &mut motor,
+        &fw_023,
+        &Axis023FlashOpts {
+            runtime_addr: 0x81,
+            dfu_addr: 0x85,
+            chunk_size: 128,
+            enter_boot: false,
+            verify_wake: true,
+            allow_stock_rollback: false,
+            dry_run: false,
+        },
+    )
+    .expect("flash 023");
+    assert!(report.ok && report.app_started);
+    assert_eq!(motor.soc.usart3_brr, 313, "boots at 230,400 (BRR=313)");
+
+    // 1. Broadcast promote 230.4k -> 625k (`BRR=115` @ 72 MHz PCLK1)
+    let bcast_625 = build_frame(0xFF, &build_set_baud_payload(625_000).unwrap()).unwrap();
+    motor.write_all(&bcast_625).unwrap();
+    assert_eq!(motor.soc.hclk_hz(), 144_000_000);
+    assert_eq!(motor.soc.usart3_brr, 115, "625k active BRR must be 115");
+
+    // 2. Let 250 ms quiet dwell elapse -> must enter 12 MHz HSE standby (`HPRE=/1`, `PLLON=0`,
+    //    `BRR=19`, `TIM1 PSC=15`, `RPTCR=3`, exact 13.44 ms cadence) and reply cleanly!
+    assert!(!motor.step_app_ticks(9_500, 1_500));
+    assert_eq!(motor.soc.sysclk_hz(), 12_000_000);
+    assert_eq!(motor.soc.hclk_hz(), 12_000_000, "625k deep standby must run at 12 MHz HSE");
+    assert_eq!(motor.soc.pclk1_hz(), 12_000_000);
+    assert_eq!(motor.soc.rcc_ctlr & ((1 << 24) | 1), 0, "PLLON=0 & HSION=0 in 12 MHz standby");
+    assert_eq!(motor.soc.usart3_brr, 19, "625k 12 MHz HSE standby BRR must be 19");
+    assert_eq!(motor.soc.tim1_psc, 15, "12 MHz HSE standby must set TIM1->PSC = 15");
+    assert_eq!(motor.soc.tim1_rptcr, 3, "12 MHz HSE standby must keep RPTCR = 3 (13.44 ms)");
+
+    let clk12_0 = motor.soc.clock_12mhz_ticks;
+    assert!(!motor.step_app_ticks(30_000, 1_500));
+    assert_eq!(motor.soc.clock_12mhz_ticks - clk12_0, 30_000);
+
+    let fd_625 = host_xfer_0x08_wait(
+        &mut motor,
+        0x81,
+        &[0x00, FUNC_SYS_PARAM, 0x02, 0xFD],
+        Some(FUNC_SYS_PARAM),
+    )
+    .expect("0xFD diag during 12 MHz HSE standby at 625k");
+    let fd_val = u16::from_le_bytes([fd_625.payload[0], fd_625.payload[1]]);
+    assert_eq!(
+        fd_val & 0x00FB,
+        0x007B,
+        "12 MHz HSE standby 0xFD must set b0,b1,b3,b4,b5,b6 with b7=0 (HPRE=/1), got 0x{fd_val:04x}"
+    );
+    assert_eq!(motor.soc.hclk_hz(), 12_000_000, "RS-485 poll must keep 12 MHz HSE");
+
+    // 3. EXTI5 wake from 12 MHz HSE restores 144 MHz PLL & BRR=115!
+    motor.soc.set_pb5_enable_low(true);
+    assert!(!motor.step_app_ticks(4, 1_500));
+    assert_eq!(motor.soc.hclk_hz(), 144_000_000);
+    assert_eq!(motor.soc.usart3_brr, 115);
+    motor.soc.set_pb5_enable_low(false);
+    assert!(!motor.step_app_ticks(10, 1_500));
+
+    // 4. Unicast promote 625k -> 1.25M (`BRR=58`): replies at old baud, switches BRR=58, stays in
+    //    144 MHz WFE standby (does NOT drop to 6/12 MHz HSE while at 1.25M)!
+    let rep_1250 = host_xfer_0x08_wait(
+        &mut motor,
+        0x81,
+        &build_set_baud_payload(1_250_000).unwrap(),
+        Some(FUNC_SET_BAUD),
+    )
+    .expect("unicast 0x0D -> 1.25M reply");
+    assert_eq!(rep_1250.payload, vec![0x02]);
+    assert_eq!(motor.soc.usart3_brr, 58, "1.25M active BRR must be 58");
+    assert!(!motor.step_app_ticks(15_000, 1_500));
+    assert_eq!(
+        motor.soc.hclk_hz(),
+        144_000_000,
+        "1.25M must stay in 144 MHz WFE standby (never underclock PLL below 72 MHz PCLK1!)"
+    );
+    assert_eq!(motor.soc.usart3_brr, 58);
+
+    // 5. Valid peer frame (0x82) refreshes the 10.0 s deadman; then >10.0 s silence (290,000 ticks)
+    //    auto-reverts BRR back to 230.4k AND drops cleanly into 6 MHz HSE deep standby (`BRR=26`)!
+    assert!(!motor.step_app_ticks(160_000, 1_500));
+    assert_eq!(motor.soc.usart3_brr, 58, "still 1.25M at ~6.1 s");
+    let peer_82 = build_frame(0x82, &[0x00, FUNC_VERSION]).unwrap();
+    motor.write_all(&peer_82).unwrap();
+    assert!(!motor.step_app_ticks(160_000, 1_500));
+    assert_eq!(motor.soc.usart3_brr, 58, "valid peer 0x82 frame must refresh 10 s deadman!");
+    assert!(!motor.step_app_ticks(140_000, 1_500));
+    assert_eq!(motor.soc.hclk_hz(), 6_000_000, "post-deadman revert must drop into 6 MHz HSE!");
+    assert_eq!(motor.soc.usart3_brr, 26, "post-deadman 6 MHz HSE BRR must be 26 (230.4k)!");
+    let ver_back = host_xfer_0x08_wait(&mut motor, 0x81, &[0x00, FUNC_VERSION], Some(FUNC_VERSION))
+        .expect("0x81 responds cleanly at 230.4k after 10 s deadman auto-revert");
+    assert_eq!(trimmed_ascii(&ver_back.payload), "k2foc_03_023");
+
+    assert!(!motor.soc.apb1_overclock_violation);
+    assert!(!motor.soc.usart3_baud_violation);
+    assert!(!motor.soc.periph_clock_gate_violation);
+    assert_eq!(motor.soc.usart3_ue_glitch_count, 0);
 }

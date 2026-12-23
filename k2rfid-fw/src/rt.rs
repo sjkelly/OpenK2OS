@@ -203,8 +203,8 @@ pub unsafe fn gd32e230_boot_init() {
     wr32(RCU_CFG0, (rd32(RCU_CFG0) & !0x03) | 0x02);
     while (rd32(RCU_CFG0) & 0x0C) != 0x08 {}
 
-    // 4. Enable peripheral clocks (`GPIOA`, `USART0`, `TIMER2`, `TIMER5`).
-    wr32(RCU_AHBEN, rd32(RCU_AHBEN) | RCU_AHB_PAEN);
+    // 4. Enable peripheral clocks (`DMA`, `GPIOA`, `USART0`, `TIMER2`, `TIMER5`).
+    wr32(RCU_AHBEN, rd32(RCU_AHBEN) | RCU_AHB_DMAEN | RCU_AHB_PAEN);
     wr32(RCU_APB2EN, rd32(RCU_APB2EN) | RCU_APB2_USART0EN);
     wr32(
         RCU_APB1EN,
@@ -220,8 +220,7 @@ pub unsafe fn gd32e230_boot_init() {
     // 6. Initialize GPIOA, TIMER2 (muted PA7), TIMER5 (1 ms tick), and USART0 (230,400 8N1).
     crate::hal::peripherals_init();
 
-    // 7. Enable USART0 (IRQ 27, highest prio 0x00) and TIMER5 (IRQ 17, prio 0x40).
-    nvic_enable_irq_word(USART0_IRQN, 0x00);
+    // 7. Enable TIMER5 (IRQ 17, prio 0x40). `USART0_RX` uses circular `DMA_CH2` (zero per-byte IRQs!).
     nvic_enable_irq_word(TIMER5_IRQN, 0x40);
 
     // 8. Arm 1.60 s hardware watchdog (`FWDGT`: ~40 kHz / 64 = 625 Hz, RLD = 1000).

@@ -358,8 +358,8 @@
 
               install -Dm644 "$elf_src" "$elf_dst"
               llvm-objcopy -O binary "$elf_src" "$raw_bin"
-              python3 ${./tools/belt/k2belt_image.py} stamp "$raw_bin" "$stamped_bin" --tag k2b0_023_001
-              python3 ${./nix/verify-ch32v003-fw.py} "$elf_dst" "$stamped_bin" k2b0_023_001
+              python3 ${./tools/belt/k2belt_image.py} stamp "$raw_bin" "$stamped_bin" --tag k2b0_023_002
+              python3 ${./nix/verify-ch32v003-fw.py} "$elf_dst" "$stamped_bin" k2b0_023_002
               python3 ${./tools/belt/k2belt_image.py} inspect "$stamped_bin" --require-stamped --json > "$out/share/k2belt/k2belt-ch32v003.manifest.json"
               runHook postInstall
             '';
@@ -403,8 +403,8 @@
 
               install -Dm644 "$elf_src" "$elf_dst"
               llvm-objcopy -O binary "$elf_src" "$raw_bin"
-              python3 ${./tools/rfid/k2rfid_image.py} stamp "$raw_bin" "$stamped_bin" --tag k2r0_010_001
-              python3 ${./nix/verify-gd32e230-fw.py} "$elf_dst" "$stamped_bin" k2r0_010_001
+              python3 ${./tools/rfid/k2rfid_image.py} stamp "$raw_bin" "$stamped_bin" --tag k2r0_010_002
+              python3 ${./nix/verify-gd32e230-fw.py} "$elf_dst" "$stamped_bin" k2r0_010_002
               python3 ${./tools/rfid/k2rfid_image.py} inspect "$stamped_bin" --require-stamped --json > "$out/share/k2rfid/k2rfid-gd32e230.manifest.json"
               runHook postInstall
             '';

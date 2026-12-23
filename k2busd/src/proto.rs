@@ -36,8 +36,35 @@ pub const FUNC_SYS_PARAM: u8 = 0x06;
 pub const FUNC_FLASH_PARAM: u8 = 0x07;
 pub const FUNC_GET: u8 = 0x08;
 pub const FUNC_PROTECTION: u8 = 0x0C;
+/// Dynamic RS-485 bus baud promotion (`[0x00, 0x0D, baud_code, 0xA5, 0x5A]`) supported across
+/// open-source `k2foc-fw`, `k2belt-fw`, and `k2rfid-fw` (always boots at `230,400`, auto-reverts
+/// after `10.0 s` without valid `0xF7` bus frames).
+pub const FUNC_SET_BAUD: u8 = 0x0D;
+pub const SET_BAUD_MAGIC_0: u8 = 0xA5;
+pub const SET_BAUD_MAGIC_1: u8 = 0x5A;
+pub const BAUD_CODE_230400: u8 = 0x00;
+pub const BAUD_CODE_625000: u8 = 0x01;
+pub const BAUD_CODE_1250000: u8 = 0x02;
 pub const FUNC_RS485_ADDR: u8 = 0x0E;
 pub const FUNC_VERSION: u8 = 0x0F;
+
+#[inline]
+pub const fn baud_to_code(baud: u32) -> Option<u8> {
+    match baud {
+        230_400 => Some(BAUD_CODE_230400),
+        625_000 => Some(BAUD_CODE_625000),
+        1_250_000 => Some(BAUD_CODE_1250000),
+        _ => None,
+    }
+}
+
+#[inline]
+pub const fn build_set_baud_payload(baud: u32) -> Option<[u8; 5]> {
+    match baud_to_code(baud) {
+        Some(code) => Some([0x00, FUNC_SET_BAUD, code, SET_BAUD_MAGIC_0, SET_BAUD_MAGIC_1]),
+        None => None,
+    }
+}
 pub const FUNC_STALL_MODE: u8 = 0x11;
 pub const FUNC_DEV_UUID: u8 = 0x12;
 pub const FUNC_ERR_DETAIL: u8 = 0x13;

@@ -15,13 +15,20 @@ pub const ADDR_BROADCAST: u8 = 0xFF;
 
 pub const FUNC_READ_TAG: u8 = 0x02;
 pub const FUNC_ENTER_BOOT: u8 = 0x0B;
+pub const FUNC_SET_BAUD: u8 = 0x0D;
 pub const FUNC_READ_DIAG: u8 = 0x0F;
 pub const FUNC_READ_VERSION: u8 = 0x14;
+
+pub const SET_BAUD_MAGIC_0: u8 = 0xA5;
+pub const SET_BAUD_MAGIC_1: u8 = 0x5A;
+pub const BAUD_CODE_230400: u8 = 0x00;
+pub const BAUD_CODE_625000: u8 = 0x01;
+pub const BAUD_CODE_1250000: u8 = 0x02;
 
 pub const STATUS_OK: u8 = 0x00;
 pub const STATUS_CRC_ERR: u8 = 0x02;
 
-pub const FW_TAG: [u8; 12] = *b"k2r0_010_001";
+pub const FW_TAG: [u8; 12] = *b"k2r0_010_002";
 pub const MAX_FRAME_BYTES: usize = 80;
 pub const SPOOL_RECORD_LEN: usize = 40;
 pub const VERSION_REPLY_LEN: usize = 27;
@@ -59,18 +66,24 @@ pub const CREALITY_TAG_AUTH_KEY: [u8; 16] = *b"q3bu^t1nqfZ(pf$1";
 /// Creality spool tag block 4/5/6 payload decryption key (`AES-128-ECB`).
 pub const CREALITY_TAG_DATA_KEY: [u8; 16] = *b"H@CFkRnz@KAtBJp2";
 
+#[inline]
+pub fn crc8_smbus_step(mut crc: u8, b: u8) -> u8 {
+    crc ^= b;
+    for _ in 0..8 {
+        if (crc & 0x80) != 0 {
+            crc = (crc << 1) ^ 0x07;
+        } else {
+            crc <<= 1;
+        }
+    }
+    crc
+}
+
 /// Non-reflected CRC-8/SMBUS (`poly = 0x07`, `init = 0x00`).
 pub fn crc8_smbus(data: &[u8]) -> u8 {
     let mut crc: u8 = 0;
     for &b in data {
-        crc ^= b;
-        for _ in 0..8 {
-            if (crc & 0x80) != 0 {
-                crc = (crc << 1) ^ 0x07;
-            } else {
-                crc <<= 1;
-            }
-        }
+        crc = crc8_smbus_step(crc, b);
     }
     crc
 }
@@ -381,6 +394,23 @@ impl RfidScanner {
         }
     }
 
+    /// Immediate boot-time probe so `0x0F` reports `fm175xx_ok=1` and `chip_version` (`0xA2`)
+    /// before the first `100 ms` `step()` sleep finishes.
+    pub fn probe_chip<B: Fm175xxBus>(&mut self, bus: &mut B) -> bool {
+        match fm175xx_soft_reset(bus) {
+            Ok(ver) => {
+                self.fm175xx_ok = true;
+                self.chip_version = ver;
+                true
+            }
+            Err(_) => {
+                self.fm175xx_ok = false;
+                self.i2c_errors = self.i2c_errors.wrapping_add(1);
+                false
+            }
+        }
+    }
+
     fn poll_once<B: Fm175xxBus>(&mut self, bus: &mut B) -> Option<DetectedCard> {
         match fm175xx_soft_reset(bus) {
             Ok(ver) => {
@@ -491,6 +521,8 @@ pub struct RfidFrameParser {
     len: usize,
     expected_total: usize,
     discarding: bool,
+    peer_crc: u8,
+    saw_valid_bus_frame: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -508,7 +540,16 @@ impl RfidFrameParser {
             len: 0,
             expected_total: 0,
             discarding: false,
+            peer_crc: 0,
+            saw_valid_bus_frame: false,
         }
+    }
+
+    #[inline]
+    pub fn take_saw_valid_bus_frame(&mut self) -> bool {
+        let v = self.saw_valid_bus_frame;
+        self.saw_valid_bus_frame = false;
+        v
     }
 
     #[inline]
@@ -516,6 +557,7 @@ impl RfidFrameParser {
         self.len = 0;
         self.expected_total = 0;
         self.discarding = false;
+        self.peer_crc = 0;
     }
 
     pub fn push_byte(&mut self, b: u8) -> ParseResult<'_> {
@@ -524,6 +566,7 @@ impl RfidFrameParser {
                 let wl = b as usize;
                 if wl >= 3 {
                     self.expected_total = wl + 3;
+                    self.peer_crc = crc8_smbus_step(0, b);
                     self.len = 3;
                 } else {
                     self.reset();
@@ -531,7 +574,12 @@ impl RfidFrameParser {
             } else if self.expected_total > 0 {
                 self.len += 1;
                 if self.len >= self.expected_total {
+                    if self.peer_crc == b {
+                        self.saw_valid_bus_frame = true;
+                    }
                     self.reset();
+                } else {
+                    self.peer_crc = crc8_smbus_step(self.peer_crc, b);
                 }
             }
             return ParseResult::Incomplete;
@@ -551,6 +599,7 @@ impl RfidFrameParser {
                 if b != ADDR_SIDE_RFID && b != ADDR_BROADCAST {
                     self.discarding = true;
                     self.expected_total = 0;
+                    self.peer_crc = 0;
                 }
                 ParseResult::Incomplete
             }
@@ -583,6 +632,7 @@ impl RfidFrameParser {
                     self.len = 0;
                     self.expected_total = 0;
                     if crc_calc == crc_rx {
+                        self.saw_valid_bus_frame = true;
                         return ParseResult::Valid(&self.buf[..total]);
                     } else if addr == ADDR_SIDE_RFID {
                         return ParseResult::BadCrcUnicast { func };
@@ -598,6 +648,7 @@ impl RfidFrameParser {
 pub enum RfidAction {
     None,
     Reply { len: usize, clear_notify_pin: bool },
+    SetBaud { reply_len: usize, baud_code: u8 },
     EnterBootloader,
 }
 
@@ -669,7 +720,7 @@ impl RfidProtocol {
     }
 
     pub fn handle_frame(&mut self, frame: &[u8], diag: RfidDiagSnapshot) -> RfidAction {
-        if frame.len() < 6 || frame[0] != FRAME_HEAD {
+        if frame.len() < 6 || frame[0] != FRAME_HEAD || frame[3] != STATUS_OK {
             return RfidAction::None;
         }
         let addr = frame[1];
@@ -679,6 +730,17 @@ impl RfidProtocol {
         if addr == ADDR_BROADCAST {
             if func == FUNC_ENTER_BOOT && !data.is_empty() && data[0] == 0x00 {
                 return RfidAction::EnterBootloader;
+            }
+            if func == FUNC_SET_BAUD
+                && data.len() == 3
+                && data[0] <= BAUD_CODE_1250000
+                && data[1] == SET_BAUD_MAGIC_0
+                && data[2] == SET_BAUD_MAGIC_1
+            {
+                return RfidAction::SetBaud {
+                    reply_len: 0,
+                    baud_code: data[0],
+                };
             }
             return RfidAction::None;
         }
@@ -700,7 +762,7 @@ impl RfidProtocol {
                 }
             }
             FUNC_READ_VERSION => {
-                // Exact 27 B reply: "010\0k2r0_010_001\0..." preserves 100% stock C-string
+                // Exact 27 B reply: "010\0k2r0_010_002\0..." preserves 100% stock C-string
                 // compatibility ("010") while identifying open-source firmware in trailing bytes.
                 let mut ver = [0u8; VERSION_REPLY_LEN];
                 ver[0] = b'0';
@@ -717,6 +779,22 @@ impl RfidProtocol {
             FUNC_ENTER_BOOT => {
                 if !data.is_empty() && data[0] == 0x00 {
                     RfidAction::EnterBootloader
+                } else {
+                    RfidAction::None
+                }
+            }
+            FUNC_SET_BAUD => {
+                if data.len() == 3
+                    && data[0] <= BAUD_CODE_1250000
+                    && data[1] == SET_BAUD_MAGIC_0
+                    && data[2] == SET_BAUD_MAGIC_1
+                {
+                    let code = data[0];
+                    let reply_len = self.build_reply(STATUS_OK, FUNC_SET_BAUD, &[code]);
+                    RfidAction::SetBaud {
+                        reply_len,
+                        baud_code: code,
+                    }
                 } else {
                     RfidAction::None
                 }
@@ -926,15 +1004,49 @@ mod tests {
     #[test]
     fn parser_reports_bad_crc_for_unicast_0x11_and_ignores_peer_traffic() {
         let mut p = RfidFrameParser::new();
-        // Peer 0x81 traffic ignored
-        for &b in &[0xF7, 0x81, 0x04, 0x00, 0x11, 0x01, 0x1D] {
+        // Valid peer 0x81 traffic ignored, but refreshes valid-bus-frame flag for baud deadman
+        let peer_crc = crc8_smbus(&[0x04, 0x00, 0x11, 0x01]);
+        for &b in &[0xF7, 0x81, 0x04, 0x00, 0x11, 0x01, peer_crc] {
             assert_eq!(p.push_byte(b), ParseResult::Incomplete);
         }
+        assert!(p.take_saw_valid_bus_frame());
         // Unicast 0x11 with bad CRC returns BadCrcUnicast
         let mut res = ParseResult::Incomplete;
         for &b in &[0xF7, 0x11, 0x03, 0x00, 0x02, 0x00] {
             res = p.push_byte(b);
         }
         assert_eq!(res, ParseResult::BadCrcUnicast { func: 0x02 });
+        assert!(!p.take_saw_valid_bus_frame());
+    }
+
+    #[test]
+    fn set_baud_and_immediate_boot_probe_work() {
+        let spool = *b"C15240276A21010010FFFFFF0330123456000000";
+        let mut bus = MockFm175xx::with_creality_spool([0x11, 0x22, 0x33, 0x44], &spool);
+        let mut scanner = RfidScanner::new();
+        assert!(scanner.probe_chip(&mut bus));
+        assert!(scanner.fm175xx_ok);
+        assert_eq!(scanner.chip_version, 0x88);
+
+        let mut proto = RfidProtocol::new();
+        let crc_bc = crc8_smbus(&[0x06, 0x00, FUNC_SET_BAUD, BAUD_CODE_625000, SET_BAUD_MAGIC_0, SET_BAUD_MAGIC_1]);
+        let bc = [0xF7, ADDR_BROADCAST, 0x06, 0x00, FUNC_SET_BAUD, BAUD_CODE_625000, SET_BAUD_MAGIC_0, SET_BAUD_MAGIC_1, crc_bc];
+        assert_eq!(
+            proto.handle_frame(&bc, RfidDiagSnapshot::default()),
+            RfidAction::SetBaud {
+                reply_len: 0,
+                baud_code: BAUD_CODE_625000
+            }
+        );
+
+        let crc_uni = crc8_smbus(&[0x06, 0x00, FUNC_SET_BAUD, BAUD_CODE_1250000, SET_BAUD_MAGIC_0, SET_BAUD_MAGIC_1]);
+        let uni = [0xF7, ADDR_SIDE_RFID, 0x06, 0x00, FUNC_SET_BAUD, BAUD_CODE_1250000, SET_BAUD_MAGIC_0, SET_BAUD_MAGIC_1, crc_uni];
+        assert_eq!(
+            proto.handle_frame(&uni, RfidDiagSnapshot::default()),
+            RfidAction::SetBaud {
+                reply_len: 7,
+                baud_code: BAUD_CODE_1250000
+            }
+        );
     }
 }

@@ -105,6 +105,7 @@ pub struct Ch32v303Soc {
     pub usart3_ue_glitch_count: u32,
     pub pll_off_ticks: u64,
     pub clock_6mhz_ticks: u64,
+    pub clock_12mhz_ticks: u64,
 
     // RCC / FLASH
     pub rcc_ctlr: u32,
@@ -246,6 +247,7 @@ impl Ch32v303Soc {
             usart3_ue_glitch_count: 0,
             pll_off_ticks: 0,
             clock_6mhz_ticks: 0,
+            clock_12mhz_ticks: 0,
             rcc_ctlr: 0x03, // HSI ready
             rcc_cfgr0: 0,
             pll_lock_polls: 0,
@@ -355,6 +357,7 @@ impl Ch32v303Soc {
         self.usart3_ue_glitch_count = 0;
         self.pll_off_ticks = 0;
         self.clock_6mhz_ticks = 0;
+        self.clock_12mhz_ticks = 0;
         self.rcc_ctlr = 0x03;
         self.rcc_cfgr0 = 0;
         self.pll_lock_polls = 0;
@@ -589,6 +592,8 @@ impl Ch32v303Soc {
         }
         let baud = self.pclk1_hz() / self.usart3_brr;
         (224_640..=236_160).contains(&baud)
+            || (609_375..=640_625).contains(&baud)
+            || (1_218_750..=1_281_250).contains(&baud)
     }
 
     pub fn push_rs485_rx_bytes(&mut self, bytes: &[u8]) {
@@ -700,6 +705,8 @@ impl Ch32v303Soc {
         }
         if hclk == 6_000_000 {
             self.clock_6mhz_ticks += 1;
+        } else if hclk == 12_000_000 {
+            self.clock_12mhz_ticks += 1;
         }
         self.advance_iwdg_ticks(1);
 

@@ -376,14 +376,6 @@ impl<const ALLOW_USART3: bool> Gd32F303Hal<ALLOW_USART3> {
     }
 
     #[inline(always)]
-    unsafe fn rcu_apb1_set(bits: u32) {
-        let pm = disable_irqs();
-        wr32(RCU_APB1EN, rd32(RCU_APB1EN) | bits);
-        let _ = rd32(RCU_APB1EN);
-        restore_irqs(pm);
-    }
-
-    #[inline(always)]
     const fn profile() -> BoardProfile {
         if ALLOW_USART3 {
             BoardProfile::NozzleGd32f303xb
@@ -853,9 +845,11 @@ impl<const ALLOW_USART3: bool> McuHardware for Gd32F303Hal<ALLOW_USART3> {
         if !ALLOW_USART3 {
             return;
         }
+        let pm = disable_irqs();
         unsafe {
             // Enable USART3 clock on APB1 (bit 18).
-            Self::rcu_apb1_set(1 << 18);
+            wr32(RCU_APB1EN, rd32(RCU_APB1EN) | (1 << 18));
+            let _ = rd32(RCU_APB1EN);
             // PB10 = AF_PP 50 MHz (0xB, OCTL=1 idle HIGH), PB11 = Input Floating (0x4).
             let pb = gpio_base(1);
             wr32(pb + GPIO_BOP_OFF, 1 << 10);
@@ -884,6 +878,7 @@ impl<const ALLOW_USART3: bool> McuHardware for Gd32F303Hal<ALLOW_USART3> {
             );
             self.usart3_configured = true;
         }
+        restore_irqs(pm);
     }
 
     fn aux_uart_start_tx(&mut self, bytes: &[u8]) {

@@ -2216,9 +2216,20 @@ pub fn flash_belt_c03<P: DfuPort>(
 
     let mut verified_addrs = Vec::new();
     if opts.verify_wake {
+        // Stock `bet0_023_C03` bootloader takes ~1.0–1.5 s post-`0xF0 02` before app answers.
         port.sleep_ms(400);
         for addr in [0x21u8, 0x22u8] {
-            if let Ok(ver_rep) = xfer_rs485_023(port, addr, &[0x00, 0x00], Some(0x00), 300) {
+            let mut ver_opt = None;
+            for attempt in 0..8 {
+                if let Ok(ver_rep) = xfer_rs485_023(port, addr, &[0x00, 0x00], Some(0x00), 250) {
+                    ver_opt = Some(ver_rep);
+                    break;
+                }
+                if attempt + 1 < 8 {
+                    port.sleep_ms(200);
+                }
+            }
+            if let Some(ver_rep) = ver_opt {
                 let mut desc = format!("0x{addr:02x}:ver={}", format_hex(&ver_rep.payload));
                 if !info.is_stock_rollback {
                     if let Ok(tag_rep) =
@@ -2629,20 +2640,21 @@ pub fn flash_rfid_g21<P: DfuPort>(
     let mut verified_version = None;
     let mut verified_diag = None;
     if opts.verify_wake {
+        // Stock `rfd0_010_G21` bootloader takes ~1.0–1.5 s post-`0xF0 02` before app answers.
         port.sleep_ms(500);
-        for attempt in 0..6 {
+        for attempt in 0..8 {
             match xfer_rs485_023(
                 port,
                 DFU_ADDR_ASSIGNED_RFID_DEFAULT,
                 &[0x00, 0x14],
                 Some(0x14),
-                300,
+                250,
             ) {
                 Ok(ver_rep) => {
                     verified_version = Some(trimmed_ascii_from_slice(&ver_rep.payload));
                     break;
                 }
-                Err(_) if attempt + 1 < 6 => port.sleep_ms(200),
+                Err(_) if attempt + 1 < 8 => port.sleep_ms(200),
                 Err(e) => return Err(format!("post-flash RFID 0x14 wake failed: {e}")),
             }
         }

@@ -7,7 +7,7 @@ Because K2-OpenKlipper runs a unified single-process Zero-Python Pure-Rust contr
 3. **20.6 µm/px (`48.5 px/mm`, `1600×1200`) coaxial-LED down-facing nozzle microscope** (`PF2`-gated `32e6:9221` via `k2vision`),
 4. **5× closed-loop FOC servo controllers** on RS485 (`k2busd`, exposing live `id/iq` torque current, encoder position/speed, MCU temperature, and a 49-register RAM control table including ADRC/LESO observers).
 
-This document tracks the **6 flagship control, efficiency, and metrology projects** built on that foundation—starting with **Project 1 (completed & live-verified)** and detailing the remaining projects in recommended execution order.
+This document tracks the **8 flagship control, efficiency, bus, and metrology projects** built on that foundation—starting with **Project 1 (completed & live-verified)** and detailing the remaining projects in recommended execution order.
 
 ---
 
@@ -21,7 +21,8 @@ This document tracks the **6 flagship control, efficiency, and metrology project
 | **4 (Project 3)** | [Error-Bounded $G^2$ Spline Corner Blending, Curve Reconstruction & CoreXY Diamond Kinematics](#project-4--error-bounded-g2-spline-corner-blending--corexy-diamond-kinematics) | `k2fast`, `k2klippy` | **Planned** |
 | **5 (Project 4)** | [Closed-Loop FOC Servo ADRC/Feedforward Autotuning & Predictive Voxel Cooling](#project-5--closed-loop-foc-servo-adrc-autotuning--predictive-2d-voxel-cooling) | `k2busd`, `k2chelper`, `k2klippy`, `k2fast` | **Phase 1 Landed (`FOC_SERVO_AUTOTUNE` + `0x17` traces + `Synced PA` `time_offset`); Phase 2 Voxel Cooling Planned** |
 | **6** | [Deep FOC Drive Idle Power Scaling (`144 MHz PLL → 12 MHz HSE` Standby)](#project-6--deep-foc-drive-idle-power-scaling-144-mhz-pll--12-mhz-hse-standby) | `k2foc-fw`, `k2busd`, `k2klippy`, `k2screen`, `k2os` | **Phase 1 & 2 Completed & Live-Verified (`458d291`, `df505df`); Future Host/Peripheral Ideas Catalogued** |
-| **7** | [High-Bandwidth Host UART (`625k / 1.25M` bps) & `120 MHz` Hardware Timer PWM Applications](#project-7--high-bandwidth-host-uart-625k--125m-bps--120-mhz-hardware-timer-pwm-applications) | `k2mcu-fw`, `k2mcu-core`, `k2klippy`, `k2busd`, `k2pa` | **MCU/Host Plumbing Landed (`44c9a22`, `b2bb242`); Live `625k/1.25M` Derisking & Higher-Level Features Planned** |
+| **7** | [High-Bandwidth Host UART (`625k / 1.25M` bps) & `120 MHz` Hardware Timer PWM Applications](#project-7--high-bandwidth-host-uart-625k--125m-bps--120-mhz-hardware-timer-pwm-applications) | `k2mcu-fw`, `k2mcu-core`, `k2klippy`, `k2busd`, `k2pa` | **MCU/Host Plumbing & Live `1.25M` Qualification Landed (`35b79a8`); Higher-Level Features Planned** |
+| **8** | [High-Speed RS-485 Bus (`625k / 1.25M` bps), Belt Tensioner & Side-Spool RFID Enhancements](#project-8--high-speed-rs-485-bus-625k--125m-bps-belt-tensioner--side-spool-rfid-enhancements) | `k2foc-fw`, `k2belt-fw`, `k2rfid-fw`, `k2mcu-fw`, `k2busd`, `k2klippy`, `k2raker` | **Phase 1 Completed & Live-Qualified (`1.25 Mbps` `712 fps`, `0/3,562` errors, `40 Hz` `CS1237`); Phase 2 Features Planned** |
 
 ---
 
@@ -208,4 +209,82 @@ With `k2mcu-fw` now running `APB2 = 120 MHz`, `DMA0_CH5/6` (`512 B` RX/TX rings,
    - **Continuous In-Print `1,600 Hz` `LIS2DW` Spectral Anomaly Monitoring:** At `625k` / `1.25M` bps, full `1,600 Hz` 3-axis accelerometer streaming uses only **`~16%` / `~8%`** of `/dev/ttyS3` bandwidth (down from `~45%` at `230.4k`). Stream background accelerometer blocks during prints on `CPU0` to detect belt slip, progressive belt loosening, loose hardware rattle, or bearing degradation in real time without perturbing motion timing.
    - **In-Print `1,280 Hz` `CS1237` Force + `022` FOC `iq` Sensor Fusion:** Full-rate `CS1237` nozzle load-cell streaming over `/dev/ttyS3` simultaneously with extruder `queue_step` and `USART3` `022` FOC telemetry unlocks live nozzle-crash / part-detachment abort, partial-clog backpressure detection (fusing `CS1237` axial force with `022` motor `iq` torque current), and live Layer-1 squish monitoring.
    - **Higher-Density Motion Streaming (`Project 3` Spatial Shaper & `Project 4` $G^2$ Splines):** `62.5–125 KB/s` host→MCU throughput with `384 B` pipelining, `4,096` `mcu` move slots, and `500 ns` single-ISR `TIMER1` stepping supports tighter `G2`/`G3` arc chord tolerances, dense $G^2$ spline corner blends, and higher CoreXY speed/accel ceilings with lower `serialqueue` backlog and `0.001 s` `srtt`.
-   - **`nozzle_mcu` ↔ `022` `USART3` Baud Boundary Note:** Keep `USART3` at `230,400` bps — `k2foc-fw`'s `6 MHz` deep-standby mode caps `CH32V303` `USART3` at `375 kHz` (`BRR >= 16`), `022` stepping uses dedicated `PB5`/`PB4` `STEP`/`DIR`, and `230,400` preserves stock `022` bootloader/rollback compatibility.
+   - **`nozzle_mcu` ↔ `022` `USART3` Baud Boundary Note:** Boots at `230,400` bps to preserve stock `022` bootloader/rollback compatibility; see [Project 8](#project-8--high-speed-rs-485-bus-625k--125m-bps-belt-tensioner--side-spool-rfid-enhancements) for dynamic `625k` / `1.25M` RS-485 promotion with automatic deadman revert.
+
+---
+
+## Project 8 — High-Speed RS-485 Bus (`625k / 1.25M` bps), Belt Tensioner & Side-Spool RFID Enhancements
+
+**Target Crates:** `k2foc-fw`, `k2belt-core`, `k2belt-fw`, `k2rfid-core`, `k2rfid-fw`, `k2mcu-core`, `k2mcu-fw`, `k2busd`, `k2klippy`, `k2raker`, `k2os`
+
+### Motivation
+With all 10 MCUs on the K2 Plus now running 100% open-source Rust firmware (`7dbf80b`: `k2mcu-fw` on `mcu`/`nozzle_mcu`, `k2foc-fw` on all 5 FOC servos `X/Y/Z/Z1/E`, `k2belt-fw` on `0x21`/`0x22`, and `k2rfid-fw` on `0x11`), we completely own every protocol parser, DMA ring, sensor driver, and UART clock tree on `/dev/ttyS5`. Stock firmware locked `/dev/ttyS5` to `230,400` bps, imposed `6 ms` motor settle and `8 ms` belt turnaround sleeps to work around stock non-circular DMA / RX-idle-timer bugs, left the belt tensioners' `CS1237` load cells at their `10 Hz` reset rate (`100 ms`/sample), and polled the side-spool RFID reader passively.
+
+### 1. High-Speed RS-485 Bus Promotion (`625,000` / `1,250,000` bps) — *Phase 1 Completed & Live-Qualified on K2 Plus (`F008`)*
+- **Exact Hardware Clock-Divisor Analysis (`T113-i APB1 = 100.000 MHz`):**
+  - Standard `500k` (`+4.17%`), `921.6k` (`-3.1%`), and `1M` (`+4.17%`) violate RS-485 framing tolerances on Allwinner `T113-i` `UART5` (`16×` base clock = `6.25 MHz`).
+  - Only **`625,000 bps` (`DL = 10`, `0.000%` error, `2.71×` stock)** and **`1,250,000 bps` (`DL = 5`, `0.000%` error, `5.43×` stock)** are exact zero-error divisors on `T113-i`:
+    - `CH32V303` (`k2foc-fw`, `PCLK1 = 72 MHz`): `625k` → `BRR = 115` (`+0.17%`), `1.25M` → `BRR = 58` (`-0.69%`).
+    - `CH32V003` (`k2belt-fw`, `PCLK = 48 MHz`): `625k` → `BRR = 77` (`-0.26%`), `1.25M` → `BRR = 38` (`+1.05%`).
+    - `GD32E230` (`k2rfid-fw`, `PCLK2 = 72 MHz`): `625k` → `BAUD = 115` (`+0.17%`), `1.25M` → `BAUD = 58` (`-0.69%`).
+    - `GD32F303` (`nozzle_mcu USART3`, `PCLK1 = 60 MHz`): `625k` → `BAUD = 96` (`0.000%`), `1.25M` → `BAUD = 48` (`0.000%`).
+- **Brick-Proof Dynamic Promotion Protocol (`FUNC_SET_BAUD = 0x0D`):**
+  - Every MCU **always boots at `230,400 bps`** so factory bootloaders (`0xFC`/`0xFB`/`0xFA`/`0x0B`), rollback binaries, and recovery tools never change.
+  - Host broadcasts `0xFF [0x00, 0x0D, baud_code, 0xA5, 0x5A]` (`0 = 230,400`, `1 = 625,000`, `2 = 1,250,000`; unicast replies at old baud before switching), then switches `/dev/ttyS5` via Linux `TCSETS2`/`BOTHER` and verifies active nodes (rolling back automatically if verification fails).
+  - **Automatic `10.0 s` deadman revert:** Any promoted MCU (`baud_code != 0`) automatically reverts to `230,400 bps` after `10.0 s` without seeing a valid CRC-8 `0xF7` frame on the bus — guaranteeing zero bricking if a transceiver fails at `1.25M` or the host crashes.
+  - **Stock CFS auto-detection:** `k2busd` skips promotion (keeping `230,400 bps`) if a stock CFS filament hub (`0x01`) responds on `/dev/ttyS5`.
+- **Hardware Circular RX DMA on Belt & RFID MCUs (with Live-Verified `CH32V003` Erratum):**
+  - `k2belt-fw` (`CH32V003`): switched `USART1_RX` from per-byte `RXNEIE` IRQ to hardware circular **`DMA1_Channel5` (`0x4002_0058`, `CH32V003RM` Table 8-2)** (`64 B` ring, `USART1_CTLR3.DMAR = 1`) — zero per-byte interrupt load at `1.25 Mbps` (`8 µs`/byte) and zero overrun during `CS1237` bit-banging or `TIM2` stepping. *(Live silicon finding: `DMA1_Channel6` is `I2C1_TX`, not `USART1_RX`, and WCH `CH32V003` `QingKe V2A` suspends `DMA1` during `WFI` sleep — so `k2belt-fw` intentionally keeps the `~4 mA / 13 mW` core awake so `DMA1_Channel5` stays continuously active.)*
+  - `k2rfid-fw` (`GD32E230`): switched `USART0_RX` from per-byte `RBNEIE` IRQ to hardware circular **`DMA_CH2`** (`256 B` ring, `USART0_CTL2.DENR = 1`) — zero RX overrun during bit-banged I2C `FM175XX` transactions at `1.25 Mbps`.
+- **`k2foc-fw` Standby Clock Compatibility:**
+  - `230.4k`: keeps **`6 MHz HSE`** (`HPRE=/2, PLLON=0, BRR=26`, `0xFD = 0x01FB`, `-12.7 °C` standby).
+  - `625k`: uses **`12 MHz HSE`** (`HPRE=/1, PLLON=0, BRR=19`, `+1.05%` error, live-verified `0xFD = 0x027B` across all 4 axes) — preserves nearly all PLL-off standby power savings with zero wakeup lag.
+  - `1.25M`: stays on `144 MHz` `WFE` (`0xFD = 0x0201`, `-4.5 °C`) while bus bursts are active (`< 10 s`), then automatically reverts to `230.4k` and drops into `6 MHz HSE` (`-12.7 °C`) during quiet idle!
+- **Retiring Legacy Turnaround Sleeps & Eliminating the `8.00 ms` Linux `tcdrain()` Floor (`k2busd`):**
+  - Once all `/dev/ttyS5` nodes are verified open-source (`fast_open_source_bus`), `k2busd` bypasses the legacy `6 ms` `MOTOR_LARGE_REPLY_SETTLE_MS` and `8 ms` `TENSIONER_TURNAROUND_MS` sleeps.
+  - **Live kernel bottleneck discovered & fixed:** On Allwinner `T113-S4` mainline Linux (`CONFIG_HZ = 250`, `4 ms`/jiffy), `libc::tcdrain()` on `8250_dw` `UART5` slept **`2 jiffies = 8.00 ms`** on every request frame, capping throughput at `125 fps` regardless of baud rate. Adding `BusTransport::write_all_fast()` (omitting `tcdrain()` on request-response frames where `poll(POLLIN)` already awaits wire turnaround, while keeping `tcdrain()` for broadcasts, baud switches, close, and DFU) unlocked full wire-speed turnaround!
+- **Live K2 Plus (`F008`) Empirical RS-485 Qualification Results (`/dev/ttyS5`, all 7 live nodes: `4× 82 B FOC 0x08 + 2× Belt 0x06 + 1× RFID 0x0F` + `103`-chunk `512`-sample `0x17` FOC trace):**
+
+| Mode | Avg Mixed Frame Latency | Sustained Throughput | 512-Sample `0x17` Trace (`103` chunks) | Errors / Frames | FOC Idle `0xFD` |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **`230,400 bps` (legacy `tcdrain` + stock sleeps)** | `10.29 ms` | `97.2 fps` | `823.7 ms` (`8.00 ms`/chunk) | `0 / 453` | `0x01FB` (`6 MHz HSE`) |
+| **`230,400 bps` (`write_all_fast`, no `tcdrain`)** | `6.66 ms` | `150.3 fps` (`1.55×`) | `230.2 ms` (`2.24 ms`/chunk) | `0 / 453` | `0x01FB` (`6 MHz HSE`) |
+| **`625,000 bps` (`fast_oss` + `write_all_fast`)** | **`1.98 ms`** | **`505.3 fps` (`5.20×`)** | **`114.9 ms` (`1.12 ms`/chunk, `7.17×`)** | **`0 / 803`** | **`0x027B` (`12 MHz HSE`)** |
+| **`1,250,000 bps` (`fast_oss` + `write_all_fast`)** | **`1.40 ms`** | **`712.1 fps` (`7.35×`)** | **`93.2 ms` (`0.90 ms`/chunk, `8.84×`)** | **`0 / 3,562`** | **`0x0201` (`144 MHz WFE`)** |
+
+  - **Live `SIGKILL` deadman proof:** Killed `k2busd` with `SIGKILL` while active at `1,250,000 bps` (no `0x0D` demote sent), waited `11.2 s`, and verified all `7/7` nodes immediately answered `0x0F` at `230,400 bps` with `0` errors and `0` retries.
+  - All 9 updated MCUs (`0x21`/`0x22` `k2b0_023_002`, `0x11` `k2r0_010_002`, `0x81..0x84` `k2foc-023-axis`, `E` `k2foc-022-extruder`, `nozzle_mcu` `k2mcu-noz-gd32f303xb`) are flashed and running live on `k2plus.localdomain` (`webhooks.state = "ready"`, `0` bus errors).
+
+### 2. Belt Tensioner (`k2belt-fw` / `k2klippy`) Enhancements
+- **Faster `CS1237` Sampling (`10 Hz → 40 Hz` + 4-Sample Trimmed-Mean Filter) — *Phase 1 Completed & Live-Qualified (`k2b0_023_002`, `5,128 B`, `guard = 2,040 B`)*:**
+  - Boot-programs `CS1237` via the 46-clock `0x65` write / `0x56` readback handshake from `0x0C` (`10 Hz`) to **`0x1C` (`40 Hz`, PGA `128×`, `25 ms`/sample — `4×` faster refresh)** with automatic fallback to `10 Hz` on readback mismatch, feeding a 4-sample trimmed-mean (drop min & max, average middle 2) filter in `k2belt-core` (`2×` faster `50 ms` settling and single-sample EMI spike immunity).
+  - Live K2 Plus (`F008`) noise-floor comparison (`0x0F 0x01` confirmed `cs1237_cfg = 0x1C` on both boards):
+    - `X` (`0x21`): `10 Hz raw` `σ = 68.2 cnt (0.047 N), p2p = 247 cnt (0.172 N)` → `40 Hz trim4` **`σ = 76.9 cnt (0.053 N), p2p = 267 cnt (0.186 N)`**.
+    - `Y` (`0x22`): `10 Hz raw` `σ = 44.4 cnt (0.032 N), p2p = 148 cnt (0.106 N)` → `40 Hz trim4` **`σ = 125.2 cnt (0.090 N), p2p = 413 cnt (0.296 N)`** (`55×` finer than ±5 N tension tolerance).
+  - Exposes `[tag12, cs1237_cfg, baud_code, flags, reserved]` on `0x0F 0x01` while keeping `0x0F` (0-byte request) and `0x00`/`0x02`/`0x04`/`0x06`/`0x08` 100% wire-compatible with stock Klipper (`SW_VERSION = 4B02`).
+- **Active-Move Cancel (`0x08 steps = 0`) & `CH32V003` `DMA1_Channel5` Erratum — *Phase 1 Completed & Live-Qualified*:**
+  - `FUNC_MOVE` (`0x08`) with `steps == 0` now cleanly cancels an in-flight stepper move and immediately deasserts `PD4` (`~ENABLE = HIGH`), while keeping `MAX_MOVE_STEPS = 0xFFFD`.
+  - Intentionally leaves the `CH32V003` core awake (`~4 mA / 13 mW`) rather than using `WFI` because live hardware testing confirmed WCH's `QingKe V2A` erratum where `WFI` suspends `DMA1` (`DMA1_Channel5` USART1 RX).
+- **DFU Verification Polish (`k2busd`) — *Phase 1 Completed & Live-Qualified*:**
+  - Extended `k2busd dfu flash-belt --verify-wake` and `flash-rfid --verify-wake` to a `2.0 s` polling retry loop matching `bet0_023_C03` / `rfd0_010_G21`'s `~1.0–1.5 s` post-`0xF0 02` boot time — verified live on `0x21`, `0x22`, and `0x11`.
+- **Continuous In-Print Belt Tension & Resonance Drift Monitoring *(Future)*:**
+  - With `40 Hz` `CS1237` + `1.25 Mbps` zero-sleep RS-485, poll `0x21`/`0x22` (`0x06`) at `1–5 Hz` in `k2busd-mon` (or during `START_PRINT` / layer changes) to log X/Y belt tension vs chamber temperature (`~20 °C → 60 °C` thermal relaxation), warn on belt slip or creep, and automatically invalidate Project 3's spatial input shaper cache if tension shifts by `> 10 N`.
+
+### 3. Side-Spool RFID Reader (`k2rfid-fw` / `k2klippy` / `k2raker`) Enhancements
+- **Immediate Boot `FM175XX` Probe (`0x0F` Race Fix) & `DMA_CH2` Circular RX — *Phase 1 Completed & Live-Qualified (`k2r0_010_002`, `9,328 B`, `.data = 0 B`)*:**
+  - Runs an immediate `probe_chip()` right before entering the main loop so `io.diag.fm175xx_ok = 1`, `chip_version = 0xA2`, and `i2c_err = 0` are populated before the very first `0x0F` diagnostic query (`--verify-wake` confirmed live on `0x11` immediately after DFU reboot).
+  - Runs `USART0_RX` via hardware circular `DMA_CH2` (`256 B` ring) with dynamic `0x0D` `625k`/`1.25M` + `10.0 s` deadman auto-revert (`0` errors across `3,562` live bus frames).
+- **Event-Driven Spool Detection via `PA6 → mcu:PA5` (`[buttons]` / `EXTI`) *(Future)*:**
+  - Wire `mcu:PA5` (`not_pin` from `k2rfid-fw` `PA6`) into `k2klippy` as an event-driven trigger so tapping a spool on the side holder immediately triggers a single `0x11 0x02` read, updates active external-spool filament metadata in Moonraker/Fluidd, and clears `PA6` with zero periodic polling.
+- **Open-Standard Spool Tag Support (OpenPrintTag / Spoolman / NTAG215 NDEF) *(Future)*:**
+  - Keep `0x02` 100% Creality-compatible while extending `k2rfid-core` to detect and decode NTAG213/215/216 NDEF/JSON payloads (OpenPrintTag, Spoolman UID/UUID tags) and expose full UID + tag-type metadata over a new opcode (e.g. `0x15`) so third-party spools work out of the box without Creality encryption keys.
+- **Lower Standby Power on `k2rfid-fw` *(Future)*:**
+  - Assert `FM175XX` `CommandReg.PowerDown` (bit 4) during the `100 ms` idle poll gap and sleep the `GD32E230` core in `WFI` between `TIMER5` `1 ms` ticks (`USART0` DMA RX wakes seamlessly).
+- **Physical Spool End-to-End Qualification *(Future)*:**
+  - Tap a real Creality encrypted Mifare Classic 1K spool and an NTAG215 tag against the live `k2rfid-fw` side reader to verify live RF antenna tuning (`REG_RF_CFG` / `REG_RX_THRESHOLD`), AES-128 decryption, `PA6` pulse, and `0x02` latch/clear on physical hardware.
+
+### 4. OS Deployment, Architecture & Verification Housekeeping *(Future)*
+- **Persist Firmware Binaries & Host Stack into K2OS Rootfs / Init Scripts (`k2os`):**
+  - Package `k2belt-ch32v003.bin`, `k2rfid-gd32e230.bin`, and updated `k2foc-fw` / `k2mcu-fw` into the reproducible `k2os` image alongside automated version-check / self-heal boot hooks.
+- **Ratchet Test Coverage Baselines (`tools/check_coverage.py`):**
+  - Add `k2belt-core` and `k2rfid-core` (and new dynamic-baud paths in `k2busd` / `k2foc-fw`) to the strict workspace LLVM coverage baseline gate so regressions are caught automatically by `nix flake check`.

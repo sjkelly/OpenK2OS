@@ -17,8 +17,8 @@ use std::sync::Arc;
 use crate::bus::{BusController, CheckMode, VERSION};
 use crate::client::{
     ctl_close, ctl_configure_monitor, ctl_err_detail, ctl_faults, ctl_monitor, ctl_param_read,
-    ctl_param_write, ctl_ping, ctl_quiet, ctl_stats, ctl_temps, ctl_xfer, parse_addr,
-    parse_bool_word, parse_mode, parse_u8_id, CtlXferArgs,
+    ctl_param_write, ctl_ping, ctl_quiet, ctl_set_baud, ctl_stats, ctl_temps, ctl_xfer,
+    parse_addr, parse_bool_word, parse_mode, parse_u8_id, CtlXferArgs,
 };
 use crate::proto::{default_param_type, parse_param_type, ParamType};
 use crate::serial::LazySerial;
@@ -81,7 +81,7 @@ impl Drop for EmbeddedBusdHandle {
 /// Spawn `k2busd` (`k2busd-mon` + `k2busd-uds` listener) as affinity-pinned threads inside
 /// the current process and return its shared `Arc<BusController<LazySerial>>` handle.
 pub fn spawn_embedded_daemon(opts: EmbeddedBusdOptions) -> Result<EmbeddedBusdHandle, String> {
-    crate::serial::baud_to_speed(opts.baud).map_err(|e| e.to_string())?;
+    crate::serial::validate_baud(opts.baud).map_err(|e| e.to_string())?;
     let stop_pipe = StopPipe::new().map_err(|e| format!("failed to create stop pipe: {e}"))?;
     let listener = bind_unix_socket(&opts.socket_path)
         .map_err(|e| format!("failed to bind {}: {}", opts.socket_path.display(), e))?;
@@ -166,6 +166,7 @@ USAGE:
   k2busd ctl [--socket /var/run/k2busd.sock] monitor [on|off]
   k2busd ctl [--socket /var/run/k2busd.sock] close
   k2busd ctl [--socket /var/run/k2busd.sock] quiet <on|off> [--ttl-ms MS]
+  k2busd ctl [--socket /var/run/k2busd.sock] set-baud <230400|625000|1250000> [addr...] [--force]
   k2busd ctl [--socket /var/run/k2busd.sock] xfer <addr> <hex> [OPTIONS]
   k2busd ctl [--socket /var/run/k2busd.sock] faults [x|y|z|z1|addr...]
   k2busd ctl [--socket /var/run/k2busd.sock] err-detail [x|y|z|z1|addr...]
@@ -295,7 +296,7 @@ fn run_daemon(args: &[String]) -> Result<(), String> {
 
     // Validate baud rate early so misconfiguration fails fast, while still
     // keeping serial port open lazy/resilient.
-    crate::serial::baud_to_speed(baud).map_err(|e| e.to_string())?;
+    crate::serial::validate_baud(baud).map_err(|e| e.to_string())?;
 
     STOP_FLAG.store(false, Ordering::SeqCst);
     let stop_pipe = StopPipe::new().map_err(|e| format!("failed to create stop pipe: {e}"))?;
@@ -431,6 +432,19 @@ fn run_ctl(args: &[String]) -> Result<(), String> {
                 .get(1)
                 .ok_or_else(|| "usage: k2busd ctl quiet <on|off> [--ttl-ms MS]".to_string())?;
             ctl_quiet(&socket, parse_bool_word(val)?, ttl_ms)?
+        }
+        "set-baud" => {
+            let val = positional.get(1).ok_or_else(|| {
+                "usage: k2busd ctl set-baud <230400|625000|1250000> [addr...] [--force]".to_string()
+            })?;
+            let baud = val
+                .parse::<u32>()
+                .map_err(|_| format!("invalid baud {val:?}"))?;
+            let addrs: Vec<u8> = positional[2..]
+                .iter()
+                .map(|a| parse_addr(a))
+                .collect::<Result<Vec<_>, _>>()?;
+            ctl_set_baud(&socket, baud, force, &addrs)?
         }
         "faults" => {
             let addrs: Vec<u8> = if positional.len() > 1 {

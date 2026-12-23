@@ -7,16 +7,19 @@
 
 use k2rfid_core::{
     Fm175xxBus, ParseResult, RfidAction, RfidDiagSnapshot, RfidFrameParser, RfidProtocol,
-    FM175XX_I2C_READ, FM175XX_I2C_WRITE,
+    BAUD_CODE_1250000, BAUD_CODE_230400, BAUD_CODE_625000, FM175XX_I2C_READ, FM175XX_I2C_WRITE,
 };
 
 use crate::pac::*;
 
-/// Lock-free 256-byte circular RX buffer written ONLY by `USART0_IRQ`, drained by main thread.
+/// Hardware circular 256-byte RX ring filled directly by `DMA_CH2` (`USART0_RX`),
+/// drained lock-free by the main thread with zero per-byte interrupt overhead up to `1.25 Mbps`.
 static mut RX_RING: [u8; 256] = [0u8; 256];
-static mut RX_HEAD: u8 = 0;
 static mut RX_TAIL: u8 = 0;
 static mut RX_LAST_MS: u32 = 0;
+
+/// `10.0 s` (`10,000 ms`) bus-silence deadman auto-revert to `230,400 bps`.
+const BAUD_DEADMAN_MS: u32 = 10_000;
 
 /// Monotonic `1.000 ms` counter incremented by `TIMER5_IRQ`.
 static mut MILLIS: u32 = 0;
@@ -85,16 +88,24 @@ pub unsafe fn peripherals_init() {
     gpioa_set_pin_cfg(9, 0b10, 0, 0b11, 0b01);
     gpioa_set_pin_cfg(10, 0b10, 0, 0b11, 0b01);
 
-    // USART0: 230,400 8N1 (BAUD = 72M / 230400 = 312 = 0x0138), RBNEIE + RT=230 (1 ms)
+    // USART0: 230,400 8N1 (BAUD = 312) with hardware circular DMA_CH2 RX (zero per-byte IRQs!)
     wr32(USART0_CTL0, 0);
-    wr32(USART0_CTL1, USART_CTL1_RTEN);
+    wr32(USART0_CTL1, 0);
     wr32(USART0_CTL2, 0);
-    wr32(USART0_BAUD, 312);
-    wr32(USART0_RT, 230);
+    wr32(USART0_BAUD, USART0_BAUD_230400);
     wr32(USART0_INTC, USART_INTC_CLEAR_ALL);
+
+    wr32(DMA_CH2_CTL, 0);
+    wr32(DMA_CH2_PADDR, USART0_RDATA);
+    wr32(DMA_CH2_MADDR, core::ptr::addr_of_mut!(RX_RING) as usize as u32);
+    wr32(DMA_CH2_CNT, 256);
+    core::ptr::write_volatile(core::ptr::addr_of_mut!(RX_TAIL), 0);
+    wr32(DMA_CH2_CTL, DMA_CTL_CIRCULAR_RX_HIGH);
+
+    wr32(USART0_CTL2, USART_CTL2_DENR);
     wr32(
         USART0_CTL0,
-        USART_CTL0_UEN | USART_CTL0_REN | USART_CTL0_TEN | USART_CTL0_RBNEIE | USART_CTL0_RTIE,
+        USART_CTL0_UEN | USART_CTL0_REN | USART_CTL0_TEN,
     );
 
     // TIMER5: 1.000 ms tick (PSC = 71 -> 1 MHz, CAR = 999 -> 1 kHz)
@@ -141,38 +152,36 @@ pub unsafe fn timer5_irq_handler() {
     core::ptr::write_volatile(core::ptr::addr_of_mut!(MILLIS), ms.wrapping_add(1));
 }
 
+/// Fallback `USART0` ISR (`vec[43]`): silent under circular `DMA_CH2`, clears sticky errors if ever invoked.
 #[inline(always)]
 pub unsafe fn usart0_irq_handler() {
     let stat = rd32(USART0_STAT);
-    if (stat & USART_STAT_RBNE) != 0 {
-        let b = (rd32(USART0_RDATA) & 0xFF) as u8;
-        let head = core::ptr::read_volatile(core::ptr::addr_of!(RX_HEAD));
-        let tail = core::ptr::read_volatile(core::ptr::addr_of!(RX_TAIL));
-        let next = head.wrapping_add(1);
-        if next != tail {
-            core::ptr::write_volatile(
-                core::ptr::addr_of_mut!(RX_RING).cast::<u8>().add(head as usize),
-                b,
-            );
-            core::ptr::write_volatile(core::ptr::addr_of_mut!(RX_HEAD), next);
-        }
-        let now = core::ptr::read_volatile(core::ptr::addr_of!(MILLIS));
-        core::ptr::write_volatile(core::ptr::addr_of_mut!(RX_LAST_MS), now);
-    }
     if (stat & (USART_STAT_ORERR | USART_STAT_FERR | USART_STAT_NERR | USART_STAT_RTF)) != 0 {
         wr32(USART0_INTC, USART_INTC_CLEAR_ALL);
     }
 }
 
 #[inline(always)]
+unsafe fn dma_rx_write_idx() -> u8 {
+    let cnt = rd32(DMA_CH2_CNT);
+    (256u32.wrapping_sub(cnt) & 0xFF) as u8
+}
+
+#[inline(always)]
 pub unsafe fn pop_rx_byte() -> Option<u8> {
+    let stat = rd32(USART0_STAT);
+    if (stat & (USART_STAT_ORERR | USART_STAT_FERR | USART_STAT_NERR)) != 0 {
+        wr32(USART0_INTC, USART_INTC_CLEAR_ALL);
+    }
     let tail = core::ptr::read_volatile(core::ptr::addr_of!(RX_TAIL));
-    let head = core::ptr::read_volatile(core::ptr::addr_of!(RX_HEAD));
+    let head = dma_rx_write_idx();
     if tail == head {
         return None;
     }
     let b = core::ptr::read_volatile(core::ptr::addr_of!(RX_RING).cast::<u8>().add(tail as usize));
     core::ptr::write_volatile(core::ptr::addr_of_mut!(RX_TAIL), tail.wrapping_add(1));
+    let now = core::ptr::read_volatile(core::ptr::addr_of!(MILLIS));
+    core::ptr::write_volatile(core::ptr::addr_of_mut!(RX_LAST_MS), now);
     Some(b)
 }
 
@@ -181,12 +190,41 @@ pub unsafe fn rx_last_ms() -> u32 {
     core::ptr::read_volatile(core::ptr::addr_of!(RX_LAST_MS))
 }
 
+/// Glitch-free `USART0` baud switch (`0 = 230.4k`, `1 = 625k`, `2 = 1.25M`) holding `PA9`
+/// driven `OUT_PP HIGH` while `UEN = 0` so shared `/dev/ttyS5` sees zero spurious start bit.
+pub unsafe fn usart0_set_baud(baud_code: u8) {
+    let baud_reg = match baud_code {
+        BAUD_CODE_625000 => USART0_BAUD_625000,
+        BAUD_CODE_1250000 => USART0_BAUD_1250000,
+        _ => USART0_BAUD_230400,
+    };
+    wr32(GPIOA_BOP, 1 << 9);
+    gpioa_set_pin_cfg(9, 0b01, 0, 0b11, 0b01);
+    wr32(USART0_CTL0, 0);
+    wr32(USART0_BAUD, baud_reg);
+    wr32(USART0_INTC, USART_INTC_CLEAR_ALL);
+    wr32(
+        USART0_CTL0,
+        USART_CTL0_UEN | USART_CTL0_REN | USART_CTL0_TEN,
+    );
+    gpioa_set_pin_cfg(9, 0b10, 0, 0b11, 0b01);
+    core::ptr::write_volatile(core::ptr::addr_of_mut!(RX_TAIL), dma_rx_write_idx());
+}
+
 pub unsafe fn usart0_send_blocking(bytes: &[u8]) {
+    let saved = rd32(USART0_CTL0);
+    wr32(USART0_CTL0, saved & !USART_CTL0_REN);
     for &b in bytes {
         while (rd32(USART0_STAT) & USART_STAT_TBE) == 0 {}
         wr32(USART0_TDATA, b as u32);
     }
     while (rd32(USART0_STAT) & USART_STAT_TC) == 0 {}
+    delay_us(20);
+    wr32(USART0_INTC, USART_INTC_CLEAR_ALL);
+    if (rd32(USART0_STAT) & USART_STAT_RBNE) != 0 {
+        let _ = rd32(USART0_RDATA);
+    }
+    wr32(USART0_CTL0, saved | USART_CTL0_REN);
 }
 
 /// Short microsecond delay at 72 MHz (~4 cycles/iter => ~18 iters/us; bounded and emulator-safe).
@@ -322,6 +360,8 @@ pub struct Gd32E230RfidIo {
     pub parser: RfidFrameParser,
     pub proto: RfidProtocol,
     pub diag: RfidDiagSnapshot,
+    pub active_baud_code: u8,
+    pub last_valid_bus_ms: u32,
 }
 
 impl Gd32E230RfidIo {
@@ -336,19 +376,30 @@ impl Gd32E230RfidIo {
                 reads_ok: 0,
                 i2c_errors: 0,
             },
+            active_baud_code: BAUD_CODE_230400,
+            last_valid_bus_ms: 0,
         }
     }
 
-    /// Drain `USART0` RX ring, enforce `100 ms` partial-frame timeout, and respond to valid frames.
+    /// Drain circular `DMA_CH2` RX ring, enforce `100 ms` partial-frame timeout + `10.0 s`
+    /// promoted-baud deadman revert, and respond to valid frames.
     pub fn service_rs485(&mut self) {
         unsafe {
             let now = millis();
+            if self.active_baud_code != BAUD_CODE_230400
+                && now.wrapping_sub(self.last_valid_bus_ms) >= BAUD_DEADMAN_MS
+            {
+                self.active_baud_code = BAUD_CODE_230400;
+                usart0_set_baud(BAUD_CODE_230400);
+                self.parser.reset();
+            }
             if now.wrapping_sub(rx_last_ms()) >= 100 {
                 self.parser.reset();
             }
             self.diag.pa6_high = notify_pin_is_high();
 
             while let Some(b) = pop_rx_byte() {
+                let mut switched_baud = false;
                 match self.parser.push_byte(b) {
                     ParseResult::Incomplete => {}
                     ParseResult::BadCrcUnicast { func } => {
@@ -369,11 +420,30 @@ impl Gd32E230RfidIo {
                                 }
                                 usart0_send_blocking(self.proto.tx_slice(len));
                             }
+                            RfidAction::SetBaud {
+                                reply_len,
+                                baud_code,
+                            } => {
+                                if reply_len > 0 {
+                                    usart0_send_blocking(self.proto.tx_slice(reply_len));
+                                }
+                                self.active_baud_code = baud_code;
+                                self.last_valid_bus_ms = millis();
+                                usart0_set_baud(baud_code);
+                                switched_baud = true;
+                            }
                             RfidAction::EnterBootloader => {
                                 crate::rt::system_reset_to_bootloader();
                             }
                         }
                     }
+                }
+                if self.parser.take_saw_valid_bus_frame() {
+                    self.last_valid_bus_ms = millis();
+                }
+                if switched_baud {
+                    self.parser.reset();
+                    break;
                 }
             }
         }

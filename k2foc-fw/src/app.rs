@@ -31,9 +31,14 @@ pub const RS485_STAY_AWAKE_TICKS: u32 = 1_200;
 pub const RS485_STARTBIT_WAKE_TICKS: u32 = 1_024;
 
 /// Quiet standby dwell (`250.0 ms` = `7,143` `35 µs` ticks) before deepening standby from
-/// `144 MHz PLL` down to `6 MHz HSE` (`HPRE = /2`, `PLLON = 0`) so active `MOTOR_INIT` / autotune
-/// bursts stay at `144 MHz` while idle periods drop to `6 MHz HSE`.
+/// `144 MHz PLL` down to `6 MHz HSE` (`230.4k`) or `12 MHz HSE` (`625k`, `PLLON = 0`) so active
+/// `MOTOR_INIT` / autotune bursts stay at `144 MHz` while idle periods drop to `HSE`.
 pub const DEEP_CLOCK_IDLE_TICKS: u32 = 7_143;
+
+/// Promoted RS-485 baud deadman timeout (`10.0 s` at `28,571.429 Hz` = `285,714` ISR ticks):
+/// if running at `625k` or `1.25M` and `10.0 s` elapse without ANY valid CRC-8 `0xF7` frame on
+/// the bus, automatically revert `USART3` cleanly back to `230,400 bps`!
+pub const BAUD_DEADMAN_TICKS: u32 = 285_714;
 
 pub struct FocFirmwareNode<IO: ChipIo> {
     pub io: IO,
@@ -417,6 +422,17 @@ impl<IO: ChipIo> FocFirmwareNode<IO> {
     #[inline]
     pub fn supervise_watchdog_and_boot_deadman(&mut self) {
         if !self.hal.dfu_reset_pending {
+            // Promoted RS-485 baud silence deadman (`10.0 s`): auto-revert to `230,400 bps`!
+            if self.hal.bus_baud_code != 0
+                && self
+                    .isr_ticks
+                    .wrapping_sub(self.rs485.last_valid_bus_frame_ticks)
+                    >= BAUD_DEADMAN_TICKS
+            {
+                self.hal.set_bus_baud(&mut self.io, 0);
+                self.rs485.reset_parser();
+                self.deep_clock_idle_ticks = DEEP_CLOCK_IDLE_TICKS;
+            }
             if !self.boot_confirmed && self.isr_ticks >= BOOT_COMMS_DEADMAN_TICKS {
                 // 45.0 s elapsed since reset without a single confirmed bidirectional RS485 reply:
                 // drop safely back into the 12 KiB factory DFU bootloader!
@@ -475,7 +491,7 @@ impl FocFirmwareNode<crate::pac::RealCh32v303Io> {
     ///   `28.571 kHz` `TIM1_UP` FOC interrupts run with zero jitter while the core sleeps in `WFE`!
     pub unsafe fn poll_background_from_raw_ptr(node_ptr: *mut Self) {
         let mut tx_wire = [0u8; 100];
-        let (tx_len, enter_dfu, can_wfi) = crate::riscv_rt::with_irqs_masked(|| {
+        let (tx_len, enter_dfu, pending_baud, can_wfi) = crate::riscv_rt::with_irqs_masked(|| {
             let node = &mut *node_ptr;
             // If a prior `WFE` woke without either `TIM1_UP` or `EXTI9_5` firing, `EXTI11`
             // (`PB11` RS-485 start bit Event) woke the core `< 100 ns` into byte 0: keep the
@@ -504,7 +520,7 @@ impl FocFirmwareNode<crate::pac::RealCh32v303Io> {
                 }
             }
             if let Some((frame_buf, total_len)) = frame {
-                let (len, dfu) = node.rs485.prepare_frame_response(
+                let (len, dfu, pbaud) = node.rs485.prepare_frame_response(
                     &mut node.io,
                     &mut node.hal,
                     &mut node.foc,
@@ -512,12 +528,12 @@ impl FocFirmwareNode<crate::pac::RealCh32v303Io> {
                     &frame_buf[..total_len],
                     &mut tx_wire,
                 );
-                if len > 0 || dfu {
-                    return (len, dfu, false);
+                if len > 0 || dfu || pbaud.is_some() {
+                    return (len, dfu, pbaud, false);
                 }
             }
-            // Fast coalesced path (`tx_len == 0 && !enter_dfu`): finish IWDG + deep-standby + WFE
-            // decision inside the same single critical section!
+            // Fast coalesced path (`tx_len == 0 && !enter_dfu && pending_baud.is_none()`):
+            // finish IWDG + baud-deadman + deep-standby + WFE inside the same single critical section!
             node.supervise_watchdog_and_boot_deadman();
             let rs485_idle = !saw_rx;
             let _ = node.maybe_enter_deep_clock_standby(rs485_idle);
@@ -527,7 +543,7 @@ impl FocFirmwareNode<crate::pac::RealCh32v303Io> {
                 node.wfi_snap_isr_ticks = node.isr_ticks;
                 node.wfi_snap_exti_ticks = node.exti_irq_count;
             }
-            (0, false, wfi)
+            (0, false, None, wfi)
         });
 
         if can_wfi {
@@ -535,7 +551,7 @@ impl FocFirmwareNode<crate::pac::RealCh32v303Io> {
             return;
         }
 
-        if tx_len > 0 || enter_dfu {
+        if tx_len > 0 || enter_dfu || pending_baud.is_some() {
             let tx_ok = if tx_len > 0 {
                 crate::pac::RealCh32v303Io::transmit_rs485_mmio_direct(&tx_wire[..tx_len])
             } else {
@@ -545,6 +561,12 @@ impl FocFirmwareNode<crate::pac::RealCh32v303Io> {
                 let node = &mut *node_ptr;
                 if tx_ok {
                     node.hal.tx_frames_ok = node.hal.tx_frames_ok.wrapping_add(1);
+                }
+                if let Some(code) = pending_baud {
+                    node.hal.set_bus_baud(&mut node.io, code);
+                    node.rs485.reset_parser();
+                    node.rs485.last_valid_bus_frame_ticks = node.isr_ticks;
+                    node.deep_clock_idle_ticks = DEEP_CLOCK_IDLE_TICKS;
                 }
                 if enter_dfu {
                     node.hal.enter_factory_rs485_bootloader(&mut node.io);

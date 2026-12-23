@@ -77,6 +77,13 @@ mod fw_target {
 
         enable_irqs();
 
+        // Populate `fm175xx_ok` and `chip_version` (`0xA2`) immediately at boot before the first
+        // `100 ms` scan wait so an early post-wake `0x0F` query sees healthy I2C telemetry at once.
+        let _ = scanner.probe_chip(&mut io);
+        io.diag.fm175xx_ok = scanner.fm175xx_ok;
+        io.diag.chip_version = scanner.chip_version;
+        io.diag.i2c_errors = scanner.i2c_errors;
+
         loop {
             feed_fwdgt();
             io.service_rs485();

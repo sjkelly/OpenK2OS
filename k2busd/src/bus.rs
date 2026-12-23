@@ -2,7 +2,7 @@
 //! validation, retry logic, error statistics, and homing quiet-mode guard.
 
 use std::os::fd::RawFd;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -66,6 +66,7 @@ pub struct BusStatsSnapshot {
     pub version: String,
     pub serial: String,
     pub baud: u32,
+    pub fast_open_source_bus: bool,
     pub serial_open: bool,
     pub quiet: bool,
     pub quiet_remaining_ms: u64,
@@ -73,6 +74,16 @@ pub struct BusStatsSnapshot {
     pub rx_frames: u64,
     pub quiet_suppressed: u64,
     pub bus_errors: BusErrors,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetBaudOutcome {
+    pub ok: bool,
+    pub baud: u32,
+    pub previous_baud: u32,
+    pub fast_open_source_bus: bool,
+    pub verified_addrs: Vec<String>,
+    pub detail: String,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -154,7 +165,8 @@ struct LastBusIo {
 /// transfer holds the serial transport mutex.
 pub struct BusController<T: BusTransport = LazySerial> {
     serial_path: String,
-    baud: u32,
+    baud: AtomicU32,
+    fast_open_source_bus: AtomicBool,
     transport: Mutex<T>,
     last_bus_io: Mutex<Option<LastBusIo>>,
     stats: Mutex<BusStatsInner>,
@@ -185,7 +197,8 @@ impl<T: BusTransport> BusController<T> {
         let open = transport.is_open();
         Self {
             serial_path: serial_path.into(),
-            baud,
+            baud: AtomicU32::new(baud),
+            fast_open_source_bus: AtomicBool::new(baud != 230_400),
             transport: Mutex::new(transport),
             last_bus_io: Mutex::new(None),
             stats: Mutex::new(BusStatsInner::default()),
@@ -290,8 +303,206 @@ impl<T: BusTransport> BusController<T> {
 
     pub fn close_serial(&self) {
         let mut tr = self.transport.lock().unwrap();
+        let active_baud = self.baud.load(Ordering::Acquire);
+        if active_baud != 230_400 && tr.is_open() {
+            // Demote all open-source nodes cleanly back to 230,400 bps before releasing /dev/ttyS5
+            // so DFU tools or host restarts always find the bus immediately at 230,400!
+            if let Some(payload) = proto::build_set_baud_payload(230_400) {
+                if let Ok(frame) = proto::build_frame(0xFF, &payload) {
+                    let _ = tr.write_all_and_drain(&frame, self.stop_fd);
+                    std::thread::sleep(Duration::from_millis(3));
+                }
+            }
+            let _ = tr.set_baud(230_400);
+            self.baud.store(230_400, Ordering::Release);
+            self.fast_open_source_bus.store(false, Ordering::Release);
+        }
         tr.close();
         self.serial_open.store(false, Ordering::Release);
+    }
+
+    pub fn active_baud(&self) -> u32 {
+        self.baud.load(Ordering::Acquire)
+    }
+
+    pub fn is_fast_open_source_bus(&self) -> bool {
+        self.fast_open_source_bus.load(Ordering::Acquire)
+    }
+
+    pub fn set_fast_open_source_bus(&self, enabled: bool) {
+        self.fast_open_source_bus.store(enabled, Ordering::Release);
+    }
+
+    fn probe_node_tag_locked(
+        tr: &mut T,
+        stop_fd: Option<RawFd>,
+        addr: u8,
+        timeout_ms: u64,
+    ) -> Option<String> {
+        let frame = proto::build_frame(addr, &[0x00, proto::FUNC_VERSION]).ok()?;
+        tr.reset_input_buffer().ok()?;
+        tr.write_all_fast(&frame, stop_fd).ok()?;
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        let mut buf: Vec<u8> = Vec::new();
+        let mut tmp = [0u8; 128];
+        loop {
+            match tr.poll_read(&mut tmp, deadline, stop_fd) {
+                Ok(PollRead::Data(n)) => {
+                    buf.extend_from_slice(&tmp[..n]);
+                    let (found, rest, _) =
+                        proto::find_reply(&buf, addr, Some(proto::FUNC_VERSION), Some(64));
+                    buf = rest;
+                    if let Some(f) = found {
+                        if let Ok(parsed) = proto::parse_frame(&f) {
+                            let tag_bytes = &parsed.payload[..parsed.payload.len().min(12)];
+                            let trimmed = tag_bytes
+                                .iter()
+                                .take_while(|&&b| b != 0 && b.is_ascii_graphic())
+                                .copied()
+                                .collect::<Vec<u8>>();
+                            return Some(String::from_utf8_lossy(&trimmed).into_owned());
+                        }
+                        return Some(String::new());
+                    }
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    fn is_open_source_tag(tag: &str) -> bool {
+        tag.starts_with("k2foc") || tag.starts_with("k2b0") || tag.starts_with("k2r0")
+    }
+
+    /// Dynamically promote or demote `/dev/ttyS5` across `{230400, 625000, 1250000}` bps using
+    /// broadcast `0xFF [0x00, 0x0D, baud_code, 0xA5, 0x5A]` with full node verification and
+    /// automatic rollback to `230,400 bps` on any verification failure!
+    pub fn set_bus_baud(
+        &self,
+        target_baud: u32,
+        verify_addrs: &[u8],
+        force: bool,
+    ) -> Result<SetBaudOutcome, String> {
+        let Some(set_payload) = proto::build_set_baud_payload(target_baud) else {
+            return Err(format!(
+                "unsupported RS-485 bus baud {target_baud} (expected 230400, 625000, or 1250000)"
+            ));
+        };
+        let bcast_frame = proto::build_frame(0xFF, &set_payload)?;
+
+        if target_baud != 230_400 && !force {
+            let snap = self.monitor.snapshot(false);
+            if snap.cfs.age_ms.is_some() {
+                return Err(
+                    "stock CFS hub detected on bus (locked to 230400 bps); pass --force to override"
+                        .to_string(),
+                );
+            }
+        }
+
+        let mut tr = self.transport.lock().unwrap();
+        if let Err(e) = tr.ensure_open() {
+            self.serial_open.store(tr.is_open(), Ordering::Release);
+            return Err(format!("cannot open {}: {}", self.serial_path, e));
+        }
+        self.serial_open.store(tr.is_open(), Ordering::Release);
+
+        let prev_baud = self.baud.load(Ordering::Acquire);
+        let probe_list: &[u8] = if verify_addrs.is_empty() {
+            &[0x81, 0x82, 0x83, 0x84, 0x21, 0x22, 0x11]
+        } else {
+            verify_addrs
+        };
+
+        // 1. Discover currently responsive nodes at current baud & verify open-source tags.
+        let mut live_addrs: Vec<u8> = Vec::new();
+        let mut all_open_source = true;
+        for &addr in probe_list {
+            if let Some(tag) = Self::probe_node_tag_locked(&mut *tr, self.stop_fd, addr, 60) {
+                let is_oss = Self::is_open_source_tag(&tag);
+                if !is_oss {
+                    all_open_source = false;
+                    if target_baud != 230_400 && !force {
+                        return Err(format!(
+                            "refusing baud promotion: node 0x{addr:02x} reported non-open-source tag {tag:?}"
+                        ));
+                    }
+                }
+                live_addrs.push(addr);
+            }
+        }
+        if target_baud != 230_400 && live_addrs.is_empty() && !force {
+            return Err(
+                "no responsive open-source RS-485 nodes found at current baud; refusing promotion"
+                    .to_string(),
+            );
+        }
+
+        // 2. Broadcast dynamic baud change and switch host serial port.
+        let _ = tr.reset_input_buffer();
+        tr.write_all_and_drain(&bcast_frame, self.stop_fd)
+            .map_err(|e| format!("broadcast SET_BAUD failed: {e}"))?;
+        std::thread::sleep(Duration::from_millis(3));
+        tr.set_baud(target_baud)
+            .map_err(|e| format!("host set_baud({target_baud}) failed: {e}"))?;
+        let _ = tr.reset_input_buffer();
+
+        // 3. Verify EVERY previously-responsive node answers cleanly at `target_baud`.
+        let mut verified = Vec::with_capacity(live_addrs.len());
+        let mut failed_addr: Option<u8> = None;
+        for &addr in &live_addrs {
+            let mut got_tag = None;
+            for _ in 0..2 {
+                if let Some(tag) = Self::probe_node_tag_locked(&mut *tr, self.stop_fd, addr, 80) {
+                    got_tag = Some(tag);
+                    break;
+                }
+            }
+            if let Some(tag) = got_tag {
+                verified.push(format!("0x{addr:02x}:{tag}"));
+            } else {
+                failed_addr = Some(addr);
+                break;
+            }
+        }
+
+        if let Some(bad) = failed_addr {
+            // Roll back immediately to 230,400 bps!
+            if let Some(revert_payload) = proto::build_set_baud_payload(230_400) {
+                if let Ok(revert_frame) = proto::build_frame(0xFF, &revert_payload) {
+                    let _ = tr.write_all_and_drain(&revert_frame, self.stop_fd);
+                    std::thread::sleep(Duration::from_millis(3));
+                }
+            }
+            let _ = tr.set_baud(230_400);
+            let _ = tr.reset_input_buffer();
+            self.baud.store(230_400, Ordering::Release);
+            self.fast_open_source_bus.store(false, Ordering::Release);
+            return Err(format!(
+                "node 0x{bad:02x} did not respond at {target_baud} bps; rolled back to 230400 bps"
+            ));
+        }
+
+        let fast = target_baud != 230_400 || (!live_addrs.is_empty() && all_open_source);
+        self.baud.store(target_baud, Ordering::Release);
+        self.fast_open_source_bus.store(fast, Ordering::Release);
+        *self.last_bus_io.lock().unwrap() = Some(LastBusIo {
+            addr: 0xFF,
+            rx_len: 0,
+            ts: Instant::now(),
+        });
+
+        Ok(SetBaudOutcome {
+            ok: true,
+            baud: target_baud,
+            previous_baud: prev_baud,
+            fast_open_source_bus: fast,
+            detail: format!(
+                "switched RS-485 bus {prev_baud} -> {target_baud} bps (verified {} node(s), fast_oss={fast})",
+                verified.len()
+            ),
+            verified_addrs: verified,
+        })
     }
 
     pub fn stats(&self) -> BusStatsSnapshot {
@@ -300,7 +511,8 @@ impl<T: BusTransport> BusController<T> {
         BusStatsSnapshot {
             version: VERSION.to_string(),
             serial: self.serial_path.clone(),
-            baud: self.baud,
+            baud: self.baud.load(Ordering::Acquire),
+            fast_open_source_bus: self.fast_open_source_bus.load(Ordering::Acquire),
             serial_open: self.serial_open.load(Ordering::Acquire),
             quiet,
             quiet_remaining_ms: rem.unwrap_or(0),
@@ -410,14 +622,47 @@ impl<T: BusTransport> BusController<T> {
         }
         self.serial_open.store(tr.is_open(), Ordering::Release);
 
-        // Enforce RS485 bus-idle turnaround windows while holding the transport mutex:
+        // If running at a promoted baud (`625k`/`1.25M`) and the bus has been silent near/past the
+        // MCUs' 10.0 s auto-revert deadman, wait out any remaining ambiguity window and cleanly
+        // re-promote from `230,400 bps` so transfers never fail after deep idle standby!
+        let active_baud = self.baud.load(Ordering::Acquire);
+        if active_baud != 230_400 {
+            let silent_elapsed = {
+                let last = self.last_bus_io.lock().unwrap();
+                last.map(|prev| prev.ts.elapsed())
+            };
+            let need_repromote = match silent_elapsed {
+                None => true,
+                Some(el) => el >= Duration::from_millis(9_000),
+            };
+            if need_repromote {
+                if let Some(el) = silent_elapsed {
+                    if let Some(rem) = Duration::from_millis(10_500).checked_sub(el) {
+                        if !rem.is_zero() {
+                            std::thread::sleep(rem);
+                        }
+                    }
+                }
+                if let Some(payload) = proto::build_set_baud_payload(active_baud) {
+                    if let Ok(re_frame) = proto::build_frame(0xFF, &payload) {
+                        let _ = tr.set_baud(230_400);
+                        let _ = tr.write_all_and_drain(&re_frame, self.stop_fd);
+                        std::thread::sleep(Duration::from_millis(3));
+                        let _ = tr.set_baud(active_baud);
+                        let _ = tr.reset_input_buffer();
+                    }
+                }
+            }
+        }
+
+        // Enforce legacy stock-firmware RS485 bus-idle turnaround windows ONLY when NOT running
+        // a verified 100% open-source circular-DMA bus (`fast_open_source_bus == false`):
         // 1. After any `>= 100`-byte motor reply (`0x15`/`0x16` 166-byte snapshots),
-        //    every listening motor's 100-byte non-circular `DMA1_Channel3` has hit
-        //    `CNTR == 0` / `USART_FLAG_ORE` and needs >=6 ms of bus idle so its main
-        //    loop (`0xbe64`) observes `USART_FLAG_IDLE` and reloads `DMA1_Channel3`.
-        // 2. K2 Plus belt tensioners (`0x21`/`0x22`) require >=8 ms of bus idle after
-        //    hearing another address before resetting their UART RX frame parser.
-        let turnaround_wait = {
+        //    stock `mot2_002_081`'s 100-byte non-circular `DMA1_Channel3` needs >=6 ms idle.
+        // 2. Stock `bet0_000_001` belt tensioners (`0x21`/`0x22`) need >=8 ms idle gap.
+        let turnaround_wait = if self.fast_open_source_bus.load(Ordering::Acquire) {
+            None
+        } else {
             let last = self.last_bus_io.lock().unwrap();
             match *last {
                 Some(prev) => {
@@ -458,7 +703,13 @@ impl<T: BusTransport> BusController<T> {
                 self.serial_open.store(tr.is_open(), Ordering::Release);
                 return Err(format!("serial flush failed on {}: {}", self.serial_path, e));
             }
-            if let Err(e) = tr.write_all_and_drain(&frame, self.stop_fd) {
+            let expects_reply = params.addr != 0xFF && params.addr != 0xFE && params.read_len > 0;
+            let write_res = if expects_reply {
+                tr.write_all_fast(&frame, self.stop_fd)
+            } else {
+                tr.write_all_and_drain(&frame, self.stop_fd)
+            };
+            if let Err(e) = write_res {
                 self.serial_open.store(tr.is_open(), Ordering::Release);
                 return Err(format!("serial write failed on {}: {}", self.serial_path, e));
             }
@@ -572,6 +823,8 @@ mod tests {
 
     struct MockTransport {
         open: bool,
+        baud: u32,
+        baud_history: Vec<u32>,
         per_write: VecDeque<VecDeque<Vec<u8>>>,
         pending: VecDeque<Vec<u8>>,
         writes: Vec<Vec<u8>>,
@@ -582,6 +835,8 @@ mod tests {
         fn new(per_write: Vec<Vec<Vec<u8>>>) -> Self {
             Self {
                 open: false,
+                baud: 230_400,
+                baud_history: Vec::new(),
                 per_write: per_write.into_iter().map(VecDeque::from).collect(),
                 pending: VecDeque::new(),
                 writes: Vec::new(),
@@ -600,6 +855,11 @@ mod tests {
         }
         fn is_open(&self) -> bool {
             self.open
+        }
+        fn set_baud(&mut self, baud: u32) -> io::Result<()> {
+            self.baud = baud;
+            self.baud_history.push(baud);
+            Ok(())
         }
         fn close(&mut self) {
             self.open = false;
@@ -951,5 +1211,106 @@ mod tests {
             t0.elapsed()
         );
         assert_eq!(out2.resp, vbus_82);
+    }
+
+    #[test]
+    fn set_bus_baud_promotes_verifies_skips_legacy_sleeps_and_demotes_on_close() {
+        let tag_81 = proto::build_frame(0x81, &[0x00, proto::FUNC_VERSION, b'k', b'2', b'f', b'o', b'c', b'_', b'0', b'3']).unwrap();
+        let tag_21 = proto::build_frame(0x21, &[0x00, proto::FUNC_VERSION, b'k', b'2', b'b', b'0', b'_', b'0', b'2', b'3']).unwrap();
+        let ver_x = proto::build_frame(0x21, &[0x00, 0x00, 0x01, 0x02, 0x4B, 0x02]).unwrap();
+        let ver_y = proto::build_frame(0x22, &[0x00, 0x00, 0x01, 0x02, 0x4B, 0x02]).unwrap();
+
+        // Sequence:
+        // 1) discovery probe 0x81, 0x21
+        // 2) broadcast 0xFF 0x0D (no reply)
+        // 3) verify probe 0x81, 0x21 at 625k
+        // 4) rapid 0x21 -> 0x22 xfer (must skip legacy 8 ms turnaround when fast_open_source_bus=true!)
+        let tr = MockTransport::new(vec![
+            vec![tag_81.clone()],
+            vec![tag_21.clone()],
+            vec![],
+            vec![tag_81],
+            vec![tag_21],
+            vec![ver_x.clone()],
+            vec![ver_y.clone()],
+            vec![], // close_serial demote broadcast
+        ]);
+        let bus = BusController::with_transport("/dev/mock", 230_400, tr, None);
+        let out = bus.set_bus_baud(625_000, &[0x81, 0x21], false).unwrap();
+        assert!(out.ok);
+        assert_eq!(out.baud, 625_000);
+        assert_eq!(out.previous_baud, 230_400);
+        assert!(out.fast_open_source_bus);
+        assert_eq!(out.verified_addrs, vec!["0x81:k2foc_03", "0x21:k2b0_023"]);
+        assert_eq!(bus.active_baud(), 625_000);
+        assert!(bus.is_fast_open_source_bus());
+
+        let _ = bus
+            .xfer(XferParams {
+                addr: 0x21,
+                payload: vec![0x00, 0x00],
+                read_len: 64,
+                timeout_ms: 50,
+                mode: CheckMode::Strict,
+                retry: None,
+                force: false,
+                background: false,
+            })
+            .unwrap();
+        let t0 = Instant::now();
+        let out_y = bus
+            .xfer(XferParams {
+                addr: 0x22,
+                payload: vec![0x00, 0x00],
+                read_len: 64,
+                timeout_ms: 50,
+                mode: CheckMode::Strict,
+                retry: None,
+                force: false,
+                background: false,
+            })
+            .unwrap();
+        assert_eq!(out_y.resp, ver_y);
+        assert!(
+            t0.elapsed() < Duration::from_millis(proto::TENSIONER_TURNAROUND_MS),
+            "fast_open_source_bus must retire legacy 8 ms belt turnaround wait, took {:?}",
+            t0.elapsed()
+        );
+
+        bus.close_serial();
+        assert_eq!(bus.active_baud(), 230_400);
+        assert!(!bus.is_fast_open_source_bus());
+    }
+
+    #[test]
+    fn set_bus_baud_refuses_stock_firmware_and_rolls_back_on_verify_failure() {
+        // 1. Refuse stock firmware node (`mot2_002_081`) unless force=true
+        let stock_81 = proto::build_frame(
+            0x81,
+            &[0x00, proto::FUNC_VERSION, b'm', b'o', b't', b'2', b'_', b'0', b'0', b'2'],
+        )
+        .unwrap();
+        let tr_stock = MockTransport::new(vec![vec![stock_81]]);
+        let bus_stock = BusController::with_transport("/dev/mock", 230_400, tr_stock, None);
+        let err = bus_stock.set_bus_baud(625_000, &[0x81], false).unwrap_err();
+        assert!(err.contains("non-open-source"), "unexpected err: {err}");
+        assert_eq!(bus_stock.active_baud(), 230_400);
+
+        // 2. Roll back automatically to 230,400 if a node stops replying after baud switch!
+        let oss_81 = proto::build_frame(
+            0x81,
+            &[0x00, proto::FUNC_VERSION, b'k', b'2', b'f', b'o', b'c', b'_', b'0', b'3'],
+        )
+        .unwrap();
+        let tr_fail = MockTransport::new(vec![
+            vec![oss_81], // discovery OK at 230.4k
+            vec![],       // broadcast 1.25M
+            vec![],       // verify at 1.25M FAILS!
+            vec![],       // rollback broadcast 230.4k
+        ]);
+        let bus_fail = BusController::with_transport("/dev/mock", 230_400, tr_fail, None);
+        let err_fail = bus_fail.set_bus_baud(1_250_000, &[0x81], false).unwrap_err();
+        assert_eq!(bus_fail.active_baud(), 230_400);
+        assert!(err_fail.contains("rolled back"), "unexpected err: {err_fail}");
     }
 }

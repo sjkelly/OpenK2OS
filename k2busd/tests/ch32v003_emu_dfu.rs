@@ -10,9 +10,10 @@ use std::path::{Path, PathBuf};
 
 use ch32_emu::rv32::{BusFault, MemoryBus, Rv32Cpu, StepOutcome};
 use k2belt_core::{
-    crc8_smbus, steps_to_edges, ADDR_BELT_X, ADDR_BELT_Y, CAL_FLASH_ADDR, FUNC_ENTER_BOOT,
-    FUNC_MOVE, FUNC_READ_ADC, FUNC_READ_FLASH, FUNC_READ_TAG, FUNC_VERSION, FUNC_WRITE_FLASH,
-    FW_TAG,
+    crc8_smbus, steps_to_edges, ADDR_BELT_X, ADDR_BELT_Y, BAUD_CODE_1250000, BAUD_CODE_230400,
+    BAUD_CODE_625000, CAL_FLASH_ADDR, CS1237_CFG_40HZ, FUNC_ENTER_BOOT, FUNC_MOVE, FUNC_READ_ADC,
+    FUNC_READ_FLASH, FUNC_READ_TAG, FUNC_SET_BAUD, FUNC_VERSION, FUNC_WRITE_FLASH, FW_TAG,
+    SET_BAUD_MAGIC_0, SET_BAUD_MAGIC_1,
 };
 use k2busd::dfu::{
     crc16_buypass, flash_belt_c03, inspect_belt_image, probe_belt_c03_ex, BeltFlashOpts, DfuPort,
@@ -124,11 +125,18 @@ fn make_synthetic_stock_bet0_bin() -> Vec<u8> {
 }
 
 /// Virtual Chipsea `CS1237` 24-bit strain-gauge ADC wired to `PC5` (`SCLK`) and `PC6` (`DOUT/~DRDY`).
+/// Models both 27-clock ADC reads and full 46-clock `0x65` (write config) / `0x56` (read config)
+/// register handshakes (booting at `0x0C` = `10 Hz` and promoting to `0x1C` = `40 Hz`!).
 struct VirtualCs1237 {
     adc_value: i32,
+    reg_cfg: u8,
     drdy_low: bool,
     shift_bits: u32,
     clocks_seen: u8,
+    cmd_bits: u8,
+    cfg_in: u8,
+    cfg_writes: u32,
+    cfg_reads: u32,
     prev_sclk: bool,
     sclk_high_ticks: u32,
     max_sclk_high_ticks: u32,
@@ -140,9 +148,14 @@ impl VirtualCs1237 {
     fn new(adc_value: i32) -> Self {
         Self {
             adc_value,
+            reg_cfg: 0x0C, // Power-on default: 10 Hz, PGA 128x, Ch A
             drdy_low: true, // Ready immediately at boot
             shift_bits: ((adc_value as u32) & 0x00FF_FFFF) << 3 | 0x7,
             clocks_seen: 0,
+            cmd_bits: 0,
+            cfg_in: 0,
+            cfg_writes: 0,
+            cfg_reads: 0,
             prev_sclk: false,
             sclk_high_ticks: 0,
             max_sclk_high_ticks: 0,
@@ -151,18 +164,48 @@ impl VirtualCs1237 {
         }
     }
 
-    fn on_sclk_change(&mut self, sclk_high: bool) {
+    fn conv_period_ticks(&self) -> u32 {
+        match (self.reg_cfg >> 4) & 0x03 {
+            0b01 => 50,  // 40 Hz (4x faster than 10 Hz in fast sim)
+            0b10 => 10,  // 640 Hz
+            0b11 => 5,   // 1280 Hz
+            _ => 200,    // 10 Hz default
+        }
+    }
+
+    fn on_sclk_change(&mut self, sclk_high: bool, pc6_is_out: bool, pc6_out_high: bool) {
         if sclk_high && !self.prev_sclk {
-            // Rising edge shifts next MSB onto DOUT (clocks 1..24 = data, 25..27 = release HIGH).
             if self.clocks_seen == 0 {
                 self.shift_bits = (((self.adc_value as u32) & 0x00FF_FFFF) << 3) | 0x7;
+                self.cmd_bits = 0;
+                self.cfg_in = 0;
             }
             self.clocks_seen = self.clocks_seen.saturating_add(1);
-            if self.clocks_seen >= 27 {
-                self.drdy_low = false;
-                self.reads_completed += 1;
-                self.clocks_seen = 0;
-                self.ticks_until_next_drdy = 200; // Next conversion ready after 200 * 50us = 10 ms (fast sim)
+            match self.clocks_seen {
+                27 => {
+                    self.drdy_low = false;
+                    self.reads_completed += 1;
+                    self.ticks_until_next_drdy = self.conv_period_ticks();
+                }
+                30..=36 if pc6_is_out => {
+                    self.cmd_bits = (self.cmd_bits << 1) | u8::from(pc6_out_high);
+                }
+                38..=45 if self.cmd_bits == 0x65 && pc6_is_out => {
+                    self.cfg_in = (self.cfg_in << 1) | u8::from(pc6_out_high);
+                    if self.clocks_seen == 45 {
+                        self.reg_cfg = self.cfg_in;
+                        self.cfg_writes += 1;
+                    }
+                }
+                45 if self.cmd_bits == 0x56 => {
+                    self.cfg_reads += 1;
+                }
+                46 => {
+                    self.drdy_low = false;
+                    self.clocks_seen = 0;
+                    self.ticks_until_next_drdy = self.conv_period_ticks();
+                }
+                _ => {}
             }
         }
         if !sclk_high {
@@ -191,6 +234,9 @@ impl VirtualCs1237 {
         } else if self.clocks_seen <= 27 {
             let bit_idx = 27 - self.clocks_seen;
             ((self.shift_bits >> bit_idx) & 1) != 0
+        } else if (38..=45).contains(&self.clocks_seen) && self.cmd_bits == 0x56 {
+            let bit_idx = 45 - self.clocks_seen;
+            ((self.reg_cfg >> bit_idx) & 1) != 0
         } else {
             true
         }
@@ -206,6 +252,7 @@ struct Ch32V003Soc {
     // Clocks & AFIO
     rcc_ctlr: u32,
     rcc_cfgr0: u32,
+    rcc_ahb: u32,
     rcc_apb2: u32,
     rcc_apb1: u32,
     afio_pcfr1: u32,
@@ -231,12 +278,19 @@ struct Ch32V003Soc {
     last_step_dir_tighten: bool,
     step_toggles_while_disabled: u32,
 
-    // USART1 (0x4001_3800)
+    // USART1 (0x4001_3800) + DMA1_Channel5 circular RX (0x4002_0058)
     usart_brr: u32,
     usart_ctlr1: u32,
+    usart_ctlr3: u32,
     usart_rx_fifo: VecDeque<u8>,
     usart_tx_out: Vec<u8>,
     usart_irq_pending: bool,
+    dma_ch5_cfgr: u32,
+    dma_ch5_cntr: u32,
+    dma_ch5_reload: u32,
+    dma_ch5_paddr: u32,
+    dma_ch5_maddr: u32,
+    dma_ch5_rx_bytes: u64,
 
     // TIM2 (0x4000_0000)
     tim2_ctlr1: u32,
@@ -254,6 +308,7 @@ struct Ch32V003Soc {
 
     // PFIC (0xE000_E000)
     pfic_ienr2: u32,
+    pfic_sctlr: u32,
     sysreset_requested: bool,
 
     // Virtual CS1237 strain-gauge ADC
@@ -270,6 +325,7 @@ impl Ch32V003Soc {
             pc3_strap_high,
             rcc_ctlr: 0x0000_0003, // HSION | HSIRDY
             rcc_cfgr0: 0,
+            rcc_ahb: 0,
             rcc_apb2: 0,
             rcc_apb1: 0,
             afio_pcfr1: 0,
@@ -290,9 +346,16 @@ impl Ch32V003Soc {
             step_toggles_while_disabled: 0,
             usart_brr: 0,
             usart_ctlr1: 0,
+            usart_ctlr3: 0,
             usart_rx_fifo: VecDeque::new(),
             usart_tx_out: Vec::new(),
             usart_irq_pending: false,
+            dma_ch5_cfgr: 0,
+            dma_ch5_cntr: 0,
+            dma_ch5_reload: 0,
+            dma_ch5_paddr: 0,
+            dma_ch5_maddr: 0,
+            dma_ch5_rx_bytes: 0,
             tim2_ctlr1: 0,
             tim2_dmaintenr: 0,
             tim2_intfr: 0,
@@ -304,6 +367,7 @@ impl Ch32V003Soc {
             iwdg_enabled: false,
             iwdg_reloads: 0,
             pfic_ienr2: 0,
+            pfic_sctlr: 0,
             sysreset_requested: false,
             cs1237: VirtualCs1237::new(adc_val),
         }
@@ -313,6 +377,7 @@ impl Ch32V003Soc {
         self.sram.fill(0);
         self.rcc_ctlr = 0x0000_0003;
         self.rcc_cfgr0 = 0;
+        self.rcc_ahb = 0;
         self.rcc_apb2 = 0;
         self.rcc_apb1 = 0;
         self.afio_pcfr1 = 0;
@@ -321,11 +386,19 @@ impl Ch32V003Soc {
         self.flash_ctlr = (1 << 7) | (1 << 15);
         self.key_stage = 0;
         self.modekey_stage = 0;
+        self.usart_ctlr3 = 0;
         self.usart_rx_fifo.clear();
         self.usart_tx_out.clear();
         self.usart_irq_pending = false;
+        self.dma_ch5_cfgr = 0;
+        self.dma_ch5_cntr = 0;
+        self.dma_ch5_reload = 0;
+        self.dma_ch5_paddr = 0;
+        self.dma_ch5_maddr = 0;
+        self.dma_ch5_rx_bytes = 0;
         self.tim2_irq_pending = false;
         self.pfic_ienr2 = 0;
+        self.pfic_sctlr = 0;
         self.sysreset_requested = false;
         self.gpiod_outdr = 1 << 4;
     }
@@ -365,7 +438,13 @@ impl Ch32V003Soc {
 
     fn update_gpioc(&mut self, new_outdr: u32) {
         self.gpioc_outdr = new_outdr & 0xFF;
-        self.cs1237.on_sclk_change((self.gpioc_outdr & (1 << 5)) != 0);
+        let pc6_is_out = ((self.gpioc_cfglr >> 24) & 0x03) != 0;
+        let pc6_out_high = (self.gpioc_outdr & (1 << 6)) != 0;
+        self.cs1237.on_sclk_change(
+            (self.gpioc_outdr & (1 << 5)) != 0,
+            pc6_is_out,
+            pc6_out_high,
+        );
     }
 
     fn tick_50us(&mut self) {
@@ -382,6 +461,34 @@ impl Ch32V003Soc {
     }
 
     fn push_rx_byte(&mut self, b: u8) {
+        let ue = (self.usart_ctlr1 & (1 << 13)) != 0;
+        let re = (self.usart_ctlr1 & (1 << 2)) != 0;
+        if !ue || !re {
+            return;
+        }
+        // Hardware circular DMA1_Channel5 RX (`USART1_CTLR3.DMAR=1`, `DMA1EN=1`, `CH5.EN=1`)
+        if (self.usart_ctlr3 & (1 << 6)) != 0
+            && (self.rcc_ahb & (1 << 0)) != 0
+            && (self.dma_ch5_cfgr & 1) != 0
+            && self.dma_ch5_paddr == 0x4001_3804
+            && self.dma_ch5_reload > 0
+        {
+            if let Some(base_off) = Self::sram_offset(self.dma_ch5_maddr) {
+                let len = self.dma_ch5_reload as usize;
+                if base_off + len <= SRAM_SIZE {
+                    let rem = self.dma_ch5_cntr.clamp(1, self.dma_ch5_reload) as usize;
+                    let idx = (len - rem) % len;
+                    self.sram[base_off + idx] = b;
+                    self.dma_ch5_cntr = if rem <= 1 {
+                        self.dma_ch5_reload
+                    } else {
+                        (rem - 1) as u32
+                    };
+                    self.dma_ch5_rx_bytes += 1;
+                    return;
+                }
+            }
+        }
         self.usart_rx_fifo.push_back(b);
         if (self.usart_ctlr1 & (1 << 5)) != 0 {
             self.usart_irq_pending = true;
@@ -427,8 +534,13 @@ impl MemoryBus for Ch32V003Soc {
         match addr {
             0x4002_1000 => Ok(self.rcc_ctlr),
             0x4002_1004 => Ok(self.rcc_cfgr0),
+            0x4002_1014 => Ok(self.rcc_ahb),
             0x4002_1018 => Ok(self.rcc_apb2),
             0x4002_101C => Ok(self.rcc_apb1),
+            0x4002_0058 => Ok(self.dma_ch5_cfgr),
+            0x4002_005C => Ok(self.dma_ch5_cntr),
+            0x4002_0060 => Ok(self.dma_ch5_paddr),
+            0x4002_0064 => Ok(self.dma_ch5_maddr),
             0x4001_0004 => Ok(self.afio_pcfr1),
             0x4002_2000 => Ok(self.flash_actlr),
             0x4002_200C => Ok(self.flash_statr),
@@ -467,6 +579,7 @@ impl MemoryBus for Ch32V003Soc {
             }
             0x4001_3808 => Ok(self.usart_brr),
             0x4001_380C => Ok(self.usart_ctlr1),
+            0x4001_3814 => Ok(self.usart_ctlr3),
             0x4000_0000 => Ok(self.tim2_ctlr1),
             0x4000_0010 => Ok(self.tim2_intfr),
             0x4000_300C => Ok(0), // IWDG_STATR ready
@@ -476,6 +589,7 @@ impl MemoryBus for Ch32V003Soc {
                 }
                 Ok(self.stk_cntl)
             }
+            0xE000_ED10 => Ok(self.pfic_sctlr),
             0xE000_E000..=0xE000_FFFF => Ok(0),
             _ => Err(BusFault::UnmappedRead(addr)),
         }
@@ -548,8 +662,29 @@ impl MemoryBus for Ch32V003Soc {
                 self.rcc_cfgr0 = (val & !0x0C) | (sw << 2);
                 Ok(())
             }
+            0x4002_1014 => {
+                self.rcc_ahb = val;
+                Ok(())
+            }
             0x4002_1018 => {
                 self.rcc_apb2 = val;
+                Ok(())
+            }
+            0x4002_0058 => {
+                self.dma_ch5_cfgr = val;
+                Ok(())
+            }
+            0x4002_005C => {
+                self.dma_ch5_cntr = val & 0xFFFF;
+                self.dma_ch5_reload = val & 0xFFFF;
+                Ok(())
+            }
+            0x4002_0060 => {
+                self.dma_ch5_paddr = val;
+                Ok(())
+            }
+            0x4002_0064 => {
+                self.dma_ch5_maddr = val;
                 Ok(())
             }
             0x4002_101C => {
@@ -662,7 +797,11 @@ impl MemoryBus for Ch32V003Soc {
                 self.usart_ctlr1 = val;
                 Ok(())
             }
-            0x4001_3810 | 0x4001_3814 => Ok(()),
+            0x4001_3810 => Ok(()),
+            0x4001_3814 => {
+                self.usart_ctlr3 = val;
+                Ok(())
+            }
             0x4000_0000 => {
                 self.tim2_ctlr1 = val;
                 Ok(())
@@ -711,6 +850,10 @@ impl MemoryBus for Ch32V003Soc {
                 Ok(())
             }
             0xE000_E100 | 0xE000_E180 | 0xE000_E280 | 0xE000_E284 => Ok(()),
+            0xE000_ED10 => {
+                self.pfic_sctlr = val;
+                Ok(())
+            }
             0xE000_F000 => {
                 self.stk_ctlr = val;
                 Ok(())
@@ -827,7 +970,8 @@ impl VirtualBeltTensioner {
                     &self.cpu.x[16..32]
                 );
                 match out {
-                    StepOutcome::Ok | StepOutcome::WfiSleep | StepOutcome::IrqTaken(_) => {}
+                    StepOutcome::Ok | StepOutcome::IrqTaken(_) => {}
+                    StepOutcome::WfiSleep => break,
                     StepOutcome::TrapTaken { cause, pc, tval } => {
                         panic!("unexpected CH32V003 trap cause={cause} pc=0x{pc:08x} tval=0x{tval:08x}");
                     }
@@ -1058,7 +1202,7 @@ fn xfer_app(port: &mut DualBeltBusPort, addr: u8, func: u8, data: &[u8]) -> Pars
 fn ch32v003_dual_belt_dfu_cal_preservation_cs1237_stepper_burst_and_rollback() {
     let img = load_k2belt_bin().expect("load real compiled k2belt-ch32v003.bin");
     let info = inspect_belt_image(&img, false).expect("k2belt image must pass strict audit");
-    assert_eq!(info.version_tag, "k2b0_023_001");
+    assert_eq!(info.version_tag, "k2b0_023_002");
     assert!(info.size_bytes <= BELT_MAX_APP_BYTES);
     assert!(info.guard_bytes_to_cal_0x08003c00 >= 2000);
 
@@ -1094,25 +1238,40 @@ fn ch32v003_dual_belt_dfu_cal_preservation_cs1237_stepper_burst_and_rollback() {
     assert_eq!(report.units[1].sector_size_bytes, 64);
     assert!(!port.units[0].in_bootloader && !port.units[1].in_bootloader);
 
-    // 3. Verify BOTH units booted cleanly, configured 48 MHz PLL + IWDG + USART1 + TIM2,
-    //    AND preserved their archived factory calibration pages at 0x0800_3C00 bit-for-bit!
+    // 3. Verify BOTH units booted cleanly, configured 48 MHz PLL + IWDG + USART1 + DMA1_Channel6
+    //    circular RX + TIM2 + WFI Sleep, AND preserved their archived factory calibration pages!
+    assert_eq!(
+        report.verified_addrs,
+        vec![
+            "0x21:ver=01024b02,tag=k2b0_023_002".to_string(),
+            "0x22:ver=01024b02,tag=k2b0_023_002".to_string(),
+        ],
+        "DFU --verify-wake must confirm BOTH 0x21 and 0x22 on boot"
+    );
     for (u, expected_cal) in [(&port.units[0], LIVE_X_CAL_12B), (&port.units[1], LIVE_Y_CAL_12B)] {
         assert_eq!(&u.soc.flash[CAL_OFFSET..CAL_OFFSET + 12], &expected_cal);
         assert_eq!(u.soc.flash_actlr & 0x03, 0x01, "1 wait state at 48 MHz");
         assert_eq!(u.soc.rcc_cfgr0 & 0x0C, 0x08, "PLL active as SYSCLK");
+        assert_ne!(u.soc.rcc_ahb & (1 << 0), 0, "DMA1EN must be enabled");
         assert_eq!(u.soc.usart_brr, 0x00D0, "230,400 baud BRR");
+        assert_eq!(u.soc.usart_ctlr3, 1 << 6, "USART1_CTLR3.DMAR must be enabled");
+        assert_eq!(u.soc.dma_ch5_cfgr, 0x20A1, "DMA1_Channel5 circular RX high priority");
+        assert!(u.soc.dma_ch5_rx_bytes > 0, "RX bytes must arrive via DMA1_Channel5");
+        assert_eq!(u.soc.usart_ctlr1 & (1 << 5), 0, "RXNEIE must be 0 under circular DMA");
         assert_eq!(u.soc.tim2_psc, 47);
         assert_eq!(u.soc.tim2_atrlr, 49);
         assert!(u.soc.iwdg_enabled && u.soc.iwdg_reloads > 0, "IWDG active & fed");
+        assert_eq!(u.cpu.wfi_count, 0, "CH32V003 must NOT enter WFI while DMA1 RX is active (WCH silicon erratum)");
         assert_ne!(u.soc.gpiod_outdr & (1 << 4), 0, "PD4 ~ENABLE must idle HIGH");
     }
 
-    // 4. Verify PC3 strapping (0x21 X vs 0x22 Y), version 0102/4b01, tag k2b0_023_001,
-    //    exact factory cal readback (0x02 03), and live CS1237 signed 24-bit ADC (0x06)!
+    // 4. Verify PC3 strapping (0x21 X vs 0x22 Y), version 0102/4b02, tag k2b0_023_002,
+    //    exact factory cal readback (0x02 03), CS1237 40 Hz (0x1C) promotion + readback,
+    //    0x0F 0x01 extended diagnostics, and live trimmed-mean ADC (0x06)!
     let vx = xfer_app(&mut port, ADDR_BELT_X, FUNC_VERSION, &[]);
-    assert_eq!(vx.payload, vec![0x01, 0x02, 0x4B, 0x01]);
+    assert_eq!(vx.payload, vec![0x01, 0x02, 0x4B, 0x02]);
     let vy = xfer_app(&mut port, ADDR_BELT_Y, FUNC_VERSION, &[]);
-    assert_eq!(vy.payload, vec![0x01, 0x02, 0x4B, 0x01]);
+    assert_eq!(vy.payload, vec![0x01, 0x02, 0x4B, 0x02]);
 
     let tx = xfer_app(&mut port, ADDR_BELT_X, FUNC_READ_TAG, &[]);
     assert_eq!(tx.payload, FW_TAG);
@@ -1124,14 +1283,48 @@ fn ch32v003_dual_belt_dfu_cal_preservation_cs1237_stepper_burst_and_rollback() {
     assert_eq!(cy.payload[0], 3);
     assert_eq!(&cy.payload[1..13], &LIVE_Y_CAL_12B);
 
-    // Step enough 50 us ticks for CS1237 27-clock poll to complete and verify exact live ADC!
+    // Step enough 50 us ticks for 40 Hz (0x1C) 46-clock write + 0x56 readback + >=4 ADC reads!
     for u in &mut port.units {
-        u.step_app_ticks(20, 400);
+        u.step_app_ticks(400, 400);
+        assert_eq!(u.soc.cs1237.reg_cfg, CS1237_CFG_40HZ, "CS1237 must be promoted to 40 Hz (0x1C)!");
+        assert!(u.soc.cs1237.cfg_writes >= 1 && u.soc.cs1237.cfg_reads >= 1);
     }
     let ax = xfer_app(&mut port, ADDR_BELT_X, FUNC_READ_ADC, &[]);
     assert_eq!(i32::from_be_bytes(ax.payload[..4].try_into().unwrap()), LIVE_X_ADC);
     let ay = xfer_app(&mut port, ADDR_BELT_Y, FUNC_READ_ADC, &[]);
     assert_eq!(i32::from_be_bytes(ay.payload[..4].try_into().unwrap()), LIVE_Y_ADC);
+
+    // Verify 0x0F 0x01 extended diag reports cs1237_cfg=0x1C, baud_code=0, raw & filtered ADC!
+    let diag_x = xfer_app(&mut port, ADDR_BELT_X, FUNC_READ_TAG, &[0x01]);
+    assert_eq!(diag_x.payload.len(), 10);
+    assert_eq!(diag_x.payload[0], CS1237_CFG_40HZ);
+    assert_eq!(diag_x.payload[1], BAUD_CODE_230400);
+    assert_eq!(i32::from_be_bytes(diag_x.payload[2..6].try_into().unwrap()), LIVE_X_ADC);
+    assert_eq!(i32::from_be_bytes(diag_x.payload[6..10].try_into().unwrap()), LIVE_X_ADC);
+
+    // Inject a single-sample EMI spike (+5,000,000) into X's CS1237 and prove the 4-sample
+    // trimmed-mean filter rejects it completely while raw_adc exposes the spike on 0x0F 0x01!
+    let reads_before = port.units[0].soc.cs1237.reads_completed;
+    port.units[0].soc.cs1237.adc_value = 5_000_000;
+    for _ in 0..80 {
+        port.units[0].step_app_ticks(1, 400);
+        if port.units[0].soc.cs1237.reads_completed > reads_before {
+            break;
+        }
+    }
+    assert_eq!(port.units[0].soc.cs1237.reads_completed, reads_before + 1);
+    port.units[0].soc.cs1237.adc_value = LIVE_X_ADC;
+    let spike_diag = xfer_app(&mut port, ADDR_BELT_X, FUNC_READ_TAG, &[0x01]);
+    assert_eq!(i32::from_be_bytes(spike_diag.payload[2..6].try_into().unwrap()), 5_000_000);
+    assert_eq!(i32::from_be_bytes(spike_diag.payload[6..10].try_into().unwrap()), LIVE_X_ADC);
+    let spike_adc = xfer_app(&mut port, ADDR_BELT_X, FUNC_READ_ADC, &[]);
+    assert_eq!(
+        i32::from_be_bytes(spike_adc.payload[..4].try_into().unwrap()),
+        LIVE_X_ADC,
+        "4-sample trimmed-mean filter MUST reject single-sample CS1237 spike!"
+    );
+    port.units[0].step_app_ticks(60, 400);
+
     assert!(
         port.units[0].soc.cs1237.max_sclk_high_ticks <= 1,
         "CS1237 SCLK must never stay HIGH >= 100 us!"
@@ -1168,6 +1361,14 @@ fn ch32v003_dual_belt_dfu_cal_preservation_cs1237_stepper_burst_and_rollback() {
     assert!(port.units[0].soc.last_step_dir_tighten);
     assert_eq!(port.units[0].soc.step_toggles_while_disabled, 0);
 
+    // 6b. Verify `0x08` with `steps = 0` immediately halts an active stepper move!
+    let _ = xfer_app(&mut port, ADDR_BELT_Y, FUNC_MOVE, &[0, 0, 0, 0, 20]);
+    port.units[1].step_app_ticks(50, 350);
+    assert_eq!(port.units[1].soc.gpiod_outdr & (1 << 4), 0, "Y PD4 active mid-move");
+    let stop_rep = xfer_app(&mut port, ADDR_BELT_Y, FUNC_MOVE, &[0, 0, 0, 0, 0]);
+    assert_eq!(stop_rep.payload, vec![0, 0, 0, 0, 0]);
+    assert_ne!(port.units[1].soc.gpiod_outdr & (1 << 4), 0, "steps=0 must stop & disable PD4!");
+
     // 7. HOSTILE BUS BURST STRESS TEST (reproduces stock bet0 32 B overflow freeze bug!):
     //    Send 256+ bytes of back-to-back peer frames (33 B RFID + 60 B motor + 70 B CFS)
     //    with ZERO idle gap, immediately followed by a valid 0x21 0x00 query!
@@ -1179,20 +1380,63 @@ fn ch32v003_dual_belt_dfu_cal_preservation_cs1237_stepper_burst_and_rollback() {
     assert!(hostile.len() >= 256);
     port.write_all(&hostile).unwrap();
     let after_burst = xfer_app(&mut port, ADDR_BELT_X, FUNC_VERSION, &[]);
-    assert_eq!(after_burst.payload, vec![0x01, 0x02, 0x4B, 0x01], "must survive >256 B burst!");
+    assert_eq!(after_burst.payload, vec![0x01, 0x02, 0x4B, 0x02], "must survive >256 B burst!");
     let after_adc = xfer_app(&mut port, ADDR_BELT_X, FUNC_READ_ADC, &[]);
     assert_eq!(i32::from_be_bytes(after_adc.payload[..4].try_into().unwrap()), LIVE_X_ADC);
+
+    // 7b. Dynamic RS-485 baud (`FUNC_SET_BAUD = 0x0D`):
+    //     Broadcast 625k (`BRR=0x004D`) -> Unicast 1.25M on X (`BRR=0x0026`) -> valid peer frame
+    //     refreshes deadman -> 10.0 s silence auto-reverts BOTH back to 230.4k (`BRR=0x00D0`)!
+    let bcast_625 = build_frame(
+        0xFF,
+        &[0x00, FUNC_SET_BAUD, BAUD_CODE_625000, SET_BAUD_MAGIC_0, SET_BAUD_MAGIC_1],
+    )
+    .unwrap();
+    port.write_all(&bcast_625).unwrap();
+    assert_eq!(port.units[0].soc.usart_brr, 0x004D, "X must switch to 625k BRR");
+    assert_eq!(port.units[1].soc.usart_brr, 0x004D, "Y must switch to 625k BRR");
+    let d625 = xfer_app(&mut port, ADDR_BELT_X, FUNC_READ_TAG, &[0x01]);
+    assert_eq!(d625.payload[1], BAUD_CODE_625000);
+
+    let ucast_1250 = xfer_app(
+        &mut port,
+        ADDR_BELT_X,
+        FUNC_SET_BAUD,
+        &[BAUD_CODE_1250000, SET_BAUD_MAGIC_0, SET_BAUD_MAGIC_1],
+    );
+    assert_eq!(ucast_1250.payload, vec![BAUD_CODE_1250000]);
+    assert_eq!(port.units[0].soc.usart_brr, 0x0026, "X must switch to 1.25M BRR");
+    assert_eq!(port.units[1].soc.usart_brr, 0x004D, "Y stays 625k on X unicast");
+
+    // Step 6.0 s (120,000 ticks), send a valid peer frame (0x81 motor) -> deadman refreshes!
+    for u in &mut port.units {
+        u.step_app_ticks(120_000, 120);
+    }
+    assert_eq!(port.units[0].soc.usart_brr, 0x0026, "still 1.25M at 6.0 s");
+    let peer_motor = build_frame(0x81, &[0x00, 0x08, 0x12]).unwrap();
+    port.write_all(&peer_motor).unwrap();
+    // Step another 6.0 s (120,000 ticks -> 12 s since switch, only 6 s since peer frame) -> STILL promoted!
+    for u in &mut port.units {
+        u.step_app_ticks(120_000, 120);
+    }
+    assert_eq!(port.units[0].soc.usart_brr, 0x0026, "peer frame must refresh 10 s deadman!");
+    assert_eq!(port.units[1].soc.usart_brr, 0x004D, "peer frame must refresh Y deadman!");
+    // Step 4.1 s more (82,000 ticks -> >10.0 s silence) -> BOTH auto-revert to 230,400!
+    for u in &mut port.units {
+        u.step_app_ticks(82_000, 120);
+        assert_eq!(u.soc.usart_brr, 0x00D0, "10.0 s silence MUST auto-revert BRR to 230.4k!");
+    }
 
     // 8. Ignore CFS broadcast `0xFF 00 0B 01` (must NOT reboot!)
     let cfs_boot = build_frame(0xFF, &[0x00, FUNC_ENTER_BOOT, 0x01]).unwrap();
     port.write_all(&cfs_boot).unwrap();
     assert!(!port.units[0].in_bootloader && !port.units[1].in_bootloader);
 
-    // 9. Clean warm `0x21 00 0B 00` read-only bootloader probe -> `bet0_023_C03-k2b0_023_001` ->
+    // 9. Clean warm `0x21 00 0B 00` read-only bootloader probe -> `bet0_023_C03-k2b0_023_002` ->
     //    exit back to app (`0xF0 02`), then warm-entry stock rollback preserving `0x0800_3C00`!
     let probed = probe_belt_c03_ex(&mut port, Some(ADDR_BELT_X), 0x23, true).expect("warm 0x0B probe+exit");
     assert_eq!(probed.len(), 1);
-    assert_eq!(probed[0].boot_version_ascii, "bet0_023_C03-k2b0_023_001");
+    assert_eq!(probed[0].boot_version_ascii, "bet0_023_C03-k2b0_023_002");
     assert!(probed[0].exited_to_app);
     assert!(!port.units[0].in_bootloader && !port.units[1].in_bootloader);
     // Allow booted app to finish ch32v003_boot_init() before issuing warm 0x0B rollback.

@@ -237,6 +237,11 @@ pub unsafe fn disable_global_irqs() {
     );
 }
 
+#[inline(always)]
+pub unsafe fn wait_for_interrupt() {
+    core::arch::asm!("wfi", options(nomem, nostack));
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn memset(
     dst: *mut core::ffi::c_void,

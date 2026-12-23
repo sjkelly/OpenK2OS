@@ -6,6 +6,7 @@ pub const AFIO_BASE: u32 = 0x4001_0000;
 pub const GPIOC_BASE: u32 = 0x4001_1000;
 pub const GPIOD_BASE: u32 = 0x4001_1400;
 pub const USART1_BASE: u32 = 0x4001_3800;
+pub const DMA1_BASE: u32 = 0x4002_0000;
 pub const RCC_BASE: u32 = 0x4002_1000;
 pub const FLASH_BASE: u32 = 0x4002_2000;
 pub const PFIC_BASE: u32 = 0xE000_E000;
@@ -14,8 +15,12 @@ pub const STK_BASE: u32 = 0xE000_F000;
 // RCC offsets
 pub const RCC_CTLR: u32 = RCC_BASE + 0x00;
 pub const RCC_CFGR0: u32 = RCC_BASE + 0x04;
+pub const RCC_AHBPCENR: u32 = RCC_BASE + 0x14;
 pub const RCC_APB2PCENR: u32 = RCC_BASE + 0x18;
 pub const RCC_APB1PCENR: u32 = RCC_BASE + 0x1C;
+
+pub const RCC_AHB_DMA1EN: u32 = 1 << 0;
+pub const RCC_AHB_SRAMEN: u32 = 1 << 2;
 
 pub const RCC_CTLR_HSION: u32 = 1 << 0;
 pub const RCC_CTLR_HSIRDY: u32 = 1 << 1;
@@ -56,6 +61,7 @@ pub const USART1_CTLR1: u32 = USART1_BASE + 0x0C;
 pub const USART1_CTLR2: u32 = USART1_BASE + 0x10;
 pub const USART1_CTLR3: u32 = USART1_BASE + 0x14;
 
+pub const USART_STATR_ERR_MASK: u32 = 0x0F; // PE | FE | NE | ORE
 pub const USART_STATR_ORE: u32 = 1 << 3;
 pub const USART_STATR_RXNE: u32 = 1 << 5;
 pub const USART_STATR_TC: u32 = 1 << 6;
@@ -64,6 +70,24 @@ pub const USART_CTLR1_RE: u32 = 1 << 2;
 pub const USART_CTLR1_TE: u32 = 1 << 3;
 pub const USART_CTLR1_RXNEIE: u32 = 1 << 5;
 pub const USART_CTLR1_UE: u32 = 1 << 13;
+pub const USART_CTLR3_DMAR: u32 = 1 << 6;
+
+/// `USART1` `BRR` divisors at `48.000 MHz` PCLK:
+/// - `230,400`: `208` (`0x00D0`, `+0.16%`)
+/// - `625,000`: `77` (`0x004D`, `-0.26%`)
+/// - `1,250,000`: `38` (`0x0026`, `+1.05%`)
+pub const USART1_BRR_230400: u32 = 0x00D0;
+pub const USART1_BRR_625000: u32 = 0x004D;
+pub const USART1_BRR_1250000: u32 = 0x0026;
+
+// DMA1 Channel 5 (`USART1_RX` per CH32V003RM Table 8-2): `DMA1_BASE + 0x08 + 4 * 20 = 0x4002_0058`
+pub const DMA1_CH5_BASE: u32 = DMA1_BASE + 0x08 + 4 * 20;
+pub const DMA1_CH5_CFGR: u32 = DMA1_CH5_BASE + 0x00;
+pub const DMA1_CH5_CNTR: u32 = DMA1_CH5_BASE + 0x04;
+pub const DMA1_CH5_PADDR: u32 = DMA1_CH5_BASE + 0x08;
+pub const DMA1_CH5_MADDR: u32 = DMA1_CH5_BASE + 0x0C;
+/// `EN=1 | CIRC=1 (bit 5) | MINC=1 (bit 7) | PL=High (bits 13:12 = 10)`
+pub const DMA_CFGR_CIRCULAR_RX_HIGH: u32 = (1 << 0) | (1 << 5) | (1 << 7) | (0b10 << 12);
 
 // TIM2 offsets
 pub const TIM2_CTLR1: u32 = TIM2_BASE + 0x00;
@@ -110,6 +134,7 @@ pub const PFIC_IRER2: u32 = PFIC_BASE + 0x184;
 pub const PFIC_IPRR1: u32 = PFIC_BASE + 0x280;
 pub const PFIC_IPRR2: u32 = PFIC_BASE + 0x284;
 pub const PFIC_IPRIOR: u32 = PFIC_BASE + 0x400;
+pub const PFIC_SCTLR: u32 = PFIC_BASE + 0xD10;
 
 pub const PFIC_CFGR_SYSRESET: u32 = 0xBEEF_0080;
 pub const IRQ_USART1: usize = 32;

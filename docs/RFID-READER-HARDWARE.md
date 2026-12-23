@@ -53,7 +53,7 @@ flowchart LR
 
 | Offset from `0x0800_3000` | Size | Type | Field |
 | :--- | :--- | :--- | :--- |
-| `+0x200 .. +0x20B` | `12 B` | ASCII | Firmware version tag (stock: `rfd0_000_010`; open-source `k2rfid-fw`: `k2r0_010_001`) |
+| `+0x200 .. +0x20B` | `12 B` | ASCII | Firmware version tag (stock: `rfd0_000_010`; open-source `k2rfid-fw`: `k2r0_010_002`) |
 | `+0x20C .. +0x20D` | `2 B` | `u16` LE | **`CRC-16/BUYPASS`** (`poly = 0x8005`, `init = 0x0000`, MSB-first, non-reflected, `xorout = 0x0000`) computed across the entire `.bin` with `[+0x20C .. +0x212)` zeroed. Verified on stock `rfd0`: `0x3BC2`. |
 | `+0x20E .. +0x211` | `4 B` | `u32` LE *(unaligned)* | Exact `.bin` byte length (stock: `21040` = `0x00005230`) |
 | `+0x212 .. +0x21F` | `14 B` | `u8[14]` | Zero padding (`0x00`) before `.text` resumes at `+0x220` |
@@ -70,8 +70,8 @@ Note: On `GD32E230`, `GPIOA` sits on the AHB2 bus at **`0x4800_0000`** (`CTL` `+
 | **`PA1`** | Dynamic `Out_PP` / `IN_FLOATING` | Software Bit-Banged I2C | Bi-dir | **`FM175XX` I2C `SDA`** (idle `HIGH`; switched to input during ACK and byte read) |
 | **`PA6`** | `Out_PP` (`50 MHz`, init `LOW`) | Software GPIO | Out | **Host Spool-Tap Notification (`not_pin` → `mcu:PA5`)** — driven **`HIGH`** when a valid RFID tag is decoded and latched; cleared **`LOW`** when the host reads the tag via `func 0x02` |
 | **`PA7`** | `AF1` (`Out_PP`, `50 MHz`) | **`TIMER2_CH1`** (`0x4000_0400`) | Out | Auxiliary `4.000 kHz` PWM (`PSC = 71`, `CAR = 250`; initialized and immediately muted to `CH1CV = 0` at boot in stock firmware) |
-| **`PA9`** | `AF1` (`PU`, `50 MHz`) | **`USART0_TX`** (`0x4001_3800`) | Out | **RS-485 `230,400` 8N1 Transmit** (auto-direction RS-485 transceiver) |
-| **`PA10`** | `AF1` (`PU`, `50 MHz`) | **`USART0_RX`** (`USART0_IRQn`, `IRQ 27`) | In | **RS-485 `230,400` 8N1 Receive** (`RBNE` + Receiver Timeout `RT = 230` bit-times ≈ `1.0 ms`) |
+| **`PA9`** | `AF1` (`PU`, `50 MHz`) | **`USART0_TX`** (`0x4001_3800`) | Out | **RS-485 `230,400` (boot) / dynamic `625,000` / `1,250,000` 8N1 Transmit** (auto-direction RS-485 transceiver) |
+| **`PA10`** | `AF1` (`PU`, `50 MHz`) | **`USART0_RX`** (`DMA_CH2` `256 B` circular ring in `k2rfid-fw`; `USART0_IRQn` in stock) | In | **RS-485 `230,400` / `625,000` / `1,250,000` 8N1 Receive** (`k2rfid-fw` uses hardware circular `DMA_CH2` via `USART0_CTL2.DENR = 1` for zero-drop reception during bit-banged I2C) |
 | **`PA13`/`PA14`** | Default `AF0` | **ARM 2-Wire `SWDIO` / `SWCLK`** | Bi-dir | SWD debug/programming pins (untouched) |
 
 ### Interrupts & Hardware Peripherals
@@ -153,9 +153,10 @@ On the K2 Plus side-spool holder, the user taps the filament spool briefly again
 | `func` | Name | Request `data` | Reply `data` (`status = 0x00`) | Behavior |
 | :---: | :--- | :--- | :--- | :--- |
 | **`0x02`** | `READ_TAG` | `[]` (`0 B`) | `40 B` ASCII spool record if `card_valid == 1`, else `7 B` `"unknown"` | Clears **`PA6 = LOW`** (`not_pin`), then replies with the latched 40-byte spool string or `"unknown"`. |
-| **`0x14`** | `READ_VERSION` | `[]` (`0 B`) | `27 B`: `"010"` + `24` zero/metadata bytes | Stock returns `"010"` + 24 NULs (`len = 0x1E`, live-verified). `k2rfid-fw` keeps the exact `27 B` length with `"010"` prefix and `k2r0_010_001` tag in the trailing metadata bytes (or `"010\0k2r0_010_001\0..."`), preserving 100% stock host compatibility while identifying open-source firmware. |
+| **`0x14`** | `READ_VERSION` | `[]` (`0 B`) | `27 B`: `"010"` + `24` zero/metadata bytes | Stock returns `"010"` + 24 NULs (`len = 0x1E`, live-verified). `k2rfid-fw` keeps the exact `27 B` length with `"010"` prefix and `k2r0_010_002` tag in the trailing metadata bytes (`"010\0k2r0_010_002\0..."`), preserving 100% stock host compatibility while identifying open-source firmware. |
 | **`0x0B`** | `ENTER_BOOT` | `[0x00]` (`1 B`) | *(none — immediate reset)* | Accepted on `0x11` and `0xFF`. When `data[0] == 0x00`, disables interrupts (`cpsid i`) and issues `SCB->AIRCR = 0x05FA_0004` (`SYSRESETREQ`) to reboot into the factory `0xFB` bootloader. Ignores `data[0] != 0x00` (e.g., CFS `0xFF 00 0B 01`). |
-| **`0x0F`** | `READ_TAG_DIAG` *(open-source addition)* | `[]` (`0 B`) | `12 B` ASCII (`k2r0_010_001`) + `4 B` RF/I2C health flags (`fm175xx_ok`, `card_valid`, `pa6_state`, `read_count`) | Non-intrusive health telemetry for `k2busd` & `k2klippy` (verifies `FM175XX` I2C responsiveness even when no spool is tapped). |
+| **`0x0D`** | `SET_BAUD` *(open-source addition)* | `[baud_code, 0xA5, 0x5A]` (`3 B`) | Unicast: `[baud_code, 0xA5, 0x5A]` (sent at old baud); Broadcast `0xFF`: none | Switches `USART0` baud rate (`0 = 230,400` `BAUD=312`, `1 = 625,000` `BAUD=115`, `2 = 1,250,000` `BAUD=58`). Always boots at `230,400` and auto-reverts to `230,400` after `10.0 s` without a valid CRC-8 `0xF7` frame. |
+| **`0x0F`** | `READ_TAG_DIAG` *(open-source addition)* | `[]` (`0 B`) | `12 B` ASCII (`k2r0_010_002`) + `6 B` RF/I2C health flags (`fm175xx_ok`, `chip_ver`, `card_valid`, `pa6_state`, `read_count`, `i2c_err`) | Non-intrusive health telemetry for `k2busd` & `k2klippy`; populated immediately at boot via startup `probe_chip()` before the main loop starts. |
 
 CRC errors on unicast `0x11` frames return `status = 0x02` with echoed `func` and `0 B` data (matching stock `0x08004284`).
 
@@ -188,6 +189,6 @@ CRC errors on unicast `0x11` frames return `status = 0x02` with echoed `func` an
 ## 7. Live K2 Plus (`F008`) Commissioning Results
 
 Validated end-to-end on owned K2 Plus (`F008`, mainline Linux `6.18.64-k2plus`, `k2host`):
-- **Artifact footprint:** `k2rfid-gd32e230.bin` = **`8,716 B` (`8.51 KiB`)** vs. stock `21,040 B` (`-58.6%`), `.data = 0 B`, SRAM = **`268 B / 8,192 B`** (`7,924 B` stack headroom). Statically audited by `nix/verify-gd32e230-fw.py` for Cortex-M23 (`thumbv8m.base-none-eabi`), zero FPU, and zero FMC erase/program register references (`0x4002_2004..0x4002_2FFF`).
-- **Live DFU & warm re-entry (`k2busd dfu flash-rfid`):** Flashed cleanly over `/dev/ttyS5` in `69 × 128 B` chunks via `0xFB`/`0xF0` (`rfd0_010_G21-rfd0_000_010` → `k2r0_010_001`); warm `0x11 00 0B 00` bootloader re-entry verified `rfd0_010_G21-k2r0_010_001` (`sector_size_bytes = 128`) with clean `0xF0 02` return to application.
-- **Live RF front-end I2C proof (`func 0x0F`):** Real bit-banged `PA0`/`PA1` I2C soft-reset and probed the onboard RF front-end IC at address `0x28` with **`fm175xx_ok = 1`**, silicon **`VersionReg = 0xA2`**, and **`i2c_errors = 0`**, while `func 0x14` returns stock-compatible `27 B` `"010\0k2r0_010_001..."` and `func 0x02` returns `"unknown"` when no spool is tapped.
+- **Artifact footprint (`k2r0_010_002`):** `k2rfid-gd32e230.bin` = **`9,328 B` (`9.11 KiB`)** vs. stock `21,040 B` (`-55.7%`), `.data = 0 B`, SRAM includes the `256 B` hardware circular `DMA_CH2` RX ring (out of `8,192 B` SRAM). Statically audited by `nix/verify-gd32e230-fw.py` for Cortex-M23 (`thumbv8m.base-none-eabi`), zero FPU, and zero FMC erase/program register references (`0x4002_2004..0x4002_2FFF`).
+- **Live DFU & immediate-boot probe (`k2busd dfu flash-rfid --verify-wake`):** Flashed cleanly over `/dev/ttyS5` in `73 × 128 B` chunks via `0xFB`/`0xF0`; the `2.0 s` `--verify-wake` poll immediately confirmed `"tag=k2r0_010_002 fm175xx_ok=1 chip_ver=0xa2 card_valid=0 pa6=0 reads=0 i2c_err=0"` right out of reset (zero cold-boot `0x0F` race), while `func 0x14` returns stock-compatible `27 B` `"010\0k2r0_010_002..."` and `func 0x02` returns `"unknown"` when no spool is tapped.
+- **High-speed `1.25 Mbps` RS-485 qualification:** With `DMA_CH2` circular RX and dynamic `0x0D` baud promotion, `0x11` sustained **`625,000 bps` (`0/803` errors)** and **`1,250,000 bps` (`0/3,562` errors, `712 fps`)** across all 7 `/dev/ttyS5` nodes and cleanly auto-reverted to `230,400 bps` after `11.2 s` of bus silence (`SIGKILL` deadman proof).

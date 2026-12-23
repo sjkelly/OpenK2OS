@@ -236,8 +236,14 @@ pub const USART_CTLR3_DMAR: u32 = 1 << 6;
 pub const USART_CTLR3_DMAT: u32 = 1 << 7;
 /// `PCLK1 = 72 MHz` / `230,400` baud = `312.5` -> `0x0139` (`-0.16%` baud error).
 pub const USART3_BRR_230400_AT_72MHZ: u32 = 313;
+/// `PCLK1 = 72 MHz` / `625,000` baud = `115.2` -> `0x0073` (`+0.17%` baud error).
+pub const USART3_BRR_625000_AT_72MHZ: u32 = 115;
+/// `PCLK1 = 72 MHz` / `1,250,000` baud = `57.6` -> `0x003A` (`-0.69%` baud error).
+pub const USART3_BRR_1250000_AT_72MHZ: u32 = 58;
 /// `PCLK1 = 12 MHz` (HSE, `HPRE=/1, PPRE1=/1`) / `230,400` baud = `52.083` -> `0x0034` (`+0.16%` baud error).
 pub const USART3_BRR_230400_AT_12MHZ: u32 = 52;
+/// `PCLK1 = 12 MHz` (HSE, `HPRE=/1, PPRE1=/1`) / `625,000` baud = `19.2` -> `0x0013` (`+1.05%` baud error).
+pub const USART3_BRR_625000_AT_12MHZ: u32 = 19;
 /// `PCLK1 = 6 MHz` (HSE, `HPRE=/2, PPRE1=/1`) / `230,400` baud = `26.042` -> `0x001A` (`Mantissa=1, Fraction=10`, `+0.16%` baud error).
 pub const USART3_BRR_230400_AT_6MHZ: u32 = 26;
 
@@ -1496,7 +1502,10 @@ impl ChipIo for SimCh32v303Io {
         }
         if self.usart3_brr != 0 {
             let baud = self.pclk1_hz() / self.usart3_brr;
-            if !(224_640..=236_160).contains(&baud) {
+            let valid_baud = (224_640..=236_160).contains(&baud)
+                || (609_375..=640_625).contains(&baud)
+                || (1_218_750..=1_281_250).contains(&baud);
+            if !valid_baud {
                 self.usart3_baud_mismatch_during_tx = true;
             }
         }

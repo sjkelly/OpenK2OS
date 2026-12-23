@@ -79,6 +79,24 @@ pub fn ctl_quiet(
     rpc(socket_path, &req, Duration::from_secs(5))
 }
 
+pub fn ctl_set_baud(
+    socket_path: &Path,
+    baud: u32,
+    force: bool,
+    verify_addrs: &[u8],
+) -> Result<Value, String> {
+    rpc(
+        socket_path,
+        &json!({
+            "op": "set_baud",
+            "baud": baud,
+            "force": force,
+            "verify_addrs": verify_addrs,
+        }),
+        Duration::from_secs(10),
+    )
+}
+
 pub struct CtlXferArgs {
     pub addr: u8,
     pub payload_hex: String,

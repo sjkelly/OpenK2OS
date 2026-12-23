@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::bus::{BusController, BusErrors, CheckMode, XferParams, VERSION};
+use crate::bus::{BusController, BusErrors, CheckMode, SetBaudOutcome, XferParams, VERSION};
 use crate::monitor::{
     run_monitor_loop, ConfigureMonitorAck, MonitorConfigPatch, MonitorSnapshot,
 };
@@ -36,6 +36,13 @@ pub enum Request {
         quiet: bool,
         #[serde(default)]
         ttl_ms: Option<u64>,
+    },
+    SetBaud {
+        baud: u32,
+        #[serde(default)]
+        force: bool,
+        #[serde(default)]
+        verify_addrs: Vec<u8>,
     },
     ConfigureMonitor(MonitorConfigPatch),
     GetMonitor,
@@ -70,6 +77,7 @@ fn default_timeout_ms() -> u64 {
 pub enum Response {
     Monitor(MonitorSnapshot),
     ConfigureMonitor(ConfigureMonitorAck),
+    SetBaud(SetBaudOutcome),
     Ping {
         ok: bool,
         version: String,
@@ -89,6 +97,7 @@ pub enum Response {
         version: String,
         serial: String,
         baud: u32,
+        fast_open_source_bus: bool,
         serial_open: bool,
         quiet: bool,
         quiet_remaining_ms: u64,
@@ -513,6 +522,19 @@ fn dispatch_line<T: BusTransport>(
                 remaining_ms,
             }
         }
+        Request::SetBaud {
+            baud,
+            force,
+            verify_addrs,
+        } => match bus.set_bus_baud(baud, &verify_addrs, force) {
+            Ok(out) => {
+                if verbose {
+                    eprintln!("k2busd: {}", out.detail);
+                }
+                Response::SetBaud(out)
+            }
+            Err(e) => Response::error(e),
+        },
         Request::ConfigureMonitor(patch) => match bus.configure_monitor(patch) {
             Ok(ack) => {
                 if verbose {
@@ -537,6 +559,7 @@ fn dispatch_line<T: BusTransport>(
                 version: s.version,
                 serial: s.serial,
                 baud: s.baud,
+                fast_open_source_bus: s.fast_open_source_bus,
                 serial_open: s.serial_open,
                 quiet: s.quiet,
                 quiet_remaining_ms: s.quiet_remaining_ms,

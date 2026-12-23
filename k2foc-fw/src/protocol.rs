@@ -18,7 +18,7 @@ use crate::pac::{
     ChipIo, BOOTLOADER_MAGIC_NORMAL_APP, BOOTLOADER_MAGIC_SRAM_ADDR, RCC_APB2PCENR_OFF,
     RCC_APB2_STANDBY_GATE_MASK, RCC_BASE, RCC_CFGR0_HPRE_DIV2, RCC_CFGR0_HPRE_MASK, RCC_CFGR0_OFF,
     RCC_CFGR0_SWS_HSE, RCC_CFGR0_SWS_MASK, RCC_CTLR_HSION, RCC_CTLR_OFF, RCC_CTLR_PLLRDY,
-    USART3_BASE, USART3_BRR_230400_AT_6MHZ, USART_BRR_OFF,
+    USART3_BASE, USART3_BRR_230400_AT_6MHZ, USART3_BRR_625000_AT_12MHZ, USART_BRR_OFF,
 };
 
 pub const FUNC_CONTROL: u8 = 0x05;
@@ -27,8 +27,12 @@ pub const FUNC_FLASH_PARAM: u8 = 0x07;
 pub const FUNC_GET: u8 = 0x08;
 pub const FUNC_ENTER_BOOTLOADER: u8 = 0x0B;
 pub const FUNC_PROTECTION: u8 = 0x0C;
+pub const FUNC_SET_BAUD: u8 = 0x0D;
 pub const FUNC_RS485_ADDR: u8 = 0x0E;
 pub const FUNC_VERSION: u8 = 0x0F;
+
+pub const SET_BAUD_MAGIC_0: u8 = 0xA5;
+pub const SET_BAUD_MAGIC_1: u8 = 0x5A;
 pub const FUNC_STALL_MODE: u8 = 0x11;
 pub const FUNC_DEV_UUID: u8 = 0x12;
 pub const FUNC_ERR_DETAIL: u8 = 0x13;
@@ -365,6 +369,8 @@ pub struct Rs485Server {
     pub rx_frames_ok: u32,
     pub unicast_rx_ok: u32,
     last_rx_activity_ticks: u32,
+    pub last_valid_bus_frame_ticks: u32,
+    saw_valid_bus_frame: bool,
     parser: StreamFrameParser,
 }
 
@@ -378,6 +384,8 @@ impl Rs485Server {
             rx_frames_ok: 0,
             unicast_rx_ok: 0,
             last_rx_activity_ticks: 0,
+            last_valid_bus_frame_ticks: 0,
+            saw_valid_bus_frame: false,
             parser: StreamFrameParser::new(),
         }
     }
@@ -391,8 +399,15 @@ impl Rs485Server {
             rx_frames_ok: 0,
             unicast_rx_ok: 0,
             last_rx_activity_ticks: 0,
+            last_valid_bus_frame_ticks: 0,
+            saw_valid_bus_frame: false,
             parser: StreamFrameParser::new(),
         }
+    }
+
+    #[inline]
+    pub fn reset_parser(&mut self) {
+        self.parser.reset();
     }
 
     #[inline]
@@ -420,6 +435,10 @@ impl Rs485Server {
         now_isr_ticks: u32,
     ) -> Option<([u8; 128], usize)> {
         if let Some(frame) = self.pop_next_matching_from_parser() {
+            if self.saw_valid_bus_frame {
+                self.last_valid_bus_frame_ticks = now_isr_ticks;
+                self.saw_valid_bus_frame = false;
+            }
             let total_len = (frame[2] as usize) + 3;
             return Some((frame, total_len));
         }
@@ -445,6 +464,10 @@ impl Rs485Server {
         }
 
         let matched = self.pop_next_matching_from_parser();
+        if self.saw_valid_bus_frame {
+            self.last_valid_bus_frame_ticks = now_isr_ticks;
+            self.saw_valid_bus_frame = false;
+        }
         if self.parser.crc_rejections != prev_crc_rej {
             foc.warning_bits |= WARN_BIT_COMM_ERROR;
         }
@@ -456,6 +479,8 @@ impl Rs485Server {
 
     fn pop_next_matching_from_parser(&mut self) -> Option<[u8; 128]> {
         while let Some(frame) = self.parser.pop_buffered_frame() {
+            // ANY valid CRC-8 `0xF7` frame on the shared bus keeps the promoted baud deadman alive!
+            self.saw_valid_bus_frame = true;
             let dst = frame[1];
             if dst == self.rs485_addr || dst == 0xFE || dst == 0xFF {
                 return Some(frame);
@@ -490,13 +515,15 @@ impl Rs485Server {
             else {
                 break;
             };
-            self.handle_valid_frame(io, hal, foc, cal, &frame_buf[..total_len]);
+            if self.handle_valid_frame(io, hal, foc, cal, &frame_buf[..total_len]) {
+                self.last_valid_bus_frame_ticks = now_isr_ticks;
+            }
             safety_cap += 1;
         }
     }
 
     /// Pure-RAM command execution (`< 1.5 us`, zero UART waiting!): updates controller/server state
-    /// and writes any reply frame into `tx_wire`, returning `(reply_len, enter_dfu_after_tx)`.
+    /// and writes any reply frame into `tx_wire`, returning `(reply_len, enter_dfu, pending_baud)`.
     pub fn prepare_frame_response<IO: ChipIo>(
         &mut self,
         io: &mut IO,
@@ -505,20 +532,20 @@ impl Rs485Server {
         cal: &LoadedCalibration,
         frame: &[u8],
         tx_wire: &mut [u8; 100],
-    ) -> (usize, bool) {
+    ) -> (usize, bool, Option<u8>) {
         if frame.len() < 6 {
-            return (0, false);
+            return (0, false, None);
         }
         let dst = frame[1];
         let is_bcast = dst == 0xFE || dst == 0xFF;
         if !is_bcast && dst != self.rs485_addr {
-            return (0, false);
+            return (0, false, None);
         }
         // Motor protocol requests always carry `frame[3] == 0x00` (`status/prefix`), whereas CFS
         // filament-hub frames carry `frame[3] == 0xFF`. Rejecting `frame[3] != 0x00` prevents any
         // shared-bus CFS broadcast (`0xFF`) from ever touching motor state!
         if frame[3] != 0x00 {
-            return (0, false);
+            return (0, false, None);
         }
         self.rx_frames_ok = self.rx_frames_ok.wrapping_add(1);
         if !is_bcast {
@@ -530,6 +557,7 @@ impl Rs485Server {
         let st = Self::status_byte(foc);
         let mut tx_len = 0usize;
         let mut enter_dfu = false;
+        let mut pending_baud: Option<u8> = None;
 
         match func {
             FUNC_RS485_ADDR => {
@@ -762,6 +790,21 @@ impl Rs485Server {
                 }
             }
 
+            FUNC_SET_BAUD => {
+                if data.len() == 3
+                    && data[0] <= 2
+                    && data[1] == SET_BAUD_MAGIC_0
+                    && data[2] == SET_BAUD_MAGIC_1
+                {
+                    let code = data[0];
+                    if !is_bcast {
+                        let p = [st, FUNC_SET_BAUD, code];
+                        tx_len = encode_frame_no_alloc(self.rs485_addr, &p, tx_wire).unwrap_or(0);
+                    }
+                    pending_baud = Some(code);
+                }
+            }
+
             FUNC_ENTER_BOOTLOADER => {
                 // Must check `data[0] == 0x00` (`mot0_022`/`023` `0x104f6`)! On shared `/dev/ttyS5`,
                 // `k2klippy` broadcasts `0xFF [0x00, 0x0B, 0x01]` for CFS startup, which must be ignored!
@@ -848,9 +891,10 @@ impl Rs485Server {
 
             _ => {}
         }
-        (tx_len, enter_dfu)
+        (tx_len, enter_dfu, pending_baud)
     }
 
+    /// Returns `true` if the RS-485 bus baud rate was switched by this frame.
     pub fn handle_valid_frame<IO: ChipIo>(
         &mut self,
         io: &mut IO,
@@ -858,16 +902,21 @@ impl Rs485Server {
         foc: &mut FocController,
         cal: &LoadedCalibration,
         frame: &[u8],
-    ) {
+    ) -> bool {
         let mut tx_wire = [0u8; 100];
-        let (tx_len, enter_dfu) =
+        let (tx_len, enter_dfu, pending_baud) =
             self.prepare_frame_response(io, hal, foc, cal, frame, &mut tx_wire);
         if tx_len > 0 {
             let _ = hal.transmit_rs485_frame(io, &tx_wire[..tx_len]);
         }
+        if let Some(code) = pending_baud {
+            hal.set_bus_baud(io, code);
+            self.parser.reset();
+        }
         if enter_dfu {
             hal.enter_factory_rs485_bootloader(io);
         }
+        pending_baud.is_some()
     }
 
     fn read_telemetry_channel_le<IO: ChipIo>(
@@ -999,16 +1048,17 @@ impl Rs485Server {
             0xFB => put_i16(hal.shunt_probe_avg_ib_ma, out),
             0xFC => put_i16(hal.shunt_probe_avg_id1_ma, out),
             // Read-only power/clock standby diagnostics (`0xFD`, never writable):
-            // b0=standby_sleep_active, b1=clock_scaled_6mhz, b2=zazen_pwm_parked,
-            // b3=(SWS==HSE), b4=(PLLRDY==0), b5=(USART3_BRR==26), b6=(ADC1/2+SPI1 gated),
-            // b7=(HSION==0 && HPRE==/2), b8..15=clock_scale_entries.min(255)
+            // b0=standby_sleep_active, b1=clock_scaled_hse, b2=zazen_pwm_parked,
+            // b3=(SWS==HSE), b4=(PLLRDY==0), b5=(USART3_BRR==26 || 19), b6=(ADC1/2+SPI1 gated),
+            // b7=(HSION==0 && HPRE==/2) [1 @ 6 MHz/230.4k, 0 @ 12 MHz/625k], b8..15=entries.min(255)
             0xFD => {
                 let cfgr0 = io.read_u32(RCC_BASE + RCC_CFGR0_OFF);
                 let ctlr = io.read_u32(RCC_BASE + RCC_CTLR_OFF);
                 let sws_hse = (cfgr0 & RCC_CFGR0_SWS_MASK) == RCC_CFGR0_SWS_HSE;
                 let pll_off = (ctlr & RCC_CTLR_PLLRDY) == 0;
-                let brr_6m = (io.read_u32(USART3_BASE + USART_BRR_OFF) & 0xFFFF)
-                    == USART3_BRR_230400_AT_6MHZ;
+                let cur_brr = io.read_u32(USART3_BASE + USART_BRR_OFF) & 0xFFFF;
+                let brr_6m =
+                    cur_brr == USART3_BRR_230400_AT_6MHZ || cur_brr == USART3_BRR_625000_AT_12MHZ;
                 let apb2_gated = (io.read_u32(RCC_BASE + RCC_APB2PCENR_OFF)
                     & RCC_APB2_STANDBY_GATE_MASK)
                     == 0;
