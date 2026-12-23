@@ -1,6 +1,8 @@
 [workspace]
 resolver = "2"
 members = [
+  "k2belt-core",
+  "k2belt-fw",
   "k2bin",
   "k2busd",
   "k2cam",
@@ -16,6 +18,8 @@ members = [
   "k2pa",
   "k2prtouch",
   "k2raker",
+  "k2rfid-core",
+  "k2rfid-fw",
   "k2screen",
   "k2vision",
 ]

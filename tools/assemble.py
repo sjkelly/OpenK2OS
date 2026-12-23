@@ -105,6 +105,16 @@ def main() -> int:
         help="Directory containing stamped k2foc-fw .bin and .manifest.json assets",
     )
     ap.add_argument(
+        "--k2belt-fw",
+        default=None,
+        help="Directory containing stamped k2belt-fw .bin and .manifest.json assets",
+    )
+    ap.add_argument(
+        "--k2rfid-fw",
+        default=None,
+        help="Directory containing stamped k2rfid-fw .bin and .manifest.json assets",
+    )
+    ap.add_argument(
         "--skip-k2plus-regen",
         action="store_true",
         help="Do not rerun tools/k2plus/make_k2plus_cfg.py on output config/",
@@ -130,7 +140,12 @@ def main() -> int:
     if args.mainsail:
         copy_tree_clean(Path(args.mainsail).resolve(), out_dir / "mainsail")
 
-    for fw_arg, fw_subdir in ((args.k2mcu_fw, "k2mcu"), (args.k2foc_fw, "k2foc")):
+    for fw_arg, fw_subdir in (
+        (args.k2mcu_fw, "k2mcu"),
+        (args.k2foc_fw, "k2foc"),
+        (args.k2belt_fw, "k2belt"),
+        (args.k2rfid_fw, "k2rfid"),
+    ):
         if fw_arg:
             fw_src = Path(fw_arg).resolve()
             if not fw_src.is_dir():

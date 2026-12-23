@@ -1,0 +1,10 @@
+[package]
+name = "k2belt-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-dependency #![no_std] protocol, CS1237 ADC, and stepper control core for K2 Plus CH32V003 auto belt tensioners (0x21/0x22)"
+
+[lib]
+name = "k2belt_core"
+path = "src/lib.rs"

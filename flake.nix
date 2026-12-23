@@ -34,7 +34,19 @@
       #   k2fast    -> Pure-Rust motion, arc, bed-mesh & lookahead library
       #   k2prtouch -> Pure-Rust PRTouch strain-gauge & LIS2DW library
       k2RustBinCrates = [ "k2busd" "k2cam" "k2gcode" "k2init" "k2klippy" "k2pa" "k2raker" "k2screen" "k2vision" ];
-      k2RustPureLibCrates = [ "k2chelper" "k2fast" "k2prtouch" "k2foc-core" "k2foc-fw" "k2mcu-core" "k2mcu-fw" ];
+      k2RustPureLibCrates = [
+        "k2belt-core"
+        "k2belt-fw"
+        "k2chelper"
+        "k2fast"
+        "k2foc-core"
+        "k2foc-fw"
+        "k2mcu-core"
+        "k2mcu-fw"
+        "k2prtouch"
+        "k2rfid-core"
+        "k2rfid-fw"
+      ];
       k2RustCrates = [ "k2bin" ] ++ k2RustBinCrates ++ k2RustPureLibCrates;
       workspaceVersion = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).workspace.package.version;
 
@@ -60,6 +72,8 @@
               ./tools/k2plus/make_k2plus_cfg.py
               ./tools/motor/k2foc_image.py
               ./tools/mcu/k2mcu_image.py
+              ./tools/belt/k2belt_image.py
+              ./tools/rfid/k2rfid_image.py
               (noBytecode ./config)
             ];
           };
@@ -75,10 +89,12 @@
               "armv7-unknown-linux-musleabihf"
               "riscv32imafc-unknown-none-elf"
               "thumbv7em-none-eabi"
+              "thumbv8m.base-none-eabi"
             ];
+            extensions = [ "rust-src" ];
           };
           rustCovToolchain = rustToolchain.override {
-            extensions = [ "llvm-tools" ];
+            extensions = [ "llvm-tools" "rust-src" ];
           };
           rustPlatform = pkgs.makeRustPlatform {
             cargo = rustToolchain;
@@ -267,6 +283,133 @@
             '';
           };
 
+          # Offline RV32EC (`riscv32e-unknown-none-elf` + `+c`) sysroot (`libcore` +
+          # `libcompiler_builtins`) built from the pinned `rust-src` component for `CH32V003`.
+          rv32ec-sysroot = pkgs.runCommand "k2-rv32ec-sysroot" {
+            nativeBuildInputs = [ helpers.rustToolchain ];
+          } ''
+            set -euo pipefail
+            TC="${helpers.rustToolchain}"
+            HOST_TARGET="${pkgs.stdenv.hostPlatform.rust.rustcTarget}"
+            RUSTSRC="$TC/lib/rustlib/src/rust/library"
+            mkdir -p "$out/lib/rustlib/riscv32e-unknown-none-elf/lib"
+            ln -s "$TC/lib/rustlib/$HOST_TARGET" "$out/lib/rustlib/$HOST_TARGET"
+            for f in "$TC/lib/"*.so*; do
+              ln -s "$f" "$out/lib/$(basename "$f")" 2>/dev/null || true
+            done
+
+            RUSTC_BOOTSTRAP=1 rustc \
+              --crate-name core --edition=2024 "$RUSTSRC/core/src/lib.rs" \
+              --crate-type=rlib --target=riscv32e-unknown-none-elf \
+              -C target-feature=+c -C opt-level=z -C panic=abort -C embed-bitcode=yes \
+              -C metadata=k2beltcore -C extra-filename=-k2beltcore \
+              --cap-lints=allow -Z force-unstable-if-unmarked \
+              -o "$out/lib/rustlib/riscv32e-unknown-none-elf/lib/libcore-k2beltcore.rlib"
+
+            RUSTC_BOOTSTRAP=1 rustc \
+              --crate-name compiler_builtins --edition=2024 \
+              "$RUSTSRC/compiler-builtins/compiler-builtins/src/lib.rs" \
+              --crate-type=rlib --target=riscv32e-unknown-none-elf \
+              -C target-feature=+c -C opt-level=z -C panic=abort -C embed-bitcode=yes \
+              --cfg 'feature="compiler-builtins"' \
+              --cfg 'feature="mem"' \
+              --cfg 'feature="rustc-dep-of-std"' \
+              --extern core="$out/lib/rustlib/riscv32e-unknown-none-elf/lib/libcore-k2beltcore.rlib" \
+              -C metadata=k2beltcb -C extra-filename=-k2beltcb \
+              --cap-lints=allow -Z force-unstable-if-unmarked \
+              -o "$out/lib/rustlib/riscv32e-unknown-none-elf/lib/libcompiler_builtins-k2beltcb.rlib"
+          '';
+
+          # Zero-dependency #![no_std] pure-Rust RV32EC (WCH CH32V003 QingKe V2A)
+          # auto belt tensioner firmware (`0x21` X / `0x22` Y, strictly <= 7,168 B).
+          k2belt-fw = helpers.rustPlatform.buildRustPackage {
+            pname = "k2belt-fw";
+            version = workspaceVersion;
+            src = helpers.mkRustWorkspaceSrc false;
+            cargoLock.lockFile = ./Cargo.lock;
+            auditable = false;
+
+            nativeBuildInputs = [
+              pkgs.llvmPackages.bintools
+              pkgs.binutils
+              pkgs.python3
+            ];
+
+            dontUseCmakeConfigure = true;
+            dontStrip = true;
+            dontPatchELF = true;
+            doCheck = false;
+
+            buildPhase = ''
+              runHook preBuild
+              export HOME="$TMPDIR"
+              CARGO_TARGET_RISCV32E_UNKNOWN_NONE_ELF_RUSTFLAGS="--sysroot=${rv32ec-sysroot} -C target-feature=+c -C opt-level=z" \
+                cargo build --release --offline -p k2belt-fw --target riscv32e-unknown-none-elf
+              runHook postBuild
+            '';
+
+            installPhase = ''
+              runHook preInstall
+              mkdir -p "$out/share/k2belt"
+              elf_src="target/riscv32e-unknown-none-elf/release/k2belt_ch32v003"
+              elf_dst="$out/share/k2belt/k2belt_ch32v003.elf"
+              raw_bin="$TMPDIR/k2belt_ch32v003.raw.bin"
+              stamped_bin="$out/share/k2belt/k2belt-ch32v003.bin"
+
+              install -Dm644 "$elf_src" "$elf_dst"
+              llvm-objcopy -O binary "$elf_src" "$raw_bin"
+              python3 ${./tools/belt/k2belt_image.py} stamp "$raw_bin" "$stamped_bin" --tag k2b0_023_001
+              python3 ${./nix/verify-ch32v003-fw.py} "$elf_dst" "$stamped_bin" k2b0_023_001
+              python3 ${./tools/belt/k2belt_image.py} inspect "$stamped_bin" --require-stamped --json > "$out/share/k2belt/k2belt-ch32v003.manifest.json"
+              runHook postInstall
+            '';
+          };
+
+          # Zero-dependency #![no_std] pure-Rust ARM Cortex-M23 (GigaDevice GD32E230)
+          # side-spool RFID reader firmware (`0x11`, FM175XX I2C + AES-128-ECB).
+          k2rfid-fw = helpers.rustPlatform.buildRustPackage {
+            pname = "k2rfid-fw";
+            version = workspaceVersion;
+            src = helpers.mkRustWorkspaceSrc false;
+            cargoLock.lockFile = ./Cargo.lock;
+            auditable = false;
+
+            nativeBuildInputs = [
+              pkgs.llvmPackages.bintools
+              pkgs.binutils
+              pkgs.python3
+            ];
+
+            dontUseCmakeConfigure = true;
+            dontStrip = true;
+            dontPatchELF = true;
+            doCheck = false;
+
+            buildPhase = ''
+              runHook preBuild
+              export HOME="$TMPDIR"
+              CARGO_TARGET_THUMBV8M_BASE_NONE_EABI_RUSTFLAGS="-C target-cpu=cortex-m23 -C opt-level=z" \
+                cargo build --release --offline -p k2rfid-fw --target thumbv8m.base-none-eabi
+              runHook postBuild
+            '';
+
+            installPhase = ''
+              runHook preInstall
+              mkdir -p "$out/share/k2rfid"
+              elf_src="target/thumbv8m.base-none-eabi/release/k2rfid_gd32e230"
+              elf_dst="$out/share/k2rfid/k2rfid_gd32e230.elf"
+              raw_bin="$TMPDIR/k2rfid_gd32e230.raw.bin"
+              stamped_bin="$out/share/k2rfid/k2rfid-gd32e230.bin"
+
+              install -Dm644 "$elf_src" "$elf_dst"
+              llvm-objcopy -O binary "$elf_src" "$raw_bin"
+              python3 ${./tools/rfid/k2rfid_image.py} stamp "$raw_bin" "$stamped_bin" --tag k2r0_010_001
+              python3 ${./nix/verify-gd32e230-fw.py} "$elf_dst" "$stamped_bin" k2r0_010_001
+              python3 ${./tools/rfid/k2rfid_image.py} inspect "$stamped_bin" --require-stamped --json > "$out/share/k2rfid/k2rfid-gd32e230.manifest.json"
+              runHook postInstall
+            '';
+          };
+
           # Build Hark K2 edition of Mainsail from pinned git submodule source.
           mainsail = pkgs.buildNpmPackage {
             pname = "mainsail-hark";
@@ -328,7 +471,9 @@
                 --bins-dir "${k2-bins}/bin" \
                 --mainsail "${mainsail}" \
                 --k2mcu-fw "${k2mcu-fw}/share/k2mcu" \
-                --k2foc-fw "${k2foc-fw}/share/k2foc"
+                --k2foc-fw "${k2foc-fw}/share/k2foc" \
+                --k2belt-fw "${k2belt-fw}/share/k2belt" \
+                --k2rfid-fw "${k2rfid-fw}/share/k2rfid"
 
               for f in \
                 k2bin/k2bin \
@@ -362,7 +507,11 @@
                 firmware/k2foc/k2foc-023-axis.bin \
                 firmware/k2foc/k2foc-023-axis.manifest.json \
                 firmware/k2foc/k2foc-022-extruder.bin \
-                firmware/k2foc/k2foc-022-extruder.manifest.json; do
+                firmware/k2foc/k2foc-022-extruder.manifest.json \
+                firmware/k2belt/k2belt-ch32v003.bin \
+                firmware/k2belt/k2belt-ch32v003.manifest.json \
+                firmware/k2rfid/k2rfid-gd32e230.bin \
+                firmware/k2rfid/k2rfid-gd32e230.manifest.json; do
                 if [ ! -f "$out/$fw" ]; then
                   echo "FAIL: bundle/$fw missing from firmware payload" >&2
                   exit 1
@@ -404,6 +553,8 @@
             k2-bins
             k2foc-fw
             k2mcu-fw
+            k2belt-fw
+            k2rfid-fw
             mainsail
             bundle
             kernel-k2plus
@@ -428,6 +579,8 @@
             cargoLock.lockFile = ./Cargo.lock;
             K2FOC_FW_DIR = "${self.packages.${pkgs.stdenv.hostPlatform.system}.k2foc-fw}/share/k2foc";
             K2MCU_FW_DIR = "${self.packages.${pkgs.stdenv.hostPlatform.system}.k2mcu-fw}/share/k2mcu";
+            K2BELT_FW_DIR = "${self.packages.${pkgs.stdenv.hostPlatform.system}.k2belt-fw}/share/k2belt";
+            K2RFID_FW_DIR = "${self.packages.${pkgs.stdenv.hostPlatform.system}.k2rfid-fw}/share/k2rfid";
 
             doCheck = false;
 
@@ -461,6 +614,8 @@
           inherit rust-tests;
           k2foc-fw = self.packages.${pkgs.stdenv.hostPlatform.system}.k2foc-fw;
           k2mcu-fw = self.packages.${pkgs.stdenv.hostPlatform.system}.k2mcu-fw;
+          k2belt-fw = self.packages.${pkgs.stdenv.hostPlatform.system}.k2belt-fw;
+          k2rfid-fw = self.packages.${pkgs.stdenv.hostPlatform.system}.k2rfid-fw;
 
           # Host Python test suite assembled directly without forcing ARMv7
           # cross-compilation (k2-bins) or Node.js Mainsail builds.
@@ -477,6 +632,8 @@
               --bins-dir "${rust-tests}/bin" \
               --k2mcu-fw "${self.packages.${pkgs.stdenv.hostPlatform.system}.k2mcu-fw}/share/k2mcu" \
               --k2foc-fw "${self.packages.${pkgs.stdenv.hostPlatform.system}.k2foc-fw}/share/k2foc" \
+              --k2belt-fw "${self.packages.${pkgs.stdenv.hostPlatform.system}.k2belt-fw}/share/k2belt" \
+              --k2rfid-fw "${self.packages.${pkgs.stdenv.hostPlatform.system}.k2rfid-fw}/share/k2rfid" \
               --skip-k2plus-regen
 
             cp -r ${helpers.cleanTree ./tests} "$TMPDIR/tree/tests"

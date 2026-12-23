@@ -14,7 +14,7 @@ Despite sharing an STM32-style `0x4000_0000` peripheral bus layout, the K2 serie
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | **NEMA17 Axis Servos (`X`, `Y`, `Z`, `Z1`)** | `mot*_021_C30` / `mot*_023_C30` | **WCH `CH32V303CBT6`** (48-pin) | **QingKe V4F** 32-bit RISC-V (`RV32IMACFXW`, hardware `float32` FPU) | `12.0 MHz` HSE × `12` PLL = **`144.0 MHz`** | `128 KiB` zero-wait Flash (`256 KiB` physical) / **`20 KiB` zero-wait SRAM (`0x2000_0000..0x2000_5000`, `sp = 0x20005000`)** | 2-phase 50-pole-pair FOC (`50 mΩ` shunts, `4.0 A` cont / `5.5 A` FWC) |
 | **Extruder Pancake Servo (`E`)** | `mot*_022_C30` | **WCH `CH32V303CBT6`** (48-pin) | **QingKe V4F** 32-bit RISC-V (`RV32IMACFXW`, hardware `float32` FPU) | `12.0 MHz` HSE × `12` PLL = **`144.0 MHz`** | `128 KiB` zero-wait Flash (`256 KiB` physical) / **`20 KiB` zero-wait SRAM (`0x2000_0000..0x2000_5000`, `sp = 0x20005000`)** | 2-phase 50-pole-pair FOC (**`20 mΩ` shunts**, `2.5 A` cont, `FWC` off) |
-| **Auto Belt Tensioners (`0x21`, `0x22`)** | `bet0_023_C03` | **WCH `CH32V003`** | **QingKe V2A** 32-bit RISC-V (`RV32EC`) | `48 MHz` HSI | `16 KiB` Flash / `2 KiB` SRAM | Strain-gauge belt tensioner (`140 N`) |
+| **Auto Belt Tensioners (`0x21`, `0x22`)** | `bet0_023_C03` | **WCH `CH32V003`** | **QingKe V2A** 32-bit RISC-V (`RV32EC`) | `24 MHz` HSE × `2` PLL = **`48 MHz`** | `16 KiB` Flash / `2 KiB` SRAM | Strain-gauge belt tensioner (`140 N`, see [BELT-TENSIONER-HARDWARE.md](BELT-TENSIONER-HARDWARE.md)) |
 | **Mainboard & Toolhead MCUs** | `mcu0_*_G32` / `noz0_*_G30` | **GigaDevice `GD32F303`** | ARM **Cortex-M4F** | `120 MHz` | `256–512 KiB` Flash / `48–64 KiB` SRAM | Klipper step generation, heaters, HX711, `transparent_send` |
 
 ### Key QingKe V4F Silicon & Startup Details

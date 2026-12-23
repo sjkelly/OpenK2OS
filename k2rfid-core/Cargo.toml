@@ -1,0 +1,10 @@
+[package]
+name = "k2rfid-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-dependency #![no_std] FM175XX ISO14443A/Mifare, AES-128, and RS-485 protocol core for K2 Plus GD32E230 side-spool RFID reader (0x11)"
+
+[lib]
+name = "k2rfid_core"
+path = "src/lib.rs"

@@ -11,4 +11,6 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 [dev-dependencies]
+k2belt-core = { path = "../k2belt-core" }
 k2mcu-core = { path = "../k2mcu-core" }
+k2rfid-core = { path = "../k2rfid-core" }

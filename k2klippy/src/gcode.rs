@@ -48,7 +48,8 @@ use crate::k2_drivers::{
     upsert_ini_overrides_text, BeltAxis, BeltTensionBusBackend, ExtrusionHealthAction,
     ExtrusionHealthConfig, ExtrusionHealthDecision, ExtrusionHealthMonitor,
     FocCandidateEvaluation, FocServoAutotuneMonitor, FocServoAutotuneReport, K2BeltTensionConfig,
-    K2BeltTensionDriver, K2MeshGuardConfig, K2NozzleCamConfig, K2NozzleCamDriver, K2ZAlignConfig,
+    K2BeltTensionDriver, K2MeshGuardConfig, K2NozzleCamConfig, K2NozzleCamDriver,
+    K2SideRfidDriver, K2ZAlignConfig,
     K2ZAlignDriver, Lis2dwBackend, Lis2dwK2Driver, Lis2dwRawBlock, Lis2dwStatusReply,
     MechanicalHealthConfig, MechanicalHealthMonitor, PaPressureLogDriver, PrintTelemetryContext,
     PrtouchAck, PrtouchBackend, PrtouchConfig, PrtouchDriver, PrtouchPresPacket, PrtouchStepPacket,
@@ -3087,6 +3088,9 @@ impl GCodeHost {
             if hw.belt_tension.is_some() {
                 objs.push("k2_belt_tension".to_string());
             }
+            if hw.side_rfid.is_some() {
+                objs.push("k2_side_rfid".to_string());
+            }
             objs.push("extrusion_health".to_string());
             objs.push("mechanical_health".to_string());
             objs.push("foc_autotune".to_string());
@@ -4935,6 +4939,7 @@ struct HardwareRuntime {
     slot_optical_cal_mono: FxHashMap<String, (f64, f64, f64, String)>,
     swap_tracking_arm_at_mono: f64,
     belt_tension: Option<K2BeltTensionDriver>,
+    side_rfid: Option<K2SideRfidDriver>,
     extrusion_health: ExtrusionHealthMonitor,
     mech_health: MechanicalHealthMonitor,
     foc_autotune: FocServoAutotuneMonitor,
@@ -7343,6 +7348,14 @@ impl GCodeHost {
             None
         };
 
+        let side_rfid = if self.config.has_section("k2_side_rfid")
+            || self.config.has_section("k2_motor_bus")
+        {
+            Some(K2SideRfidDriver::new(K2SideRfidDriver::ADDR_DEFAULT))
+        } else {
+            None
+        };
+
         // 6. `K2CfsHarkSuite` + `[k2_motor_bus]` MCU wake-pins & `nozzle_mcu` `transparent_send` OIDs.
         let has_k2_suite = self.config.has_section("k2_motor_bus")
             || self.config.has_section("k2_cfs")
@@ -7662,6 +7675,7 @@ impl GCodeHost {
             slot_optical_cal_mono: FxHashMap::default(),
             swap_tracking_arm_at_mono: monotonic_sec() + 1.0,
             belt_tension,
+            side_rfid,
             extrusion_health,
             mech_health,
             foc_autotune,
@@ -8940,6 +8954,7 @@ impl GCodeHost {
             "pa_pressure_log" => Some(json!({ "last_result": hw.pa_log.last_result })),
             "k2_nozzle_cam" => Some(hw.nozzle_cam.as_ref()?.get_status()),
             "k2_belt_tension" => Some(hw.belt_tension.as_ref()?.get_status()),
+            "k2_side_rfid" => Some(hw.side_rfid.as_ref()?.get_status()),
             "extrusion_health" => Some(hw.extrusion_health.get_status()),
             "mechanical_health" => Some(hw.mech_health.get_status()),
             "foc_autotune" => Some(hw.foc_autotune.get_status()),
@@ -13091,6 +13106,23 @@ impl GCodeHost {
                 };
                 if let Some(ref mut hw) = self.hw {
                     hw.belt_tension = Some(bt);
+                }
+                let msg = res.map_err(GCodeError::new)?;
+                self.respond_info(&msg);
+                Ok(())
+            }
+            "SIDE_RFID_STATUS" | "SIDE_RFID_READ" => {
+                let read_tag = cmd == "SIDE_RFID_READ";
+                let Some(mut rfid) = self.hw.as_mut().and_then(|hw| hw.side_rfid.take()) else {
+                    return Err(GCodeError::new("[k2_side_rfid] / [k2_motor_bus] is not configured"));
+                };
+                let res = {
+                    let mut backend = LiveBeltTensionBackend { host: self };
+                    rfid.read_status(&mut backend, read_tag)
+                        .map(|st| rfid.describe(&st))
+                };
+                if let Some(ref mut hw) = self.hw {
+                    hw.side_rfid = Some(rfid);
                 }
                 let msg = res.map_err(GCodeError::new)?;
                 self.respond_info(&msg);

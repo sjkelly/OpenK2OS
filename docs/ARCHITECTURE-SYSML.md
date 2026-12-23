@@ -2,7 +2,7 @@
 
 > **Authoritative Textual Model (SSOT):** [`docs/sysml/k2_openklipper.sysml`](sysml/k2_openklipper.sysml) *(OMG SysML v2 Textual Notation)*
 >
-> **Scope:** Full-stack cyber-physical systems architecture for the Creality K2 series (**K2 Plus `F008`**, **K2 `F021`**, **K2 Pro `F012`**) — spanning mainline Linux `6.18.64`, `k2os`, the 17-crate pure-Rust workspace (`~205 kLOC`), dual `GD32F303` step-generation MCUs (`k2mcu-fw`), five `CH32V303` closed-loop FOC servos (`k2foc-fw`), and four onboard physical sensing modalities.
+> **Scope:** Full-stack cyber-physical systems architecture for the Creality K2 series (**K2 Plus `F008`**, **K2 `F021`**, **K2 Pro `F012`**) — spanning mainline Linux `6.18.64`, `k2os`, the 21-crate pure-Rust workspace (`~208 kLOC`), dual `GD32F303` step-generation MCUs (`k2mcu-fw`), five `CH32V303` closed-loop FOC servos (`k2foc-fw`), dual `CH32V003` auto belt tensioners (`k2belt-core` / `k2belt-fw`), the `GD32E230` side-spool RFID reader (`k2rfid-core` / `k2rfid-fw`), and four onboard physical sensing modalities.
 
 ---
 
@@ -34,7 +34,7 @@ K2-OpenKlipper has already crossed the threshold where individual-component hack
 
 K2-OpenKlipper already possesses an extraordinarily rare vertically integrated foundation:
 
-- **100% Open-Source Across All 7 Core Printer MCUs + Linux `6.18.64`:** Mainline Linux `6.18.64-k2plus` (`irqaffinity=0 rcu_nocbs=1`) + `~13.2 MiB` Zero-Python SquashFS `k2os` + unified single-inode `k2bin`/`k2host` (`CPU1` `SCHED_FIFO 50/80` + `mlockall` at **`2–8%` utilization**, **`~399 MiB` / `82.5%` free RAM**, `0` idle eMMC writes/s) + pure-Rust `#![no_std]` `k2mcu-fw` on both `GD32F303` step-gen MCUs (`mcu` & `nozzle_mcu`) + pure-Rust `#![no_std]` `k2foc-fw` on all 5 `CH32V303` RISC-V FOC servos (`X`, `Y`, `Z`, `Z1`, `E`).
+- **100% Open-Source Across All 10 Printer MCUs + Linux `6.18.64`:** Mainline Linux `6.18.64-k2plus` (`irqaffinity=0 rcu_nocbs=1`) + `~13.2 MiB` Zero-Python SquashFS `k2os` + unified single-inode `k2bin`/`k2host` (`CPU1` `SCHED_FIFO 50/80` + `mlockall` at **`2–8%` utilization**, **`~399 MiB` / `82.5%` free RAM**, `0` idle eMMC writes/s) + pure-Rust `#![no_std]` `k2mcu-fw` on both `GD32F303` step-gen MCUs (`mcu` & `nozzle_mcu`) + pure-Rust `#![no_std]` `k2foc-fw` on all 5 `CH32V303` RISC-V FOC servos (`X`, `Y`, `Z`, `Z1`, `E`) + pure-Rust `#![no_std]` `k2belt-fw` (`k2belt-core`) on both `CH32V003` auto belt tensioners (`0x21`/`0x22`) + pure-Rust `#![no_std]` `k2rfid-fw` (`k2rfid-core`) on the `GD32E230` side-spool RFID reader (`0x11`).
 - **Four Physical Sensor Modalities Unified In-Process (Zero Subprocess/CFFI Overhead):**
   1. **5× `15-bit` `MT6826S` Magnetic Shaft Encoders** (`1.2207 µm` XY resolution) + simultaneous dual-ADC shunt currents (`0.806 mA/LSB` on `023`, `2.014 mA/LSB` on `022`) + `LESO` $z_3$ disturbance observers.
   2. **`1280 Hz` / `800 Hz` Chipsea `CS1237` 24-Bit Nozzle Load Cell** (`PA15 → PC7` hardware stop, `SMART_PRIME_CAL` rheology, `ExtrusionHealthMonitor` `R² = 0.950` force fit).
@@ -304,6 +304,10 @@ All 17 workspace crates in [`Cargo.toml`](../Cargo.toml) (`~205 kLOC`) map stric
 | **`k2foc-fw`** | `rv32imafc` ELF | 5× `CH32V303CBT6` | 8,428 | **99.3%** | Bare-metal FOC firmware (`<= 35 µs` `PB5` cutoff, `256 B` DMA, RO cal, `0x17` trace, `12 MHz HSE` standby, `45 s` deadman) |
 | **`k2mcu-core`** | `#![no_std]` lib | Host + SIL + `GD32F303` | 8,151 | **95.0%** | Shared Klipper MCU protocol, `DWT` timer wheel, stepper, hard-shutdown ADC, `CS1237` `prtouch`, `z_align`, `transparent_send` |
 | **`k2mcu-fw`** | `thumbv7em` ELF | `mcu` & `nozzle_mcu` | 1,172 | *(emu)* | Bare-metal `GD32F303` firmware (`k2mc_001_000` XMODEM & `k2nz_001_000` BUYPASS, `<= 96 KiB` zero-wait Bank 0; verified via `gd32f303_emu_dfu`) |
+| **`k2belt-core`** | `#![no_std]` lib | Host + SIL + `CH32V003` | 565 | *(unit)* | Shared `CH32V003` belt tensioner protocol, bounded `0xF7` parser (immune to `>32 B` bursts), `CS1237` decoder, integer stepper math |
+| **`k2belt-fw`** | `rv32ec` ELF | 2× `CH32V003` (`0x21`/`0x22`) | 630 | *(emu)* | Bare-metal `CH32V003` firmware (`k2b0_023_001`, `3,628 B` / `<= 7,168 B` protecting `0x0800_3C00` cal, `IWDG`, warm `0x0B`; verified via `ch32v003_emu_dfu`) |
+| **`k2rfid-core`** | `#![no_std]` lib | Host + SIL + `GD32E230` | 1,160 | *(unit)* | Shared `FM175XX` ISO14443A/Mifare/NTAG driver, NIST-verified `AES-128-ECB`, 40 B Creality spool decoder, tap-and-latch FSM |
+| **`k2rfid-fw`** | `thumbv8m.base` ELF | `GD32E230` (`0x11`) | 570 | *(emu)* | Bare-metal `GD32E230` Cortex-M23 firmware (`k2r0_010_001`, `8,716 B`, bit-banged I2C, `PA6` notify, `FWDGT`, `0x0F` diag; verified via `gd32e230_emu_dfu`) |
 
 ---
 
@@ -480,4 +484,5 @@ Auditing the live codebase and shipped configs against all 22 requirements in [`
 
 - **`k2mcu-fw` (`REQ-SAFE-001`):** Enforces real `ShutdownReason::AdcOutOfRange` (never Creality `fakeshutdown`), deterministic `INITIAL_PINS` (including `PB6 = LOW` part-fan gate) before `IWDG`/`USART2`, and structurally rejects `config_transparent` on `mcu` to protect `PB10`/`PB11`.
 - **`k2foc-fw` (`REQ-SAFE-002`):** Enforces `<= 35 µs` `PB5 ~EN` ISR cutoff, blocks `0x07`, `0x5E`, `0x6E`, `0xCC`, and calibration IDs (`0x09`/`0x0A`/`0x19`), gates enable on startup shunt/resistance probe (`50 mΩ` vs. `20 mΩ`), and arms the `45 s` comms-deadman auto-DFU fallback.
-- **`k2busd` (`REQ-RT-003`):** Enforces `<= 96 B` motor TX frames, blocks `0x07`/`0x5E`/`0x6E`/`0xCC`/`0x09`/`0x0A`/`0x19`, enforces the `6 ms` settle after `>= 100 B` replies, and enforces the `8 ms` turnaround gap for `0x21`/`0x22` belt tensioners.
+- **`k2busd` (`REQ-RT-003`):** Enforces `<= 96 B` motor TX frames, blocks `0x07`/`0x5E`/`0x6E`/`0xCC`/`0x09`/`0x0A`/`0x19`, enforces the `6 ms` settle after `>= 100 B` replies, enforces the `8 ms` turnaround gap for `0x21`/`0x22` belt tensioners, and guards `k2belt-fw` (`<= 7,168 B` below `0x0800_3C00`) and `k2rfid-fw` (`<= 48 KiB`) DFU flows (`0xFC`/`0xFB`/`0xF0`).
+- **`k2belt-fw` (`k2belt-core`) & `k2rfid-fw` (`k2rfid-core`):** Enforce the `7,168 B` Flash wall protecting `0x0800_3C00` factory belt calibration, strict 16-register `RV32EC` ISA (`nix/verify-ch32v003-fw.py`), bounded streaming RS-485 framing immune to `>32 B` bus bursts, hardware watchdogs (`IWDG` / `FWDGT`), warm `0x0B` DFU re-entry, and read-only FMC on `GD32E230` (`nix/verify-gd32e230-fw.py`).

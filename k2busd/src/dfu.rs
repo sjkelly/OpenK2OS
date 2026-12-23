@@ -19,7 +19,11 @@ use crate::serial::{PollRead, SerialPort};
 pub const DFU_HEAD_ACK: u8 = 0x75;
 pub const DFU_END_ACK: u8 = 0x20;
 pub const DFU_ADDR_BOOT_DEFAULT: u8 = 0xFD;
+pub const DFU_ADDR_BOOT_BELT: u8 = 0xFC;
+pub const DFU_ADDR_BOOT_RFID: u8 = 0xFB;
 pub const DFU_ADDR_ASSIGNED_DEFAULT: u8 = 0x85;
+pub const DFU_ADDR_ASSIGNED_BELT_BASE: u8 = 0x23;
+pub const DFU_ADDR_ASSIGNED_RFID_DEFAULT: u8 = 0x11;
 pub const DFU_FUNC_BOOT_GET_UID: u8 = 0xA1;
 pub const DFU_FUNC_BOOT_ASSIGN_ADDR: u8 = 0xA0;
 pub const DFU_FUNC_BOOT_IAP: u8 = 0xF0;
@@ -30,6 +34,17 @@ pub const APP_ICODE_BASE: u32 = 0x0000_3000;
 pub const APP_FLASH_BASE: u32 = 0x0800_3000;
 pub const MAX_APP_BYTES: usize = 120 * 1024;
 pub const MIN_IMAGE_BYTES: usize = 0x220;
+
+pub const BELT_ICODE_BASE: u32 = 0x0000_2000;
+pub const BELT_FLASH_BASE: u32 = 0x0800_2000;
+pub const BELT_CAL_FLASH_ADDR: u32 = 0x0800_3C00;
+/// HARD WALL protecting factory strain-gauge calibration page at `0x0800_3C00` (`7,168 B`).
+pub const BELT_MAX_APP_BYTES: usize = (BELT_CAL_FLASH_ADDR - BELT_FLASH_BASE) as usize;
+
+pub const RFID_FLASH_BASE: u32 = 0x0800_3000;
+pub const RFID_MAX_APP_BYTES: usize = 48 * 1024;
+pub const RFID_SRAM_BASE: u32 = 0x2000_0000;
+pub const RFID_MAX_MSP: u32 = 0x2000_2000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -1716,10 +1731,970 @@ fn parse_u64_flag(args: &[String], i: &mut usize, flag: &str) -> Result<u64, Str
     s.parse::<u64>().map_err(|_| format!("invalid {flag} {s:?}"))
 }
 
+// ============================================================================
+// CH32V003 Auto Belt Tensioner (`bet0_023_C03`, `0xFC`/`0xF0`, 64 B sector, <= 7,168 B)
+// & GD32E230 Side-Spool RFID Reader (`rfd0_010_G21`, `0xFB`/`0xF0`, 128 B sector, <= 48 KiB)
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BeltImageInfo {
+    pub size_bytes: usize,
+    pub guard_bytes_to_cal_0x08003c00: usize,
+    pub version_tag: String,
+    pub stored_crc16: u16,
+    pub embedded_len: u32,
+    pub vector_base_hex: String,
+    pub is_stock_rollback: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BeltProbeResult {
+    pub dfu_addr: u8,
+    pub chip_uid_hex: String,
+    pub boot_version_ascii: String,
+    pub boot_version_hex: String,
+    pub sector_size_bytes: u32,
+    pub exited_to_app: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct BeltFlashOpts {
+    /// Optional runtime address (`0x21`, `0x22`, or `0xFF`) to send `0x0B 0x00` before `0xFC` discovery.
+    pub enter_boot_addr: Option<u8>,
+    /// Optional 24-hex-char UID filter; when `None`, flashes all discovered belt tensioners in `0xFC`.
+    pub target_uid: Option<String>,
+    pub dfu_addr_base: u8,
+    /// `0` = auto-size from bootloader `0xF0 0x03` (`64 B` on `bet0_023_C03`).
+    pub chunk_size: usize,
+    pub allow_stock_rollback: bool,
+    pub verify_wake: bool,
+    pub dry_run: bool,
+}
+
+impl Default for BeltFlashOpts {
+    fn default() -> Self {
+        Self {
+            enter_boot_addr: None,
+            target_uid: None,
+            dfu_addr_base: DFU_ADDR_ASSIGNED_BELT_BASE,
+            chunk_size: 0,
+            allow_stock_rollback: false,
+            verify_wake: false,
+            dry_run: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BeltUnitFlashOutcome {
+    pub chip_uid_hex: String,
+    pub dfu_addr: u8,
+    pub boot_version_ascii: String,
+    pub sector_size_bytes: u32,
+    pub bytes_written: usize,
+    pub chunks_sent: usize,
+    pub app_started: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BeltFlashReport {
+    pub ok: bool,
+    pub dry_run: bool,
+    pub image: BeltImageInfo,
+    pub units: Vec<BeltUnitFlashOutcome>,
+    pub verified_addrs: Vec<String>,
+    pub detail: String,
+}
+
+/// Strictly validate a `CH32V003` (`bet0_023_C03`) firmware image, enforcing the `7,168 B`
+/// (`0x1C00`) hard wall protecting factory strain-gauge calibration at `0x0800_3C00`.
+pub fn inspect_belt_image(
+    data: &[u8],
+    allow_stock_rollback: bool,
+) -> Result<BeltImageInfo, String> {
+    if !(MIN_IMAGE_BYTES..=BELT_MAX_APP_BYTES).contains(&data.len()) {
+        return Err(format!(
+            "belt image size {} B violates hard wall [{}..={}] B protecting 0x0800_3C00",
+            data.len(),
+            MIN_IMAGE_BYTES,
+            BELT_MAX_APP_BYTES
+        ));
+    }
+    let w0 = read_u32_le(data, 0x000);
+    if (w0 & 0x7F) != 0x6F {
+        return Err(format!("+0x000 is not a RISC-V JAL opcode (got 0x{w0:08x})"));
+    }
+    let mut vector_base: Option<u32> = None;
+    for &idx in &[2usize, 3, 32, 38] {
+        let v = read_u32_le(data, idx * 4);
+        let in_icode = v > BELT_ICODE_BASE && v < BELT_ICODE_BASE + (data.len() as u32);
+        let in_flash = v > BELT_FLASH_BASE && v < BELT_FLASH_BASE + (data.len() as u32);
+        if !in_icode && !in_flash {
+            return Err(format!(
+                "CH32V003 Mode-3 vector[{idx}] = 0x{v:08x} outside app range"
+            ));
+        }
+        let base = if in_icode {
+            BELT_ICODE_BASE
+        } else {
+            BELT_FLASH_BASE
+        };
+        if let Some(prev) = vector_base {
+            if prev != base {
+                return Err(format!(
+                    "CH32V003 vector[{idx}] switches base 0x{prev:08x} -> 0x{base:08x}"
+                ));
+            }
+        } else {
+            vector_base = Some(base);
+        }
+    }
+
+    let raw_tag = &data[0x200..0x20C];
+    let trimmed_len = raw_tag.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
+    if trimmed_len < 4
+        || !raw_tag[..trimmed_len]
+            .iter()
+            .all(|&b| b.is_ascii_graphic() || b == b' ')
+    {
+        return Err("+0x200..+0x20C belt version tag is empty or non-ASCII".to_string());
+    }
+    let version_tag = String::from_utf8_lossy(&raw_tag[..trimmed_len]).into_owned();
+    let stored_crc16 = read_u16_le(data, 0x20C);
+    let embedded_len = read_u32_le(data, 0x20E);
+    if data[0x212..0x220].iter().any(|&b| b != 0) {
+        return Err("+0x212..+0x220 reserved header tail is non-zero".to_string());
+    }
+    if embedded_len as usize != data.len() {
+        return Err(format!(
+            "belt image header len {embedded_len} != actual {} B",
+            data.len()
+        ));
+    }
+    let mut crc_buf = Vec::with_capacity(data.len());
+    crc_buf.extend_from_slice(&data[..0x20C]);
+    crc_buf.extend_from_slice(&[0u8; 6]);
+    crc_buf.extend_from_slice(&data[0x212..]);
+    let computed_crc16 = crc16_buypass(&crc_buf);
+    if stored_crc16 != computed_crc16 {
+        return Err(format!(
+            "belt +0x20C CRC-16/BUYPASS mismatch: stored 0x{stored_crc16:04x} != computed 0x{computed_crc16:04x}"
+        ));
+    }
+
+    let is_k2belt = version_tag.starts_with("k2b0");
+    let is_stock_bet0 = version_tag.starts_with("bet0");
+    if !is_k2belt {
+        if !(is_stock_bet0 && allow_stock_rollback) {
+            return Err(format!(
+                "refusing belt image tag {version_tag:?} (expected 'k2b0_*', or 'bet0_*' with --allow-stock-rollback)"
+            ));
+        }
+    }
+
+    Ok(BeltImageInfo {
+        size_bytes: data.len(),
+        guard_bytes_to_cal_0x08003c00: BELT_MAX_APP_BYTES - data.len(),
+        version_tag,
+        stored_crc16,
+        embedded_len,
+        vector_base_hex: format!("0x{:08x}", vector_base.unwrap_or(BELT_ICODE_BASE)),
+        is_stock_rollback: !is_k2belt,
+    })
+}
+
+pub fn start_app_belt_c03<P: DfuPort>(port: &mut P, dfu_addr: u8) -> Result<(), String> {
+    let start_rep = xfer_rs485_023(
+        port,
+        dfu_addr,
+        &[0x00, DFU_FUNC_BOOT_IAP, 0x02],
+        Some(DFU_FUNC_BOOT_IAP),
+        1000,
+    )?;
+    check_023_iap_ack(&start_rep, false, "belt_start_app")
+}
+
+/// Discover 1 or 2 `bet0_023_C03` belt tensioners in `0xFC` bootloader mode, assign temporary
+/// DFU addresses (`dfu_addr_base + idx`), query version + sector size (`0xF0` -> `64 B`), and
+/// optionally exit them cleanly back to app mode (`0xF0 0x02`).
+pub fn probe_belt_c03_ex<P: DfuPort>(
+    port: &mut P,
+    enter_boot_addr: Option<u8>,
+    dfu_addr_base: u8,
+    exit_to_app: bool,
+) -> Result<Vec<BeltProbeResult>, String> {
+    if !(0x21..=0x2F).contains(&dfu_addr_base) {
+        return Err(format!(
+            "invalid belt dfu_addr_base 0x{dfu_addr_base:02x} (expected 0x21..=0x2F)"
+        ));
+    }
+    if let Some(addr) = enter_boot_addr {
+        if addr != 0x21 && addr != 0x22 && addr != 0xFF {
+            return Err(format!(
+                "invalid belt runtime addr 0x{addr:02x} for 0x0B entry (expected 0x21, 0x22, or 0xFF)"
+            ));
+        }
+        let _ = xfer_rs485_023(
+            port,
+            addr,
+            &[0x00, DFU_FUNC_RUNTIME_ENTER_BOOT, 0x00],
+            Some(DFU_FUNC_RUNTIME_ENTER_BOOT),
+            80,
+        );
+        port.sleep_ms(180);
+    }
+
+    let mut found: Vec<BeltProbeResult> = Vec::new();
+    let max_units = if matches!(enter_boot_addr, Some(0x21 | 0x22)) {
+        1usize
+    } else {
+        2usize
+    };
+
+    for slot in 0..max_units {
+        let attempts = if slot == 0 { 4 } else { 2 };
+        let mut uid_opt: Option<[u8; 12]> = None;
+        let mut last_err = String::new();
+        for attempt in 0..attempts {
+            match xfer_rs485_023(
+                port,
+                DFU_ADDR_BOOT_BELT,
+                &[
+                    0x00,
+                    DFU_FUNC_BOOT_GET_UID,
+                    DFU_ADDR_BOOT_BELT,
+                    DFU_ADDR_BOOT_BELT,
+                ],
+                Some(DFU_FUNC_BOOT_GET_UID),
+                1500,
+            ) {
+                Ok(rep) => {
+                    let mut uid = [0u8; 12];
+                    if rep.payload.len() >= 14 {
+                        uid.copy_from_slice(&rep.payload[2..14]);
+                        uid_opt = Some(uid);
+                        break;
+                    } else if rep.payload.len() == 12 {
+                        uid.copy_from_slice(&rep.payload[..12]);
+                        uid_opt = Some(uid);
+                        break;
+                    } else {
+                        last_err = format!("short 0xFC 0xA1 UID ({} B)", rep.payload.len());
+                    }
+                }
+                Err(e) => {
+                    last_err = e;
+                    if attempt + 1 < attempts {
+                        port.sleep_ms(120);
+                    }
+                }
+            }
+        }
+        let Some(uid) = uid_opt else {
+            if found.is_empty() {
+                return Err(format!("no belt tensioner answered 0xFC discovery: {last_err}"));
+            }
+            break;
+        };
+
+        // Allow any staggered peer 0xA1 backoff reply to clear before assigning address.
+        if max_units > 1 && slot == 0 {
+            port.sleep_ms(200);
+            let _ = port.reset_input();
+        }
+
+        let dfu_addr = dfu_addr_base + (slot as u8);
+        let mut assign_payload = Vec::with_capacity(15);
+        assign_payload.extend_from_slice(&[0x00, DFU_FUNC_BOOT_ASSIGN_ADDR, dfu_addr]);
+        assign_payload.extend_from_slice(&uid);
+        let mut assigned = false;
+        let mut assign_err = String::new();
+        for _ in 0..3 {
+            match xfer_rs485_023_expect(
+                port,
+                DFU_ADDR_BOOT_BELT,
+                dfu_addr,
+                &assign_payload,
+                Some(DFU_FUNC_BOOT_ASSIGN_ADDR),
+                500,
+            ) {
+                Ok(_) => {
+                    assigned = true;
+                    break;
+                }
+                Err(e) => {
+                    assign_err = e;
+                    port.sleep_ms(150);
+                }
+            }
+        }
+        if !assigned {
+            return Err(format!(
+                "failed to assign belt DFU addr 0x{dfu_addr:02x}: {assign_err}"
+            ));
+        }
+
+        let ver_rep = xfer_rs485_023(
+            port,
+            dfu_addr,
+            &[0x00, DFU_FUNC_BOOT_IAP, 0x00],
+            Some(DFU_FUNC_BOOT_IAP),
+            400,
+        )?;
+        let sec_rep = xfer_rs485_023(
+            port,
+            dfu_addr,
+            &[0x00, DFU_FUNC_BOOT_IAP, 0x03],
+            Some(DFU_FUNC_BOOT_IAP),
+            400,
+        )?;
+        found.push(BeltProbeResult {
+            dfu_addr,
+            chip_uid_hex: format_hex(&uid),
+            boot_version_ascii: trimmed_ascii_from_slice(&ver_rep.payload),
+            boot_version_hex: format_hex(&ver_rep.payload),
+            sector_size_bytes: parse_sector_size_le(&sec_rep.payload, 64),
+            exited_to_app: false,
+        });
+    }
+
+    if exit_to_app {
+        for u in &mut found {
+            start_app_belt_c03(port, u.dfu_addr)?;
+            u.exited_to_app = true;
+        }
+    }
+    Ok(found)
+}
+
+/// Flash a validated `k2belt-ch32v003.bin` (or stock `bet0` rollback `.bin`) over `0xFC`/`0xF0`.
+/// Preserves the factory calibration page at `0x0800_3C00` strictly (`len <= 7,168 B`, NEVER `0x06`).
+pub fn flash_belt_c03<P: DfuPort>(
+    port: &mut P,
+    image: &[u8],
+    opts: &BeltFlashOpts,
+) -> Result<BeltFlashReport, String> {
+    let info = inspect_belt_image(image, opts.allow_stock_rollback)?;
+    if !(opts.chunk_size == 0 || (16..=240).contains(&opts.chunk_size)) {
+        return Err(format!(
+            "invalid belt chunk_size {} (expected 0 for auto or 16..=240)",
+            opts.chunk_size
+        ));
+    }
+    let eff_dry_chunk = if opts.chunk_size == 0 {
+        64
+    } else {
+        opts.chunk_size
+    };
+    let planned_chunks = image.len().div_ceil(eff_dry_chunk);
+    if opts.dry_run {
+        return Ok(BeltFlashReport {
+            ok: true,
+            dry_run: true,
+            image: info,
+            units: Vec::new(),
+            verified_addrs: Vec::new(),
+            detail: format!(
+                "dry-run validated CH32V003 belt image ({} B in {} chunks <= {} B, {} B guard below 0x08003C00); pass --execute to flash",
+                image.len(),
+                planned_chunks,
+                eff_dry_chunk,
+                BELT_MAX_APP_BYTES - image.len()
+            ),
+        });
+    }
+
+    let discovered = probe_belt_c03_ex(port, opts.enter_boot_addr, opts.dfu_addr_base, false)?;
+    let filter = opts.target_uid.as_ref().map(|s| s.trim().to_ascii_lowercase());
+    let mut outcomes = Vec::new();
+
+    for unit in &discovered {
+        let should_flash = match &filter {
+            Some(uid_f) => unit.chip_uid_hex.eq_ignore_ascii_case(uid_f),
+            None => true,
+        };
+        if !should_flash {
+            let _ = start_app_belt_c03(port, unit.dfu_addr);
+            continue;
+        }
+        if !unit.boot_version_ascii.contains("bet0") && !unit.boot_version_ascii.contains("C03") {
+            return Err(format!(
+                "refusing belt flash on unexpected bootloader version {:?} (UID {})",
+                unit.boot_version_ascii, unit.chip_uid_hex
+            ));
+        }
+        let eff_chunk = if opts.chunk_size == 0 {
+            (unit.sector_size_bytes as usize).clamp(16, 240)
+        } else {
+            opts.chunk_size
+        };
+
+        let upd_rep = xfer_rs485_023(
+            port,
+            unit.dfu_addr,
+            &[0x00, DFU_FUNC_BOOT_IAP, 0x01],
+            Some(DFU_FUNC_BOOT_IAP),
+            2000,
+        )?;
+        check_023_iap_ack(&upd_rep, false, "belt_update_request")?;
+
+        let len_le = (image.len() as u32).to_le_bytes();
+        let len_rep = xfer_rs485_023(
+            port,
+            unit.dfu_addr,
+            &[
+                0x00,
+                DFU_FUNC_BOOT_IAP,
+                len_le[0],
+                len_le[1],
+                len_le[2],
+                len_le[3],
+            ],
+            Some(DFU_FUNC_BOOT_IAP),
+            2000,
+        )?;
+        check_023_iap_ack(&len_rep, false, "belt_app_len")?;
+
+        let total_chunks = image.len().div_ceil(eff_chunk);
+        let mut chunks_sent = 0usize;
+        for (idx, chunk) in image.chunks(eff_chunk).enumerate() {
+            let mut payload = Vec::with_capacity(2 + chunk.len());
+            payload.extend_from_slice(&[0x00, DFU_FUNC_BOOT_IAP]);
+            payload.extend_from_slice(chunk);
+            let is_last = idx + 1 == total_chunks;
+            let mut acked = false;
+            let mut last_err = String::new();
+            for _ in 0..3 {
+                match xfer_rs485_023(
+                    port,
+                    unit.dfu_addr,
+                    &payload,
+                    Some(DFU_FUNC_BOOT_IAP),
+                    1200,
+                ) {
+                    Ok(rep) => {
+                        check_023_iap_ack(
+                            &rep,
+                            is_last,
+                            &format!("belt_chunk {}/{}", idx + 1, total_chunks),
+                        )?;
+                        acked = true;
+                        break;
+                    }
+                    Err(e) => last_err = e,
+                }
+            }
+            if !acked {
+                return Err(format!(
+                    "belt chunk {}/{} failed on UID {}: {last_err}",
+                    idx + 1,
+                    total_chunks,
+                    unit.chip_uid_hex
+                ));
+            }
+            chunks_sent += 1;
+        }
+
+        start_app_belt_c03(port, unit.dfu_addr)?;
+        outcomes.push(BeltUnitFlashOutcome {
+            chip_uid_hex: unit.chip_uid_hex.clone(),
+            dfu_addr: unit.dfu_addr,
+            boot_version_ascii: unit.boot_version_ascii.clone(),
+            sector_size_bytes: unit.sector_size_bytes,
+            bytes_written: image.len(),
+            chunks_sent,
+            app_started: true,
+        });
+    }
+
+    if outcomes.is_empty() {
+        return Err(format!(
+            "no discovered belt tensioner matched --target-uid {:?}",
+            opts.target_uid
+        ));
+    }
+
+    let mut verified_addrs = Vec::new();
+    if opts.verify_wake {
+        port.sleep_ms(400);
+        for addr in [0x21u8, 0x22u8] {
+            if let Ok(ver_rep) = xfer_rs485_023(port, addr, &[0x00, 0x00], Some(0x00), 300) {
+                let mut desc = format!("0x{addr:02x}:ver={}", format_hex(&ver_rep.payload));
+                if !info.is_stock_rollback {
+                    if let Ok(tag_rep) =
+                        xfer_rs485_023(port, addr, &[0x00, FUNC_VERSION], Some(FUNC_VERSION), 300)
+                    {
+                        desc.push_str(&format!(
+                            ",tag={}",
+                            trimmed_ascii_from_slice(&tag_rep.payload)
+                        ));
+                    }
+                }
+                verified_addrs.push(desc);
+            }
+        }
+    }
+
+    Ok(BeltFlashReport {
+        ok: true,
+        dry_run: false,
+        detail: format!(
+            "flashed {} B ({}) to {} belt tensioner(s)",
+            image.len(),
+            info.version_tag,
+            outcomes.len()
+        ),
+        image: info,
+        units: outcomes,
+        verified_addrs,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RfidImageInfo {
+    pub size_bytes: usize,
+    pub version_tag: String,
+    pub stored_crc16: u16,
+    pub embedded_len: u32,
+    pub initial_msp_hex: String,
+    pub is_stock_rollback: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RfidProbeResult {
+    pub dfu_addr: u8,
+    pub chip_uid_hex: String,
+    pub boot_version_ascii: String,
+    pub boot_version_hex: String,
+    pub sector_size_bytes: u32,
+    pub exited_to_app: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct RfidFlashOpts {
+    pub enter_boot: bool,
+    pub dfu_addr: u8,
+    /// `0` = auto-size from bootloader `0xF0 0x03` (`128 B` on `rfd0_010_G21`).
+    pub chunk_size: usize,
+    pub allow_stock_rollback: bool,
+    pub verify_wake: bool,
+    pub dry_run: bool,
+}
+
+impl Default for RfidFlashOpts {
+    fn default() -> Self {
+        Self {
+            enter_boot: true,
+            dfu_addr: DFU_ADDR_ASSIGNED_RFID_DEFAULT,
+            chunk_size: 0,
+            allow_stock_rollback: false,
+            verify_wake: false,
+            dry_run: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RfidFlashReport {
+    pub ok: bool,
+    pub dry_run: bool,
+    pub image: RfidImageInfo,
+    pub chip_uid_hex: Option<String>,
+    pub boot_version_ascii: Option<String>,
+    pub sector_size_bytes: u32,
+    pub bytes_written: usize,
+    pub chunks_sent: usize,
+    pub app_started: bool,
+    pub verified_version: Option<String>,
+    pub verified_diag: Option<String>,
+    pub detail: String,
+}
+
+/// Strictly validate a `GD32E230` (`rfd0_010_G21`) Cortex-M23 RFID firmware image.
+pub fn inspect_rfid_image(
+    data: &[u8],
+    allow_stock_rollback: bool,
+) -> Result<RfidImageInfo, String> {
+    if !(MIN_IMAGE_BYTES..=RFID_MAX_APP_BYTES).contains(&data.len()) {
+        return Err(format!(
+            "rfid image size {} B outside [{}..={}] B",
+            data.len(),
+            MIN_IMAGE_BYTES,
+            RFID_MAX_APP_BYTES
+        ));
+    }
+    let msp = read_u32_le(data, 0x000);
+    if !(msp > RFID_SRAM_BASE && msp <= RFID_MAX_MSP && (msp & 0x7) == 0) {
+        return Err(format!(
+            "invalid GD32E230 initial MSP 0x{msp:08x} (expected 8-byte aligned in (0x20000000, 0x20002000])"
+        ));
+    }
+    let flash_end = RFID_FLASH_BASE + (data.len() as u32);
+    for &(idx, name) in &[
+        (1usize, "Reset"),
+        (3, "HardFault"),
+        (15, "SysTick"),
+        (33, "TIMER5"),
+        (43, "USART0"),
+    ] {
+        let v = read_u32_le(data, idx * 4);
+        if (v & 1) != 1 || !(RFID_FLASH_BASE < (v & !1) && (v & !1) < flash_end) {
+            return Err(format!(
+                "GD32E230 vector[{idx}] ({name}) = 0x{v:08x} invalid Thumb target"
+            ));
+        }
+    }
+
+    let raw_tag = &data[0x200..0x20C];
+    let trimmed_len = raw_tag.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
+    if trimmed_len < 4
+        || !raw_tag[..trimmed_len]
+            .iter()
+            .all(|&b| b.is_ascii_graphic() || b == b' ')
+    {
+        return Err("+0x200..+0x20C rfid version tag is empty or non-ASCII".to_string());
+    }
+    let version_tag = String::from_utf8_lossy(&raw_tag[..trimmed_len]).into_owned();
+    let stored_crc16 = read_u16_le(data, 0x20C);
+    let embedded_len = read_u32_le(data, 0x20E);
+    if data[0x212..0x220].iter().any(|&b| b != 0) {
+        return Err("+0x212..+0x220 reserved header tail is non-zero".to_string());
+    }
+    if embedded_len as usize != data.len() {
+        return Err(format!(
+            "rfid image header len {embedded_len} != actual {} B",
+            data.len()
+        ));
+    }
+    let mut crc_buf = Vec::with_capacity(data.len());
+    crc_buf.extend_from_slice(&data[..0x20C]);
+    crc_buf.extend_from_slice(&[0u8; 6]);
+    crc_buf.extend_from_slice(&data[0x212..]);
+    let computed_crc16 = crc16_buypass(&crc_buf);
+    if stored_crc16 != computed_crc16 {
+        return Err(format!(
+            "rfid +0x20C CRC-16/BUYPASS mismatch: stored 0x{stored_crc16:04x} != computed 0x{computed_crc16:04x}"
+        ));
+    }
+
+    let is_k2rfid = version_tag.starts_with("k2r0");
+    let is_stock_rfd0 = version_tag.starts_with("rfd0");
+    if !is_k2rfid {
+        if !(is_stock_rfd0 && allow_stock_rollback) {
+            return Err(format!(
+                "refusing rfid image tag {version_tag:?} (expected 'k2r0_*', or 'rfd0_*' with --allow-stock-rollback)"
+            ));
+        }
+    }
+
+    Ok(RfidImageInfo {
+        size_bytes: data.len(),
+        version_tag,
+        stored_crc16,
+        embedded_len,
+        initial_msp_hex: format!("0x{msp:08x}"),
+        is_stock_rollback: !is_k2rfid,
+    })
+}
+
+pub fn start_app_rfid_g21<P: DfuPort>(port: &mut P, dfu_addr: u8) -> Result<(), String> {
+    let start_rep = xfer_rs485_023(
+        port,
+        dfu_addr,
+        &[0x00, DFU_FUNC_BOOT_IAP, 0x02],
+        Some(DFU_FUNC_BOOT_IAP),
+        1000,
+    )?;
+    check_023_iap_ack(&start_rep, false, "rfid_start_app")
+}
+
+/// Probe the K2 Plus side-spool RFID reader (`rfd0_010_G21`) over `0xFB`/`0xF0`.
+pub fn probe_rfid_g21_ex<P: DfuPort>(
+    port: &mut P,
+    enter_boot: bool,
+    dfu_addr: u8,
+    exit_to_app: bool,
+) -> Result<RfidProbeResult, String> {
+    if enter_boot {
+        let _ = xfer_rs485_023(
+            port,
+            DFU_ADDR_ASSIGNED_RFID_DEFAULT,
+            &[0x00, DFU_FUNC_RUNTIME_ENTER_BOOT, 0x00],
+            Some(DFU_FUNC_RUNTIME_ENTER_BOOT),
+            80,
+        );
+        port.sleep_ms(180);
+    }
+
+    let mut uid_rep = None;
+    let mut last_err = String::new();
+    let max_attempts = if enter_boot { 6 } else { 3 };
+    for attempt in 0..max_attempts {
+        match xfer_rs485_023(
+            port,
+            DFU_ADDR_BOOT_RFID,
+            &[
+                0x00,
+                DFU_FUNC_BOOT_GET_UID,
+                DFU_ADDR_BOOT_RFID,
+                DFU_ADDR_BOOT_RFID,
+            ],
+            Some(DFU_FUNC_BOOT_GET_UID),
+            1500,
+        ) {
+            Ok(rep) => {
+                uid_rep = Some(rep);
+                break;
+            }
+            Err(e) => {
+                last_err = e;
+                if attempt + 1 < max_attempts {
+                    port.sleep_ms(120);
+                }
+            }
+        }
+    }
+    let uid_rep = uid_rep.ok_or_else(|| format!("0xFB RFID bootloader discovery failed: {last_err}"))?;
+    let mut uid = [0u8; 12];
+    if uid_rep.payload.len() >= 14 {
+        uid.copy_from_slice(&uid_rep.payload[2..14]);
+    } else if uid_rep.payload.len() == 12 {
+        uid.copy_from_slice(&uid_rep.payload[..12]);
+    } else {
+        return Err(format!("short 0xFB 0xA1 UID ({} B)", uid_rep.payload.len()));
+    }
+
+    let mut assign_payload = Vec::with_capacity(15);
+    assign_payload.extend_from_slice(&[0x00, DFU_FUNC_BOOT_ASSIGN_ADDR, dfu_addr]);
+    assign_payload.extend_from_slice(&uid);
+    let _ = xfer_rs485_023_expect(
+        port,
+        DFU_ADDR_BOOT_RFID,
+        dfu_addr,
+        &assign_payload,
+        Some(DFU_FUNC_BOOT_ASSIGN_ADDR),
+        500,
+    )?;
+
+    let ver_rep = xfer_rs485_023(
+        port,
+        dfu_addr,
+        &[0x00, DFU_FUNC_BOOT_IAP, 0x00],
+        Some(DFU_FUNC_BOOT_IAP),
+        400,
+    )?;
+    let sec_rep = xfer_rs485_023(
+        port,
+        dfu_addr,
+        &[0x00, DFU_FUNC_BOOT_IAP, 0x03],
+        Some(DFU_FUNC_BOOT_IAP),
+        400,
+    )?;
+
+    if exit_to_app {
+        start_app_rfid_g21(port, dfu_addr)?;
+    }
+
+    Ok(RfidProbeResult {
+        dfu_addr,
+        chip_uid_hex: format_hex(&uid),
+        boot_version_ascii: trimmed_ascii_from_slice(&ver_rep.payload),
+        boot_version_hex: format_hex(&ver_rep.payload),
+        sector_size_bytes: parse_sector_size_le(&sec_rep.payload, 128),
+        exited_to_app: exit_to_app,
+    })
+}
+
+/// Flash a validated `k2rfid-gd32e230.bin` (or stock `rfd0` rollback `.bin`) via `0xFB`/`0xF0`.
+pub fn flash_rfid_g21<P: DfuPort>(
+    port: &mut P,
+    image: &[u8],
+    opts: &RfidFlashOpts,
+) -> Result<RfidFlashReport, String> {
+    let info = inspect_rfid_image(image, opts.allow_stock_rollback)?;
+    if !(opts.chunk_size == 0 || (16..=240).contains(&opts.chunk_size)) {
+        return Err(format!(
+            "invalid rfid chunk_size {} (expected 0 for auto or 16..=240)",
+            opts.chunk_size
+        ));
+    }
+    let eff_dry_chunk = if opts.chunk_size == 0 {
+        128
+    } else {
+        opts.chunk_size
+    };
+    let planned_chunks = image.len().div_ceil(eff_dry_chunk);
+    if opts.dry_run {
+        return Ok(RfidFlashReport {
+            ok: true,
+            dry_run: true,
+            image: info,
+            chip_uid_hex: None,
+            boot_version_ascii: None,
+            sector_size_bytes: 128,
+            bytes_written: 0,
+            chunks_sent: planned_chunks,
+            app_started: false,
+            verified_version: None,
+            verified_diag: None,
+            detail: format!(
+                "dry-run validated GD32E230 RFID image ({} B in {} chunks <= {} B); pass --execute to flash",
+                image.len(),
+                planned_chunks,
+                eff_dry_chunk
+            ),
+        });
+    }
+
+    let probe = probe_rfid_g21_ex(port, opts.enter_boot, opts.dfu_addr, false)?;
+    if !probe.boot_version_ascii.contains("rfd0") && !probe.boot_version_ascii.contains("G21") {
+        return Err(format!(
+            "refusing rfid flash on unexpected bootloader version {:?}",
+            probe.boot_version_ascii
+        ));
+    }
+    let eff_chunk = if opts.chunk_size == 0 {
+        (probe.sector_size_bytes as usize).clamp(16, 240)
+    } else {
+        opts.chunk_size
+    };
+
+    let upd_rep = xfer_rs485_023(
+        port,
+        opts.dfu_addr,
+        &[0x00, DFU_FUNC_BOOT_IAP, 0x01],
+        Some(DFU_FUNC_BOOT_IAP),
+        2000,
+    )?;
+    check_023_iap_ack(&upd_rep, false, "rfid_update_request")?;
+
+    let len_le = (image.len() as u32).to_le_bytes();
+    let len_rep = xfer_rs485_023(
+        port,
+        opts.dfu_addr,
+        &[
+            0x00,
+            DFU_FUNC_BOOT_IAP,
+            len_le[0],
+            len_le[1],
+            len_le[2],
+            len_le[3],
+        ],
+        Some(DFU_FUNC_BOOT_IAP),
+        2000,
+    )?;
+    check_023_iap_ack(&len_rep, false, "rfid_app_len")?;
+
+    let total_chunks = image.len().div_ceil(eff_chunk);
+    let mut chunks_sent = 0usize;
+    for (idx, chunk) in image.chunks(eff_chunk).enumerate() {
+        let mut payload = Vec::with_capacity(2 + chunk.len());
+        payload.extend_from_slice(&[0x00, DFU_FUNC_BOOT_IAP]);
+        payload.extend_from_slice(chunk);
+        let is_last = idx + 1 == total_chunks;
+        let mut acked = false;
+        let mut last_err = String::new();
+        for _ in 0..3 {
+            match xfer_rs485_023(
+                port,
+                opts.dfu_addr,
+                &payload,
+                Some(DFU_FUNC_BOOT_IAP),
+                1200,
+            ) {
+                Ok(rep) => {
+                    check_023_iap_ack(
+                        &rep,
+                        is_last,
+                        &format!("rfid_chunk {}/{}", idx + 1, total_chunks),
+                    )?;
+                    acked = true;
+                    break;
+                }
+                Err(e) => last_err = e,
+            }
+        }
+        if !acked {
+            return Err(format!(
+                "rfid chunk {}/{} failed: {last_err}",
+                idx + 1,
+                total_chunks
+            ));
+        }
+        chunks_sent += 1;
+    }
+
+    start_app_rfid_g21(port, opts.dfu_addr)?;
+
+    let mut verified_version = None;
+    let mut verified_diag = None;
+    if opts.verify_wake {
+        port.sleep_ms(500);
+        for attempt in 0..6 {
+            match xfer_rs485_023(
+                port,
+                DFU_ADDR_ASSIGNED_RFID_DEFAULT,
+                &[0x00, 0x14],
+                Some(0x14),
+                300,
+            ) {
+                Ok(ver_rep) => {
+                    verified_version = Some(trimmed_ascii_from_slice(&ver_rep.payload));
+                    break;
+                }
+                Err(_) if attempt + 1 < 6 => port.sleep_ms(200),
+                Err(e) => return Err(format!("post-flash RFID 0x14 wake failed: {e}")),
+            }
+        }
+        if !info.is_stock_rollback {
+            if let Ok(d_rep) = xfer_rs485_023(
+                port,
+                DFU_ADDR_ASSIGNED_RFID_DEFAULT,
+                &[0x00, FUNC_VERSION],
+                Some(FUNC_VERSION),
+                300,
+            ) {
+                if d_rep.payload.len() >= 18 {
+                    let tag = trimmed_ascii_from_slice(&d_rep.payload[0..12]);
+                    verified_diag = Some(format!(
+                        "tag={tag} fm175xx_ok={} chip_ver=0x{:02x} card_valid={} pa6={} reads={} i2c_err={}",
+                        d_rep.payload[12],
+                        d_rep.payload[13],
+                        d_rep.payload[14],
+                        d_rep.payload[15],
+                        d_rep.payload[16],
+                        d_rep.payload[17],
+                    ));
+                }
+            }
+        }
+    }
+
+    Ok(RfidFlashReport {
+        ok: true,
+        dry_run: false,
+        detail: format!(
+            "flashed {} B ({}) to RFID UID {}",
+            image.len(),
+            info.version_tag,
+            probe.chip_uid_hex
+        ),
+        image: info,
+        chip_uid_hex: Some(probe.chip_uid_hex),
+        boot_version_ascii: Some(probe.boot_version_ascii),
+        sector_size_bytes: probe.sector_size_bytes,
+        bytes_written: image.len(),
+        chunks_sent,
+        app_started: true,
+        verified_version,
+        verified_diag,
+    })
+}
+
 /// CLI entrypoint for `k2busd dfu ...`. Returns JSON value for stdout printing.
 pub fn run_dfu_cli(args: &[String]) -> Result<serde_json::Value, String> {
     let sub = args.first().map(|s| s.as_str()).ok_or_else(|| {
-        "usage: k2busd dfu <inspect|probe-023|start-app-023|flash-023|probe-022|start-app-022|flash-022|inspect-mcu|probe-mcu|start-app-mcu|flash-mcu> ..."
+        "usage: k2busd dfu <inspect|probe-023|start-app-023|flash-023|probe-022|start-app-022|flash-022|inspect-mcu|probe-mcu|start-app-mcu|flash-mcu|inspect-belt|probe-belt|start-app-belt|flash-belt|inspect-rfid|probe-rfid|start-app-rfid|flash-rfid> ..."
             .to_string()
     })?;
     let rest = &args[1..];
@@ -2122,6 +3097,284 @@ pub fn run_dfu_cli(args: &[String]) -> Result<serde_json::Value, String> {
                 let dev = serial.unwrap_or_else(|| target.default_serial().to_string());
                 let mut port = LinuxDfuPort::open(&dev, if enter_boot { 1_250_000 } else { baud })?;
                 let report = flash_mcu_uart(&mut port, &data, &opts)?;
+                Ok(serde_json::to_value(report).map_err(|e| e.to_string())?)
+            }
+        }
+        "inspect-belt" => {
+            let mut bin_path: Option<String> = None;
+            let mut allow_stock_rollback = false;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--allow-stock-rollback" => allow_stock_rollback = true,
+                    other if other.starts_with('-') => {
+                        return Err(format!("unknown dfu inspect-belt option {other:?}"));
+                    }
+                    other => {
+                        if bin_path.is_some() {
+                            return Err(format!("unexpected extra argument {other:?}"));
+                        }
+                        bin_path = Some(other.to_string());
+                    }
+                }
+                i += 1;
+            }
+            let path = bin_path.ok_or_else(|| {
+                "usage: k2busd dfu inspect-belt <bin> [--allow-stock-rollback]".to_string()
+            })?;
+            let data = fs::read(&path).map_err(|e| format!("failed to read {path}: {e}"))?;
+            let info = inspect_belt_image(&data, allow_stock_rollback)?;
+            Ok(serde_json::json!({ "ok": true, "image": info }))
+        }
+        "probe-belt" => {
+            let mut serial = "/dev/ttyS5".to_string();
+            let mut baud = 230_400u32;
+            let mut enter_boot_addr: Option<u8> = None;
+            let mut dfu_addr_base = DFU_ADDR_ASSIGNED_BELT_BASE;
+            let mut exit_to_app = false;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--serial" => serial = next_dfu_arg(rest, &mut i, "--serial")?.to_string(),
+                    "--baud" => baud = parse_u32_flag(rest, &mut i, "--baud")?,
+                    "--enter-boot" => enter_boot_addr = Some(0xFF),
+                    "--addr" => {
+                        enter_boot_addr =
+                            Some(parse_u8_radix(next_dfu_arg(rest, &mut i, "--addr")?)?)
+                    }
+                    "--dfu-addr" => {
+                        dfu_addr_base = parse_u8_radix(next_dfu_arg(rest, &mut i, "--dfu-addr")?)?
+                    }
+                    "--exit-to-app" => exit_to_app = true,
+                    other => return Err(format!("unknown dfu probe-belt option {other:?}")),
+                }
+                i += 1;
+            }
+            let mut port = LinuxDfuPort::open(&serial, baud)?;
+            let units = probe_belt_c03_ex(&mut port, enter_boot_addr, dfu_addr_base, exit_to_app)?;
+            Ok(serde_json::json!({ "ok": true, "units": units }))
+        }
+        "start-app-belt" => {
+            let mut serial = "/dev/ttyS5".to_string();
+            let mut baud = 230_400u32;
+            let mut dfu_addr = DFU_ADDR_ASSIGNED_BELT_BASE;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--serial" => serial = next_dfu_arg(rest, &mut i, "--serial")?.to_string(),
+                    "--baud" => baud = parse_u32_flag(rest, &mut i, "--baud")?,
+                    "--dfu-addr" => {
+                        dfu_addr = parse_u8_radix(next_dfu_arg(rest, &mut i, "--dfu-addr")?)?
+                    }
+                    other => return Err(format!("unknown dfu start-app-belt option {other:?}")),
+                }
+                i += 1;
+            }
+            let mut port = LinuxDfuPort::open(&serial, baud)?;
+            start_app_belt_c03(&mut port, dfu_addr)?;
+            Ok(serde_json::json!({
+                "ok": true,
+                "dfu_addr": format!("0x{dfu_addr:02x}"),
+                "app_started": true,
+            }))
+        }
+        "flash-belt" => {
+            let mut bin_path: Option<String> = None;
+            let mut serial = "/dev/ttyS5".to_string();
+            let mut baud = 230_400u32;
+            let mut opts = BeltFlashOpts::default();
+            let mut explicit_dry_run = false;
+            let mut explicit_execute = false;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--serial" => serial = next_dfu_arg(rest, &mut i, "--serial")?.to_string(),
+                    "--baud" => baud = parse_u32_flag(rest, &mut i, "--baud")?,
+                    "--enter-boot" => {
+                        if opts.enter_boot_addr.is_none() {
+                            opts.enter_boot_addr = Some(0xFF);
+                        }
+                    }
+                    "--addr" => {
+                        opts.enter_boot_addr =
+                            Some(parse_u8_radix(next_dfu_arg(rest, &mut i, "--addr")?)?)
+                    }
+                    "--target-uid" => {
+                        opts.target_uid =
+                            Some(next_dfu_arg(rest, &mut i, "--target-uid")?.to_string())
+                    }
+                    "--dfu-addr" => {
+                        opts.dfu_addr_base =
+                            parse_u8_radix(next_dfu_arg(rest, &mut i, "--dfu-addr")?)?
+                    }
+                    "--chunk-size" => {
+                        let s = next_dfu_arg(rest, &mut i, "--chunk-size")?;
+                        opts.chunk_size = s
+                            .parse::<usize>()
+                            .map_err(|_| format!("invalid --chunk-size {s:?}"))?;
+                    }
+                    "--allow-stock-rollback" => opts.allow_stock_rollback = true,
+                    "--verify-wake" => opts.verify_wake = true,
+                    "--dry-run" => explicit_dry_run = true,
+                    "--execute" => explicit_execute = true,
+                    other if other.starts_with('-') => {
+                        return Err(format!("unknown dfu flash-belt option {other:?}"));
+                    }
+                    other => {
+                        if bin_path.is_some() {
+                            return Err(format!("unexpected extra argument {other:?}"));
+                        }
+                        bin_path = Some(other.to_string());
+                    }
+                }
+                i += 1;
+            }
+            if explicit_dry_run && explicit_execute {
+                return Err("conflicting flags: cannot combine --dry-run and --execute".to_string());
+            }
+            opts.dry_run = !explicit_execute;
+            let path =
+                bin_path.ok_or_else(|| "usage: k2busd dfu flash-belt <bin> [OPTIONS]".to_string())?;
+            let data = fs::read(&path).map_err(|e| format!("failed to read {path}: {e}"))?;
+            if opts.dry_run {
+                let mut dummy = NullDfuPort;
+                let report = flash_belt_c03(&mut dummy, &data, &opts)?;
+                Ok(serde_json::to_value(report).map_err(|e| e.to_string())?)
+            } else {
+                let mut port = LinuxDfuPort::open(&serial, baud)?;
+                let report = flash_belt_c03(&mut port, &data, &opts)?;
+                Ok(serde_json::to_value(report).map_err(|e| e.to_string())?)
+            }
+        }
+        "inspect-rfid" => {
+            let mut bin_path: Option<String> = None;
+            let mut allow_stock_rollback = false;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--allow-stock-rollback" => allow_stock_rollback = true,
+                    other if other.starts_with('-') => {
+                        return Err(format!("unknown dfu inspect-rfid option {other:?}"));
+                    }
+                    other => {
+                        if bin_path.is_some() {
+                            return Err(format!("unexpected extra argument {other:?}"));
+                        }
+                        bin_path = Some(other.to_string());
+                    }
+                }
+                i += 1;
+            }
+            let path = bin_path.ok_or_else(|| {
+                "usage: k2busd dfu inspect-rfid <bin> [--allow-stock-rollback]".to_string()
+            })?;
+            let data = fs::read(&path).map_err(|e| format!("failed to read {path}: {e}"))?;
+            let info = inspect_rfid_image(&data, allow_stock_rollback)?;
+            Ok(serde_json::json!({ "ok": true, "image": info }))
+        }
+        "probe-rfid" => {
+            let mut serial = "/dev/ttyS5".to_string();
+            let mut baud = 230_400u32;
+            let mut enter_boot = false;
+            let mut dfu_addr = DFU_ADDR_ASSIGNED_RFID_DEFAULT;
+            let mut exit_to_app = false;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--serial" => serial = next_dfu_arg(rest, &mut i, "--serial")?.to_string(),
+                    "--baud" => baud = parse_u32_flag(rest, &mut i, "--baud")?,
+                    "--enter-boot" => enter_boot = true,
+                    "--dfu-addr" => {
+                        dfu_addr = parse_u8_radix(next_dfu_arg(rest, &mut i, "--dfu-addr")?)?
+                    }
+                    "--exit-to-app" => exit_to_app = true,
+                    other => return Err(format!("unknown dfu probe-rfid option {other:?}")),
+                }
+                i += 1;
+            }
+            let mut port = LinuxDfuPort::open(&serial, baud)?;
+            let probe = probe_rfid_g21_ex(&mut port, enter_boot, dfu_addr, exit_to_app)?;
+            Ok(serde_json::json!({ "ok": true, "probe": probe }))
+        }
+        "start-app-rfid" => {
+            let mut serial = "/dev/ttyS5".to_string();
+            let mut baud = 230_400u32;
+            let mut dfu_addr = DFU_ADDR_ASSIGNED_RFID_DEFAULT;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--serial" => serial = next_dfu_arg(rest, &mut i, "--serial")?.to_string(),
+                    "--baud" => baud = parse_u32_flag(rest, &mut i, "--baud")?,
+                    "--dfu-addr" => {
+                        dfu_addr = parse_u8_radix(next_dfu_arg(rest, &mut i, "--dfu-addr")?)?
+                    }
+                    other => return Err(format!("unknown dfu start-app-rfid option {other:?}")),
+                }
+                i += 1;
+            }
+            let mut port = LinuxDfuPort::open(&serial, baud)?;
+            start_app_rfid_g21(&mut port, dfu_addr)?;
+            Ok(serde_json::json!({
+                "ok": true,
+                "dfu_addr": format!("0x{dfu_addr:02x}"),
+                "app_started": true,
+            }))
+        }
+        "flash-rfid" => {
+            let mut bin_path: Option<String> = None;
+            let mut serial = "/dev/ttyS5".to_string();
+            let mut baud = 230_400u32;
+            let mut opts = RfidFlashOpts {
+                enter_boot: false,
+                ..RfidFlashOpts::default()
+            };
+            let mut explicit_dry_run = false;
+            let mut explicit_execute = false;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--serial" => serial = next_dfu_arg(rest, &mut i, "--serial")?.to_string(),
+                    "--baud" => baud = parse_u32_flag(rest, &mut i, "--baud")?,
+                    "--enter-boot" => opts.enter_boot = true,
+                    "--dfu-addr" => {
+                        opts.dfu_addr = parse_u8_radix(next_dfu_arg(rest, &mut i, "--dfu-addr")?)?
+                    }
+                    "--chunk-size" => {
+                        let s = next_dfu_arg(rest, &mut i, "--chunk-size")?;
+                        opts.chunk_size = s
+                            .parse::<usize>()
+                            .map_err(|_| format!("invalid --chunk-size {s:?}"))?;
+                    }
+                    "--allow-stock-rollback" => opts.allow_stock_rollback = true,
+                    "--verify-wake" => opts.verify_wake = true,
+                    "--dry-run" => explicit_dry_run = true,
+                    "--execute" => explicit_execute = true,
+                    other if other.starts_with('-') => {
+                        return Err(format!("unknown dfu flash-rfid option {other:?}"));
+                    }
+                    other => {
+                        if bin_path.is_some() {
+                            return Err(format!("unexpected extra argument {other:?}"));
+                        }
+                        bin_path = Some(other.to_string());
+                    }
+                }
+                i += 1;
+            }
+            if explicit_dry_run && explicit_execute {
+                return Err("conflicting flags: cannot combine --dry-run and --execute".to_string());
+            }
+            opts.dry_run = !explicit_execute;
+            let path =
+                bin_path.ok_or_else(|| "usage: k2busd dfu flash-rfid <bin> [OPTIONS]".to_string())?;
+            let data = fs::read(&path).map_err(|e| format!("failed to read {path}: {e}"))?;
+            if opts.dry_run {
+                let mut dummy = NullDfuPort;
+                let report = flash_rfid_g21(&mut dummy, &data, &opts)?;
+                Ok(serde_json::to_value(report).map_err(|e| e.to_string())?)
+            } else {
+                let mut port = LinuxDfuPort::open(&serial, baud)?;
+                let report = flash_rfid_g21(&mut port, &data, &opts)?;
                 Ok(serde_json::to_value(report).map_err(|e| e.to_string())?)
             }
         }

@@ -5893,6 +5893,177 @@ impl K2BeltTensionDriver {
 // In-Print Extrusion Health & Fault Attribution (HX711 Load Cell + FOC `iq`)
 // ============================================================================
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SideRfidSpoolInfo {
+    pub raw_record: String,
+    pub date_code: String,
+    pub supplier: String,
+    pub batch: String,
+    pub mat_id: String,
+    pub color_hex: String,
+    pub length_m: String,
+    pub serial_num: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SideRfidDiag {
+    pub fw_tag: String,
+    pub fm175xx_ok: bool,
+    pub chip_version: u8,
+    pub card_valid: bool,
+    pub pa6_high: bool,
+    pub reads_ok: u8,
+    pub i2c_errors: u8,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SideRfidStatus {
+    pub addr: u8,
+    pub version: String,
+    pub diag: Option<SideRfidDiag>,
+    pub raw_tag: String,
+    pub spool: Option<SideRfidSpoolInfo>,
+}
+
+/// Parse a 40-byte Creality side-spool RFID ASCII string (identical field map to CFS `0x02`).
+pub fn parse_creality_spool_record(raw: &str) -> Option<SideRfidSpoolInfo> {
+    let b = raw.as_bytes();
+    if b.len() != 40 || !b.iter().all(|c| c.is_ascii_graphic()) {
+        return None;
+    }
+    Some(SideRfidSpoolInfo {
+        raw_record: raw.to_string(),
+        date_code: raw[0..5].to_string(),
+        supplier: raw[5..9].to_string(),
+        batch: raw[9..11].to_string(),
+        mat_id: raw[11..17].to_string(),
+        color_hex: raw[18..24].to_string(),
+        length_m: raw[24..28].to_string(),
+        serial_num: raw[28..34].to_string(),
+    })
+}
+
+/// Pure-Rust side-spool RFID reader driver (`0x11`, `rfd0_010_G21` / `k2rfid-fw`).
+#[derive(Debug, Clone)]
+pub struct K2SideRfidDriver {
+    pub addr: u8,
+    pub last_status: Option<SideRfidStatus>,
+}
+
+impl K2SideRfidDriver {
+    pub const ADDR_DEFAULT: u8 = 0x11;
+    pub const FUNC_READ_TAG: u8 = 0x02;
+    pub const FUNC_READ_DIAG: u8 = 0x0F;
+    pub const FUNC_READ_VERSION: u8 = 0x14;
+
+    pub fn new(addr: u8) -> Self {
+        Self {
+            addr,
+            last_status: None,
+        }
+    }
+
+    pub fn get_status(&self) -> JsonValue {
+        match &self.last_status {
+            Some(st) => serde_json::to_value(st).unwrap_or_else(|_| json!({})),
+            None => json!({ "addr": self.addr, "version": null, "spool": null }),
+        }
+    }
+
+    fn request(
+        &self,
+        bus: &mut dyn BeltTensionBusBackend,
+        func: u8,
+    ) -> Result<Vec<u8>, String> {
+        let tx = build_frame(self.addr, &[0x00, func])?;
+        let raw_rx = bus.xfer_frame(self.addr, &tx, true)?;
+        let (matched, _, _) = find_reply(&raw_rx, self.addr, Some(func), Some(80));
+        let Some(reply) = matched else {
+            return Err(format!(
+                "Side RFID reader (0x{:02x}) did not answer func 0x{:02x}",
+                self.addr, func
+            ));
+        };
+        Ok(reply[5..reply.len() - 1].to_vec())
+    }
+
+    pub fn read_status(
+        &mut self,
+        bus: &mut dyn BeltTensionBusBackend,
+        read_tag: bool,
+    ) -> Result<SideRfidStatus, String> {
+        let ver_raw = self.request(bus, Self::FUNC_READ_VERSION)?;
+        let nul = ver_raw.iter().position(|&b| b == 0).unwrap_or(ver_raw.len());
+        let mut version = String::from_utf8_lossy(&ver_raw[..nul]).into_owned();
+        if ver_raw.len() >= 16 && ver_raw[3] == 0 && ver_raw[4..8] == *b"k2r0" {
+            let tag_end = ver_raw[4..16]
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(12);
+            let fw_tag = String::from_utf8_lossy(&ver_raw[4..4 + tag_end]);
+            version = format!("{version} ({fw_tag})");
+        }
+
+        let diag = self.request(bus, Self::FUNC_READ_DIAG).ok().and_then(|d| {
+            if d.len() >= 18 {
+                let end = d[0..12].iter().position(|&b| b == 0).unwrap_or(12);
+                Some(SideRfidDiag {
+                    fw_tag: String::from_utf8_lossy(&d[0..end]).into_owned(),
+                    fm175xx_ok: d[12] != 0,
+                    chip_version: d[13],
+                    card_valid: d[14] != 0,
+                    pa6_high: d[15] != 0,
+                    reads_ok: d[16],
+                    i2c_errors: d[17],
+                })
+            } else {
+                None
+            }
+        });
+
+        let (raw_tag, spool) = if read_tag {
+            let t_raw = self.request(bus, Self::FUNC_READ_TAG)?;
+            let s = String::from_utf8_lossy(&t_raw).trim_matches('\0').to_string();
+            let parsed = parse_creality_spool_record(&s);
+            (s, parsed)
+        } else if let Some(prev) = &self.last_status {
+            (prev.raw_tag.clone(), prev.spool.clone())
+        } else {
+            ("unknown".to_string(), None)
+        };
+
+        let st = SideRfidStatus {
+            addr: self.addr,
+            version,
+            diag,
+            raw_tag,
+            spool,
+        };
+        self.last_status = Some(st.clone());
+        Ok(st)
+    }
+
+    pub fn describe(&self, st: &SideRfidStatus) -> String {
+        let diag_str = match &st.diag {
+            Some(d) => format!(
+                "fw={} fm175xx_ok={} chip=0x{:02x} latched={} pa6={} reads={} i2c_err={}",
+                d.fw_tag, d.fm175xx_ok, d.chip_version, d.card_valid, d.pa6_high, d.reads_ok, d.i2c_errors
+            ),
+            None => "stock-rfid (no 0x0F diag)".to_string(),
+        };
+        match &st.spool {
+            Some(sp) => format!(
+                "Side RFID (0x{:02x}): ver={} [{}] spool mat={} color=#{} len={}m batch={} ({})",
+                st.addr, st.version, diag_str, sp.mat_id, sp.color_hex, sp.length_m, sp.batch, sp.raw_record
+            ),
+            None => format!(
+                "Side RFID (0x{:02x}): ver={} [{}] tag={}",
+                st.addr, st.version, diag_str, st.raw_tag
+            ),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExtrusionHealthAction {
@@ -8122,6 +8293,8 @@ pub const K2_DRIVER_GCODE_COMMANDS: &[&str] = &[
     "BELT_MDL_MOVE",
     "BELT_MDL_SET",
     "BELT_MDL_CAL",
+    "SIDE_RFID_STATUS",
+    "SIDE_RFID_READ",
 ];
 
 /// Parse G-code parameter helpers exposed for command handlers.
@@ -10787,5 +10960,61 @@ mod tests {
         assert_eq!(mon_reloaded.last_report, Some(rep));
         assert!(mon_reloaded.format_status().contains("Kp X=100->300"));
         let _ = fs::remove_file(&tmp_json);
+    }
+
+    #[test]
+    fn side_rfid_driver_decodes_version_diag_and_40b_creality_spool() {
+        struct MockSideRfidBus {
+            spool: &'static [u8],
+        }
+        impl BeltTensionBusBackend for MockSideRfidBus {
+            fn xfer_frame(&mut self, addr: u8, tx: &[u8], _is_read: bool) -> Result<Vec<u8>, String> {
+                assert_eq!(addr, K2SideRfidDriver::ADDR_DEFAULT);
+                let func = tx[4];
+                let mut payload = vec![0x00, func];
+                match func {
+                    K2SideRfidDriver::FUNC_READ_VERSION => {
+                        let mut v = [0u8; 27];
+                        v[0..4].copy_from_slice(b"010\0");
+                        v[4..16].copy_from_slice(b"k2r0_010_001");
+                        payload.extend_from_slice(&v);
+                    }
+                    K2SideRfidDriver::FUNC_READ_DIAG => {
+                        let mut d = [0u8; 18];
+                        d[0..12].copy_from_slice(b"k2r0_010_001");
+                        d[12] = 1; // fm175xx_ok
+                        d[13] = 0x88; // chip_version
+                        d[14] = 1; // card_valid
+                        d[15] = 1; // pa6_high
+                        d[16] = 2; // reads_ok
+                        d[17] = 0; // i2c_errors
+                        payload.extend_from_slice(&d);
+                    }
+                    K2SideRfidDriver::FUNC_READ_TAG => {
+                        payload.extend_from_slice(self.spool);
+                    }
+                    _ => return Err("unexpected func".into()),
+                }
+                build_frame(addr, &payload)
+            }
+            fn pause_seconds(&mut self, _s: f64) {}
+        }
+
+        let mut bus = MockSideRfidBus {
+            spool: b"C15240276A21010010FFFFFF0330123456000000",
+        };
+        let mut drv = K2SideRfidDriver::new(K2SideRfidDriver::ADDR_DEFAULT);
+        let st = drv.read_status(&mut bus, true).expect("side rfid read");
+        assert_eq!(st.version, "010 (k2r0_010_001)");
+        let diag = st.diag.as_ref().expect("diag present");
+        assert!(diag.fm175xx_ok && diag.chip_version == 0x88 && diag.card_valid && diag.i2c_errors == 0);
+        let sp = st.spool.as_ref().expect("40B spool decoded");
+        assert_eq!(sp.mat_id, "101001");
+        assert_eq!(sp.color_hex, "FFFFFF");
+        assert_eq!(sp.length_m, "0330");
+        assert_eq!(sp.supplier, "0276");
+        assert_eq!(sp.batch, "A2");
+        assert!(drv.describe(&st).contains("mat=101001 color=#FFFFFF"));
+        assert!(parse_creality_spool_record("unknown").is_none());
     }
 }

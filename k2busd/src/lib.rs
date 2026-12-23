@@ -179,6 +179,12 @@ USAGE:
   k2busd dfu probe-022 [--serial /dev/ttyS3] [--baud 115200] [--no-enter-transparent] [--wait-boot-ms 3000] [--exit-to-app]
   k2busd dfu start-app-022 [--serial /dev/ttyS3] [--baud 115200] [--no-exit-transparent]
   k2busd dfu flash-022 <bin> [--serial /dev/ttyS3] [--baud 115200] [--no-enter-transparent] [--wait-boot-ms 3000] [--allow-stock-rollback] [--dry-run | --execute]
+  k2busd dfu inspect-belt <bin> [--allow-stock-rollback]
+  k2busd dfu probe-belt [--serial /dev/ttyS5] [--enter-boot | --addr 0x21|0x22] [--dfu-addr 0x23] [--exit-to-app]
+  k2busd dfu flash-belt <bin> [--serial /dev/ttyS5] [--enter-boot | --addr 0x21|0x22] [--target-uid HEX] [--allow-stock-rollback] [--verify-wake] [--dry-run | --execute]
+  k2busd dfu inspect-rfid <bin> [--allow-stock-rollback]
+  k2busd dfu probe-rfid [--serial /dev/ttyS5] [--enter-boot] [--dfu-addr 0x11] [--exit-to-app]
+  k2busd dfu flash-rfid <bin> [--serial /dev/ttyS5] [--enter-boot] [--allow-stock-rollback] [--verify-wake] [--dry-run | --execute]
 
 XFER OPTIONS:
   --read-len N       Maximum reply frame length (default: 64)

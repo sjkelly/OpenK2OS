@@ -1,0 +1,17 @@
+[package]
+name = "k2rfid-fw"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-dependency #![no_std] GigaDevice GD32E230 (ARM Cortex-M23) side-spool RFID reader firmware for Creality K2 Plus (0x11, rfd0_010_G21, FM175XX I2C)"
+
+[lib]
+name = "k2rfid_fw"
+path = "src/lib.rs"
+
+[[bin]]
+name = "k2rfid_gd32e230"
+path = "src/bin/k2rfid_gd32e230.rs"
+
+[dependencies]
+k2rfid-core = { path = "../k2rfid-core" }

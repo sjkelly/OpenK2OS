@@ -1,0 +1,17 @@
+[package]
+name = "k2belt-fw"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-dependency #![no_std] WCH CH32V003 (QingKe V2A RV32EC) auto belt tensioner firmware for Creality K2 Plus (0x21 X / 0x22 Y, bet0_023_C03)"
+
+[lib]
+name = "k2belt_fw"
+path = "src/lib.rs"
+
+[[bin]]
+name = "k2belt_ch32v003"
+path = "src/bin/k2belt_ch32v003.rs"
+
+[dependencies]
+k2belt-core = { path = "../k2belt-core" }

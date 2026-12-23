@@ -458,6 +458,14 @@ package K2OpenKlipper {
             attribute rs485AddrHex : String;
             attribute targetTension_N : Real = 140.0;
             attribute mandatoryBusIdle_ms : Real = 8.0;
+            attribute calFlashAddrHex : String = "0x0800_3C00";
+            port rs485 : Rs485HalfDuplexPort;
+        }
+
+        part def SideRfidReader_GD32E230 {
+            attribute rs485AddrHex : String = "0x11";
+            attribute rfFrontEndI2cAddrHex : String = "0x28";
+            attribute coreClock_MHz : Real = 72.0;
             port rs485 : Rs485HalfDuplexPort;
         }
 
@@ -554,6 +562,7 @@ package K2OpenKlipper {
 
             part beltTensionerX : BeltTensioner_CH32V003 { :>> rs485AddrHex = "0x21"; }
             part beltTensionerY : BeltTensioner_CH32V003 { :>> rs485AddrHex = "0x22"; }
+            part sideRfidReader : SideRfidReader_GD32E230;
             part cfs : CfsFilamentUnit;
             part chamberCam : ChamberCamera_UVC_H264;
             part nozzleCam : NozzleMicroscope_UVC_MJPEG;
@@ -577,6 +586,7 @@ package K2OpenKlipper {
             interface linkRs485Z1 : Rs485BusLink connect hostSoC.ttyS5_rs485Bus to focZ1.rs485;
             interface linkRs485TensX : Rs485BusLink connect hostSoC.ttyS5_rs485Bus to beltTensionerX.rs485;
             interface linkRs485TensY : Rs485BusLink connect hostSoC.ttyS5_rs485Bus to beltTensionerY.rs485;
+            interface linkRs485SideRfid : Rs485BusLink connect hostSoC.ttyS5_rs485Bus to sideRfidReader.rs485;
             interface linkRs485Cfs : Rs485BusLink connect hostSoC.ttyS5_rs485Bus to cfs.rs485;
             interface linkRs485E : Rs485BusLink connect nozzleMcu.extruderRs485 to focE.rs485;
         }
@@ -639,7 +649,13 @@ package K2OpenKlipper {
         }
         part def Crate_k2cam { doc /* Zero-copy V4L2 mmap H.264 -> WebRTC WHEP daemon (236 KiB RssAnon, 0% idle CPU). */ }
 
-        // --- Bare-Metal Embedded Firmware Workspace (4 #![no_std] crates) ---
+        // --- Bare-Metal Embedded Firmware Workspace (8 #![no_std] crates) ---
+        part def Crate_k2beltCore {
+            doc /* Shared #![no_std] CH32V003 belt tensioner protocol, bounded 0xF7 parser, CS1237 decoder, and integer stepper math. */
+        }
+        part def Crate_k2beltFw {
+            doc /* RV32EC bare-metal CH32V003 firmware (k2b0_023_001, <=7,168 B protecting 0x0800_3C00 cal, IWDG, warm 0x0B DFU). */
+        }
         part def Crate_k2focCore {
             doc /* Shared #![no_std] 2-phase Park/SVPWM, 144 MHz step-PLL, LESO, FWC, voltage-ellipse, 28.571 kHz SIL plant. */
         }
@@ -651,6 +667,12 @@ package K2OpenKlipper {
         }
         part def Crate_k2mcuFw {
             doc /* ARM Cortex-M4F bare-metal GD32F303 firmware (k2mc_001_000 & k2nz_001_000, <=96 KiB Bank 0 zero-wait). */
+        }
+        part def Crate_k2rfidCore {
+            doc /* Shared #![no_std] FM175XX ISO14443A/Mifare/NTAG stack, AES-128-ECB, 40 B Creality spool decoder, tap-and-latch FSM. */
+        }
+        part def Crate_k2rfidFw {
+            doc /* ARM Cortex-M23 bare-metal GD32E230 firmware (k2r0_010_001, 72 MHz, bit-banged I2C, PA6 notify, FWDGT, 0x0F diag). */
         }
 
         part def K2SoftwareStack {
@@ -668,10 +690,14 @@ package K2OpenKlipper {
             part k2gcode : Crate_k2gcode;
             part k2screen : Crate_k2screen;
             part k2cam : Crate_k2cam;
+            part k2beltCore : Crate_k2beltCore;
+            part k2beltFw : Crate_k2beltFw;
             part k2focCore : Crate_k2focCore;
             part k2focFw : Crate_k2focFw;
             part k2mcuCore : Crate_k2mcuCore;
             part k2mcuFw : Crate_k2mcuFw;
+            part k2rfidCore : Crate_k2rfidCore;
+            part k2rfidFw : Crate_k2rfidFw;
 
             // Zero-IPC Wait-Free Host Telemetry Bridge (CPU1 -> CPU0)
             interface linkWaitFree : WaitFreeHostTelemetryLink
@@ -717,6 +743,11 @@ package K2OpenKlipper {
         allocation allocFocZ : ComputeAllocation allocate k2Software.k2focFw to k2PlusSystem.focZ;
         allocation allocFocZ1 : ComputeAllocation allocate k2Software.k2focFw to k2PlusSystem.focZ1;
         allocation allocFocE : ComputeAllocation allocate k2Software.k2focFw to k2PlusSystem.focE;
+
+        // Bare-Metal Auxiliary RS485 Nodes (2x CH32V003 Belt Tensioners + GD32E230 Side-Spool RFID)
+        allocation allocBeltX : ComputeAllocation allocate k2Software.k2beltFw to k2PlusSystem.beltTensionerX;
+        allocation allocBeltY : ComputeAllocation allocate k2Software.k2beltFw to k2PlusSystem.beltTensionerY;
+        allocation allocSideRfid : ComputeAllocation allocate k2Software.k2rfidFw to k2PlusSystem.sideRfidReader;
     }
 
     // =========================================================================
