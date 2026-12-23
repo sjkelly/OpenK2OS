@@ -19,10 +19,11 @@ use k2busd::dfu::{
 use k2busd::proto::{build_frame, find_reply, parse_frame, ParsedFrame};
 use k2rfid_core::{
     derive_creality_key_a, encrypt_creality_block, ADDR_SIDE_RFID, BAUD_CODE_1250000,
-    BAUD_CODE_230400, BAUD_CODE_625000, CMD_MF_AUTHENT, CMD_SOFT_RESET, CMD_TRANSCEIVE,
-    FUNC_ENTER_BOOT, FUNC_READ_DIAG, FUNC_READ_TAG, FUNC_READ_VERSION, FUNC_SET_BAUD, FW_TAG,
-    REG_BIT_FRAMING, REG_COMMAND, REG_FIFO_DATA, REG_FIFO_LEVEL, REG_STATUS2, REG_TX_CONTROL,
-    REG_VERSION, SET_BAUD_MAGIC_0, SET_BAUD_MAGIC_1, STATUS_CRC_ERR,
+    BAUD_CODE_230400, BAUD_CODE_625000, CMD_MF_AUTHENT, CMD_POWER_DOWN, CMD_SOFT_RESET,
+    CMD_TRANSCEIVE, FUNC_ENTER_BOOT, FUNC_READ_DIAG, FUNC_READ_META, FUNC_READ_TAG,
+    FUNC_READ_VERSION, FUNC_SET_BAUD, FW_TAG, NDEF_KIND_SPOOLMAN, REG_BIT_FRAMING, REG_COMMAND,
+    REG_FIFO_DATA, REG_FIFO_LEVEL, REG_STATUS2, REG_TX_CONTROL, REG_VERSION, SET_BAUD_MAGIC_0,
+    SET_BAUD_MAGIC_1, STATUS_CRC_ERR, TAG_KIND_CREALITY_MIFARE, TAG_KIND_NTAG_NDEF,
 };
 
 const FLASH_TOTAL: usize = 64 * 1024;
@@ -164,11 +165,15 @@ struct VirtualFm175xxI2c {
     fifo_rd: usize,
     fifo_wr: usize,
     card_present: bool,
+    ntag_mode: bool,
     uid: [u8; 4],
+    ntag_uid7: [u8; 7],
+    ntag_mem: [u8; 64],
     key_a: [u8; 6],
     blocks: [[u8; 16]; 3],
     authed: bool,
     soft_resets: u32,
+    power_down_entries: u32,
     i2c_transactions: u32,
 }
 
@@ -182,6 +187,18 @@ impl VirtualFm175xxI2c {
         b6[0..8].copy_from_slice(&spool40[32..40]);
         let mut regs = [0u8; 64];
         regs[REG_VERSION as usize] = 0x88;
+        // Build a synthetic NTAG215 Type 2 NDEF Spoolman URI tag (`web+spoolman:s-42`)
+        let uri_body = b"web+spoolman:s-42";
+        let mut ntag_mem = [0u8; 64];
+        ntag_mem[0] = 0x03;
+        ntag_mem[1] = (4 + 1 + uri_body.len()) as u8;
+        ntag_mem[2] = 0xD1;
+        ntag_mem[3] = 1;
+        ntag_mem[4] = (1 + uri_body.len()) as u8;
+        ntag_mem[5] = b'U';
+        ntag_mem[6] = 0x00;
+        ntag_mem[7..7 + uri_body.len()].copy_from_slice(uri_body);
+        ntag_mem[7 + uri_body.len()] = 0xFE;
         Self {
             prev_scl: true,
             prev_sda: true,
@@ -193,7 +210,10 @@ impl VirtualFm175xxI2c {
             fifo_rd: 0,
             fifo_wr: 0,
             card_present: false,
+            ntag_mode: false,
             uid,
+            ntag_uid7: [0x04, 0xA1, 0xB2, 0xC3, 0xD4, 0xE5, 0xF6],
+            ntag_mem,
             key_a: derive_creality_key_a(uid),
             blocks: [
                 encrypt_creality_block(&b4),
@@ -202,6 +222,7 @@ impl VirtualFm175xxI2c {
             ],
             authed: false,
             soft_resets: 0,
+            power_down_entries: 0,
             i2c_transactions: 0,
         }
     }
@@ -224,20 +245,51 @@ impl VirtualFm175xxI2c {
             return;
         }
         if cmd == CMD_TRANSCEIVE && tx_len >= 1 {
-            match tx[0] {
-                0x52 => self.push_fifo(&[0x04, 0x00]),
-                0x93 if tx_len == 2 && tx[1] == 0x20 => {
-                    let bcc = self.uid[0] ^ self.uid[1] ^ self.uid[2] ^ self.uid[3];
-                    self.push_fifo(&[self.uid[0], self.uid[1], self.uid[2], self.uid[3], bcc]);
+            if self.ntag_mode {
+                match tx[0] {
+                    0x52 => self.push_fifo(&[0x44, 0x00]), // NTAG215 ATQA
+                    0x93 if tx_len == 2 && tx[1] == 0x20 => {
+                        let cl1 = [0x88, self.ntag_uid7[0], self.ntag_uid7[1], self.ntag_uid7[2]];
+                        let bcc = cl1[0] ^ cl1[1] ^ cl1[2] ^ cl1[3];
+                        self.push_fifo(&[cl1[0], cl1[1], cl1[2], cl1[3], bcc]);
+                    }
+                    0x93 if tx_len == 7 && tx[1] == 0x70 => {
+                        self.push_fifo(&[0x04]); // Cascade bit set
+                    }
+                    0x95 if tx_len == 2 && tx[1] == 0x20 => {
+                        let cl2 = [self.ntag_uid7[3], self.ntag_uid7[4], self.ntag_uid7[5], self.ntag_uid7[6]];
+                        let bcc = cl2[0] ^ cl2[1] ^ cl2[2] ^ cl2[3];
+                        self.push_fifo(&[cl2[0], cl2[1], cl2[2], cl2[3], bcc]);
+                    }
+                    0x95 if tx_len == 7 && tx[1] == 0x70 => {
+                        self.push_fifo(&[0x00]); // NTAG SAK
+                    }
+                    0x30 if tx_len == 2 && tx[1] >= 4 => {
+                        let off = ((tx[1] - 4) as usize) * 4;
+                        if off + 16 <= self.ntag_mem.len() {
+                            let mut chunk = [0u8; 16];
+                            chunk.copy_from_slice(&self.ntag_mem[off..off + 16]);
+                            self.push_fifo(&chunk);
+                        }
+                    }
+                    _ => {}
                 }
-                0x93 if tx_len == 7 && tx[1] == 0x70 => {
-                    self.push_fifo(&[0x08]);
+            } else {
+                match tx[0] {
+                    0x52 => self.push_fifo(&[0x04, 0x00]),
+                    0x93 if tx_len == 2 && tx[1] == 0x20 => {
+                        let bcc = self.uid[0] ^ self.uid[1] ^ self.uid[2] ^ self.uid[3];
+                        self.push_fifo(&[self.uid[0], self.uid[1], self.uid[2], self.uid[3], bcc]);
+                    }
+                    0x93 if tx_len == 7 && tx[1] == 0x70 => {
+                        self.push_fifo(&[0x08]);
+                    }
+                    0x30 if tx_len == 2 && self.authed && (4..=6).contains(&tx[1]) => {
+                        let blk = self.blocks[(tx[1] - 4) as usize];
+                        self.push_fifo(&blk);
+                    }
+                    _ => {}
                 }
-                0x30 if tx_len == 2 && self.authed && (4..=6).contains(&tx[1]) => {
-                    let blk = self.blocks[(tx[1] - 4) as usize];
-                    self.push_fifo(&blk);
-                }
-                _ => {}
             }
         } else if cmd == CMD_MF_AUTHENT && tx_len == 12 && tx[0] == 0x60 {
             if tx[2..8] == self.key_a && tx[8..12] == self.uid {
@@ -278,6 +330,9 @@ impl VirtualFm175xxI2c {
             self.authed = false;
             self.fifo_rd = 0;
             self.fifo_wr = 0;
+        } else if r == REG_COMMAND as usize && (val & CMD_POWER_DOWN) != 0 {
+            self.power_down_entries += 1;
+            self.regs[r] = val;
         } else if r == REG_FIFO_LEVEL as usize && (val & 0x80) != 0 {
             self.fifo_rd = 0;
             self.fifo_wr = 0;
@@ -456,6 +511,7 @@ struct Gd32E230Soc {
     usart0_rx_fifo: VecDeque<u8>,
     usart0_tx_out: Vec<u8>,
     usart0_irq_pending: bool,
+    usart0_idle_pending: bool,
     dma_ch2_ctl: u32,
     dma_ch2_cnt: u32,
     dma_ch2_reload: u32,
@@ -508,6 +564,7 @@ impl Gd32E230Soc {
             usart0_rx_fifo: VecDeque::new(),
             usart0_tx_out: Vec::new(),
             usart0_irq_pending: false,
+            usart0_idle_pending: false,
             dma_ch2_ctl: 0,
             dma_ch2_cnt: 0,
             dma_ch2_reload: 0,
@@ -544,6 +601,7 @@ impl Gd32E230Soc {
         self.usart0_rx_fifo.clear();
         self.usart0_tx_out.clear();
         self.usart0_irq_pending = false;
+        self.usart0_idle_pending = false;
         self.dma_ch2_ctl = 0;
         self.dma_ch2_cnt = 0;
         self.dma_ch2_reload = 0;
@@ -602,6 +660,9 @@ impl Gd32E230Soc {
                     (rem - 1) as u32
                 };
                 self.dma_ch2_rx_bytes += 1;
+                if (self.usart0_ctl0 & (1 << 4)) != 0 {
+                    self.usart0_idle_pending = true;
+                }
                 return;
             }
         }
@@ -686,6 +747,9 @@ impl ArmBus for Gd32E230Soc {
             0x4001_380C => Ok(self.usart0_baud),
             0x4001_381C => {
                 let mut st = (1 << 7) | (1 << 6); // TBE | TC
+                if self.usart0_idle_pending {
+                    st |= 1 << 4; // IDLEF
+                }
                 if !self.usart0_rx_fifo.is_empty() {
                     st |= 1 << 5; // RBNE
                 }
@@ -849,7 +913,13 @@ impl ArmBus for Gd32E230Soc {
                 self.usart0_ctl2 = val;
                 Ok(())
             }
-            0x4001_3818 | 0x4001_3820 => Ok(()),
+            0x4001_3818 => Ok(()),
+            0x4001_3820 => {
+                if (val & (1 << 4)) != 0 {
+                    self.usart0_idle_pending = false;
+                }
+                Ok(())
+            }
             0x4001_380C => {
                 self.usart0_baud = val;
                 Ok(())
@@ -943,11 +1013,11 @@ impl ArmBus for Gd32E230Soc {
         if primask != 0 || current_ipsr != 0 {
             return None;
         }
-        if !self.usart0_rx_fifo.is_empty()
-            && (self.usart0_ctl0 & (1 << 5)) != 0
+        if ((!self.usart0_rx_fifo.is_empty() && (self.usart0_ctl0 & (1 << 5)) != 0)
+            || (self.usart0_idle_pending && (self.usart0_ctl0 & (1 << 4)) != 0))
             && (self.nvic_iser & (1 << 27)) != 0
         {
-            return Some(16 + 27); // Exception 43 = USART0 (level-triggered on RBNE!)
+            return Some(16 + 27); // Exception 43 = USART0 (RBNE or IDLEIE wake!)
         }
         if self.timer5_irq_pending && (self.nvic_iser & (1 << 17)) != 0 {
             self.timer5_irq_pending = false;
@@ -977,6 +1047,7 @@ struct VirtualRfidReader {
     soc: Gd32E230Soc,
     rx_buf: Vec<u8>,
     tx_queue: VecDeque<u8>,
+    wfi_count: u64,
 }
 
 impl VirtualRfidReader {
@@ -990,6 +1061,7 @@ impl VirtualRfidReader {
             soc: Gd32E230Soc::new(tag_uid, spool40),
             rx_buf: Vec::new(),
             tx_queue: VecDeque::new(),
+            wfi_count: 0,
         }
     }
 
@@ -1036,7 +1108,12 @@ impl VirtualRfidReader {
         for _ in 0..ms_ticks {
             for _ in 0..insns_per_ms {
                 match self.cpu.step(&mut self.soc, 1) {
-                    Ok(StepOutcome::Executed) | Ok(StepOutcome::Wfi) => {}
+                    Ok(StepOutcome::Executed) => {}
+                    Ok(StepOutcome::Wfi) => {
+                        self.wfi_count += 1;
+                        // Sleep until TIMER5 1 ms tick or USART0 IDLEF wakes CPU!
+                        break;
+                    }
                     Ok(StepOutcome::SystemReset) => {
                         self.soc.reset_requested = false;
                         self.in_bootloader = true;
@@ -1221,7 +1298,7 @@ fn xfer_rfid(port: &mut VirtualRfidReader, func: u8, data: &[u8]) -> ParsedFrame
 fn gd32e230_rfid_dfu_bitbang_i2c_aes_spool_latch_pa6_and_rollback() {
     let img = load_k2rfid_bin().expect("load real compiled k2rfid-gd32e230.bin");
     let info = inspect_rfid_image(&img, false).expect("k2rfid image must pass strict audit");
-    assert_eq!(info.version_tag, "k2r0_010_002");
+    assert_eq!(info.version_tag, "k2r0_010_003");
     assert_eq!(info.initial_msp_hex, "0x20002000");
 
     // Live-probed K2 Plus 0x11 GD32E230 UID + realistic encrypted Creality Hyper PLA spool tag!
@@ -1316,10 +1393,53 @@ fn gd32e230_rfid_dfu_bitbang_i2c_aes_spool_latch_pa6_and_rollback() {
     port.step_app_ms(30, 15_000);
     assert!(port.soc.pa6_is_high(), "PA6 must stay HIGH until host reads 0x02");
 
-    // 8. Host reads 0x02 -> gets EXACT 40 B decrypted spool record AND clears PA6 LOW!
+    // 8. Host reads 0x15 metadata (non-destructive) AND 0x02 (40 B decrypted spool record + clears PA6 LOW!)
+    let meta_mf = xfer_rfid(&mut port, FUNC_READ_META, &[]);
+    assert_eq!(meta_mf.payload[0], TAG_KIND_CREALITY_MIFARE);
+    assert_eq!(meta_mf.payload[1], 4);
+    assert_eq!(&meta_mf.payload[2..6], &[0xDE, 0xAD, 0xBE, 0xEF]);
+    assert!(port.soc.pa6_is_high(), "0x15 meta read must NOT clear PA6");
+
     let tag_rep = xfer_rfid(&mut port, FUNC_READ_TAG, &[]);
     assert_eq!(tag_rep.payload.as_slice(), &spool40);
     assert!(!port.soc.pa6_is_high(), "0x02 read must clear PA6 LOW!");
+
+    // 8a. Wait out 2.0 s tag-removal cooldown (verifying FM175XX PowerDown + GD32E230 WFI sleep!),
+    //     then tap an NTAG215 Spoolman NDEF tag (`web+spoolman:s-42`) and verify 0x15 decode!
+    port.step_app_ms(2_300, 15_000);
+    assert!(
+        port.soc.fm175xx.power_down_entries >= 1,
+        "FM175XX must enter soft PowerDown (0x10) during idle/cooldown!"
+    );
+    assert!(
+        port.wfi_count >= 10,
+        "GD32E230 Cortex-M23 must sleep in WFI during delay_ms() waits! (wfi_count={})",
+        port.wfi_count
+    );
+
+    port.soc.fm175xx.ntag_mode = true;
+    port.soc.fm175xx.card_present = true;
+    for _ in 0..40 {
+        port.step_app_ms(20, 20_000);
+        if port.soc.pa6_is_high() {
+            break;
+        }
+    }
+    assert!(
+        port.soc.pa6_is_high(),
+        "PA6 notify pin MUST rise HIGH after NTAG215 NDEF tag decode!"
+    );
+    let meta_ntag = xfer_rfid(&mut port, FUNC_READ_META, &[]);
+    assert_eq!(meta_ntag.payload[0], TAG_KIND_NTAG_NDEF);
+    assert_eq!(meta_ntag.payload[1], 7);
+    assert_eq!(&meta_ntag.payload[2..9], &[0x04, 0xA1, 0xB2, 0xC3, 0xD4, 0xE5, 0xF6]);
+    assert_eq!(meta_ntag.payload[9], NDEF_KIND_SPOOLMAN);
+    let plen = meta_ntag.payload[10] as usize;
+    assert_eq!(&meta_ntag.payload[11..11 + plen], b"web+spoolman:s-42");
+    let ntag_02 = xfer_rfid(&mut port, FUNC_READ_TAG, &[]);
+    assert_eq!(ntag_02.payload.len(), 40);
+    assert!(!port.soc.pa6_is_high(), "0x02 clears PA6 after NTAG read");
+    port.soc.fm175xx.card_present = false;
 
     // 8b. Verify dynamic RS-485 baud (`FUNC_SET_BAUD = 0x0D`):
     //     Broadcast 625k (`BAUD=115`) -> Unicast 1.25M (`BAUD=58`) -> valid peer frame refreshes
@@ -1364,7 +1484,7 @@ fn gd32e230_rfid_dfu_bitbang_i2c_aes_spool_latch_pa6_and_rollback() {
 
     let probed =
         probe_rfid_g21_ex(&mut port, true, DFU_ADDR_ASSIGNED_RFID_DEFAULT, true).expect("warm 0x0B probe+exit");
-    assert_eq!(probed.boot_version_ascii, "rfd0_010_G21-k2r0_010_002");
+    assert_eq!(probed.boot_version_ascii, "rfd0_010_G21-k2r0_010_003");
     assert_eq!(probed.sector_size_bytes, 128);
     assert!(probed.exited_to_app && !port.in_bootloader);
     // Allow booted app to finish gd32e230_boot_init() before issuing warm 0x0B rollback.

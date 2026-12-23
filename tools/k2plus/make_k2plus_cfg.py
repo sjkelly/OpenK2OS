@@ -774,6 +774,7 @@ heating_gain: 1
 [heater_fan ptc_fan]
 pin: !PB14
 enable_pin: PB2
+cycle_time: 0.00004  # 25 kHz ultrasonic hardware PWM on mcu TIMER0_CH1_ON (12.2-bit, zero whine)
 heater: chamber_heater
 heater_temp: 100
 fan_speed: 1.0
@@ -794,6 +795,11 @@ heating_gain: 1.0
 [k2_belt_tension]
 #target: 140
 #tolerance: 0.15
+
+# K2 Plus side-spool RFID reader (0x11, k2rfid-fw): event-driven PA6 -> mcu:PA5
+# hardware notify line triggers zero-polling 0x02/0x15 spool reads on tap!
+[k2_side_rfid]
+notify_pin: PA5
 
 # Z tilt at print start: "auto" keeps an active session tram or puts back the
 # last Z_TILT_ADJUST result via Z_TILT_APPLY_SAVED without probing (falling back

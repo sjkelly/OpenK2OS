@@ -86,6 +86,45 @@ pub struct PinState {
     pub high: bool,
 }
 
+/// Hardware-paired heater-to-NTC-thermistor safety zone enforced independently on-MCU.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThermalZoneSpec {
+    pub heater_pin: u8,
+    pub therm_pin: u8,
+    /// Maximum sustained high-duty (`>= 85%`) milliseconds allowed without an NTC ADC drop.
+    pub high_duty_timeout_ms: u32,
+    /// Minimum 12-bit averaged NTC ADC drop (`LSB`, NTC drops as temp rises) proving real heating.
+    pub min_drop_lsb: u16,
+    /// Below this 12-bit ADC count (near high-temp NTC saturation), disable slope check so
+    /// high-temperature steady-state never false-trips (`min_value`/`max_value` + step-jump remain active).
+    pub hot_saturation_lsb: u16,
+}
+
+pub const MAIN_THERMAL_ZONES: &[ThermalZoneSpec] = &[
+    ThermalZoneSpec {
+        heater_pin: PC8,  // Bed heater (AC SSR)
+        therm_pin: PC4,   // Bed NTC thermistor (EPCOS 100K)
+        high_duty_timeout_ms: 120_000,
+        min_drop_lsb: 6,
+        hot_saturation_lsb: 400,
+    },
+    ThermalZoneSpec {
+        heater_pin: PC12, // Chamber PTC heater
+        therm_pin: PC5,   // Chamber NTC thermistor (EPCOS 100K)
+        high_duty_timeout_ms: 600_000,
+        min_drop_lsb: 4,
+        hot_saturation_lsb: 1500,
+    },
+];
+
+pub const NOZZLE_THERMAL_ZONES: &[ThermalZoneSpec] = &[ThermalZoneSpec {
+    heater_pin: PB8, // Hotend ceramic heater
+    therm_pin: PA0,  // Hotend NTC thermistor (k2_nozzle_thermistor)
+    high_duty_timeout_ms: 25_000,
+    min_drop_lsb: 8,
+    hot_saturation_lsb: 220,
+}];
+
 /// Stock `mcu0_140` `INITIAL_PINS = "!PB1,!PB2,!PB3,!PB4,!PA0,PB0,PA12,!PC8,!PC12"`.
 pub const MAIN_INITIAL_PINS: &[PinState] = &[
     PinState { pin: PB1, high: false },
@@ -177,6 +216,14 @@ impl BoardProfile {
         match self {
             Self::MainGd32f303xe => MAIN_FAULT_SAFE_PINS,
             Self::NozzleGd32f303xb => NOZZLE_FAULT_SAFE_PINS,
+        }
+    }
+
+    #[inline]
+    pub const fn thermal_zones(self) -> &'static [ThermalZoneSpec] {
+        match self {
+            Self::MainGd32f303xe => MAIN_THERMAL_ZONES,
+            Self::NozzleGd32f303xb => NOZZLE_THERMAL_ZONES,
         }
     }
 

@@ -26,9 +26,9 @@ fn build_dict_json(is_nozzle: bool) -> String {
         r#"{"ADC_TEMPERATURE":254,"PA0":[0,16],"PB0":[16,16],"PC0":[32,16],"PD0":[48,16]}"#
     };
     let version = if is_nozzle {
-        "k2mcu-fw-0.1.0-noz0-gd32f303xb"
+        "k2mcu-fw-0.1.1-noz0-gd32f303xb-k2nz_001_001"
     } else {
-        "k2mcu-fw-0.1.0-mcu0-gd32f303xe"
+        "k2mcu-fw-0.1.1-mcu0-gd32f303xe-k2mc_001_001"
     };
 
     format!(

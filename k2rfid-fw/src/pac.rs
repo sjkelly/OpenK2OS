@@ -59,6 +59,7 @@ pub const USART0_TDATA: u32 = USART0_BASE + 0x28;
 pub const USART_CTL0_UEN: u32 = 1 << 0;
 pub const USART_CTL0_REN: u32 = 1 << 2;
 pub const USART_CTL0_TEN: u32 = 1 << 3;
+pub const USART_CTL0_IDLEIE: u32 = 1 << 4;
 pub const USART_CTL0_RBNEIE: u32 = 1 << 5;
 pub const USART_CTL0_RTIE: u32 = 1 << 26;
 pub const USART_CTL1_RTEN: u32 = 1 << 23;
@@ -66,11 +67,13 @@ pub const USART_CTL2_DENR: u32 = 1 << 6;
 pub const USART_STAT_FERR: u32 = 1 << 1;
 pub const USART_STAT_NERR: u32 = 1 << 2;
 pub const USART_STAT_ORERR: u32 = 1 << 3;
+pub const USART_STAT_IDLEF: u32 = 1 << 4;
 pub const USART_STAT_RBNE: u32 = 1 << 5;
 pub const USART_STAT_TC: u32 = 1 << 6;
 pub const USART_STAT_TBE: u32 = 1 << 7;
 pub const USART_STAT_RTF: u32 = 1 << 11;
-pub const USART_INTC_CLEAR_ALL: u32 = (1 << 1) | (1 << 2) | (1 << 3) | (1 << 6) | (1 << 11);
+pub const USART_INTC_CLEAR_ALL: u32 =
+    (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 6) | (1 << 11);
 
 /// `USART0` `BAUD` divisors at `72.000 MHz` PCLK2:
 /// - `230,400`: `312` (`+0.16%`)

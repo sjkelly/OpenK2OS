@@ -1,0 +1,429 @@
+#!/bin/sh
+# Single-command self-healing 10-MCU firmware auditor & fleet flasher for K2-OpenKlipper OS.
+# Audits and safely updates all 6 bundled open-source firmware artifacts across all 10 printer MCUs:
+#   - k2rfid-fw (GD32E230,  0x11)
+#   - k2belt-fw (CH32V003,  0x21 X / 0x22 Y)
+#   - k2foc-fw  (CH32V303,  0x81..0x84 X/Y/Z/Z1 + E 022)
+#   - k2mcu-fw  (GD32F303,  noz0 / mcu0)
+set -eu
+
+FW_ROOT="${K2_FW_ROOT:-/opt/k2-openklipper/firmware}"
+MCU0_BIN="$FW_ROOT/k2mcu/k2mcu-main-gd32f303xe.bin"
+NOZ0_BIN="$FW_ROOT/k2mcu/k2mcu-noz-gd32f303xb.bin"
+FOC_AXIS_BIN="$FW_ROOT/k2foc/k2foc-023-axis.bin"
+FOC_E_BIN="$FW_ROOT/k2foc/k2foc-022-extruder.bin"
+BELT_BIN="$FW_ROOT/k2belt/k2belt-ch32v003.bin"
+RFID_BIN="$FW_ROOT/k2rfid/k2rfid-gd32e230.bin"
+
+K2BUSD="${K2BUSD_BIN:-/usr/bin/k2busd}"
+K2KLIPPY="${K2KLIPPY_BIN:-/usr/bin/k2klippy}"
+K2HOST_SVC="${K2HOST_SVC:-/run/service/k2host}"
+MOONRAKER_URL="${K2_MOONRAKER_URL:-http://127.0.0.1:4408}"
+WAIT_BOOT_MS="4000"
+
+ONLY="stale"
+EXECUTE="0"
+STATUS_ONLY="0"
+FORCE_HOT="0"
+
+usage() {
+    cat <<'EOF'
+Usage: k2-flash-fleet [OPTIONS]
+
+Audit (default --dry-run) or self-heal/flash (--execute) all 10 K2 Plus MCUs
+from the 6 firmware binaries bundled under /opt/k2-openklipper/firmware/.
+
+Options:
+  --status                       Compare bundled manifests against live MCUs
+  --dry-run                      Validate every bundled image without stopping k2host (default)
+  --execute                      Stop k2host, flash selected MCUs safely, and restart k2host
+  --only stale|all|mcu|foc|belt|rfid
+                                 Target subset (default: stale -> flash only outdated MCUs)
+  --wait-boot-ms MS              Bootloader handshake timeout in ms (default: 4000)
+  --force-hot                    Bypass live heater temperature safety check (< 48 C)
+  -h, --help                     Show this help
+EOF
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --status)
+            STATUS_ONLY="1"
+            shift
+            ;;
+        --dry-run)
+            EXECUTE="0"
+            shift
+            ;;
+        --execute)
+            EXECUTE="1"
+            shift
+            ;;
+        --only)
+            ONLY="${2:-}"
+            shift 2
+            ;;
+        --wait-boot-ms)
+            WAIT_BOOT_MS="${2:-}"
+            shift 2
+            ;;
+        --force-hot)
+            FORCE_HOT="1"
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "ERROR: unknown option: $1" >&2
+            usage >&2
+            exit 2
+            ;;
+    esac
+done
+
+case "$ONLY" in
+    stale|all|mcu|foc|belt|rfid) ;;
+    *)
+        echo "ERROR: invalid --only '$ONLY' (expected stale, all, mcu, foc, belt, or rfid)" >&2
+        exit 2
+        ;;
+esac
+
+manifest_field() {
+    mpath="$1"
+    key="$2"
+    [ -f "$mpath" ] || { printf '%s' "?"; return 0; }
+    awk -v k="$key" '
+        BEGIN { RS=","; val=""; }
+        $0 ~ ("\"" k "\"") {
+            s=$0;
+            sub(".*\"" k "\"[ \t]*:[ \t]*\"?", "", s);
+            sub(/["}].*/, "", s);
+            gsub(/[ \t\r\n]/, "", s);
+            val=s;
+        }
+        END { printf "%s", (val != "" ? val : "?"); }
+    ' "$mpath"
+}
+
+hex_to_ascii_tag() {
+    # Extract printable ASCII tag from a 0x0F RS-485 reply hex string (`f7 <addr> <len> 00 0f <tag12..> <crc>`).
+    hex="$1"
+    [ "${#hex}" -ge 14 ] || return 0
+    # Strip 5-byte header (10 hex chars) and 1-byte CRC (2 hex chars), keep up to 12 bytes (24 hex chars).
+    body="${hex#??????????}"
+    [ "${#body}" -ge 2 ] || return 0
+    body="${body%??}"
+    awk -v h="$body" '
+        BEGIN {
+            hex = "0123456789abcdef";
+            hl = tolower(h);
+            out = "";
+            n = length(hl);
+            if (n > 24) n = 24;
+            for (i = 1; i + 1 <= n; i += 2) {
+                hi = index(hex, substr(hl, i, 1)) - 1;
+                lo = index(hex, substr(hl, i + 1, 1)) - 1;
+                if (hi < 0 || lo < 0) break;
+                b = hi * 16 + lo;
+                if (b == 0) break;
+                if (b >= 33 && b <= 126) out = out sprintf("%c", b);
+            }
+            printf "%s", out;
+        }
+    '
+}
+
+query_rs485_tag() {
+    addr="$1"
+    [ -x "$K2BUSD" ] || { printf '%s' "offline"; return 0; }
+    resp=$("$K2BUSD" ctl xfer "$addr" 000f --read-len 64 --timeout-ms 150 2>/dev/null || true)
+    [ -n "$resp" ] || { printf '%s' "offline"; return 0; }
+    hex=$(printf '%s' "$resp" | awk '
+        BEGIN { RS=","; val=""; }
+        /"resp"/ {
+            s=$0; sub(/.*"resp"[ \t]*:[ \t]*"/, "", s); sub(/".*/, "", s); val=s;
+        }
+        END { printf "%s", val; }
+    ')
+    tag=$(hex_to_ascii_tag "$hex")
+    if [ -n "$tag" ]; then
+        printf '%s' "$tag"
+    else
+        printf '%s' "unknown"
+    fi
+}
+
+query_moonraker_mcu_version() {
+    qobj="$1"
+    command -v wget >/dev/null 2>&1 || { printf '%s' "offline"; return 0; }
+    json=$(wget -q -T 2 -O - "${MOONRAKER_URL}/printer/objects/query?${qobj}" 2>/dev/null || true)
+    [ -n "$json" ] || { printf '%s' "offline"; return 0; }
+    ver=$(printf '%s' "$json" | awk '
+        BEGIN { RS=","; val=""; }
+        /"mcu_version"/ {
+            s=$0; sub(/.*"mcu_version"[ \t]*:[ \t]*"/, "", s); sub(/".*/, "", s); val=s;
+        }
+        END { printf "%s", val; }
+    ')
+    if [ -n "$ver" ]; then
+        printf '%s' "$ver"
+    else
+        printf '%s' "offline"
+    fi
+}
+
+BUNDLE_MCU0_TAG=$(manifest_field "$FW_ROOT/k2mcu/k2mcu-main-gd32f303xe.manifest.json" "version_tag_ascii")
+BUNDLE_NOZ0_TAG=$(manifest_field "$FW_ROOT/k2mcu/k2mcu-noz-gd32f303xb.manifest.json" "version_tag_ascii")
+BUNDLE_FOC_AXIS_TAG=$(manifest_field "$FW_ROOT/k2foc/k2foc-023-axis.manifest.json" "version_tag_ascii")
+BUNDLE_FOC_E_TAG=$(manifest_field "$FW_ROOT/k2foc/k2foc-022-extruder.manifest.json" "version_tag_ascii")
+BUNDLE_BELT_TAG=$(manifest_field "$FW_ROOT/k2belt/k2belt-ch32v003.manifest.json" "version_tag_ascii")
+BUNDLE_RFID_TAG=$(manifest_field "$FW_ROOT/k2rfid/k2rfid-gd32e230.manifest.json" "version_tag_ascii")
+
+LIVE_MCU0=""
+LIVE_NOZ0=""
+LIVE_0X81=""
+LIVE_0X82=""
+LIVE_0X83=""
+LIVE_0X84=""
+LIVE_0X21=""
+LIVE_0X22=""
+LIVE_0X11=""
+
+probe_live_fleet() {
+    LIVE_MCU0=$(query_moonraker_mcu_version "mcu")
+    LIVE_NOZ0=$(query_moonraker_mcu_version "mcu%20nozzle_mcu")
+    LIVE_0X81=$(query_rs485_tag "0x81")
+    LIVE_0X82=$(query_rs485_tag "0x82")
+    LIVE_0X83=$(query_rs485_tag "0x83")
+    LIVE_0X84=$(query_rs485_tag "0x84")
+    LIVE_0X21=$(query_rs485_tag "0x21")
+    LIVE_0X22=$(query_rs485_tag "0x22")
+    LIVE_0X11=$(query_rs485_tag "0x11")
+}
+
+tag_state() {
+    live="$1"
+    want="$2"
+    if [ "$live" = "offline" ]; then
+        printf '%s' "OFFLINE"
+    elif [ "$want" != "?" ] && [ "$live" = "$want" ]; then
+        printf '%s' "UP_TO_DATE"
+    elif [ "$want" != "?" ] && case "$live" in *"$want"*) true ;; *) false ;; esac; then
+        printf '%s' "UP_TO_DATE"
+    else
+        printf '%s' "STALE"
+    fi
+}
+
+print_status() {
+    probe_live_fleet
+    echo "=== Bundled Firmware Manifests ($FW_ROOT) ==="
+    for pair in \
+        "mcu0:$FW_ROOT/k2mcu/k2mcu-main-gd32f303xe.manifest.json" \
+        "noz0:$FW_ROOT/k2mcu/k2mcu-noz-gd32f303xb.manifest.json" \
+        "foc-axis:$FW_ROOT/k2foc/k2foc-023-axis.manifest.json" \
+        "foc-e:$FW_ROOT/k2foc/k2foc-022-extruder.manifest.json" \
+        "belt:$FW_ROOT/k2belt/k2belt-ch32v003.manifest.json" \
+        "rfid:$FW_ROOT/k2rfid/k2rfid-gd32e230.manifest.json"; do
+        label="${pair%%:*}"
+        mp="${pair#*:}"
+        tag=$(manifest_field "$mp" "version_tag_ascii")
+        sz=$(manifest_field "$mp" "size_bytes")
+        crc=$(manifest_field "$mp" "stored_crc16")
+        printf '  %-10s tag=%-14s size=%-7s crc16=%s\n' "$label" "$tag" "${sz}B" "$crc"
+    done
+
+    echo "=== Live 10-MCU Fleet Audit ==="
+    printf '  %-12s live=%-24s bundled=%-14s state=%s\n' "mcu0" "$LIVE_MCU0" "$BUNDLE_MCU0_TAG" "$(tag_state "$LIVE_MCU0" "$BUNDLE_MCU0_TAG")"
+    printf '  %-12s live=%-24s bundled=%-14s state=%s\n' "noz0" "$LIVE_NOZ0" "$BUNDLE_NOZ0_TAG" "$(tag_state "$LIVE_NOZ0" "$BUNDLE_NOZ0_TAG")"
+    printf '  %-12s live=%-24s bundled=%-14s state=%s\n' "foc-x(0x81)" "$LIVE_0X81" "$BUNDLE_FOC_AXIS_TAG" "$(tag_state "$LIVE_0X81" "$BUNDLE_FOC_AXIS_TAG")"
+    printf '  %-12s live=%-24s bundled=%-14s state=%s\n' "foc-y(0x82)" "$LIVE_0X82" "$BUNDLE_FOC_AXIS_TAG" "$(tag_state "$LIVE_0X82" "$BUNDLE_FOC_AXIS_TAG")"
+    printf '  %-12s live=%-24s bundled=%-14s state=%s\n' "foc-z(0x83)" "$LIVE_0X83" "$BUNDLE_FOC_AXIS_TAG" "$(tag_state "$LIVE_0X83" "$BUNDLE_FOC_AXIS_TAG")"
+    printf '  %-12s live=%-24s bundled=%-14s state=%s\n' "foc-z1(0x84)" "$LIVE_0X84" "$BUNDLE_FOC_AXIS_TAG" "$(tag_state "$LIVE_0X84" "$BUNDLE_FOC_AXIS_TAG")"
+    printf '  %-12s live=%-24s bundled=%-14s state=%s\n' "foc-e(022)" "(via nozzle_mcu)" "$BUNDLE_FOC_E_TAG" "MANUAL_OR_ALL"
+    printf '  %-12s live=%-24s bundled=%-14s state=%s\n' "belt-x(0x21)" "$LIVE_0X21" "$BUNDLE_BELT_TAG" "$(tag_state "$LIVE_0X21" "$BUNDLE_BELT_TAG")"
+    printf '  %-12s live=%-24s bundled=%-14s state=%s\n' "belt-y(0x22)" "$LIVE_0X22" "$BUNDLE_BELT_TAG" "$(tag_state "$LIVE_0X22" "$BUNDLE_BELT_TAG")"
+    printf '  %-12s live=%-24s bundled=%-14s state=%s\n' "rfid(0x11)" "$LIVE_0X11" "$BUNDLE_RFID_TAG" "$(tag_state "$LIVE_0X11" "$BUNDLE_RFID_TAG")"
+}
+
+if [ "$STATUS_ONLY" = "1" ]; then
+    print_status
+    exit 0
+fi
+
+if [ ! -x "$K2BUSD" ]; then
+    echo "ERROR: k2busd not found or not executable at $K2BUSD" >&2
+    exit 1
+fi
+
+check_heaters_safe() {
+    [ "$FORCE_HOT" = "1" ] && return 0
+    command -v wget >/dev/null 2>&1 || return 0
+    json=$(wget -q -T 2 -O - "${MOONRAKER_URL}/printer/objects/query?extruder&heater_bed&heater_generic%20chamber_heater" 2>/dev/null || true)
+    [ -n "$json" ] || return 0
+    unsafe=$(printf '%s' "$json" | awk '
+        BEGIN { RS=","; bad=0; }
+        /"target"[ \t]*:[ \t]*[0-9.]+/ {
+            s=$0; sub(/.*"target"[ \t]*:[ \t]*/, "", s); sub(/[^0-9.].*/, "", s);
+            if (s + 0 > 0.0) bad=1;
+        }
+        /"temperature"[ \t]*:[ \t]*[0-9.]+/ {
+            s=$0; sub(/.*"temperature"[ \t]*:[ \t]*/, "", s); sub(/[^0-9.].*/, "", s);
+            if (s + 0 > 48.0) bad=1;
+        }
+        END { print bad; }
+    ')
+    if [ "$unsafe" = "1" ]; then
+        echo "ERROR: refusing fleet flash while a heater is active or > 48 C (cool down first, or pass --force-hot)" >&2
+        exit 1
+    fi
+}
+
+DO_RFID="0"
+DO_BELT_X="0"
+DO_BELT_Y="0"
+DO_FOC_X="0"
+DO_FOC_Y="0"
+DO_FOC_Z="0"
+DO_FOC_Z1="0"
+DO_FOC_E="0"
+DO_NOZ0="0"
+DO_MCU0="0"
+
+select_targets() {
+    case "$ONLY" in
+        all)
+            DO_RFID="1"; DO_BELT_X="1"; DO_BELT_Y="1"
+            DO_FOC_X="1"; DO_FOC_Y="1"; DO_FOC_Z="1"; DO_FOC_Z1="1"; DO_FOC_E="1"
+            DO_NOZ0="1"; DO_MCU0="1"
+            ;;
+        mcu)
+            DO_NOZ0="1"; DO_MCU0="1"
+            ;;
+        foc)
+            DO_FOC_X="1"; DO_FOC_Y="1"; DO_FOC_Z="1"; DO_FOC_Z1="1"; DO_FOC_E="1"
+            ;;
+        belt)
+            DO_BELT_X="1"; DO_BELT_Y="1"
+            ;;
+        rfid)
+            DO_RFID="1"
+            ;;
+        stale)
+            probe_live_fleet
+            if [ "$(tag_state "$LIVE_0X11" "$BUNDLE_RFID_TAG")" = "STALE" ]; then DO_RFID="1"; fi
+            if [ "$(tag_state "$LIVE_0X21" "$BUNDLE_BELT_TAG")" = "STALE" ]; then DO_BELT_X="1"; fi
+            if [ "$(tag_state "$LIVE_0X22" "$BUNDLE_BELT_TAG")" = "STALE" ]; then DO_BELT_Y="1"; fi
+            if [ "$(tag_state "$LIVE_0X81" "$BUNDLE_FOC_AXIS_TAG")" = "STALE" ]; then DO_FOC_X="1"; fi
+            if [ "$(tag_state "$LIVE_0X82" "$BUNDLE_FOC_AXIS_TAG")" = "STALE" ]; then DO_FOC_Y="1"; fi
+            if [ "$(tag_state "$LIVE_0X83" "$BUNDLE_FOC_AXIS_TAG")" = "STALE" ]; then DO_FOC_Z="1"; fi
+            if [ "$(tag_state "$LIVE_0X84" "$BUNDLE_FOC_AXIS_TAG")" = "STALE" ]; then DO_FOC_Z1="1"; fi
+            if [ "$(tag_state "$LIVE_NOZ0" "$BUNDLE_NOZ0_TAG")" = "STALE" ]; then DO_NOZ0="1"; fi
+            if [ "$(tag_state "$LIVE_MCU0" "$BUNDLE_MCU0_TAG")" = "STALE" ]; then DO_MCU0="1"; fi
+            ;;
+    esac
+}
+
+select_targets
+
+ANY_SELECTED=$((DO_RFID + DO_BELT_X + DO_BELT_Y + DO_FOC_X + DO_FOC_Y + DO_FOC_Z + DO_FOC_Z1 + DO_FOC_E + DO_NOZ0 + DO_MCU0))
+if [ "$ANY_SELECTED" -eq 0 ]; then
+    echo "All probed MCUs are already UP_TO_DATE (nothing to flash for --only $ONLY)."
+    exit 0
+fi
+
+# 1. Always dry-run validate every selected image BEFORE touching k2host
+validate_bin() {
+    [ -f "$1" ] || { echo "ERROR: firmware image missing: $1" >&2; exit 1; }
+}
+
+if [ "$DO_RFID" = "1" ]; then
+    validate_bin "$RFID_BIN"
+    "$K2BUSD" dfu flash-rfid "$RFID_BIN" --dry-run
+fi
+if [ "$DO_BELT_X" = "1" ] || [ "$DO_BELT_Y" = "1" ]; then
+    validate_bin "$BELT_BIN"
+    "$K2BUSD" dfu flash-belt "$BELT_BIN" --dry-run
+fi
+if [ "$DO_FOC_X" = "1" ] || [ "$DO_FOC_Y" = "1" ] || [ "$DO_FOC_Z" = "1" ] || [ "$DO_FOC_Z1" = "1" ]; then
+    validate_bin "$FOC_AXIS_BIN"
+    "$K2BUSD" dfu flash-023 "$FOC_AXIS_BIN" --addr 0x81 --dry-run
+fi
+if [ "$DO_FOC_E" = "1" ]; then
+    validate_bin "$FOC_E_BIN"
+    "$K2BUSD" dfu flash-022 "$FOC_E_BIN" --dry-run
+fi
+if [ "$DO_NOZ0" = "1" ]; then
+    validate_bin "$NOZ0_BIN"
+    "$K2BUSD" dfu flash-mcu "$NOZ0_BIN" --target noz0 --dry-run
+fi
+if [ "$DO_MCU0" = "1" ]; then
+    validate_bin "$MCU0_BIN"
+    "$K2BUSD" dfu flash-mcu "$MCU0_BIN" --target mcu0 --dry-run
+fi
+
+if [ "$EXECUTE" != "1" ]; then
+    echo "Dry-run validation passed ($ANY_SELECTED target(s) selected for --only $ONLY)."
+    exit 0
+fi
+
+# 2. Live execution: verify heaters cold, demote RS-485 bus cleanly, stop k2host with guaranteed restart trap
+check_heaters_safe
+"$K2BUSD" ctl set-baud 230400 >/dev/null 2>&1 || true
+
+RESTART_K2HOST="0"
+if [ -d "$K2HOST_SVC" ] && command -v s6-svc >/dev/null 2>&1; then
+    RESTART_K2HOST="1"
+    cleanup() {
+        if [ "$RESTART_K2HOST" = "1" ]; then
+            echo "Starting k2host..." >&2
+            s6-svc -u "$K2HOST_SVC" >/dev/null 2>&1 || true
+        fi
+    }
+    trap cleanup EXIT INT TERM
+    echo "Stopping k2host..." >&2
+    s6-svc -d "$K2HOST_SVC"
+    sleep 2
+fi
+
+# Flash order: aux RS-485 -> FOC axes (omit --verify-wake to preserve multi-drop straps!) -> E 022 -> noz0 -> mcu0
+if [ "$DO_RFID" = "1" ]; then
+    echo "Flashing side RFID (0x11)..." >&2
+    "$K2BUSD" dfu flash-rfid "$RFID_BIN" --enter-boot --verify-wake --execute
+fi
+if [ "$DO_BELT_X" = "1" ]; then
+    echo "Flashing belt tensioner X (0x21)..." >&2
+    "$K2BUSD" dfu flash-belt "$BELT_BIN" --addr 0x21 --verify-wake --execute
+fi
+if [ "$DO_BELT_Y" = "1" ]; then
+    echo "Flashing belt tensioner Y (0x22)..." >&2
+    "$K2BUSD" dfu flash-belt "$BELT_BIN" --addr 0x22 --verify-wake --execute
+fi
+for pair in "0x81:$DO_FOC_X" "0x82:$DO_FOC_Y" "0x83:$DO_FOC_Z" "0x84:$DO_FOC_Z1"; do
+    addr="${pair%%:*}"
+    flag="${pair#*:}"
+    if [ "$flag" = "1" ]; then
+        echo "Flashing FOC axis $addr..." >&2
+        "$K2BUSD" dfu flash-023 "$FOC_AXIS_BIN" --addr "$addr" --enter-boot --execute
+    fi
+done
+if [ "$DO_FOC_E" = "1" ]; then
+    echo "Entering warm 022 extruder bootloader and flashing E..." >&2
+    if [ -x "$K2KLIPPY" ]; then
+        "$K2KLIPPY" enter-022-boot --serial /dev/ttyS3 --baud 1250000 >/dev/null 2>&1 || true
+    fi
+    "$K2BUSD" dfu flash-022 "$FOC_E_BIN" --wait-boot-ms "$WAIT_BOOT_MS" --execute
+fi
+if [ "$DO_NOZ0" = "1" ]; then
+    echo "Flashing nozzle_mcu (noz0)..." >&2
+    "$K2BUSD" dfu flash-mcu "$NOZ0_BIN" --target noz0 --enter-boot --wait-boot-ms "$WAIT_BOOT_MS" --execute
+fi
+if [ "$DO_MCU0" = "1" ]; then
+    echo "Flashing mainboard mcu (mcu0)..." >&2
+    "$K2BUSD" dfu flash-mcu "$MCU0_BIN" --target mcu0 --enter-boot --wait-boot-ms "$WAIT_BOOT_MS" --execute
+fi
+
+echo "Fleet firmware update complete ($ANY_SELECTED target(s) flashed)." >&2

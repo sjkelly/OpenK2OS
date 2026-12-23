@@ -97,7 +97,7 @@ mod fw_target {
             io.diag.i2c_errors = scanner.i2c_errors;
 
             if let Some(rec) = new_rec {
-                io.proto.latch_record(rec);
+                io.proto.latch_tag(rec, scanner.last_meta);
                 set_notify_pin(true);
                 io.diag.pa6_high = notify_pin_is_high();
             }

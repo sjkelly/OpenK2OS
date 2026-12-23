@@ -5275,16 +5275,52 @@ impl HeaterManager {
 
 const FAN_PIN_MIN_TIME: f64 = 0.100;
 
+#[derive(Debug, Clone, Copy)]
+pub struct FanRpmControlConfig {
+    pub max_rpm: f64,
+    pub kp: f64,
+    pub ki: f64,
+    pub min_duty: f64,
+    pub stall_timeout_s: f64,
+}
+
+impl Default for FanRpmControlConfig {
+    fn default() -> Self {
+        Self {
+            // Matched to K2 Plus 4-wire blowers (~12,300 RPM @ 25 kHz, tau ~1.4 s, 1.0 s EXTI tach).
+            // Loop gains keep K_p*K ≈ 0.15 and T_i ≈ 1.5 s (pole-zero cancellation -> critically damped).
+            max_rpm: 12_500.0,
+            kp: 0.000_012,
+            ki: 0.000_008,
+            min_duty: 0.15,
+            stall_timeout_s: 3.5,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct FanRpmControlState {
+    target_rpm: Option<f64>,
+    integral: f64,
+    last_step_time: f64,
+    settle_remaining_s: f64,
+    zero_rpm_since: Option<f64>,
+    stalled: bool,
+    stall_warned: bool,
+}
+
 pub struct CoolingFan {
     pub name: String,
     pub max_power: f64,
     pub kick_start_time: f64,
     pub off_below: f64,
+    pub rpm_cfg: FanRpmControlConfig,
     pwms: Vec<Arc<McuPwm>>,
     enable_pins: Vec<Arc<McuDigitalOut>>,
     pub tachometer: Option<Arc<McuPulseCounter>>,
     last_speed: Mutex<f64>,
     last_fan_time: Mutex<f64>,
+    rpm_ctl: Mutex<FanRpmControlState>,
 }
 
 impl CoolingFan {
@@ -5298,16 +5334,41 @@ impl CoolingFan {
         kick_start_time: f64,
         off_below: f64,
     ) -> Arc<Self> {
+        Self::new_with_rpm_cfg(
+            name,
+            pwms,
+            enable_pins,
+            tachometer,
+            max_power,
+            kick_start_time,
+            off_below,
+            FanRpmControlConfig::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_rpm_cfg(
+        name: &str,
+        pwms: Vec<Arc<McuPwm>>,
+        enable_pins: Vec<Arc<McuDigitalOut>>,
+        tachometer: Option<Arc<McuPulseCounter>>,
+        max_power: f64,
+        kick_start_time: f64,
+        off_below: f64,
+        rpm_cfg: FanRpmControlConfig,
+    ) -> Arc<Self> {
         Arc::new(Self {
             name: name.to_string(),
             max_power: max_power.clamp(0.0, 1.0),
             kick_start_time: kick_start_time.max(0.0),
             off_below: off_below.clamp(0.0, 1.0),
+            rpm_cfg,
             pwms,
             enable_pins,
             tachometer,
             last_speed: Mutex::new(0.0),
             last_fan_time: Mutex::new(0.0),
+            rpm_ctl: Mutex::new(FanRpmControlState::default()),
         })
     }
 
@@ -5318,7 +5379,21 @@ impl CoolingFan {
             .or_else(|| self.enable_pins.first().map(|d| &d.mcu))
     }
 
-    pub fn set_speed(&self, mut print_time: f64, value: f64) -> Result<(), McuError> {
+    /// Open-loop duty setter (`0.0..=1.0`): cancels any active closed-loop `target_rpm` so
+    /// standard `M106`/`SET_FAN_SPEED` remains 100% deterministic.
+    pub fn set_speed(&self, print_time: f64, value: f64) -> Result<(), McuError> {
+        {
+            let mut ctl = self.rpm_ctl.lock().unwrap();
+            ctl.target_rpm = None;
+            ctl.integral = 0.0;
+            ctl.zero_rpm_since = None;
+            ctl.stalled = false;
+            ctl.stall_warned = false;
+        }
+        self.set_speed_raw(print_time, value)
+    }
+
+    fn set_speed_raw(&self, mut print_time: f64, value: f64) -> Result<(), McuError> {
         let mut speed = value.clamp(0.0, 1.0) * self.max_power;
         if speed < self.off_below {
             speed = 0.0;
@@ -5359,6 +5434,169 @@ impl CoolingFan {
         }
         *lft = print_time;
         Ok(())
+    }
+
+    /// Engage closed-loop PI target-RPM regulation atop the fan's hardware `EXTI` tachometer.
+    /// `target_rpm <= 0.0` exits closed-loop mode and stops the fan.
+    pub fn set_target_rpm(&self, print_time: f64, target_rpm: f64) -> Result<Option<f64>, String> {
+        if self.tachometer.is_none() {
+            return Err(format!(
+                "fan '{}' has no tachometer_pin for closed-loop RPM control",
+                self.name
+            ));
+        }
+        if !target_rpm.is_finite() || target_rpm < 0.0 {
+            return Err(format!("invalid target RPM {target_rpm}"));
+        }
+        if target_rpm <= 0.0 {
+            self.set_speed(print_time, 0.0)
+                .map_err(|e| format!("fan '{}' stop failed: {e}", self.name))?;
+            return Ok(None);
+        }
+        let clamped_rpm = target_rpm.clamp(500.0, self.rpm_cfg.max_rpm.max(1000.0));
+        let ff_duty = (clamped_rpm / self.rpm_cfg.max_rpm.max(1000.0))
+            .clamp(self.rpm_cfg.min_duty, self.max_power.max(self.rpm_cfg.min_duty));
+        let seed_duty = {
+            let mut ctl = self.rpm_ctl.lock().unwrap();
+            let prev_target = ctl.target_rpm;
+            let cur_duty = *self.last_speed.lock().unwrap();
+            let seed = match prev_target {
+                Some(prev) if cur_duty > 0.0 => {
+                    let delta = (clamped_rpm - prev) / self.rpm_cfg.max_rpm.max(1000.0);
+                    (cur_duty + delta).clamp(
+                        self.rpm_cfg.min_duty,
+                        self.max_power.max(self.rpm_cfg.min_duty),
+                    )
+                }
+                _ => ff_duty,
+            };
+            let large_step = prev_target
+                .map(|p| (clamped_rpm - p).abs() >= 1000.0)
+                .unwrap_or(true);
+            ctl.target_rpm = Some(clamped_rpm);
+            ctl.integral = seed;
+            ctl.last_step_time = 0.0;
+            ctl.settle_remaining_s = if large_step { 1.5 } else { 0.0 };
+            ctl.zero_rpm_since = None;
+            ctl.stalled = false;
+            ctl.stall_warned = false;
+            seed
+        };
+        let norm = if self.max_power > 0.0 {
+            (seed_duty / self.max_power).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.set_speed_raw(print_time, norm)
+            .map_err(|e| format!("fan '{}' PWM update failed: {e}", self.name))?;
+        Ok(Some(clamped_rpm))
+    }
+
+    /// Step the closed-loop PI RPM controller using an explicit measured `actual_rpm`.
+    /// Returns an optional stall warning message if the fan reports `0 RPM` past `stall_timeout_s`.
+    pub fn step_rpm_control_with_measured(
+        &self,
+        now: f64,
+        print_time: f64,
+        actual_rpm: f64,
+    ) -> Option<String> {
+        let (next_duty, warn_msg) = {
+            let mut ctl = self.rpm_ctl.lock().unwrap();
+            let Some(target) = ctl.target_rpm else {
+                return None;
+            };
+            // Synchronize to the 1.0 s EXTI tachometer report window so stale RPM readings
+            // are never double-integrated.
+            if ctl.last_step_time > 0.0 && (now - ctl.last_step_time) < 0.95 {
+                return None;
+            }
+            let dt = if ctl.last_step_time > 0.0 {
+                (now - ctl.last_step_time).clamp(0.5, 2.0)
+            } else {
+                ctl.last_step_time = now;
+                if ctl.settle_remaining_s > 0.0 {
+                    // Hold initial feedforward seed until the first post-spin-up tach window arrives.
+                    return None;
+                }
+                1.0
+            };
+            ctl.last_step_time = now;
+
+            let cur_duty = *self.last_speed.lock().unwrap();
+            let mut warn_msg = None;
+            if actual_rpm <= 1.0 && cur_duty >= 0.35 {
+                let since = *ctl.zero_rpm_since.get_or_insert(now);
+                if (now - since) >= self.rpm_cfg.stall_timeout_s {
+                    ctl.stalled = true;
+                    if !ctl.stall_warned {
+                        ctl.stall_warned = true;
+                        warn_msg = Some(format!(
+                            "!! Closed-loop fan '{}' stalled (0 RPM at {:.0}% duty, target {:.0} RPM)",
+                            self.name,
+                            cur_duty * 100.0,
+                            target
+                        ));
+                    }
+                }
+            } else if actual_rpm > 1.0 {
+                ctl.zero_rpm_since = None;
+                ctl.stalled = false;
+                ctl.stall_warned = false;
+            }
+
+            if ctl.settle_remaining_s > 0.0 {
+                ctl.settle_remaining_s = (ctl.settle_remaining_s - dt).max(0.0);
+                return warn_msg;
+            }
+
+            let err = target - actual_rpm;
+            let lo = self.rpm_cfg.min_duty.clamp(0.05, self.max_power.max(0.05));
+            let hi = self.max_power.max(lo);
+            let p_term = self.rpm_cfg.kp * err;
+            // +/-35 RPM deadband prevents tach-pulse quantization limit cycling.
+            let next_i = if err.abs() < 35.0 {
+                ctl.integral
+            } else {
+                (ctl.integral + self.rpm_cfg.ki * err * dt).clamp(lo, hi)
+            };
+            let raw_duty = (p_term + next_i).clamp(lo, hi);
+            // Smooth slew limit (<= 6%/s) prevents exciting the blower's ~1.4 s rotor lag.
+            let max_step = 0.06 * dt;
+            let duty = raw_duty.clamp(
+                (cur_duty - max_step).max(lo),
+                (cur_duty + max_step).min(hi),
+            );
+            let slew_clamped = (duty - raw_duty).abs() > 1e-9;
+            // Anti-windup: commit integrator only when neither rail- nor slew-saturated.
+            if !slew_clamped
+                && ((duty > lo && duty < hi)
+                    || (duty <= lo && err > 0.0)
+                    || (duty >= hi && err < 0.0))
+            {
+                ctl.integral = next_i;
+            }
+            (duty, warn_msg)
+        };
+        let norm = if self.max_power > 0.0 {
+            (next_duty / self.max_power).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let _ = self.set_speed_raw(print_time, norm);
+        warn_msg
+    }
+
+    pub fn step_rpm_control(&self, now: f64, print_time: f64) -> Option<String> {
+        let rpm = self.rpm()?;
+        self.step_rpm_control_with_measured(now, print_time, rpm)
+    }
+
+    pub fn target_rpm(&self) -> Option<f64> {
+        self.rpm_ctl.lock().unwrap().target_rpm
+    }
+
+    pub fn rpm_stalled(&self) -> bool {
+        self.rpm_ctl.lock().unwrap().stalled
     }
 
     pub fn speed(&self) -> f64 {
@@ -5960,5 +6198,118 @@ mod tests {
             parse_serial_stat_u64("bytes_write=100 bytes_read=0 bytes_invalid=3", "bytes_invalid"),
             3
         );
+    }
+
+    #[test]
+    fn closed_loop_fan_rpm_pi_converges_anti_windup_stall_and_open_loop_cancel() {
+        let mut reg = McuRegistry::new();
+        let mcu = reg
+            .register_mcu(
+                "mcu",
+                McuTransport::SimulatedNull {
+                    dict_json: None,
+                    mcu_freq: 120_000_000.0,
+                },
+                RestartMethod::Command,
+            )
+            .unwrap();
+        let pp = PinParams {
+            chip_name: "mcu".into(),
+            pin: "PB15".into(),
+            invert: true,
+            pullup: 0,
+        };
+        let tpp = PinParams {
+            chip_name: "mcu".into(),
+            pin: "PC13".into(),
+            invert: false,
+            pullup: 1,
+        };
+        let pwm = McuPwm::new(Arc::clone(&mcu), &pp, 0.00004, 0.0, false, 0.0, 0.0);
+        let tach = McuPulseCounter::new(Arc::clone(&mcu), &tpp, 1.0, 0.0015, 2);
+        mcu.connect_identify_and_clocksync().unwrap();
+        mcu.finalize_configuration(false).unwrap();
+
+        // Fan without tachometer refuses closed-loop RPM control.
+        let no_tach = CoolingFan::new("aux", vec![Arc::clone(&pwm)], vec![], None, 1.0, 0.0, 0.0);
+        assert!(no_tach.set_target_rpm(1.0, 8000.0).is_err());
+
+        let fan = CoolingFan::new("fan", vec![pwm], vec![], Some(tach), 1.0, 0.0, 0.0);
+        assert_eq!(fan.set_target_rpm(1.0, 6000.0).unwrap(), Some(6000.0));
+        assert_eq!(fan.target_rpm(), Some(6000.0));
+
+        // Simulate realistic K2 Plus 4-wire blower plant:
+        //   - steady-state curve ~12,300 RPM @ 100% duty (with slight backpressure/gain offset)
+        //   - first-order rotor inertia tau = 1.4 s
+        //   - 1.0 s sample-and-hold EXTI tachometer measurement lag
+        let mut now = 1.0;
+        let mut true_rpm = 0.0;
+        let mut tach_rpm = 0.0;
+        let mut peak_6k = 0.0f64;
+        for step in 0..16 {
+            // Advance rotor physics in 0.1 s substeps over 1.0 s tach window (average = tach reading).
+            let mut acc = 0.0;
+            let target_ss = fan.speed() * 12_300.0 + 350.0;
+            for _ in 0..10 {
+                true_rpm += (target_ss - true_rpm) * (0.1 / 1.4);
+                acc += true_rpm;
+            }
+            tach_rpm = acc / 10.0;
+            peak_6k = peak_6k.max(tach_rpm);
+            assert!(fan.step_rpm_control_with_measured(now, now + 0.1, tach_rpm).is_none());
+            now += 1.0;
+            let _ = step;
+        }
+        assert!(
+            peak_6k < 6500.0,
+            "cold-start to 6000 RPM must not heavily overshoot (peak={peak_6k:.1})"
+        );
+        assert!(
+            (tach_rpm - 6000.0).abs() < 120.0,
+            "closed-loop PI must settle cleanly at 6000 RPM (got {tach_rpm:.1})"
+        );
+
+        // Step change 6000 -> 9000 RPM under realistic inertia + tach lag: no ringing!
+        assert_eq!(fan.set_target_rpm(now, 9000.0).unwrap(), Some(9000.0));
+        let mut peak_9k = 0.0f64;
+        for _ in 0..14 {
+            let mut acc = 0.0;
+            let target_ss = fan.speed() * 12_300.0 + 350.0;
+            for _ in 0..10 {
+                true_rpm += (target_ss - true_rpm) * (0.1 / 1.4);
+                acc += true_rpm;
+            }
+            tach_rpm = acc / 10.0;
+            peak_9k = peak_9k.max(tach_rpm);
+            assert!(fan.step_rpm_control_with_measured(now, now + 0.1, tach_rpm).is_none());
+            now += 1.0;
+        }
+        assert!(
+            peak_9k < 9500.0,
+            "step to 9000 RPM must stay critically damped (peak={peak_9k:.1})"
+        );
+        assert!(
+            (tach_rpm - 9000.0).abs() < 120.0,
+            "closed-loop PI must converge cleanly at 9000 RPM (got {tach_rpm:.1})"
+        );
+        assert!(!fan.rpm_stalled());
+
+        // Inject a physical fan stall (0 RPM while duty >= 35%) -> stall alarm after 3.5 s!
+        let mut warned = false;
+        for _ in 0..8 {
+            if let Some(msg) = fan.step_rpm_control_with_measured(now, now + 0.1, 0.0) {
+                assert!(msg.contains("stalled"));
+                warned = true;
+                break;
+            }
+            now += 1.0;
+        }
+        assert!(warned && fan.rpm_stalled());
+
+        // Standard open-loop M106 (`set_speed`) cancels closed-loop mode cleanly.
+        fan.set_speed(now + 0.1, 0.5).unwrap();
+        assert_eq!(fan.target_rpm(), None);
+        assert!(!fan.rpm_stalled());
+        assert!((fan.speed() - 0.5).abs() < 1e-6);
     }
 }

@@ -103,9 +103,11 @@ pub unsafe fn peripherals_init() {
     wr32(DMA_CH2_CTL, DMA_CTL_CIRCULAR_RX_HIGH);
 
     wr32(USART0_CTL2, USART_CTL2_DENR);
+    // Enable IDLEIE so Cortex-M23 WFI wakes immediately at the end of any RS-485 frame without
+    // ever reading USART0_RDATA (owned 100% by circular DMA_CH2!).
     wr32(
         USART0_CTL0,
-        USART_CTL0_UEN | USART_CTL0_REN | USART_CTL0_TEN,
+        USART_CTL0_UEN | USART_CTL0_REN | USART_CTL0_TEN | USART_CTL0_IDLEIE,
     );
 
     // TIMER5: 1.000 ms tick (PSC = 71 -> 1 MHz, CAR = 999 -> 1 kHz)
@@ -152,11 +154,12 @@ pub unsafe fn timer5_irq_handler() {
     core::ptr::write_volatile(core::ptr::addr_of_mut!(MILLIS), ms.wrapping_add(1));
 }
 
-/// Fallback `USART0` ISR (`vec[43]`): silent under circular `DMA_CH2`, clears sticky errors if ever invoked.
+/// `USART0` ISR (`vec[43]`): wakes Cortex-M23 `WFI` on `IDLEF` frame completion and clears
+/// sticky line errors without ever touching `USART0_RDATA` (owned 100% by circular `DMA_CH2`).
 #[inline(always)]
 pub unsafe fn usart0_irq_handler() {
     let stat = rd32(USART0_STAT);
-    if (stat & (USART_STAT_ORERR | USART_STAT_FERR | USART_STAT_NERR | USART_STAT_RTF)) != 0 {
+    if (stat & (USART_STAT_IDLEF | USART_STAT_ORERR | USART_STAT_FERR | USART_STAT_NERR | USART_STAT_RTF)) != 0 {
         wr32(USART0_INTC, USART_INTC_CLEAR_ALL);
     }
 }
@@ -165,6 +168,12 @@ pub unsafe fn usart0_irq_handler() {
 unsafe fn dma_rx_write_idx() -> u8 {
     let cnt = rd32(DMA_CH2_CNT);
     (256u32.wrapping_sub(cnt) & 0xFF) as u8
+}
+
+#[cfg(all(target_arch = "arm", target_os = "none"))]
+#[inline(always)]
+unsafe fn rx_ring_is_empty() -> bool {
+    core::ptr::read_volatile(core::ptr::addr_of!(RX_TAIL)) == dma_rx_write_idx()
 }
 
 #[inline(always)]
@@ -205,7 +214,7 @@ pub unsafe fn usart0_set_baud(baud_code: u8) {
     wr32(USART0_INTC, USART_INTC_CLEAR_ALL);
     wr32(
         USART0_CTL0,
-        USART_CTL0_UEN | USART_CTL0_REN | USART_CTL0_TEN,
+        USART_CTL0_UEN | USART_CTL0_REN | USART_CTL0_TEN | USART_CTL0_IDLEIE,
     );
     gpioa_set_pin_cfg(9, 0b10, 0, 0b11, 0b01);
     core::ptr::write_volatile(core::ptr::addr_of_mut!(RX_TAIL), dma_rx_write_idx());
@@ -501,6 +510,14 @@ impl Fm175xxBus for Gd32E230RfidIo {
             self.service_rs485();
             if unsafe { millis() }.wrapping_sub(start) >= ms {
                 break;
+            }
+            // Cortex-M23 Sleep (`SLEEPDEEP=0`, `WFI`) stops only the CPU core clock while AHB,
+            // SRAM, `DMA_CH2`, `USART0` (`IDLEIE`), and `TIMER5` (`1 ms`) stay continuously active!
+            #[cfg(all(target_arch = "arm", target_os = "none"))]
+            unsafe {
+                if rx_ring_is_empty() {
+                    core::arch::asm!("wfi", options(nomem, nostack));
+                }
             }
         }
     }

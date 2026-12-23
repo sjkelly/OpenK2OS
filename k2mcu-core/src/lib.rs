@@ -2761,4 +2761,135 @@ mod tests {
         send_host_cmd(&mut eng, &mut seq, &tx);
         assert_eq!(eng.hw.hw_spi_active_log, vec![true, false]);
     }
+
+    #[test]
+    fn test_mcu_thermal_guard_normal_heating_emi_spike_step_jump_and_runaway_cutoff() {
+        // 1. Normal hotend heating ramp (PB8 @ 100% PWM, PA0 NTC dropping smoothly) +
+        //    single-sample EMI glitch -> ZERO false shutdowns across >35 s DWT wraparound!
+        let mut eng =
+            McuEngine::<SimHw, 64>::new_const(SimHw::new(), BoardProfile::NozzleGd32f303xb);
+        let mut seq = 0u8;
+        let mut ao = MsgBuilder::new(cmd::ALLOCATE_OIDS);
+        ao.push_u8(4);
+        send_host_cmd(&mut eng, &mut seq, &ao);
+
+        // oid 0: hotend heater PB8 (`max_duration = 5.0 s`, `cycle = 0.1 s`)
+        let mut cd = MsgBuilder::new(cmd::CONFIG_DIGITAL_OUT);
+        cd.push_u8(0);
+        cd.push_u32(PB8 as u32);
+        cd.push_u8(0);
+        cd.push_u8(0);
+        cd.push_u32(CLOCK_FREQ_HZ * 5);
+        send_host_cmd(&mut eng, &mut seq, &cd);
+        let mut sp = MsgBuilder::new(cmd::SET_DIGITAL_OUT_PWM_CYCLE);
+        sp.push_u8(0);
+        sp.push_u32(CLOCK_FREQ_HZ / 10);
+        send_host_cmd(&mut eng, &mut seq, &sp);
+
+        // oid 1: hotend thermistor PA0 (`sample_count = 8`, `rest = 0.3 s`, wide bounds so
+        // only `McuThermalGuard` catches step-jumps and sustained runaway!)
+        let mut ca = MsgBuilder::new(cmd::CONFIG_ANALOG_IN);
+        ca.push_u8(1);
+        ca.push_u32(PA0 as u32);
+        send_host_cmd(&mut eng, &mut seq, &ca);
+        let mut qa = MsgBuilder::new(cmd::QUERY_ANALOG_IN);
+        qa.push_u8(1);
+        qa.push_u32(100_000);
+        qa.push_u32(120_000);
+        qa.push_u8(8);
+        qa.push_u32(CLOCK_FREQ_HZ * 3 / 10);
+        qa.push_u16(10);
+        qa.push_u16(32_700);
+        qa.push_u8(4);
+        send_host_cmd(&mut eng, &mut seq, &qa);
+
+        let mut fc = MsgBuilder::new(cmd::FINALIZE_CONFIG);
+        fc.push_u32(0x1234_5678);
+        send_host_cmd(&mut eng, &mut seq, &fc);
+
+        // Drive PB8 at 100% PWM, refreshing `queue_digital_out` every 1 s so `max_duration` stays happy.
+        let mut cur_adc: u16 = 3800;
+        eng.hw.adc_val[PA0 as usize] = cur_adc;
+        let step_300ms = |eng: &mut McuEngine<SimHw, 64>, seq: &mut u8, adc: u16, duty_on: bool| {
+            eng.hw.adc_val[PA0 as usize] = adc;
+            let t = eng.hw.clock;
+            let mut qd = MsgBuilder::new(cmd::QUEUE_DIGITAL_OUT);
+            qd.push_u8(0);
+            qd.push_u32(t.wrapping_add(10_000));
+            qd.push_u32(if duty_on { CLOCK_FREQ_HZ / 10 } else { 0 });
+            send_host_cmd(eng, seq, &qd);
+            for _ in 0..30 {
+                eng.hw.clock = eng.hw.clock.wrapping_add(CLOCK_FREQ_HZ / 100);
+                eng.on_timer_isr();
+                eng.poll_background();
+            }
+        };
+
+        // Heat smoothly for 36 seconds (120 * 0.3 s, crossing 32-bit DWT wraparound!) with a single EMI spike.
+        for i in 0..120 {
+            cur_adc = cur_adc.saturating_sub(20).max(500);
+            let sample = if i == 25 { 3900 } else { cur_adc }; // single EMI glitch > 600 LSB
+            step_300ms(&mut eng, &mut seq, sample, true);
+            assert!(
+                !eng.is_shutdown(),
+                "normal heating / single EMI glitch must NOT trigger shutdown at step {i}"
+            );
+        }
+
+        // 2. Sustained 100% heater duty with frozen NTC thermistor (fallen-out sensor!) ->
+        //    must trip independent on-MCU runaway cutoff at 25 s and cut PB8 LOW!
+        let frozen = 1200u16;
+        step_300ms(&mut eng, &mut seq, frozen, false); // reset window at 1200
+        // Settle baseline without >600 LSB step
+        eng.thermal_guard.reset();
+        step_300ms(&mut eng, &mut seq, frozen, true);
+        let mut tripped = false;
+        for _ in 0..95 {
+            step_300ms(&mut eng, &mut seq, frozen, true);
+            if eng.is_shutdown() {
+                tripped = true;
+                break;
+            }
+        }
+        assert!(tripped, "sustained 100% duty with frozen thermistor MUST trip runaway cutoff");
+        assert_eq!(eng.shutdown_reason(), ShutdownReason::AdcOutOfRange as u16);
+        assert!(!eng.hw.gpio_read_output(PB8), "runaway cutoff MUST drive PB8 LOW");
+
+        // 3. Two consecutive >600 LSB thermistor step-discontinuity samples -> instant cutoff!
+        let mut eng2 =
+            McuEngine::<SimHw, 64>::new_const(SimHw::new(), BoardProfile::NozzleGd32f303xb);
+        let mut seq2 = 0u8;
+        send_host_cmd(&mut eng2, &mut seq2, &ao);
+        send_host_cmd(&mut eng2, &mut seq2, &cd);
+        send_host_cmd(&mut eng2, &mut seq2, &sp);
+        send_host_cmd(&mut eng2, &mut seq2, &ca);
+        send_host_cmd(&mut eng2, &mut seq2, &qa);
+        send_host_cmd(&mut eng2, &mut seq2, &fc);
+        step_300ms(&mut eng2, &mut seq2, 2000, true);
+        assert!(!eng2.is_shutdown());
+        step_300ms(&mut eng2, &mut seq2, 3000, true); // 1st jump (+1000 LSB): filtered
+        assert!(!eng2.is_shutdown());
+        step_300ms(&mut eng2, &mut seq2, 3000, true); // 2nd consecutive jump: cutoff!
+        assert!(eng2.is_shutdown());
+        assert_eq!(eng2.shutdown_reason(), ShutdownReason::AdcOutOfRange as u16);
+        assert!(!eng2.hw.gpio_read_output(PB8));
+
+        // 4. Unmonitored active heater (PB8 ON with max_duration > 0, no PA0 AnalogIn) -> cutoff in ~3.5 s!
+        let mut eng3 =
+            McuEngine::<SimHw, 64>::new_const(SimHw::new(), BoardProfile::NozzleGd32f303xb);
+        let mut seq3 = 0u8;
+        send_host_cmd(&mut eng3, &mut seq3, &ao);
+        send_host_cmd(&mut eng3, &mut seq3, &cd);
+        send_host_cmd(&mut eng3, &mut seq3, &sp);
+        send_host_cmd(&mut eng3, &mut seq3, &fc);
+        for _ in 0..16 {
+            step_300ms(&mut eng3, &mut seq3, 2000, true);
+            if eng3.is_shutdown() {
+                break;
+            }
+        }
+        assert!(eng3.is_shutdown(), "unmonitored active heater MUST trip cutoff");
+        assert_eq!(eng3.shutdown_reason(), ShutdownReason::AdcOutOfRange as u16);
+        assert!(!eng3.hw.gpio_read_output(PB8));
+    }
 }

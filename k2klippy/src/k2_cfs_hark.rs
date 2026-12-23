@@ -16,9 +16,9 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
-use k2busd::bus::{BusController, CheckMode, XferParams};
+use k2busd::bus::{BusController, CheckMode, SetBaudOutcome, XferParams};
 use k2busd::client::{
-    ctl_configure_monitor, ctl_monitor, ctl_quiet, ctl_xfer, CtlXferArgs,
+    ctl_configure_monitor, ctl_monitor, ctl_quiet, ctl_set_baud, ctl_xfer, CtlXferArgs,
 };
 use k2busd::monitor::{MonitorConfigPatch, MonitorMotorSpec, MonitorSnapshot};
 use k2busd::proto::{
@@ -642,6 +642,19 @@ pub trait MotorBusTransport {
     fn set_wake_pin(&mut self, _chip: &str, _pin: &str, _level: u8) -> Result<(), String> {
         Err("no MCU wake-pin GPIO writer configured on MotorBusTransport".to_string())
     }
+
+    fn set_bus_baud(
+        &mut self,
+        _baud: u32,
+        _verify_addrs: &[u8],
+        _force: bool,
+    ) -> Result<SetBaudOutcome, String> {
+        Err("set_bus_baud not supported on this MotorBusTransport".to_string())
+    }
+
+    fn bus_baud(&self) -> u32 {
+        230_400
+    }
 }
 
 pub type TransparentBridgeFn = Box<dyn FnMut(&[u8], u32) -> Result<Vec<u8>, String> + Send>;
@@ -795,6 +808,24 @@ impl MotorBusTransport for K2BusdSocketTransport {
             )),
         }
     }
+
+    fn set_bus_baud(
+        &mut self,
+        baud: u32,
+        verify_addrs: &[u8],
+        force: bool,
+    ) -> Result<SetBaudOutcome, String> {
+        let reply = ctl_set_baud(&self.socket_path, baud, force, verify_addrs)?;
+        if reply.get("ok").and_then(Value::as_bool) != Some(true) {
+            let err = reply
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("k2busd set_baud failed");
+            return Err(err.to_string());
+        }
+        serde_json::from_value::<SetBaudOutcome>(reply)
+            .map_err(|e| format!("invalid set_baud reply: {e}"))
+    }
 }
 
 /// Zero-IPC in-process `k2busd` transport sharing `Arc<BusController<LazySerial>>` directly
@@ -922,6 +953,19 @@ impl MotorBusTransport for K2BusdInProcessTransport {
                 "wake-pin GPIO update_digital_out not wired on K2BusdInProcessTransport for {chip}:{pin}"
             )),
         }
+    }
+
+    fn set_bus_baud(
+        &mut self,
+        baud: u32,
+        verify_addrs: &[u8],
+        force: bool,
+    ) -> Result<SetBaudOutcome, String> {
+        self.bus.set_bus_baud(baud, verify_addrs, force)
+    }
+
+    fn bus_baud(&self) -> u32 {
+        self.bus.active_baud()
     }
 }
 
@@ -1322,6 +1366,11 @@ pub struct K2MotorBusConfig {
     pub temp_warn_c: f64,
     pub mcu_temperature_sensors: Vec<String>,
     pub param_overrides: BTreeMap<String, Vec<ParamOverrideSpec>>,
+    /// Target active RS-485 bus baud (`230400`, `625000`, or `1250000`). Automatically skipped
+    /// (staying at `230400`) whenever a stock CFS hub or non-open-source node is detected.
+    pub active_baud: u32,
+    /// RS-485 baud used during deep idle standby (`230400` lets FOC drives enter `6 MHz HSE` `-12.7 C` standby).
+    pub idle_baud: u32,
 }
 
 impl Default for K2MotorBusConfig {
@@ -1366,6 +1415,8 @@ impl Default for K2MotorBusConfig {
                 "e".into(),
             ],
             param_overrides: BTreeMap::new(),
+            active_baud: 1_250_000,
+            idle_baud: 230_400,
         }
     }
 }
@@ -1565,6 +1616,23 @@ impl K2MotorBusConfig {
             temp_poll_interval_s = 15.0;
         }
 
+        let active_baud = cfg
+            .get_int_or(SEC, "active_baud", 1_250_000)
+            .map_err(|e| e.to_string())? as u32;
+        if !matches!(active_baud, 230_400 | 625_000 | 1_250_000) {
+            return Err(format!(
+                "k2_motor_bus: active_baud={active_baud} must be 230400, 625000, or 1250000"
+            ));
+        }
+        let idle_baud = cfg
+            .get_int_or(SEC, "idle_baud", 230_400)
+            .map_err(|e| e.to_string())? as u32;
+        if !matches!(idle_baud, 230_400 | 625_000 | 1_250_000) {
+            return Err(format!(
+                "k2_motor_bus: idle_baud={idle_baud} must be 230400, 625000, or 1250000"
+            ));
+        }
+
         let mut out = Self {
             init_motors,
             wake_delay_s,
@@ -1583,6 +1651,8 @@ impl K2MotorBusConfig {
             temp_warn_c,
             mcu_temperature_sensors,
             param_overrides: BTreeMap::new(),
+            active_baud,
+            idle_baud,
         };
 
         for axis in &allowed_axes {
@@ -1867,6 +1937,8 @@ pub struct K2MotorBus {
     pub monitor_cfs_addr: u8,
     pub monitor_cfs_interval_ms: u64,
     pub monitor_cfs_cmds: Vec<String>,
+    pub active_baud: u32,
+    pub fast_open_source_bus: bool,
     last_temp_poll_time: Option<f64>,
 }
 
@@ -1910,6 +1982,8 @@ impl K2MotorBus {
             monitor_cfs_addr: cfs_addr,
             monitor_cfs_interval_ms: 0,
             monitor_cfs_cmds: Vec::new(),
+            active_baud: 230_400,
+            fast_open_source_bus: false,
             last_temp_poll_time: None,
         }
     }
@@ -2727,8 +2801,56 @@ impl K2MotorBus {
         ok
     }
 
-    /// Toggle deep-idle standby monitor throttling (`fault_interval_ms=0`, `temp_interval_ms>=60000`).
-    /// Restores full configured polling intervals immediately when `idle == false`.
+    /// Attempt dynamic RS-485 bus baud promotion/demotion (`230400`/`625000`/`1250000` bps).
+    /// Automatically refuses promotion above `230,400 bps` when a stock CFS hub is present unless
+    /// `force == true`, and keeps `self.active_baud` synchronized with `k2busd`.
+    pub fn set_bus_baud(
+        &mut self,
+        host: Option<&mut dyn HostAdapter>,
+        transport: &mut dyn MotorBusTransport,
+        target_baud: u32,
+        force: bool,
+    ) -> Result<SetBaudOutcome, String> {
+        if target_baud != 230_400 && !force && self.cfs_detected == Some(true) {
+            return Err("stock CFS detected on RS-485 bus (locked to 230400 bps)".to_string());
+        }
+        let out = transport.set_bus_baud(target_baud, &[], force)?;
+        self.active_baud = out.baud;
+        self.fast_open_source_bus = out.fast_open_source_bus;
+        if let Some(h) = host {
+            if out.baud != out.previous_baud {
+                h.respond_info(&format!(
+                    "RS-485 bus: {} -> {} bps (fast_oss={}, verified={})",
+                    out.previous_baud,
+                    out.baud,
+                    out.fast_open_source_bus,
+                    out.verified_addrs.len()
+                ));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Best-effort automatic promotion to `cfg.active_baud` when all open-source nodes are awake
+    /// and no stock CFS is present. Never aborts boot/ready on stock hardware.
+    pub fn auto_promote_bus_baud(
+        &mut self,
+        host: Option<&mut dyn HostAdapter>,
+        transport: &mut dyn MotorBusTransport,
+    ) {
+        if !self.motors_ready || self.cfg.active_baud == 230_400 || self.cfs_detected == Some(true)
+        {
+            return;
+        }
+        if self.active_baud == self.cfg.active_baud {
+            return;
+        }
+        let _ = self.set_bus_baud(host, transport, self.cfg.active_baud, false);
+    }
+
+    /// Toggle deep-idle standby monitor throttling (`fault_interval_ms=0`, `temp_interval_ms>=60000`)
+    /// and dynamic RS-485 baud scaling (`1.25M` active <-> `230.4k` `6 MHz HSE` FOC standby).
+    /// Restores full configured polling intervals and active baud immediately when `idle == false`.
     pub fn set_busd_monitor_idle(
         &mut self,
         transport: &mut dyn MotorBusTransport,
@@ -2738,11 +2860,19 @@ impl K2MotorBus {
             return false;
         }
         self.monitor_idle_standby = idle;
-        if self.monitor_wanted || self.monitor_configured {
+        let synced = if self.monitor_wanted || self.monitor_configured {
             self.sync_busd_monitor(transport)
         } else {
             true
+        };
+        if idle {
+            if self.active_baud != self.cfg.idle_baud {
+                let _ = self.set_bus_baud(None, transport, self.cfg.idle_baud, false);
+            }
+        } else {
+            self.auto_promote_bus_baud(None, transport);
         }
+        synced
     }
 
     pub fn update_busd_monitor(
@@ -3495,10 +3625,44 @@ impl K2MotorBus {
         transport: &mut dyn MotorBusTransport,
     ) -> Result<(), String> {
         let ok = self.wake_motors(host, transport)?;
+        if ok && !self.monitor_idle_standby {
+            self.auto_promote_bus_baud(Some(host), transport);
+        }
         host.respond_info(&format!(
-            "Motors {}: {:?}",
+            "Motors {}: {:?} (bus={} bps)",
             if ok { "ready" } else { "NOT ready" },
-            self.motors
+            self.motors,
+            self.active_baud
+        ));
+        Ok(())
+    }
+
+    pub fn cmd_motor_bus_baud(
+        &mut self,
+        host: &mut dyn HostAdapter,
+        transport: &mut dyn MotorBusTransport,
+        gcmd: &GcodeParams,
+    ) -> Result<(), String> {
+        let Some(baud_i) = gcmd.get_i64("BAUD", None)? else {
+            host.respond_info(&format!(
+                "RS-485 bus: active={} bps (fast_oss={}, configured_active={}, idle={})",
+                self.active_baud,
+                self.fast_open_source_bus,
+                self.cfg.active_baud,
+                self.cfg.idle_baud
+            ));
+            return Ok(());
+        };
+        let target = u32::try_from(baud_i)
+            .map_err(|_| format!("MOTOR_BUS_BAUD: invalid BAUD={baud_i}"))?;
+        let force = gcmd.get_i64("FORCE", Some(0))?.unwrap_or(0) != 0;
+        let out = self.set_bus_baud(None, transport, target, force)?;
+        if !self.monitor_idle_standby {
+            self.cfg.active_baud = out.baud;
+        }
+        host.respond_info(&format!(
+            "RS-485 bus: {} -> {} bps (fast_oss={}, verified={:?})",
+            out.previous_baud, out.baud, out.fast_open_source_bus, out.verified_addrs
         ));
         Ok(())
     }
@@ -4568,6 +4732,8 @@ impl K2MotorBus {
             "stall_armed": self.stall_armed,
             "x_kp_unrestored": self.temp_x_kp.is_some(),
             "bus_errors": self.bus_errors,
+            "bus_baud": self.active_baud,
+            "fast_open_source_bus": self.fast_open_source_bus,
             "telemetry": self.last_telemetry,
             "trace_summary": self.last_trace_summary,
         })
@@ -17050,6 +17216,9 @@ impl K2CfsHarkSuite {
         self.motor_bus.sync_busd_monitor(transport);
         self.cfs
             .sync_busd_monitor(host, &mut self.motor_bus, transport);
+        if self.motor_bus.motors_ready && !self.cfs.fitted {
+            self.motor_bus.auto_promote_bus_baud(Some(host), transport);
+        }
         Ok(())
     }
 
@@ -17241,6 +17410,7 @@ impl K2CfsHarkSuite {
             match gcmd.command.as_str() {
             // Section 1: Closed-loop motors
             "MOTOR_INIT" => self.motor_bus.cmd_motor_init(host, transport)?,
+            "MOTOR_BUS_BAUD" => self.motor_bus.cmd_motor_bus_baud(host, transport, &gcmd)?,
             "MOTOR_STALL_MODE" => self.motor_bus.cmd_motor_stall_mode(host, transport, &gcmd)?,
             "MOTOR_SYS_PARAM" => self.motor_bus.cmd_motor_sys_param(host, transport, &gcmd)?,
             "MOTOR_PARAM_STATUS" => {
@@ -17836,6 +18006,8 @@ mod tests {
         cfs_stage7_status: u8,
         cfs_tx_log: Vec<Vec<u8>>,
         on_cfs_stage5_ok: Option<Box<dyn FnMut()>>,
+        bus_baud: u32,
+        baud_history: Vec<u32>,
     }
 
     impl MockTransport {
@@ -17889,6 +18061,8 @@ mod tests {
                 cfs_stage7_status: CFS_STATUS_OK,
                 cfs_tx_log: Vec::new(),
                 on_cfs_stage5_ok: None,
+                bus_baud: 230_400,
+                baud_history: Vec::new(),
             }
         }
 
@@ -18235,6 +18409,40 @@ mod tests {
 
         fn get_monitor(&mut self) -> Option<Value> {
             self.monitor_snapshot.clone()
+        }
+
+        fn set_bus_baud(
+            &mut self,
+            baud: u32,
+            _verify_addrs: &[u8],
+            force: bool,
+        ) -> Result<SetBaudOutcome, String> {
+            if !matches!(baud, 230_400 | 625_000 | 1_250_000) {
+                return Err(format!("unsupported baud {baud}"));
+            }
+            if baud != 230_400 && self.cfs_present && !force {
+                return Err("stock CFS hub detected".to_string());
+            }
+            let prev = self.bus_baud;
+            self.bus_baud = baud;
+            self.baud_history.push(baud);
+            Ok(SetBaudOutcome {
+                ok: true,
+                baud,
+                previous_baud: prev,
+                fast_open_source_bus: baud != 230_400,
+                verified_addrs: vec![
+                    "0x81:k2foc_03_023".into(),
+                    "0x82:k2foc_03_023".into(),
+                    "0x21:k2b0_023_002".into(),
+                    "0x11:k2r0_010_002".into(),
+                ],
+                detail: format!("mock switched {prev} -> {baud}"),
+            })
+        }
+
+        fn bus_baud(&self) -> u32 {
+            self.bus_baud
         }
 
         fn has_e_bridge(&self) -> bool {
@@ -21297,5 +21505,46 @@ mod tests {
         let wake_cfg = tr.monitor_configs.last().unwrap().clone();
         assert_eq!(wake_cfg["fault_interval_ms"], 3000);
         assert_eq!(wake_cfg["temp_interval_ms"], 15000);
+    }
+
+    #[test]
+    fn auto_rs485_baud_scales_with_active_idle_and_guards_cfs() {
+        let mut cfg = K2MotorBusConfig::default();
+        cfg.active_baud = 1_250_000;
+        cfg.idle_baud = 230_400;
+        let mut bus = K2MotorBus::new(cfg);
+        bus.motors_ready = true;
+        let mut host = MockHost::default();
+        let mut tr = MockTransport::new();
+
+        // With CFS present, auto-promotion stays safely at 230,400 bps.
+        bus.cfs_detected = Some(true);
+        bus.auto_promote_bus_baud(Some(&mut host), &mut tr);
+        assert_eq!(bus.active_baud, 230_400);
+        assert!(tr.baud_history.is_empty());
+
+        // Without CFS, auto-promotion switches immediately to 1,250,000 bps.
+        bus.cfs_detected = Some(false);
+        tr.cfs_present = false;
+        bus.auto_promote_bus_baud(Some(&mut host), &mut tr);
+        assert_eq!(bus.active_baud, 1_250_000);
+        assert!(bus.fast_open_source_bus);
+        assert_eq!(bus.get_status()["bus_baud"], 1_250_000);
+
+        // Entering deep idle standby demotes back to 230,400 bps for 6 MHz HSE FOC cooling.
+        assert!(bus.set_busd_monitor_idle(&mut tr, true));
+        assert_eq!(bus.active_baud, 230_400);
+        assert_eq!(tr.bus_baud, 230_400);
+
+        // Waking from idle immediately re-promotes back to 1,250,000 bps!
+        assert!(bus.set_busd_monitor_idle(&mut tr, false));
+        assert_eq!(bus.active_baud, 1_250_000);
+        assert_eq!(tr.baud_history, vec![1_250_000, 230_400, 1_250_000]);
+
+        // Manual MOTOR_BUS_BAUD G-code switches to 625,000 bps and updates active target.
+        let gcmd = GcodeParams::parse_line("MOTOR_BUS_BAUD BAUD=625000");
+        bus.cmd_motor_bus_baud(&mut host, &mut tr, &gcmd).unwrap();
+        assert_eq!(bus.active_baud, 625_000);
+        assert_eq!(bus.cfg.active_baud, 625_000);
     }
 }

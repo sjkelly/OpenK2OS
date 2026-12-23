@@ -43,9 +43,9 @@ class TestK2BeltAndRfidImages(unittest.TestCase):
         struct.pack_into("<I", raw, 0x000, 0x2000_2000)
         for idx in range(1, 48):
             struct.pack_into("<I", raw, idx * 4, 0x0800_3221)
-        stamped = k2rfid_image.stamp_image(bytes(raw), tag="k2r0_010_002")
+        stamped = k2rfid_image.stamp_image(bytes(raw), tag="k2r0_010_003")
         info = k2rfid_image.inspect_image(stamped)
-        self.assertEqual(info["header"]["version_tag_ascii"], "k2r0_010_002")
+        self.assertEqual(info["header"]["version_tag_ascii"], "k2r0_010_003")
         self.assertTrue(info["header"]["crc16_matches_buypass"])
         self.assertTrue(info["header"]["len_matches_file"])
         self.assertEqual(info["initial_msp"], "0x20002000")
@@ -54,7 +54,7 @@ class TestK2BeltAndRfidImages(unittest.TestCase):
         bad_msp = bytearray(raw)
         struct.pack_into("<I", bad_msp, 0x000, 0x2000_8000)
         with self.assertRaises(ValueError):
-            k2rfid_image.stamp_image(bytes(bad_msp), tag="k2r0_010_002")
+            k2rfid_image.stamp_image(bytes(bad_msp), tag="k2r0_010_003")
 
     def test_assembled_firmware_assets_if_present(self) -> None:
         belt_bin = ROOT / "firmware" / "k2belt" / "k2belt-ch32v003.bin"
@@ -72,7 +72,7 @@ class TestK2BeltAndRfidImages(unittest.TestCase):
         rfid_man = ROOT / "firmware" / "k2rfid" / "k2rfid-gd32e230.manifest.json"
         if rfid_bin.is_file():
             info = k2rfid_image.inspect_image(rfid_bin.read_bytes())
-            self.assertEqual(info["header"]["version_tag_ascii"], "k2r0_010_002")
+            self.assertEqual(info["header"]["version_tag_ascii"], "k2r0_010_003")
             self.assertTrue(info["header"]["crc16_matches_buypass"])
             self.assertLessEqual(info["size_bytes"], 48 * 1024)
             self.assertTrue(rfid_man.is_file())

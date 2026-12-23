@@ -5,9 +5,9 @@ use crate::board::{BoardProfile, CLOCK_FREQ_HZ, RECEIVE_WINDOW};
 use crate::extras::{FanCheck, TmcUart, TransparentBridge, ZAlign, ZAlignReport, FANCHECK_MAX_FANS, MAX_TMCUARTS, TMCUART_MAX_DATA};
 use crate::hal::{time_is_after_or_eq, time_is_before, McuHardware};
 use crate::periph::{
-    AnalogIn, ButtonsGroup, DigitalOut, Endstop, Lis2dw, PulseCounter, SpiDev, Trsync,
-    MAX_ANALOG_INS, MAX_BUTTONS_GROUPS, MAX_COUNTERS, MAX_DIGITAL_OUTS, MAX_ENDSTOPS, MAX_LIS2DWS,
-    MAX_SPIS, MAX_TRSYNCS,
+    AnalogIn, ButtonsGroup, DigitalOut, Endstop, Lis2dw, McuThermalGuard, PulseCounter, SpiDev,
+    Trsync, MAX_ANALOG_INS, MAX_BUTTONS_GROUPS, MAX_COUNTERS, MAX_DIGITAL_OUTS, MAX_ENDSTOPS,
+    MAX_LIS2DWS, MAX_SPIS, MAX_TRSYNCS,
 };
 use crate::proto::{
     check_frame, cmd, encode_frame, resp, vlq_decode_bytes, vlq_decode_i16, vlq_decode_i32,
@@ -582,6 +582,7 @@ pub struct McuEngine<H: McuHardware, const MOVE_CAP: usize, S: BoardSpec = FullB
     pub prtouch_pres: S::PrtouchPresSlot,
     pub prtouch_step: S::PrtouchStepSlot,
     pub prtouch_apax: S::PrtouchApaxSlot,
+    pub thermal_guard: McuThermalGuard,
 }
 
 impl<H: McuHardware, const MOVE_CAP: usize, S: BoardSpec> McuEngine<H, MOVE_CAP, S> {
@@ -640,6 +641,7 @@ impl<H: McuHardware, const MOVE_CAP: usize, S: BoardSpec> McuEngine<H, MOVE_CAP,
             prtouch_pres: S::PRTOUCH_PRES_INIT,
             prtouch_step: S::PRTOUCH_STEP_INIT,
             prtouch_apax: S::PRTOUCH_APAX_INIT,
+            thermal_guard: McuThermalGuard::new(),
         }
     }
 
@@ -819,6 +821,7 @@ impl<H: McuHardware, const MOVE_CAP: usize, S: BoardSpec> McuEngine<H, MOVE_CAP,
         self.prtouch_pres.reset_slot();
         self.prtouch_step.reset_slot();
         self.prtouch_apax.reset_slot();
+        self.thermal_guard.reset();
         self.hw.exti_reset_all();
         self.hw.hw_pwm_reset_all();
     }
@@ -1196,10 +1199,14 @@ impl<H: McuHardware, const MOVE_CAP: usize, S: BoardSpec> McuEngine<H, MOVE_CAP,
         }
 
         // Emit deferred reports from timer-driven peripherals (IRQ-safe handoffs).
+        let profile = self.active_profile();
         let n_adc = self.analog_in_used.min(self.analog_ins.as_ref().len());
         for i in 0..n_adc {
             let pm = self.hw.disable_irqs();
-            let rep = self.analog_ins.as_mut()[i].pending_report.take();
+            let (rep, pin, sample_count) = {
+                let a = &mut self.analog_ins.as_mut()[i];
+                (a.pending_report.take(), a.pin, a.sample_count)
+            };
             self.hw.restore_irqs(pm);
             if let Some((oid, next_clock, val)) = rep {
                 did_work = true;
@@ -1208,6 +1215,27 @@ impl<H: McuHardware, const MOVE_CAP: usize, S: BoardSpec> McuEngine<H, MOVE_CAP,
                 m.push_u32(next_clock);
                 m.push_u16(val);
                 self.send_msg(&m);
+                if self.is_config {
+                    if let Err(reason) =
+                        self.thermal_guard
+                            .on_analog_report(profile, pin, val, sample_count)
+                    {
+                        self.trigger_shutdown(reason);
+                        return;
+                    }
+                }
+            }
+        }
+        if self.is_config {
+            let n_do = self.digital_out_used.min(self.digital_outs.as_ref().len());
+            if let Err(reason) = self.thermal_guard.poll(
+                profile,
+                now,
+                &self.digital_outs.as_ref()[..n_do],
+                &self.analog_ins.as_ref()[..n_adc],
+            ) {
+                self.trigger_shutdown(reason);
+                return;
             }
         }
         let n_tr = self.trsync_used.min(self.trsyncs.as_ref().len());

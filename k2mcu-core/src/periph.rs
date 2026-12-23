@@ -2,6 +2,7 @@
 //! `DigitalOut` (software PWM + `max_duration`), `AnalogIn` (oversampling + hard shutdown),
 //! `Endstop`, `Trsync`, `SpiDev` (software SPI), `Lis2dw`, `Counter`, and `Buttons`.
 
+use crate::board::{BoardProfile, CLOCK_FREQ_HZ};
 use crate::hal::{time_is_after_or_eq, time_is_before, McuHardware};
 use crate::proto::ShutdownReason;
 
@@ -1170,5 +1171,239 @@ impl ButtonsGroup {
                 self.retransmit_timer -= 1;
             }
         }
+    }
+}
+
+// ============================================================================
+// 8. Independent On-MCU Thermal Runaway & Broken-Thermistor Cutoff Guard
+// ============================================================================
+
+pub const MAX_THERMAL_ZONES: usize = 2;
+/// Maximum physically plausible single-report (~0.3 s) 12-bit NTC ADC step before
+/// flagging a broken/shorted thermistor wire (2 consecutive samples reject EMI spikes).
+const THERM_MAX_STEP_LSB: u16 = 600;
+/// Maximum duration an active heater (`max_duration > 0`) may run without fresh paired
+/// thermistor samples before independent MCU shutdown cuts all heaters.
+const THERM_UNMONITORED_TIMEOUT_MS: u32 = 3_500;
+const TICKS_PER_MS: u32 = CLOCK_FREQ_HZ / 1_000;
+
+#[derive(Debug, Clone, Copy)]
+struct ThermalGuardZone {
+    has_sample: bool,
+    prev_adc: u16,
+    hist0: u16,
+    hist1: u16,
+    jump_count: u8,
+    since_sample_ms: u32,
+    unmonitored_ms: u32,
+    high_duty_active: bool,
+    window_start_adc: u16,
+    high_duty_ms: u32,
+}
+
+impl ThermalGuardZone {
+    const fn empty() -> Self {
+        Self {
+            has_sample: false,
+            prev_adc: 0,
+            hist0: 0,
+            hist1: 0,
+            jump_count: 0,
+            since_sample_ms: 0,
+            unmonitored_ms: 0,
+            high_duty_active: false,
+            window_start_adc: 0,
+            high_duty_ms: 0,
+        }
+    }
+}
+
+#[inline]
+fn median3_u16(a: u16, b: u16, c: u16) -> u16 {
+    let hi_ab = if a > b { a } else { b };
+    let lo_ab = if a < b { a } else { b };
+    if c > hi_ab {
+        hi_ab
+    } else if c < lo_ab {
+        lo_ab
+    } else {
+        c
+    }
+}
+
+/// Zero-`.data` (`const fn new()` all zeros) bare-metal thermal runaway supervisor.
+///
+/// Enforces three independent hardware interlocks on paired heater/NTC pins even if Linux
+/// host `verify_heater` is misconfigured, stalled, or bypassed:
+/// 1. Unmonitored heater cutoff (`> 3.5 s` driving a heater pin with `max_duration > 0`
+///    while its paired thermistor `AnalogIn` is inactive or stale).
+/// 2. Broken/shorted thermistor step-discontinuity cutoff (`2` consecutive reports jumping
+///    `> 600 LSB` from baseline while filtering single-sample EMI glitches).
+/// 3. Sustained high-duty (`>= 85.7%`) no-rise runaway cutoff (`25 s` hotend, `120 s` bed,
+///    `600 s` chamber PTC without NTC ADC dropping by `min_drop_lsb`).
+pub struct McuThermalGuard {
+    clock_init: bool,
+    last_clock_tick: u32,
+    rem_ticks: u32,
+    zones: [ThermalGuardZone; MAX_THERMAL_ZONES],
+}
+
+impl McuThermalGuard {
+    pub const fn new() -> Self {
+        Self {
+            clock_init: false,
+            last_clock_tick: 0,
+            rem_ticks: 0,
+            zones: [ThermalGuardZone::empty(); MAX_THERMAL_ZONES],
+        }
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    /// Process a freshly completed `AnalogIn` oversampled report (`sum` over `sample_count`).
+    pub fn on_analog_report(
+        &mut self,
+        profile: BoardProfile,
+        pin: u8,
+        sum: u16,
+        sample_count: u8,
+    ) -> Result<(), ShutdownReason> {
+        let avg_adc = sum / (sample_count.max(1) as u16);
+        for (idx, spec) in profile.thermal_zones().iter().enumerate() {
+            if idx >= MAX_THERMAL_ZONES || spec.therm_pin != pin {
+                continue;
+            }
+            let z = &mut self.zones[idx];
+            z.since_sample_ms = 0;
+            z.unmonitored_ms = 0;
+            if !z.has_sample {
+                z.has_sample = true;
+                z.prev_adc = avg_adc;
+                z.hist0 = avg_adc;
+                z.hist1 = avg_adc;
+                z.jump_count = 0;
+            } else {
+                let delta = avg_adc.abs_diff(z.prev_adc);
+                if delta > THERM_MAX_STEP_LSB {
+                    z.jump_count = z.jump_count.saturating_add(1);
+                    if z.jump_count >= 2 {
+                        return Err(ShutdownReason::AdcOutOfRange);
+                    }
+                    // Keep `prev_adc` anchored so a second consecutive fault sample confirms a
+                    // real step/open/short, whereas a single EMI glitch clears on the next read.
+                    continue;
+                }
+                z.jump_count = 0;
+                // Confirm baseline through a 3-sample median so a boundary-amplitude single-sample
+                // EMI spike (e.g. +600 LSB) cannot shift `prev_adc` and false-trip on recovery.
+                let med = median3_u16(z.hist0, z.hist1, avg_adc);
+                z.hist0 = z.hist1;
+                z.hist1 = avg_adc;
+                z.prev_adc = med;
+            }
+            if z.high_duty_active {
+                if z.prev_adc <= spec.hot_saturation_lsb {
+                    z.high_duty_active = false;
+                    z.high_duty_ms = 0;
+                } else if z.prev_adc <= z.window_start_adc.saturating_sub(spec.min_drop_lsb) {
+                    z.window_start_adc = z.prev_adc;
+                    z.high_duty_ms = 0;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Periodic background check advancing wraparound-safe millisecond timers and checking
+    /// active heater outputs (`max_duration > 0`) against their paired NTC channels.
+    pub fn poll(
+        &mut self,
+        profile: BoardProfile,
+        now_tick: u32,
+        digital_outs: &[DigitalOut],
+        analog_ins: &[AnalogIn],
+    ) -> Result<(), ShutdownReason> {
+        if !self.clock_init {
+            self.clock_init = true;
+            self.last_clock_tick = now_tick;
+            return Ok(());
+        }
+        let dt_ticks = now_tick.wrapping_sub(self.last_clock_tick);
+        self.last_clock_tick = now_tick;
+        let whole_ms = dt_ticks / TICKS_PER_MS;
+        let rem = self.rem_ticks + (dt_ticks % TICKS_PER_MS);
+        let (dt_ms, next_rem) = if rem >= TICKS_PER_MS {
+            (whole_ms.saturating_add(1), rem - TICKS_PER_MS)
+        } else {
+            (whole_ms, rem)
+        };
+        self.rem_ticks = next_rem;
+        if dt_ms == 0 {
+            return Ok(());
+        }
+
+        for (idx, spec) in profile.thermal_zones().iter().enumerate() {
+            if idx >= MAX_THERMAL_ZONES {
+                break;
+            }
+            let mut heater_on = false;
+            let mut high_duty = false;
+            for d in digital_outs {
+                if d.active && d.pin == spec.heater_pin && d.max_duration > 0 {
+                    if d.cycle_ticks == 0 {
+                        let on = d.current_state != d.default_value;
+                        heater_on |= on;
+                        high_duty |= on;
+                    } else {
+                        let active_ticks = if d.default_value {
+                            d.cycle_ticks.saturating_sub(d.on_ticks)
+                        } else {
+                            d.on_ticks
+                        };
+                        if active_ticks > 0 {
+                            heater_on = true;
+                            if active_ticks >= d.cycle_ticks.saturating_sub(d.cycle_ticks / 7) {
+                                high_duty = true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            let therm_active = analog_ins
+                .iter()
+                .any(|a| a.active && a.pin == spec.therm_pin && a.timer_active);
+
+            let z = &mut self.zones[idx];
+            z.since_sample_ms = z.since_sample_ms.saturating_add(dt_ms);
+
+            if heater_on && (!therm_active || !z.has_sample || z.since_sample_ms > THERM_UNMONITORED_TIMEOUT_MS) {
+                z.unmonitored_ms = z.unmonitored_ms.saturating_add(dt_ms);
+                if z.unmonitored_ms >= THERM_UNMONITORED_TIMEOUT_MS {
+                    return Err(ShutdownReason::AdcOutOfRange);
+                }
+            } else {
+                z.unmonitored_ms = 0;
+            }
+
+            if high_duty && z.has_sample && z.prev_adc > spec.hot_saturation_lsb {
+                if !z.high_duty_active {
+                    z.high_duty_active = true;
+                    z.window_start_adc = z.prev_adc;
+                    z.high_duty_ms = 0;
+                } else {
+                    z.high_duty_ms = z.high_duty_ms.saturating_add(dt_ms);
+                    if z.high_duty_ms >= spec.high_duty_timeout_ms {
+                        return Err(ShutdownReason::AdcOutOfRange);
+                    }
+                }
+            } else {
+                z.high_duty_active = false;
+                z.high_duty_ms = 0;
+            }
+        }
+        Ok(())
     }
 }

@@ -5916,6 +5916,15 @@ pub struct SideRfidDiag {
     pub i2c_errors: u8,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SideRfidMeta {
+    pub tag_kind: String,
+    pub uid_hex: String,
+    pub ndef_kind: String,
+    pub payload: String,
+    pub spoolman_id: Option<u32>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SideRfidStatus {
     pub addr: u8,
@@ -5923,6 +5932,21 @@ pub struct SideRfidStatus {
     pub diag: Option<SideRfidDiag>,
     pub raw_tag: String,
     pub spool: Option<SideRfidSpoolInfo>,
+    pub meta: Option<SideRfidMeta>,
+}
+
+/// Extract a numeric Spoolman spool ID from `web+spoolman:s-42`, `spool:108`, or `SPOOLMAN:42`.
+pub fn parse_spoolman_id(payload: &str) -> Option<u32> {
+    let lower = payload.trim().to_ascii_lowercase();
+    for prefix in ["web+spoolman:s-", "spoolman:s-", "spoolman:", "spool:"] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(id) = digits.parse::<u32>() {
+                return Some(id);
+            }
+        }
+    }
+    None
 }
 
 /// Parse a 40-byte Creality side-spool RFID ASCII string (identical field map to CFS `0x02`).
@@ -5955,6 +5979,7 @@ impl K2SideRfidDriver {
     pub const FUNC_READ_TAG: u8 = 0x02;
     pub const FUNC_READ_DIAG: u8 = 0x0F;
     pub const FUNC_READ_VERSION: u8 = 0x14;
+    pub const FUNC_READ_META: u8 = 0x15;
 
     pub fn new(addr: u8) -> Self {
         Self {
@@ -6021,6 +6046,45 @@ impl K2SideRfidDriver {
             }
         });
 
+        let meta = self.request(bus, Self::FUNC_READ_META).ok().and_then(|m| {
+            if m.len() >= 11 && m[0] != 0 {
+                let tag_kind = match m[0] {
+                    1 => "creality_mifare",
+                    2 => "plain_mifare",
+                    3 => "ntag_ndef",
+                    4 => "ntag_raw",
+                    _ => "unknown",
+                }
+                .to_string();
+                let uid_len = (m[1] as usize).min(7);
+                let mut uid_hex = String::with_capacity(uid_len * 2);
+                for &b in &m[2..2 + uid_len] {
+                    let _ = std::fmt::Write::write_fmt(&mut uid_hex, format_args!("{b:02X}"));
+                }
+                let ndef_kind = match m[9] {
+                    0 => "none",
+                    1 => "text",
+                    2 => "uri",
+                    3 => "json",
+                    4 => "spoolman",
+                    _ => "other",
+                }
+                .to_string();
+                let plen = (m[10] as usize).min(m.len().saturating_sub(11));
+                let payload = String::from_utf8_lossy(&m[11..11 + plen]).into_owned();
+                let spoolman_id = parse_spoolman_id(&payload);
+                Some(SideRfidMeta {
+                    tag_kind,
+                    uid_hex,
+                    ndef_kind,
+                    payload,
+                    spoolman_id,
+                })
+            } else {
+                None
+            }
+        });
+
         let (raw_tag, spool) = if read_tag {
             let t_raw = self.request(bus, Self::FUNC_READ_TAG)?;
             let s = String::from_utf8_lossy(&t_raw).trim_matches('\0').to_string();
@@ -6038,6 +6102,7 @@ impl K2SideRfidDriver {
             diag,
             raw_tag,
             spool,
+            meta,
         };
         self.last_status = Some(st.clone());
         Ok(st)
@@ -6051,14 +6116,22 @@ impl K2SideRfidDriver {
             ),
             None => "stock-rfid (no 0x0F diag)".to_string(),
         };
+        let meta_str = match &st.meta {
+            Some(m) if !m.payload.is_empty() => format!(
+                " meta=({} uid={} {}:{})",
+                m.tag_kind, m.uid_hex, m.ndef_kind, m.payload
+            ),
+            Some(m) => format!(" meta=({} uid={})", m.tag_kind, m.uid_hex),
+            None => String::new(),
+        };
         match &st.spool {
             Some(sp) => format!(
-                "Side RFID (0x{:02x}): ver={} [{}] spool mat={} color=#{} len={}m batch={} ({})",
-                st.addr, st.version, diag_str, sp.mat_id, sp.color_hex, sp.length_m, sp.batch, sp.raw_record
+                "Side RFID (0x{:02x}): ver={} [{}]{} spool mat={} color=#{} len={}m batch={} ({})",
+                st.addr, st.version, diag_str, meta_str, sp.mat_id, sp.color_hex, sp.length_m, sp.batch, sp.raw_record
             ),
             None => format!(
-                "Side RFID (0x{:02x}): ver={} [{}] tag={}",
-                st.addr, st.version, diag_str, st.raw_tag
+                "Side RFID (0x{:02x}): ver={} [{}]{} tag={}",
+                st.addr, st.version, diag_str, meta_str, st.raw_tag
             ),
         }
     }
@@ -10993,6 +11066,15 @@ mod tests {
                     K2SideRfidDriver::FUNC_READ_TAG => {
                         payload.extend_from_slice(self.spool);
                     }
+                    K2SideRfidDriver::FUNC_READ_META => {
+                        let ndef = b"web+spoolman:s-42";
+                        payload.push(3); // ntag_ndef
+                        payload.push(7); // 7-byte UID
+                        payload.extend_from_slice(&[0x04, 0xA1, 0xB2, 0xC3, 0xD4, 0xE5, 0xF6]);
+                        payload.push(4); // spoolman
+                        payload.push(ndef.len() as u8);
+                        payload.extend_from_slice(ndef);
+                    }
                     _ => return Err("unexpected func".into()),
                 }
                 build_frame(addr, &payload)
@@ -11015,6 +11097,13 @@ mod tests {
         assert_eq!(sp.supplier, "0276");
         assert_eq!(sp.batch, "A2");
         assert!(drv.describe(&st).contains("mat=101001 color=#FFFFFF"));
+        let meta = st.meta.as_ref().expect("0x15 NDEF metadata decoded");
+        assert_eq!(meta.tag_kind, "ntag_ndef");
+        assert_eq!(meta.uid_hex, "04A1B2C3D4E5F6");
+        assert_eq!(meta.ndef_kind, "spoolman");
+        assert_eq!(meta.payload, "web+spoolman:s-42");
+        assert_eq!(meta.spoolman_id, Some(42));
+        assert_eq!(parse_spoolman_id("spool:108"), Some(108));
         assert!(parse_creality_spool_record("unknown").is_none());
     }
 }

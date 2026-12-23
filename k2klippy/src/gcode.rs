@@ -62,11 +62,11 @@ use k2vision::gpio::{wait_for_sub_camera, NozzleCamPower};
 use k2vision::smart_prime::{SmartFlowFrameConfig, SmartPaFrameConfig};
 use crate::mcu::{
     default_simulated_dict_json, resolve_temperature_converter, ControlAutoTune, ControlBangBang,
-    ControlPid, CoolingFan, FilamentSwitchSensor, Heater, HeaterControl, HeaterFan,
-    HeaterFlowFeedforwardConfig, HeaterManager, HostThermalSensor, LinearAdcTemperature, Mcu,
-    McuAdc, McuAdcPool, McuButtons, McuDigitalOut, McuError, McuPulseCounter, McuPwm, McuRegistry,
-    McuTransport, OutputPin, PassiveTempSensor, PinParams, RestartMethod, SteinhartHartThermistor,
-    VerifyHeater, PID_PARAM_BASE,
+    ControlPid, CoolingFan, FanRpmControlConfig, FilamentSwitchSensor, Heater, HeaterControl,
+    HeaterFan, HeaterFlowFeedforwardConfig, HeaterManager, HostThermalSensor, LinearAdcTemperature,
+    Mcu, McuAdc, McuAdcPool, McuButtons, McuDigitalOut, McuError, McuPulseCounter, McuPwm,
+    McuRegistry, McuTransport, OutputPin, PassiveTempSensor, PinParams, RestartMethod,
+    SteinhartHartThermistor, VerifyHeater, PID_PARAM_BASE,
 };
 use crate::motion::{
     AxisShaperParams, BedMeshProfile, ExcludeObjectDefinition, ExtruderKinConfig,
@@ -1664,17 +1664,25 @@ impl HostTelemetryBridge {
                 }));
             }
             if let Some(f) = hw.fans.get(object_name) {
-                let mut map = JsonMap::with_capacity(2);
+                let mut map = JsonMap::with_capacity(4);
                 map.insert("speed".to_string(), json!(f.speed()));
                 map.insert("rpm".to_string(), json!(f.rpm()));
+                if let Some(trpm) = f.target_rpm() {
+                    map.insert("target_rpm".to_string(), json!(trpm));
+                    map.insert("rpm_stalled".to_string(), json!(f.rpm_stalled()));
+                }
                 return Some(JsonValue::Object(map));
             }
             for hf_fan in &hw.heater_fans {
                 if hf_fan.name == object_name {
-                    return Some(json!({
-                        "speed": hf_fan.speed(),
-                        "rpm": hf_fan.rpm(),
-                    }));
+                    let mut map = JsonMap::with_capacity(4);
+                    map.insert("speed".to_string(), json!(hf_fan.speed()));
+                    map.insert("rpm".to_string(), json!(hf_fan.rpm()));
+                    if let Some(trpm) = hf_fan.target_rpm() {
+                        map.insert("target_rpm".to_string(), json!(trpm));
+                        map.insert("rpm_stalled".to_string(), json!(hf_fan.rpm_stalled()));
+                    }
+                    return Some(JsonValue::Object(map));
                 }
             }
             if let Some(axis_raw) = object_name
@@ -3858,6 +3866,15 @@ impl GCodeHost {
             let speed = gcmd.get_f64_or("SPEED", 0.0)?.clamp(0.0, 1.0);
             host.exec_set_fan_speed(&fan, speed)
         });
+        self.register_command(
+            "SET_FAN_RPM",
+            "Closed-loop PI target-RPM fan control using hardware EXTI tachometer (RPM=0 disables)",
+            |host, gcmd| {
+                let fan = gcmd.get_str_or("FAN", "fan").to_string();
+                let rpm = gcmd.get_f64_or("RPM", 0.0)?;
+                host.exec_set_fan_rpm(&fan, rpm)
+            },
+        );
         self.register_command("SET_PIN", "Set the value of an output pin", |host, gcmd| {
             let pin = gcmd.get_str("PIN")?.to_string();
             let value = gcmd.get_f64("VALUE")?;
@@ -4940,6 +4957,8 @@ struct HardwareRuntime {
     swap_tracking_arm_at_mono: f64,
     belt_tension: Option<K2BeltTensionDriver>,
     side_rfid: Option<K2SideRfidDriver>,
+    rfid_notify_pending: Arc<AtomicBool>,
+    _rfid_notify_btn: Option<Arc<McuButtons>>,
     extrusion_health: ExtrusionHealthMonitor,
     mech_health: MechanicalHealthMonitor,
     foc_autotune: FocServoAutotuneMonitor,
@@ -4981,6 +5000,7 @@ impl HardwareRuntime {
 
 const K2_SUITE_COMMANDS: &[&str] = &[
     "MOTOR_INIT",
+    "MOTOR_BUS_BAUD",
     "MOTOR_STALL_MODE",
     "MOTOR_SYS_PARAM",
     "MOTOR_PARAM_STATUS",
@@ -6064,8 +6084,45 @@ impl GCodeHost {
                 .config
                 .get_f64_or(&sec, "off_below", 0.0)
                 .map_err(|e| e.to_string())?;
+            let def_rpm = FanRpmControlConfig::default();
+            let rpm_cfg = FanRpmControlConfig {
+                max_rpm: self
+                    .config
+                    .get_f64_or(&sec, "rpm_max", def_rpm.max_rpm)
+                    .map_err(|e| e.to_string())?
+                    .max(1000.0),
+                kp: self
+                    .config
+                    .get_f64_or(&sec, "rpm_kp", def_rpm.kp)
+                    .map_err(|e| e.to_string())?
+                    .max(0.0),
+                ki: self
+                    .config
+                    .get_f64_or(&sec, "rpm_ki", def_rpm.ki)
+                    .map_err(|e| e.to_string())?
+                    .max(0.0),
+                min_duty: self
+                    .config
+                    .get_f64_or(&sec, "rpm_min_duty", def_rpm.min_duty)
+                    .map_err(|e| e.to_string())?
+                    .clamp(0.05, 1.0),
+                stall_timeout_s: self
+                    .config
+                    .get_f64_or(&sec, "rpm_stall_timeout", def_rpm.stall_timeout_s)
+                    .map_err(|e| e.to_string())?
+                    .max(0.5),
+            };
 
-            let fan = CoolingFan::new(&sec, pwms, enable_pins, tach, max_power, kick, off_below);
+            let fan = CoolingFan::new_with_rpm_cfg(
+                &sec,
+                pwms,
+                enable_pins,
+                tach,
+                max_power,
+                kick,
+                off_below,
+                rpm_cfg,
+            );
             fans.insert(sec.clone(), Arc::clone(&fan));
 
             if is_heater_fan {
@@ -7348,9 +7405,24 @@ impl GCodeHost {
             None
         };
 
+        let rfid_notify_pending = Arc::new(AtomicBool::new(false));
+        let mut rfid_notify_btn: Option<Arc<McuButtons>> = None;
         let side_rfid = if self.config.has_section("k2_side_rfid")
             || self.config.has_section("k2_motor_bus")
         {
+            if let Ok(pin_spec) = self.config.get_str("k2_side_rfid", "notify_pin") {
+                if let Ok(pp) = registry.pins.lookup_pin(pin_spec, true, true, None) {
+                    if let Some(nmcu) = registry.get(&pp.chip_name).cloned() {
+                        let flag = Arc::clone(&rfid_notify_pending);
+                        let cb = Arc::new(move |_et: f64, pressed: bool| {
+                            if pressed {
+                                flag.store(true, Ordering::Release);
+                            }
+                        });
+                        rfid_notify_btn = Some(McuButtons::new(nmcu, vec![(pp, cb)]));
+                    }
+                }
+            }
             Some(K2SideRfidDriver::new(K2SideRfidDriver::ADDR_DEFAULT))
         } else {
             None
@@ -7676,6 +7748,8 @@ impl GCodeHost {
             swap_tracking_arm_at_mono: monotonic_sec() + 1.0,
             belt_tension,
             side_rfid,
+            rfid_notify_pending,
+            _rfid_notify_btn: rfid_notify_btn,
             extrusion_health,
             mech_health,
             foc_autotune,
@@ -8050,7 +8124,27 @@ impl GCodeHost {
                     let _ = th.advance_active_streaming_steps();
                 }
             }
-            let eh_delay = self.tick_extrusion_health(now);
+            // Step any closed-loop target-RPM fan PI controllers (instant no-op in standard open-loop mode).
+        let mut rpm_warns = Vec::new();
+        if let Some(ref hw) = self.hw {
+            let pt = if let Some(ref th) = hw.toolhead {
+                th.nonblocking_fan_print_time()
+            } else {
+                hw.registry
+                    .primary_mcu()
+                    .map(|m| m.estimated_print_time(k2chelper::get_monotonic()) + 0.1)
+                    .unwrap_or(0.1)
+            };
+            for fan in hw.fans.values() {
+                if let Some(w) = fan.step_rpm_control(now, pt) {
+                    rpm_warns.push(w);
+                }
+            }
+        }
+        for w in rpm_warns {
+            self.emit_output(&w);
+        }
+        let eh_delay = self.tick_extrusion_health(now);
             self.refresh_telemetry_snapshot(now, false);
             return eh_delay.unwrap_or(0.25).clamp(0.055, 0.25);
         }
@@ -8084,7 +8178,49 @@ impl GCodeHost {
                 }
             }
         }
+        // Step any closed-loop target-RPM fan PI controllers (instant no-op in standard open-loop mode).
+        let mut rpm_warns = Vec::new();
+        if let Some(ref hw) = self.hw {
+            let pt = if let Some(ref th) = hw.toolhead {
+                th.nonblocking_fan_print_time()
+            } else {
+                hw.registry
+                    .primary_mcu()
+                    .map(|m| m.estimated_print_time(k2chelper::get_monotonic()) + 0.1)
+                    .unwrap_or(0.1)
+            };
+            for fan in hw.fans.values() {
+                if let Some(w) = fan.step_rpm_control(now, pt) {
+                    rpm_warns.push(w);
+                }
+            }
+        }
+        for w in rpm_warns {
+            self.emit_output(&w);
+        }
         let eh_delay = self.tick_extrusion_health(now);
+        // Event-driven side-spool RFID tap (`PA6 -> mcu:PA5` via `McuButtons`): zero periodic
+        // RS-485 traffic until the hardware notify line actually rises on a physical spool tap!
+        if self
+            .hw
+            .as_ref()
+            .is_some_and(|hw| hw.rfid_notify_pending.swap(false, Ordering::AcqRel))
+        {
+            if let Some(mut rfid) = self.hw.as_mut().and_then(|hw| hw.side_rfid.take()) {
+                let res = {
+                    let mut backend = LiveBeltTensionBackend { host: self };
+                    rfid.read_status(&mut backend, true)
+                        .map(|st| rfid.describe(&st))
+                };
+                if let Some(ref mut hw) = self.hw {
+                    hw.side_rfid = Some(rfid);
+                }
+                if let Ok(msg) = res {
+                    self.respond_info(&format!("Side RFID tap: {msg}"));
+                    self.slow_telemetry_dirty.store(true, Ordering::Release);
+                }
+            }
+        }
         self.refresh_telemetry_snapshot(now, tripped_changed);
         match eh_delay {
             Some(d) => next_delay.clamp(0.25, 2.0).min(d.clamp(0.055, 2.0)),
@@ -10236,6 +10372,63 @@ impl GCodeHost {
             format!("fan_generic {}", fan_name)
         };
         self.fans.insert(key, clamped);
+        Ok(())
+    }
+
+    fn exec_set_fan_rpm(&mut self, fan_name: &str, target_rpm: f64) -> Result<(), GCodeError> {
+        let Some(ref hw) = self.hw else {
+            return Err(GCodeError::new(
+                "SET_FAN_RPM requires configured fan hardware with tachometer_pin",
+            ));
+        };
+        let norm = fan_name.trim().to_ascii_lowercase();
+        let heater_key = if norm.starts_with("heater_fan ") {
+            norm.clone()
+        } else {
+            format!("heater_fan {norm}")
+        };
+        if hw.heater_fans.iter().any(|hf| hf.fan.name == heater_key) {
+            return Err(GCodeError::new(format!(
+                "Fan '{heater_key}' is thermally controlled by its heater and cannot be manually overridden with SET_FAN_RPM"
+            )));
+        }
+        let fan = hw
+            .fans
+            .get(&norm)
+            .or_else(|| {
+                if norm == "part" || norm == "part_fan" {
+                    hw.fans.get("fan")
+                } else {
+                    None
+                }
+            })
+            .or_else(|| hw.fans.get(&format!("fan_generic {norm}")))
+            .cloned()
+            .ok_or_else(|| GCodeError::new(format!("Unknown fan '{fan_name}'")))?;
+        let pt = if let Some(ref th) = hw.toolhead {
+            th.nonblocking_fan_print_time()
+        } else {
+            hw.registry
+                .primary_mcu()
+                .map(|m| m.estimated_print_time(k2chelper::get_monotonic()) + 0.1)
+                .unwrap_or(0.1)
+        };
+        let engaged = fan
+            .set_target_rpm(pt, target_rpm)
+            .map_err(GCodeError::new)?;
+        match engaged {
+            Some(rpm) => self.respond_info(&format!(
+                "Closed-loop fan '{}' targeting {:.0} RPM (current={:.0} RPM, duty={:.0}%)",
+                fan.name,
+                rpm,
+                fan.rpm().unwrap_or(0.0),
+                fan.speed() * 100.0
+            )),
+            None => self.respond_info(&format!(
+                "Closed-loop fan '{}' disabled (speed=0%)",
+                fan.name
+            )),
+        }
         Ok(())
     }
 
