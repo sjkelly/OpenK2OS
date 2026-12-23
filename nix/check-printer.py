@@ -52,6 +52,9 @@ sec SOC_TEMP
 cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null || true
 sec CPU_FREQ
 cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq 2>/dev/null || true
+sec CPU_ONLINE
+printf 'online=%s\n' "$(cat /sys/devices/system/cpu/online 2>/dev/null || true)"
+printf 'present=%s\n' "$(cat /sys/devices/system/cpu/present 2>/dev/null || true)"
 sec MMC_STAT
 cat /sys/block/mmcblk0/stat 2>/dev/null || true
 sec FORKS
@@ -211,6 +214,15 @@ def parse_remote_audit(raw: str) -> dict:
     out["soc_temp_c"] = round(int(soc_raw) / 1000.0, 1) if soc_raw.isdigit() else None
     freq_raw = sections.get("CPU_FREQ", "").strip()
     out["cpu_mhz"] = int(freq_raw) // 1000 if freq_raw.isdigit() else None
+    cpu_online = ""
+    cpu_present = ""
+    for ln in sections.get("CPU_ONLINE", "").splitlines():
+        if ln.startswith("online="):
+            cpu_online = ln.split("=", 1)[1].strip()
+        elif ln.startswith("present="):
+            cpu_present = ln.split("=", 1)[1].strip()
+    out["cpu_online"] = cpu_online
+    out["cpu_present"] = cpu_present
     mmcstat = sections.get("MMC_STAT", "").split()
     out["emmc_writes"] = int(mmcstat[4]) if (len(mmcstat) > 6 and mmcstat[4].isdigit()) else None
 
@@ -381,7 +393,10 @@ def print_report(info: dict, host: str) -> None:
 
     print(f"  Memory / Swap:      {info['mem_avail_mb']}/{info['mem_total_mb']} MiB free | "
           f"swap {info['swap_used_mb']}/{info['swap_total_mb']} MiB ({info.get('zram_algo') or 'none'})")
-    print(f"  CPU / Thermal:      {info.get('cpu_mhz')} MHz | SoC {info.get('soc_temp_c')} C | "
+    cpu_smp = ""
+    if info.get("cpu_online") or info.get("cpu_present"):
+        cpu_smp = f" | CPUs online={info.get('cpu_online') or '?'} (present={info.get('cpu_present') or '?'})"
+    print(f"  CPU / Thermal:      {info.get('cpu_mhz')} MHz | SoC {info.get('soc_temp_c')} C{cpu_smp} | "
           f"forks/s={info.get('forks_per_sec')} | eMMC writes={info.get('emmc_writes')}")
     print(f"  Free Space:         /mnt/UDISK={info['udisk_free_mb']} MiB, /overlay={info['overlay_free_mb']} MiB")
 
@@ -431,6 +446,11 @@ def print_report(info: dict, host: str) -> None:
             warnings.append("MAINSAIL UI: http://127.0.0.1:4409/ not responding")
         if not info.get("k2busd_ping"):
             warnings.append("K2BUSD: /var/run/k2busd.sock not responding")
+        if info.get("cpu_present") and info.get("cpu_online") and info["cpu_online"] != info["cpu_present"]:
+            warnings.append(
+                f"SMP DEGRADED: online CPUs '{info['cpu_online']}' != present '{info['cpu_present']}' "
+                f"(secondary CPU failed to come online!)"
+            )
         for k, v in (info.get("irq_affinity") or {}).items():
             if k.startswith(("ttyS2", "ttyS3")) and v != "2":
                 warnings.append(f"IRQ PINNING: {k} affinity={v} (expected 2 / CPU1)")
@@ -449,7 +469,7 @@ def print_report(info: dict, host: str) -> None:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--host", default="192.168.1.194", help="Printer IP/hostname (default: 192.168.1.194)")
+    ap.add_argument("--host", default="k2plus.localdomain", help="Printer IP/hostname (default: k2plus.localdomain)")
     ap.add_argument("--user", default="root", help="SSH user (default: root)")
     ap.add_argument("--port", type=int, default=22, help="SSH port (default: 22)")
     ap.add_argument("--json", action="store_true", help="Output raw JSON")

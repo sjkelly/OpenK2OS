@@ -8,9 +8,9 @@ proven slot as `boot_safe`, and arms a strictly unquoted one-shot trial
 `boot_normal` that automatically reverts to `boot_safe` on any boot failure.
 
 Usage:
-  nix run '.?submodules=1#deploy-os' -- --host 192.168.1.194 --dry-run
-  nix run '.?submodules=1#deploy-os' -- --host 192.168.1.194
-  nix run '.?submodules=1#deploy-os' -- --host 192.168.1.194 --persist-only
+  nix run '.?submodules=1#deploy-os' -- --host k2plus.localdomain --dry-run
+  nix run '.?submodules=1#deploy-os' -- --host k2plus.localdomain
+  nix run '.?submodules=1#deploy-os' -- --host k2plus.localdomain --persist-only
 
 Set K2_PASSWORD in the environment to authenticate via sshpass -e, or configure
 SSH key auth.
@@ -159,6 +159,10 @@ sec PID1
 cat /proc/1/comm 2>/dev/null || true
 sec CMDLINE
 cat /proc/cmdline 2>/dev/null || true
+sec CPU_ONLINE
+cat /sys/devices/system/cpu/online 2>/dev/null || true
+sec CPU_PRESENT
+cat /sys/devices/system/cpu/present 2>/dev/null || true
 sec MOUNTS
 cat /proc/mounts 2>/dev/null || true
 sec BOOT_NORMAL
@@ -284,6 +288,8 @@ def parse_probe_output(raw: str) -> dict:
         "uname_r": sections.get("UNAME_R", "").strip(),
         "pid1": sections.get("PID1", "").strip(),
         "cmdline": sections.get("CMDLINE", "").strip(),
+        "cpu_online": sections.get("CPU_ONLINE", "").strip(),
+        "cpu_present": sections.get("CPU_PRESENT", "").strip(),
         "mounts": sections.get("MOUNTS", ""),
         "print_state": print_state,
         "klippy_state": klippy_state,
@@ -429,6 +435,11 @@ def persist_active_slot(host: str, user: str, port: int, info: dict) -> int:
         sys.exit(f"ABORT: Klipper is not ready (klippy_state={info['klippy_state']!r}); refusing to persist")
     if info["s6_down"]:
         sys.exit(f"ABORT: s6 services not up ({info['s6_down']}); refusing to persist")
+    if info.get("cpu_present") and info.get("cpu_online") != info["cpu_present"]:
+        sys.exit(
+            f"ABORT: SMP degraded (cpu_online={info.get('cpu_online')!r} != "
+            f"cpu_present={info['cpu_present']!r}); refusing to persist"
+        )
 
     active = SLOTS[detect_active_slot(info["cmdline"])]
     other = select_target_slot(active.name)
@@ -469,10 +480,12 @@ def wait_for_post_reboot(host: str, user: str, port: int, target: SlotSpec, time
         try:
             info = probe_printer(host, user, port)
             active = detect_active_slot(info["cmdline"])
+            smp_ok = (not info.get("cpu_present")) or (info.get("cpu_online") == info["cpu_present"])
             if (
                 info["os_id"] == "k2os"
                 and info["pid1"] == "s6-svscan"
                 and active == target.name
+                and smp_ok
                 and info["klippy_state"] == "ready"
                 and not info["s6_down"]
                 and not info["mr_failed"]
@@ -482,6 +495,7 @@ def wait_for_post_reboot(host: str, user: str, port: int, target: SlotSpec, time
                 return info
             last_err = (
                 f"os={info['os_id']} slot={active} pid1={info['pid1']} "
+                f"cpus={info.get('cpu_online')}/{info.get('cpu_present')} "
                 f"klippy={info['klippy_state']} s6_down={info['s6_down']} "
                 f"mr_warnings={info['mr_warnings']} mr_failed={info['mr_failed']} "
                 f"ui_4409={info.get('ui_4409_ok')}"
@@ -494,7 +508,7 @@ def wait_for_post_reboot(host: str, user: str, port: int, target: SlotSpec, time
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--host", default="192.168.1.194", help="Printer IP or hostname (default: 192.168.1.194)")
+    ap.add_argument("--host", default="k2plus.localdomain", help="Printer IP or hostname (default: k2plus.localdomain)")
     ap.add_argument("--user", default="root", help="SSH user (default: root)")
     ap.add_argument("--port", type=int, default=22, help="SSH port (default: 22)")
     ap.add_argument("--rootfs", default=os.environ.get("OKL_ROOTFS_SQFS", ""), help="Path to rootfs-k2plus.sqfs")
@@ -641,7 +655,7 @@ sync
 
     post = wait_for_post_reboot(args.host, args.user, args.port, target, timeout_s=args.wait_timeout)
     print(f"\n=== Slot {target.name} Trial Boot VERIFIED HEALTHY! ===")
-    print(f"  OS / Kernel:  {post['os_id']} / {post['uname_r']} (PID 1: {post['pid1']})")
+    print(f"  OS / Kernel:  {post['os_id']} / {post['uname_r']} (PID 1: {post['pid1']}, CPUs: {post.get('cpu_online') or '?'}/{post.get('cpu_present') or '?'})")
     print(f"  Klipper:      {post['klippy_state']} | Moonraker warnings={post['mr_warnings']} failed={post['mr_failed']}")
     print(f"  U-Boot env:   boot_normal={post['boot_normal']} | boot_safe={post['boot_safe']}")
 

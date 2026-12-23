@@ -1,7 +1,5 @@
-built_utc=2026-07-29T22:11:18Z
-klipper_commit=d7cea5bb1aca70849f28d0bb98ab1b96b9f6db65
-k2_mainline_commit=6ecbe581e3c393075c163486071b5f4c74f87e74
-prtouch_commit=5ce104c7cad6e64751fb6ccebc746896c8cdd6ba
-parent_build=k2-mainline-20260729-v61
-changes=prtouch_host_fallback_hysteresis,cfs_steady_feed_validation,cfs_failure_idle_cleanup,post_mesh_purge_park,factory_safe_arc_resolution,isolated_mainsail_control_plane,moonraker_print_start_handshake_fix,orca_initial_toolchange_z_guard
-creality_control_disabled=master-server,Monitor
+# K2-OpenKlipper runtime build manifest (regenerated declaratively by flake.nix / tools/assemble.py)
+version=0.4.25-alpha.1
+os_type=k2os-zero-python-rust
+kernel_version=6.18.64-k2plus
+stack=21-crate pure-Rust workspace (host k2bin/k2host + 10-MCU k2mcu-fw/k2foc-fw/k2belt-fw/k2rfid-fw)

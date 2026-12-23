@@ -6,6 +6,7 @@ Validates consistency across:
   - docs/sysml/k2_openklipper.sysml
   - docs/ARCHITECTURE-SYSML.md
   - docs/README.md
+  - All repository markdown links (README.md, CONTRIBUTING.md, THIRD_PARTY.md, docs/**/*.md)
 
 Stdlib-only Python 3. Exit code 0 on pass, 1 on any validation failure.
 """
@@ -356,8 +357,21 @@ def validate_all(root: Path) -> list[str]:
     errors.extend(check_sysml_delimiters(sysml_text, str(sysml_path.relative_to(root))))
     errors.extend(check_crate_parity(cargo_text, sysml_text, arch_md_text))
     errors.extend(check_requirement_integrity(sysml_text, arch_md_text))
-    errors.extend(check_markdown_links(arch_md_path))
-    errors.extend(check_markdown_links(docs_readme_path))
+
+    md_targets: list[Path] = []
+    for top in ("README.md", "CONTRIBUTING.md", "THIRD_PARTY.md"):
+        tp = root / top
+        if tp.is_file():
+            md_targets.append(tp)
+    md_targets.extend(sorted((root / "docs").rglob("*.md")))
+    seen: set[Path] = set()
+    for md_path in md_targets:
+        resolved = md_path.resolve()
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        errors.extend(check_markdown_links(md_path))
+
     errors.extend(check_mermaid_blocks(arch_md_text, str(arch_md_path.relative_to(root))))
     return errors
 

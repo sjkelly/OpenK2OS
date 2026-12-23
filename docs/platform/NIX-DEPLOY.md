@@ -21,10 +21,10 @@ This repository builds, cross-compiles, verifies, and deploys K2-OpenKlipper OS 
     - `k2busd/` — single-owner `/dev/ttyS5` RS-485 arbiter (`SCHED_FIFO 40` + `mlockall`, zero-`tcdrain` fast I/O, auto `1.25 Mbps ↔ 230.4 kbps` scaling, TX safety guardrails, and 4-family bare-metal DFU CLI).
     - `k2pa/` & `k2vision/` — load-cell rheology + radix-2 FFT Welch PSD input-shaper solver and `20.6 µm/px` NEON coaxial-LED nozzle-camera CV engine.
   - **Bare-metal `#![no_std]` MCU firmware (8 crates → 6 stamped `.bin` images bundled in `/opt/k2-openklipper/firmware/`):**
-    - `k2mcu-core/` + `k2mcu-fw/` (`thumbv7em-none-eabi`, verified by [`nix/verify-gd32f303-fw.py`](../../nix/verify-gd32f303-fw.py)) → `k2mcu-main-gd32f303xe.bin` (`k2mc_001_001`) & `k2mcu-noz-gd32f303xb.bin` (`k2nz_001_001`).
+    - `k2mcu-core/` + `k2mcu-fw/` (`thumbv7em-none-eabi`, verified by [`nix/verify-gd32f303-fw.py`](../../nix/verify-gd32f303-fw.py)) → `k2mcu-main-gd32f303xe.bin` (`k2mc_001_002`) & `k2mcu-noz-gd32f303xb.bin` (`k2nz_001_002`).
     - `k2foc-core/` + `k2foc-fw/` (`riscv32imafc-unknown-none-elf`, verified by [`nix/verify-ch32v303-fw.py`](../../nix/verify-ch32v303-fw.py)) → `k2foc-023-axis.bin` & `k2foc-022-extruder.bin`.
     - `k2belt-core/` + `k2belt-fw/` (`riscv32e-unknown-none-elf` via offline `rv32ec-sysroot`, verified by [`nix/verify-ch32v003-fw.py`](../../nix/verify-ch32v003-fw.py)) → `k2belt-ch32v003.bin` (`k2b0_023_002`).
-    - `k2rfid-core/` + `k2rfid-fw/` (`thumbv8m.base-none-eabi`, verified by [`nix/verify-gd32e230-fw.py`](../../nix/verify-gd32e230-fw.py)) → `k2rfid-gd32e230.bin` (`k2r0_010_003`).
+    - `k2rfid-core/` + `k2rfid-fw/` (`thumbv8m.base-none-eabi`, verified by [`nix/verify-gd32e230-fw.py`](../../nix/verify-gd32e230-fw.py)) → `k2rfid-gd32e230.bin` (`k2r0_010_004`).
 - `kernel/`, `patches/kernel/`, & `nix/kernel-k2plus.nix` — cross-compiled monolithic Thumb-2 mainline Linux `6.18.64-k2plus` (`4.64 MiB` `zImage`, `4.70 MiB` `boot-slotA.img` / `boot-slotB.img`, `10,056 KiB` OP-TEE margin).
 - `os/` & `nix/rootfs-k2plus.nix` — **`13.25 MiB`** `zstd -19` SquashFS OS (`34 MiB` raw, `13` `/nix/store` paths, bundled 6 MCU firmwares + `/usr/bin/k2-flash-fleet`).
 - `nix/usb-ota-img.nix` & `nix/mk-usb-ota.py` — **`22.65 MiB`** Creality USB-stick `swupdate` `.img` (`CR0CN240110C10_R_202612090000_ota_img_V1.2.0.0.img`, default flake package).

@@ -24,11 +24,36 @@ class K2PlusConfigFixesTest(unittest.TestCase):
         base = (ROOT / "config" / "mainline_stage2.cfg").read_text(encoding="utf-8")
         self.assertEqual(gen.apply(base), self.cfg)
 
-    def test_pa_cal_run_uses_k2plus_chute_x(self):
-        self.assertIn("params.XA|default(133)|float", self.cfg)
-        self.assertIn("params.XB|default(147)|float", self.cfg)
-        self.assertNotIn("params.XA|default(113)", self.cfg)
-        self.assertNotIn("params.XB|default(127)", self.cfg)
+    def test_pa_cal_macros_delegate_to_filament_cal_chute_and_smart_prime(self):
+        import jinja2
+
+        env = jinja2.Environment('{%', '%}', '{', '}')
+        base_printer = {
+            "print_stats": {"state": "standby"},
+            "k2_cfs": {"active_slot": "", "feed_slot": "", "fitted": False},
+            "hark_cfs_slots": {
+                "slots": {"E": {"nozzle_temp": 250, "type": "PETG", "name": "Generic PETG"}}
+            },
+            "filament_switch_sensor filament_sensor": {"filament_detected": True},
+            "toolhead": {"homed_axes": "xyz"},
+            "extruder": {"target": 250.0},
+            "gcode_macro _PURGE_FAN": {"default": 0, "material": {"PLA": 50, "PETG": 30}},
+        }
+        for macro, params, expect in (
+            ("PA_CAL_STATIC", {"SLOT": "E", "SAVE": "1"}, "FILAMENT_CAL_CHUTE SLOT=E TEMP=250.0 SAVE=1"),
+            ("PA_CAL_RUN", {"SLOT": "E", "AUTO": "1"}, "FILAMENT_CAL_CHUTE SLOT=E TEMP=250.0 SAVE=1"),
+            ("PA_CAL_STATIC", {"SLOT": "E"}, "FILAMENT_CAL_CHUTE SLOT=E TEMP=250.0 SAVE=0"),
+            ("_PA_STATIC_TEST", {"SLOT": "E", "SAVE": "1"}, 'SMART_PRIME_CAL SLOT=E MATERIAL="PETG" TEMP=250.0 LENGTH=120 PRE=5 FAN=30 MODE=chute_only FORCE=1 SAVE=1'),
+        ):
+            m = re.search(r"(?ms)^\[gcode_macro %s\]\n(.*?)(?=^\[)" % macro, self.cfg)
+            self.assertIsNotNone(m, macro)
+            body = "\n".join(
+                l.strip() for l in m.group(1).split("gcode:\n", 1)[1].splitlines() if l.strip()
+            )
+            rendered = env.from_string(body).render(printer=base_printer, params=params)
+            self.assertIn(expect, rendered, macro)
+        self.assertNotIn("TEST_PRESSURE_ADVANCE", self.cfg)
+        self.assertNotIn("PA_GAUGE_SETUP", self.cfg)
 
     def test_start_print_allows_120c_bed(self):
         self.assertIn("bed_temp > 120", self.cfg)

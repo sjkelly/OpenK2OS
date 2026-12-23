@@ -45,43 +45,49 @@ python3 tools/coverage.py --save-baseline
 - **Python (`coverage.py` with `branch = True`):**
   - Assembles the exact host test tree used by `nix flake check` (`tools/assemble.py` + host Rust binaries), runs `unittest discover -s tests`, and maps `kernel/`, `nix/`, and `tools/` back to repository paths.
 
-## Committed Ratchet Baseline (`33803bb`, 2026-12-21)
+## Committed Ratchet Baseline (`d0fefb9`, 2026-12-23)
 
-*(Current `HEAD` carries `590` Rust `#[test]` functions across all `21` workspace crates, including `k2belt-core`/`k2belt-fw` and `k2rfid-core`/`k2rfid-fw` added after `33803bb`, plus `94` Python tests and `16` ARMv7 QEMU integration checks. Re-run `python3 tools/coverage.py --save-baseline` to promote the new crates into the ratchet.)*
+All `21` Cargo workspace crates (including `k2belt-core`/`k2belt-fw` and `k2rfid-core`/`k2rfid-fw`) and `30` Python build/OS/tool modules are tracked in [`tests/coverage-baseline.json`](../../tests/coverage-baseline.json).
 
-### Rust Workspace — `80.63%` lines (`118,715 / 147,236`)
+### Rust Workspace — `79.90%` lines (`127,045 / 159,004`; `80.97%` across 18 host-instrumented crates)
 
-Baseline run: `534 passed`, `0 failed`, `1 ignored` (`k2cam/tests/live_whep.rs`) across `42` test binaries (`147` files).
+Baseline run: `592 passed`, `0 failed`, `1 ignored` (`k2cam/tests/live_whep.rs`) across `50` test binaries (`158` files).
 
 | Crate | Files | Lines | Line % | Region % | Function % |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| `k2gcode` | 7 | 2,754 / 3,713 | 74.17% | 72.94% | 77.59% |
-| `k2bin` | 2 | 834 / 1,123 | 74.27% | 69.99% | 58.25% |
-| `k2klippy` | 14 | 42,221 / 56,780 | 74.36% | 73.00% | 65.09% |
-| `k2raker` | 18 | 17,241 / 23,148 | 74.48% | 73.51% | 71.71% |
-| `k2vision` | 10 | 4,355 / 5,372 | 81.07% | 81.25% | 75.72% |
-| `k2pa` | 9 | 3,940 / 4,712 | 83.62% | 85.39% | 82.30% |
-| `k2cam` | 8 | 1,263 / 1,495 | 84.48% | 86.05% | 89.32% |
-| `k2busd` | 10 | 6,103 / 7,067 | 86.36% | 85.68% | 80.29% |
-| `k2init` | 2 | 1,582 / 1,821 | 86.88% | 87.83% | 84.38% |
+| `k2gcode` | 7 | 2,762 / 3,730 | 74.05% | 72.84% | 77.59% |
+| `k2raker` | 18 | 17,208 / 23,153 | 74.32% | 73.37% | 71.67% |
+| `k2bin` | 2 | 846 / 1,135 | 74.54% | 70.45% | 59.81% |
+| `k2klippy` | 14 | 44,481 / 59,508 | 74.75% | 73.54% | 65.41% |
+| `k2cam` | 9 | 1,690 / 2,086 | 81.02% | 83.52% | 77.78% |
+| `k2rfid-core` | 2 | 924 / 1,137 | 81.27% | 79.92% | 94.03% |
+| `k2vision` | 10 | 5,404 / 6,482 | 83.37% | 83.28% | 78.59% |
+| `k2busd` | 10 | 7,047 / 8,450 | 83.40% | 81.96% | 78.08% |
+| `k2pa` | 9 | 4,124 / 4,913 | 83.94% | 85.70% | 82.22% |
+| `k2init` | 2 | 1,692 / 1,965 | 86.11% | 87.15% | 83.04% |
+| `k2belt-core` | 1 | 454 / 510 | 89.02% | 90.93% | 81.08% |
 | `k2fast` | 8 | 5,530 / 6,212 | 89.02% | 90.39% | 95.35% |
-| `k2chelper` | 11 | 8,193 / 9,115 | 89.88% | 91.40% | 93.18% |
-| `k2screen` | 15 | 10,567 / 11,708 | 90.25% | 91.63% | 88.00% |
-| `k2mcu-core` | 10 | 5,444 / 5,732 | 94.98% | 91.74% | 92.00% |
-| `k2foc-core` | 5 | 2,396 / 2,430 | 98.60% | 98.86% | 100.00% |
-| `k2foc-fw` | 7 | 5,235 / 5,274 | 99.26% | 99.31% | 99.07% |
+| `k2chelper` | 11 | 8,279 / 9,205 | 89.94% | 91.46% | 93.24% |
+| `k2screen` | 15 | 10,718 / 11,872 | 90.28% | 91.64% | 87.87% |
+| `k2mcu-core` | 10 | 6,969 / 7,507 | 92.83% | 90.56% | 88.07% |
+| `k2foc-fw` | 7 | 5,428 / 5,517 | 98.39% | 98.64% | 98.20% |
+| `k2foc-core` | 5 | 2,432 / 2,466 | 98.62% | 98.87% | 100.00% |
 | `k2prtouch` | 6 | 1,057 / 1,062 | 99.53% | 99.45% | 100.00% |
 | `k2mcu-fw` | 5 | *(bare-metal)* | *(emu)* | *(emu)* | *(emu)* |
-| **Total (baseline)** | **147** | **118,715 / 147,236** | **80.63%** | **80.87%** | **73.71%** |
+| `k2belt-fw` | 3 | *(bare-metal)* | *(emu)* | *(emu)* | *(emu)* |
+| `k2rfid-fw` | 4 | *(bare-metal)* | *(emu)* | *(emu)* | *(emu)* |
+| **Total (21 crates)** | **158** | **127,045 / 159,004** | **79.90%** | **79.99%** | **73.13%** |
 
-### Python Build & Host Tooling — `45.52%` lines (`1,411 / 3,100`)
+### Python Build & Host Tooling — `50.74%` lines (`1,894 / 3,733`)
+
+Baseline run: `129 ran`, `3 skipped`, `0 failed`, `0 errors` (`30` files).
 
 | Group | Files | Statements | Line % | Branch % |
 | :--- | ---: | ---: | ---: | ---: |
 | `kernel` | 1 | 51 / 74 | 68.92% | 50.00% |
-| `nix` | 6 | 553 / 1,123 | 49.24% | 47.50% |
-| `tools` | 19 | 807 / 1,903 | 42.41% | 48.82% |
-| **Total** | **26** | **1,411 / 3,100** | **45.52%** | **48.25%** |
+| `nix` | 8 | 869 / 1,493 | 58.20% | 51.26% |
+| `tools` | 21 | 974 / 2,166 | 44.97% | 49.61% |
+| **Total** | **30** | **1,894 / 3,733** | **50.74%** | **50.44%** |
 
 ## Workflow for Expanding Coverage
 

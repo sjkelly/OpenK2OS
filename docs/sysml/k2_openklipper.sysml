@@ -73,8 +73,8 @@ package K2OpenKlipper {
 
         item def KlipperSerialFrame {
             attribute maxBytes : Integer = 64;
-            attribute receiveWindowBytes : Integer = 192;
-            attribute baudRate_bps : Integer = 230400;
+            attribute receiveWindowBytes : Integer = 384;
+            attribute baudRate_bps : Integer = 1250000;        // Auto-falls back to 625k / 230.4k on legacy FW
         }
 
         item def Rs485BusFrame {
@@ -379,7 +379,7 @@ package K2OpenKlipper {
         private import Interfaces::*;
 
         part def CortexA7Core {
-            attribute minFreq_MHz : Real = 480.0;
+            attribute minFreq_MHz : Real = 288.0;
             attribute maxFreq_MHz : Real = 1200.0;
             attribute supportsNeonVfpv4 : Boolean = true;
         }
@@ -437,11 +437,11 @@ package K2OpenKlipper {
         }
 
         part def FocServoBackpack_CH32V303 {
-            doc /* WCH CH32V303CBT6 QingKe V4F RV32IMACF @ 144 MHz (12 MHz HSE standby), MT6826S 15-bit SPI1 encoder. */
+            doc /* WCH CH32V303CBT6 QingKe V4F RV32IMACF @ 144 MHz (6 MHz HSE deep standby / 12 MHz @ 625k), MT6826S 15-bit SPI1 encoder. */
             attribute variant : FocBoardVariant;
             attribute rs485AddrHex : String;
             attribute activeClk_MHz : Real = 144.0;
-            attribute standbyClk_MHz : Real = 12.0;
+            attribute standbyClk_MHz : Real = 6.0;
             attribute innerLoop_kHz : Real = 28.571;
             attribute outerLoop_kHz : Real = 7.143;
             attribute shunt_mOhm : Real;
@@ -593,7 +593,7 @@ package K2OpenKlipper {
     }
 
     // =========================================================================
-    // 5. LOGICAL & SOFTWARE ARCHITECTURE (17 RUST CRATES + KERNEL + OS)
+    // 5. LOGICAL & SOFTWARE ARCHITECTURE (21 RUST CRATES + KERNEL + OS)
     // =========================================================================
     package SoftwareArchitecture {
         private import DomainTypes::*;
@@ -606,11 +606,11 @@ package K2OpenKlipper {
             attribute preemptEnabled : Boolean = true;
             attribute highmemDisabled : Boolean = true;
             attribute apb1Locked_MHz : Real = 100.0;
-            attribute rootfsSize_MiB : Real = 13.2;
+            attribute rootfsSize_MiB : Real = 13.25;
         }
 
         // --- Single-Inode Multi-Call Host Workspace (13 host crates in k2bin) ---
-        part def Crate_k2bin { doc /* Fat-LTO ARMv7 NEON musl multi-call binary (~9.0 MiB) + k2host unified runner. */ }
+        part def Crate_k2bin { doc /* Fat-LTO ARMv7 NEON musl multi-call binary (10.8 MiB via rust-lld) + k2host unified runner. */ }
         part def Crate_k2init { doc /* Pure-Rust PID 1 supervisor (s6-svscan/s6-svc/s6-svstat/systemctl, 0.00 forks/s). */ }
         part def Crate_k2klippy {
             doc /* Pure-Rust Klipper host: config/Jinja2 AST, virtual_sdcard O(1), heaters/FF, drivers, health monitors. */
@@ -634,7 +634,7 @@ package K2OpenKlipper {
             doc /* Pure-Rust 20.6 um/px coaxial-LED microscope CV: octagonal opening, flow/PA/audit, future CMM metrology. */
         }
         part def Crate_k2busd {
-            doc /* SCHED_FIFO 40 RS485 arbiter on /dev/ttyS5, DMA <=96 B guard, 6 ms settle, DFU flasher, 0x17 traces. */
+            doc /* SCHED_FIFO 40 RS485 arbiter on /dev/ttyS5: auto 1.25M <-> 230.4k (712 fps), zero-tcdrain, <=96 B guard, 4-family DFU. */
             port busPort : Rs485HalfDuplexPort;
         }
         part def Crate_k2raker {
@@ -651,28 +651,28 @@ package K2OpenKlipper {
 
         // --- Bare-Metal Embedded Firmware Workspace (8 #![no_std] crates) ---
         part def Crate_k2beltCore {
-            doc /* Shared #![no_std] CH32V003 belt tensioner protocol, bounded 0xF7 parser, CS1237 decoder, and integer stepper math. */
+            doc /* Shared #![no_std] CH32V003 belt tensioner protocol, bounded 0xF7 parser, 40 Hz CS1237 trimmed-mean filter, stepper math. */
         }
         part def Crate_k2beltFw {
-            doc /* RV32EC bare-metal CH32V003 firmware (k2b0_023_001, <=7,168 B protecting 0x0800_3C00 cal, IWDG, warm 0x0B DFU). */
+            doc /* RV32EC bare-metal CH32V003 firmware (k2b0_023_002, 5,128 B / <=7,168 B protecting 0x0800_3C00 cal, DMA1_Ch5, 1.25M baud, IWDG). */
         }
         part def Crate_k2focCore {
             doc /* Shared #![no_std] 2-phase Park/SVPWM, 144 MHz step-PLL, LESO, FWC, voltage-ellipse, 28.571 kHz SIL plant. */
         }
         part def Crate_k2focFw {
-            doc /* RV32IMACF bare-metal CH32V303CBT6 firmware: <=35 us PB5 cutoff, 256 B DMA, 0x17 trace, 12 MHz HSE standby. */
+            doc /* RV32IMACF bare-metal CH32V303CBT6 firmware: <=35 us PB5 cutoff, 256 B DMA, 0x17 trace, 6 MHz HSE standby, 1.25M dynamic baud. */
         }
         part def Crate_k2mcuCore {
-            doc /* Shared #![no_std] Klipper MCU engine: stepper, hard-shutdown ADC, CS1237 prtouch, z_align, transparent_send. */
+            doc /* Shared #![no_std] Klipper MCU engine: 1.25M auto-baud, 25 kHz TIMER0 PWM, McuThermalGuard, CS1237 prtouch, z_align, transparent_send. */
         }
         part def Crate_k2mcuFw {
-            doc /* ARM Cortex-M4F bare-metal GD32F303 firmware (k2mc_001_000 & k2nz_001_000, <=96 KiB Bank 0 zero-wait). */
+            doc /* ARM Cortex-M4F bare-metal GD32F303 firmware (k2mc_001_002 & k2nz_001_002, <=96 KiB Bank 0 zero-wait, 2-regime McuThermalGuard, EXTI ButtonsGroup). */
         }
         part def Crate_k2rfidCore {
-            doc /* Shared #![no_std] FM175XX ISO14443A/Mifare/NTAG stack, AES-128-ECB, 40 B Creality spool decoder, tap-and-latch FSM. */
+            doc /* Shared #![no_std] FM175XX ISO14443A/Mifare/NTAG stack, AES-128-ECB, 40 B Creality spool + 0x15 NDEF/OpenPrintTag/Spoolman decoder. */
         }
         part def Crate_k2rfidFw {
-            doc /* ARM Cortex-M23 bare-metal GD32E230 firmware (k2r0_010_001, 72 MHz, bit-banged I2C, PA6 notify, FWDGT, 0x0F diag). */
+            doc /* ARM Cortex-M23 bare-metal GD32E230 firmware (k2r0_010_004, 12,232 B, DMA_CH2 + 10 ms TIMER5 WFI, FM175XX PowerDown, PA6 notify, FWDGT). */
         }
 
         part def K2SoftwareStack {
@@ -994,12 +994,13 @@ package K2OpenKlipper {
         // --- 7.8 Efficiency, Portability & Modularity ---
         requirement def <'REQ-PWR-001'> DeepIdlePowerEfficiencyReq {
             doc /*
-             * Idle standby shall lock T113-i at 480 MHz @ 0.90 V (0 sugov thrashing),
-             * transition all 5 FOC drives to WFE/EXTI11 + 12 MHz HSE standby (-40..58% die
-             * heat rise), release V4L2/PF2 cameras (0% CPU, 0 USB IRQs/s), dim/sleep LCD
-             * via PWM5, toggle wlan0 802.11 power_save on idle/wake, and coalesce deep-idle
-             * reactor timers (0.5 s / 5.0 s). clk_ignore_unused remains intentionally retained
-             * until sun4i-drm migration because simple-framebuffer relies on U-Boot display clocks.
+             * Idle standby shall lock T113-i at 288 MHz @ 0.90 V (0 sugov thrashing),
+             * transition all 5 FOC drives to WFE/EXTI11 + 6 MHz HSE standby (-40..58% die
+             * heat rise) with RS-485 auto-demote to 230.4 kbps, unbind USB0 k2cam & PF2
+             * nozzle-cam (0% CPU, 0 USB IRQs/s), park unplugged eth0 (RTL8201F BMCR_PDOWN),
+             * dim/sleep LCD via PWM5 + simplefb TCON0/display-clock blanking (clk_ignore_unused
+             * removed so unused boot PLLs gate off), put CS1237/LIS2DW/FM175XX into low-power
+             * sleep, toggle wlan0 802.11 power_save on idle/wake, and coalesce deep-idle timers.
              */
             subject sys : K2PrinterPhysicalAssembly;
         }
@@ -1037,10 +1038,9 @@ package K2OpenKlipper {
              *   - k2raker/k2screen shall sync authoritative Slot E nozzle_temp, quote MATERIAL,
              *     guard FilamentBusy re-entry, and expose a 9-button confirmation-gated
              *     Nozzle & Heater Block Swap Maintenance grid.
-             *   - Open legacy gap tracked honestly: PA_GAUGE_SETUP / TEST_PRESSURE_ADVANCE /
-             *     PA_CAL_STATIC and FLOW_CAL_RUN remain stubbed on live k2klippy
-             *     (k2klippy/src/gcode.rs) and are replaced in the Maintenance UI by live-verified
-             *     MOTOR_FAULT_CHECK and FILAMENT_CAL_CHUTE (SMART_PRIME_CAL MODE=chute_only).
+             *   - Legacy PA_CAL_STATIC (used by Hark Mainsail's CFS Panel), PA_CAL_RUN, and
+             *     _PA_AUTO delegate cleanly to FILAMENT_CAL_CHUTE / live 800 Hz CS1237
+             *     SMART_PRIME_CAL MODE=chute_only inside RUN_SAFE.
              */
             subject sys : K2PrinterPhysicalAssembly;
             attribute maxLoadRetransmitBytes : Integer = 0;
@@ -1147,7 +1147,7 @@ package K2OpenKlipper {
                 doc /* 20.6 um/px coaxial microscope POST_PRINT_SURFACE_AUDIT + PRINT_MODEL_REPORT + EMA slot update. */
             }
             state IdleStandby {
-                doc /* T113-i locked 480 MHz @ 0.90 V, 5x FOC in WFE+12 MHz HSE, V4L2/PF2/LED/PWM5 off, 0 eMMC writes/s. */
+                doc /* T113-i 288 MHz @ 0.90 V, 5x FOC 6 MHz HSE, TCON0/USB0/eth0/PF2/LED off, CS1237/FM175XX sleep, 0 eMMC writes/s. */
             }
             state DeepSleep {
                 doc /* [Opt-in Roadmap] PE12 (GPIO 140) cuts 24 V MCU/FOC rail (+0 degC rise); wakes via FIRMWARE_RESTART. */
@@ -1305,9 +1305,8 @@ package K2OpenKlipper {
 
         verification def <'VER-TIER1-RUST'> RustWorkspaceUnitAndCoverageGate {
             doc /*
-             * Tier 1: cargo test across all 17 crates (534 passed, 0 failed, 1 ignored across
-             * 58 suites) + tools/coverage.py --check ratchet (80.63% Rust / 45.52% Python;
-             * k2mcu-core tracked at 94.98%) + tools/check_sysml.py parity check.
+             * Tier 1: cargo test across all 21 crates (590+ Rust tests) +
+             * tools/coverage.py --check ratchet + tools/check_sysml.py parity & repo-wide link check.
              */
             subject sys : PhysicalArchitecture::K2PrinterPhysicalAssembly = k2PlusSystem;
             objective {
@@ -1326,8 +1325,10 @@ package K2OpenKlipper {
 
         verification def <'VER-TIER2-SIL-EMU'> SilPlantTwinAndSiliconEmulatorGate {
             doc /*
-             * Tier 2: 28.571 kHz 2-phase PMSM SIL plant twin (k2foc-core/plant_sil.rs),
-             * RV32IMFC silicon emulator (ch32v303_emu_dfu: 12<->144 MHz, BRR, DFU), and
+             * Tier 2: 28.571 kHz 2-phase PMSM SIL plant twin (k2foc-core/plant_sil.rs) and
+             * full instruction-level silicon emulators across all 4 MCU families
+             * (ch32v303_emu_dfu, ch32v003_emu_dfu, gd32f303_emu_dfu, gd32e230_emu_dfu).
+             */
              * ARM Cortex-M4F silicon emulator (gd32f303_emu_dfu: CRC split, CS1237, IWDG).
              */
             subject sys : PhysicalArchitecture::K2PrinterPhysicalAssembly = k2PlusSystem;

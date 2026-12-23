@@ -149,7 +149,7 @@ k2-flash-fleet --execute --only stale      # safely update outdated MCUs (~26 s)
 ```bash
 nix flake check '.?submodules=1'   # 590 Rust tests + 94 Python/OS/kernel/OTA/SysML tests + 4 bare-metal FW verifiers + shellcheck
 nix run '.?submodules=1#qemu-test' # Boot real ARMv7 13.25 MiB SquashFS + Linux 6.18.64 in QEMU (16 checks)
-nix run '.?submodules=1#coverage' -- --check # Coverage ratchet check (80.63% Rust / 45.52% Python baseline)
+nix run '.?submodules=1#coverage' -- --check # Coverage ratchet check (79.90% Rust 21-crate / 50.74% Python baseline)
 ```
 
 ---

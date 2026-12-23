@@ -202,6 +202,7 @@ pkgs.stdenv.mkDerivation {
     pkgs.bison
     pkgs.flex
     pkgs.gnumake
+    pkgs.gnupatch
     pkgs.lz4
     pkgs.perl
     pkgs.pkg-config
@@ -220,6 +221,10 @@ pkgs.stdenv.mkDerivation {
     export KBUILD_BUILD_USER=k2openklipper
     export KBUILD_BUILD_HOST=nix
     export KBUILD_BUILD_TIMESTAMP="1970-01-01"
+
+    echo "Applying PSCI Thumb-2 SMP patch..."
+    patch -p1 --batch --forward --no-backup-if-mismatch -F 0 \
+      -i ${../patches/kernel/0005-arm-psci-use-secondary_startup_arm-for-thumb2.patch}
 
     make allnoconfig
     scripts/kconfig/merge_config.sh -m .config ${qemuConfig}

@@ -249,6 +249,18 @@ package P {
             self.assertEqual(len(errs), 1)
             self.assertIn("missing%20file.md", errs[0])
 
+    def test_validate_all_checks_nested_docs_and_top_readme_links(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            write_fixture(root)
+            (root / "README.md").write_text("[ok](docs/README.md)\n", encoding="utf-8")
+            nested = root / "docs" / "guides" / "sub.md"
+            nested.parent.mkdir(parents=True, exist_ok=True)
+            nested.write_text("[broken](../missing-target.md)\n", encoding="utf-8")
+            errs = check_sysml.validate_all(root)
+            self.assertEqual(len(errs), 1)
+            self.assertIn("missing-target.md", errs[0])
+
     def test_mermaid_detectors(self) -> None:
         bad_md = """\
 ```mermaid

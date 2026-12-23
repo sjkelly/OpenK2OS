@@ -13232,7 +13232,10 @@ impl GCodeHost {
             }
             "TEST_PRESSURE_ADVANCE" | "PA_CALIBRATE" | "PA_CAL_RUN" | "PA_CAL_STATIC"
             | "PA_GAUGE_SETUP" => {
-                self.respond_info(&format!("{}: ready", cmd));
+                self.respond_info(&format!(
+                    "{}: legacy Python-era command replaced by FILAMENT_CAL_CHUTE / SMART_PRIME_CAL MODE=chute_only",
+                    cmd
+                ));
                 Ok(())
             }
             "NOZZLE_CAM_POWER_OFF" => {
@@ -19430,5 +19433,38 @@ homing_speed: 10
             ])
             .is_none()
         );
+    }
+
+    #[test]
+    fn legacy_pa_commands_report_smart_prime_cal_replacement() {
+        let cfg = KlipperConfig::parse_str(
+            "[mcu]\nserial: /dev/null\n\n[printer]\nkinematics: none\nmax_velocity: 300\nmax_accel: 3000\n\n[gcode_macro PA_CAL_STATIC]\ngcode:\n    RESPOND MSG=\"MACRO_DELEGATED\"\n",
+            None,
+        )
+        .unwrap();
+        let mut host = GCodeHost::new(cfg).unwrap();
+        let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let lines_cb = Arc::clone(&lines);
+        host.add_output_listener(Arc::new(move |msg| {
+            lines_cb.lock().unwrap().push(msg.to_string());
+        }));
+        host.assemble_hardware().unwrap();
+        host.set_ready();
+
+        for cmd in ["TEST_PRESSURE_ADVANCE", "PA_GAUGE_SETUP", "PA_CALIBRATE"] {
+            lines.lock().unwrap().clear();
+            host.run_script(cmd).unwrap();
+            let out = lines.lock().unwrap().join("\n");
+            assert!(
+                out.contains(cmd) && out.contains("FILAMENT_CAL_CHUTE / SMART_PRIME_CAL MODE=chute_only"),
+                "{cmd} must explain replacement; got: {out:?}"
+            );
+        }
+
+        // Config [gcode_macro PA_CAL_STATIC] must take precedence over the built-in deprecation fallback.
+        lines.lock().unwrap().clear();
+        host.run_script("PA_CAL_STATIC").unwrap();
+        let out = lines.lock().unwrap().join("\n");
+        assert!(out.contains("MACRO_DELEGATED"), "expected macro override; got: {out:?}");
     }
 }

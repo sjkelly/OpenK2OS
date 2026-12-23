@@ -118,16 +118,17 @@ Stock Creality `1.1.8.0` ships a **`380.12 MiB` raw (`132.50 MiB` gzip)** OpenWr
 
 ## 3. Custom Mainline Linux `6.18.64-k2plus` LTS Kernel
 
-Built declaratively via [`nix/kernel-k2plus.nix`](../../nix/kernel-k2plus.nix), [`kernel/k2plus.config`](../../kernel/k2plus.config), [`kernel/sun8i-t113i-creality-k2plus.dts`](../../kernel/sun8i-t113i-creality-k2plus.dts), [`kernel/mkbootimg.py`](../../kernel/mkbootimg.py), and four minimal zero-fuzz patches in [`patches/kernel/`](../../patches/kernel):
+Built declaratively via [`nix/kernel-k2plus.nix`](../../nix/kernel-k2plus.nix), [`kernel/k2plus.config`](../../kernel/k2plus.config), [`kernel/sun8i-t113i-creality-k2plus.dts`](../../kernel/sun8i-t113i-creality-k2plus.dts), [`kernel/mkbootimg.py`](../../kernel/mkbootimg.py), and five minimal zero-fuzz patches in [`patches/kernel/`](../../patches/kernel):
 
 - **Compact, Fast Cortex-A7 Monolithic Image (`CONFIG_MODULES=n`):** Compiled with `CONFIG_THUMB2_KERNEL=y`, `CONFIG_LD_DEAD_CODE_DATA_ELIMINATION=y`, `KCFLAGS="-mtune=cortex-a7"`, `CONFIG_KERNEL_LZ4=y`, and `CONFIG_CACHE_L2X0=n` (eliminating out-of-line `OUTER_CACHE_SYNC` barriers on every `mb()`/`writel()`). Result: **`4.64 MiB` `zImage`** (`4.70 MiB` `boot-slotA/B.img`), **`9.48 MiB` runtime `vmlinux_mem`**, and **`10,056 KiB` safety margin below stock OP-TEE (`0x41900000`)** — enforced automatically at build time alongside 100% Kconfig directive verification.
 - **Hard Real-Time Core Isolation:** `CONFIG_PREEMPT=y`, `CONFIG_HZ_250=y`, `CONFIG_NO_HZ_IDLE=y`, `CONFIG_NR_CPUS=2`, `CONFIG_RCU_NOCB_CPU=y`, `CONFIG_RCU_BOOST=y`, `CONFIG_HIGHMEM=n`, and bootargs `irqaffinity=0 rcu_nocbs=1 cma=4M` keep `CPU1` free of RCU callbacks and non-MCU interrupts.
 - **Modern Subsystems:** cgroups v2 (`CGROUPS` + `CGROUP_PIDS` for `k2init` per-service `pids.max` and atomic `cgroup.kill`), namespaces, `SECCOMP`, **`128 MiB` `LZ4` `zram0`**, ZSTD SquashFS (`DECOMP_MULTI_PERCPU`), OverlayFS, `TCP_CONG_BBR` + `fq`, WireGuard, `mDNS` multicast, dual-NIC policy routing (`IP_MULTIPLE_TABLES`), USB-serial/USB-Ethernet, `sun8i-ce` HW crypto/TRNG, and `sun8i-thermal`.
-- **Four Kernel Patches ([`patches/kernel/`](../../patches/kernel)):**
+- **Five Kernel Patches ([`patches/kernel/`](../../patches/kernel)):**
   1. `0001-clk-sunxi-ng-d1-reparent-cpux-during-pll-change.patch` — safe `cpux` PLL-bypass clock notifier enabling glitch-free `288–1200 MHz` DVFS.
   2. `0002-pwm-sun20i-add-d1-t113-pwm-driver.patch` — 8-channel T113-i PWM controller (`PWM7` `vdd-cpu` regulator + `PWM5` LCD backlight).
   3. `0003-wifi-brcmfmac-bcm43456-cap-5g-bw40-and-sysfs-params.patch` — caps `BCM43456` 5 GHz `bw_cap` to `VHT40` (`150 Mbps`), eliminating `80 MHz` channel-context Auth TX failures on Wi-Fi 6/7 APs.
   4. `0004-fbdev-simplefb-blank-clocks-and-sunxi-tcon.patch` — adds `.fb_blank` to `simplefb` to quiesce Allwinner `TCON0` and gate DT display clocks on `k2screen` sleep, allowing `clk_ignore_unused` to be removed from bootargs so unused boot PLLs power down cleanly.
+  5. `0005-arm-psci-use-secondary_startup_arm-for-thumb2.patch` — routes `psci_boot_secondary()` through the ARM-mode `secondary_startup_arm` trampoline so stock Allwinner T113-i OP-TEE (which enters CPU1 in 32-bit ARM state ignoring bit 0) brings CPU1 online cleanly under `CONFIG_THUMB2_KERNEL=y`.
 
 ---
 

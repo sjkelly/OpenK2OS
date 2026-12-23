@@ -3,8 +3,8 @@
 
 Measures:
   1. Rust workspace unit & integration test coverage via `cargo llvm-cov`
-     across all 16 host-testable workspace crates (lines, regions, functions);
-     bare-metal `k2mcu-fw` is verified via ARM silicon emulator `gd32f303_emu_dfu`.
+     across all 18 host-testable workspace crates (21 total; bare-metal
+     `k2mcu-fw`, `k2belt-fw`, and `k2rfid-fw` are verified via silicon emulators).
   2. Python unit test coverage via `coverage.py` (statements + branches)
      across `kernel/`, `nix/`, and `tools/`.
 
@@ -44,12 +44,14 @@ RUST_BIN_CRATES = (
     "k2vision",
 )
 RUST_PURE_LIB_CRATES = (
+    "k2belt-core",
     "k2chelper",
     "k2fast",
     "k2prtouch",
     "k2foc-core",
     "k2foc-fw",
     "k2mcu-core",
+    "k2rfid-core",
 )
 RUST_ALL_CRATES = ("k2bin",) + RUST_BIN_CRATES + RUST_PURE_LIB_CRATES
 
@@ -356,18 +358,28 @@ def measure_python(
     try:
         tree = td / "tree"
         print("==> Assembling Python test tree via tools/assemble.py...", flush=True)
+        assemble_cmd = [
+            sys.executable,
+            str(repo_root / "tools" / "assemble.py"),
+            "--source-root",
+            str(repo_root),
+            "--out",
+            str(tree),
+            "--bins-dir",
+            str(bdir),
+            "--skip-k2plus-regen",
+        ]
+        for env_key, cli_flag in (
+            ("K2MCU_FW_DIR", "--k2mcu-fw"),
+            ("K2FOC_FW_DIR", "--k2foc-fw"),
+            ("K2BELT_FW_DIR", "--k2belt-fw"),
+            ("K2RFID_FW_DIR", "--k2rfid-fw"),
+        ):
+            fw_val = os.environ.get(env_key)
+            if fw_val and Path(fw_val).is_dir():
+                assemble_cmd.extend([cli_flag, fw_val])
         subprocess.run(
-            [
-                sys.executable,
-                str(repo_root / "tools" / "assemble.py"),
-                "--source-root",
-                str(repo_root),
-                "--out",
-                str(tree),
-                "--bins-dir",
-                str(bdir),
-                "--skip-k2plus-regen",
-            ],
+            assemble_cmd,
             cwd=str(repo_root),
             check=True,
             capture_output=not verbose,

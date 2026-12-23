@@ -1,0 +1,41 @@
+From: K2-OpenKlipper <k2openklipper@localhost>
+Subject: [PATCH 5/5] ARM: psci: enter secondary CPUs via secondary_startup_arm for Thumb-2 kernels
+
+Stock Allwinner T113-i OP-TEE PSCI firmware (built for Creality's ARM-mode
+5.4.61 kernel) ignores bit 0 of the PSCI CPU_ON entry_point_address and always
+releases CPU1 into 32-bit ARM state (CPSR.T = 0). With CONFIG_THUMB2_KERNEL=y,
+&secondary_startup is a Thumb-2 symbol (bit 0 = 1), so CPU1 executes Thumb-2
+opcodes in ARM state and hangs ("CPU1: failed to come online"), leaving the
+SoC single-core and breaking CPU1 isolation for k2klippy / ttyS2 / ttyS3 IRQs.
+
+Pass secondary_startup_arm (4-byte aligned ARM-mode trampoline in
+arch/arm/kernel/head.S that branches via `badr r9, 1f; bx r9` into Thumb-2
+secondary_startup) to psci_ops.cpu_on(). This works identically on stock
+Allwinner OP-TEE and spec-compliant PSCI implementations (which also enter
+ARM state when bit 0 is 0), and is a zero-cost alias when Thumb-2 is off.
+
+--- a/arch/arm/kernel/psci_smp.c
++++ b/arch/arm/kernel/psci_smp.c
+@@ -40,19 +40,19 @@
+  *
+  */
+ 
+-extern void secondary_startup(void);
++extern void secondary_startup_arm(void);
+ 
+ static int psci_boot_secondary(unsigned int cpu, struct task_struct *idle)
+ {
+ 	if (psci_ops.cpu_on)
+ #ifdef CONFIG_XIP_KERNEL
+ 		return psci_ops.cpu_on(cpu_logical_map(cpu),
+-			((phys_addr_t)(&secondary_startup)
++			((phys_addr_t)(&secondary_startup_arm)
+ 			- XIP_VIRT_ADDR(CONFIG_XIP_PHYS_ADDR)
+ 			+ CONFIG_XIP_PHYS_ADDR));
+ #else
+ 		return psci_ops.cpu_on(cpu_logical_map(cpu),
+-					virt_to_idmap(&secondary_startup));
++					virt_to_idmap(&secondary_startup_arm));
+ #endif
+ 	return -ENODEV;
+ }

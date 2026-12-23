@@ -330,7 +330,7 @@ ID=k2os
 VERSION="${version}"
 VERSION_ID="${version}"
 PRETTY_NAME="K2-OpenKlipper OS ${version} (Nix/BusyBox/s6)"
-HOME_URL="https://github.com/grant0013/K2-OpenKlipper"
+HOME_URL="https://github.com/sjkelly/OpenK2OS"
 EOF
 
     cat <<'EOF' > "$ROOT/etc/k2-openklipper-image-release"
@@ -642,12 +642,19 @@ for req_lib in ("ld-linux-armhf.so.3", "libc.so.6", "libm.so.6", "libpthread.so.
 
 for req_fw in (
     "/usr/bin/k2-flash-mcu",
+    "/usr/bin/k2-flash-fleet",
     "/opt/k2-openklipper/firmware/k2mcu/k2mcu-main-gd32f303xe.bin",
     "/opt/k2-openklipper/firmware/k2mcu/k2mcu-main-gd32f303xe.manifest.json",
     "/opt/k2-openklipper/firmware/k2mcu/k2mcu-noz-gd32f303xb.bin",
     "/opt/k2-openklipper/firmware/k2mcu/k2mcu-noz-gd32f303xb.manifest.json",
     "/opt/k2-openklipper/firmware/k2foc/k2foc-023-axis.bin",
+    "/opt/k2-openklipper/firmware/k2foc/k2foc-023-axis.manifest.json",
     "/opt/k2-openklipper/firmware/k2foc/k2foc-022-extruder.bin",
+    "/opt/k2-openklipper/firmware/k2foc/k2foc-022-extruder.manifest.json",
+    "/opt/k2-openklipper/firmware/k2belt/k2belt-ch32v003.bin",
+    "/opt/k2-openklipper/firmware/k2belt/k2belt-ch32v003.manifest.json",
+    "/opt/k2-openklipper/firmware/k2rfid/k2rfid-gd32e230.bin",
+    "/opt/k2-openklipper/firmware/k2rfid/k2rfid-gd32e230.manifest.json",
 ):
     fp = resolve_in_root(req_fw)
     if not os.path.isfile(fp):

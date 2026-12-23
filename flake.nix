@@ -19,20 +19,26 @@
             overlays = [ (import rust-overlay) ];
           }));
 
-      # Workspace crates cross-compiled into a single static ARMv7 Cortex-A7 musl
-      # multi-call binary (k2bin) and RV32IMAFC FOC motor firmware (k2foc-fw):
-      #   k2bin     -> Multi-call static ARMv7 musl binary dispatching all tools via argv[0]
-      #   k2init    -> Pure-Rust PID-1 supervisor & service control (s6-svscan, s6-svc, s6-svstat, systemctl)
-      #   k2klippy  -> Pure-Rust Klipper host daemon
-      #   k2busd    -> RS485 motor/CFS daemon & background poller (/dev/ttyS5)
-      #   k2cam     -> V4L2 H.264 -> WebRTC WHEP camera daemon
-      #   k2gcode   -> Streaming G-code object preprocessor & metadata/thumbnail extractor
-      #   k2pa      -> PA & Welch FFT input-shaper solver CLI (no NumPy in klippy)
-      #   k2raker   -> Pure-Rust Moonraker API 1.4.0 + Mainsail UI/proxy daemon
-      #   k2vision  -> Nozzle-camera capture & optical calibration CLI
-      #   k2chelper -> Pure-Rust Klipper motion/stepgen engine library
-      #   k2fast    -> Pure-Rust motion, arc, bed-mesh & lookahead library
-      #   k2prtouch -> Pure-Rust PRTouch strain-gauge & LIS2DW library
+      # 21-crate pure-Rust workspace spanning 5 target architectures:
+      #   Host ARMv7 Cortex-A7 musl multi-call binary (`k2bin`, 13 crates, linked via rust-lld):
+      #     k2bin     -> Multi-call static binary (`19` argv[0] names) + unified `k2host`
+      #     k2init    -> Pure-Rust PID-1 supervisor (`s6-svscan`, `s6-svc`, `s6-svstat`, `systemctl`)
+      #     k2klippy  -> Pure-Rust Klipper host daemon (`CPU1`, `SCHED_FIFO 50/80`)
+      #     k2raker   -> Pure-Rust Moonraker API 1.4.0 + `.gz` sendfile Mainsail + UI IPC
+      #     k2screen  -> Pure-Rust `/dev/fb0` Inter 4.1 touchscreen UI & `k2splash`
+      #     k2busd    -> RS-485 arbiter (`CPU0`, `SCHED_FIFO 40`) & 4-family MCU DFU CLI
+      #     k2cam     -> On-demand V4L2 H.264 -> pure-Rust WebRTC WHEP camera daemon
+      #     k2gcode   -> Streaming G-code `EXCLUDE_OBJECT` preprocessor & thumbnail extractor
+      #     k2pa      -> Load-cell rheology & Welch FFT input-shaper solver
+      #     k2vision  -> `20.6 um/px` coaxial-LED nozzle-camera CV & calibration engine
+      #     k2chelper -> `#![no_std]` kinematics (`SyncedVe` PA), `trapq`, `stepcompress`, `serialqueue`
+      #     k2fast    -> `4,096+` 7-segment S-curve planner, arc coalescing & `24 V` FOC envelope
+      #     k2prtouch -> NEON `CS1237` load-cell & `1,600 Hz` `LIS2DW` DSP
+      #   Bare-metal `#![no_std]` MCU firmware (8 crates -> 6 stamped `.bin` images for all 10 MCUs):
+      #     k2mcu-core / k2mcu-fw   -> `thumbv7em-none-eabi` GD32F303 `mcu` & `nozzle_mcu`
+      #     k2foc-core / k2foc-fw   -> `riscv32imafc-unknown-none-elf` CH32V303 `023` & `022` FOC servos
+      #     k2belt-core / k2belt-fw -> `riscv32e-unknown-none-elf` CH32V003 X/Y auto belt tensioners
+      #     k2rfid-core / k2rfid-fw -> `thumbv8m.base-none-eabi` GD32E230 side-spool RFID reader
       k2RustBinCrates = [ "k2busd" "k2cam" "k2gcode" "k2init" "k2klippy" "k2pa" "k2raker" "k2screen" "k2vision" ];
       k2RustPureLibCrates = [
         "k2belt-core"
@@ -65,7 +71,6 @@
             root = ./.;
             fileset = fs.unions [
               ./VERSION
-              ./K2-BUILD-MANIFEST
               ./COPYING
               ./k2cam/k2cam.cfg.example
               ./tools/assemble.py
@@ -473,7 +478,9 @@
                 --k2mcu-fw "${k2mcu-fw}/share/k2mcu" \
                 --k2foc-fw "${k2foc-fw}/share/k2foc" \
                 --k2belt-fw "${k2belt-fw}/share/k2belt" \
-                --k2rfid-fw "${k2rfid-fw}/share/k2rfid"
+                --k2rfid-fw "${k2rfid-fw}/share/k2rfid" \
+                --git-rev "${self.shortRev or self.dirtyShortRev or "dirty"}" \
+                --kernel-version "6.18.64-k2plus"
 
               for f in \
                 k2bin/k2bin \
@@ -678,6 +685,13 @@
               ${./os/s6/services/ntpd/run}
             touch "$out"
           '';
+
+          sysml-docs = pkgs.runCommand "k2-openklipper-sysml-docs" {
+            nativeBuildInputs = [ pkgs.python3 ];
+          } ''
+            python3 ${./tools/check_sysml.py} --root ${self}
+            touch "$out"
+          '';
         }
       );
 
@@ -725,13 +739,15 @@
                   helpers.pythonTestEnv
                   helpers.rustCovToolchain
                   pkgs.cargo-llvm-cov
-                  pkgs.cmake
-                  pkgs.gnumake
                   pkgs.cpio
                   pkgs.bash
                   pkgs.git
                 ];
                 text = ''
+                  export K2FOC_FW_DIR="${packages.k2foc-fw}/share/k2foc"
+                  export K2MCU_FW_DIR="${packages.k2mcu-fw}/share/k2mcu"
+                  export K2BELT_FW_DIR="${packages.k2belt-fw}/share/k2belt"
+                  export K2RFID_FW_DIR="${packages.k2rfid-fw}/share/k2rfid"
                   exec python3 ${./tools/coverage.py} "$@"
                 '';
               };
@@ -779,10 +795,8 @@
               helpers.pythonTestEnv
               helpers.rustCovToolchain
               pkgs.cargo-llvm-cov
-              pkgs.cmake
               pkgs.gnumake
               pkgs.cpio
-              pkgs.zig
               pkgs.binutils
               pkgs.llvmPackages.bintools
               pkgs.gnupatch
@@ -799,7 +813,7 @@
               echo "  Tests:    nix flake check '.?submodules=1'  |  nix run '.?submodules=1#qemu-test'"
               echo "  Coverage: python3 tools/coverage.py          |  python3 tools/coverage.py --check"
               echo "  USB .img: nix build '.?submodules=1#usb-ota-img'"
-              echo "  Deploy:   nix run '.?submodules=1#deploy-os' -- --host 192.168.1.194 --dry-run"
+              echo "  Deploy:   nix run '.?submodules=1#deploy-os' -- --host k2plus.localdomain --dry-run"
             '';
           };
         }

@@ -8,6 +8,7 @@ read-only Nix sandbox.
 """
 
 import argparse
+import json
 import os
 import shutil
 import stat
@@ -17,7 +18,6 @@ from pathlib import Path
 
 ROOT_FILES = (
     "VERSION",
-    "K2-BUILD-MANIFEST",
     "COPYING",
 )
 
@@ -115,6 +115,16 @@ def main() -> int:
         help="Directory containing stamped k2rfid-fw .bin and .manifest.json assets",
     )
     ap.add_argument(
+        "--git-rev",
+        default="unknown",
+        help="Git revision recorded in the generated K2-BUILD-MANIFEST",
+    )
+    ap.add_argument(
+        "--kernel-version",
+        default="6.18.64-k2plus",
+        help="Target kernel version recorded in K2-BUILD-MANIFEST",
+    )
+    ap.add_argument(
         "--skip-k2plus-regen",
         action="store_true",
         help="Do not rerun tools/k2plus/make_k2plus_cfg.py on output config/",
@@ -202,6 +212,47 @@ def main() -> int:
 
     ver_file = src_root / "VERSION"
     ver = ver_file.read_text(encoding="utf-8").strip() if ver_file.is_file() else "unknown"
+
+    manifest_lines = [
+        f"version={ver}",
+        "os_type=k2os-zero-python-rust",
+        f"kernel_version={args.kernel_version}",
+        f"git_rev={args.git_rev}",
+    ]
+    fw_root = out_dir / "firmware"
+    if fw_root.is_dir():
+        for mf in sorted(fw_root.rglob("*.manifest.json")):
+            try:
+                data = json.loads(mf.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            key = mf.name.removesuffix(".manifest.json").replace("-", "_")
+            hdr = data.get("header") if isinstance(data.get("header"), dict) else {}
+            tag = (
+                hdr.get("version_tag_ascii")
+                or data.get("tag")
+                or data.get("app_tag")
+                or "unknown"
+            )
+            crc = (
+                hdr.get("stored_crc16")
+                or data.get("crc16_hex")
+                or (
+                    f"0x{data['crc16']:04x}"
+                    if isinstance(data.get("crc16"), int)
+                    else "unknown"
+                )
+            )
+            size = (
+                data.get("size_bytes")
+                or hdr.get("embedded_len_bytes")
+                or data.get("app_len")
+                or data.get("file_size")
+                or 0
+            )
+            manifest_lines.append(f"fw_{key}={tag} crc16={crc} size={size}")
+    (out_dir / "K2-BUILD-MANIFEST").write_text("\n".join(manifest_lines) + "\n", encoding="utf-8")
+
     print(f"Assembled K2-OpenKlipper ({ver}) into {out_dir}")
     return 0
 

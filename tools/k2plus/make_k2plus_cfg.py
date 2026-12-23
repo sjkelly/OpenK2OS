@@ -230,12 +230,6 @@ probe_points: 175, 175, 175
         { action_raise_error("START_PRINT BED_TEMP must be 0-120C") }
     {% endif %}
 """),
-    ("PA_CAL_RUN sweep X coordinates over the K2 Plus chute (purge_x 133..147)",
-     """    {% set xa = params.XA|default(113)|float %}
-    {% set xb = params.XB|default(127)|float %}
-""", """    {% set xa = params.XA|default(133)|float %}
-    {% set xb = params.XB|default(147)|float %}
-"""),
     # --- bed ----------------------------------------------------------
     ("bed heater check: stock K2 Plus gives it 120 s to warm (K2: 180)",
      "check_gain_time: 180\n",

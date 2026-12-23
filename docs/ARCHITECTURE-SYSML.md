@@ -41,7 +41,7 @@ K2-OpenKlipper already possesses an extraordinarily rare vertically integrated f
   3. **`1600 Hz` 3-Axis `LIS2DW` Toolhead Accelerometer** (Welch PSD shaper calibration + `FOC_SERVO_AUTOTUNE` cross-axis & `>120 Hz` hum scoring).
   4. **`20.6 µm/px` (`48.5 px/mm`, `1600×1200`) Coaxial-LED Down-Facing Nozzle Microscope** (`k2vision`, sparkle-immune octagonal morphological segmentation, `SMART_PRIME_CAL` Stage 2, `POST_PRINT_SURFACE_AUDIT`).
 - **Measured Best-in-Class Precision & Thermal Stability:** `< 1 µm` warm `SMART_HOME_Z` repeatability (`2.0 µm` PRTouch probing std-dev on `k2mcu-fw`), `2.36 / 2.70 µm` matched CoreXY servo RMS tracking (`0.34 µm` A/B parity), **`0.297 °C` RMS / `-0.000 °C` mean** hotend temperature across a 150-layer Benchy under `100%` part fan, `0.991` top-surface fusion score, and `40–58%` FOC standby heat-rise reduction (`6 MHz HSE` + `WFE`).
-- **Four-Tier Virtual Verification Pyramid:** `590` Rust `#[test]` functions (`80.63%` workspace line coverage ratchet; **`98.60%` `k2foc-core`**, **`99.26%` `k2foc-fw`**, **`99.53%` `k2prtouch`**, **`94.98%` `k2mcu-core`**, **`89.88%` `k2chelper`**, **`89.02%` `k2fast`**), continuous-physics `28.571 kHz` 2-phase PMSM SIL twin, full `CH32V303`/`CH32V003`/`GD32F303`/`GD32E230` silicon emulators, and a `16`-check ARMv7 Linux `6.18.64` QEMU full-OS suite.
+- **Four-Tier Virtual Verification Pyramid:** `592` Rust tests (`79.90%` 21-crate / `80.97%` host-instrumented line coverage ratchet; **`98.62%` `k2foc-core`**, **`98.39%` `k2foc-fw`**, **`99.53%` `k2prtouch`**, **`92.83%` `k2mcu-core`**, **`89.94%` `k2chelper`**, **`89.02%` `k2fast`**, **`89.02%` `k2belt-core`**, **`81.27%` `k2rfid-core`**), continuous-physics `28.571 kHz` 2-phase PMSM SIL twin, full `CH32V303`/`CH32V003`/`GD32F303`/`GD32E230` silicon emulators, and a `16`-check ARMv7 Linux `6.18.64` QEMU full-OS suite.
 
 ### 2.2 Six Concrete Architectural Gaps & Coupling Risks Found in Review
 
@@ -139,7 +139,7 @@ flowchart TD
 | **`REQ-SAFE-002`** | FOC safety, RO factory cal & recovery | `<= 35 µs` `PB5`, `0` flash writes, `0x5E` blocked, `45 s` DFU, `PE12` kill | **Live-verified on all 5 axes (`99.1%` cov)** | **Verified** | `k2foc-fw`, `k2busd` | Tier 2, Tier 4 |
 | **`REQ-SAFE-003`** | Brick-proof A/B OS & U-Boot safety | Inactive slot only, MD5 readback, unquoted `boot_normal` | **Live-verified USB OTA & `deploy-os`** | **Verified** | `nix/`, `os/init` | Tier 1, Tier 3, Tier 4 |
 | **`REQ-PWR-001`** | Deep idle power & thermal scaling | `288 MHz @ 0.90 V`, `6 MHz HSE` FOC, `simplefb` TCON0 blank, `eth0`/USB0 park, `wlan0` PS | **`-12.7 °C` FOC rise, `288 MHz` OPP, TCON0 blank, unused PLLs gated, `eth0`/USB0 unbind, `wlan0` PS, `CS1237`/`FM175XX` sleep** | **Verified** | `k2foc-fw`, `k2klippy`, `k2cam`, `k2screen`, `k2mcu-fw`, `k2rfid-fw` | Tier 2, Tier 4 |
-| **`REQ-PORT-001`** | Multi-model parity & modular crate hygiene | `F008`/`F021`/`F012` full stack, multi-CFS, `PLR`, `>= 78.5%` cov | **`80.63%` Rust / `45.52%` Py cov**; `tools/check_sysml.py` active; `F021`/`F012` `k2mcu-fw`, `PLR` & monolith split open | **In Progress (`INIT-08`)** | Workspace (`21` crates) | Tier 1–4 |
+| **`REQ-PORT-001`** | Multi-model parity & modular crate hygiene | `F008`/`F021`/`F012` full stack, multi-CFS, `PLR`, `>= 78.5%` cov | **`79.90%` Rust (21 crates) / `50.74%` Py cov**; `tools/check_sysml.py` in `nix flake check`; `F021`/`F012` `k2mcu-fw`, `PLR` & monolith split open | **In Progress (`INIT-08`)** | Workspace (`21` crates) | Tier 1–4 |
 | **`REQ-MAINT-001`** | Fault-safe filament handling & swap recalibration | `0` `nozzle_mcu` retransmit/shutdown on load, `RUN_SAFE` load/unload/cal, 2-axis `SHAPER_CALIBRATE`, 9-button Maintenance UI | **Live-verified on `F008` Slot B (`0` retransmit, `0.4 mm` PID `21.547`/`22.771`, `R²=0.995` PA `0.0403`, X `40.2`/Y `39.6 Hz`)** | **Verified (`F008`)** | `k2klippy`, `k2raker`, `k2screen`, `config/` | Tier 1, Tier 2, Tier 4 |
 
 ---
@@ -209,10 +209,10 @@ flowchart LR
     end
 
     subgraph L1["Bare-Metal Step-Gen MCUs (GD32F303 @ 120 MHz)"]
-        MCU["mcu (k2mc_001_000): DWT StepGen, PC7 Stop, Hard ADC Shutdown"]
-        NOZ["nozzle_mcu (k2nz_001_000): E StepGen, 1280 Hz CS1237, 1600 Hz LIS2DW"]
-        SQ -->|"230.4k UART (0 errs)"| MCU
-        SQ -->|"230.4k UART (0 errs)"| NOZ
+        MCU["mcu (k2mc_001_002): DWT StepGen, PC7 Stop, 2-Regime ThermalGuard, EXTI"]
+        NOZ["nozzle_mcu (k2nz_001_002): E StepGen, 1280 Hz CS1237, 1600 Hz LIS2DW"]
+        SQ -->|"1.25M UART (0 errs)"| MCU
+        SQ -->|"1.25M UART (0 errs)"| NOZ
         NOZ -->|"HW PA15 -> PC7"| MCU
     end
 
@@ -303,11 +303,11 @@ All 21 workspace crates in [`Cargo.toml`](../Cargo.toml) (`~254 kLOC`) map stric
 | **`k2foc-core`** | `#![no_std]` lib | Host + SIL + `CH32V303` | 3,843 | **98.6%** | Shared 2-phase FOC math, `144 MHz` step-PLL, `LESO`, `FWC`, `24 V` ellipse, `28.571 kHz` PMSM plant twin |
 | **`k2foc-fw`** | `rv32imafc` ELF | 5× `CH32V303CBT6` | 8,428 | **99.3%** | Bare-metal FOC firmware (`<= 35 µs` `PB5` cutoff, `256 B` DMA, RO cal, `0x17` trace, `12 MHz HSE` standby, `45 s` deadman) |
 | **`k2mcu-core`** | `#![no_std]` lib | Host + SIL + `GD32F303` | 8,151 | **95.0%** | Shared Klipper MCU protocol, `DWT` timer wheel, stepper, hard-shutdown ADC, `CS1237` `prtouch`, `z_align`, `transparent_send` |
-| **`k2mcu-fw`** | `thumbv7em` ELF | `mcu` & `nozzle_mcu` | 1,172 | *(emu)* | Bare-metal `GD32F303` firmware (`k2mc_001_001` XMODEM & `k2nz_001_001` BUYPASS, `1.25M` UART, `25 kHz` PWM, `McuThermalGuard`; verified via `gd32f303_emu_dfu`) |
-| **`k2belt-core`** | `#![no_std]` lib | Host + SIL + `CH32V003` | 565 | *(unit)* | Shared `CH32V003` belt tensioner protocol, bounded `0xF7` parser (immune to `>32 B` bursts), `40 Hz` `CS1237` trimmed-mean filter, integer stepper math |
+| **`k2mcu-fw`** | `thumbv7em` ELF | `mcu` & `nozzle_mcu` | 1,172 | *(emu)* | Bare-metal `GD32F303` firmware (`k2mc_001_002` XMODEM & `k2nz_001_002` BUYPASS, `1.25M` UART, `25 kHz` PWM, 2-regime `McuThermalGuard`, `EXTI`; verified via `gd32f303_emu_dfu`) |
+| **`k2belt-core`** | `#![no_std]` lib | Host + SIL + `CH32V003` | 565 | **89.0%** | Shared `CH32V003` belt tensioner protocol, bounded `0xF7` parser (immune to `>32 B` bursts), `40 Hz` `CS1237` trimmed-mean filter, integer stepper math |
 | **`k2belt-fw`** | `rv32ec` ELF | 2× `CH32V003` (`0x21`/`0x22`) | 630 | *(emu)* | Bare-metal `CH32V003` firmware (`k2b0_023_002`, `5,128 B` / `<= 7,168 B` protecting `0x0800_3C00` cal, `DMA1_Channel5` circular RX, `IWDG`, `1.25M` dynamic baud; verified via `ch32v003_emu_dfu`) |
-| **`k2rfid-core`** | `#![no_std]` lib | Host + SIL + `GD32E230` | 1,160 | *(unit)* | Shared `FM175XX` ISO14443A/Mifare/NTAG driver, NIST-verified `AES-128-ECB`, 40 B Creality spool + `0x15` Type 2 NDEF/OpenPrintTag/Spoolman decoder |
-| **`k2rfid-fw`** | `thumbv8m.base` ELF | `GD32E230` (`0x11`) | 570 | *(emu)* | Bare-metal `GD32E230` Cortex-M23 firmware (`k2r0_010_003`, `12,136 B`, `DMA_CH2` circular RX, `FM175XX` `PowerDown` + `WFI`, `PA6` notify, `FWDGT`; verified via `gd32e230_emu_dfu`) |
+| **`k2rfid-core`** | `#![no_std]` lib | Host + SIL + `GD32E230` | 1,160 | **81.3%** | Shared `FM175XX` ISO14443A/Mifare/NTAG driver, NIST-verified `AES-128-ECB`, 40 B Creality spool + `0x15` Type 2 NDEF/OpenPrintTag/Spoolman decoder |
+| **`k2rfid-fw`** | `thumbv8m.base` ELF | `GD32E230` (`0x11`) | 570 | *(emu)* | Bare-metal `GD32E230` Cortex-M23 firmware (`k2r0_010_004`, `12,232 B`, `DMA_CH2` circular RX, `10 ms` `TIMER5` `WFI` + `FM175XX` `PowerDown`, `PA6` notify, `FWDGT`; verified via `gd32e230_emu_dfu`) |
 
 ---
 
@@ -397,7 +397,7 @@ flowchart TD
 | **Blind MCU shutdown diagnostics** | `debug_result` was blocked in shutdown, and `check_and_propagate_mcu_shutdown()` did not dump serial stats, clocksync, or `last_stepper_diag` | Allow `"debug_result"` in shutdown (`mcu.rs`), add `McuClockSync::dump_debug()`, and run `debug_read` (`0xE000_ED30..0xE000_ED3C`) after heater-off/SD-stop cleanup | Verified compile + clean safety ordering in `k2klippy/src/gcode.rs` |
 | **Unreliable `LOAD_FILAMENT` / `UNLOAD_FILAMENT` macros** | Neither wrapped in `RUN_SAFE`; `UNLOAD_FILAMENT` moved to cutter without `CFS_PURGE_RETURN CONFIRM=1`; `M106` ran before `M109`; prefix matching missed `"Generic PETG"` / `"CR-TPU"` | Wrap both (plus new `FILAMENT_CAL_CHUTE`) in `RUN_SAFE` with sensor/accel/heater/stage cleanup, `CFS_PURGE_RETURN CONFIRM=1`, `M106` after `M109`, and `mat_toks` token matching (`config/mainline_stage2.cfg` + regenerated `mainline_stage2_k2plus.cfg`) | `tests/test_k2plus_fixes.py`, `tests/test_resume_reheat.py` (60 tests), `k2klippy::template::tests` |
 | **Slot E temp mismatch & duplicate-tap race** | `k2raker/src/ui_ipc.rs` ignored `slots["E"].nozzle_temp` (`250 °C`); `k2screen` lacked a `FilamentBusy` re-entry guard and unquoted `MATERIAL` | Fall back to `nozzle_temp` for Slot E, use `rear_spool_display()`, quote `MATERIAL="..."`, and reject taps while `FilamentBusy` | `filament_actions_sync_slot_e_temp_and_guard_busy_and_maintenance_grid`, `runtime_session_ipc_error_toast_...`, `k2bin` unified E2E |
-| **Stubbed `PA_CAL_STATIC` / `FLOW_CAL_STATIC` on live runtime** | `PA_GAUGE_SETUP` / `TEST_PRESSURE_ADVANCE` / `PA_CAL_STATIC` return stub `ready` (`k2klippy/src/gcode.rs:12760`) and `FLOW_CAL_RUN` passes `stream_samples: None` | Tracked honestly here; added `FILAMENT_CAL_CHUTE` wrapping live 800 Hz CS1237 `SMART_PRIME_CAL MODE=chute_only` and replaced those two Maintenance buttons with `Motor Check` + `Filament Cal` | Live `SMART_PRIME_CAL MODE=chute_only` (`22,120` samples, `R² = 0.995`) |
+| **Stubbed `PA_CAL_STATIC` / `PA_CAL_RUN` on live runtime** | Legacy `PA_CAL_STATIC` (called by Hark Mainsail's CFS Panel) and `PA_CAL_RUN` called stubbed `PA_GAUGE_SETUP` / `TEST_PRESSURE_ADVANCE` in `k2klippy/src/gcode.rs` | Routed `PA_CAL_STATIC`, `PA_CAL_RUN`, and `_PA_AUTO` to live 800 Hz `CS1237` `FILAMENT_CAL_CHUTE` / `SMART_PRIME_CAL MODE=chute_only` inside `RUN_SAFE` and exposed `Motor Check` + `Filament Cal` on `k2screen` | `test_pa_cal_macros_delegate_to_filament_cal_chute_and_smart_prime` + live `SMART_PRIME_CAL MODE=chute_only` (`22,120` samples, `R² = 0.995`) |
 | **Single-axis `SHAPER_CALIBRATE` / `INPUTSHAPER`** | Defaulted to `AXIS="X"` only when `AXIS=` omitted, leaving `Y` on stale default `23.6 Hz` | Default to `["X", "Y"]` when `AXIS=` omitted and log `max_accel` | `shaper_calibrate_without_axis_sweeps_both_x_and_y` + live 2-axis `INPUTSHAPER` |
 
 **Touchscreen Maintenance Grid (`k2screen/src/ui.rs`, `"Nozzle & Heater Block Swap"`, 3×3 Confirmation-Gated):**
@@ -426,7 +426,7 @@ Every requirement in [`k2_openklipper.sysml`](sysml/k2_openklipper.sysml) binds 
 
 | Tier | Verification Gate | Tool / Command | Requirements Verified | Current Measured Bar |
 | :---: | :--- | :--- | :--- | :--- |
-| **Tier 1** | **Rust Workspace Unit Tests & Coverage Ratchet** | `cargo test`, `python3 tools/coverage.py --check`, `python3 tools/check_sysml.py` | `REQ-RHEO-001..003`, `REQ-RT-003`, `REQ-PORT-001`, pure math & SysML parity | **`590` Rust `#[test]` functions** (`80.63%` Rust / `45.52%` Py baseline ratchet, `94` Py tests) |
+| **Tier 1** | **Rust Workspace Unit Tests & Coverage Ratchet** | `cargo test`, `python3 tools/coverage.py --check`, `python3 tools/check_sysml.py` | `REQ-RHEO-001..003`, `REQ-RT-003`, `REQ-PORT-001`, pure math & SysML parity | **`592` Rust tests** (`79.90%` 21-crate Rust / `50.74%` Py baseline ratchet, `129` Py tests) |
 | **Tier 2** | **Continuous-Physics SIL & Bare-Metal Silicon Emulators** | `k2foc-core` `plant_sil.rs`, `ch32v303_emu_dfu`, `ch32v003_emu_dfu`, `gd32f303_emu_dfu`, `gd32e230_emu_dfu` | `REQ-SAFE-001`, `REQ-SAFE-002`, `REQ-PWR-001`, `REQ-DYN-002` | `28.571 kHz` 2-phase PMSM plant twin; full `RV32IMAFC`, `RV32EC`, `Cortex-M4F`, and `Cortex-M23` boot/DFU/BRR/CRC verification |
 | **Tier 3** | **Full-System ARMv7 Linux `6.18.64` QEMU OS Suite** | `nix run '.?submodules=1#qemu-test'` | `REQ-RT-001`, `REQ-RT-002`, `REQ-SAFE-003` | `16/16` live checks on real `13.25 MiB` SquashFS + kernel (`k2init` crash recovery, `CPU1` pinning, Mainsail, `k2screen`, `fw_setenv`) |
 | **Tier 4** | **Live Hardware Metrology, Commissioning & Endurance** | [MOTOR-FOC-COMMISSIONING.md](firmware/MOTOR-FOC-COMMISSIONING.md), 150-layer Benchy, `100 mm` CMM coupon + micrometer | `REQ-ACC-001..004`, `REQ-PREC-001..003`, `REQ-THERM-001..002`, `REQ-PORT-001` | `F008` K2 Plus live-verified (`0.297 °C`, `2.36 µm`, `800 mm/s`, `1.25 Mbps` `712 fps`, `0` bus errors); `F021`/`F012` `k2mcu-fw`, `60 °C` soak & `PLR` AC-pull open |

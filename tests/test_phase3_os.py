@@ -187,6 +187,13 @@ class TestPhase3OsScripts(unittest.TestCase):
             bins_dir.mkdir()
             (bins_dir / "k2bin").write_bytes(b"#!/bin/sh\nexit 0\n")
             (bins_dir / "k2bin").chmod(0o755)
+            fw_dir = td_path / "fw"
+            fw_dir.mkdir()
+            (fw_dir / "k2belt-ch32v003.bin").write_bytes(b"belt")
+            (fw_dir / "k2belt-ch32v003.manifest.json").write_text(
+                '{"size_bytes":5128,"header":{"version_tag_ascii":"k2b0_023_002","stored_crc16":"0xc526"}}\n',
+                encoding="utf-8",
+            )
             out1 = td_path / "out_multicall"
             subprocess.run(
                 [
@@ -198,6 +205,12 @@ class TestPhase3OsScripts(unittest.TestCase):
                     str(out1),
                     "--bins-dir",
                     str(bins_dir),
+                    "--k2belt-fw",
+                    str(fw_dir),
+                    "--git-rev",
+                    "abc1234",
+                    "--kernel-version",
+                    "6.18.64-k2plus",
                     "--skip-k2plus-regen",
                 ],
                 capture_output=True,
@@ -206,6 +219,14 @@ class TestPhase3OsScripts(unittest.TestCase):
             )
             self.assertTrue((out1 / "k2bin" / "k2bin").is_file())
             self.assertFalse((out1 / "k2bin" / "k2bin").is_symlink())
+            manifest_txt = (out1 / "K2-BUILD-MANIFEST").read_text(encoding="utf-8")
+            self.assertIn("version=0.4.25-test", manifest_txt)
+            self.assertIn("os_type=k2os-zero-python-rust", manifest_txt)
+            self.assertIn("kernel_version=6.18.64-k2plus", manifest_txt)
+            self.assertIn("git_rev=abc1234", manifest_txt)
+            self.assertIn("fw_k2belt_ch32v003=k2b0_023_002 crc16=0xc526 size=5128", manifest_txt)
+            self.assertNotIn("klipper_commit", manifest_txt)
+            self.assertNotIn("master-server", manifest_txt)
             for bname in ("k2busd", "k2cam", "k2gcode", "k2host", "k2init", "k2klippy", "k2pa", "k2raker", "k2screen", "k2vision"):
                 bp = out1 / bname / bname
                 self.assertTrue(bp.is_symlink(), f"{bname}/{bname} must symlink to ../k2bin/k2bin")
@@ -265,6 +286,14 @@ class TestPhase3OsScripts(unittest.TestCase):
         self.assertNotIn("prebake_jinja_cache", rootfs_nix)
         self.assertIn("127.0.0.1 localhost k2plus k2pro k2", rootfs_nix)
         self.assertIn("-b 131072", rootfs_nix)
+        for req_asset in (
+            "/usr/bin/k2-flash-fleet",
+            "k2belt-ch32v003.bin",
+            "k2belt-ch32v003.manifest.json",
+            "k2rfid-gd32e230.bin",
+            "k2rfid-gd32e230.manifest.json",
+        ):
+            self.assertIn(req_asset, rootfs_nix)
 
         self.assertIn("F021|F012)", khost)
         self.assertIn("k2plus-overrides.example.cfg", khost)
@@ -609,6 +638,88 @@ class TestPhase3OsScripts(unittest.TestCase):
         sys.modules["deploy_os_mod2"] = dp_mod
         spec_dp.loader.exec_module(dp_mod)
         self.assertNotIn("python", dp_mod.PROBE_SCRIPT.lower())
+
+        # Verify check-printer parses SMP + IRQ affinity and flags degraded single-CPU boots
+        import io
+        from contextlib import redirect_stdout
+
+        def _audit_blob(cpu_online: str, cpu_present: str, tty_aff: str) -> str:
+            return (
+                "<<<OKL_AUDIT:OS_RELEASE>>>\n"
+                'ID=k2os\nPRETTY_NAME="K2-OpenKlipper OS 0.4.25-alpha.1"\n'
+                "<<<OKL_AUDIT:PID1>>>\ns6-svscan\n"
+                "<<<OKL_AUDIT:CMDLINE>>>\nconsole=ttyS0 root=/dev/mmcblk0p6\n"
+                "<<<OKL_AUDIT:IDENTITY>>>\nmodel=F008\nboard=CR0CN240319C13\nstructure_version=0\n"
+                "<<<OKL_AUDIT:UBOOT>>>\nboot_normal=sunxi_flash read 43000000 bootA;bootm 43000000\n"
+                "boot_safe=sunxi_flash read 43000000 bootB;bootm 43000000\n"
+                "<<<OKL_AUDIT:KERNEL>>>\nLinux k2plus 6.18.64-k2plus #1 SMP PREEMPT armv7l\n"
+                "<<<OKL_AUDIT:MEMINFO>>>\nMemTotal: 500000 kB\nMemAvailable: 420000 kB\n"
+                "SwapTotal: 131072 kB\nSwapFree: 131072 kB\n"
+                "<<<OKL_AUDIT:ZRAM_ALGO>>>\n[lz4]\n"
+                "<<<OKL_AUDIT:SOC_TEMP>>>\n32100\n"
+                "<<<OKL_AUDIT:CPU_FREQ>>>\n288000\n"
+                f"<<<OKL_AUDIT:CPU_ONLINE>>>\nonline={cpu_online}\npresent={cpu_present}\n"
+                "<<<OKL_AUDIT:MMC_STAT>>>\n0 0 0 0 12 0 0 0\n"
+                "<<<OKL_AUDIT:FORKS>>>\n100 100\n"
+                "<<<OKL_AUDIT:DF_SPACE>>>\nudisk_kb=2048000\noverlay_kb=204800\n"
+                '<<<OKL_AUDIT:MR_7126_PS>>>\n{"result":{"status":{"print_stats":{"state":"standby"}}}}\n'
+                '<<<OKL_AUDIT:MR_7126_INFO>>>\n{"result":{"moonraker_version":"v0.9.3-k2-rust","klippy_state":"ready","websocket_count":0,"warnings":[],"failed_components":[]}}\n'
+                "<<<OKL_AUDIT:UI_4409>>>\n1\n"
+                "<<<OKL_AUDIT:OKL_VERSION>>>\n0.4.25-alpha.1\n"
+                "<<<OKL_AUDIT:NET_BRIEF>>>\nwlan0 192.0.2.10/24\n"
+                "<<<OKL_AUDIT:S6_SERVICES>>>\nk2host:up (pid 10) 5s\nnet-wlan0:up (pid 11) 5s\nnet-eth0:down (exitcode 0) 5s\n"
+                '<<<OKL_AUDIT:K2BUSD_PING>>>\n{"ok":true}\n'
+                f"<<<OKL_AUDIT:IRQ_AFFINITY>>>\nttyS2(irq232)={tty_aff}\nttyS3(irq233)={tty_aff}\nttyS5(irq235)=1\n"
+                "<<<OKL_AUDIT:PS_W>>>\n10 root k2host\n"
+                "<<<OKL_AUDIT:HOSTS_SINKHOLE>>>\n1\n"
+                "<<<OKL_AUDIT:SSH_KEYS>>>\n1\n"
+                "<<<OKL_AUDIT:END>>>\n"
+            )
+
+        healthy = cp_mod.parse_remote_audit(_audit_blob("0-1", "0-1", "2"))
+        self.assertEqual(healthy["cpu_online"], "0-1")
+        self.assertEqual(healthy["cpu_present"], "0-1")
+        buf_ok = io.StringIO()
+        with redirect_stdout(buf_ok):
+            cp_mod.print_report(healthy, "k2plus.localdomain")
+        self.assertIn("Status: HEALTHY", buf_ok.getvalue())
+        self.assertIn("CPUs online=0-1 (present=0-1)", buf_ok.getvalue())
+
+        degraded = cp_mod.parse_remote_audit(_audit_blob("0", "0-1", "1"))
+        buf_bad = io.StringIO()
+        with redirect_stdout(buf_bad):
+            cp_mod.print_report(degraded, "k2plus.localdomain")
+        self.assertIn("SMP DEGRADED", buf_bad.getvalue())
+        self.assertIn("IRQ PINNING: ttyS2(irq232)", buf_bad.getvalue())
+
+        # Verify deploy-os parses CPU_ONLINE/CPU_PRESENT and refuses to persist degraded SMP
+        probe_raw = (
+            "<<<OKL_PROBE:OS_RELEASE>>>\nID=k2os\n"
+            "<<<OKL_PROBE:UNAME_R>>>\n6.18.64-k2plus\n"
+            "<<<OKL_PROBE:PID1>>>\ns6-svscan\n"
+            "<<<OKL_PROBE:CMDLINE>>>\nroot=/dev/mmcblk0p7\n"
+            "<<<OKL_PROBE:CPU_ONLINE>>>\n0\n"
+            "<<<OKL_PROBE:CPU_PRESENT>>>\n0-1\n"
+            "<<<OKL_PROBE:MOUNTS>>>\n/dev/mmcblk0p7 / squashfs ro 0 0\n"
+            "<<<OKL_PROBE:S6_SVCS>>>\nk2host:up (pid 10) 5s\nnet-wlan0:up (pid 11) 5s\nnet-eth0:down 5s\n"
+            '<<<OKL_PROBE:MR_7126_PS>>>\n{"result":{"status":{"print_stats":{"state":"standby"}}}}\n'
+            '<<<OKL_PROBE:MR_7126_INFO>>>\n{"result":{"klippy_state":"ready","warnings":[],"failed_components":[]}}\n'
+            "<<<OKL_PROBE:UI_4409>>>\n1\n"
+            "<<<OKL_PROBE:END>>>\n"
+        )
+        parsed_probe = dp_mod.parse_probe_output(probe_raw)
+        self.assertEqual(parsed_probe["cpu_online"], "0")
+        self.assertEqual(parsed_probe["cpu_present"], "0-1")
+        self.assertEqual(parsed_probe["s6_down"], [])
+        with self.assertRaises(SystemExit) as cm:
+            dp_mod.persist_active_slot("k2plus.localdomain", "root", 22, parsed_probe)
+        self.assertIn("SMP degraded", str(cm.exception))
+
+        # Verify Thumb-2 PSCI secondary_startup_arm kernel patch is present when repo patches/ exists
+        psci_patch = REPO_ROOT / "patches" / "kernel" / "0005-arm-psci-use-secondary_startup_arm-for-thumb2.patch"
+        if (REPO_ROOT / "patches" / "kernel").is_dir():
+            self.assertTrue(psci_patch.is_file(), "missing PSCI Thumb-2 SMP patch")
+            self.assertIn("secondary_startup_arm", psci_patch.read_text(encoding="utf-8"))
 
         # Verify `systemctl status <pid>` maps running `k2raker` and `k2klippy` processes cleanly
         with tempfile.TemporaryDirectory() as td:
