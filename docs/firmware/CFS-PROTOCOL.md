@@ -17,7 +17,8 @@ hardware specification.
 ## Transport
 
 The K2 communicates with its closed-loop motors and CFS over `/dev/ttyS5` at
-230400 baud. Frames use:
+`230,400` baud (whenever a stock CFS `0x01` responds on `/dev/ttyS5`, `k2busd`
+automatically keeps the bus at `230,400` baud instead of promoting to `1.25 Mbps`). Frames use:
 
 ```text
 F7 | address | length | payload... | crc8
@@ -57,7 +58,7 @@ Payload bytes exclude the frame preamble, address, length, and CRC.
 | `COMMUNICATION_TEST` | `ff 55` | plain acknowledge (CFSTool); not used by the driver |
 
 Some decoders are confirmed live; others remain provisional. Check the
-comments in `klippy/extras/k2_cfs.py` before relying on a field.
+comments in `k2klippy/src/k2_cfs_hark.rs` and `k2busd/src/proto.rs` before relying on a field.
 
 Reply payloads start with a status byte, then the echoed command byte
 (`f7 addr len <status> <cmd> <data...> crc`). The status table is below.
@@ -111,8 +112,8 @@ nozzle sensor sees filament and the hub sensor (`ff 08 01`) shows that slot
 ## Addressing and cold boot
 
 The box keeps no address over a power-off and boots either its
-application (app mode) or its loader. `address_cfs()` in
-`klippy/extras/k2_motor_bus.py` runs at every Klipper start (`cfs_detect`),
+application (app mode) or its loader. `address_cfs()` in `k2klippy`
+(`k2klippy/src/k2_cfs_hark.rs`) runs at every startup (`cfs_detect`),
 following Creality's `auto_addr` and Jacob10383's AutoAddressClient; CFSTool
 found the same frames independently on a K1.
 
@@ -301,31 +302,16 @@ treated as generic CFS commands.
 Do not connect a CFS to another controller based only on this document.
 Electrical validation is required first.
 
-## Portability plan
+## Bus Arbitration (`k2busd` + `k2klippy`)
 
-The current code should be separated into:
-
-1. generic framing and non-blocking serial transport
-2. CFS commands, response decoders, and state machine
-3. printer adapter for motion, hotend, cutter, and filament sensors
-
-`k2_motor_bus.xfer()` does not block Klipper while it waits for a reply. Since
-v0.2.0 `_read_frame` keeps the port non-blocking, reads in small chunks and
-yields to the reactor between reads, so a CFS stage that takes 20+ s to
-answer leaves the heaters running. In strict mode `proto.find_reply` checks
-the CRC and address and reads past frames that fail, and a reactor mutex
-holds the bus for the whole transfer, so a timer cannot take another
-caller's reply. The only blocking step is `ser.flush()`, about half a
-millisecond for a short frame at 230400 baud.
-
-The limit is the shared bus: the CFS and the closed-loop motors both use
-`/dev/ttyS5`, so a long CFS stage holds the lock and the motor temperature
-poll waits for it.
-
-Lamar1007's `k1_cfs_bus.py` (a Klipper module on the K1, RS485 working, CAN
-a stub) derives its read loop from this one and puts it behind a single
-`xfer()` that picks the transport, which is a useful model for the split
-above. Its framing matches the K2 motor frames (`f7 81 04 00 11 01 1d`).
+In K2-OpenKlipper, framing and serial transport live in [`k2busd`](../../k2busd)
+on `CPU0` (`SCHED_FIFO 40` + `mlockall`, single owner of `/dev/ttyS5`), while the
+CFS state machine and printer motion adapter live in `k2klippy/src/k2_cfs_hark.rs`.
+Transfers run asynchronously through `k2busd` so long CFS load/unload stages
+(`20+ s`) never stall heaters or `CPU1` step generation, and strict CRC/address
+checking discards late or mismatched frames. Because the CFS and closed-loop
+motors share `/dev/ttyS5`, a long CFS transaction serializes motor temperature
+polls behind it until the stage completes.
 
 ## Status codes, stages and recovery (v0.2.0)
 
@@ -422,7 +408,7 @@ print:
 - **Flush length.** Same-material changes purge the slicer's per-change flush
   (`{flush_length}` from the flush volumes matrix), clamped to 30-240 mm,
   instead of a fixed 70 mm. The purge runs as Creality's flush blocks (see
-  `docs/START-SEQUENCE.md`).
+  [START-SEQUENCE.md](../guides/START-SEQUENCE.md)).
 - Travel to the chute and cutter runs at Creality's speeds (300 / 200 mm/s).
 
 ## Ported from Jacob10383's K2 Plus firmware (10-27)

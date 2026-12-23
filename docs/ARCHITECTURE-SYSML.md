@@ -2,7 +2,7 @@
 
 > **Authoritative Textual Model (SSOT):** [`docs/sysml/k2_openklipper.sysml`](sysml/k2_openklipper.sysml) *(OMG SysML v2 Textual Notation)*
 >
-> **Scope:** Full-stack cyber-physical systems architecture for the Creality K2 series (**K2 Plus `F008`**, **K2 `F021`**, **K2 Pro `F012`**) — spanning mainline Linux `6.18.64`, `k2os`, the 21-crate pure-Rust workspace (`~208 kLOC`), dual `GD32F303` step-generation MCUs (`k2mcu-fw`), five `CH32V303` closed-loop FOC servos (`k2foc-fw`), dual `CH32V003` auto belt tensioners (`k2belt-core` / `k2belt-fw`), the `GD32E230` side-spool RFID reader (`k2rfid-core` / `k2rfid-fw`), and four onboard physical sensing modalities.
+> **Scope:** Full-stack cyber-physical systems architecture for the Creality K2 series (**K2 Plus `F008`**, **K2 `F021`**, **K2 Pro `F012`**) — spanning mainline Linux `6.18.64`, `k2os` (`13.25 MiB` SquashFS), the 21-crate pure-Rust workspace (`~254 kLOC`), dual `GD32F303` step-generation MCUs (`k2mcu-fw`), five `CH32V303` closed-loop FOC servos (`k2foc-fw`), dual `CH32V003` auto belt tensioners (`k2belt-core` / `k2belt-fw`), the `GD32E230` side-spool RFID reader (`k2rfid-core` / `k2rfid-fw`), and four onboard physical sensing modalities.
 
 ---
 
@@ -30,18 +30,18 @@ K2-OpenKlipper has already crossed the threshold where individual-component hack
 
 ## 2. Project Architecture Review (Baseline Audit & Identified Gaps)
 
-### 2.1 Audited Baseline Strengths (`~205 kLOC`, 17 Rust Crates, 8 Active Compute Nodes)
+### 2.1 Audited Baseline Strengths (`~254 kLOC`, 21 Rust Crates, All 10 Printer MCUs + Host SoC)
 
 K2-OpenKlipper already possesses an extraordinarily rare vertically integrated foundation:
 
-- **100% Open-Source Across All 10 Printer MCUs + Linux `6.18.64`:** Mainline Linux `6.18.64-k2plus` (`irqaffinity=0 rcu_nocbs=1`) + `~13.2 MiB` Zero-Python SquashFS `k2os` + unified single-inode `k2bin`/`k2host` (`CPU1` `SCHED_FIFO 50/80` + `mlockall` at **`2–8%` utilization**, **`~399 MiB` / `82.5%` free RAM**, `0` idle eMMC writes/s) + pure-Rust `#![no_std]` `k2mcu-fw` on both `GD32F303` step-gen MCUs (`mcu` & `nozzle_mcu`) + pure-Rust `#![no_std]` `k2foc-fw` on all 5 `CH32V303` RISC-V FOC servos (`X`, `Y`, `Z`, `Z1`, `E`) + pure-Rust `#![no_std]` `k2belt-fw` (`k2belt-core`) on both `CH32V003` auto belt tensioners (`0x21`/`0x22`) + pure-Rust `#![no_std]` `k2rfid-fw` (`k2rfid-core`) on the `GD32E230` side-spool RFID reader (`0x11`).
+- **100% Open-Source Across All 10 Printer MCUs + Linux `6.18.64`:** Mainline Linux `6.18.64-k2plus` (`4.64 MiB` Thumb-2 + DCE, `irqaffinity=0 rcu_nocbs=1`) + `13.25 MiB` Zero-Python SquashFS `k2os` + unified single-inode `k2bin`/`k2host` (`CPU1` `SCHED_FIFO 50/80` + `mlockall` at **`2–8%` utilization**, **`~399 MiB` / `82.5%` free RAM**, `0` idle eMMC writes/s) + exact `1.25 Mbps` host UARTs & auto-scaled `1.25 Mbps` RS-485 (`712 fps`) + pure-Rust `#![no_std]` `k2mcu-fw` on both `GD32F303` step-gen MCUs (`mcu` & `nozzle_mcu`, `25 kHz` fan PWM, `McuThermalGuard`) + pure-Rust `#![no_std]` `k2foc-fw` on all 5 `CH32V303` RISC-V FOC servos (`X`, `Y`, `Z`, `Z1`, `E`, `6 MHz HSE` standby) + pure-Rust `#![no_std]` `k2belt-fw` (`k2belt-core`) on both `CH32V003` auto belt tensioners (`0x21`/`0x22`, `40 Hz` `CS1237`) + pure-Rust `#![no_std]` `k2rfid-fw` (`k2rfid-core`) on the `GD32E230` side-spool RFID reader (`0x11`, `0x15` NDEF + `PA5` notify), all self-healed via `/usr/bin/k2-flash-fleet`.
 - **Four Physical Sensor Modalities Unified In-Process (Zero Subprocess/CFFI Overhead):**
   1. **5× `15-bit` `MT6826S` Magnetic Shaft Encoders** (`1.2207 µm` XY resolution) + simultaneous dual-ADC shunt currents (`0.806 mA/LSB` on `023`, `2.014 mA/LSB` on `022`) + `LESO` $z_3$ disturbance observers.
   2. **`1280 Hz` / `800 Hz` Chipsea `CS1237` 24-Bit Nozzle Load Cell** (`PA15 → PC7` hardware stop, `SMART_PRIME_CAL` rheology, `ExtrusionHealthMonitor` `R² = 0.950` force fit).
   3. **`1600 Hz` 3-Axis `LIS2DW` Toolhead Accelerometer** (Welch PSD shaper calibration + `FOC_SERVO_AUTOTUNE` cross-axis & `>120 Hz` hum scoring).
   4. **`20.6 µm/px` (`48.5 px/mm`, `1600×1200`) Coaxial-LED Down-Facing Nozzle Microscope** (`k2vision`, sparkle-immune octagonal morphological segmentation, `SMART_PRIME_CAL` Stage 2, `POST_PRINT_SURFACE_AUDIT`).
-- **Measured Best-in-Class Precision & Thermal Stability:** `< 1 µm` warm `SMART_HOME_Z` repeatability (`2.3 µm` PRTouch probing std-dev on `k2mcu-fw`), `2.36 / 2.70 µm` matched CoreXY servo RMS tracking (`0.34 µm` A/B parity), **`0.297 °C` RMS / `-0.000 °C` mean** hotend temperature across a 150-layer Benchy under `100%` part fan, `0.991` top-surface fusion score, and `40–58%` FOC standby heat-rise reduction (`12 MHz HSE` + `WFE`).
-- **Four-Tier Virtual Verification Pyramid:** `466+` Rust tests (`78.69%` workspace line coverage; **`96.59%` `k2foc-core`**, **`99.11%` `k2foc-fw`**, **`89.34%` `k2chelper`**, **`89.01%` `k2fast`**), continuous-physics `28.571 kHz` 2-phase PMSM SIL twin, full RV32IMFC (`ch32_emu`) & Cortex-M4F (`gd32_emu`) silicon emulators, and a `16`-check ARMv7 Linux `6.18.64` QEMU full-OS suite.
+- **Measured Best-in-Class Precision & Thermal Stability:** `< 1 µm` warm `SMART_HOME_Z` repeatability (`2.0 µm` PRTouch probing std-dev on `k2mcu-fw`), `2.36 / 2.70 µm` matched CoreXY servo RMS tracking (`0.34 µm` A/B parity), **`0.297 °C` RMS / `-0.000 °C` mean** hotend temperature across a 150-layer Benchy under `100%` part fan, `0.991` top-surface fusion score, and `40–58%` FOC standby heat-rise reduction (`6 MHz HSE` + `WFE`).
+- **Four-Tier Virtual Verification Pyramid:** `590` Rust `#[test]` functions (`80.63%` workspace line coverage ratchet; **`98.60%` `k2foc-core`**, **`99.26%` `k2foc-fw`**, **`99.53%` `k2prtouch`**, **`94.98%` `k2mcu-core`**, **`89.88%` `k2chelper`**, **`89.02%` `k2fast`**), continuous-physics `28.571 kHz` 2-phase PMSM SIL twin, full `CH32V303`/`CH32V003`/`GD32F303`/`GD32E230` silicon emulators, and a `16`-check ARMv7 Linux `6.18.64` QEMU full-OS suite.
 
 ### 2.2 Six Concrete Architectural Gaps & Coupling Risks Found in Review
 
@@ -52,7 +52,7 @@ K2-OpenKlipper already possesses an extraordinarily rare vertically integrated f
 | **3** | **Delicate Multi-Stage Motion/Rheology Coupling** | Upcoming 2D spatial shaping (`Project 3`) and $G^2$ spline corner blending (`Project 4`) interact directly with `SyncedVe` PA (`Project 1`) and `24 V` CoreXY diamond limits. Naive variable shaper delays break step-clock monotonicity; naive spline blending breaks filament mass conservation. | Enforces `SpatialShaperMonotonicityConstraint` (constant $T_{\text{ref}}$, zero-DC cross-axis gain) and `FilamentMassConservationConstraint` (`0 ULP` drift) before code lands. |
 | **4** | **Unexploited FOC Harmonic & Online Extrusion Headroom** | All 5 axes now run open-source `k2foc-fw`, yet speed-loop notch filters (`0x92–0x9d`) and cogging/GT2 belt-tooth ripple cancellation (`0x9e–0xa7`) remain unused — leaving slow-wall VFA ripples unaddressed. Likewise, `ExtrusionHealthMonitor` detects faults/derates rather than performing bounded online flow/viscosity micro-trimming. | Adds **`REQ-PREC-003`** (`INIT-06`: in-servo VFA/cogging harmonic feedforward) and extends **`REQ-RHEO-003`** (`INIT-07`: bounded `±5%` online viscosity adaptation). |
 | **5** | **Monolithic Growth Concentration in `k2klippy`** | Workspace LOC audit shows `k2klippy` is **`72,473 LOC` (`35%` of all Rust code)** across just 14 files (`73.35%` cov), heavily concentrated in `k2_drivers.rs` and `k2_cfs_hark.rs`, whereas isolated algorithmic crates (`k2fast`, `k2chelper`, `k2foc-core`) achieve **`89–99%` coverage**. | Establishes **`REQ-PORT-001`** (`INIT-08`): pure-algorithmic additions (CMM metrology, spatial shaping, 2D voxel cooling, thermo-drift) must live in pure host-testable modules/crates, keeping `k2klippy` as a thin orchestrator. |
-| **6** | **Multi-Model Hardware Parity & Documentation Drift** | `README.md` still states "12-crate" / "14-crate" and "Keep Creality's MCU firmware" even though `Cargo.toml` has **17 crates** and `k2mcu-fw` is live print-verified on K2 Plus (`F008`). Live `k2mcu-fw` on `F021` (`PC1` TMC2208 Z) & `F012`, multi-box CFS on K2 Plus, and physical AC-pull `PLR_RESUME` remain open release gates. | Makes [`k2_openklipper.sysml`](sysml/k2_openklipper.sysml) the single canonical inventory & release-gate baseline (`VER-TIER4-HW`). |
+| **6** | **Multi-Model Hardware Parity & Release Gates** | All 10 MCUs are live-verified on K2 Plus (`F008`), while live `k2mcu-fw` on `F021` (`PC1` TMC2208 Z) & `F012`, multi-box CFS on K2 Plus, and physical AC-pull `PLR_RESUME` remain open release gates. | Makes [`k2_openklipper.sysml`](sysml/k2_openklipper.sysml) + `tools/check_sysml.py` the single canonical inventory & release-gate baseline (`VER-TIER4-HW`). |
 
 ---
 
@@ -138,8 +138,8 @@ flowchart TD
 | **`REQ-SAFE-001`** | Hardware thermal & MCU safety | Real ADC shutdown, `INITIAL_PINS`, `500 ms` `IWDG`, step-jump `M112` | **Live-verified on `k2mcu-fw` (`F008`)** | **Verified** | `k2mcu-fw`, `k2klippy` | Tier 2, Tier 4 |
 | **`REQ-SAFE-002`** | FOC safety, RO factory cal & recovery | `<= 35 µs` `PB5`, `0` flash writes, `0x5E` blocked, `45 s` DFU, `PE12` kill | **Live-verified on all 5 axes (`99.1%` cov)** | **Verified** | `k2foc-fw`, `k2busd` | Tier 2, Tier 4 |
 | **`REQ-SAFE-003`** | Brick-proof A/B OS & U-Boot safety | Inactive slot only, MD5 readback, unquoted `boot_normal` | **Live-verified USB OTA & `deploy-os`** | **Verified** | `nix/`, `os/init` | Tier 1, Tier 3, Tier 4 |
-| **`REQ-PWR-001`** | Deep idle power & thermal scaling | `480 MHz @ 0.90 V`, `12 MHz HSE` FOC, `0%` cam CPU, `wlan0` PS, coalesced timers | **`-12.5 °C` FOC rise, `wlan0` PS + timer coalescing landed** (`clk_ignore_unused` kept for `simple-framebuffer`) | **Phase 2 Done** | `k2foc-fw`, `k2klippy`, `k2cam`, `k2screen` | Tier 2, Tier 4 |
-| **`REQ-PORT-001`** | Multi-model parity & modular crate hygiene | `F008`/`F021`/`F012` full stack, multi-CFS, `PLR`, `>= 78.5%` cov | **`80.63%` Rust / `45.52%` Py cov**; `tools/check_sysml.py` active; `F021`/`F012` `k2mcu-fw`, `PLR` & monolith split open | **In Progress (`INIT-08`)** | Workspace (`17` crates) | Tier 1–4 |
+| **`REQ-PWR-001`** | Deep idle power & thermal scaling | `288 MHz @ 0.90 V`, `6 MHz HSE` FOC, `simplefb` TCON0 blank, `eth0`/USB0 park, `wlan0` PS | **`-12.7 °C` FOC rise, `288 MHz` OPP, TCON0 blank, unused PLLs gated, `eth0`/USB0 unbind, `wlan0` PS, `CS1237`/`FM175XX` sleep** | **Verified** | `k2foc-fw`, `k2klippy`, `k2cam`, `k2screen`, `k2mcu-fw`, `k2rfid-fw` | Tier 2, Tier 4 |
+| **`REQ-PORT-001`** | Multi-model parity & modular crate hygiene | `F008`/`F021`/`F012` full stack, multi-CFS, `PLR`, `>= 78.5%` cov | **`80.63%` Rust / `45.52%` Py cov**; `tools/check_sysml.py` active; `F021`/`F012` `k2mcu-fw`, `PLR` & monolith split open | **In Progress (`INIT-08`)** | Workspace (`21` crates) | Tier 1–4 |
 | **`REQ-MAINT-001`** | Fault-safe filament handling & swap recalibration | `0` `nozzle_mcu` retransmit/shutdown on load, `RUN_SAFE` load/unload/cal, 2-axis `SHAPER_CALIBRATE`, 9-button Maintenance UI | **Live-verified on `F008` Slot B (`0` retransmit, `0.4 mm` PID `21.547`/`22.771`, `R²=0.995` PA `0.0403`, X `40.2`/Y `39.6 Hz`)** | **Verified (`F008`)** | `k2klippy`, `k2raker`, `k2screen`, `config/` | Tier 1, Tier 2, Tier 4 |
 
 ---
@@ -245,35 +245,35 @@ Every future feature touching motion, servos, or extrusion **must satisfy these 
 
 ```mermaid
 flowchart TB
-    subgraph HOST["Allwinner T113-i Host SoC (Dual Cortex-A7 480-1200 MHz, 512 MiB DDR3L, 32 GiB A/B eMMC)"]
+    subgraph HOST["Allwinner T113-i Host SoC (Dual Cortex-A7 288-1200 MHz, 512 MiB DDR3L, 32 GiB A/B eMMC)"]
         CPU0["CPU0 Control Plane (irqaffinity=0)\nk2init | k2raker | k2busd (FIFO 40) | k2screen | k2cam | k2gcode"]
         CPU1["CPU1 Isolated RT Motion (rcu_nocbs=1, mlockall)\nk2klippy (FIFO 50) + k2fast + k2chelper (FIFO 80) + k2prtouch + k2pa + k2vision"]
         CPU1 -->|"Wait-Free ArcSwap (0 CPU1 JSON/IPC)"| CPU0
     end
 
     subgraph STEPGEN["120 MHz ARM Cortex-M4F Step-Gen MCUs (Pure-Rust k2mcu-fw)"]
-        MAIN["mcu: GD32F303RET6 (512K/64K)\nCRC-16/XMODEM | >=3000 moves\nBed AC SSR, Chamber PTC, z_align, PC7"]
-        NOZ["nozzle_mcu: GD32F303CBT6 (128K/32K)\nCRC-16/BUYPASS | >=1024 moves\nHotend, 1280 Hz CS1237, 1600 Hz LIS2DW, USART3"]
+        MAIN["mcu: GD32F303RET6 (512K/64K)\nCRC-16/XMODEM | 25 kHz PWM | McuThermalGuard\nBed AC SSR, Chamber PTC, z_align, PC7"]
+        NOZ["nozzle_mcu: GD32F303CBT6 (128K/32K)\nCRC-16/BUYPASS | 25 kHz Fan | McuThermalGuard\nHotend, 1280 Hz CS1237, 1600 Hz LIS2DW, USART3"]
         NOZ -->|"PA15 -> !PC7 HW Stop"| MAIN
     end
 
     subgraph SERVOS["144 MHz WCH CH32V303CBT6 RV32IMACF FOC Servos (Pure-Rust k2foc-fw)"]
         FOC_XY["X (0x81) & Y (0x82): 023 NEMA17\n50 mOhm | 4.0 A / 5.5 A FWC | 15-bit MT6826S"]
-        FOC_Z["Z (0x83) & Z1 (0x84): 023 NEMA17\n50 mOhm | Dual-Z Leadscrews | 12 MHz HSE Standby"]
+        FOC_Z["Z (0x83) & Z1 (0x84): 023 NEMA17\n50 mOhm | Dual-Z Leadscrews | 6 MHz HSE Standby"]
         FOC_E["E (0x81 isolated): 022 Pancake\n20 mOhm | 2.5 A | FWC Off"]
     end
 
     subgraph PERIPH["RS485 Peripherals, Cameras & Operator UI"]
-        RS_AUX["Belt Tensioners (0x21/0x22 CH32V003)\n4-Slot CFS (0x01) | Side RFID"]
-        CAMS["Chamber H.264 Cam (1d6c:0103, ehci0)\nNozzle Microscope (32e6:9221, ehci1, PF2 Gate)"]
-        UI["Goodix 480x800 LCD (PWM5) + Hark Mainsail (:80/:7126)"]
+        RS_AUX["2x Belt Tensioners (k2belt-fw CH32V003, 40 Hz)\nSide RFID (k2rfid-fw GD32E230, NDEF 0x15) | CFS (0x01)"]
+        CAMS["Chamber H.264 Cam (1d6c:0103, USB0 unbind)\nNozzle Microscope (32e6:9221, ehci1, PF2 Gate)"]
+        UI["Goodix 480x800 LCD (PWM5 + TCON0) + Hark Mainsail (:80/:7126)"]
     end
 
-    CPU1 <-->|"/dev/ttyS2 230.4k (IRQ->CPU1)"| MAIN
-    CPU1 <-->|"/dev/ttyS3 230.4k (IRQ->CPU1)"| NOZ
-    CPU0 <-->|"/dev/ttyS5 230.4k RS485 (<=96 B)"| FOC_XY
-    CPU0 <-->|"/dev/ttyS5 230.4k RS485"| FOC_Z
-    CPU0 <-->|"/dev/ttyS5 230.4k RS485"| RS_AUX
+    CPU1 <-->|"/dev/ttyS2 1.25 Mbps (IRQ->CPU1)"| MAIN
+    CPU1 <-->|"/dev/ttyS3 1.25 Mbps (IRQ->CPU1)"| NOZ
+    CPU0 <-->|"/dev/ttyS5 Auto 1.25M <-> 230.4k RS485"| FOC_XY
+    CPU0 <-->|"/dev/ttyS5 Auto 1.25M <-> 230.4k RS485"| FOC_Z
+    CPU0 <-->|"/dev/ttyS5 Auto 1.25M <-> 230.4k RS485"| RS_AUX
     MAIN -->|"HW STEP/DIR + ~EN (PA9) + PB3 Stall"| FOC_XY
     MAIN -->|"HW STEP/DIR + ~EN (PA9) + PB3 Stall"| FOC_Z
     NOZ -->|"HW STEP/DIR + USART3 <=60 B Bridge"| FOC_E
@@ -281,9 +281,9 @@ flowchart TB
     CPU0 <--> UI
 ```
 
-### 5.2 Complete 17-Crate Software Allocation & Interface Ownership Matrix
+### 5.2 Complete 21-Crate Software Allocation & Interface Ownership Matrix
 
-All 17 workspace crates in [`Cargo.toml`](../Cargo.toml) (`~205 kLOC`) map strictly to physical nodes and interface contracts:
+All 21 workspace crates in [`Cargo.toml`](../Cargo.toml) (`~254 kLOC`) map strictly to physical nodes and interface contracts:
 
 | Crate | Target / Binary | Allocated Node | LOC | Line Cov | Architectural Responsibility & Boundary Rule |
 | :--- | :--- | :--- | ---: | ---: | :--- |
@@ -303,11 +303,11 @@ All 17 workspace crates in [`Cargo.toml`](../Cargo.toml) (`~205 kLOC`) map stric
 | **`k2foc-core`** | `#![no_std]` lib | Host + SIL + `CH32V303` | 3,843 | **98.6%** | Shared 2-phase FOC math, `144 MHz` step-PLL, `LESO`, `FWC`, `24 V` ellipse, `28.571 kHz` PMSM plant twin |
 | **`k2foc-fw`** | `rv32imafc` ELF | 5× `CH32V303CBT6` | 8,428 | **99.3%** | Bare-metal FOC firmware (`<= 35 µs` `PB5` cutoff, `256 B` DMA, RO cal, `0x17` trace, `12 MHz HSE` standby, `45 s` deadman) |
 | **`k2mcu-core`** | `#![no_std]` lib | Host + SIL + `GD32F303` | 8,151 | **95.0%** | Shared Klipper MCU protocol, `DWT` timer wheel, stepper, hard-shutdown ADC, `CS1237` `prtouch`, `z_align`, `transparent_send` |
-| **`k2mcu-fw`** | `thumbv7em` ELF | `mcu` & `nozzle_mcu` | 1,172 | *(emu)* | Bare-metal `GD32F303` firmware (`k2mc_001_000` XMODEM & `k2nz_001_000` BUYPASS, `<= 96 KiB` zero-wait Bank 0; verified via `gd32f303_emu_dfu`) |
-| **`k2belt-core`** | `#![no_std]` lib | Host + SIL + `CH32V003` | 565 | *(unit)* | Shared `CH32V003` belt tensioner protocol, bounded `0xF7` parser (immune to `>32 B` bursts), `CS1237` decoder, integer stepper math |
-| **`k2belt-fw`** | `rv32ec` ELF | 2× `CH32V003` (`0x21`/`0x22`) | 630 | *(emu)* | Bare-metal `CH32V003` firmware (`k2b0_023_001`, `3,628 B` / `<= 7,168 B` protecting `0x0800_3C00` cal, `IWDG`, warm `0x0B`; verified via `ch32v003_emu_dfu`) |
-| **`k2rfid-core`** | `#![no_std]` lib | Host + SIL + `GD32E230` | 1,160 | *(unit)* | Shared `FM175XX` ISO14443A/Mifare/NTAG driver, NIST-verified `AES-128-ECB`, 40 B Creality spool decoder, tap-and-latch FSM |
-| **`k2rfid-fw`** | `thumbv8m.base` ELF | `GD32E230` (`0x11`) | 570 | *(emu)* | Bare-metal `GD32E230` Cortex-M23 firmware (`k2r0_010_001`, `8,716 B`, bit-banged I2C, `PA6` notify, `FWDGT`, `0x0F` diag; verified via `gd32e230_emu_dfu`) |
+| **`k2mcu-fw`** | `thumbv7em` ELF | `mcu` & `nozzle_mcu` | 1,172 | *(emu)* | Bare-metal `GD32F303` firmware (`k2mc_001_001` XMODEM & `k2nz_001_001` BUYPASS, `1.25M` UART, `25 kHz` PWM, `McuThermalGuard`; verified via `gd32f303_emu_dfu`) |
+| **`k2belt-core`** | `#![no_std]` lib | Host + SIL + `CH32V003` | 565 | *(unit)* | Shared `CH32V003` belt tensioner protocol, bounded `0xF7` parser (immune to `>32 B` bursts), `40 Hz` `CS1237` trimmed-mean filter, integer stepper math |
+| **`k2belt-fw`** | `rv32ec` ELF | 2× `CH32V003` (`0x21`/`0x22`) | 630 | *(emu)* | Bare-metal `CH32V003` firmware (`k2b0_023_002`, `5,128 B` / `<= 7,168 B` protecting `0x0800_3C00` cal, `DMA1_Channel5` circular RX, `IWDG`, `1.25M` dynamic baud; verified via `ch32v003_emu_dfu`) |
+| **`k2rfid-core`** | `#![no_std]` lib | Host + SIL + `GD32E230` | 1,160 | *(unit)* | Shared `FM175XX` ISO14443A/Mifare/NTAG driver, NIST-verified `AES-128-ECB`, 40 B Creality spool + `0x15` Type 2 NDEF/OpenPrintTag/Spoolman decoder |
+| **`k2rfid-fw`** | `thumbv8m.base` ELF | `GD32E230` (`0x11`) | 570 | *(emu)* | Bare-metal `GD32E230` Cortex-M23 firmware (`k2r0_010_003`, `12,136 B`, `DMA_CH2` circular RX, `FM175XX` `PowerDown` + `WFI`, `PA6` notify, `FWDGT`; verified via `gd32e230_emu_dfu`) |
 
 ---
 
@@ -403,7 +403,7 @@ flowchart TD
 **Touchscreen Maintenance Grid (`k2screen/src/ui.rs`, `"Nozzle & Heater Block Swap"`, 3×3 Confirmation-Gated):**
 1. `Nozzle PID` (`NOZZLE_PID TARGET=240 SAVE=1`) · 2. `High-Temp PID` (`NOZZLE_PID_HIGH TARGET=290 SAVE=1`) · 3. `Fan Check` (`FAN_CHECK FAN=all SPIN=1`) · 4. `Motor Check` (`MOTOR_FAULT_CHECK`) · 5. `Filament Cal` (`FILAMENT_CAL_CHUTE`) · 6. `Deep Clean` (`NOZZLE_DEEP_CLEAN`) · 7. `Z-Tilt & Mesh` (`G28`, `Z_TILT_ADJUST`, `G28 Z`, `BED_MESH_CALIBRATE`, `SAVE_CONFIG`) · 8. `Input Shaper` (`INPUTSHAPER`, `SAVE_CONFIG`) · 9. `Reset Nozzle` (`MAINTENANCE_DONE ITEM=nozzle`).
 
-**Live-Measured Post-Swap Results (`F008` K2 Plus, `192.168.1.146`, Slot B Persisted):**
+**Live-Measured Post-Swap Results (`F008` K2 Plus, Slot B Persisted):**
 
 | Calibration Step | Pre-Swap / Pre-Fix | Post-Swap Measured Value |
 | :--- | :--- | :--- |
@@ -426,10 +426,10 @@ Every requirement in [`k2_openklipper.sysml`](sysml/k2_openklipper.sysml) binds 
 
 | Tier | Verification Gate | Tool / Command | Requirements Verified | Current Measured Bar |
 | :---: | :--- | :--- | :--- | :--- |
-| **Tier 1** | **Rust Workspace Unit Tests & Coverage Ratchet** | `cargo test`, `python3 tools/coverage.py --check`, `python3 tools/check_sysml.py` | `REQ-RHEO-001..003`, `REQ-RT-003`, `REQ-PORT-001`, pure math & SysML parity | **`534` passed, `0` failed, `1` ignored** (`58` suites), **`80.63%`** Rust cov, **`45.52%`** Py cov (`122` tests) |
-| **Tier 2** | **Continuous-Physics SIL & Bare-Metal Silicon Emulators** | `k2foc-core` `plant_sil.rs`, `ch32v303_emu_dfu`, `gd32f303_emu_dfu` | `REQ-SAFE-001`, `REQ-SAFE-002`, `REQ-PWR-001`, `REQ-DYN-002` | `28.571 kHz` 2-phase PMSM plant twin; full RV32IMFC & Cortex-M4F boot/DFU/BRR/CRC verification |
-| **Tier 3** | **Full-System ARMv7 Linux `6.18.64` QEMU OS Suite** | `nix run '.?submodules=1#qemu-test'` | `REQ-RT-001`, `REQ-RT-002`, `REQ-SAFE-003` | `16/16` live checks on real `~13.2 MiB` SquashFS + kernel (`k2init` crash recovery, `CPU1` pinning, Mainsail, `k2screen`, `fw_setenv`) |
-| **Tier 4** | **Live Hardware Metrology, Commissioning & Endurance** | `MOTOR-FOC-COMMISSIONING.md`, 150-layer Benchy, `100 mm` CMM coupon + micrometer | `REQ-ACC-001..004`, `REQ-PREC-001..003`, `REQ-THERM-001..002`, `REQ-PORT-001` | `F008` K2 Plus live-verified (`0.297 °C`, `2.36 µm`, `800 mm/s`, `0` bus errors); `F021`/`F012` `k2mcu-fw`, `60 °C` soak & `PLR` AC-pull open |
+| **Tier 1** | **Rust Workspace Unit Tests & Coverage Ratchet** | `cargo test`, `python3 tools/coverage.py --check`, `python3 tools/check_sysml.py` | `REQ-RHEO-001..003`, `REQ-RT-003`, `REQ-PORT-001`, pure math & SysML parity | **`590` Rust `#[test]` functions** (`80.63%` Rust / `45.52%` Py baseline ratchet, `94` Py tests) |
+| **Tier 2** | **Continuous-Physics SIL & Bare-Metal Silicon Emulators** | `k2foc-core` `plant_sil.rs`, `ch32v303_emu_dfu`, `ch32v003_emu_dfu`, `gd32f303_emu_dfu`, `gd32e230_emu_dfu` | `REQ-SAFE-001`, `REQ-SAFE-002`, `REQ-PWR-001`, `REQ-DYN-002` | `28.571 kHz` 2-phase PMSM plant twin; full `RV32IMAFC`, `RV32EC`, `Cortex-M4F`, and `Cortex-M23` boot/DFU/BRR/CRC verification |
+| **Tier 3** | **Full-System ARMv7 Linux `6.18.64` QEMU OS Suite** | `nix run '.?submodules=1#qemu-test'` | `REQ-RT-001`, `REQ-RT-002`, `REQ-SAFE-003` | `16/16` live checks on real `13.25 MiB` SquashFS + kernel (`k2init` crash recovery, `CPU1` pinning, Mainsail, `k2screen`, `fw_setenv`) |
+| **Tier 4** | **Live Hardware Metrology, Commissioning & Endurance** | [MOTOR-FOC-COMMISSIONING.md](firmware/MOTOR-FOC-COMMISSIONING.md), 150-layer Benchy, `100 mm` CMM coupon + micrometer | `REQ-ACC-001..004`, `REQ-PREC-001..003`, `REQ-THERM-001..002`, `REQ-PORT-001` | `F008` K2 Plus live-verified (`0.297 °C`, `2.36 µm`, `800 mm/s`, `1.25 Mbps` `712 fps`, `0` bus errors); `F021`/`F012` `k2mcu-fw`, `60 °C` soak & `PLR` AC-pull open |
 
 ---
 
@@ -437,7 +437,7 @@ Every requirement in [`k2_openklipper.sysml`](sysml/k2_openklipper.sysml) binds 
 
 ### 8.1 Error-Budget-Driven Roadmap Priority (`TRADE-ROADMAP`)
 
-Ordered strictly by **quantitative accuracy/precision gain per unit risk**, integrating [`NEXT-PROJECTS.md`](NEXT-PROJECTS.md) with the newly identified SysML architectural gaps:
+Ordered strictly by **quantitative accuracy/precision gain per unit risk**, integrating [`project/NEXT-PROJECTS.md`](project/NEXT-PROJECTS.md) with the newly identified SysML architectural gaps:
 
 | Rank | Initiative ID | Capability | Target Reqs | Est. Error Reduction | Throughput Gain | Risk & Verification Gate |
 | :---: | :--- | :--- | :--- | ---: | ---: | :--- |
@@ -459,8 +459,8 @@ To keep this architecture alive rather than shelfware, apply this **5-step SysML
 3. **Crate Boundary & Core Allocation Rule:**
    - Pure mathematical, vision, rheological, or control algorithms belong in **pure, host-testable crates/modules** (`k2fast`, `k2chelper`, `k2pa`, `k2vision`, `k2foc-core`, `k2mcu-core`, or dedicated new pure crates such as `k2voxel` / `k2thermo`), **never** embedded deeply inside `k2klippy/src/k2_drivers.rs` or `k2_cfs_hark.rs`.
    - Zero `serde_json` allocations, blocking disk I/O, or blocking RS485 waits may enter `CPU1` hot paths (`REQ-RT-001`).
-4. **Tiered Verification Attachment:** Attach explicit Tier 1 (unit/property + coverage ratchet), Tier 2 (SIL/emulator if touching `k2foc-*` or `k2mcu-*`), Tier 3 (QEMU if touching `k2os`/`k2init`/`k2raker`), and Tier 4 (hardware evidence standard from [`PROJECT-STATUS.md`](PROJECT-STATUS.md)) proofs.
-5. **Atomic Model Sync:** Update [`docs/sysml/k2_openklipper.sysml`](sysml/k2_openklipper.sysml) and this document in the same PR whenever a requirement transitions (`Planned → Verified`), a measured KPI changes, or a new crate/interface/hardware variant is added. *(Optional next step: wire a lightweight CI check in `tools/` to validate `REQ-*` IDs and crate inventory parity between `Cargo.toml` and `k2_openklipper.sysml`.)*
+4. **Tiered Verification Attachment:** Attach explicit Tier 1 (unit/property + coverage ratchet), Tier 2 (SIL/emulator if touching `k2foc-*` or `k2mcu-*`), Tier 3 (QEMU if touching `k2os`/`k2init`/`k2raker`), and Tier 4 (hardware evidence standard from [`project/PROJECT-STATUS.md`](project/PROJECT-STATUS.md)) proofs.
+5. **Atomic Model Sync:** Update [`docs/sysml/k2_openklipper.sysml`](sysml/k2_openklipper.sysml) and this document in the same PR whenever a requirement transitions (`Planned → Verified`), a measured KPI changes, or a new crate/interface/hardware variant is added (enforced in CI by `tools/check_sysml.py` and `tests/test_sysml_model.py`).
 
 ---
 
@@ -477,7 +477,7 @@ Auditing the live codebase and shipped configs against all 22 requirements in [`
 | **3** | **`REQ-SAFE-001`** | `[verify_heater chamber_heater]` set `check_gain_time: 345600` (4 days) while `HarkChamber::supervise()` lacked a stuck-cold/detached thermistor runaway watchdog; all thermistors defaulted to `min_temp: -30`. | **Fixed:** Added `heating_gain_time: 600` / `heating_gain: 1.0` watchdog in `HarkChamber::supervise()` + config defaults, and tightened `min_temp: 0` across all heaters/sensors in both configs. |
 | **4** | **`REQ-DYN-002` / `REQ-RHEO-001`** | `foc_envelope_enable` defaulted to `false` and `[extruder] time_offset` defaulted to `0.0` (absent from shipped K2 Plus configs). | **Fixed:** Enabled `foc_envelope_enable: true` (`vbus: 24.5`, `mass_kg: 0.65`, `orth_boost: 1.0`, `headroom: 0.76`) and `time_offset: 0.00175` in K2 Plus defaults. |
 | **5** | **`REQ-PREC-001`** | Shipped `[prtouch_mainline]` defaults used single-tap `home_samples: 1`, `home_samples_tolerance: 0.10`, and `probe_tap_tolerance: 0.10`. | **Fixed:** Upgraded both configs to `home_samples: 3`, `home_samples_tolerance: 0.010`, `home_max_touches: 10`, `home_allowed_noisy: 3`, and `probe_tap_tolerance: 0.025`. |
-| **6** | **`REQ-PWR-001`** | `wlan0` (`BCM43456`) stayed at `Power save: off` during standby; `k2host` woke `~332` `arch_timer` IRQs/s idle; `clk_ignore_unused` remained in `sun8i-t113i-creality-k2plus.dts` bootargs. | **Partially Fixed:** Added `set_wifi_power_save()` (`CPU0` `iw dev wlan0 set power_save on\|off` on idle/wake) and deep-idle reactor timer coalescing (`0.5 s` / `5.0 s`). **`clk_ignore_unused` intentionally retained** until `sun4i-drm` migration because `simple-framebuffer` depends on U-Boot's live display clocks. |
+| **6** | **`REQ-PWR-001`** | `wlan0` (`BCM43456`) stayed at `Power save: off` during standby; `k2host` woke `~332` `arch_timer` IRQs/s idle; `clk_ignore_unused` remained in `sun8i-t113i-creality-k2plus.dts` bootargs. | **Fixed (`f497b5e`, `76c3ff9`):** Added `set_wifi_power_save()` (`CPU0` `iw dev wlan0 set power_save on\|off` on idle/wake), deep-idle reactor timer coalescing, `288 MHz @ 0.90 V` OPP, `simplefb` `TCON0` + display clock blanking (`0004` patch) removing `clk_ignore_unused`, unplugged `eth0` parking, `k2cam` USB0 unbind/rebind, `CS1237` `<1 µA` & `FM175XX` `PowerDown` + `WFI`, and `6 MHz HSE` FOC standby. |
 | **7** | **`REQ-PORT-001`** | `k2mcu-core` / `k2mcu-fw` absent from `tests/coverage-baseline.json`; low `k2cam` (`59.14%`), `k2init` (`59.48%`), and `k2prtouch` (`63.37%`) coverage; `wait_e_calibration_reply()` bypassed `validate_motor_tx_safety()`; stale `README.md`/`docs/README.md`; `k2klippy` monolith (`72.5 kLOC`). | **Fixed (monolith deferred):** Added `k2mcu-core` (`94.98%`) to baseline (`k2mcu-fw` emulator-verified), raised `k2prtouch` → `99.53%`, `k2init` → `86.88%`, `k2cam` → `84.48%` (`80.63%` Rust / `45.52%` Py total), guarded `wait_e_calibration_reply()`, synced docs, and added `tools/check_sysml.py` + `tests/test_sysml_model.py`. **`k2klippy` monolith split deferred to a separate PR.** |
 
 ### 9.2 Safety Layers Verified Clean

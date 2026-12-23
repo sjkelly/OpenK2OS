@@ -65,7 +65,7 @@
 #   variable_warm_start: False
 
 # Extruder, set by the installer (stock Creality extruder or Phaetus DXC2):
-# cut depth and the pull-back after each cut. See docs/INSTALL.md.
+# cut depth and the pull-back after each cut. See docs/guides/INSTALL.md.
 [k2_cfs]
 cutter_cut_x: __CUT_X__
 unload_pull_length: __PULL__

@@ -2,13 +2,13 @@
 
 Clean-room hardware interoperability datasheet, wire-protocol reference, and pure-Rust `#![no_std]` (`k2mcu-fw`) architecture + virtual emulation blueprint for the **mainboard step-generation MCU (`mcu`, `GD32F303RET6`)** and **toolhead MCU (`nozzle_mcu`, `GD32F303CBT6`)** on the **Creality K2 (`F021`)**, **K2 Pro (`F012`)**, and **K2 Plus (`F008`)**.
 
-> **Provenance:** Derived strictly from factual hardware register initialization (`RCU`, `PMU`, `AFIO`, `GPIO`, `USART`, `ADC`, `IWDG`, `SCB`/`DWT`/`SysTick`), vector-table and `+0x200` header framing, wire-level protocol behavior, and supervised read-only live hardware probing on owned K2 Plus (`F008` / `CR0CN240319C13`) silicon. Zero proprietary source code or binary images are included. See [HARDWARE-AND-OS.md](HARDWARE-AND-OS.md) for the host Allwinner `T113-i` wiring, [MOTOR-FOC-HARDWARE.md](MOTOR-FOC-HARDWARE.md) for the `CH32V303` closed-loop FOC servos, and [PRTOUCH.md](PRTOUCH.md) for host-side `k2prtouch` probing.
+> **Provenance:** Derived strictly from factual hardware register initialization (`RCU`, `PMU`, `AFIO`, `GPIO`, `USART`, `ADC`, `IWDG`, `SCB`/`DWT`/`SysTick`), vector-table and `+0x200` header framing, wire-level protocol behavior, and supervised read-only live hardware probing on owned K2 Plus (`F008` / `CR0CN240319C13`) silicon. Zero proprietary source code or binary images are included. See [HARDWARE-AND-OS.md](../platform/HARDWARE-AND-OS.md) for the host Allwinner `T113-i` wiring, [MOTOR-FOC-HARDWARE.md](MOTOR-FOC-HARDWARE.md) for the `CH32V303` closed-loop FOC servos, and [PRTOUCH.md](../guides/PRTOUCH.md) for host-side `k2prtouch` probing.
 
 ---
 
-## 1. Complete Programmable Silicon Audit (What Remains to Open-Source)
+## 1. Complete Programmable Silicon Audit (100% Open-Source Across All 10 Printer MCUs)
 
-With the host OS (`k2os` + mainline Linux `6.18.64` + unified Rust `k2host`) and all five closed-loop FOC servos (`k2foc-fw` on `X`, `Y`, `Z`, `Z1`, and `E`) already running open-source Rust, the **two `GD32F303` Klipper MCUs (`mcu` and `nozzle_mcu`) are the final core firmware components required for 100% open-source motion, thermal, and probing control**:
+The host OS (`k2os` + mainline Linux `6.18.64` + unified Rust `k2host`) and **all 10 printer MCUs** on K2 Plus (`F008`) now run 100% open-source `#![no_std]` Rust firmware (bundled in SquashFS and self-healed via `/usr/bin/k2-flash-fleet`):
 
 | Subsystem | Creality Tag | Silicon & Core | Bus / Link | Current Status | Priority for Full Open-Source Stack |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -92,7 +92,7 @@ Every framed packet appends a 1-byte ones'-complement byte sum: `chk = (~sum(pay
 Unlike the `CH32V303` FOC backpacks (which require an `0x8567` SRAM handoff key at `0x2000_1EC0` to stay in bootloader on reset), the `GD32F303` `mcu0` and `noz0` bootloaders **always** enter their `~2.5–3.5 s` `115,200` baud `0x75` listening window on **every** reset:
 1. **Warm Software Re-Entry (`cmd_reset`):** Stock `cmd_reset` executes a direct **`NVIC_SystemReset()`** (`SCB->AIRCR = 0x05FA_0004 | (AIRCR & 0x0700)`), with zero SRAM magic and zero flash writes. Live-tested on both `/dev/ttyS2` and `/dev/ttyS3`.
 2. **Watchdog Recovery (`IWDG`):** The `500 ms` `IWDG` (`PR = 1`, `RLR = 2500`) guarantees that any hung application automatically resets into the `115,200` baud `0x75` window within `0.5 s`.
-3. **Host Hardware Power-Kill Recovery (`PE12` / `GPIO 140`):** As documented in [HARDWARE-AND-OS.md](HARDWARE-AND-OS.md), T113-i `PE12` (`/sys/class/gpio/gpio140`, active-LOW: `0` = ON, `1` = `24 V` OFF) power-cycles `mcu`, `nozzle_mcu`, and `022` simultaneously, guaranteeing recovery into the `0x75` bootloader even if an application firmware bug breaks `USART2` or disables interrupts before starting `IWDG`.
+3. **Host Hardware Power-Kill Recovery (`PE12` / `GPIO 140`):** As documented in [HARDWARE-AND-OS.md](../platform/HARDWARE-AND-OS.md), T113-i `PE12` (`/sys/class/gpio/gpio140`, active-LOW: `0` = ON, `1` = `24 V` OFF) power-cycles `mcu`, `nozzle_mcu`, and `022` simultaneously, guaranteeing recovery into the `0x75` bootloader even if an application firmware bug breaks `USART2` or disables interrupts before starting `IWDG`.
 
 ---
 
@@ -473,13 +473,13 @@ Both `k2mcu-fw` (`mcu0` + `noz0`) and `k2foc-fw` (`023` + `022`) stamped binarie
 
 ---
 
-## 8. Capabilities & Next Projects Unlocked by High-Bandwidth UART & Hardware Timer PWM
+## 8. Capabilities Unlocked by `1.25 Mbps` Host UART & Hardware Timer PWM
 
-With `k2mcu-fw` (`44c9a22`, `b2bb242`) providing **`625,000` / `1,250,000` bps zero-error host UART (`0.000%` divisor error on both `T113-i` `100 MHz` & `GD32F303` `60 MHz` `PCLK1`)**, `512 B` `DMA0_CH5/6` rings (`384 B` `RECEIVE_WINDOW`), zero-race `EXTI3` wakeup, native `120 MHz` `TIMER0`/`2`/`3`/`4` hardware fan/LED PWM, and exact-scaled `EXTI` tachometers (`freq * 30 / ppr`), the following follow-on hardware tuning and host features are unlocked (tracked alongside broader motion/metrology initiatives in [NEXT-PROJECTS.md](NEXT-PROJECTS.md#project-7--high-bandwidth-host-uart-625k--125m-bps--120-mhz-hardware-timer-pwm-applications)):
+With `k2mcu-fw` (`k2mc_001_001` / `k2nz_001_001`) providing **`1,250,000` / `625,000` bps zero-error host UART (`0.000%` divisor error on both `T113-i` `100 MHz` & `GD32F303` `60 MHz` `PCLK1`)**, `512 B` `DMA0_CH5/6` rings (`384 B` `RECEIVE_WINDOW`), zero-race `EXTI3` wakeup, native `120 MHz` `TIMER0`/`2`/`3`/`4` hardware fan/LED PWM, exact-scaled `EXTI` tachometers (`freq * 30 / ppr`), and on-MCU `McuThermalGuard`, the following capabilities are live or planned (see also [NEXT-PROJECTS.md](../project/NEXT-PROJECTS.md)):
 
-### 8.1 Live Link & Hardware PWM Derisking Checklist (Before Promoting `1.25 Mbps` or `25 kHz` to Default)
-1. **Per-Port Baud Qualification (`/dev/ttyS2` vs `/dev/ttyS3`):** Test `625,000` bps (`DL=10`, `BRR=0x0060`) and `1,250,000` bps (`DL=5`, `BRR=0x0030`) independently on `mcu` (short mainboard trace) and `nozzle_mcu` (`~1 m` drag-chain umbilical next to `24 V` heater/fan wiring) under full bed + hotend heating EMI, `800 mm/s @ 30,000 mm/s²` CoreXY sprints, and `TEST_RESONANCES` X/Y. Require `0` invalid bytes and `0` retransmits before locking each port's config default.
-2. **Hardware PWM Linearity & Safe Cutoff:** Verify `0% / 30% / 50% / 75% / 100%` duty across `[fan]` (`!PB15`), `[heater_fan ptc_fan]` (`!PB14`), `[fan_generic auxiliary_fan]` (`PB4`), `[fan_generic exhaust_fan]` (`PA0`), and `[output_pin chamber_led]` (`PB0`), confirm exact `~12,390 RPM` `EXTI13` tach scaling, and verify `M112` cuts all timer outputs immediately.
+### 8.1 Live Link & Hardware PWM Qualification (Completed on K2 Plus `F008`)
+1. **Per-Port `1,250,000 bps` Qualification (`/dev/ttyS2` & `/dev/ttyS3`) — *Live-Qualified (`35b79a8`)*:** Both `mcu` (`/dev/ttyS2`) and `nozzle_mcu` (`/dev/ttyS3`, `~1 m` drag-chain umbilical) are promoted to exact **`1,250,000 bps`** (`TCGETS2 ispeed=1250000 ospeed=1250000`, `5.43×` stock) with `> 200 KB` sustained `1,600 Hz` `LIS2DW` + `11,719 RPM` blower + bed/hotend heater EMI traffic at `0` framing errors, `0` invalid bytes, and `< 0.5 ms` `srtt` (preserving automatic `625k → 230.4k` fallback on legacy firmware).
+2. **Hardware PWM Linearity & Safe Cutoff — *Live-Qualified (`098d44d`)*:** Verified linear `25 kHz` `TIMER0` duty response (`1,515..12,301 RPM` on `nozzle_mcu:PB15` / `PC13`), `2 kHz` flicker-free `chamber_led`, and immediate `TIMER0_CCHP` hardware cutoff on `M112` / `McuThermalGuard` shutdown.
 
 ### 8.2 Hardware Timer PWM, On-MCU Thermal Guard & Closed-Loop RPM (Live-Qualified on K2 Plus `F008`)
 - **On-MCU Independent Thermal Runaway Guard (`McuThermalGuard`, `k2mc_001_001` / `k2nz_001_001`):** Zero-`.data`, zero-protocol-change bare-metal safety supervisor pairing `nozzle_mcu` (`PB8 ↔ PA0`, `25 s`) and `mcu` (`PC8 ↔ PC4`, `120 s`; `PC12 ↔ PC5`, `600 s`). Independently cuts heaters via `trigger_shutdown()` on (1) unmonitored active heater (`> 3.5 s`), (2) 2-sample `> 600 LSB` broken/shorted thermistor step discontinuity against a 3-sample `median3_u16` confirmed baseline (immune to single-sample EMI spikes), and (3) sustained `>= 85.7%` high-duty no-rise thermal runaway.

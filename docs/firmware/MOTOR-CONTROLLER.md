@@ -1,23 +1,29 @@
 # K2 closed-loop motor controllers
 
-The K2's X and Y motors (and the extruder) are closed-loop servo drives with
-their own controller board. Klipper still sends them step and direction, but
-setup, stall homing, protection and tuning go over an RS485 bus
-(`/dev/ttyS5`, 230400 baud, shared with the CFS). The extruder controller is
-reached through the nozzle MCU's `transparent_send` command. For the bare-metal
-WCH `CH32V303` RISC-V MCU architecture, GPIO pinout, `MT6826S`/`MT6835` SPI
-encoder interface, `20 mΩ` vs. `50 mΩ` board shunt split, and open-source FOC
-porting guide, see **[MOTOR-FOC-HARDWARE.md](MOTOR-FOC-HARDWARE.md)**; for the `#![no_std]` Rust FOC & `k2klippy` kinematics co-design roadmap, see **[MOTOR-FOC-KINEMATICS-INTEGRATION.md](MOTOR-FOC-KINEMATICS-INTEGRATION.md)**; and for the staged `Stage 0..5` hardware commissioning & rollback runbook, see **[MOTOR-FOC-COMMISSIONING.md](MOTOR-FOC-COMMISSIONING.md)**.
+The K2's X and Y motors (plus Z/Z1 on K2 Plus and the extruder) are closed-loop
+FOC servo drives with their own `CH32V303` controller board. Klipper still sends
+them hardware `STEP`/`DIR`, while setup, stall homing, protection, telemetry, and
+tuning run over RS-485 (`/dev/ttyS5`, booting at `230,400` baud and automatically
+promoting to exact **`1,250,000 bps` / `712 fps`** when all responsive nodes run
+open-source Rust firmware and no stock CFS `0x01` is attached, then demoting back
+to `230,400` baud in deep standby). The extruder controller is reached through
+the nozzle MCU's `transparent_send` command. For the bare-metal WCH `CH32V303`
+RISC-V MCU architecture, GPIO pinout, `MT6826S`/`MT6835` SPI encoder interface,
+`20 mΩ` vs. `50 mΩ` board shunt split, and open-source FOC porting guide, see
+**[MOTOR-FOC-HARDWARE.md](MOTOR-FOC-HARDWARE.md)**; for the `#![no_std]` Rust
+FOC & `k2klippy` kinematics co-design, see
+**[MOTOR-FOC-KINEMATICS-INTEGRATION.md](MOTOR-FOC-KINEMATICS-INTEGRATION.md)**;
+and for the staged `Stage 0..5` hardware commissioning & rollback runbook, see
+**[MOTOR-FOC-COMMISSIONING.md](MOTOR-FOC-COMMISSIONING.md)**.
 
 On K2OS, `k2busd` (hosted on `CPU0` at `SCHED_FIFO 40` inside unified `k2host`)
 owns `/dev/ttyS5` with hardware TX safety guardrails, and `k2klippy`
-(`k2_cfs_hark.rs`, matching the reference specification in
-`k2-extras/k2_motor_bus.py`) handles the wake-up handshake at boot and exposes
+(`k2_cfs_hark.rs`) handles the wake-up handshake at boot and exposes
 `MOTOR_BUS_SEND ADDR=<n> PAYLOAD=<hex> [READ_LEN=<bytes>] [TIMEOUT=<s>] [CHECK=1]`
-for raw frames. Frame parsing and fault decoding (`k2busd::proto` /
-`k2_motor_proto.py`, including reply checks, fault bit names, stall mode echo,
-fault recovery, temperature, and address reads) are adapted from
-[Jacob10383's K2 Plus custom firmware](https://github.com/Jacob10383/k2-plus-custom-firmware)
+and `MOTOR_BUS_BAUD [BAUD=230400|625000|1250000]` for bus control. Frame parsing
+and fault decoding (`k2busd::proto`, including reply checks, fault bit names,
+stall mode echo, fault recovery, temperature, and address reads) were originally
+informed by [Jacob10383's K2 Plus custom firmware](https://github.com/Jacob10383/k2-plus-custom-firmware)
 (GPLv3).
 
 ## Addresses
@@ -199,10 +205,10 @@ read-back verification. Calibration IDs (`0x09`, `0x0a`, `0x19`) and FAL enables
 PARAMS=300 PARAMS_TYPE=float`, or `MOTOR=x PARAM=controller_pos_loop_pid_param_kp
 DATA=2`) with automatic apply and read-back verification on writes.
 `MOTOR_PARAM_STATUS` compares all configured overrides against live controller
-RAM. On K2 Plus (`mainline_stage2_k2plus.cfg`), stock `1.1.8.0` overrides are
-enabled by default (`0xbc=0.1` on `x/y/z/z1`, `x` `0x46=100` bumped to `300`
-around XY stall homing, and `z`/`z1` leadscrew gains `0x46=100`, `0x56=0.035`,
-`0x57=2.0`).
+RAM. On K2 Plus (`config/mainline_stage2_k2plus.cfg`), K2-OpenKlipper defaults to
+matched symmetric CoreXY gains (`X Kp=250`, `Y Kp=250`, bumped to `300` during
+stall homing), `0xbc=0.1` tracking-error time on `x/y/z/z1`, and `z`/`z1`
+leadscrew gains `0x46=100`, `0x56=0.035`, `0x57=2.0`.
 
 Raw read example, X position-loop gain (0x46 = 300.0):
 
@@ -358,9 +364,6 @@ Rules for any motor experiment:
 - never use opcode 07 (flash)
 - never write the calibration values (0x09, 0x0a, 0x19)
 
-## Firmware updates
+## Firmware updates (`k2foc-fw` & `k2-flash-fleet`)
 
-Creality ships motor firmware (`mot*_C30-*.bin`) in its update images. The
-stock `mcu_update` boot script checks every board, motors included, on every
-boot and flashes newer files from `/usr/share/klipper/fw/`. With Creality's
-OTA service disabled, no new files arrive.
+K2OS bundles pure-Rust `#![no_std]` `k2foc-fw` images (`/opt/k2-openklipper/firmware/k2foc/k2foc-023-axis.bin` and `k2foc-022-extruder.bin`) live-verified across all 5 K2 Plus axes (`X`, `Y`, `Z`, `Z1`, `E`). Use `/usr/bin/k2-flash-fleet --status` / `--execute --only foc` (or `k2busd dfu flash-023` / `flash-022`) to audit, update, or roll back to archived stock `mot*_C30-*.bin` images safely at any time (see [MOTOR-FOC-COMMISSIONING.md](MOTOR-FOC-COMMISSIONING.md)).

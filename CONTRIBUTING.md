@@ -5,8 +5,9 @@ hardware validation.
 
 ## Before testing
 
-- Read `docs/PROJECT-STATUS.md`, `docs/PRTOUCH.md`, and
-  `docs/CFS-PROTOCOL.md`.
+- Read [docs/project/PROJECT-STATUS.md](docs/project/PROJECT-STATUS.md),
+  [docs/guides/PRTOUCH.md](docs/guides/PRTOUCH.md), and
+  [docs/firmware/CFS-PROTOCOL.md](docs/firmware/CFS-PROTOCOL.md).
 - Keep a known-good stock rollback and confirm that you can use it.
 - Never test new homing, heater, cutter, or CFS actuation unattended.
 - Change one motor or motion variable at a time.
@@ -29,7 +30,7 @@ reproducible and clearly documented.
 3. Preserve safety gates such as `CONFIRM=1`, homed-axis checks, temperature
    checks, position validation, and best-effort CFS stop.
 4. Add or update tests for protocol and state-machine changes.
-5. Run tests and verify coverage does not regress (see `docs/COVERAGE.md`):
+5. Run tests and verify coverage does not regress (see [docs/platform/COVERAGE.md](docs/platform/COVERAGE.md)):
 
    ```text
    nix flake check '.?submodules=1'

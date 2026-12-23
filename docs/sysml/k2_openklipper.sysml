@@ -8,7 +8,7 @@
  * series (K2 Plus F008, K2 F021, K2 Pro F012) running K2-OpenKlipper.
  *
  * Baseline Repository Audit:
- *   - 17-crate pure-Rust workspace (~205 kLOC) + mainline Linux 6.18.64-k2plus
+ *   - 21-crate pure-Rust workspace (~254 kLOC) + mainline Linux 6.18.64-k2plus
  *   - 8 active compute nodes: Allwinner T113-i (Dual Cortex-A7), GD32F303RET6
  *     (mcu), GD32F303CBT6 (nozzle_mcu), 5x CH32V303CBT6 FOC servos (X/Y/Z/Z1/E)
  *   - Auxiliary bus peripherals: 2x CH32V003 belt tensioners (0x21/0x22),
@@ -1208,7 +1208,7 @@ package K2OpenKlipper {
 
         action def HeaterBlockAndNozzleSwapPipeline {
             doc /*
-             * Live-verified F008 K2 Plus (192.168.1.146, 2026-12-21) heater cartridge and
+             * Live-verified F008 K2 Plus (2026-12-21) heater cartridge and
              * 0.8 mm -> 0.4 mm nozzle swap, root-cause debug, software fixes, recalibration,
              * and touchscreen Maintenance workflow (Slot B persisted, Slot A safe fallback).
              */

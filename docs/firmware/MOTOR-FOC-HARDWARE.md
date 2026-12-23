@@ -150,7 +150,7 @@ The `CH32V303` physical flash (`0x0800_0000`, zero-wait I-Code aliased at `0x000
 
 ### Exact `+0x200` (`0x0800_3200`) `#pragma pack(1)` Bootloader Image Header & `opcode 0x0B` Re-Entry
 - **`+0x200 .. +0x20C` (`12 B`):** ASCII firmware version tag (`k2foc_03_023` / `k2foc_03_022`, returned verbatim by `opcode 0x0F`).
-- **`+0x20C .. +0x20E` (`u16` LE):** MSB-first **`CRC-16/BUYPASS`** (`poly = 0x8005`, `init = 0x0000`, non-reflected, `xorout = 0x0000`) computed over the full `.bin` image with all 6 bytes **`[+0x20C .. +0x212)` (`app_crc16` + `app_len`) zeroed** — verified 100% across all 26 stock Creality OTA `.bin` images and stamped post-`objcopy` by [`tools/motor/k2foc_image.py`](../tools/motor/k2foc_image.py).
+- **`+0x20C .. +0x20E` (`u16` LE):** MSB-first **`CRC-16/BUYPASS`** (`poly = 0x8005`, `init = 0x0000`, non-reflected, `xorout = 0x0000`) computed over the full `.bin` image with all 6 bytes **`[+0x20C .. +0x212)` (`app_crc16` + `app_len`) zeroed** — verified 100% across all 26 stock Creality OTA `.bin` images and stamped post-`objcopy` by [`tools/motor/k2foc_image.py`](../../tools/motor/k2foc_image.py).
 - **`+0x20E .. +0x212` (`u32` LE, unaligned `#pragma pack(1)`):** Exact `.bin` byte length (`mcu_util_485` / `mcu_util` streams `.bin` files verbatim).
 - **`+0x212 .. +0x220` (`14 B`):** Zero padding before executable `.text` resumes at `+0x220` (`0x0000_3220`).
 - **Flash-Free `opcode 0x0B` (`00 0b 00`) Bootloader Re-Entry, `45 s` Comms-Deadman & `PE12` Hardware Power Kill:** When stationary (`PB9` off or `|spd| <= 0.5 rad/s`), unicast `opcode 0x0B` with sub-byte `0x00` (`00 0b 00`; CFS broadcast `0xFF [0x00, 0x0B, 0x01]` is ignored) disables `PB9` and `TIM1.MOE`, writes `0x8567` (`u16`) to SRAM **`0x2000_1EC0`** (without touching Flash), waits for `IWDG_STATR` (`PVU|RVU == 0`), and forces a fast `~6.4 ms` `IWDG` reset (`PR=0, RLR=1`) into the `12 KiB` factory bootloader. In addition:
@@ -189,7 +189,7 @@ Stock `mot2_002_081` polls hardware `PB5` (`~EN`), `zazen` idle current foldback
 
 ## 7. Pure-Rust `k2foc-fw` Build, Image Inspection & Detached Bench Bring-Up
 
-`K2-OpenKlipper` includes a complete zero-external-dependency `#![no_std]` `RV32IMAFC` (`ilp32f` hardware single-float) firmware implementation in [`k2foc-fw/`](../k2foc-fw/) sharing [`k2foc-core/`](../k2foc-core/) directly with `k2klippy`, `k2fast`, and `k2busd`:
+`K2-OpenKlipper` includes a complete zero-external-dependency `#![no_std]` `RV32IMAFC` (`ilp32f` hardware single-float) firmware implementation in [`k2foc-fw/`](../../k2foc-fw/) sharing [`k2foc-core/`](../../k2foc-core/) directly with `k2klippy`, `k2fast`, and `k2busd`:
 
 ```bash
 # Cross-compile, stamp +0x200 headers, and verify ELF/binary invariants for both 023 (50 mOhm) & 022 (20 mOhm):

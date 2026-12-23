@@ -30,10 +30,10 @@ Reverse-engineering the `C30` backpack hardware ([MOTOR-FOC-HARDWARE.md](MOTOR-F
 
 ## 2. Physical Bus Topology: Cooperating Dual-Path Architecture
 
-Examining the full K2 Plus hardware topology ([HARDWARE-AND-OS.md](HARDWARE-AND-OS.md)) reveals why replacing `STEP`/`DIR` with pure RS485 PVT trajectory streaming would **degrade** multi-axis synchronization, and why a **cooperating dual-path design** is strictly superior:
+Examining the full K2 Plus hardware topology ([HARDWARE-AND-OS.md](../platform/HARDWARE-AND-OS.md)) reveals why replacing `STEP`/`DIR` with pure RS485 PVT trajectory streaming would **degrade** multi-axis synchronization, and why a **cooperating dual-path design** is strictly superior:
 
 - **Shared RS485 Bandwidth & Turnaround Constraints:**
-  - `/dev/ttyS5` (`k2busd`) is a single `230,400` baud half-duplex bus (`23.04 KB/s` raw wire ceiling) shared by 4 axis servos (`0x81..0x84`), 2 `CH32V003` strain-gauge belt tensioners (`0x21`/`0x22`, which mandate an `8 ms` bus-idle turnaround delay), and the 4-slot `CFS` (`0x01`/`0xFE`).
+  - `/dev/ttyS5` (`k2busd`) is a shared half-duplex bus carrying 4 axis servos (`0x81..0x84`), 2 `CH32V003` strain-gauge belt tensioners (`0x21`/`0x22`), the side RFID reader (`0x11`), and optionally the 4-slot `CFS` (`0x01`/`0xFE`). On open-source nodes without a stock CFS, K2-OpenKlipper dynamically promotes `/dev/ttyS5` from `230,400` to exact **`1,250,000 bps` (`712 fps`)** and drops legacy sleeps, while preserving `230,400 bps` compatibility whenever a stock CFS is attached.
   - Extruder servo `E` (`0x81`/`0x85`) does not sit on `/dev/ttyS5` at all—it sits behind `nozzle_mcu` (`GD32F303CBT6` over `/dev/ttyS3`) via Klipper's `64`-byte `transparent_send` command/response RPC.
 - **Zero-Jitter Hardware `STEP`/`DIR` Fast Path Already Exists:**
   - Dedicated point-to-point `STEP`/`DIR` traces from the `120 MHz` `GD32F303` MCUs clock `CH32V303` `TIM3_CH1` (`PB4`, External Clock Mode 1) and `EXTI8` (`PB8`) directly in silicon—delivering sub-microsecond multi-MCU phase synchronization across `mcu` and `nozzle_mcu` (`k2chelper` `clocksync` + `stepcompress`) at **zero per-step CPU interrupt cost** on the motor MCU.
@@ -50,8 +50,8 @@ flowchart TB
   end
 
   subgraph MCUs["120 MHz GD32F303 Real-Time Step & Sensor MCUs"]
-    MAIN["Mainboard MCU (/dev/ttyS1): X, Y, Z, Z1 queue_step + PB3 Stall/Fault Inputs"]
-    NOZ["Nozzle MCU (/dev/ttyS3): E queue_step + 800Hz HX711 + 1600Hz LIS2DW + transparent_send"]
+    MAIN["Mainboard MCU (/dev/ttyS2): X, Y, Z, Z1 queue_step + PB3 Stall/Fault Inputs"]
+    NOZ["Nozzle MCU (/dev/ttyS3): E queue_step + 1280Hz CS1237 + 1600Hz LIS2DW + transparent_send"]
   end
 
   subgraph FOC["144 MHz CH32V303CBT6 Backpack Servos (k2foc-core / k2foc-fw)"]
@@ -66,7 +66,7 @@ flowchart TB
   K2CHELP -->|"stepcompress"| MAIN & NOZ
   MAIN -->|"Sub-us HW STEP/DIR (PB4/PB8)"| PLL
   NOZ -->|"Sub-us HW STEP/DIR (PB4/PB8)"| PLL
-  K2BUSD <-->|"230.4k RS485 (X,Y,Z,Z1)"| RING
+  K2BUSD <-->|"Auto 1.25M / 230.4k RS485 (X,Y,Z,Z1)"| RING
   NOZ <-->|"transparent_send (E)"| RING
   RING -->|"PB3 Stall / Fault"| MAIN & NOZ
 ```
@@ -94,10 +94,10 @@ In this cooperating architecture:
     $$\delta Y_{\text{parasitic}}(s) = \frac{H_A(s) - H_B(s)}{2}\,X_{\text{cmd}}(s)$$
   - Stock K2 Plus `1.1.8.0` overrides `0x81` to `Kp = 100` while leaving `0x82` at `Kp = 300`, creating a `3×` dynamic tracking error mismatch (`7.76 µm` vs. `2.70 µm` RMS at `250 mm/s`, `10,000 mm/s²`). `FOC_SERVO_AUTOTUNE` (landed in Phase 1, `1ef75a7`) sweeps symmetric `(Kp, LESO wp/ws)` candidates using `10`-byte `0x08` 3-point tracking brackets + `1600 Hz` `[lis2dw_k2]` cross-axis leakage and `>120 Hz` hum scoring, locking `0x81` and `0x82` to matched closed-loop transfer functions (`2.36 µm` vs. `2.70 µm` RMS).
 - **Closed-loop servo group-delay differential in `Synced PA` (`ExtruderData::time_offset_s`):**
-  - `k2chelper`'s `SyncedVe` kernel ([PA-CALIBRATION.md](PA-CALIBRATION.md)) convolves directional extrusion $(E_X, E_Y)$ with the active X and Y input shapers so filament pressure arrives at the nozzle in phase with shaped XY motion. However, the heavier `022` pancake extruder servo (`Kp = 150`, geared extruder train) has a longer closed-loop transient group delay $\tau_{\text{servo},E}$ than the `Kp = 300` `023` CoreXY servos ($\tau_{\text{servo},XY}$).
+  - `k2chelper`'s `SyncedVe` kernel ([PA-CALIBRATION.md](../guides/PA-CALIBRATION.md)) convolves directional extrusion $(E_X, E_Y)$ with the active X and Y input shapers so filament pressure arrives at the nozzle in phase with shaped XY motion. However, the heavier `022` pancake extruder servo (`Kp = 150`, geared extruder train) has a longer closed-loop transient group delay $\tau_{\text{servo},E}$ than the `Kp = 300` `023` CoreXY servos ($\tau_{\text{servo},XY}$).
   - Phase 1 added `ExtruderData::time_offset_s` (`SET_PRESSURE_ADVANCE TIME_OFFSET=...` / `[extruder] time_offset`) to `k2chelper`, shifting the `SyncedVe` evaluation clock by:
     $$\Delta\tau_{\text{servo}} = \tau_{\text{servo},E} - \tau_{\text{servo},XY} \approx +1.7\text{ ms}$$
-    and expanding `gen_steps_pre_active` / `gen_steps_post_active` automatically while preserving exact $C^0$ segment continuity and `0 ULP` filament mass conservation. This same $\tau_{\text{servo}}$ model feeds upcoming 2D spatial cross-axis shaper cancellation (`Project 3` in [NEXT-PROJECTS.md](NEXT-PROJECTS.md)).
+    and expanding `gen_steps_pre_active` / `gen_steps_post_active` automatically while preserving exact $C^0$ segment continuity and `0 ULP` filament mass conservation. This same $\tau_{\text{servo}}$ model feeds upcoming 2D spatial cross-axis shaper cancellation (`Project 3` in [NEXT-PROJECTS.md](../project/NEXT-PROJECTS.md)).
 
 ### 3.3 Physics-Exact `24 V` 2-Phase Voltage-Ellipse & Field-Weakening Envelope in `k2fast` (`Project 4`)
 
